@@ -263,13 +263,14 @@ class AccountingTests(ModelFixture):
         client.request('create', bot='Bob', workspace=str(self.path), budget_tokens=100)
         turn = client.request('submit', bot='Bob', request_id='first', prompt='incomplete')['result']['message']
         end = client.finished(turn)
-        # The model's cap cut the reply short: it is dropped, its usage kept,
-        # and with the budget spent the turn's one more call, told why, ends it.
+        # The model's cap cut the reply short: it is kept, marked, its usage
+        # kept, and with the budget spent the turn's one more call, told why,
+        # ends it.
         self.assertEqual((end['data']['status'], end['data']['limit']), ('completed', 'budget'))
         self.assertEqual(client.request('inspect', bot='Bob')['result']['tokens_used'], 220)
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         self.assertEqual(len([e for e in events if e['event'] == 'usage']), 2)
-        self.assertEqual([e['data'] for e in events if e['event'] == 'dropped'],
+        self.assertEqual([e['data'] for e in events if e['event'] == 'reply_cut'],
                          [{'limit': 'max_tokens', 'output_tokens': 10}])
         self.assertEqual(client.request('stats')['result']['tokens']['input_tokens'], 200)
         self.assertEqual(len([e for e in events if e['event'] == 'message']), 1)
@@ -414,7 +415,7 @@ class AccountingTests(ModelFixture):
         self.assertEqual((page['text'], page['next_offset']), (expected[7:19], 19))
         # Bytes that are not UTF-8 come back as replacement characters, up
         # to three times as many bytes, and still read whole.
-        wide = run('Bob', 'wide', "shell:head -c 400000 /dev/zero | tr '\\0' '\\377'")
+        wide = run('Bob', 'wide', "shell:head -c 400000 /dev/zero | LC_ALL=C tr '\\0' '\\377'")
         page = client.request('artifact', bot='Bob', turn=wide, call_id='shell-1', stream='stdout',
                               offset=1199997, limit=8)['result']
         self.assertEqual((page['text'], page['done']), ('\ufffd', True))

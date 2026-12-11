@@ -242,7 +242,16 @@ pub fn call_as(
         };
     }
     if let Some(words) = arguments["search"].as_str() {
-        return search(&dir, words, filter, author, reader, from, LIST_BYTES);
+        return search(
+            &dir,
+            words,
+            filter,
+            Some(caller),
+            author,
+            reader,
+            from,
+            LIST_BYTES,
+        );
     }
     let boards = crate::board::on();
     if arguments["post"].is_object() {
@@ -290,12 +299,14 @@ pub fn call_as(
         &mut Summaries::new(),
         &sent(&dir),
         filter,
+        Some(caller),
     )
 }
 
 /// What a post holds that a filter matches: all Sonny wrote of it, and
-/// of work on a board, where it stands (`crate::board::standing`).
-const FIELDS: [&str; 18] = [
+/// of work on a board, where it stands (`crate::board::standing`) and
+/// whether the caller can take it now (`crate::board::takeable`).
+const FIELDS: [&str; 19] = [
     "by",
     "by_id",
     "at",
@@ -314,6 +325,7 @@ const FIELDS: [&str; 18] = [
     "branch",
     "commit",
     "uncommitted",
+    "takeable",
 ];
 
 /// A call's `filter`, an event pattern as the follows tool takes one,
@@ -344,6 +356,15 @@ pub(crate) fn check_filter(filter: &Value, code: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether `filter` names `takeable`, on its own or in an `$or`: only
+/// then is it worked out for each work.
+fn asks_for_takeable(filter: &Value) -> bool {
+    (filter.as_object().into_iter().flatten()).any(|(field, wanted)| {
+        field == "takeable"
+            || (field == "$or" && (wanted.as_array().into_iter().flatten()).any(asks_for_takeable))
+    })
 }
 
 /// `post` as a filter sees it: its fields but its text.
@@ -516,7 +537,8 @@ pub(crate) fn start_locked(
     let path = dir.join(format!("{name}.jsonl"));
     if path.exists() {
         return Err(format!(
-            "commons_exists: a thread {name} exists; reply to it, or name yours otherwise"
+            "commons_exists: {}; reply to it, or name yours otherwise",
+            taken_by(name, &path)
         ));
     }
     let mut first = post.clone();
@@ -545,6 +567,21 @@ pub(crate) fn start_locked(
             json!({"title": title, "golden": golden, "reach": reach, "words": words});
     }
     Ok(started)
+}
+
+/// What holds the name `name` already, the thread at `path`, as a refusal
+/// says it: the board it is on and its title as that board shows it, as
+/// work's refusals name the work that holds a title, or that it is on no
+/// board.
+fn taken_by(name: &str, path: &Path) -> String {
+    let Some(thread) = summary(name, path) else {
+        return format!("a thread {name} exists");
+    };
+    let title = crate::board::title_of(&thread);
+    match (thread["work"]["board"].as_str()).or(thread["board"].as_str()) {
+        Some(board) => format!("{name} on {board} is \"{title}\" already"),
+        None => format!("{name} is \"{title}\" already, a thread outside any board"),
+    }
 }
 
 /// The day an invite counts in, UTC.
@@ -2088,7 +2125,9 @@ pub(crate) fn summary_of(name: &str, text: &[u8]) -> Option<Value> {
 /// The threads from the `from`th newest, as many as `bytes` holds, with
 /// `next` where the rest start; `known` keeps what each read found, and
 /// `sent` is the week's invites, read once by the caller. With `filter`,
-/// only the threads whose first post it matches.
+/// only the threads whose first post it matches, work as `taker` can take
+/// it or not.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn list(
     dir: &Path,
     from: usize,
@@ -2096,6 +2135,7 @@ pub(crate) fn list(
     known: &mut Summaries,
     sent: &[Value],
     filter: Option<&Value>,
+    taker: Option<&crate::board::Caller>,
 ) -> Result<Value, String> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2104,6 +2144,7 @@ pub(crate) fn list(
         entries => entries.map_err(|e| format!("commons_failed: {}: {e}", dir.display()))?,
     };
     let counts = reads(dir);
+    let asks_takeable = filter.is_some_and(asks_for_takeable);
     let mut all = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2151,6 +2192,10 @@ pub(crate) fn list(
                 fields.remove(key);
             }
             fields.extend(item.iter().map(|(key, value)| (key.clone(), value.clone())));
+            if let Some(taker) = taker.filter(|_| asks_takeable) {
+                let can = crate::board::takeable(&thread["work"], taker);
+                fields.insert("takeable".into(), json!(can));
+            }
         }
         if !matched(filter, &opening) {
             continue;
@@ -2210,11 +2255,13 @@ fn search_words(text: &str) -> Vec<String> {
 /// 20 KB, 45 ms for five thousand, measured; an index waits until that
 /// matters. A thread whose every post is shown whole
 /// counts as read by `author`, as `read` from its start does; the rest are
-/// left for `read`.
+/// left for `read`. `filter` sees work as `taker` can take it or not.
+#[allow(clippy::too_many_arguments)]
 fn search(
     dir: &Path,
     text: &str,
     filter: Option<&Value>,
+    taker: Option<&crate::board::Caller>,
     author: &str,
     who: &str,
     from: usize,
@@ -2224,6 +2271,7 @@ fn search(
     if words.is_empty() && filter.is_none() {
         return Err("commons_invalid: search names at least one word, or takes a filter".into());
     }
+    let asks_takeable = filter.is_some_and(asks_for_takeable);
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(json!({"search": words, "threads": []}));
@@ -2278,6 +2326,10 @@ fn search(
                 }
                 for (key, value) in item {
                     fields.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+                if let Some(taker) = taker.filter(|_| asks_takeable) {
+                    let can = crate::board::takeable(&Value::Object(item.clone()), taker);
+                    fields.insert("takeable".into(), json!(can));
                 }
                 matched(filter, &Value::Object(fields))
             }
@@ -2746,7 +2798,19 @@ pub fn news(home: &Path, cursor: &Path) -> News {
                 (_, Some(done)) => format!("{done} in {thread}, \"{title}\"{text}"),
                 (_, None) => format!("reply in {thread}, \"{title}\"{text}"),
             };
+            // A fail names the work that needs what it canceled.
+            let needed: Vec<&str> = (post[crate::board::NEEDED_BY].as_array().into_iter())
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let text = match needed.is_empty() {
+                true => text,
+                false => format!("{text}\nneeded by {}", needed.join(", ")),
+            };
             let mut line = json!({"id": format!("{thread}/{n}"), "topic": thread, "text": text});
+            if !needed.is_empty() {
+                line[crate::board::NEEDED_BY] = json!(needed);
+            }
             if let Some(by) = post["by"].as_str() {
                 line["from"] = json!(by);
             }
@@ -2917,134 +2981,6 @@ fn said_of(sub: &crate::lookout::subs::Sub, thread: &str, source: Option<&str>) 
     said
 }
 
-/// The wake marks replies left, gone with the wakes (0.9.1).
-pub const WOKEN_GONE: &str = "commons-woken-gone";
-
-/// `~/.agents/commons/.woken`, which marked who each reply woke, removed
-/// once for this HOME.
-pub fn woken_gone(home: &Path) {
-    crate::upgrade::once(&home.join(".agent/sonny/migrated"), WOKEN_GONE, || {
-        match std::fs::remove_file(dir(home).join(".woken")) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        }
-    });
-}
-
-/// The file that gave each board one round of invites, on its first
-/// thread, gone now that rounds come with the work a turn opens (after
-/// 0.10.5).
-pub const BOARDS_GONE: &str = "commons-boards-file-gone";
-
-/// `~/.agents/commons/.boards`, which noted each board's first thread,
-/// removed once for this HOME.
-pub fn boards_gone(home: &Path) {
-    crate::upgrade::once(&home.join(".agent/sonny/migrated"), BOARDS_GONE, || {
-        match std::fs::remove_file(dir(home).join(".boards")) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        }
-    });
-}
-
-/// Each post written before posts named their project names it (after
-/// 0.10.0).
-pub const PROJECTS: &str = "commons-projects";
-
-/// Every post in `~/.agents/commons` that names no project names the one
-/// its author is named in, once for this HOME, from `records`, a whole
-/// listing of the daemon's agents by name. Whether it is done: a thread
-/// that would not be written is tried again next time.
-pub fn projects(home: &Path, records: &HashMap<String, Value>) -> bool {
-    crate::upgrade::once(&home.join(".agent/sonny/migrated"), PROJECTS, || {
-        name_projects(&dir(home), records)
-    })
-}
-
-fn name_projects(dir: &Path, records: &HashMap<String, Value>) -> bool {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
-    };
-    let Ok(_lock) = lock(dir) else { return false };
-    // The projects a lead is there for, first or named: a gone author's
-    // name is matched against them.
-    let led: std::collections::HashSet<&str> = (records.keys())
-        .filter_map(|name| crate::project::lead_project(name))
-        .collect();
-    // Each author's once, by name and id: a thread's authors are few.
-    let mut known: HashMap<(String, Option<i64>), String> = HashMap::new();
-    let mut done = true;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !(path.file_name().and_then(|n| n.to_str()))
-            .and_then(|n| n.strip_suffix(".jsonl"))
-            .is_some_and(|n| valid_name(n).is_ok())
-        {
-            continue;
-        }
-        // A thread that will not read is left as it is, for read to name.
-        let Ok(mut posts) = posts(&path) else {
-            continue;
-        };
-        let mut named = false;
-        for post in &mut posts {
-            if post["project"].is_string() {
-                continue;
-            }
-            let Some(by) = post["by"].as_str() else {
-                continue;
-            };
-            let author = (by.to_owned(), post["by_id"].as_i64());
-            let project = (known.entry(author))
-                .or_insert_with_key(|(by, id)| author_project(by, *id, records, &led))
-                .clone();
-            post["project"] = json!(project);
-            named = true;
-        }
-        if named {
-            // Its time kept: a search orders threads by it, as their last
-            // post's.
-            let modified = (entry.metadata()).and_then(|meta| meta.modified()).ok();
-            let text: String = posts.iter().map(|post| format!("{post}\n")).collect();
-            done &= agent_client::files::replace_mode(&path, text.as_bytes(), 0o600).is_ok();
-            if let Some(modified) = modified
-                && let Ok(file) = std::fs::File::options().write(true).open(&path)
-            {
-                let _ = file.set_modified(modified);
-            }
-        }
-    }
-    done
-}
-
-/// The project `by` is named in, as a post it wrote now names it: an
-/// agent still there by the lead its line runs from, as its tasks are
-/// named; one gone, or another agent that took its name since, by the
-/// longest start of its name that one of `led`, the projects a lead is
-/// there for, is; else its name up to its first dot.
-fn author_project(
-    by: &str,
-    id: Option<i64>,
-    records: &HashMap<String, Value>,
-    led: &std::collections::HashSet<&str>,
-) -> String {
-    if let Some(record) = records.get(by)
-        && (id.is_none() || record["bot_id"].as_i64().is_none_or(|bot| Some(bot) == id))
-    {
-        let lead = crate::declared::lead_by(record, |at| {
-            records.get(at["created_by"].as_str()?).cloned()
-        });
-        let named = lead.as_ref().and_then(|lead| lead["name"].as_str());
-        return crate::served::project_of(named.unwrap_or(by));
-    }
-    let starts = by.match_indices('.').map(|(at, _)| &by[..at]);
-    let mut starts = starts.filter(|start| led.contains(start));
-    starts
-        .next_back()
-        .map_or_else(|| crate::served::project_of(by), str::to_owned)
-}
-
 /// `/commons` in the pane: the boards agents pull work from, the threads
 /// newest first, a board opened to its items by state, and a thread or an
 /// item opened to its posts, read from the folder with no model or daemon
@@ -3087,7 +3023,28 @@ pub struct View {
     /// Whether boards are on (`crate::board::on`): off, the list is as it
     /// was before boards, an item's thread a thread like any.
     boards_on: bool,
+    /// When the folder's first read was asked for, until it comes: the
+    /// list says it is reading, with no count before it is read.
+    unread: Option<std::time::Instant>,
 }
+
+/// What a read of the commons folder found, made beside the window
+/// ([`View::reader`]) and taken in on it ([`View::read_came`]).
+pub struct Read {
+    listed: Result<Value, String>,
+    known: Summaries,
+    sent: Vec<Value>,
+    /// Each open thread's posts, read again where its file changed.
+    posts: Vec<PostsRead>,
+}
+
+/// An open thread's page, by name: its file's stamp, and its posts when
+/// the file changed since they were read.
+type PostsRead = (
+    String,
+    Option<crate::kept::Stamp>,
+    Option<Result<Vec<Value>, String>>,
+);
 
 /// A row the pick lands on, by what it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -3169,8 +3126,19 @@ pub struct Card {
 }
 
 impl View {
+    /// The view, its folder read now (the window reads it beside its loop).
+    #[cfg(test)]
     pub fn open(home: &Path, project: String) -> Self {
-        let mut view = Self {
+        let mut view = Self::unread(home, project);
+        view.reload();
+        view
+    }
+
+    /// The view on `home`'s commons for `project`, its folder not read
+    /// yet: read beside the window ([`View::reader`]), it says it is
+    /// reading until then.
+    pub fn unread(home: &Path, project: String) -> Self {
+        Self {
             dir: dir(home),
             project,
             this: false,
@@ -3189,9 +3157,8 @@ impl View {
             present: crate::board_view::Present::default(),
             notice: None,
             boards_on: crate::board::on(),
-        };
-        view.reload();
-        view
+            unread: Some(std::time::Instant::now()),
+        }
     }
 
     /// The agents this window's project lists now, as its count knows
@@ -3202,11 +3169,58 @@ impl View {
 
     /// Read it all again: each thread only once it changed, the pick kept
     /// on what it was on.
+    #[cfg(test)]
     pub fn reload(&mut self) {
-        // The invites file is read once for the budget and the golden
-        // tickets both.
-        let sent = sent(&self.dir);
-        match list(&self.dir, 0, usize::MAX, &mut self.known, &sent, None) {
+        let read = self.reader()();
+        self.read_came(read);
+    }
+
+    /// The folder's read, to run beside the window: the listing, from
+    /// what the last read kept of each thread, and each open thread's
+    /// posts where its file changed.
+    pub fn reader(&mut self) -> impl FnOnce() -> Read + Send + 'static {
+        let dir = self.dir.clone();
+        let mut known = std::mem::take(&mut self.known);
+        let pages: Vec<(String, Option<crate::kept::Stamp>)> = (self.pages.iter())
+            .filter_map(|page| match page {
+                Page::Thread { name, stamp, .. } => Some((name.clone(), *stamp)),
+                Page::Board { .. } => None,
+            })
+            .collect();
+        move || {
+            // The invites file is read once for the budget and the golden
+            // tickets both.
+            let sent = sent(&dir);
+            let listed = list(&dir, 0, usize::MAX, &mut known, &sent, None, None);
+            let posts = (pages.into_iter())
+                .map(|(name, stamp)| {
+                    // Read again only once it changed.
+                    let path = dir.join(format!("{name}.jsonl"));
+                    let now = crate::kept::stamp(&path);
+                    let posts = (now.is_none() || now != stamp).then(|| self::posts(&path));
+                    (name, now, posts)
+                })
+                .collect();
+            Read {
+                listed,
+                known,
+                sent,
+                posts,
+            }
+        }
+    }
+
+    /// What [`View::reader`] read, taken in.
+    pub fn read_came(&mut self, read: Read) {
+        let Read {
+            listed,
+            known,
+            sent,
+            posts: read_posts,
+        } = read;
+        self.known = known;
+        self.unread = None;
+        match listed {
             Ok(listed) => {
                 self.threads = listed["threads"].as_array().cloned().unwrap_or_default();
                 self.invites = listed["invites"].clone();
@@ -3244,21 +3258,20 @@ impl View {
             .collect();
         self.boards = crate::board_view::boards(&self.items, &plain, &self.project);
         self.settle();
-        for page in &mut self.pages {
-            let Page::Thread {
-                name, posts, stamp, ..
-            } = page
-            else {
+        for (read, now, read_posts) in read_posts {
+            let Some(read_posts) = read_posts else {
                 continue;
             };
-            // Read again only once it changed.
-            let path = self.dir.join(format!("{name}.jsonl"));
-            let now = crate::kept::stamp(&path);
-            if now.is_some() && now == *stamp {
-                continue;
+            for page in &mut self.pages {
+                if let Page::Thread {
+                    name, posts, stamp, ..
+                } = page
+                    && *name == read
+                {
+                    *stamp = now;
+                    *posts = read_posts.clone();
+                }
             }
-            *stamp = now;
-            *posts = self::posts(&path);
         }
     }
 
@@ -3960,6 +3973,24 @@ impl View {
     }
 
     fn list_card(&self, width: usize) -> Card {
+        // Before its first read: whose it is, and the sign under it.
+        if let Some(since) = self.unread {
+            let whose = match self.this {
+                true => self.project.clone(),
+                false => "every project".to_owned(),
+            };
+            return Card {
+                lines: vec![
+                    Line::from(Span::raw(whose).bold()),
+                    Line::default(),
+                    crate::reading::line(since),
+                ],
+                at: 0,
+                starts: Vec::new(),
+                agents: Vec::new(),
+                links: Vec::new(),
+            };
+        }
         let rows = self.rows();
         let now = Self::now();
         let (open, _) = self.boards_split();
@@ -4311,7 +4342,7 @@ impl View {
         let posts = match posts {
             Ok(posts) => posts,
             Err(error) => {
-                card.lines = vec![Line::from(format!("✗ could not read {name}: {error}")).dim()];
+                card.lines = vec![crate::reading::failed(name, error)];
                 return card;
             }
         };
@@ -4337,8 +4368,6 @@ impl View {
             }
             out.extend(rows);
         }
-        // Which `fail` took its work back, in one pass over the posts.
-        let cancels = crate::board::cancels(posts);
         for (at, post) in posts.iter().enumerate() {
             out.push(Line::default());
             let by = post["by"].as_str().unwrap_or_default();
@@ -4346,9 +4375,7 @@ impl View {
             // What an agent did to the work: who, what, when, one muted
             // row; a closing one, or a pause saying why, has its text
             // under it, as any post.
-            if let Some(did) =
-                crate::board_view::action_words(post, at == 0, cancels[at], &self.project)
-            {
+            if let Some(did) = crate::board_view::action_words(post, at == 0, &self.project) {
                 out.push(Line::from(format!("{by} · {did} · {when}")).dim());
                 let closes = matches!(post["do"].as_str(), Some("done" | "fail" | "pause"));
                 let text = post["text"].as_str().unwrap_or_default();
@@ -5312,15 +5339,17 @@ mod tests {
         let cursor = source_dir(&store);
         assert!(cursor.join(WAITING).exists());
         assert!(look(&home, &cursor).is_empty());
-        // It looked: unpoked, the news is on within a moment.
-        let to = cursor.join(TO);
-        for _ in 0..40 {
-            if to.exists() {
-                break;
-            }
+        // It looked: unpoked, the news is on at the waiter's next look. A
+        // move adds the news to TO before it removes WAITING, so the move
+        // is whole once WAITING is gone, not once TO is there.
+        let started = std::time::Instant::now();
+        while cursor.join(WAITING).exists() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the news still waits"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(!cursor.join(WAITING).exists());
         let lines = look(&home, &cursor);
         assert!(
             lines.len() == 1 && lines[0].contains("store/1/asked"),
@@ -5465,34 +5494,6 @@ mod tests {
             [json!({"id": "t/1", "topic": "t", "from": "b.y", "text": "reply in t, \"T\": y"})]
         );
         assert!(!dir.join(".woken").exists());
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn the_boards_first_rounds_file_goes_once_on_upgrade() {
-        let home = home("boards_gone");
-        std::fs::create_dir_all(dir(&home)).unwrap();
-        std::fs::write(dir(&home).join(".boards"), r#"{"a/errors": "plan"}"#).unwrap();
-        boards_gone(&home);
-        assert!(!dir(&home).join(".boards").exists());
-        let record = home.join(".agent/sonny/migrated");
-        assert_eq!(crate::upgrade::lines(&record), [BOARDS_GONE]);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn the_wake_marks_go_once_on_upgrade() {
-        let home = home("woken_gone");
-        std::fs::create_dir_all(dir(&home)).unwrap();
-        std::fs::write(dir(&home).join(".woken"), "{}").unwrap();
-        woken_gone(&home);
-        assert!(!dir(&home).join(".woken").exists());
-        let record = home.join(".agent/sonny/migrated");
-        assert_eq!(crate::upgrade::lines(&record), [WOKEN_GONE]);
-        // Done once: a file made since stays.
-        std::fs::write(dir(&home).join(".woken"), "{}").unwrap();
-        woken_gone(&home);
-        assert!(dir(&home).join(".woken").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -6181,7 +6182,17 @@ mod tests {
         let edge = format!("needle {}", "x".repeat(SNIPPET_CHARS - 4));
         let post = json!({"post": {"name": "edge", "title": "E", "text": edge}});
         caught_up(home, "a.x", None, None, &post).unwrap();
-        search(&dir(home), "needle", None, "d.w", "d.w", 0, LIST_BYTES).unwrap();
+        search(
+            &dir(home),
+            "needle",
+            None,
+            None,
+            "d.w",
+            "d.w",
+            0,
+            LIST_BYTES,
+        )
+        .unwrap();
         let listed = caught_up(home, "e.v", None, None, &json!({})).unwrap();
         assert_eq!(listed["threads"][0]["reads"], 0);
         std::fs::remove_file(dir(home).join("edge.jsonl")).unwrap();
@@ -6190,12 +6201,22 @@ mod tests {
             let post = json!({"post": {"name": format!("t{n}"), "title": "T", "text": long}});
             caught_up(home, "a.x", None, None, &post).unwrap();
         }
-        let found = search(&dir(home), "needle", None, "d.w", "d.w", 0, 1).unwrap();
+        let found = search(&dir(home), "needle", None, None, "d.w", "d.w", 0, 1).unwrap();
         assert_eq!(found["next"], 1);
         let text = found["threads"][0]["matches"][0]["text"].as_str().unwrap();
         assert_eq!(text.chars().count(), SNIPPET_CHARS + 1);
         assert!(text.ends_with('…'));
-        let rest = search(&dir(home), "needle", None, "d.w", "d.w", 1, LIST_BYTES).unwrap();
+        let rest = search(
+            &dir(home),
+            "needle",
+            None,
+            None,
+            "d.w",
+            "d.w",
+            1,
+            LIST_BYTES,
+        )
+        .unwrap();
         assert_eq!(rest["threads"].as_array().unwrap().len(), 2);
         assert!(rest.get("next").is_none());
         // One thread's matches past a page: how many more, and where to
@@ -6207,6 +6228,7 @@ mod tests {
         let many = search(
             &dir(home),
             "needle",
+            None,
             None,
             "d.w",
             "d.w",
@@ -6656,89 +6678,6 @@ mod tests {
         assert!(call(json!({"filter": {"project": "shop"}})).is_err());
         assert!(call(json!({"read": "slow-builds", "filter": {"project": ["shop"]}})).is_err());
         assert!(call(json!({"search": ""})).is_err());
-        let _ = std::fs::remove_dir_all(home);
-    }
-
-    #[test]
-    fn old_posts_name_their_authors_projects_once() {
-        let home = &home("backfill");
-        let dir = dir(home);
-        std::fs::create_dir_all(&dir).unwrap();
-        let line = |post: Value| format!("{post}\n");
-        // Posts as an older Sonny wrote them: no project.
-        let old = [
-            json!({"by": "shop.web.fix", "by_id": 7, "at": 1, "text": "a", "title": "T"}),
-            // Gone, but a lead of a dotted project is there.
-            json!({"by": "shop.web.gone", "at": 2, "text": "b"}),
-            // Gone, with no lead of its name's starts.
-            json!({"by": "lone.helper", "at": 3, "text": "c"}),
-            // Its name taken since by another agent: by its name's start.
-            json!({"by": "calc.helper", "by_id": 1, "at": 4, "text": "d"}),
-            // Gone, its project's only lead a named one.
-            json!({"by": "mail.eu.gone", "at": 5, "text": "g"}),
-            // Named already.
-            json!({"by": "calc.lead", "at": 5, "text": "e", "project": "calc"}),
-        ];
-        std::fs::write(
-            dir.join("t.jsonl"),
-            old.iter().cloned().map(line).collect::<String>(),
-        )
-        .unwrap();
-        // A lead's task made by a task: its project is its lead's.
-        let records: HashMap<String, Value> = [
-            json!({"name": "shop.web.lead", "bot_id": 1}),
-            json!({"name": "shop.web.fix", "bot_id": 7, "created_by": "shop.web.mid", "created_by_id": 5}),
-            json!({"name": "shop.web.mid", "bot_id": 5, "created_by": "shop.web.lead", "created_by_id": 1}),
-            json!({"name": "calc.helper", "bot_id": 2}),
-            json!({"name": "mail.eu.lead.billing", "bot_id": 3}),
-        ]
-        .into_iter()
-        .map(|record| (record["name"].as_str().unwrap().to_owned(), record))
-        .collect();
-        // An hour old: the thread keeps its time, which a search orders by.
-        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        (std::fs::File::options()
-            .write(true)
-            .open(dir.join("t.jsonl"))
-            .unwrap())
-        .set_modified(then)
-        .unwrap();
-        assert!(projects(home, &records));
-        let modified = std::fs::metadata(dir.join("t.jsonl"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert_eq!(modified, then);
-        let posts = posts(&dir.join("t.jsonl")).unwrap();
-        let named: Vec<_> = posts.iter().map(|post| post["project"].clone()).collect();
-        assert_eq!(
-            named,
-            [
-                json!("shop.web"),
-                json!("shop.web"),
-                json!("lone"),
-                json!("calc"),
-                json!("mail.eu"),
-                json!("calc")
-            ]
-        );
-        // All else as it was.
-        for (post, was) in posts.iter().zip(&old) {
-            let mut post = post.clone();
-            if was["project"].is_null() {
-                post.as_object_mut().unwrap().remove("project");
-            }
-            assert_eq!(&post, was);
-        }
-        // Once: a post written as an old Sonny would after it stays so.
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(dir.join("t.jsonl"))
-            .unwrap();
-        file.write_all(line(json!({"by": "x.y", "at": 6, "text": "f"})).as_bytes())
-            .unwrap();
-        assert!(projects(home, &records));
-        assert!(super::posts(&dir.join("t.jsonl")).unwrap()[6]["project"].is_null());
         let _ = std::fs::remove_dir_all(home);
     }
 

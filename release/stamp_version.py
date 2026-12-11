@@ -1,7 +1,8 @@
 """Write a release's version into the workspace's manifests and Cargo.lock,
 in the build tree only. Main always says 0.0.0, as Codex's does; the
 release workflow stamps the tag's version before it tests and builds, so
-`agent --version` and `sonny --version` name the release, and a build from
+`agent --version`, `sonny --version` and `sonny-voice --version` name the
+release, and a build from
 main never passes for one."""
 
 import argparse
@@ -20,6 +21,7 @@ PACKAGES = {
     "Cargo.toml": "agent-runtime",
     "client/Cargo.toml": "agent-client",
     "sonny/Cargo.toml": "sonny",
+    "voice/Cargo.toml": "sonny-voice",
 }
 
 

@@ -22,7 +22,7 @@
 //! durability = "normal"         # commits sync at checkpoints, faster on a busy disk; a machine crash can lose the last ones; "full", the default, syncs each
 //! restarts = 3                  # times in a row the daemon may stop unplanned under a turn, nothing recorded between, before it ends that turn rather than going on; 5 by default, 0 no end
 //!
-//! [fallbacks]                   # the model a declined request goes to, for every agent that names none; restart the daemon to apply
+//! [fallbacks]                   # the model a declined request goes to, for every agent that names none; each agent's next turn takes a change where the providers come from this file
 //! "anthropic/claude-opus-5-5" = "anthropic/claude-opus-4-8"  # by PROVIDER/MODEL, * and ? wildcards; the most specific pattern wins
 //!
 //! [context_windows]             # tokens a model's context holds, over its provider's listing; each agent's next turn takes a change
@@ -37,6 +37,7 @@
 //! [reviewer]
 //! model = "openai/gpt-6-luna"   # the model that reviews calls in auto, `sonny reviewer`
 //! effort = "low"                # the reviewer's effort
+//! speed = "fast"                # the reviewer's speed where its model serves it; standard by default
 //! timeout_ms = 90000            # how long a round waits for its verdict, every attempt included; 0 for as long as it takes
 //!
 //! [shell_environment_policy]    # what tool shells leave out, as in Codex
@@ -45,6 +46,7 @@
 //!
 //! [sonny]
 //! lead_effort = "medium"        # a new lead's effort
+//! lead_speed = "fast"           # a new lead's speed where its model serves it
 //! task_effort = "high"          # each new task's
 //! task_speed = "fast"          # each new task's speed where its model serves it; else its starter's on the same model
 //! lead_profile = "my-lead"      # the role a new lead starts in, not lead
@@ -58,6 +60,7 @@
 //! margin_notes = 8              # the most notes a margin holds, 6 by default; past it a new one is refused
 //! margin_note_lines = 20         # the most rows a note draws, at the margin's own width, 40 by default; past it the note is refused
 //! agent_opens = "beside"        # a click on an agent's name: "tab", the default, or "beside"
+//! opens = "work.lead"           # what a bare `sonny` opens: "folder", the default, the lead of the folder it runs in; or an agent by its whole name, from any folder
 //! suggest = false               # no guess at the next message, on by default
 //! suggest_ideas = false         # a guess never offers an idea or a tip in its place, on by default
 //! commons = false               # agents go without the commons, on by default
@@ -76,7 +79,7 @@
 //! sky_haiku_margin = 50         # how much busier, in percent, a challenger must be to take the title
 //! sky_haiku_hold = 10           # minutes the title is held before it can pass
 //! tool_processes = 8            # processes Sonny runs for agents' tool calls at once in all; 0, the default, four times the CPUs
-//! lookout_waiting = 4096        # events from sources that wait for one agent, 1024 by default; past it newer ones are not kept, and its next note says so; 0 no limit
+//! lookout_waiting = 4096        # events from sources that wait for each follow of one agent, 1024 by default; past it that follow's newer ones are not kept, and its next note says so; 0 no limit
 //! lookout_trailer = "Reply only when it is urgent."  # what ends every lookout note, under a [lookout] header; by default when to reply; "" none
 //! default_permissions = "strict"   # the /permissions row a new lead starts in, auto by default
 //! browser_confirm = ["eval"]    # agent-browser actions the agent's gate approves; eval, download, upload and state by default
@@ -101,6 +104,7 @@
 //! url = "https://abc123.execute-api.us-east-1.amazonaws.com/mcp"
 //! sigv4 = "execute-api"         # the service it signs for
 //! region = "us-east-1"          # the region it signs for
+//! profile = "ledger-account"    # the AWS profile whose keys sign, and no other's; the chain's by default
 //! [sonny.links.devbox]          # devbox's agents use this machine's browser, MCP servers and opens while it is connected
 //! host = "me@devbox"            # what ssh dials
 //! machine = "laptop"            # what the agents there call this machine, its hostname by default
@@ -115,6 +119,14 @@
 //! concurrency = 8               # workers one run has going at once; 0, the default, the CPUs less two, at most 16
 //! max_agents = 1000             # workers one run starts in all, 1000 by default
 //! max_runs = 8                  # runs going at once, 8 by default
+//! [sonny.voice]                 # /voice: a voice model in front of the window's agent
+//! model = "bedrock/amazon.nova-2-5-sonic" # PROVIDER/MODEL: Nova Sonic on Bedrock Runtime, or "openai/gpt-live-1.1"
+//! region = "us-east-1"          # where Nova Sonic runs; unset, the AWS chain's region
+//! voice = "matthew"             # the voice it speaks in; unset, the model's own (matthew, marin)
+//! silence = "medium"            # how long a silence ends what you say to Nova Sonic: short, medium or long (1.5, 1.75, 2 s)
+//! profile = "voice"             # the profile the voice model is told, ~/.agents/voice/NAME.md, a folder's .agents/voice/NAME.md first; unset, the model's own (voice, gpt-live)
+//! microphone = "USB Mic"        # the mic it hears through, by the name the system gives it; unset, the system's own
+//! speaker = "AirPods"           # the speaker it speaks through, by name; unset, the system's own
 //! [sonny.sources.slack]         # what Sonny's lookout runs for news
 //! command = "~/bin/slack-poll"  # run with sh -c; each line it prints is one event
 //! every = "1m"                  # how long after it exits it runs again
@@ -234,24 +246,47 @@ pub struct Price {
 }
 
 /// A price sheet's entry: what a million tokens cost at standard speed,
-/// and at each faster tier that has a price of its own.
+/// and at each faster tier that has a price of its own; and, where the
+/// provider prices a request whose input is past a threshold higher as a
+/// whole, what they cost then.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prices {
+    pub standard: Price,
+    pub fast: Option<Price>,
+    pub ultrafast: Option<Price>,
+    pub long: Option<Long>,
+}
+
+/// What a million tokens cost in a request whose input is past `above`
+/// tokens, at standard speed and at each faster tier that has a long price
+/// of its own, as the daemon files those calls under the `long` tier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Long {
+    pub above: u64,
     pub standard: Price,
     pub fast: Option<Price>,
     pub ultrafast: Option<Price>,
 }
 
 impl Prices {
-    /// The price at `speed`, as the daemon names it: the tier's own, else
-    /// standard's.
-    pub fn at(&self, speed: &str) -> Price {
-        match speed {
-            "fast" => self.fast,
-            "ultrafast" => self.ultrafast,
+    /// The price at `speed` and `tier`, as the daemon names them: the
+    /// speed's own, else standard's; at the `long` tier, the speed's long
+    /// price, else its own. A speed with no price of its own is priced as
+    /// standard, at its tier.
+    pub fn at(&self, speed: &str, tier: &str) -> Price {
+        let own = |fast: Option<Price>, ultrafast: Option<Price>| match speed {
+            "fast" => fast,
+            "ultrafast" => ultrafast,
             _ => None,
+        };
+        let speed_own = own(self.fast, self.ultrafast);
+        match (tier, &self.long) {
+            ("long", Some(long)) => match speed_own {
+                None => long.standard,
+                Some(price) => own(long.fast, long.ultrafast).unwrap_or(price),
+            },
+            _ => speed_own.unwrap_or(self.standard),
         }
-        .unwrap_or(self.standard)
     }
 }
 
@@ -473,16 +508,22 @@ pub fn formula(key: &str, text: &str, cpus: f64, memory: f64) -> Result<f64, Str
 /// Each `[daemon]` limit as the `agent serve` flag and value it starts a
 /// daemon with, worked out for this machine, the defaults included.
 /// `[speeds]` and `[context_windows]` as the bot settings that carry
-/// them, `speeds` and `context_windows`, each `null` when the file sets
-/// none: a client gives them to each agent it makes and sends them again
-/// as they change, and each turn reads them as it starts, so an edit needs
-/// no daemon restart.
-pub fn model_tables(config: &Config) -> [(&'static str, serde_json::Value); 2] {
+/// them, `speeds` and `context_windows`, and the price sheet's long-context
+/// thresholds ([`long_context`]) as `long_context`, each `null` when the
+/// file sets none: a client gives them to each agent it makes and sends
+/// them again as they change, and each turn reads them as it starts, so an
+/// edit needs no daemon restart. With no sheet read (`prices` none, as one
+/// that does not parse), `long_context` is left out, so an agent keeps
+/// the thresholds it has.
+pub fn model_tables(
+    config: &Config,
+    prices: Option<&[(String, Prices)]>,
+) -> Vec<(&'static str, serde_json::Value)> {
     let table = |set: serde_json::Value, empty: bool| match empty {
         true => serde_json::Value::Null,
         false => set,
     };
-    [
+    let mut tables = vec![
         (
             "speeds",
             table(
@@ -508,7 +549,15 @@ pub fn model_tables(config: &Config) -> [(&'static str, serde_json::Value); 2] {
                 config.context_windows.is_empty(),
             ),
         ),
-    ]
+    ];
+    if let Some(prices) = prices {
+        let thresholds = long_context(prices);
+        tables.push((
+            "long_context",
+            table(serde_json::json!(thresholds), thresholds.is_empty()),
+        ));
+    }
+    tables
 }
 
 /// The `configure` settings that bring a bot whose settings are `had`, as
@@ -516,6 +565,7 @@ pub fn model_tables(config: &Config) -> [(&'static str, serde_json::Value); 2] {
 /// them.
 pub fn model_tables_changed(
     config: &Config,
+    prices: Option<&[(String, Prices)]>,
     had: &serde_json::Value,
 ) -> serde_json::Map<String, serde_json::Value> {
     // `inspect` gives an unset table as `{}`.
@@ -524,7 +574,7 @@ pub fn model_tables_changed(
         Some(table) => table,
         None => &serde_json::Value::Null,
     };
-    (model_tables(config).into_iter())
+    (model_tables(config, prices).into_iter())
         .filter(|(key, value)| had(key) != value)
         .map(|(key, value)| (key.to_owned(), value))
         .collect()
@@ -642,6 +692,8 @@ pub struct ReviewerModel {
     /// `provider/model`; unset, the reviewed bot's own model.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// `standard`, `fast` or `ultrafast`; unset, standard.
+    pub speed: Option<String>,
     /// How long a round may wait for its verdict; unset, 90 s; 0, as long
     /// as it takes.
     pub timeout_ms: Option<u64>,
@@ -651,6 +703,8 @@ pub struct ReviewerModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sonny {
     pub lead_effort: Option<String>,
+    /// `standard`, `fast` or `ultrafast`: a new lead's speed.
+    pub lead_speed: Option<String>,
     pub task_effort: Option<String>,
     /// `standard`, `fast` or `ultrafast`: each new task's speed, in place
     /// of its starter's.
@@ -688,6 +742,9 @@ pub struct Sonny {
     /// Where a click on an agent's name takes the person; a right click
     /// takes them to the other.
     pub agent_opens: AgentOpens,
+    /// What a bare `sonny` opens: its folder's lead, or one agent from any
+    /// folder. `sonny .` and `sonny DIR` open a folder's lead either way.
+    pub opens: Opens,
     /// Whether a copy of the agent guesses the person's next message after
     /// a turn they started, shown in the empty composer for Tab to take.
     pub suggest: bool,
@@ -698,6 +755,11 @@ pub struct Sonny {
     /// Whether the daemon starts when the machine does, for a box whose
     /// agents keep working after a restart. Sonny keeps the job.
     pub start_at_boot: bool,
+    /// Whether Sonny checks for a new release at a window's start and
+    /// every 30 minutes, downloads it beside the running one and opens the
+    /// next window on it, as Claude Code updates itself; on by default.
+    /// Off, `sonny upgrade` still updates.
+    pub auto_update: bool,
     /// Whether agents have the commons: its tool, skill and the roles'
     /// lines about it.
     pub commons: bool,
@@ -763,9 +825,9 @@ pub struct Sonny {
     /// The processes Sonny runs for agents at once in all, for tool calls
     /// the tool host answers. 0 for four times the CPUs.
     pub tool_processes: u64,
-    /// How many events from sources wait for one agent at most: past it,
-    /// newer ones are not kept, and its next note says how many, from
-    /// where and when. 0 for no limit.
+    /// How many events from sources wait for each follow of one agent at
+    /// most: past it, that follow's newer ones are not kept, and its next
+    /// note says how many, from where and when. 0 for no limit.
     pub lookout_waiting: u64,
     /// What ends every note the lookout sends, under a `[lookout]` header:
     /// by default when to reply to it ([`LOOKOUT_TRAILER`]); empty for none.
@@ -783,6 +845,8 @@ pub struct Sonny {
     pub links: BTreeMap<String, Link>,
     /// The `workflow` tool, `[sonny.workflows]`.
     pub workflows: Workflows,
+    /// `/voice`, `[sonny.voice]`.
+    pub voice: Voice,
     /// Experimental: whether a window that follows other leads opens with
     /// project colors, its replies about one followed project barred in
     /// that project's color; `/colors` toggles it there.
@@ -858,6 +922,119 @@ impl Workflows {
             n => n as usize,
         }
     }
+}
+
+/// `[sonny.voice]`: the voice model `/voice` puts in front of a window's
+/// agent: Nova Sonic on Bedrock Runtime, or OpenAI's GPT-Live.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voice {
+    /// PROVIDER/MODEL, as every model in this file is named.
+    pub model: String,
+    /// Where Nova Sonic runs; unset, the region the AWS chain gives.
+    pub region: Option<String>,
+    /// The voice it speaks in; unset, the model's own ([`Voice::voice`]).
+    pub voice: Option<String>,
+    /// How long a silence ends what the person says to Nova Sonic:
+    /// `short` (1.5 s), `medium` (1.75 s) or `long` (about 2 s), its
+    /// endpointing sensitivity high, medium and low. GPT-Live hears turns
+    /// itself.
+    pub silence: String,
+    /// The profile whose text the voice model is told; unset, the model's
+    /// own ([`Voice::profile`]).
+    pub profile: Option<String>,
+    /// The mic it hears through, by the name the system gives it, on the
+    /// machine that opens the audio; unset, the system's own.
+    pub microphone: Option<String>,
+    /// The speaker it speaks through, as `microphone` names one.
+    pub speaker: Option<String>,
+}
+
+/// The silences `[sonny.voice] silence` takes.
+pub const VOICE_SILENCES: [&str; 3] = ["short", "medium", "long"];
+
+/// The voice models `[sonny.voice] model` names, by provider: Nova Sonic
+/// on Bedrock Runtime and OpenAI's GPT-Live.
+pub const VOICE_PROVIDERS: [&str; 2] = ["bedrock", "openai"];
+
+impl Voice {
+    /// Whether the model is GPT-Live, on OpenAI.
+    pub fn live(&self) -> bool {
+        self.model.starts_with("openai/")
+    }
+
+    /// The voice it speaks in: the one set, else the model's own.
+    pub fn voice(&self) -> &str {
+        match (&self.voice, self.live()) {
+            (Some(voice), _) => voice,
+            (None, true) => "marin",
+            (None, false) => "matthew",
+        }
+    }
+
+    /// The profile it is told: the one set, else the model's own, as its
+    /// tools differ.
+    pub fn profile(&self) -> &str {
+        match (&self.profile, self.live()) {
+            (Some(profile), _) => profile,
+            (None, true) => "gpt-live",
+            (None, false) => "voice",
+        }
+    }
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice {
+            model: "bedrock/amazon.nova-2-5-sonic".into(),
+            region: None,
+            voice: None,
+            silence: "medium".into(),
+            profile: None,
+            microphone: None,
+            speaker: None,
+        }
+    }
+}
+
+/// `/voice`'s settings `[sonny.voice]` gives.
+fn voice(value: &toml::Value) -> Result<Voice, String> {
+    let at = "sonny.voice";
+    let table = value
+        .as_table()
+        .ok_or_else(|| format!("{at} must be a table"))?;
+    let mut voice = Voice::default();
+    for (key, value) in table {
+        let value = string(&format!("{at}.{key}"), value)?;
+        match key.as_str() {
+            "model" => match value.split_once('/') {
+                Some((provider, model))
+                    if VOICE_PROVIDERS.contains(&provider) && !model.is_empty() =>
+                {
+                    voice.model = value
+                }
+                _ => {
+                    return Err(format!(
+                        "{at}.model is PROVIDER/MODEL, {} as the provider, not {value}",
+                        VOICE_PROVIDERS.join(" or ")
+                    ));
+                }
+            },
+            "region" => voice.region = Some(value),
+            "voice" => voice.voice = Some(value),
+            "silence" if VOICE_SILENCES.contains(&value.as_str()) => voice.silence = value,
+            "silence" => {
+                return Err(format!(
+                    "{at}.silence is {}, not {value}",
+                    VOICE_SILENCES.join(", ")
+                ));
+            }
+            "profile" => voice.profile = Some(value),
+            "microphone" => voice.microphone = Some(value),
+            "speaker" => voice.speaker = Some(value),
+            _ => return Err(format!("unknown key {at}.{key}")),
+        }
+    }
+    Ok(voice)
 }
 
 /// The `workflow` tool's settings `[sonny.workflows]` gives.
@@ -1040,6 +1217,7 @@ impl Default for Sonny {
     fn default() -> Self {
         Sonny {
             lead_effort: None,
+            lead_speed: None,
             task_effort: None,
             task_speed: None,
             lead_profile: None,
@@ -1075,15 +1253,18 @@ impl Default for Sonny {
             view: View::default(),
             text_width: TEXT_WIDTH,
             start_at_boot: false,
+            auto_update: true,
             margin_opens: MarginOpens::default(),
             margin_notes: MARGIN_NOTES,
             margin_note_lines: MARGIN_NOTE_LINES,
             agent_opens: AgentOpens::default(),
+            opens: Opens::default(),
             sources: Vec::new(),
             notes: Vec::new(),
             browser_confirm: BROWSER_CONFIRM.map(str::to_owned).to_vec(),
             links: BTreeMap::new(),
             workflows: Workflows::default(),
+            voice: Voice::default(),
             project_colors: false,
             project_color: BTreeMap::new(),
         }
@@ -1168,6 +1349,16 @@ pub enum AgentOpens {
     #[default]
     Tab,
     Beside,
+}
+
+/// What a bare `sonny` opens, as a browser's "on startup" setting picks
+/// its first page: `"folder"`, the default, the lead of the folder it runs
+/// in; or an agent by its whole name, from any folder, making nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Opens {
+    #[default]
+    Folder,
+    Agent(String),
 }
 
 /// Which tasks open in a tab of their own in the lead's multiplexer:
@@ -1273,7 +1464,7 @@ pub struct McpServer {
     pub bearer_token_env_var: Option<String>,
     pub http_headers: BTreeMap<String, String>,
     /// Each request signed with AWS Signature Version 4 for this service and
-    /// region, with keys from the AWS chain.
+    /// region, with keys from the AWS chain or one profile.
     pub sigv4: Option<Sigv4>,
     pub enabled: bool,
     /// Only these of its tools, when set.
@@ -1291,11 +1482,13 @@ pub struct McpServer {
 }
 
 /// What a server behind AWS IAM is signed for: `sigv4` (the service, as
-/// `execute-api` for API Gateway) and `region`.
+/// `execute-api` for API Gateway) and `region`, and `profile`, the AWS
+/// profile whose keys alone sign, when one is named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sigv4 {
     pub service: String,
     pub region: String,
+    pub profile: Option<String>,
 }
 
 impl McpServer {
@@ -1431,7 +1624,7 @@ pub fn named(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-const MCP_KEYS: [&str; 17] = [
+const MCP_KEYS: [&str; 18] = [
     "command",
     "args",
     "env",
@@ -1441,6 +1634,7 @@ const MCP_KEYS: [&str; 17] = [
     "http_headers",
     "sigv4",
     "region",
+    "profile",
     "enabled",
     "enabled_tools",
     "disabled_tools",
@@ -1494,7 +1688,7 @@ fn mcp_server(name: &str, value: &toml::Value) -> Result<McpServer, String> {
         enabled: true,
         ..McpServer::default()
     };
-    let mut sigv4 = (None, None);
+    let (mut sigv4, mut profile) = ((None, None), None);
     for (key, value) in table {
         let key = key.as_str();
         if !MCP_KEYS.contains(&key) {
@@ -1544,6 +1738,7 @@ fn mcp_server(name: &str, value: &toml::Value) -> Result<McpServer, String> {
                     "bearer_token_env_var" => server.bearer_token_env_var = Some(text),
                     "sigv4" => sigv4.0 = Some(text),
                     "region" => sigv4.1 = Some(text),
+                    "profile" => profile = Some(text),
                     _ => server.description = Some(text),
                 }
             }
@@ -1570,10 +1765,21 @@ fn mcp_server(name: &str, value: &toml::Value) -> Result<McpServer, String> {
                     "{at} takes sigv4 or bearer_token_env_var, not both"
                 ));
             }
-            Some(Sigv4 { service, region })
+            if profile
+                .as_deref()
+                .is_some_and(|profile| profile.trim().is_empty())
+            {
+                return Err(format!("{at}.profile names an AWS profile"));
+            }
+            Some(Sigv4 {
+                service,
+                region,
+                profile,
+            })
         }
         (Some(_), None) => return Err(format!("{at}.sigv4 goes with region")),
         (None, Some(_)) => return Err(format!("{at}.region goes with sigv4")),
+        (None, None) if profile.is_some() => return Err(format!("{at}.profile goes with sigv4")),
         (None, None) => None,
     };
     match (&server.command, &server.url) {
@@ -1945,10 +2151,11 @@ fn parse(text: &str) -> Result<Config, String> {
             continue;
         }
         let keys: &[&str] = match name.as_str() {
-            "reviewer" => &["model", "effort", "timeout_ms"],
+            "reviewer" => &["model", "effort", "speed", "timeout_ms"],
             "shell_environment_policy" => &["ignore_default_excludes", "exclude"],
             "sonny" => &[
                 "lead_effort",
+                "lead_speed",
                 "task_effort",
                 "task_speed",
                 "lead_profile",
@@ -1961,9 +2168,11 @@ fn parse(text: &str) -> Result<Config, String> {
                 "margin_notes",
                 "margin_note_lines",
                 "agent_opens",
+                "opens",
                 "suggest",
                 "suggest_ideas",
                 "start_at_boot",
+                "auto_update",
                 "commons",
                 "code_mode",
                 "boards",
@@ -2023,6 +2232,10 @@ fn parse(text: &str) -> Result<Config, String> {
                 config.sonny.workflows = workflows(value)?;
                 continue;
             }
+            if (name.as_str(), key.as_str()) == ("sonny", "voice") {
+                config.sonny.voice = voice(value)?;
+                continue;
+            }
             if (name.as_str(), key.as_str()) == ("sonny", "notes") {
                 config.sonny.notes = notes(value)?;
                 continue;
@@ -2076,6 +2289,7 @@ fn parse(text: &str) -> Result<Config, String> {
                 "code_mode" => Some(&mut config.sonny.code_mode),
                 "commons_pointer" => Some(&mut config.sonny.commons_pointer),
                 "start_at_boot" => Some(&mut config.sonny.start_at_boot),
+                "auto_update" => Some(&mut config.sonny.auto_update),
                 "sky_haikus" => Some(&mut config.sonny.sky_haikus),
                 "project_colors" => Some(&mut config.sonny.project_colors),
                 _ => None,
@@ -2199,13 +2413,19 @@ fn parse(text: &str) -> Result<Config, String> {
                 };
                 continue;
             }
-            if key == "task_speed" {
+            let speed = match (name.as_str(), key.as_str()) {
+                ("reviewer", "speed") => Some(&mut config.reviewer.speed),
+                ("sonny", "lead_speed") => Some(&mut config.sonny.lead_speed),
+                ("sonny", "task_speed") => Some(&mut config.sonny.task_speed),
+                _ => None,
+            };
+            if let Some(speed) = speed {
                 if !SPEEDS.contains(&value.as_str()) {
                     return Err(format!(
-                        "sonny.task_speed is standard, fast or ultrafast, not {value}"
+                        "{name}.{key} is standard, fast or ultrafast, not {value}"
                     ));
                 }
-                config.sonny.task_speed = Some(value);
+                *speed = Some(value);
                 continue;
             }
             if key == "task_tabs" {
@@ -2214,6 +2434,20 @@ fn parse(text: &str) -> Result<Config, String> {
                     "every" => TaskTabs::Every,
                     other => {
                         return Err(format!("sonny.task_tabs is asked or every, not {other}"));
+                    }
+                };
+                continue;
+            }
+            if key == "opens" {
+                config.sonny.opens = match value.as_str() {
+                    "folder" => Opens::Folder,
+                    name if !name.is_empty() && !name.contains(char::is_whitespace) => {
+                        Opens::Agent(name.to_owned())
+                    }
+                    other => {
+                        return Err(format!(
+                            "sonny.opens is folder or an agent's whole name, not {other:?}"
+                        ));
                     }
                 };
                 continue;
@@ -2495,22 +2729,6 @@ fn sources(value: &toml::Value) -> Result<(Vec<Source>, Vec<Source>), String> {
 /// The largest price sheet the reader takes.
 pub const SHEET_LIMIT: u64 = 1024 * 1024;
 
-/// The person's price sheet: the file config's `prices` names, else
-/// `~/.agent/prices.toml`; none when there is no such file. Each key is a
-/// `PROVIDER/MODEL` pattern, `*` and `?` wildcards, and each value what a
-/// million tokens cost on the models it matches:
-///
-/// ```toml
-/// "anthropic/claude-opus-5*" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25, fast = { input = 10, output = 50 } }
-/// "openai/*" = { input = 1.25, cached = 0.125, output = 10 }
-/// ```
-///
-/// `input` and `output` are required; `cached` and `cache_write` are
-/// `input`'s when unset, and `cache_write_1h` is `cache_write`'s. `fast`
-/// and `ultrafast` price the tokens a faster tier served, each the same
-/// shape; a tier with none is priced at standard. The patterns come most
-/// specific first, as `price` looks them up. Nothing is priced unless the
-/// person says.
 /// The folders `[sandbox] unreadable` lists, each from `/` or with `~/` read
 /// as `$HOME`: none that names `~/` when `HOME` is unset, as `prices` does.
 pub fn unreadable(config: &Config) -> Vec<PathBuf> {
@@ -2523,19 +2741,41 @@ pub fn unreadable(config: &Config) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn prices(config: &Config) -> Result<Vec<(String, Prices)>, String> {
-    let file = match &config.prices {
+/// Where the person's price sheet is: the file config's `prices` names,
+/// else `~/.agent/prices.toml`; none when neither can be named.
+pub fn prices_path(config: &Config) -> Option<PathBuf> {
+    match &config.prices {
         Some(file) => match file.strip_prefix("~/") {
-            Some(rest) => match std::env::var_os("HOME") {
-                Some(home) => PathBuf::from(home).join(rest),
-                None => return Ok(Vec::new()),
-            },
-            None => PathBuf::from(file),
+            Some(rest) => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)),
+            None => Some(PathBuf::from(file)),
         },
-        None => match home() {
-            Some(home) => home.join("prices.toml"),
-            None => return Ok(Vec::new()),
-        },
+        None => home().map(|home| home.join("prices.toml")),
+    }
+}
+
+/// The person's price sheet: the file config's `prices` names, else
+/// `~/.agent/prices.toml`; none when there is no such file. Each key is a
+/// `PROVIDER/MODEL` pattern, `*` and `?` wildcards, and each value what a
+/// million tokens cost on the models it matches:
+///
+/// ```toml
+/// "anthropic/claude-opus-5*" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25, fast = { input = 10, output = 50 } }
+/// "openai/gpt-6.1-sol" = { input = 2, cached = 0.2, output = 10, long = { above = 272000, input = 4, cached = 0.4, output = 15 }, ultrafast = { input = 12, cached = 1.2, output = 60, long = { input = 24, cached = 2.4, output = 90 } } }
+/// ```
+///
+/// `input` and `output` are required; `cached` and `cache_write` are
+/// `input`'s when unset, and `cache_write_1h` is `cache_write`'s. `fast`
+/// and `ultrafast` price the tokens a faster tier served, each the same
+/// shape; a tier with none is priced at standard. `long` prices a request
+/// whose input, cache reads and writes included, is past `above` tokens,
+/// as a whole, the same shape with `above`: GPT-5.4 and later past
+/// 272,000, Claude Haiku 5.5 past 100,000. A faster tier's own `long` takes
+/// the model's `above`; a faster tier with none prices such a request at
+/// its own rates. The patterns come most specific first, as `price` looks
+/// them up. Nothing is priced unless the person says.
+pub fn prices(config: &Config) -> Result<Vec<(String, Prices)>, String> {
+    let Some(file) = prices_path(config) else {
+        return Ok(Vec::new());
     };
     let text = match std::fs::File::open(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2586,25 +2826,56 @@ pub fn ranked<T>(mut set: Vec<(String, T)>) -> Vec<(String, T)> {
     set
 }
 
-/// The price for `path`, `PROVIDER/MODEL`, at `speed`, in `prices` as
-/// `prices` reads them: the first, most specific, pattern that matches it.
-pub fn price(prices: &[(String, Prices)], path: &str, speed: &str) -> Option<Price> {
+/// The price for `path`, `PROVIDER/MODEL`, at `speed` and `tier`, in
+/// `prices` as `prices` reads them: the first, most specific, pattern that
+/// matches it.
+pub fn price(prices: &[(String, Prices)], path: &str, speed: &str, tier: &str) -> Option<Price> {
     (prices.iter())
         .find(|(pattern, _)| matches(pattern, path))
-        .map(|(_, prices)| prices.at(speed))
+        .map(|(_, prices)| prices.at(speed, tier))
+}
+
+/// Each pattern's `long.above`, as the bot setting `long_context` takes
+/// them: the daemon files a call past its model's under the `long` tier.
+pub fn long_context(prices: &[(String, Prices)]) -> BTreeMap<String, u64> {
+    (prices.iter())
+        .filter_map(|(pattern, prices)| Some((pattern.clone(), prices.long?.above)))
+        .collect()
 }
 
 /// A price sheet's entry: its standard price, with any of `fast` and
-/// `ultrafast`, each a price of the same shape.
+/// `ultrafast`, each a price of the same shape, and `long` with its
+/// `above`, each faster tier with a `long` of its own.
 fn prices_of(pattern: &str, value: &toml::Value) -> Result<Prices, String> {
     let mut fields = value.as_table().cloned().unwrap_or_default();
-    let mut tier = |name: &str| {
-        fields
-            .remove(name)
-            .map(|price| price_of(&format!("{pattern}.{name}"), &price))
-            .transpose()
+    let long = (fields.remove("long"))
+        .map(|long| long_of(&format!("{pattern}.long"), &long))
+        .transpose()?;
+    let mut tier = |name: &str| -> Result<(Option<Price>, Option<Price>), String> {
+        let Some(price) = fields.remove(name) else {
+            return Ok((None, None));
+        };
+        let key = format!("{pattern}.{name}");
+        let mut price = price;
+        let own_long = match price.as_table_mut().and_then(|table| table.remove("long")) {
+            None => None,
+            Some(_) if long.is_none() => {
+                return Err(format!(
+                    "{key:?}.long needs {pattern:?}.long, which says above how many input tokens"
+                ));
+            }
+            Some(own) => match own.as_table().is_some_and(|own| own.contains_key("above")) {
+                true => {
+                    return Err(format!(
+                        "{key:?}.long takes {pattern:?}.long's above: give above there alone"
+                    ));
+                }
+                false => Some(price_of(&format!("{key}.long"), &own)?),
+            },
+        };
+        Ok((Some(price_of(&key, &price)?), own_long))
     };
-    let (fast, ultrafast) = (tier("fast")?, tier("ultrafast")?);
+    let ((fast, fast_long), (ultrafast, ultrafast_long)) = (tier("fast")?, tier("ultrafast")?);
     let standard = match value.is_table() {
         true => price_of(pattern, &toml::Value::Table(fields))?,
         false => price_of(pattern, value)?,
@@ -2613,7 +2884,28 @@ fn prices_of(pattern: &str, value: &toml::Value) -> Result<Prices, String> {
         standard,
         fast,
         ultrafast,
+        long: long.map(|(above, standard)| Long {
+            above,
+            standard,
+            fast: fast_long,
+            ultrafast: ultrafast_long,
+        }),
     })
+}
+
+/// A `long` price: `above`, a whole number of input tokens of 1 or more,
+/// and a price.
+fn long_of(key: &str, value: &toml::Value) -> Result<(u64, Price), String> {
+    let mut fields = value.as_table().cloned().unwrap_or_default();
+    let above = match fields.remove("above") {
+        Some(toml::Value::Integer(n)) if n >= 1 => n as u64,
+        _ => {
+            return Err(format!(
+                "{key:?} is {{ above = 272000, input = 4, output = 15 }}: above is the input tokens past which a request is priced so, a whole number of 1 or more"
+            ));
+        }
+    };
+    Ok((above, price_of(key, &toml::Value::Table(fields))?))
 }
 
 /// A price: input and output, and any of cached, cache_write and
@@ -2622,7 +2914,7 @@ fn prices_of(pattern: &str, value: &toml::Value) -> Result<Prices, String> {
 fn price_of(pattern: &str, value: &toml::Value) -> Result<Price, String> {
     let shape = || {
         format!(
-            "{pattern:?} is {{ input = 5, output = 25 }} with any of cached, cache_write and cache_write_1h, each per million tokens, and fast or ultrafast priced the same way"
+            "{pattern:?} is {{ input = 5, output = 25 }} with any of cached, cache_write and cache_write_1h, each per million tokens, and fast, ultrafast or long priced the same way"
         )
     };
     let fields = value.as_table().ok_or_else(shape)?;
@@ -2949,6 +3241,54 @@ mod tests {
     }
 
     #[test]
+    fn voice_is_nova_sonic_in_matthew_s_voice_unless_the_config_says() {
+        let config = parse("").unwrap();
+        assert_eq!(config.sonny.voice, Voice::default());
+        assert_eq!(config.sonny.voice.region, None);
+        let config = parse(
+            "[sonny.voice]\nmodel = \"bedrock/amazon.nova-sonic-v1:0\"\nregion = \"eu-north-1\"\nvoice = \"tiffany\"\nsilence = \"short\"\nprofile = \"terse\"\n",
+        )
+        .unwrap();
+        let voice = &config.sonny.voice;
+        assert_eq!(
+            (voice.model.as_str(), voice.region.as_deref(), voice.voice()),
+            (
+                "bedrock/amazon.nova-sonic-v1:0",
+                Some("eu-north-1"),
+                "tiffany"
+            )
+        );
+        assert_eq!(
+            (voice.silence.as_str(), voice.profile()),
+            ("short", "terse")
+        );
+        // Unset, the voice and the profile are the model's own.
+        let sonic = Voice::default();
+        assert_eq!((sonic.voice(), sonic.profile()), ("matthew", "voice"));
+        let config = parse("[sonny.voice]\nmodel = \"openai/gpt-live-1.1\"\n").unwrap();
+        let live = &config.sonny.voice;
+        assert!(live.live());
+        assert_eq!((live.voice(), live.profile()), ("marin", "gpt-live"));
+        for model in ["amazon.nova-2-5-sonic", "azure/gpt-live-1", "openai/"] {
+            let file = format!("[sonny.voice]\nmodel = \"{model}\"\n");
+            assert!(parse(&file).is_err(), "{model}");
+        }
+        assert!(parse("[sonny.voice]\nsilence = \"fast\"\n").is_err());
+        assert!(parse("[sonny.voice]\nturn = \"medium\"\n").is_err());
+        assert!(parse("[sonny.voice]\nregion = \"\"\n").is_err());
+        assert!(parse("[sonny.voice]\nmute = true\n").is_err());
+        let config =
+            parse("[sonny.voice]\nmicrophone = \"USB Mic\"\nspeaker = \"Desk Speakers\"\n")
+                .unwrap();
+        let voice = &config.sonny.voice;
+        assert_eq!(
+            (voice.microphone.as_deref(), voice.speaker.as_deref()),
+            (Some("USB Mic"), Some("Desk Speakers"))
+        );
+        assert!(parse("[sonny.voice]\nmicrophone = \"\"\n").is_err());
+    }
+
+    #[test]
     fn workflows_are_on_with_claude_code_s_bounds_unless_the_config_says() {
         let config = parse("").unwrap();
         assert_eq!(config.sonny.workflows, Workflows::default());
@@ -3111,6 +3451,28 @@ mod tests {
         assert_eq!(config.reviewer.timeout_ms, None);
         let timed = parse("[reviewer]\ntimeout_ms = 0\n").unwrap();
         assert_eq!(timed.reviewer.timeout_ms, Some(0));
+        // A speed wherever an effort goes, one of the tiers.
+        let fast = parse(
+            "[reviewer]\nspeed = \"fast\"\n\n[sonny]\nlead_speed = \"ultrafast\"\ntask_speed = \"standard\"\n",
+        )
+        .unwrap();
+        assert_eq!(fast.reviewer.speed.as_deref(), Some("fast"));
+        assert_eq!(fast.sonny.lead_speed.as_deref(), Some("ultrafast"));
+        assert_eq!(fast.sonny.task_speed.as_deref(), Some("standard"));
+        assert_eq!(
+            (config.reviewer.speed, config.sonny.lead_speed),
+            (None, None)
+        );
+        for refused in [
+            "[reviewer]\nspeed = \"warp\"",
+            "[sonny]\nlead_speed = \"warp\"",
+        ] {
+            let error = parse(refused).unwrap_err();
+            assert!(
+                error.contains("is standard, fast or ultrafast, not warp"),
+                "{error}"
+            );
+        }
         assert_eq!(config.sonny.lead_effort.as_deref(), Some("medium"));
         assert_eq!(config.sonny.task_effort.as_deref(), Some("high"));
         assert_eq!(config.sonny.lead_profile, None);
@@ -3261,6 +3623,13 @@ mod tests {
         let beside = parse("[sonny]\nagent_opens = \"beside\"").unwrap();
         assert_eq!(beside.sonny.agent_opens, AgentOpens::Beside);
         assert!(parse("[sonny]\nagent_opens = \"window\"").is_err());
+        assert_eq!(config.sonny.opens, Opens::Folder);
+        let agent = parse("[sonny]\nopens = \"work.lead\"").unwrap();
+        assert_eq!(agent.sonny.opens, Opens::Agent("work.lead".into()));
+        let folder = parse("[sonny]\nopens = \"folder\"").unwrap();
+        assert_eq!(folder.sonny.opens, Opens::Folder);
+        assert!(parse("[sonny]\nopens = \"\"").is_err());
+        assert!(parse("[sonny]\nopens = \"work lead\"").is_err());
         assert_eq!(config.sonny.task_tabs, TaskTabs::Asked);
         let every = parse("[sonny]\ntask_tabs = \"every\"").unwrap();
         assert_eq!(every.sonny.task_tabs, TaskTabs::Every);
@@ -3322,7 +3691,7 @@ mod tests {
              \"anthropic/claude-opus-5*\" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25 }\n",
         )
         .unwrap();
-        let opus = price(&prices, "anthropic/claude-opus-5-5", "standard").unwrap();
+        let opus = price(&prices, "anthropic/claude-opus-5-5", "standard", "standard").unwrap();
         assert_eq!((opus.input, opus.cached, opus.output), (5.0, 0.5, 25.0));
         // A million fresh, a million read, a million written of which half
         // for an hour, and a million out.
@@ -3331,13 +3700,19 @@ mod tests {
             (cost - (5.0 + 0.5 + 3.125 + 5.0 + 25.0)).abs() < 1e-9,
             "{cost}"
         );
-        let other = price(&prices, "anthropic/claude-haiku-4-5", "standard").unwrap();
+        let other = price(
+            &prices,
+            "anthropic/claude-haiku-4-5",
+            "standard",
+            "standard",
+        )
+        .unwrap();
         assert_eq!(
             (other.cached, other.cache_write, other.cache_write_1h),
             (3.0, 3.0, 3.0),
             "the cache's rates are input's when unset"
         );
-        assert_eq!(price(&prices, "openai/gpt-6", "standard"), None);
+        assert_eq!(price(&prices, "openai/gpt-6", "standard", "standard"), None);
         // A faster tier is priced at its own rates where the sheet gives
         // them, at standard's where it does not.
         let prices = sheet(
@@ -3345,14 +3720,74 @@ mod tests {
         )
         .unwrap();
         let sol = "bedrock/us.openai.gpt-6.1-sol";
-        let ultra = price(&prices, sol, "ultrafast").unwrap();
+        let ultra = price(&prices, sol, "ultrafast", "standard").unwrap();
         assert_eq!(
             (ultra.input, ultra.cached, ultra.output),
             (13.2, 0.66, 66.0)
         );
         assert_eq!(ultra.cache_write, 13.2, "a tier's own input, as standard's");
-        assert_eq!(price(&prices, sol, "fast").unwrap().input, 2.2);
-        assert_eq!(price(&prices, sol, "standard").unwrap().output, 11.0);
+        assert_eq!(price(&prices, sol, "fast", "standard").unwrap().input, 2.2);
+        assert_eq!(
+            price(&prices, sol, "standard", "standard").unwrap().output,
+            11.0
+        );
+        // Past `long.above` input tokens a request is priced at the long
+        // rates as a whole, at each speed its own: Bedrock's GPT-6.1 Sol
+        // in us-east-1 (AWS price list, 2026-12-04).
+        let prices = sheet(
+            "\"bedrock/*gpt-6.1-sol\" = { input = 2.2, cached = 0.11, cache_write = 2.75, output = 11, \
+               long = { above = 272000, input = 4.4, cached = 0.22, cache_write = 5.5, output = 16.5 }, \
+               ultrafast = { input = 13.2, cached = 0.66, cache_write = 16.5, output = 66, \
+                 long = { input = 26.4, cached = 1.32, cache_write = 33, output = 99 } } }\n\
+             \"bedrock/*claude-haiku-5-5*\" = { input = 0.11, cached = 0.011, cache_write = 0.1375, cache_write_1h = 0.22, output = 0.55, \
+               long = { above = 100000, input = 0.55, cached = 0.055, cache_write = 0.6875, cache_write_1h = 1.1, output = 2.75 } }\n\
+             \"bedrock/*\" = { input = 1, output = 1 }\n",
+        )
+        .unwrap();
+        let long = price(&prices, sol, "standard", "long").unwrap();
+        assert_eq!((long.input, long.cached, long.output), (4.4, 0.22, 16.5));
+        let ultra_long = price(&prices, sol, "ultrafast", "long").unwrap();
+        assert_eq!((ultra_long.input, ultra_long.output), (26.4, 99.0));
+        // A speed with no price of its own is standard's, at its tier.
+        assert_eq!(price(&prices, sol, "fast", "long").unwrap().input, 4.4);
+        assert_eq!(
+            price(&prices, sol, "standard", "standard").unwrap().input,
+            2.2
+        );
+        let haiku = "bedrock/global.anthropic.claude-haiku-5-5";
+        let long = price(&prices, haiku, "standard", "long").unwrap();
+        assert_eq!((long.cache_write, long.cache_write_1h), (0.6875, 1.1));
+        // A model with no long price is priced flat, at either tier.
+        let other = "bedrock/us.anthropic.claude-opus-5-5";
+        assert_eq!(
+            price(&prices, other, "standard", "long").unwrap().input,
+            1.0
+        );
+        assert_eq!(
+            long_context(&prices),
+            BTreeMap::from([
+                ("bedrock/*claude-haiku-5-5*".to_owned(), 100_000),
+                ("bedrock/*gpt-6.1-sol".to_owned(), 272_000),
+            ])
+        );
+        // A faster tier's own long price, with the standard long's, takes
+        // its above; one with none prices a long request at its own rates.
+        let prices = sheet(
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2, output = 2 }, fast = { input = 3, output = 3 } }\n",
+        )
+        .unwrap();
+        assert_eq!(price(&prices, "a/b", "fast", "long").unwrap().input, 3.0);
+        for wrong in [
+            "\"a/b\" = { input = 1, output = 1, long = { input = 2, output = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 0, input = 2, output = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 1.5, input = 2, output = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, fast = { input = 2, output = 2, long = { input = 3, output = 3 } } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2, output = 2 }, fast = { input = 2, output = 2, long = { above = 5, input = 3, output = 3 } } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2, output = 2, long = { input = 3, output = 3 } } }\n",
+        ] {
+            assert!(sheet(wrong).is_err(), "{wrong}");
+        }
         for wrong in [
             "\"a/b\" = { input = 1, output = 1, fast = { input = 2 } }\n",
             "\"a/b\" = { input = 1, output = 1, fast = 2 }\n",
@@ -3555,8 +3990,18 @@ mod tests {
             ledger.sonny.mcp_servers["ledger"].sigv4,
             Some(Sigv4 {
                 service: "execute-api".into(),
-                region: "eu-west-1".into()
+                region: "eu-west-1".into(),
+                profile: None,
             })
+        );
+        let account = parse(
+            "[sonny.mcp_servers.ledger]\nurl = \"https://abc.execute-api.eu-west-1.amazonaws.com/mcp\"\nsigv4 = \"execute-api\"\nregion = \"eu-west-1\"\nprofile = \"ledger\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (account.sonny.mcp_servers["ledger"].sigv4.as_ref())
+                .and_then(|sigv4| sigv4.profile.as_deref()),
+            Some("ledger")
         );
         let files = &config.sonny.mcp_servers["files"];
         assert_eq!(files.args, ["-y", "server"]);
@@ -3630,6 +4075,14 @@ mod tests {
             (
                 "[sonny.mcp_servers.x]\nurl = \"https://b\"\nregion = \"us-east-1\"",
                 "sonny.mcp_servers.x.region goes with sigv4",
+            ),
+            (
+                "[sonny.mcp_servers.x]\nurl = \"https://b\"\nprofile = \"work\"",
+                "sonny.mcp_servers.x.profile goes with sigv4",
+            ),
+            (
+                "[sonny.mcp_servers.x]\nurl = \"https://b\"\nsigv4 = \"execute-api\"\nregion = \"us-east-1\"\nprofile = \" \"",
+                "sonny.mcp_servers.x.profile names an AWS profile",
             ),
             (
                 "[sonny.mcp_servers.x]\nurl = \"https://b\"\nsigv4 = \"execute-api\"\nregion = \"US East\"",

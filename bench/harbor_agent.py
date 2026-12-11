@@ -75,7 +75,7 @@ class Agent(BaseInstalledAgent):
                    such as Bedrock; the spec's KEY_ENV is forwarded
       reasoning    `--effort` level
       chatgpt_login  for chatgpt/MODEL: the plan login to copy into the container
-                   (default: $AGENT_CHATGPT_LOGIN, else ~/.agent/chatgpt.json)
+                   (default: $AGENT_CHATGPT_LOGIN, else ~/.agent/keys/chatgpt.json)
       max_output_tokens, context_bytes, compact_at: the new bot's settings
       stall_timeout: the daemon's stall limit, a duration such as 5m
     """
@@ -132,7 +132,7 @@ class Agent(BaseInstalledAgent):
             self._providers.append('chatgpt')
         self._chatgpt = any(self._signs_in(spec) for spec in self._providers)
         self._login = Path(chatgpt_login or os.environ.get('AGENT_CHATGPT_LOGIN')
-                           or Path.home() / '.agent' / 'chatgpt.json')
+                           or Path.home() / '.agent' / 'keys' / 'chatgpt.json')
 
     @staticmethod
     def _signs_in(spec: str) -> bool:
@@ -181,7 +181,7 @@ class Agent(BaseInstalledAgent):
             # Only what a request carries: the refresh and ID tokens stay on
             # the host, where the model's tools cannot read them, and a
             # container's refresh could not spend the host's single-use
-            # refresh token. The daemon redacts the access token from tool output.
+            # refresh token.
             await self.exec_as_root(environment, command=f'mkdir -p -m 755 {REMOTE_LOGIN_DIR}')
             await self._upload_config_text(
                 environment, content=json.dumps(self._chatgpt_login()),
@@ -197,8 +197,7 @@ class Agent(BaseInstalledAgent):
             raise ValueError(f'{self._login} expires before a trial could finish; sign in '
                              'again with `agent login chatgpt` just before the run')
         # The daemon needs a refresh token to read the file; this one is
-        # refused if it is ever tried. The daemon redacts it like any token,
-        # so it is random: a common word would be redacted from tool output.
+        # refused if it is ever tried.
         return {**login, 'refresh_token': f'withheld-{secrets.token_urlsafe(24)}', 'id_token': ''}
 
     def _command(self, instruction: str) -> str:

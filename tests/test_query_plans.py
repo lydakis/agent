@@ -18,9 +18,11 @@ class QueryPlanTests(unittest.TestCase):
             with self.subTest(table=table):
                 self.assertIn(f'DELETE FROM {table} WHERE turn=?', queries)
         self.assertIn("DELETE FROM processes WHERE turn=? AND status!='running'", queries)
-        # Every filter and direction of a listing is planned.
+        # Every filter and direction of a listing is planned, with its
+        # records and without.
         bots = [q for q in queries if q.startswith('SELECT name,head,') and ' FROM bots WHERE name ' in q]
-        self.assertEqual(len(bots), 24)
+        self.assertEqual(len(bots), 48)
+        self.assertEqual(len([q for q in bots if ',settings,fallback,compaction_model' in q]), 24)
         self.assertTrue(any('name IN (SELECT value FROM json_each(?6))' in q for q in bots))
         self.assertTrue(any('running_turn IS NOT NULL AND closed_ms IS NULL ORDER BY name' in q
                             for q in bots))
@@ -69,6 +71,22 @@ class QueryPlanTests(unittest.TestCase):
         steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, ('Ann', 9))]
         self.assertEqual(steps, ['SEARCH m USING INDEX messages_persons (bot=? AND id<?)',
                                  'SEARCH o USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN'], steps)
+
+    def test_messages_in_line_by_pattern_are_read_by_their_own_indexes(self):
+        # A pattern's bots may hold millions of messages; those still in
+        # line come from the partial indexes of queued and ready ones.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        queries = [q for q in statements(source) if 'WHERE m.bot GLOB ?1 AND m.id>?2' in q and 'status=' in q]
+        self.assertEqual(len(queries), 6)
+        conn = connect(':memory:')
+        conn.executescript(ddl)
+        for query in queries:
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, ('shop.*', 0, 9, 8))]
+            self.assertIn('SEARCH m USING INTEGER PRIMARY KEY (rowid=?)', steps)
+            self.assertIn('SCAN messages USING COVERING INDEX messages_queued', steps)
+            self.assertIn('SCAN messages USING COVERING INDEX messages_ready_bot', steps)
 
     def test_current_schema_passes_and_missing_indexes_fail(self):
         root = Path(__file__).resolve().parent.parent

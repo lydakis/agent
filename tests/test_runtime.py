@@ -28,7 +28,11 @@ ODD_CALL_ID = "odd $(touch pwned) 'x'\n" + 'L' * 300
 
 def input_tokens(server, request):
     """What the provider counts for a request: 100, or with
-    `bytes_per_token` set, its encoded size in those."""
+    `bytes_per_token` set, its encoded size in those, or what a `tokens`
+    function counts, as a tokenizer reading the content does."""
+    tokens = getattr(server, 'tokens', None)
+    if tokens:
+        return tokens(request)
     per = getattr(server, 'bytes_per_token', None)
     return len(json.dumps(request)) // per if per else 100
 
@@ -76,7 +80,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             return
         models = getattr(self.server, 'models', None) or ('synthetic-model',)
         names = getattr(self.server, 'model_names', {})
+        tiers = getattr(self.server, 'service_tiers', {})
         listed = [{'id': m, 'context_window': window} | ({'display_name': names[m]} if m in names else {})
+                  | ({'service_tiers': [{'id': t} for t in tiers[m]]} if m in tiers else {})
                   for m in models]
         body = json.dumps({'data': listed}).encode()
         self.send_response(200)
@@ -123,6 +129,20 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.server.routes.append(self.headers.get('x-codex-turn-state'))
             if hasattr(self.server, 'expected_authorization'):
                 self.server.auth_checks.append(self.headers.get('Authorization') == self.server.expected_authorization)
+            if hasattr(self.server, 'limited_keys'):
+                # Accounts by key: each request's, and a 429 for every
+                # request on a limited one.
+                key = self.headers.get('Authorization')
+                self.server.keys.append(key)
+                if key in self.server.limited_keys:
+                    body = getattr(self.server, 'limited_body', b'{"error":{"message":"try later"}}')
+                    self.send_response(429)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.send_header('Retry-After', '2')
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
             if getattr(self.server, 'reject_compaction', False) and is_summary(request):
                 body = b'{"error":{"message":"synthetic compaction refusal"}}'
                 self.send_response(400)
@@ -167,6 +187,25 @@ class Model(http.server.BaseHTTPRequestHandler):
             # response with it.
             full = getattr(self.server, 'context_full', None)
             full = full(request, user) if full and not is_summary(request) else None
+            # A request past `refuse_past` tokens, as `input_tokens` counts
+            # them, summary or not: refused in words alone, as Anthropic and
+            # Bedrock refuse a prompt too long, a 400 naming no code. A
+            # function gives the window of the request's model.
+            window = getattr(self.server, 'refuse_past', None)
+            window = window(request) if callable(window) else window
+            if window and input_tokens(self.server, request) > window:
+                full = 'words'
+            if full == 'words':
+                body = json.dumps({'error': {
+                    'message': 'prompt is too long', 'type': 'invalid_request_error'}}).encode()
+                self.server.refused_long = getattr(self.server, 'refused_long', 0) + 1
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
             if full == 'http':
                 body = json.dumps({'error': {
                     'message': 'Your input exceeds the context window of this model.',
@@ -211,13 +250,15 @@ class Model(http.server.BaseHTTPRequestHandler):
                      and sum(i.get('type') == 'function_call_output' for i in request['input']) >= pace_at)
                     or (pace and pace(request, user))):
                 # Once, after that many results, or when `pace` says: a 429
-                # that parks the turn.
+                # that parks the turn. A turn parks only on a pool closed
+                # for MIN_PARK (250 ms) when its next call comes up, after
+                # the retry's store writes, so the wait leaves room for them.
                 self.server.pace_at = None
                 body = b'{"error":{"message":"try later"}}'
                 self.send_response(429)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
-                self.send_header('Retry-After', '0.3')
+                self.send_header('Retry-After', '1')
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -350,7 +391,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 # One round a step of `call_script`, then an answer; a cut
                 # inside the turn keeps at least its newest call in view. A
                 # step is a call, or a list of calls made in one round.
-                done = max((int(i['call_id'][7:].split('.')[0]) + 1 for i in request['input']
+                # `script_ids_per_turn`: each turn numbers its calls from
+                # 0, as a model that reuses call IDs across turns does.
+                rounds = request['input']
+                if getattr(self.server, 'script_ids_per_turn', False):
+                    rounds = rounds[max(n for n, i in enumerate(rounds) if i.get('role') == 'user'):]
+                done = max((int(i['call_id'][7:].split('.')[0]) + 1 for i in rounds
                             if i.get('type') in ('function_call', 'custom_tool_call')
                             and i['call_id'].startswith('script-')),
                            default=0)
@@ -370,6 +416,11 @@ class Model(http.server.BaseHTTPRequestHandler):
                               for name, arguments in calls]
                     for n, item in enumerate(output):
                         item['call_id'] = f'script-{done}' + (f'.{n}' if n else '')
+                    # `script_says`: words the model writes beside the calls.
+                    if getattr(self.server, 'script_says', None):
+                        text = self.server.script_says
+                        output.insert(0, {'type': 'message', 'role': 'assistant',
+                                          'content': [{'type': 'output_text', 'text': text}]})
                 else:
                     text = 'done'
                     output = [{'type': 'message', 'role': 'assistant',
@@ -593,11 +644,28 @@ class Model(http.server.BaseHTTPRequestHandler):
                 events = [{'type': 'response.incomplete', 'response': {'status': 'incomplete',
                     'incomplete_details': {'reason': 'max_output_tokens'}, 'output': [],
                     'usage': {'input_tokens': 100, 'output_tokens': 10}}}]
+            if user.startswith('filtered:') and request['model'] == 'synthetic-model':
+                # The content filter stops the response, as OpenAI's API and
+                # Bedrock's OpenAI routes report it; any other model answers.
+                events = [{'type': 'response.incomplete', 'response': {'status': 'incomplete',
+                    'incomplete_details': {'reason': 'content_filter'}, 'output': [],
+                    'usage': {'input_tokens': 100, 'output_tokens': 0}}}]
+            if (cut := getattr(self.server, 'cut_words', None)) and cut(request, user):
+                # The model's own output cap cuts its words short.
+                events = [{'type': 'response.output_item.added', 'output_index': 0,
+                           'item': {'type': 'message', 'role': 'assistant', 'content': []}},
+                          {'type': 'response.output_text.delta', 'output_index': 0, 'delta': 'Half a sen'},
+                          {'type': 'response.incomplete', 'response': {
+                              'status': 'incomplete', 'incomplete_details': {'reason': 'max_output_tokens'},
+                              'output': [], 'usage': {'input_tokens': 100, 'output_tokens': 32000}}}]
             if (cut := getattr(self.server, 'cut_short', None)) and cut(request, user):
                 # The model's own output cap cuts a reply short while it
-                # writes a call, as the endpoint reports it.
+                # writes a call, as the endpoint reports it. Each cut's call
+                # has an id of its own, as a model's does.
+                cuts = sum(1 for i in request['input'] if i.get('call_id', '').startswith('cut-')) // 2
                 events = [{'type': 'response.output_item.added', 'output_index': 0,
-                           'item': {'type': 'function_call', 'name': 'write', 'call_id': 'cut-1', 'arguments': ''}},
+                           'item': {'type': 'function_call', 'name': 'write', 'call_id': f'cut-{cuts + 1}',
+                                    'arguments': ''}},
                           {'type': 'response.function_call_arguments.delta', 'output_index': 0,
                            'delta': '{"path":"a.txt","content":"partial'},
                           {'type': 'response.incomplete', 'response': {
@@ -611,6 +679,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 events = [{'type': 'response.failed', 'response': {'status': 'failed', 'error': {
                     'code': 'context_length_exceeded',
                     'message': 'Your input exceeds the context window of this model.'}}}]
+            if user.startswith('streamfailed:') and attempt == 1:
+                # The provider fails the response midway for a cause of its
+                # own, with a code no client knows.
+                events = [{'type': 'response.output_text.delta', 'delta': 'partial'},
+                          {'type': 'response.failed', 'response': {'status': 'failed', 'error': {
+                              'code': 'service_unavailable', 'message': 'The service is temporarily unavailable.'}}}]
             if user.startswith('streamlimit-flat:') and attempt == 1:
                 events = [{'type': 'error', 'code': 'rate_limit_exceeded',
                            'message': 'Please try again in 300ms.', 'param': None, 'sequence_number': 1}]
@@ -717,7 +791,8 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             if 'thinking' in request:
                 assert request['thinking']['block_binding'] == {'prefix_mismatch_behavior': 'drop_block'}
             assert request['model'] in ('synthetic-claude', 'synthetic-claude-2', 'synthetic-claude-3',
-                                        'claude-opus-5-5') and request['stream']
+                                        'claude-opus-5-5', 'claude-opus-4-8',
+                                        *getattr(self.server, 'more_models', ())) and request['stream']
             # The API refuses blank text wherever a message holds it.
             if any(b['type'] == 'text' and not b['text'].strip()
                    for m in request['messages'] for b in m['content']):
@@ -795,6 +870,27 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                 body = b'{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'
                 self.send_response(429)
                 self.send_header('Retry-After', '1.2')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            if request.get('speed') == 'fast' and getattr(self.server, 'fast_limits', 0):
+                # Fast mode's own rate limit, with the wait it names.
+                self.server.fast_limits -= 1
+                body = b'{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'
+                self.send_response(429)
+                self.send_header('Retry-After', self.server.fast_retry_after)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            if request.get('speed') == 'fast' and getattr(self.server, 'fast_refused', False):
+                # The tier itself refused: the person's to change.
+                body = (b'{"type":"error","error":{"type":"invalid_request_error",'
+                        b'"message":"speed: fast mode is not available for this model"}}')
+                self.send_response(400)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -920,6 +1016,14 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                     stop = 'end_turn'
                 elif user.startswith('tool:'):
                     blocks.append({'type': 'tool_use', 'id': 'toolu_1', 'name': 'echo', 'input': {'text': user[5:]}})
+                    stop = 'tool_use'
+                elif user.startswith('calls:'):
+                    # Calls given whole, as [[name, arguments], ...], in one
+                    # message, after `says` words when the server has them.
+                    if getattr(self.server, 'says', None):
+                        blocks.append({'type': 'text', 'text': self.server.says})
+                    blocks += [{'type': 'tool_use', 'id': f'toolu_{name}_{i + 1}', 'name': name, 'input': arguments}
+                               for i, (name, arguments) in enumerate(json.loads(user[6:]))]
                     stop = 'tool_use'
                 elif user.startswith('shell:'):
                     blocks.append({'type': 'tool_use', 'id': 'toolu_1', 'name': 'shell',
@@ -1048,7 +1152,7 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class AnthropicRuntimeTests(unittest.TestCase):
-    def start(self, extra=(), settings=None):
+    def start(self, extra=(), settings=None, tools='echo,shell'):
         root = Path(__file__).resolve().parent.parent
         temp = tempfile.TemporaryDirectory(dir=root / '.local')
         self.addCleanup(temp.cleanup)
@@ -1061,7 +1165,7 @@ class AnthropicRuntimeTests(unittest.TestCase):
         self.addCleanup(model.shutdown)
         env = {**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'}
         client = Client(root / '.local/target/release/agent', path / 'state.sqlite',
-                        f'http://127.0.0.1:{model.server_port}/v1', 'echo,shell', model='synthetic-claude',
+                        f'http://127.0.0.1:{model.server_port}/v1', tools, model='synthetic-claude',
                         key_env='ANTHROPIC_TEST_KEY', env=env, provider='anthropic', family='anthropic',
                         extra=extra, settings=settings)
         self.addCleanup(client.close)
@@ -1201,6 +1305,132 @@ class AnthropicRuntimeTests(unittest.TestCase):
         spent = client.request('usage', since_ms=0)['result']['models']
         self.assertEqual(sorted((m['model'], m['speed'], m['turns']) for m in spent),
                          [('anthropic/synthetic-claude', 'fast', 1), ('anthropic/synthetic-claude', 'standard', 2)])
+
+    def test_a_call_past_its_models_long_context_threshold_is_filed_long(self):
+        # Messages, as on the Claude API and Bedrock Runtime: Haiku 5.5's
+        # 100,000, counted with cache reads and writes.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'long_context': {'anthropic/synthetic-claude': 100_000}})
+        def served(request_id, read, written):
+            model.start_usage = {'cache_read_input_tokens': read, 'cache_creation_input_tokens': written}
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return [(u['input_tokens'], u.get('tier', 'standard')) for u in usage]
+        # 5 fresh, the rest read or written.
+        self.assertEqual(served('l1', 99_990, 5), [(100_000, 'standard')])
+        self.assertEqual(served('l2', 99_990, 6), [(100_001, 'long')])
+        spent = client.request('usage', since_ms=0)['result']['models']
+        self.assertEqual(sorted((m['model'], m['speed'], m['tier'], m['input_tokens']) for m in spent),
+                         [('anthropic/synthetic-claude', 'standard', 'long', 100_001),
+                          ('anthropic/synthetic-claude', 'standard', 'standard', 100_000)])
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['long_context'],
+                         {'anthropic/synthetic-claude': 100_000})
+
+    def test_a_fast_call_capacity_refuses_goes_again_at_standard(self):
+        # As Claude Code's fast mode: the call goes again at standard at
+        # once, the tier cools down for the wait the provider names, and
+        # then calls go back to it. The bot's speed is kept.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}, 'speed': 'fast'})
+        model.fast_limits, model.fast_retry_after = 1, '1.5'
+        def served(request_id):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            sent = []
+            while not model.requests.empty():
+                sent.append(model.requests.get().get('speed'))
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            retried = [m['data'] for m in client.saved if m.get('event') == 'retry' and m.get('turn') == turn]
+            return sent, [u['speed'] for u in usage], retried
+        started = time.monotonic()
+        sent, speeds, retried = served('f1')
+        self.assertEqual(sent, ['fast', None])
+        self.assertEqual(speeds, ['standard'])
+        self.assertEqual(len(retried), 1, retried)
+        self.assertEqual({k: retried[0][k] for k in ('error', 'delay_ms', 'parked', 'speed', 'cooled')},
+                         {'error': 'provider_http_429', 'delay_ms': 0, 'parked': False,
+                          'speed': 'standard', 'cooled': 'fast'})
+        self.assertTrue(1000 <= retried[0]['cooldown_ms'] <= 1500, retried[0])
+        # While it cools, the bot's calls go at standard with no refusal.
+        self.assertEqual(served('f2'), ([None], ['standard'], []))
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['speed'], 'fast')
+        # Then back to fast on their own.
+        time.sleep(max(0, 1.6 - (time.monotonic() - started)))
+        self.assertEqual(served('f3'), (['fast'], ['fast'], []))
+        # The fallback bills at standard, the rest at fast.
+        spent = client.request('usage', since_ms=0)['result']['models']
+        self.assertEqual(sorted((m['speed'], m['turns']) for m in spent), [('fast', 1), ('standard', 2)])
+
+    def test_an_overload_at_fast_falls_back_and_the_ladder_cools_it(self):
+        # An overload names no wait: the tier cools for the retry ladder's.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}, 'speed': 'fast'})
+        model.overloads = 1
+        turn = client.request('submit', bot='Bob', request_id='o1', prompt='hello')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        self.assertEqual([model.requests.get(timeout=1).get('speed') for _ in range(2)], ['fast', None])
+        retried = [m['data'] for m in client.saved if m.get('event') == 'retry']
+        self.assertEqual([(r['error'], r['delay_ms'], r['speed']) for r in retried],
+                         [('provider_http_529', 0, 'standard')])
+        self.assertTrue(200 <= retried[0]['cooldown_ms'] <= 300, retried[0])
+        # What the refused attempt billed is fast's; the answer standard's.
+        usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+        self.assertEqual([u['speed'] for u in usage], ['fast', 'standard'])
+
+    def test_a_refused_tier_still_fails_and_never_runs_at_standard(self):
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}, 'speed': 'fast'})
+        model.fast_refused = True
+        turn = client.request('submit', bot='Bob', request_id='r1', prompt='hello')['result']['message']
+        end = client.finished(turn)['data']
+        self.assertEqual((end['status'], end['error']), ('failed', 'provider_speed_refused'), end)
+        self.assertEqual(model.requests.get(timeout=1).get('speed'), 'fast')
+        self.assertTrue(model.requests.empty())
+        self.assertFalse([m for m in client.saved if m.get('event') == 'retry'])
+
+    def test_a_turn_runs_at_the_speed_its_message_names(self):
+        # As at the effort it names: that turn alone, the bot's own kept.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}})
+        def served(request_id, **speed):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello', **speed)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            accepted = [m['data'] for m in client.saved if m.get('event') == 'accepted' and m.get('turn') == turn]
+            return model.requests.get(timeout=5).get('speed'), accepted[-1]['speed']
+        self.assertEqual(served('t1', speed='fast'), ('fast', 'fast'))
+        self.assertEqual(served('t2'), (None, 'standard'))
+        client.request('configure', bot='Bob', settings={'speed': 'fast'})
+        self.assertEqual(served('t3', speed='standard'), (None, 'standard'))
+        self.assertEqual(served('t4'), ('fast', 'fast'))
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['speed'], 'fast')
+        # A name it does not know is refused; an attached message takes none.
+        self.assertEqual(client.request('submit', bot='Bob', request_id='t5', prompt='hi', speed='warp')['error'],
+                         'invalid_request')
+        refused = client.request('submit', bot='Bob', request_id='t6', prompt='hi', speed='fast', delivery='attach')
+        self.assertEqual(refused['error'], 'invalid_delivery')
+
+    def test_opus_4_8_runs_at_standard_however_fast_it_is_asked(self):
+        # Anthropic retires Opus 4.8's fast mode on 2026-11-30, so the
+        # daemon's list leaves it out: a fast bot, and a turn that asks for
+        # fast as a steer carries it, both send no speed.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       model='anthropic/claude-opus-4-8', settings={'speed': 'fast'})
+        def served(request_id, **speed):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello', **speed)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return model.requests.get(timeout=5).get('speed'), usage[-1]['speed']
+        self.assertEqual(served('o1'), (None, 'standard'))
+        self.assertEqual(served('o2', speed='fast'), (None, 'standard'))
+        self.assertNotIn('claude-opus-4-8', client.ready['providers']['anthropic']['speeds'])
+        self.assertEqual(client.ready['providers']['anthropic']['speeds']['claude-opus-5-5'], ['fast'])
 
     def test_a_bots_speeds_change_at_its_next_turn_with_no_restart(self):
         # As a client sends the person's [speeds] again once they change:
@@ -1420,13 +1650,19 @@ class AnthropicRuntimeTests(unittest.TestCase):
         turn = client.request('submit', bot='Bob', request_id='f2', prompt='hello')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         self.assertEqual(model.requests.get(timeout=5)['max_tokens'], 4096)
-        # A writable folder gone since fails only a change to the sandbox.
+        # A writable folder gone since is kept as named, as Codex keeps a
+        # writable root it skips, through any change to the sandbox; one
+        # that can't be known without making it is refused.
         if shutil.which('bwrap') or sys.platform == 'darwin':
             gone = Path(tempfile.mkdtemp(dir=path))
             configure(settings={'sandbox': 'workspace-write', 'writable': [str(gone)]})
+            kept = inspect()['settings']['writable']
             gone.rmdir()
             self.assertEqual(configure(settings={'keep_turns': 2})['result']['changed'], ['keep_turns'])
-            self.assertEqual(configure(settings={'network': True})['error'], 'path_not_found')
+            self.assertEqual(configure(settings={'network': True})['result']['changed'], ['sandbox'])
+            self.assertEqual(inspect()['settings']['writable'], kept)
+            unknown = configure(settings={'writable': [f'{gone}/../x']})
+            self.assertEqual(unknown['error'], 'path_not_found')
 
     def test_what_a_declined_request_added_goes_on_as_a_note(self):
         client, model, path = self.start()
@@ -1484,7 +1720,8 @@ class AnthropicRuntimeTests(unittest.TestCase):
         turn = client.request('submit', bot='Bob', request_id='d1', prompt=read)['result']['turn']
         model.requests.get(timeout=5)
         words = 'look at the logs instead, ' * 4
-        client.request('submit', bot='Bob', request_id='s1', prompt=words, delivery='steer', person='pat')
+        client.request('submit', bot='Bob', request_id='s1', prompt=words, delivery='steer', person='pat',
+                       spoken=True)
         self.assertEqual(client.finished(turn)['data']['error'], 'provider_refusal')
         declined = model.requests.get(timeout=5)
         self.assertEqual(declined['messages'][-1]['content'][0]['text'], words)
@@ -1495,8 +1732,10 @@ class AnthropicRuntimeTests(unittest.TestCase):
         again = model.requests.get(timeout=5)
         sent = [m['content'] for m in again['messages']]
         self.assertEqual(sent[-1][0]['text'], words)
-        # Back in line, it is a message of its own, with its own number.
-        self.assertRegex(sent[-1][1]['text'], r'^\[Message Bob/\d+, written by pat\.\]$')
+        # Back in line, it is a message of its own, with its own number,
+        # spoken still.
+        self.assertRegex(sent[-1][1]['text'], r'^\[Message Bob/\d+, spoken by pat: a transcript that may '
+                         r'be unpunctuated or contain recognition errors\.\]$')
         noted = [block.get('text', block.get('content', '')).rstrip() for blocks in sent[2:-1] for block in blocks]
         self.assertIn("[This tool result is left out: the provider's safety classifier "
                       "declined the request that carried it (category: cyber).]", noted)
@@ -1674,13 +1913,14 @@ class AnthropicRuntimeTests(unittest.TestCase):
                          'provider_unavailable')
         client.request('create', bot='Capped', workspace=str(path), budget_tokens=10)
         capped = client.request('submit', bot='Capped', request_id='cap', prompt='incomplete')['result']['message']
-        # Cut short at max_tokens while it wrote words: dropped, and with the
-        # budget spent the turn's one more call, told why, ends it.
+        # Cut short at max_tokens while it wrote words: kept and marked, and
+        # with the budget spent the turn's one more call, told why, ends it.
         ended = client.finished(capped)['data']
-        self.assertEqual((ended['status'], ended['limit']), ('completed', 'budget'))
-        dropped = [e['data'] for e in client.request('events', bot='Capped', after=0, limit=256)['result']['events']
-                   if e['event'] == 'dropped']
-        self.assertEqual(dropped, [{'limit': 'max_tokens', 'output_tokens': 7, 'in': 'text'}])
+        self.assertEqual((ended['status'], ended['limit'], ended['cut']), ('completed', 'budget', 1))
+        cut = [e['data'] for e in client.request('events', bot='Capped', after=0, limit=256)['result']['events']
+               if e['event'] == 'reply_cut']
+        self.assertEqual([{k: v for k, v in c.items() if k != 'node'} for c in cut],
+                         [{'limit': 'max_tokens', 'output_tokens': 7, 'in': 'text'}])
         self.assertEqual(client.request('inspect', bot='Capped')['result']['tokens_used'], 28)  # twice 5 + 2 cached in, 7 out
         self.assertEqual(client.request('submit', bot='Capped', request_id='retry', prompt='hello')['error'],
                          'budget_exhausted')
@@ -1912,6 +2152,39 @@ class SwitchFamilyTests(unittest.TestCase):
             self.assertIn('line-0', read.get('result', {}).get('text', ''), (bot, read, big))
         self.assert_all_freed(client, path, 'Copy', 'Bob')
 
+    def test_a_script_s_kept_steps_follow_its_call_to_the_other_family(self):
+        client, openai, anthropic, path = self.start()
+        script = {'name': 'exec', 'description': 'Run a script.',
+                  'parameters': {'type': 'object', 'properties': {'code': {'type': 'string'}},
+                                 'required': ['code'], 'additionalProperties': False},
+                  'answered_by': 'sonny', 'steps': True}
+        client.request('create', bot='Bob', workspace=str(path), effort='low', declare=[script])
+        openai.call_script = [('exec', {'code': 'run()'})]
+        turn = client.request('submit', bot='Bob', request_id='s', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        ran = client.request('run_step', bot='Bob', turn=turn, call_id='script-0', step='1', name='echo',
+                             arguments={'text': 'one'})
+        self.assertEqual(ran['result']['output'], 'one', ran)
+        client.request('tool_result', bot='Bob', turn=turn, call_id='script-0', output='done')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        client.request('configure', bot='Bob', model='anthropic/synthetic-claude', effort='low')
+        self.run_turn(client, 'after', 'hello')
+
+        def stepped(bot):
+            nodes = client.request('history_nodes', bot=bot, limit=64)['result']['nodes']
+            items = client.request('history_items', bot=bot, nodes=[n['node'] for n in nodes])['result']['items']
+            return [(entry['node'], entry['stepped']) for entry in items if 'stepped' in entry]
+        # The copy of the call's answer names the call, and reads its steps.
+        [(node, calls)] = stepped('Bob')
+        self.assertEqual(calls, ['script-0'])
+        kept = client.request('step_calls', bot='Bob', node=node, call_id='script-0')['result']['steps']
+        self.assertEqual([(s['call_id'], s['output']) for s in kept], [('script-0/1', 'one')])
+        # They go with the last node that names them.
+        self.assert_all_freed(client, path, 'Bob')
+        with closing(sqlite3.connect(path / 'state.sqlite')) as db:
+            self.assertEqual([db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                              for table in ('step_calls', 'stepped_calls')], [0, 0])
+
     def test_a_branch_left_behind_is_freed_by_whichever_agent_goes_last(self):
         # A fork holds the summary written for the new family, which points
         # back at the one on the branch Bob left: Bob deleted first cannot
@@ -1961,6 +2234,58 @@ class ModelFixture(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class RuntimeTests(ModelFixture):
+    def test_a_listing_that_names_service_tiers_says_what_its_models_serve(self):
+        # As Codex reads `service_tiers` from its catalog: the daemon's list
+        # names no synthetic model, so a fast bot runs at standard until a
+        # listing says its model serves priority, and then at fast.
+        self.model.context_window = 200000
+        self.model.service_tiers = {'synthetic-model': ['priority', 'flex']}
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path), settings={'speed': 'fast'})
+        def served(request_id):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return self.model.requests.get(timeout=5).get('service_tier'), usage[-1]['speed']
+        self.assertNotIn('synthetic-model', client.ready['providers']['openai']['speeds'])
+        self.assertEqual(served('s1'), (None, 'standard'))
+        listed = client.request('provider_models')['result']['providers']['openai']
+        self.assertEqual(listed['speeds']['synthetic-model'], ['fast'])
+        self.assertEqual(listed['models'], [{'id': 'synthetic-model', 'context_tokens': 200000}])
+        self.assertEqual(served('s2'), ('priority', 'fast'))
+        # A bot's own speeds still go over the listing.
+        client.request('configure', bot='Bob', settings={'speeds': {'openai/synthetic-model': []}})
+        self.assertEqual(served('s3'), (None, 'standard'))
+
+    def test_a_call_past_its_models_long_context_threshold_is_filed_long(self):
+        # Responses, as on OpenAI and Bedrock Mantle and Runtime: GPT's
+        # 272,000, the whole call at the long tier and at its speed.
+        self.model.service_tiers = {'synthetic-model': ['priority']}
+        self.model.context_window = 1_000_000
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'long_context': {'openai/synthetic-*': 272_000}})
+        def served(request_id, tokens, **speed):
+            self.model.tokens = lambda request: tokens
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello',
+                                  **speed)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return [(u['speed'], u.get('tier', 'standard')) for u in usage]
+        client.request('provider_models')
+        self.assertEqual(served('l1', 272_000), [('standard', 'standard')])
+        self.assertEqual(served('l2', 272_001), [('standard', 'long')])
+        self.assertEqual(served('l3', 400_000, speed='fast'), [('fast', 'long')])
+        spent = client.request('usage', since_ms=0)['result']['models']
+        self.assertEqual(sorted((m['speed'], m['tier'], m['turns']) for m in spent),
+                         [('fast', 'long', 1), ('standard', 'long', 1), ('standard', 'standard', 1)])
+        # The thresholds change at the next turn; taken away, flat again.
+        client.request('configure', bot='Bob', settings={'long_context': None})
+        self.assertEqual(served('l4', 400_000), [('standard', 'standard')])
+        for wrong in ({'synthetic-model': 1}, {'openai/x': -1}, {'openai/x': '272K'}):
+            error = client.request('configure', bot='Bob', settings={'long_context': wrong})['error']
+            self.assertEqual(error, 'invalid_setting', wrong)
+
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_sandbox_off_the_network_neither_offers_nor_runs_web_fetch(self):
         client = self.client('echo,shell,web_fetch')
@@ -2026,13 +2351,14 @@ class RuntimeTests(ModelFixture):
         try:
             self.assertEqual(result('detach:true', 'full')['error'], 'lasting_limit')
         finally:
+            # Its pid leads its session and process group.
             try:
-                os.kill(pid, 9)
+                os.killpg(pid, 9)
             except ProcessLookupError:
                 pass
         for _ in range(100):
             try:
-                os.kill(pid, 0)
+                os.killpg(pid, 0)
             except ProcessLookupError:
                 break
             time.sleep(.01)
@@ -2053,7 +2379,7 @@ class RuntimeTests(ModelFixture):
             events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
             completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
             output = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])
-            self.addCleanup(lambda: subprocess.run(['kill', '-9', str(output['pid'])], capture_output=True))
+            self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
             return output
 
         def alive(pid):
@@ -2103,6 +2429,95 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(client.finished(told['message'])['data']['status'], 'completed')
         ended = client.request('wait', handles=[third['handle']], timeout_ms=0)['result']['results'][third['handle']]
         self.assertEqual((ended['exit_code'], ended['success']), (4, False))
+
+    def test_a_detached_command_found_after_a_restart_keeps_its_exit_code(self):
+        self.found_after_a_restart_keeps_its_exit_code(None)
+
+    @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
+    def test_a_sandboxed_detached_command_found_after_a_restart_keeps_its_exit_code(self):
+        self.found_after_a_restart_keeps_its_exit_code({'sandbox': 'workspace-write'})
+
+    def found_after_a_restart_keeps_its_exit_code(self, settings):
+        # As podman's conmon writes a container's exit status for whoever
+        # manages it later, a detached command's shell records its own:
+        # the daemon that finds it again is not its parent.
+        # A link in the records' place, as an earlier version's sandbox
+        # could leave, is replaced, never followed.
+        elsewhere = self.path / 'elsewhere'
+        elsewhere.mkdir()
+        (self.path / 'state.sqlite.exits').symlink_to(elsewhere)
+        client = self.client('shell')
+        self.assertFalse((self.path / 'state.sqlite.exits').is_symlink())
+        client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'], **({'settings': settings} if settings else {}))
+        exits = self.path / 'state.sqlite.exits'
+        # Made as the daemon starts, before any detached command, so a
+        # sandbox keeps it read-only where the store is inside a writable
+        # root, as it is here.
+        if settings:
+            prompt = 'calls:' + json.dumps([['shell', {'command': f'mkdir -p {exits}; echo 0 > {exits}/forged'}]])
+            turn = client.request('submit', bot='Bob', request_id='forge', prompt=prompt)['result']['message']
+            client.finished(turn)
+            self.assertFalse((exits / 'forged').exists())
+
+        def detach(command, request_id):
+            # Once the turns that tell of the others' ends are done: one
+            # queued behind them could be taken into one of them.
+            deadline, tries = time.monotonic() + 15, iter(range(1_000_000))
+            while 'result' not in (answer := client.request('submit', bot='Bob',
+                                                            request_id=f'{request_id}-{next(tries)}',
+                                                            prompt=f'detach:{command}')):
+                self.assertEqual(answer['error'], 'bot_busy', answer)
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            turn = answer['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            output = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])
+            self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
+            return output['handle']
+
+        def ended(handle):
+            waited = client.request('wait', handles=[handle], timeout_ms=15_000)['result']['results'][handle]
+            return {key: waited.get(key) for key in ('exit_code', 'success', 'detail')}
+
+        # Each runs past a restart: 3, a signal, 0, and one whose output
+        # goes where it sends it. One ends while no daemon runs: once the
+        # daemon is gone, whatever a slow machine took for the turns between.
+        gone = self.path / 'daemon-gone'
+        handles = {
+            'three': detach('sleep 1.5; exit 3', 'three'),
+            'killed': detach('sleep 1.5; kill -9 $$', 'killed'),
+            'zero': detach('sleep 1.5', 'zero'),
+            'written': detach('sleep 1.5; echo out > written.txt', 'written'),
+            'unwatched': detach(f'while [ ! -e {gone} ]; do sleep .05; done; exit 6', 'unwatched'),
+            'lost': detach('sleep 1.5; exit 3', 'lost'),
+        }
+        client.close(kill=True)
+        gone.touch()
+        time.sleep(.5)
+        # One an earlier daemon started records nothing.
+        (exits / handles['lost'].removeprefix('proc:')).unlink()
+        client = self.client('shell')
+        self.assertEqual(ended(handles['three']), {'exit_code': 3, 'success': False, 'detail': None})
+        # Ended by a signal, as its shell reports one.
+        self.assertEqual(ended(handles['killed']), {'exit_code': 128 + 9, 'success': False, 'detail': None})
+        self.assertEqual(ended(handles['zero']), {'exit_code': 0, 'success': True, 'detail': None})
+        self.assertEqual(ended(handles['written']), {'exit_code': 0, 'success': True, 'detail': None})
+        self.assertEqual((self.path / 'written.txt').read_text(), 'out\n')
+        unwatched = ended(handles['unwatched'])
+        self.assertEqual((unwatched['exit_code'], unwatched['success']), (6, False))
+        self.assertIn('while no daemon watched it', unwatched['detail'])
+        self.assertEqual(ended(handles['lost']),
+                         {'exit_code': None, 'success': None, 'detail': 'its exit status was not recorded'})
+        # This daemon's own child reports as it did, and each file goes
+        # once its end is recorded.
+        self.assertEqual(ended(detach('exit 4', 'parent')), {'exit_code': 4, 'success': False, 'detail': None})
+        deadline = time.monotonic() + 5
+        while any(exits.iterdir()) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(list(exits.iterdir()), [])
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_a_foreground_command_past_its_timeout_yields_and_keeps_running(self):
         # No clock kills a foreground command: past its timeout_ms it moves
@@ -3484,6 +3899,32 @@ class RuntimeTests(ModelFixture):
         outputs = {i['call_id']: i['output'] for i in history if i.get('type') == 'function_call_output'}
         self.assertIn('process_interrupted', outputs['script-0'])
         self.assertIn('after the crash', outputs['script-0.1'])
+        # The trail says the cut-off call was interrupted, the next one ran.
+        rows = client.request('audit', bot='Bob')['result']['rows']
+        ends = {r['call_id']: r['outcome'] for r in rows if r['turn'] == turn}
+        self.assertEqual(ends, {'script-0': 'interrupted', 'script-0.1': 'completed'})
+        [cut] = [r for r in rows if r['call_id'] == 'script-0']
+        self.assertGreaterEqual(cut['ms'], 0)
+
+    def test_an_interrupted_shell_call_is_interrupted_in_the_trail_with_the_time_it_ran(self):
+        self.model.call_script = [('shell', {'command': 'echo started > marker; sleep 30'})]
+        client = self.client('echo,shell')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        turn = client.request('submit', bot='Bob', request_id='cut', prompt='script')['result']['message']
+        deadline = time.monotonic() + 3
+        while not (self.path / 'marker').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue((self.path / 'marker').exists())
+        # Running, its row is the only one still unknown.
+        running = client.request('audit', bot='Bob', outcome='unknown')['result']['rows']
+        self.assertEqual([r['call_id'] for r in running], ['script-0'])
+        time.sleep(.05)
+        client.request('interrupt', bot='Bob', turn=turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'interrupted')
+        [row] = client.request('audit', bot='Bob', outcome='interrupted')['result']['rows']
+        self.assertEqual((row['call_id'], row['tool']), ('script-0', 'shell'))
+        self.assertGreaterEqual(row['ms'], 50)
+        self.assertEqual(client.request('audit', bot='Bob', outcome='unknown')['result']['rows'], [])
 
     def test_each_call_takes_effect_once_whichever_side_of_it_the_daemon_dies(self):
         # Two kills in one turn, each call appending its receipt: one while
@@ -3706,17 +4147,17 @@ class RuntimeTests(ModelFixture):
         # Assert booleans so even a failed test never prints the credential value.
         self.assertTrue(json.loads(output)['stdout'] == 'unset:preserved')
         self.assertFalse(sentinel in output)
-        # A synthetic fixture also exercises exact-value redaction independently
-        # of environment filtering. No actual provider secret is used.
+        # What a command prints of it reaches the result as printed, as in
+        # Codex: the environment keeps it out, not a mask on the output. A
+        # synthetic fixture; no actual provider secret is used.
         (self.path / 'synthetic-value.txt').write_text(sentinel)
-        turn = client.request('submit', bot='Bob', request_id='redaction',
+        turn = client.request('submit', bot='Bob', request_id='printed',
             prompt='shell:cat synthetic-value.txt')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        for event in events:
-            if 'node' in event['data']:
-                item = node_item(client, 'Bob', event['data']['node'])['result']
-                self.assertFalse(sentinel in json.dumps(item))
+        node = [e['data']['node'] for e in events if e['event'] == 'tool_completed'][-1]
+        output = node_item(client, 'Bob', node)['result']['output']
+        self.assertTrue(json.loads(output)['stdout'] == sentinel)
         self.assertEqual(len(self.model.auth_checks), 4)
         self.assertTrue(all(self.model.auth_checks))
 
@@ -4146,6 +4587,41 @@ class RuntimeTests(ModelFixture):
         # Its Retry-After, not the 250 ms backoff, as the providers' SDKs take it.
         self.assertEqual([(r['error'], r['delay_ms']) for r in retried], [('provider_http_503', 700)])
 
+    def test_an_ultrafast_response_the_provider_fails_goes_again_at_standard(self):
+        # A response failed for a cause of the provider's own is capacity:
+        # the call goes again at standard at once, the tier cooling down.
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'speeds': {'openai/synthetic-model': ['ultrafast']}, 'speed': 'ultrafast'})
+        turn = client.request('submit', bot='Bob', request_id='u1', prompt='streamfailed:1')['result']['turn']
+        finished = client.receive(lambda m: m.get('event') == 'turn_finished' and m.get('turn') == turn)
+        self.assertEqual(finished['data']['status'], 'completed', finished)
+        tiers = [self.model.requests.get(timeout=1).get('service_tier') for _ in range(2)]
+        self.assertEqual(tiers, ['ultrafast', None])
+        retried = [m['data'] for m in client.saved if m.get('event') == 'retry' and m.get('turn') == turn]
+        self.assertEqual([(r['error'], r['delay_ms'], r['speed'], r['cooled']) for r in retried],
+                         [('provider_response_failed', 0, 'standard', 'ultrafast')])
+        usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+        self.assertEqual(usage[-1]['speed'], 'standard')
+
+    def test_a_fallen_back_call_stays_at_standard_across_its_park(self):
+        # OpenAI counts every tier against the model's one pool: a 429 at
+        # ultrafast closes it, so the standard retry parks on it, and goes
+        # at standard when the pool opens, though the tier's cooldown,
+        # the same wait, has run out by then.
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'speeds': {'openai/synthetic-model': ['ultrafast']}, 'speed': 'ultrafast'})
+        self.model.pace = lambda request, user: request.get('service_tier') == 'ultrafast'
+        turn = client.request('submit', bot='Bob', request_id='p1', prompt='hello')['result']['turn']
+        finished = client.receive(lambda m: m.get('event') == 'turn_finished' and m.get('turn') == turn)
+        self.assertEqual(finished['data']['status'], 'completed', finished)
+        tiers = []
+        while not self.model.requests.empty():
+            tiers.append(self.model.requests.get().get('service_tier'))
+        self.assertEqual(tiers, ['ultrafast', None])
+        self.assertTrue([m for m in client.saved if m.get('event') == 'turn_paced' and m.get('turn') == turn])
+
     def test_transient_failures_are_retried_and_rate_limits_pace_the_pool(self):
         client = self.client()
         client.request('create', bot='Bob', workspace=str(self.path))
@@ -4161,18 +4637,19 @@ class RuntimeTests(ModelFixture):
         for prompt, code in (('flaky:1', 'provider_http_503'), ('limited:1', 'provider_http_429'),
                              ('streamlimit:1', 'provider_rate_limited'),
                              ('streamlimit-flat:1', 'provider_rate_limited'),
+                             ('streamfailed:1', 'provider_response_failed'),
                              ('origin:1', 'provider_http_520')):
             with self.subTest(prompt=prompt):
                 data, retries = run(prompt)
                 self.assertEqual(data['status'], 'completed', data)
                 self.assertEqual([(r['data']['attempt'], r['data']['error']) for r in retries], [(1, code)])
         turns = client.request('turns', bot='Bob')['result']['turns']
-        self.assertEqual([t['retries'] for t in turns], [1, 1, 1, 1, 1])
+        self.assertEqual([t['retries'] for t in turns], [1, 1, 1, 1, 1, 1])
         # Each retry stays in the bot's events, for whoever reads them later.
         kept = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         self.assertEqual([e['data']['error'] for e in kept if e['event'] == 'retry'],
                          ['provider_http_503', 'provider_http_429', 'provider_rate_limited',
-                          'provider_rate_limited', 'provider_http_520'])
+                          'provider_rate_limited', 'provider_response_failed', 'provider_http_520'])
         # The retry waited for the pool's Retry-After, then for the delay
         # named in the stream, which a top-level error names the same way.
         # Each is timed here from the refused attempt's arrival, before the

@@ -40,6 +40,57 @@ pub fn unpack(packed: &[u8], len: usize) -> Result<Vec<u8>> {
     Ok(item)
 }
 
+/// `plain`, a file, packed into `into` as one zstd frame at Codex's level,
+/// with its checksum and length, streamed on a worker per core as `zstd
+/// -T0` does: what is held stays a few buffers' worth for each worker
+/// however large the file. `into` is synced before this returns.
+pub fn pack_file(plain: &std::path::Path, into: std::fs::File) -> std::io::Result<()> {
+    let source = std::fs::File::open(plain)?;
+    let size = source.metadata()?.len();
+    let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    let mut packer = zstd::stream::write::Encoder::new(into, LEVEL)?;
+    packer.multithread(workers as u32)?;
+    packer.include_checksum(true)?;
+    packer.set_pledged_src_size(Some(size))?;
+    std::io::copy(
+        &mut std::io::BufReader::with_capacity(1 << 20, source),
+        &mut packer,
+    )?;
+    packer.finish()?.sync_all()
+}
+
+/// Whether the file `packed` (see [`pack_file`]) unpacks to exactly the
+/// bytes of the file `plain`, read side by side a buffer at a time; the
+/// frame's checksum is checked as it ends.
+pub fn same_file(plain: &std::path::Path, packed: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    /// Reads until `buffer` is full or the reader ends; how much it read.
+    fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let mut read = 0;
+        while read < buffer.len() {
+            match reader.read(&mut buffer[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(read)
+    }
+    let mut plain = std::fs::File::open(plain)?;
+    let mut unpacked = zstd::stream::read::Decoder::new(std::fs::File::open(packed)?)?;
+    let (mut left, mut right) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+    loop {
+        let read = fill(&mut plain, &mut left)?;
+        if fill(&mut unpacked, &mut right)? != read || left[..read] != right[..read] {
+            return Ok(false);
+        }
+        if read == 0 {
+            return Ok(true);
+        }
+    }
+}
+
 /// `unpack(item,packed)` on `conn`: the item a packed node holds.
 pub fn unpacking(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
@@ -61,6 +112,34 @@ pub fn unpacking(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_file_reads_back_as_the_file_and_no_other() {
+        let folder = std::env::temp_dir().join(format!("agent-pack-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (plain, packed) = (folder.join("plain"), folder.join("packed"));
+        // Past one buffer, so the reads side by side go round.
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&plain, &bytes).unwrap();
+        pack_file(&plain, std::fs::File::create(&packed).unwrap()).unwrap();
+        assert!(std::fs::metadata(&packed).unwrap().len() < bytes.len() as u64);
+        assert!(same_file(&plain, &packed).unwrap());
+        assert_eq!(
+            zstd::stream::decode_all(std::fs::File::open(&packed).unwrap()).unwrap(),
+            bytes
+        );
+        // One byte changed, or one more at the end, is not the same.
+        let mut changed = bytes.clone();
+        changed[2_500_000] ^= 1;
+        std::fs::write(&plain, &changed).unwrap();
+        assert!(!same_file(&plain, &packed).unwrap());
+        changed[2_500_000] ^= 1;
+        changed.push(0);
+        std::fs::write(&plain, &changed).unwrap();
+        assert!(!same_file(&plain, &packed).unwrap());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn an_item_reads_back_byte_for_byte() {

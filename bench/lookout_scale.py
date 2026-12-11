@@ -9,13 +9,18 @@ companions in a bot's path: `sonny lookout` and `sonny approver`. Phases:
   lookout and daemon CPU, how late each lead hears that a turn ended, and
   whether the daemon dropped the lookout for falling behind;
 - restart: the lookout started again over the whole log, until it is live;
+  with `--under-way`, one more task of the first project runs one turn
+  from before the load until after the restart, so a lookout that starts
+  again behind it has everything since to take up (as a turn left waiting
+  on the person does);
 - approver: every task makes one gated shell call at once; how many the
   approver allowed, and how many timed out, at a judge that takes J ms.
 
 Run from the repo root after `cargo build --release --workspace --bins`:
     python3 -m bench.lookout_scale --projects 10 --tasks 10 --out /tmp/x
 The model runs as its own process (`--model PORTFILE`), so its CPU is not
-counted against the companions.
+counted against the companions. macOS CPU and RSS sampling uses psutil.
+Only Linux reports changes in the set of socket descriptors.
 """
 import argparse
 import asyncio
@@ -72,6 +77,11 @@ async def respond(request, writer, judge_ms):
     elif re.match(r'stream:\d+:\d+', text) and not after_tool:
         count, ms = re.match(r'stream:(\d+):(\d+)', text).groups()
         deltas, gap = ['word '] * int(count), int(ms) / 1000
+    elif text.startswith('detach:') and not after_tool:
+        # A command left running past its turn, as a lead's standing loop.
+        deltas = []
+        output = [{'type': 'function_call', 'name': 'shell', 'call_id': 'detach-1',
+                   'arguments': json.dumps({'command': text[7:], 'detach': True})}]
     elif re.match(r'shell(@\d+)?:', text) and not after_tool:
         # `shell@<ms>:` sets the command's timeout; plain `shell:` gives 5 s.
         timeout, command = re.match(r'shell(?:@(\d+))?:(.*)', text, re.S).groups()
@@ -201,6 +211,10 @@ class Conn:
 
 
 def cpu_seconds(pid):
+    if sys.platform != 'linux':
+        import psutil
+        times = psutil.Process(pid).cpu_times()
+        return times.user + times.system
     try:
         fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
         return (int(fields[11]) + int(fields[12])) / TICK
@@ -209,6 +223,9 @@ def cpu_seconds(pid):
 
 
 def rss_mib(pid):
+    if sys.platform != 'linux':
+        import psutil
+        return psutil.Process(pid).memory_info().rss / 2**20
     try:
         return int(Path(f'/proc/{pid}/statm').read_text().split()[1]) * PAGE / 2**20
     except (FileNotFoundError, ProcessLookupError):
@@ -237,14 +254,15 @@ class Sampler:
     def __init__(self, pid):
         self.pid, self.peak, self.stop = pid, 0.0, threading.Event()
         self.start_cpu, self.start = cpu_seconds(pid), time.monotonic()
-        self.first = sockets(pid)
-        self.seen = set(self.first)
+        self.first = sockets(pid) if sys.platform == 'linux' else None
+        self.seen = set()
         threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
         while not self.stop.wait(.25):
             self.peak = max(self.peak, rss_mib(self.pid))
-            self.seen |= sockets(self.pid)
+            if self.first is not None:
+                self.seen |= sockets(self.pid)
 
     def done(self):
         self.stop.set()
@@ -252,7 +270,8 @@ class Sampler:
         cpu = cpu_seconds(self.pid) - self.start_cpu
         return {'cpu_s': round(cpu, 2), 'cpu_pct': round(100 * cpu / elapsed, 1),
                 'peak_rss_mib': round(max(self.peak, rss_mib(self.pid)), 1),
-                'seconds': round(elapsed, 1), 'new_sockets': len(self.seen - self.first)}
+                'seconds': round(elapsed, 1),
+                'new_sockets': len(self.seen - self.first) if self.first is not None else None}
 
 
 class Bench:
@@ -261,10 +280,13 @@ class Bench:
         root = Path(__file__).resolve().parents[1]
         self.agent = Path(getattr(args, 'agent', None) or root / '.local/target/release/agent').resolve()
         self.sonny = Path(getattr(args, 'sonny', None) or root / '.local/target/release/sonny').resolve()
-        self.out = Path(args.out)
+        self.out = Path(args.out).resolve()
         self.out.mkdir(parents=True, exist_ok=True)
+        if any(self.out.iterdir()):
+            raise FileExistsError(f'benchmark output directory must be empty: {self.out}')
         self.home = self.out / 'home'
-        (self.home / '.agent').mkdir(parents=True, exist_ok=True)
+        self.home.mkdir()
+        (self.home / '.agent').mkdir()
         self.store = self.out / 'state.sqlite'
         self.tmp = Path(tempfile.mkdtemp(prefix='ls-', dir='/tmp'))
         self.socket = self.tmp / 'd.sock'
@@ -318,7 +340,7 @@ class Bench:
         folder = Path(str(self.store) + '.lookout')
         folder.mkdir(exist_ok=True)
         for p in range(self.args.projects):
-            tasks = {'name': 'tasks', 'tasks_of': [f'p{p}.lead'], 'bots': [f'p{p}.*']}
+            tasks = {'name': 'tasks', 'tasks_of': [f'p{p}.lead'], 'agents': [f'p{p}.*']}
             # Benches that set up through this one may say nothing of rules.
             if getattr(self.args, 'rules', False):
                 # Every event built and matched, none held or dropped: the
@@ -333,6 +355,12 @@ class Bench:
         self.from_turn = {lead: r['result']['turn'] for lead, r in zip(self.leads(), firsts)}
         while self.busy_tasks():
             time.sleep(.2)
+        if getattr(self.args, 'under_way', False):
+            # Its own name, so the load's rounds never wait on it: a turn
+            # streaming a word a second for a day.
+            self.create(['p0.long'])
+            self.control.request('submit', bot='p0.long', request_id='long', prompt='stream:86400:1000',
+                                 delivery='reject', **{'from': {'bot': 'p0.lead', 'turn': self.from_turn['p0.lead']}})
         self.results['create_s'] = round(time.monotonic() - started, 2)
 
     def log_lines(self):
@@ -387,6 +415,7 @@ class Bench:
         tasks = self.tasks()
         lookout = Sampler(self.lookout.pid) if with_lookout else None
         daemon = Sampler(self.daemon.pid)
+        asked = self.lookout_requests()
         started = time.monotonic()
         submitted, n = 0, 0
         stop = started + seconds
@@ -413,7 +442,24 @@ class Bench:
         if lookout:
             result['lookout'] = lookout.done()
             result['lookout_alive'] = self.lookout.poll() is None
+            # What the lookout asked of the daemon meanwhile (its reads,
+            # notes and listings), and how long they waited there to be
+            # served, as the daemon's `stats` counts the lookout's program.
+            now = self.lookout_requests()
+            count = now['count'] - asked['count']
+            result['lookout_requests'] = {
+                'count': count, 'per_s': round(count / (ran + self.args.settle), 1),
+                'waited_ms': now['waited_ms'] - asked['waited_ms'],
+                'waited_ms_mean': round((now['waited_ms'] - asked['waited_ms']) / count, 2)
+                if count else None}
         return result
+
+    def lookout_requests(self):
+        """The requests the lookout's program made of the daemon so far, and
+        how long they waited there, summed."""
+        programs = self.control.request('stats')['result'].get('programs', {})
+        row = programs.get('lookout', {})
+        return {'count': row.get('count', 0), 'waited_ms': row.get('waited_ms', 0)}
 
     def running_tasks(self):
         """Tasks with a turn running or queued, as the daemon lists them."""
@@ -507,9 +553,12 @@ class Bench:
                     (note['lead'], note.get('request_id') or f"lookout-{fnv(','.join(note['woke']))}")
                     not in started for note in notes),
                 'submit_ms_p50': pct(sent, .5), 'submit_ms_p95': pct(sent, .95),
+                'submit_ms_p99': pct(sent, .99),
                 'delay_ms_p50': pct(begun, .5), 'delay_ms_p95': pct(begun, .95),
+                'delay_ms_p99': pct(begun, .99),
                 'delay_ms_max': max(begun) if begun else None,
-                'read_ms_p95': pct(reads, .95)}
+                'read_ms_p50': pct(reads, .5), 'read_ms_p95': pct(reads, .95),
+                'read_ms_p99': pct(reads, .99)}
 
     def stop_lookout(self):
         if self.lookout and self.lookout.poll() is None:
@@ -584,10 +633,13 @@ def main():
     parser.add_argument('--idle-s', type=float, default=10)
     parser.add_argument('--phases', default='idle,baseline,load,restart')
     parser.add_argument('--gated', type=int, default=0)
+    parser.add_argument('--under-way', action='store_true',
+                        help='keep one turn under way from before the load until after the restart')
     parser.add_argument('--rules', action='store_true',
                         help="give each lead's tasks subscription a filter and steer that match as they would")
     parser.add_argument('--out')
     parser.add_argument('--sonny', help='the sonny binary to measure, as one built from another revision')
+    parser.add_argument('--agent', help='the agent binary to run the daemon from')
     args = parser.parse_args()
     if args.lead_ms:
         os.environ['LS_LEAD_MS'] = str(args.lead_ms)

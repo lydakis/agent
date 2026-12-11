@@ -13,6 +13,8 @@ use tokio::sync::Semaphore;
 
 mod anthropic;
 pub mod aws;
+mod instances;
+pub use instances::Moved;
 pub mod login;
 mod models;
 pub use models::Listed;
@@ -60,9 +62,9 @@ pub(crate) fn writes(kind: &str, name: Option<&str>) -> String {
 }
 
 /// The model's own output cap cut its reply short (`detail` names the cap as
-/// the provider does): the facts a turn tells the model after dropping that
-/// reply, and names if the turn ends on it. `in`: what the reply was writing,
-/// when the stream said.
+/// the provider does): the facts the reply is marked with, and a turn or a
+/// summary that ends on it names. `in`: what the reply was writing, when the
+/// stream said.
 pub(crate) fn cut_short(detail: &str, output_tokens: u64, writing: Option<String>) -> Error {
     let mut facts = json!({"limit":"max_tokens","output_tokens":output_tokens});
     if let Some(writing) = writing {
@@ -83,15 +85,52 @@ pub(crate) fn refused_at(
     facts.insert("written_tokens".into(), json!(written_tokens));
 }
 
+/// The category of a policy stop that a Responses provider (OpenAI's own,
+/// Bedrock's Mantle and Runtime) names by its error code, as Codex types
+/// each one apart (openai/codex 396cf6b, `parse_terminal_provider_error` in
+/// codex-api/src/error.rs): the code without its policy suffix, as Anthropic
+/// names a refusal's `stop_details.category` (`cyber`, `bio`). A response
+/// stopped by the content filter (`incomplete_details.reason`) is
+/// `content_filter` (Codex's `ApiError::ContentFilter`). `invalid_prompt`
+/// names no policy, and Codex reads it as an invalid request.
+pub(crate) fn policy(code: &str) -> Option<&'static str> {
+    match code {
+        "cyber_policy" => Some("cyber"),
+        "bio_policy" => Some("bio"),
+        "content_policy_violation" => Some("content_policy"),
+        "misalignment_policy_violation" => Some("misalignment"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
+    }
+}
+
+/// A request a provider declined on a policy it names: a refusal as
+/// Anthropic's are, with its category, the provider's words on why, and
+/// how far the answer had got.
+pub(crate) fn policy_refusal(
+    category: &str,
+    why: Option<String>,
+    begun: bool,
+    written_tokens: u64,
+) -> Error {
+    let mut facts = serde_json::Map::new();
+    facts.insert("category".into(), category.into());
+    if let Some(why) = why {
+        facts.insert("explanation".into(), crate::output::bounded(why).into());
+    }
+    refused_at(&mut facts, begun, written_tokens);
+    Error::with("provider_refusal", format!("category {category}")).facts(Value::Object(facts))
+}
+
 /// Whether a declined request's answer had begun.
 pub fn refused_mid_stream(error: &Error) -> bool {
     error.code == "provider_refusal"
         && (error.facts.as_ref()).is_some_and(|facts| facts.get("mid_stream") == Some(&json!(true)))
 }
 
-/// Whether a reply was cut short by the model's own output cap, which a turn
-/// drops and goes on past. Other incomplete answers carry facts too (the
-/// provider's request id) without `limit`, so it is looked up, not indexed.
+/// Whether a reply was cut short by the model's own output cap. Other
+/// incomplete answers carry facts too (the provider's request id) without
+/// `limit`, so it is looked up, not indexed.
 pub fn was_cut_short(error: &Error) -> bool {
     error.code == "provider_incomplete"
         && (error.facts.as_ref()).is_some_and(|facts| {
@@ -99,6 +138,97 @@ pub fn was_cut_short(error: &Error) -> bool {
                 .get("limit")
                 .is_some_and(|limit| limit == "max_tokens")
         })
+}
+
+/// What a cut reply's facts keep beside it, of what its items leave out to
+/// stay sendable: the exact text of each call's arguments that did not
+/// parse (`arguments`, by call id), and the thinking a cut ended before it
+/// was signed (`thinking`). Nothing of the reply is lost.
+pub(crate) fn cut_facts(
+    error: &mut Error,
+    arguments: serde_json::Map<String, Value>,
+    thinking: Option<String>,
+) {
+    let facts = error.facts.get_or_insert_with(Default::default);
+    if !arguments.is_empty() {
+        facts.insert("arguments".into(), Value::Object(arguments));
+    }
+    if let Some(thinking) = thinking {
+        facts.insert("thinking".into(), json!(thinking));
+    }
+}
+
+/// The object a call's arguments the output cap cut partway hold, closed
+/// as written so far, as Pi salvages them: an open string, array or object
+/// is closed, and a member or element the cut left without a whole value
+/// is left out. `{}` when nothing of it reads as an object.
+pub(crate) fn salvage(partial: &str) -> Value {
+    // Where a member or element ends or a container opens, outside a
+    // string: the text before it closes as a whole value. The latest few,
+    // each with what is open there.
+    const KEPT: usize = 8;
+    let mut open: Vec<u8> = Vec::new();
+    let mut ends: std::collections::VecDeque<(usize, Vec<u8>)> = Default::default();
+    let (mut string, mut escaped) = (false, false);
+    for (at, byte) in partial.bytes().enumerate() {
+        if string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => string = false,
+                _ => {}
+            }
+            continue;
+        }
+        let end = match byte {
+            b'"' => {
+                string = true;
+                None
+            }
+            b'{' | b'[' => {
+                open.push(if byte == b'{' { b'}' } else { b']' });
+                Some(at + 1)
+            }
+            b'}' | b']' => {
+                open.pop();
+                None
+            }
+            b',' => Some(at),
+            _ => None,
+        };
+        if let Some(end) = end {
+            if ends.len() == KEPT {
+                ends.pop_front();
+            }
+            ends.push_back((end, open.clone()));
+        }
+    }
+    let closed = |text: &str, open: &[u8]| -> Option<Value> {
+        let mut whole = String::with_capacity(text.len() + open.len());
+        whole.push_str(text);
+        whole.extend(open.iter().rev().map(|&b| b as char));
+        serde_json::from_str::<Value>(&whole)
+            .ok()
+            .filter(Value::is_object)
+    };
+    // All of it, an open string closed: what was left of an escape goes.
+    let mut whole = partial.to_owned();
+    if string {
+        if let Some(at) = whole.rfind('\\').filter(|&at| whole.len() - at <= 6) {
+            let tail = &whole[at + 1..];
+            if tail.is_empty() || (tail.starts_with('u') && tail.len() < 5) {
+                whole.truncate(at);
+            }
+        }
+        whole.push('"');
+    }
+    closed(&whole, &open)
+        .or_else(|| {
+            ends.iter()
+                .rev()
+                .find_map(|(end, open)| closed(&partial[..*end], open))
+        })
+        .unwrap_or_else(|| json!({}))
 }
 
 /// The code every provider's refusal of a request past the model's context
@@ -239,6 +369,28 @@ impl Speed {
     }
 }
 
+/// Which of its provider's prices a call's input put it at: standard, or
+/// long context once its input is past its model's [`LongContext`]
+/// threshold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTier {
+    #[default]
+    Standard,
+    Long,
+}
+impl ContextTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            ContextTier::Standard => "standard",
+            ContextTier::Long => "long",
+        }
+    }
+    fn is_standard(&self) -> bool {
+        *self == ContextTier::Standard
+    }
+}
+
 /// The tiers faster than standard a model serves; every model serves
 /// standard.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -266,12 +418,18 @@ impl Tiers {
 
 /// The models each kind of endpoint serves faster than standard, by exact
 /// model id: never read from a model's name, so a model not here serves
-/// standard only until a bot's `speeds` names it. Each list claims
-/// only what its endpoint and sign-in are documented to serve.
+/// standard only until a bot's `speeds` or the provider's listing names it.
+/// A listing entry that names `service_tiers` goes over these lists, as
+/// Codex reads its catalog's (`Provider::tiers`); they hold until a
+/// listing answers, and where none names tiers: Claude's and Bedrock's
+/// listings never do, nor OpenAI's on a key. Each list claims only what its
+/// endpoint and sign-in are documented to serve.
 /// - The Claude API's fast mode: Fable 5.2, Mythos 5.2 and Opus 5.5, and
-///   Opus 5 and Opus 4.8 in research preview, under the beta every Claude
-///   API request names (platform.claude.com fast-mode guide, read
-///   2026-11-10). Bedrock serves Claude at standard speed only.
+///   Opus 5 in research preview, under the beta every Claude API request
+///   names (platform.claude.com fast-mode guide, read 2026-11-10). Opus
+///   4.8's fast mode is left out: Anthropic retires it on 2026-11-30, after
+///   which a fast call to it errors. Bedrock serves Claude at standard
+///   speed only.
 /// - OpenAI on an API key: priority on every model Codex's bundled catalog
 ///   gives it (openai/codex 551fc71, models.json), ultrafast on GPT-6.1 Sol
 ///   and GPT-6 Astra (OpenAI's pricing page), and both on GPT-6.2 Astra and
@@ -279,19 +437,19 @@ impl Tiers {
 ///   `priority` still asks for fast, which OpenAI renamed `fast`.
 /// - The ChatGPT sign-in: what Codex's bundled catalog lists for it,
 ///   priority on those models and no ultrafast (openai/codex 5228d94,
-///   models.json); Codex learns any more from the plan's own model listing.
-/// - Bedrock: ultrafast on GPT-6.1 Sol and GPT-6 Astra alone, never
-///   priority, through their `us.` and `global.` profiles, which Codex's
-///   Bedrock runtime catalog lists (model-provider/src/amazon_bedrock/
-///   catalog.rs), and under their bare ids on Mantle in us-east-1 only,
-///   the one region Bedrock documents ultrafast in, though Codex's Mantle
-///   catalog claims them in every Mantle region.
-const CLAUDE_API: [(&str, Tiers); 5] = [
+///   models.json), until the plan's own listing says its models' tiers.
+/// - Bedrock: ultrafast on GPT-6.2 Astra, GPT-6.1 Sol and GPT-6 Astra
+///   alone, never priority, through their `us.` and `global.` profiles on
+///   runtime, and under their bare ids on Mantle in us-east-1 only, the one
+///   region Bedrock documents ultrafast in, though Codex's Mantle catalog
+///   claims them in every Mantle region. Bedrock's model cards (read
+///   2026-11-30) give these three an Ultrafast tier and every other GPT
+///   model Standard alone, Priority and Flex included.
+const CLAUDE_API: [(&str, Tiers); 4] = [
     ("claude-fable-5-2", Tiers::FAST),
     ("claude-mythos-5-2", Tiers::FAST),
     ("claude-opus-5-5", Tiers::FAST),
     ("claude-opus-5", Tiers::FAST),
-    ("claude-opus-4-8", Tiers::FAST),
 ];
 const OPENAI: [(&str, Tiers); 11] = [
     ("gpt-6.2-astra", Tiers::BOTH),
@@ -318,14 +476,19 @@ const CHATGPT: [(&str, Tiers); 9] = [
     ("gpt-5.5", Tiers::FAST),
 ];
 /// Bedrock's cross-region profiles, in any region.
-const BEDROCK_PROFILES: [(&str, Tiers); 4] = [
+const BEDROCK_PROFILES: [(&str, Tiers); 6] = [
+    ("us.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
+    ("global.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
     ("us.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("global.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("us.openai.gpt-6-astra", Tiers::ULTRAFAST),
     ("global.openai.gpt-6-astra", Tiers::ULTRAFAST),
 ];
 /// Bedrock Mantle in us-east-1: the profiles and the bare ids.
-const BEDROCK_MANTLE_US_EAST_1: [(&str, Tiers); 6] = [
+const BEDROCK_MANTLE_US_EAST_1: [(&str, Tiers); 9] = [
+    ("openai.gpt-6.2-astra", Tiers::ULTRAFAST),
+    ("us.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
+    ("global.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
     ("openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("us.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("global.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
@@ -482,6 +645,131 @@ pub struct Provider {
     /// The tiers a bot's `speeds` setting says models serve, over the
     /// catalog's, by model path: a bot's own, as its settings shape it.
     speeds: Option<Speeds>,
+    /// The faster tiers capacity refused lately, by model, shared by every
+    /// clone: calls go at standard until each cools down.
+    cooling: Arc<Cooling>,
+    /// The instances its name spreads bots over, when there are several,
+    /// and which of them this one calls on.
+    instances: Option<Arc<instances::Instances>>,
+    at: usize,
+    /// How request bodies are compressed: as the provider documents, for
+    /// its own endpoint only.
+    encoding: Option<Encoding>,
+}
+
+/// A request body compression a provider accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    /// OpenAI's Responses endpoint (developers.openai.com production best
+    /// practices, read 2026-12-10), as Codex sends it.
+    Zstd,
+    /// Anthropic's Messages endpoint, which takes gzip and no other.
+    Gzip,
+}
+
+impl Encoding {
+    /// Its endpoint's own: Bedrock, OpenRouter and any other URL take the
+    /// body as it is.
+    fn of(family: Family, url: &reqwest::Url) -> Option<Self> {
+        match (family, url.host_str()?) {
+            (Family::Responses, "api.openai.com") => Some(Self::Zstd),
+            (Family::Anthropic, "api.anthropic.com") => Some(Self::Gzip),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
+/// A body shorter than this is sent as it is: compressing it saves less
+/// than it costs.
+const COMPRESS_MIN_BYTES: usize = 2048;
+/// zstd's and gzip's level: fast, as Codex's.
+const COMPRESS_LEVEL: i32 = 3;
+
+/// Faster tiers cooling down after the provider refused them for capacity,
+/// by model: until when, and how many refusals in a row climbed the ladder
+/// its cooldown is read from. Kept in memory only, as the pools are.
+#[derive(Default)]
+pub struct Cooling(std::sync::Mutex<std::collections::HashMap<String, [Cool; 2]>>);
+
+#[derive(Clone, Copy, Default)]
+struct Cool {
+    until: Option<tokio::time::Instant>,
+    /// Refusals since the tier last served a call.
+    streak: u32,
+}
+
+impl Cooling {
+    fn slot(speed: Speed) -> Option<usize> {
+        match speed {
+            Speed::Standard => None,
+            Speed::Fast => Some(0),
+            Speed::Ultrafast => Some(1),
+        }
+    }
+    /// How much longer `speed` cools down for `model`, if it does.
+    fn left(&self, model: &str, speed: Speed) -> Option<Duration> {
+        let slot = Self::slot(speed)?;
+        let map = self.0.lock().unwrap();
+        let until = map.get(model)?[slot].until?;
+        Some(until.saturating_duration_since(tokio::time::Instant::now()))
+            .filter(|left| !left.is_zero())
+    }
+    /// Capacity refused `speed` for `model`: it cools down for `named`, the
+    /// delay the provider gave, else for the ladder's delay at the
+    /// refusal's place in the run. A refusal that arrives while the tier
+    /// already cools, of a call sent before, is the same shortage: it
+    /// extends the cooldown to its own delay and climbs no rung. Returns
+    /// how long the tier now cools.
+    fn cool(
+        &self,
+        model: &str,
+        speed: Speed,
+        named: Option<Duration>,
+        ladder: impl FnOnce(u32) -> Duration,
+    ) -> Duration {
+        let Some(slot) = Self::slot(speed) else {
+            return Duration::ZERO;
+        };
+        let now = tokio::time::Instant::now();
+        let mut map = self.0.lock().unwrap();
+        let cool = &mut map.entry(model.to_owned()).or_default()[slot];
+        if cool.until.is_none_or(|until| until <= now) {
+            cool.streak = cool.streak.saturating_add(1);
+        }
+        let until = now + named.unwrap_or_else(|| ladder(cool.streak));
+        let until = cool.until.map_or(until, |was| was.max(until));
+        cool.until = Some(until);
+        until - now
+    }
+    /// `speed` served a call to `model`: its next refusal starts the ladder
+    /// again. A cooldown that a refusal began while the call ran still
+    /// holds.
+    fn served(&self, model: &str, speed: Speed) {
+        let Some(slot) = Self::slot(speed) else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        let mut map = self.0.lock().unwrap();
+        let Some(cools) = map.get_mut(model) else {
+            return;
+        };
+        let cool = &mut cools[slot];
+        cool.streak = 0;
+        cool.until = cool.until.filter(|until| *until > now);
+        if cools
+            .iter()
+            .all(|cool| cool.streak == 0 && cool.until.is_none())
+        {
+            map.remove(model);
+        }
+    }
 }
 
 /// Who asks for a call.
@@ -490,8 +778,9 @@ pub enum Asker<'a> {
     /// Waits in line for a place on its pool's full ramp.
     Waits,
     /// A turn's own call, by bot and turn: on a full ramp it parks, and is
-    /// woken when a place frees.
-    Turn(&'a str, i64),
+    /// woken when a place frees. The count is how many times the call was
+    /// sent before and failed.
+    Turn(&'a str, i64, u32),
     /// A call beside a turn's own (its summary): on a full ramp it gives
     /// up for now rather than wait behind its own turn.
     Beside,
@@ -568,6 +857,11 @@ pub struct Usage {
     /// though a faster one was asked, else the one the call asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
+    /// The call's tier by its input, as its bot's `long_context` puts it,
+    /// for the model that served it: set where it is recorded. After a
+    /// fallback or on a summary, each of `models` has its own.
+    #[serde(skip_serializing_if = "ContextTier::is_standard")]
+    pub tier: ContextTier,
 }
 impl Usage {
     /// The output of the attempt that answered, which `model_ms` times:
@@ -576,6 +870,14 @@ impl Usage {
         self.models
             .last()
             .map_or(self.output_tokens, |m| m.output_tokens)
+    }
+    /// What the next call reads before anything new: the input of the
+    /// attempt that answered and what it wrote, not every billed attempt's.
+    pub fn context_after(&self) -> u64 {
+        match self.models.last() {
+            Some(last) => last.input_tokens + last.output_tokens,
+            None => self.input_tokens + self.output_tokens,
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -592,6 +894,9 @@ pub struct ModelTokens {
     pub cache_write_tokens: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub cache_write_1h_tokens: u64,
+    /// This attempt's tier by its own input.
+    #[serde(skip_serializing_if = "ContextTier::is_standard")]
+    pub tier: ContextTier,
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -610,6 +915,13 @@ pub struct Completion {
     /// The provider paused a long run of its own tools (Anthropic's
     /// `pause_turn`): sending the history again, reply included, resumes it.
     pub paused: bool,
+    /// The model's own output cap cut the reply short, as Pi's `length`
+    /// stop: `items` hold what of it each provider takes back, and `calls`
+    /// its calls, which never run. The error is the one the reply ends a
+    /// call that cannot keep it (a summary) with, as [`cut_short`] makes
+    /// it; its facts name what was left out of `items` to keep them
+    /// sendable (see [`cut_facts`]).
+    pub cut: Option<Error>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ToolCall {
@@ -813,8 +1125,8 @@ where
 }
 
 enum Parser {
-    Responses(responses::State),
-    Anthropic(anthropic::State),
+    Responses(Box<responses::State>),
+    Anthropic(Box<anthropic::State>),
 }
 impl Parser {
     fn frame(&mut self, frame: &[u8]) -> Result<Frame> {
@@ -883,6 +1195,7 @@ impl Provider {
             (Family::Responses, Some(("us-east-1", "bedrock-mantle"))) => &BEDROCK_MANTLE_US_EAST_1,
             (Family::Responses, Some(_)) => &BEDROCK_PROFILES,
         };
+        let encoding = Encoding::of(family, &url);
         Ok(Self {
             transport,
             pools: Arc::new(pace::Pools::default()),
@@ -904,6 +1217,10 @@ impl Provider {
             listing: Arc::default(),
             name: None,
             speeds: None,
+            cooling: Arc::default(),
+            instances: None,
+            at: 0,
+            encoding,
         })
     }
     /// The name this provider is bound to, which the model paths a bot's
@@ -912,8 +1229,12 @@ impl Provider {
         self.name = Some(name.into());
         self
     }
-    /// Model pool levels behind this provider, for `stats`.
+    /// Model pool levels behind this provider, for `stats`: each
+    /// instance's, by name, when it has several.
     pub fn status(&self) -> serde_json::Value {
+        self.instances_status().unwrap_or_else(|| self.own_status())
+    }
+    fn own_status(&self) -> serde_json::Value {
         let mut status = serde_json::json!({
             "pools": self.pools.status(),
         });
@@ -934,18 +1255,24 @@ impl Provider {
         Ok(self)
     }
 
-    /// The bot was deleted; close its connection.
+    /// The bot was deleted; close its connections.
     pub fn forget(&self, bot: &str) {
-        if let Some(sockets) = &self.sockets {
-            sockets.forget(bot);
+        for instance in self.each_instance() {
+            if let Some(sockets) = &instance.sockets {
+                sockets.forget(bot);
+            }
         }
+        self.forget_instance(bot);
     }
 
     /// The bot recorded the response it was just given as these node ids.
-    /// Its next window can then continue from that response.
+    /// Its next window can then continue from that response, on the
+    /// instance whose connection holds it.
     pub fn recorded(&self, bot: &str, ids: &[i64]) {
-        if let Some(sockets) = &self.sockets {
-            sockets.recorded(bot, ids);
+        for instance in self.each_instance() {
+            if let Some(sockets) = &instance.sockets {
+                sockets.recorded(bot, ids);
+            }
         }
     }
     /// Whether the endpoint takes OpenAI's custom tools, whose call is
@@ -1003,11 +1330,15 @@ impl Provider {
     }
 
     /// The tiers `model` serves here: the bot's `speeds` for its path when
-    /// one matches, else the catalog's, else none.
+    /// one matches, else what the provider's listing says of it, else the
+    /// catalog's, else none.
     pub fn tiers(&self, model: &str) -> Tiers {
         if let (Some(name), Some(speeds)) = (&self.name, &self.speeds)
             && let Some(tiers) = speeds.get(&format!("{name}/{model}"))
         {
+            return tiers;
+        }
+        if let Some(tiers) = self.listed_tiers(model) {
             return tiers;
         }
         (self.catalog.iter())
@@ -1015,20 +1346,62 @@ impl Provider {
             .map_or(Tiers::NONE, |(_, tiers)| *tiers)
     }
 
-    /// The catalog's models with their faster tiers, as the daemon
-    /// announces them; a bot's `speeds` go over them.
+    /// The models with their faster tiers, as the daemon announces them:
+    /// the catalog's, with what the provider's listing says over them; a
+    /// bot's `speeds` go over both.
     pub fn speeds(&self) -> Value {
-        Value::Object(
-            (self.catalog.iter())
-                .map(|(model, tiers)| ((*model).to_owned(), json!(tiers.names())))
-                .collect(),
-        )
+        self.speeds_over(self.listed_speeds())
+    }
+
+    /// The catalog's models with `listed` tiers over them.
+    fn speeds_over(&self, listed: impl IntoIterator<Item = (String, Tiers)>) -> Value {
+        let mut speeds: serde_json::Map<String, Value> = (self.catalog.iter())
+            .map(|(model, tiers)| ((*model).to_owned(), json!(tiers.names())))
+            .collect();
+        for (model, tiers) in listed {
+            speeds.insert(model, json!(tiers.names()));
+        }
+        Value::Object(speeds)
     }
 
     /// The tier a call to `model` is sent at: the bot's speed where the
     /// model serves it; standard, which sends none, otherwise.
     pub fn speed_for(&self, model: &str) -> Option<Speed> {
         self.speed.filter(|speed| self.tiers(model).serves(*speed))
+    }
+
+    /// How much longer the tier a call to `model` would ask for cools down
+    /// after capacity refused it, if it does: until then its calls go at
+    /// standard.
+    pub fn cooling(&self, model: &str) -> Option<Duration> {
+        self.cooling.left(model, self.speed_for(model)?)
+    }
+
+    /// Capacity refused the tier a call to `model` asked for: it cools down
+    /// for `named`, else for `ladder`'s delay at its refusals in a row, for
+    /// every clone of this provider. How long, or none at standard.
+    pub fn cool(
+        &self,
+        model: &str,
+        named: Option<Duration>,
+        ladder: impl FnOnce(u32) -> Duration,
+    ) -> Option<Duration> {
+        let speed = self.speed_for(model)?;
+        Some(self.cooling.cool(model, speed, named, ladder))
+    }
+
+    /// The tier a call to `model` asked for served it: its ladder starts
+    /// over.
+    pub fn served_at_speed(&self, model: &str) {
+        if let Some(speed) = self.speed_for(model) {
+            self.cooling.served(model, speed);
+        }
+    }
+
+    /// This provider at standard speed, for the calls a cooling tier's
+    /// would have been; its pools and cooldowns are this one's.
+    pub fn at_standard(&self) -> Self {
+        self.clone().with_speed(None)
     }
 
     /// The value `speed` is sent as: Claude's `speed`, or OpenAI's
@@ -1512,6 +1885,28 @@ impl Provider {
         (reqwest::Body::wrap_stream(framed(prefix, items)), len)
     }
 
+    /// The body to send, its length, and its encoding: compressed when the
+    /// provider takes that and it is long enough to be worth it, else as
+    /// [`Self::body`].
+    async fn encoded_body(
+        &self,
+        prefix: Bytes,
+        items: &Items,
+    ) -> Result<(reqwest::Body, usize, Option<Encoding>)> {
+        let raw = prefix.len() + items.bytes + 2;
+        match self.encoding.filter(|_| raw >= COMPRESS_MIN_BYTES) {
+            Some(encoding) => {
+                let bytes = compressed(encoding, framed(prefix, items)).await?;
+                let len = bytes.len();
+                Ok((reqwest::Body::from(bytes), len, Some(encoding)))
+            }
+            None => {
+                let (body, len) = self.body(prefix, items);
+                Ok((body, len, None))
+            }
+        }
+    }
+
     /// The input a request of `bytes` reserves beside `output`: about a
     /// token per four bytes, or for a provider that leaves cache reads out
     /// of its limits, the share of that its model's calls have been counting.
@@ -1595,7 +1990,41 @@ impl Provider {
             .as_ref()
             .map(|s| s.token.as_str())
             .or(self.key.as_deref());
-        result.map_err(|error| sanitize_error(self.speed_refused(model, asked, error), key))
+        result.map_err(|error| {
+            let error = sanitize_error(self.speed_refused(model, asked, error), key);
+            self.on_instance(error)
+        })
+    }
+
+    /// Whether a refusal with `code` closes this provider's pool: one for
+    /// its load, and with several instances an allowance spent too, so its
+    /// bots move to another while it lasts.
+    fn closes_pool(&self, code: &str) -> bool {
+        match self.instances {
+            Some(_) => closes(code),
+            None => paced(code),
+        }
+    }
+
+    /// A failure of a call to one of several instances names it: its
+    /// detail leads with the instance, and a refusal that closed its pool
+    /// is kept as why its bots move.
+    fn on_instance(&self, mut error: Error) -> Error {
+        let Some(name) = self.instance_name() else {
+            return error;
+        };
+        if closes(&error.code) {
+            self.closed_by(&error.code);
+        }
+        error.detail = Some(match error.detail.take() {
+            Some(detail) => format!("{name}: {detail}"),
+            None => name.to_owned(),
+        });
+        error
+            .facts
+            .get_or_insert_default()
+            .insert("instance".into(), json!(name));
+        error
     }
 
     async fn complete_inner<F, Fut>(
@@ -1654,9 +2083,10 @@ impl Provider {
             output,
         };
         let waiter = match (request.asker, self.transport.wake.get()) {
-            (Asker::Turn(bot, turn), Some(wake)) => Some(pace::Waiter {
+            (Asker::Turn(bot, turn, tries), Some(wake)) => Some(pace::Waiter {
                 bot: bot.to_owned(),
                 turn,
+                tries,
                 wake: wake.clone(),
             }),
             _ => None,
@@ -1706,7 +2136,7 @@ impl Provider {
         }
         let (cache_key, route, sent) = (request.cache_key, request.route, request.sent);
         let effort_marks = request.effort_marks;
-        let (body, len) = self.body(prefix, &request.items);
+        let (body, len, encoding) = self.encoded_body(prefix, &request.items).await?;
         // The lease lives until this function returns, stream included.
         let (client, _lease) = self.transport.lease();
         // A token can expire while pacing or waiting for admission. Read it
@@ -1721,6 +2151,9 @@ impl Provider {
             .header("content-length", len)
             .header("accept", "text/event-stream")
             .body(body);
+        if let Some(encoding) = encoding {
+            http = http.header("content-encoding", encoding.name());
+        }
         http = match (self.family, key) {
             (Family::Responses, Some(key)) => http.bearer_auth(key),
             (Family::Anthropic, key) => self.anthropic_headers(http, key, effort_marks),
@@ -1802,12 +2235,23 @@ impl Provider {
             if !quota {
                 reservation.learn(&headers, limits);
             }
+            // A spent allowance closes the pool only where another
+            // instance can take its bots meanwhile.
             if status == 429 && body.ramp {
                 pace.ramp_limited(retry_after(&headers));
-            } else if matches!(status, 429 | 529) && !quota {
+            } else if matches!(status, 429 | 529) && (!quota || self.instances.is_some()) {
                 refused(&pace, status != 429, retry_after(&headers));
             }
             reservation.settle(0);
+            // A policy that declined the request before any output is a
+            // refusal over HTTP as inside a stream (Codex reads
+            // `content_policy_violation` from a 400 as from a stream).
+            if status == 400
+                && let Some(category) = body.policy
+            {
+                let refusal = policy_refusal(category, body.detail, false, 0);
+                return Err(with_request(waits(refusal, &headers), request_id.as_ref()));
+            }
             let code = if quota {
                 "provider_quota_exhausted".to_owned()
             } else if status == 413 || (status == 400 && body.context_full) {
@@ -1865,10 +2309,10 @@ impl Provider {
             ));
         }
         let mut parser = match self.family {
-            Family::Responses => Parser::Responses(responses::State::default()),
-            Family::Anthropic => {
-                Parser::Anthropic(anthropic::State::new(self.cache_hour_for(request.model)))
-            }
+            Family::Responses => Parser::Responses(Box::default()),
+            Family::Anthropic => Parser::Anthropic(Box::new(anthropic::State::new(
+                self.cache_hour_for(request.model),
+            ))),
         };
         let unnamed = content_type.is_none();
         let mut frames = 0usize;
@@ -1912,10 +2356,10 @@ impl Provider {
             sent.began(parser.first_output());
         }
         reservation.settle_usage(report.usage.as_ref(), estimate, self.counts_cache_reads());
-        // An overload or rate limit inside the stream tells the pool what
-        // the same refusal before it would.
+        // A refusal inside the stream tells the pool what the same refusal
+        // before it would.
         if let Err(error) = &result
-            && paced(&error.code)
+            && self.closes_pool(&error.code)
         {
             refused(
                 &pace,
@@ -1930,7 +2374,7 @@ impl Provider {
             .finish()
             .inspect(|_| pace.accepted())
             .inspect_err(|error| {
-                if paced(&error.code) {
+                if self.closes_pool(&error.code) {
                     refused(
                         &pace,
                         overload(&error.code),
@@ -2031,7 +2475,7 @@ impl Provider {
                             if let Some(headers) = &failure.headers {
                                 reservation.learn(headers, limits);
                             }
-                            limit(pace, &failure);
+                            limit(pace, &failure, self.closes_pool(&failure.error.code));
                             reservation.settle(0);
                         }
                         if failure.status == Some(401)
@@ -2120,7 +2564,7 @@ impl Provider {
                 if let Some(headers) = failure.headers.as_deref() {
                     reservation.learn(headers, limits);
                 }
-                limit(pace, &failure);
+                limit(pace, &failure, self.closes_pool(&failure.error.code));
                 session.failed(&failure);
                 keep &= !failure.dead;
                 // A refusal ran no inference; anything else may have.
@@ -2171,6 +2615,12 @@ async fn login_refused(
             ),
         ),
     })
+}
+
+/// A refusal that closes the pool it was refused from where the provider
+/// has several instances: one for its load, or for an allowance spent.
+pub fn closes(code: &str) -> bool {
+    paced(code) || code == "provider_quota_exhausted"
 }
 
 /// A refusal for the provider's load, which holds its whole pool.
@@ -2256,10 +2706,10 @@ pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 }
 
 /// Tell the model's pool of a refusal a socket reported: a 429 or 529
-/// status with its `retry-after`, as on HTTP, or an in-stream rate limit or
-/// overload with the delay it names.
-fn limit(pace: &pace::Pace, failure: &socket::Failure) {
-    if matches!(failure.status, Some(429 | 529)) || paced(&failure.error.code) {
+/// status with its `retry-after`, as on HTTP, or an in-stream refusal that
+/// `closes` it (`Provider::closes_pool`) with the delay it names.
+fn limit(pace: &pace::Pace, failure: &socket::Failure, closes: bool) {
+    if matches!(failure.status, Some(429 | 529)) || closes {
         let after = failure
             .headers
             .as_deref()
@@ -2283,6 +2733,49 @@ fn framed(
         .chain(items.stream())
         .chain(stream::iter([Ok(Bytes::from_static(b"]}"))]))
         .filter(|chunk| std::future::ready(!matches!(chunk, Ok(bytes) if bytes.is_empty())))
+}
+
+/// Writes each chunk as it comes into `encoder`.
+fn feed(
+    encoder: &mut impl std::io::Write,
+    chunks: &mut tokio::sync::mpsc::Receiver<Bytes>,
+) -> std::io::Result<()> {
+    while let Some(chunk) = chunks.blocking_recv() {
+        encoder.write_all(&chunk)?;
+    }
+    Ok(())
+}
+
+/// `body` compressed with `encoding` on the blocking pool, so the
+/// runtime's thread never waits on it.
+async fn compressed(
+    encoding: Encoding,
+    body: impl Stream<Item = std::io::Result<Bytes>>,
+) -> Result<Vec<u8>> {
+    let failed = |e: std::io::Error| Error::with("provider_compress_failed", e.to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let work = tokio::task::spawn_blocking(move || match encoding {
+        Encoding::Zstd => {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), COMPRESS_LEVEL)?;
+            feed(&mut encoder, &mut rx).and_then(|()| encoder.finish())
+        }
+        Encoding::Gzip => {
+            let level = flate2::Compression::new(COMPRESS_LEVEL as u32);
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+            feed(&mut encoder, &mut rx).and_then(|()| encoder.finish())
+        }
+    });
+    let mut body = std::pin::pin!(body);
+    while let Some(chunk) = body.next().await {
+        // A send fails only when the work failed: its error says why.
+        if tx.send(chunk.map_err(failed)?).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    work.await
+        .map_err(|e| Error::with("provider_compress_failed", e.to_string()))?
+        .map_err(failed)
 }
 
 /// A `response.create` event: the request fields, the continuation if any,
@@ -2343,10 +2836,24 @@ pub type Windows = ByModel<u64>;
 /// `speeds` setting, which its client sends from the person's `[speeds]`.
 pub type Speeds = ByModel<Tiers>;
 
+/// The input tokens past which each model's provider prices a whole request
+/// at its long-context rates, by model path: GPT-5.4 and later past 272,000
+/// on OpenAI and Bedrock, Claude Haiku 5.5 past 100,000. A call whose input,
+/// cache reads and writes included, is past its model's is filed under
+/// [`ContextTier::Long`], so a client prices it apart, as Pi's model cost
+/// tiers do (`inputTokensAbove`). A bot's `long_context` setting, which its
+/// client sends from the person's price sheet.
+pub type LongContext = ByModel<Above>;
+
+/// A [`LongContext`] threshold, in input tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Above(pub u64);
+
 /// The model a request a safety classifier declined goes to, by the
 /// declined model's path, for a bot that names none of its own: a person's
-/// `[fallbacks]`, read by the daemon as it starts, so an entry reaches every
-/// bot, also one made before it.
+/// `[fallbacks]`, read by the daemon as it starts and again with its
+/// providers when their config file changes, so an entry reaches every bot,
+/// also one made before it, from its next turn.
 pub type Fallbacks = ByModel<String>;
 
 /// The least window a pattern may set: the least compaction threshold.
@@ -2498,6 +3005,44 @@ impl Fallbacks {
             (self.0.iter())
                 .map(|(pattern, model)| (pattern.clone(), json!(model)))
                 .collect(),
+        )
+    }
+}
+
+impl LongContext {
+    /// The tier a call on `path`, `PROVIDER/MODEL`, falls in by its
+    /// `input` tokens.
+    pub fn tier(&self, path: &str, input: u64) -> ContextTier {
+        match self.find(path) {
+            Some(Above(above)) if input > *above => ContextTier::Long,
+            _ => ContextTier::Standard,
+        }
+    }
+}
+
+/// `{PATTERN: TOKENS}`, as the setting is given and kept.
+impl Serialize for LongContext {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|(pattern, Above(tokens))| (pattern, tokens)),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for LongContext {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Self::from_map(
+            deserializer,
+            "long_context",
+            "PROVIDER/MODEL patterns, * and ? wildcards, each a number of input tokens",
+            |tokens: u64| Some(Above(tokens)),
         )
     }
 }
@@ -2676,6 +3221,8 @@ struct ErrorBody {
     ramp: bool,
     /// A request past the model's context window, by its code.
     context_full: bool,
+    /// The category of a policy that declined the request, by its code.
+    policy: Option<&'static str>,
 }
 
 async fn error_body(response: reqwest::Response) -> Option<ErrorBody> {
@@ -2732,6 +3279,36 @@ pub(crate) fn quota(code: &str) -> bool {
     )
 }
 
+/// A failed response's error code that says the request itself cannot be
+/// served, so asking again gets the same answer: Codex's terminal provider
+/// errors (openai/codex 2026-11-28, `parse_terminal_provider_error` in
+/// codex-api/src/error.rs) that no code of ours names already. Any other
+/// failed response is the provider's and is retried, as Codex retries it.
+pub(crate) fn terminal(code: &str) -> bool {
+    matches!(
+        code,
+        "credit_balance_exhausted"
+            | "usage_not_included"
+            | "invalid_prompt"
+            | "api_key_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "organization_spend_limit_exceeded"
+            | "inference_hook_denied"
+            | "invalid_access_program"
+            | "unsupported_access_program"
+            | "access_program_not_enabled"
+            | "budget_reached"
+            | "audio_too_large"
+            | "audio_too_short"
+            | "invalid_audio"
+            | "invalid_audio_data"
+            | "invalid_audio_format"
+            | "missing_audio_sample_rate"
+            | "flex_unavailable"
+            | "model_not_found"
+    )
+}
+
 /// The namespace a ChatGPT plan request groups the bot's tools under.
 const PLAN_NAMESPACE: &str = "agent";
 
@@ -2768,6 +3345,7 @@ fn parse_error_body(body: &[u8], expects_json: bool) -> Option<ErrorBody> {
             .iter()
             .any(|field| field.as_str() == Some("ramp_limit_exceeded")),
             context_full: value["error"]["code"].as_str().is_some_and(context_full),
+            policy: value["error"]["code"].as_str().and_then(policy),
             detail: value
                 .as_str()
                 .or_else(|| value["error"]["message"].as_str())
@@ -4026,7 +4604,7 @@ mod tests {
         let gap = Duration::from_millis(100);
         let bound = Duration::from_millis(300);
         let body = pings(6, gap).map(Ok::<_, std::convert::Infallible>);
-        let mut parser = Parser::Anthropic(anthropic::State::new(false));
+        let mut parser = Parser::Anthropic(Box::new(anthropic::State::new(false)));
         let mut text = String::new();
         let mut delta = |delta| {
             if let Delta::Text(_, part) = delta {
@@ -4073,7 +4651,7 @@ mod tests {
                 .chain(std::iter::repeat_n(Bytes::from(delta), pieces))
                 .map(Ok::<_, std::convert::Infallible>),
         );
-        let mut parser = Parser::Anthropic(anthropic::State::new(false));
+        let mut parser = Parser::Anthropic(Box::new(anthropic::State::new(false)));
         let mut read = 0usize;
         let mut delta = |delta| {
             if let Delta::Text(_, part) = delta {
@@ -4324,6 +4902,122 @@ mod tests {
         assert!(was_cut_short(&capped));
     }
 
+    /// A Responses provider's policy stop is a refusal with its category
+    /// whichever way it arrives over HTTP: a 400 before any output, a
+    /// failed stream, or a stream the content filter stopped.
+    #[tokio::test]
+    async fn a_policy_stop_over_http_is_a_refusal_with_its_category() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let declined = r#"{"error":{"message":"Declined.","type":"invalid_request_error","code":"content_policy_violation"}}"#;
+            let stream = |event: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {event}\n\n"
+                )
+            };
+            let replies = [
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{declined}",
+                    declined.len()
+                ),
+                stream(
+                    r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"bio_policy","message":"Flagged."}}}"#,
+                ),
+                stream(
+                    r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#,
+                ),
+            ];
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let provider = Provider::new(
+            Transport::new(0, 1).unwrap(),
+            Family::Responses,
+            &url,
+            Some("k".into()),
+        )
+        .unwrap();
+        let tools = none();
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            let request = Request {
+                model: "m",
+                instructions: "",
+                reasoning: None,
+                tools: &tools,
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::empty(),
+                chain: None,
+                route: None,
+                sent: None,
+            };
+            let error = provider
+                .complete(request, |_| async { Ok(()) })
+                .await
+                .unwrap_err();
+            errors.push(error);
+        }
+        let facts = |error: &Error| Value::Object(*error.facts.clone().unwrap());
+        assert_eq!(errors[0].code, "provider_refusal");
+        assert_eq!(errors[0].detail.as_deref(), Some("category content_policy"));
+        assert_eq!(
+            facts(&errors[0]),
+            json!({"category":"content_policy","explanation":"Declined.","mid_stream":false,
+                "written_tokens":0})
+        );
+        assert_eq!(errors[1].code, "provider_refusal");
+        assert_eq!(
+            facts(&errors[1]),
+            json!({"category":"bio","explanation":"Flagged.","mid_stream":false,
+                "written_tokens":0})
+        );
+        assert_eq!(errors[2].code, "provider_refusal");
+        assert_eq!(
+            facts(&errors[2]),
+            json!({"category":"content_filter","mid_stream":false,"written_tokens":0})
+        );
+    }
+
+    #[test]
+    fn arguments_the_cap_cut_close_as_written_so_far() {
+        for (partial, salvaged) in [
+            (
+                r#"{"path":"a.txt","content":"par"#,
+                json!({"path":"a.txt","content":"par"}),
+            ),
+            (r#"{"path":"a.txt","cont"#, json!({"path":"a.txt"})),
+            (r#"{"path":"a.txt","content":"#, json!({"path":"a.txt"})),
+            (r#"{"n":12"#, json!({"n":12})),
+            (r#"{"ok":tru"#, json!({})),
+            (r#"{"a":[1,2,{"b":"c"#, json!({"a":[1,2,{"b":"c"}]})),
+            (r#"{"a":[1,2,"#, json!({"a":[1,2]})),
+            (r#"{"text":"line\"#, json!({"text":"line"})),
+            (r#"{"text":"\u00e"#, json!({"text":""})),
+            (r#"{"text":"q\"uote"#, json!({"text":"q\"uote"})),
+            (r#"{"#, json!({})),
+            ("", json!({})),
+            ("[1,2", json!({})),
+        ] {
+            assert_eq!(salvage(partial), salvaged, "{partial}");
+        }
+    }
+
     #[test]
     fn an_error_body_keeps_a_top_level_detail() {
         let body = parse_error_body(br#"{"detail":"Unsupported region."}"#, true).unwrap();
@@ -4361,7 +5055,7 @@ mod tests {
         let dir = login::tests::temp("login-headers");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "synthetic-token");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (seen, head) = tokio::sync::oneshot::channel();
@@ -4543,7 +5237,7 @@ mod tests {
         )])
         .await;
         let login = Arc::new(
-            login::Login::open(&path, None)
+            login::Login::open(&path)
                 .unwrap()
                 .with_token_url(&token_url)
                 .unwrap(),
@@ -4629,7 +5323,7 @@ mod tests {
         let dir = login::tests::temp("socket-relogin");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "first");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (seen, mut upgrades) = tokio::sync::mpsc::unbounded_channel();
@@ -4706,6 +5400,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One socket per bot per instance: a bot that moves closes the one it
+    /// leaves and opens one on the next, signed as that account.
+    #[tokio::test]
+    async fn a_bot_that_moves_closes_its_socket_and_opens_one_on_the_next() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::{Message, handshake::server};
+        let dir = login::tests::temp("socket-instances");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, mut upgrades) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    #[allow(clippy::result_large_err)] // The handshake callback's own signature.
+                    let record = |request: &server::Request, response| {
+                        let bearer = request.headers().get("authorization").cloned();
+                        let _ = seen.send(bearer.unwrap().to_str().unwrap().to_owned());
+                        Ok(response)
+                    };
+                    let mut socket = tokio_tungstenite::accept_hdr_async(stream, record)
+                        .await
+                        .unwrap();
+                    while let Some(Ok(Message::Text(_))) = socket.next().await {
+                        let event = concat!(
+                            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",",
+                            "\"status\":\"completed\",\"output\":[],",
+                            "\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}",
+                        );
+                        socket.send(Message::text(event)).await.unwrap();
+                    }
+                });
+            }
+        });
+        let each = ["a", "b"].map(|account| {
+            let path = dir.join(format!("chatgpt@{account}.json"));
+            login::tests::save(&path, account);
+            let login = Arc::new(login::Login::open(&path).unwrap());
+            let provider =
+                Provider::new(Transport::new(0, 1).unwrap(), Family::Responses, &url, None)
+                    .unwrap()
+                    .with_login(login)
+                    .unwrap()
+                    .with_socket()
+                    .unwrap();
+            (format!("chatgpt@{account}"), provider)
+        });
+        let pooled = Provider::over(each.into()).unwrap();
+        let tools = none();
+        let request = || Request {
+            model: "m",
+            instructions: "",
+            reasoning: None,
+            tools: &tools,
+            allow_tool_calls: true,
+            output_schema: None,
+            web_search: false,
+            fallback_credit: None,
+            effort_marks: false,
+            asker: Asker::Waits,
+            cache_key: None,
+            items: Items::empty(),
+            chain: Some(Chain {
+                bot: "b",
+                window: None,
+                tail: Box::new(|_| Items::empty()),
+            }),
+            route: None,
+            sent: None,
+        };
+        let open = |name: &str| {
+            let (_, one) = (pooled.bound_instances().into_iter())
+                .find(|(bound, _)| *bound == name)
+                .unwrap();
+            one.sockets.as_ref().unwrap().open()
+        };
+        let (home, _) = pooled.instance("b", "k", "m");
+        let home_name = home.instance_name().unwrap().to_owned();
+        home.complete(request(), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        let home_bearer = upgrades.try_recv().unwrap();
+        assert_eq!(
+            home_bearer,
+            format!("Bearer {}", &home_name["chatgpt@".len()..])
+        );
+        assert_eq!(open(&home_name), 1);
+        // Home closes: the bot moves, its socket there closes, and the next
+        // call opens one as the other account.
+        home.pools
+            .get(&pooled.pool_key("m"))
+            .limited(Some(Duration::from_secs(30)));
+        let (next, moved) = pooled.instance("b", "k", "m");
+        let next_name = next.instance_name().unwrap().to_owned();
+        assert_eq!(moved.unwrap().to.as_ref(), next_name);
+        assert_eq!(open(&home_name), 0);
+        next.complete(request(), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            upgrades.try_recv().unwrap(),
+            format!("Bearer {}", &next_name["chatgpt@".len()..])
+        );
+        assert_eq!(open(&next_name), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Over a socket too, a whole response has no bound: messages that
     /// add up past one message's bound read to the response's end.
     #[tokio::test]
@@ -4715,7 +5517,7 @@ mod tests {
         let dir = login::tests::temp("socket-long");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "token");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let piece = "x".repeat(1024 * 1024);
@@ -4856,9 +5658,8 @@ mod tests {
         login::tests::save(&path, "stale");
         let (token_url, _bodies) =
             login::tests::token_server(vec![(400, r#"{"error":"invalid_grant"}"#.into())]).await;
-        let credentials = crate::tools::Credentials::default();
         let login = Arc::new(
-            login::Login::open(&path, Some(credentials.clone()))
+            login::Login::open(&path)
                 .unwrap()
                 .with_token_url(&token_url)
                 .unwrap(),
@@ -4900,7 +5701,7 @@ mod tests {
         );
         assert!(!detail.contains("stale"));
         // Signed in again: the refusal becomes a retryable error, and the
-        // retry carries the new token, which is redacted from then on.
+        // retry carries the new token.
         login::tests::save(&path, "fresh");
         let error = provider
             .complete(request(), |_| async { Ok(()) })
@@ -4913,14 +5714,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(completion.items.len(), 1);
-        assert_eq!(
-            credentials.redact("stale fresh".into()),
-            "[redacted by agent] [redacted by agent]"
-        );
         assert!(
             Provider::new(Transport::new(0, 1).unwrap(), Family::Anthropic, &url, None)
                 .unwrap()
-                .with_login(Arc::new(login::Login::open(&path, None).unwrap()))
+                .with_login(Arc::new(login::Login::open(&path).unwrap()))
                 .is_err()
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -4931,7 +5728,7 @@ mod tests {
         let dir = login::tests::temp("admission-login");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "stale");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let transport = Transport::new(1, 1).unwrap();
         let admission = transport.starting.acquire().await.unwrap();
         let url = gated("fresh").await;
@@ -5200,6 +5997,83 @@ mod tests {
         assert_eq!(chunks, [Bytes::from_static(b"]}")]);
     }
 
+    /// A faster tier capacity refused cools down for the provider's delay,
+    /// else the ladder's at its refusals in a row, for every clone of the
+    /// provider: its calls go at standard meanwhile, the bot's speed kept.
+    /// A refusal during the cooldown climbs no rung; one after it does; a
+    /// call the tier serves starts the ladder over.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_tier_cools_down_and_comes_back() {
+        let transport = Transport::new(64, 1).unwrap();
+        let provider = Provider::new(
+            transport,
+            Family::Anthropic,
+            "https://api.example.test",
+            None,
+        )
+        .unwrap();
+        let fast = provider.clone().with_speed(Some(Speed::Fast));
+        let opus = "claude-opus-5-5";
+        let ladder = |streak: u32| Duration::from_secs(u64::from(streak) * 10);
+        assert_eq!(fast.cooling(opus), None);
+        // Standard has no tier to cool, nor a model with no faster tier.
+        assert_eq!(provider.cool(opus, None, ladder), None);
+        assert_eq!(fast.cool("claude-haiku-4-5", None, ladder), None);
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        // Another bot's clone sees it; at standard it asks for no tier.
+        let other = provider.clone().with_speed(Some(Speed::Fast));
+        assert_eq!(other.cooling(opus), Some(Duration::from_secs(10)));
+        assert_eq!(fast.at_standard().speed_for(opus), None);
+        assert_eq!(fast.at_standard().cooling(opus), None);
+        assert_eq!(fast.speed_for(opus), Some(Speed::Fast));
+        // A refusal of a call sent before is the same shortage: it climbs
+        // no rung, and extends the cooldown to its own delay, never less.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        assert_eq!(
+            fast.cool(opus, Some(Duration::from_secs(2)), ladder),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            fast.cool(opus, Some(Duration::from_secs(12)), ladder),
+            Some(Duration::from_secs(12))
+        );
+        tokio::time::advance(Duration::from_secs(12)).await;
+        assert_eq!(fast.cooling(opus), None);
+        // Refused again after it came back: the next rung.
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(20)));
+        // A call sent before that the tier still served leaves the
+        // cooldown as it is, and starts the ladder over.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        fast.served_at_speed(opus);
+        assert_eq!(fast.cooling(opus), Some(Duration::from_secs(15)));
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(fast.cooling(opus), None);
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        // Served after it cools, the ladder starts over too.
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(20)));
+        tokio::time::advance(Duration::from_secs(20)).await;
+        fast.served_at_speed(opus);
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        // Each tier cools apart.
+        let sol = "gpt-6.1-sol";
+        let responses = Provider::new(
+            Transport::new(64, 1).unwrap(),
+            Family::Responses,
+            "https://api.openai.example.test/v1",
+            None,
+        )
+        .unwrap();
+        let (fast, ultra) = (
+            responses.clone().with_speed(Some(Speed::Fast)),
+            responses.clone().with_speed(Some(Speed::Ultrafast)),
+        );
+        assert!(ultra.cool(sol, None, ladder).is_some());
+        assert_eq!(fast.cooling(sol), None);
+        assert!(ultra.cooling(sol).is_some());
+    }
+
     /// A bot's speed is sent in its family's field to the models that
     /// serve it, and to no other: a model the catalog does not name runs
     /// at standard, as Codex sends a tier only where its catalog lists it.
@@ -5256,6 +6130,13 @@ mod tests {
         assert!(encoded(&fast, haiku).get("speed").is_none());
         assert_eq!(fast.pool_key(haiku), Family::Anthropic.pool_key(haiku));
         assert_eq!(fast.speed_for(haiku), None);
+        // Nor does Opus 4.8, whose fast mode Anthropic retires on
+        // 2026-11-30: its calls go at standard, in the standard pool.
+        let retired = "claude-opus-4-8";
+        assert!(encoded(&fast, retired).get("speed").is_none());
+        assert_eq!(fast.pool_key(retired), Family::Anthropic.pool_key(retired));
+        assert_eq!(fast.speed_for(retired), None);
+        assert!(fast.speeds().get(retired).is_none());
         let standard = at(Family::Anthropic, claude, Some(Speed::Standard));
         assert!(encoded(&standard, opus).get("speed").is_none());
         assert_eq!(standard.pool_key(opus), Family::Anthropic.pool_key(opus));
@@ -5291,8 +6172,9 @@ mod tests {
         let standard = at(Family::Responses, openai, None);
         assert!(encoded(&standard, sol).get("service_tier").is_none());
 
-        // Bedrock: ultrafast on GPT-6.1 Sol and GPT-6 Astra alone, never
-        // priority; Grok on the same binding runs at standard.
+        // Bedrock: ultrafast on GPT-6.2 Astra, GPT-6.1 Sol and GPT-6 Astra
+        // alone, never priority; GPT-6.2 Sol and Grok on the same binding
+        // run at standard.
         let runtime = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1";
         let ultra = at(Family::Responses, runtime, Some(Speed::Ultrafast));
         assert_eq!(
@@ -5302,6 +6184,14 @@ mod tests {
         assert_eq!(
             encoded(&ultra, "global.openai.gpt-6-astra")["service_tier"],
             "ultrafast"
+        );
+        for astra in ["us.openai.gpt-6.2-astra", "global.openai.gpt-6.2-astra"] {
+            assert_eq!(encoded(&ultra, astra)["service_tier"], "ultrafast");
+        }
+        assert!(
+            encoded(&ultra, "global.openai.gpt-6.2-sol")
+                .get("service_tier")
+                .is_none()
         );
         assert!(
             encoded(&ultra, "us.xai.grok-4.7")
@@ -5366,9 +6256,12 @@ mod tests {
                 .tiers(model)
         };
         let (sol, astra) = ("openai.gpt-6.1-sol", "openai.gpt-6-astra");
+        let astra_2 = "openai.gpt-6.2-astra";
         let mantle = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
         assert_eq!(tiers(mantle, sol), Tiers::ULTRAFAST);
         assert_eq!(tiers(mantle, astra), Tiers::ULTRAFAST);
+        assert_eq!(tiers(mantle, astra_2), Tiers::ULTRAFAST);
+        assert_eq!(tiers(mantle, "openai.gpt-6.2-sol"), Tiers::NONE);
         assert_eq!(tiers(mantle, "us.openai.gpt-6.1-sol"), Tiers::ULTRAFAST);
         for elsewhere in [
             "https://bedrock-mantle.us-west-2.api.aws/openai/v1",
@@ -5378,7 +6271,13 @@ mod tests {
         ] {
             assert_eq!(tiers(elsewhere, sol), Tiers::NONE, "{elsewhere}");
             assert_eq!(tiers(elsewhere, astra), Tiers::NONE, "{elsewhere}");
+            assert_eq!(tiers(elsewhere, astra_2), Tiers::NONE, "{elsewhere}");
             assert_eq!(tiers(elsewhere, "us.openai.gpt-6.1-sol"), Tiers::ULTRAFAST);
+            assert_eq!(
+                tiers(elsewhere, "global.openai.gpt-6.2-astra"),
+                Tiers::ULTRAFAST
+            );
+            assert_eq!(tiers(elsewhere, "global.openai.gpt-6.2-sol"), Tiers::NONE);
             assert_eq!(
                 tiers(elsewhere, "global.openai.gpt-6-astra"),
                 Tiers::ULTRAFAST
@@ -5392,7 +6291,7 @@ mod tests {
         let key = tiers(url, "gpt-6.1-sol");
         let chatgpt = Provider::new(transport.clone(), Family::Responses, url, None)
             .unwrap()
-            .with_login(Arc::new(login::Login::open(&path, None).unwrap()))
+            .with_login(Arc::new(login::Login::open(&path).unwrap()))
             .unwrap();
         assert_eq!(key, Tiers::BOTH);
         assert_eq!(chatgpt.tiers("gpt-6.1-sol"), Tiers::FAST);
@@ -5583,5 +6482,346 @@ mod tests {
                 "{wrong}"
             );
         }
+    }
+
+    #[test]
+    fn only_openai_and_anthropic_endpoints_take_compressed_bodies() {
+        let transport = Transport::new(64, 1).unwrap();
+        for (family, url, encoding) in [
+            // OpenAI keys and Sign in with ChatGPT both call this endpoint.
+            (
+                Family::Responses,
+                "https://api.openai.com/v1",
+                Some(Encoding::Zstd),
+            ),
+            (
+                Family::Anthropic,
+                "https://api.anthropic.com/v1",
+                Some(Encoding::Gzip),
+            ),
+            (
+                Family::Anthropic,
+                "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1",
+                None,
+            ),
+            (
+                Family::Responses,
+                "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+                None,
+            ),
+            (
+                Family::Responses,
+                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+                None,
+            ),
+            (Family::Responses, "https://openrouter.ai/api/v1", None),
+            (Family::Responses, "https://gateway.example.test/v1", None),
+            (Family::Anthropic, "http://127.0.0.1:8080/v1", None),
+        ] {
+            let provider = Provider::new(transport.clone(), family, url, None).unwrap();
+            assert_eq!(provider.encoding, encoding, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_bodies_go_compressed() {
+        use std::io::Read;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_capture_server(
+            family: Family,
+        ) -> (String, tokio::sync::oneshot::Receiver<(String, Vec<u8>)>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let header_end = loop {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().unwrap())
+                    })
+                    .expect("content-length header");
+                let mut body = buf[header_end..].to_vec();
+                while body.len() < content_length {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                body.truncate(content_length);
+                let _ = tx.send((head, body));
+                let sse = match family {
+                    Family::Responses => concat!(
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",",
+                        "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",",
+                        "\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],",
+                        "\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+                    ),
+                    Family::Anthropic => concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",",
+                        "\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+            (format!("http://{addr}/v1"), rx)
+        }
+
+        let header = |head: &str, name: &str| -> Option<String> {
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+            })
+        };
+
+        let tools = none();
+        let make_request = |family: Family, text: &str| -> Request<'_> {
+            let item = Bytes::from(family.user_item(text).unwrap());
+            let len = item.len();
+            Request {
+                model: "m",
+                instructions: "test",
+                reasoning: None,
+                tools: &tools,
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::new(len, move || stream::iter([Ok(item.clone())]).boxed()),
+                chain: None,
+                route: None,
+                sent: None,
+            }
+        };
+
+        let transport = Transport::new(64, 1).unwrap();
+
+        // The body arrives compressed and whole, as the provider reads it.
+        for (family, encoding) in [
+            (Family::Responses, Encoding::Zstd),
+            (Family::Anthropic, Encoding::Gzip),
+        ] {
+            let text = "a compressible history ".repeat(1000);
+            let (url, rx) = spawn_capture_server(family).await;
+            let mut provider =
+                Provider::new(transport.clone(), family, &url, Some("k".into())).unwrap();
+            provider.encoding = Some(encoding);
+            let completion = provider
+                .complete(make_request(family, &text), |_| async { Ok(()) })
+                .await
+                .unwrap();
+            assert_eq!(completion.items.len(), 1);
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(
+                header(&head, "content-encoding").as_deref(),
+                Some(encoding.name())
+            );
+            let mut decoded = Vec::new();
+            match encoding {
+                Encoding::Zstd => decoded = zstd::stream::decode_all(&wire[..]).unwrap(),
+                Encoding::Gzip => {
+                    flate2::read::GzDecoder::new(&wire[..])
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+            }
+            assert!(wire.len() * 10 < decoded.len());
+            let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+            let said = match family {
+                Family::Responses => &parsed["input"][1]["content"][0]["text"],
+                Family::Anthropic => &parsed["messages"][0]["content"][0]["text"],
+            };
+            assert_eq!(said, &Value::String(text));
+        }
+
+        // A short body is sent as it is.
+        {
+            let (url, rx) = spawn_capture_server(Family::Responses).await;
+            let mut provider =
+                Provider::new(transport.clone(), Family::Responses, &url, Some("k".into()))
+                    .unwrap();
+            provider.encoding = Some(Encoding::Zstd);
+            provider
+                .complete(make_request(Family::Responses, "short"), |_| async {
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(header(&head, "content-encoding"), None);
+            let parsed: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(parsed["input"][1]["content"][0]["text"], "short");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gzipped_event_stream_is_read_event_by_event() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (got_first_tx, got_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel::<String>();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let mut tmp = [0u8; 4096];
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let _ = accept_tx.send(head);
+
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      content-type: text/event-stream\r\n\
+                      content-encoding: gzip\r\n\
+                      transfer-encoding: chunked\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(
+                b"event: response.output_text.delta\n\
+                  data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"first\"}\n\n",
+            )
+            .unwrap();
+            gz.flush().unwrap();
+            let chunk1 = std::mem::take(gz.get_mut());
+            assert!(!chunk1.is_empty());
+            socket
+                .write_all(format!("{:x}\r\n", chunk1.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk1).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+
+            // Do NOT send event #2 until the client proves it already decoded
+            // and delivered event #1 from the compressed stream.
+            tokio::time::timeout(Duration::from_secs(5), got_first_rx)
+                .await
+                .expect("first SSE event must arrive before server sends second event")
+                .unwrap();
+
+            gz.write_all(
+                b"event: response.output_text.delta\n\
+                  data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"second\"}\n\n\
+                  event: response.completed\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_gz\",\"status\":\"completed\",\
+                  \"output\":[{\"type\":\"message\",\"role\":\"assistant\",\
+                  \"content\":[{\"type\":\"output_text\",\"text\":\"firstsecond\"}]}],\
+                  \"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+            )
+            .unwrap();
+            let chunk2 = gz.finish().unwrap();
+            socket
+                .write_all(format!("{:x}\r\n", chunk2.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk2).await.unwrap();
+            socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let transport = Transport::new(64, 1).unwrap();
+        let provider = Provider::new(
+            transport,
+            Family::Responses,
+            &format!("http://{addr}/v1"),
+            None,
+        )
+        .unwrap();
+        let tools = none();
+        let request = Request {
+            model: "m",
+            instructions: "",
+            reasoning: None,
+            tools: &tools,
+            allow_tool_calls: true,
+            output_schema: None,
+            web_search: false,
+            fallback_credit: None,
+            effort_marks: false,
+            asker: Asker::Waits,
+            cache_key: None,
+            items: Items::empty(),
+            chain: None,
+            route: None,
+            sent: None,
+        };
+        let mut notify = Some(got_first_tx);
+        let mut seen = Vec::new();
+        let completion = provider
+            .complete(request, |delta| {
+                if let Delta::Text(_, text) = delta {
+                    if text == "first"
+                        && let Some(tx) = notify.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    seen.push(text);
+                }
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, vec!["first", "second"]);
+        assert_eq!(completion.items.len(), 1);
+        let item: Value = serde_json::from_slice(&completion.items[0]).unwrap();
+        assert_eq!(item["content"][0]["text"], "firstsecond");
+
+        let head = accept_rx.await.unwrap().to_ascii_lowercase();
+        let accept_encoding = head
+            .lines()
+            .find_map(|l| l.strip_prefix("accept-encoding:"))
+            .expect("client must advertise Accept-Encoding");
+        assert!(accept_encoding.contains("gzip"), "{accept_encoding}");
+        assert!(accept_encoding.contains("zstd"), "{accept_encoding}");
     }
 }

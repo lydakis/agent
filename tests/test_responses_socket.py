@@ -93,17 +93,25 @@ class Socket(socketserver.BaseRequestHandler):
                         'type': 'invalid_request_error', 'code': 'previous_response_not_found',
                         'message': f"Previous response with id '{body['previous_response_id']}' not found."}})
                     continue
+                items = []
                 if body['input'][-1].get('type') == 'function_call_output':
-                    item = {'type': 'message', 'role': 'assistant', 'id': f'msg_{number}',
-                            'content': [{'type': 'output_text', 'text': 'done'}]}
+                    items.append({'type': 'message', 'role': 'assistant', 'id': f'msg_{number}',
+                                  'content': [{'type': 'output_text', 'text': 'done'}]})
                     self.send({'type': 'response.output_text.delta', 'delta': 'done'})
                 else:
-                    item = {'type': 'function_call', 'id': f'fc_{number}', 'call_id': f'call_{number}',
-                            'name': 'echo', 'arguments': json.dumps({'text': 'hi'})}
-                self.send({'type': 'response.output_item.done', 'item': item})
+                    # `says`: words the model writes beside its call.
+                    if self.server.says:
+                        items.append({'type': 'message', 'role': 'assistant', 'id': f'msg_{number}',
+                                      'content': [{'type': 'output_text', 'text': self.server.says}]})
+                        self.send({'type': 'response.output_text.delta', 'delta': self.server.says})
+                    items.append({'type': 'function_call', 'id': f'fc_{number}', 'call_id': f'call_{number}',
+                                  'name': self.server.call, 'arguments': json.dumps({'text': 'hi'})})
+                for item in items:
+                    self.send({'type': 'response.output_item.done', 'item': item})
                 self.send({'type': 'response.completed', 'response': {
-                    'id': f'resp_{number}', 'status': 'completed', 'output': [item],
-                    'usage': {'input_tokens': 10, 'output_tokens': 2}}})
+                    'id': f'resp_{number}', 'status': 'completed', 'output': items,
+                    'usage': {'input_tokens': self.server.input_tokens, 'output_tokens': 2,
+                              'input_tokens_details': {'cached_tokens': self.server.cached}}}})
         except (ConnectionError, OSError):
             pass
 
@@ -114,6 +122,8 @@ def serve(test, forget=(), refuse=0, limited=(), forget_delay=0):
     server.lock, server.connections, server.requests = threading.Lock(), [], []
     server.arrived, server.forget_delay = [], forget_delay
     server.forget, server.refuse, server.limited = set(forget), refuse, set(limited)
+    server.call, server.says = 'echo', ''
+    server.input_tokens, server.cached = 10, 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     test.addCleanup(server.server_close)
     test.addCleanup(server.shutdown)
@@ -138,6 +148,28 @@ class ResponsesSocketTests(unittest.TestCase):
             # The pool stayed closed for the upgrade's retry-after.
             self.assertGreaterEqual(time.monotonic() - started, 0.9)
             self.assertEqual(len(server.connections), 1)
+
+    def test_a_call_past_its_models_long_context_threshold_is_filed_long(self):
+        # Over the socket as over HTTP: GPT's 272,000 input tokens, cache
+        # reads counted, and the whole call at the long tier.
+        root = Path(__file__).resolve().parent.parent
+        server = serve(self)
+        server.input_tokens, server.cached = 272_001, 270_000
+        with tempfile.TemporaryDirectory(dir=root/'.local') as directory:
+            client = Client(root/'.local/target/release/agent', Path(directory)/'agent.db',
+                            f'http://127.0.0.1:{server.server_address[1]}/v1', family='responses-ws')
+            self.addCleanup(client.close)
+            client.request('create', bot='Bob', workspace=directory,
+                           settings={'long_context': {'openai/*': 272_000},
+                                     'context_windows': {'openai/*': 1_000_000}})
+            turn = client.request('submit', bot='Bob', request_id='r', prompt='hello')['result']['message']
+            finished = client.finished(turn)['data']
+            self.assertEqual(finished['status'], 'completed', finished)
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            self.assertEqual([u.get('tier') for u in usage], ['long', 'long'])
+            spent = client.request('usage', since_ms=0)['result']['models']
+            self.assertEqual([(m['tier'], m['input_tokens'], m['cached_input_tokens']) for m in spent],
+                             [('long', 544_002, 540_000)])
 
     def test_a_rate_limited_continuation_is_retried_as_a_continuation(self):
         root = Path(__file__).resolve().parent.parent

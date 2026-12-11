@@ -31,40 +31,25 @@ impl Agent {
     /// Its mark says idle; any other state is said in words too, before
     /// the folder.
     fn about(state: &str, folder: Option<&str>) -> String {
-        let state = Some(state).filter(|state| *state != crate::started::IDLE);
+        let state = Some(state).filter(|state| *state != crate::status::IDLE);
         (state.into_iter().chain(folder))
             .collect::<Vec<_>>()
             .join(" · ")
     }
 }
 
-/// What a `bots` row says its agent is doing, as `/status` reads it: needs
-/// you while it `waits` on the person; else held on a cause, waiting,
-/// rate limited, retrying or working while a turn runs; an ended one as its end
-/// did; one never run starting.
-fn state(bot: &Value, waits: bool) -> String {
-    if waits {
-        return "needs you".to_owned();
-    }
-    let blocked = &bot["waiting_on"]["blocked"];
-    if blocked.is_object() {
-        let code = blocked["code"].as_str().unwrap_or("");
-        let (what, _) = crate::status::held_cause(code, blocked["detail"].as_str());
-        return format!("{}{what}", crate::status::HELD);
-    }
-    match (bot["running_turn"].is_null(), bot["status"].as_str()) {
-        // A call a reviewer weighs waits on no one here.
-        (false, Some("waiting")) if bot["waiting_on"]["approval"] == true => {
-            "waiting on its reviewer".to_owned()
-        }
-        (false, Some("waiting")) => "waiting".to_owned(),
-        (false, Some("paced")) => crate::status::waits_out(&bot["waiting_on"]),
-        (false, _) => "working".to_owned(),
-        (true, _) => match &bot["last"] {
-            Value::Null => "starting".to_owned(),
-            last => crate::started::state(last),
-        },
-    }
+/// What a `bots` row says its agent is doing, as every surface says it
+/// ([`crate::status::state`]): needs you while it `waits` on the person,
+/// done once closed, and an agent it waits on named as `name` names it.
+fn state(bot: &Value, waits: bool, name: &dyn Fn(&str) -> String) -> String {
+    let (turn, closed) = crate::status::Turn::of(bot);
+    let beside = crate::status::Beside {
+        needs_you: waits,
+        listed: true,
+        done: closed,
+        name,
+    };
+    crate::status::state(&turn, &beside).word
 }
 
 pub struct Picker {
@@ -72,90 +57,158 @@ pub struct Picker {
     list: crate::list::Picker,
     /// The agent this window is.
     pub current: String,
+    /// Still read since the key that opened it: what shows is what came
+    /// so far, and the sign under it ([`crate::reading`]).
+    pub reading: Option<std::time::Instant>,
+    /// Why its read failed, shown where the sign was.
+    pub failed: Option<String>,
+    /// The widest name among the rows typing left, as last drawn: a
+    /// frame or an arrow reads it, not every name again.
+    wide: std::cell::RefCell<Option<(crate::list::Shown, usize)>>,
+}
+
+/// The agents in `bots` (the daemon's `bots` rows), ordered for a window
+/// of `current` in folder `workspace`, of project `project` or of none,
+/// and the one to pick: `beside` when listed, else the first that is not
+/// `current`. Those `waits` names wait on the person, as [`crate::needs`]
+/// reads it; `title` gives each one's. Read beside the window, a list of
+/// thousands built off its keys.
+#[allow(clippy::too_many_arguments)]
+pub fn listed(
+    bots: &[Value],
+    waits: impl Fn(&str) -> bool,
+    mut title: impl FnMut(&Value) -> Option<String>,
+    current: &str,
+    project: Option<&str>,
+    workspace: &str,
+    beside: Option<&str>,
+) -> (Vec<Agent>, usize) {
+    let home = project
+        .map(str::to_owned)
+        .or_else(|| crate::project::lead_project(current).map(str::to_owned))
+        .map(|home| format!("{home}."));
+    let rank = |name: &str, bot: &Value| {
+        let here = bot["workspace"].as_str() == Some(workspace);
+        let ours = home.as_deref().is_some_and(|home| name.starts_with(home));
+        let lead = crate::project::is_lead(name);
+        match (lead && here, ours, lead) {
+            (true, ..) => 0,
+            (_, true, _) => 1,
+            (_, _, true) => 2,
+            _ => 3,
+        }
+    };
+    // An agent one waits on is named as `/status` names it: short in this
+    // window's project, whole outside it.
+    let (here, lead) = match home.as_deref().and_then(|home| home.strip_suffix('.')) {
+        Some(here) => match crate::project::is_lead(current) {
+            true => (here.to_owned(), current.to_owned()),
+            false => (here.to_owned(), format!("{here}.lead")),
+        },
+        None => (String::new(), current.to_owned()),
+    };
+    let named = |bot: &str| crate::short(bot, &here, &lead);
+    let mut rows: Vec<(u8, bool, &str, &Value)> = (bots.iter())
+        // Side chats go once idle; they are never switched to, nor
+        // Sonny's own bots, nor a workflow's workers.
+        .filter(|bot| bot["expire_ms"].is_null())
+        .filter_map(|bot| {
+            let name = bot["name"].as_str()?;
+            let kept = !crate::project::is_internal(name) && !crate::workflow::is_worker(name);
+            kept.then(|| (rank(name, bot), !name.ends_with(".lead"), name, bot))
+        })
+        .collect();
+    // Each row's place worked out once, not at each comparison.
+    rows.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    let agents: Vec<Agent> = rows
+        .into_iter()
+        .map(|(rank, _, name, bot)| {
+            let state = state(bot, waits(name), &named);
+            // Another project's folder tells it apart; this project's
+            // are this folder or its copies, which say nothing more.
+            let folder = (bot["workspace"].as_str())
+                .filter(|w| rank > 1 && *w != workspace)
+                .map(|folder| crate::footer::fish(&crate::tilde(folder)));
+            Agent {
+                name: name.to_owned(),
+                title: title(bot).unwrap_or_default(),
+                about: Agent::about(&state, folder.as_deref()),
+                state,
+                folder,
+                ended: (bot["running_turn"].is_null())
+                    .then(|| bot["last"]["turn"].as_i64())
+                    .flatten(),
+            }
+        })
+        .collect();
+    let pick = (agents.iter())
+        .position(|agent| Some(agent.name.as_str()) == beside)
+        .or_else(|| agents.iter().position(|agent| agent.name != current))
+        .unwrap_or(0);
+    (agents, pick)
+}
+
+/// Each agent by its name only, as the list finds them: what an agent is
+/// doing is no name of it.
+fn names(agents: &[Agent]) -> Vec<(String, String)> {
+    (agents.iter())
+        .map(|agent| (agent.name.clone(), String::new()))
+        .collect()
 }
 
 impl Picker {
-    /// The agents in `bots` (the daemon's `bots` rows), ordered for a
-    /// window of `current` in folder `workspace`, of project `project` or
-    /// of none; `beside` picked when listed. Those `waits` names wait on
-    /// the person, as [`crate::needs`] reads it; `title` gives each one's.
+    /// The agents in `bots`, ordered and picked as [`listed`] does.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         bots: &[Value],
         waits: impl Fn(&str) -> bool,
-        mut title: impl FnMut(&Value) -> Option<String>,
+        title: impl FnMut(&Value) -> Option<String>,
         current: &str,
         project: Option<&str>,
         workspace: &str,
         beside: Option<&str>,
         picks: Picks,
     ) -> Self {
-        let home = project
-            .map(str::to_owned)
-            .or_else(|| crate::project::lead_project(current).map(str::to_owned));
-        let rank = |bot: &Value| {
-            let name = bot["name"].as_str().unwrap_or("");
-            let here = bot["workspace"].as_str() == Some(workspace);
-            let ours = home
-                .as_deref()
-                .is_some_and(|home| name.starts_with(&format!("{home}.")));
-            let lead = crate::project::is_lead(name);
-            match (lead && here, ours, lead) {
-                (true, ..) => 0,
-                (_, true, _) => 1,
-                (_, _, true) => 2,
-                _ => 3,
-            }
-        };
-        let mut rows: Vec<&Value> = (bots.iter())
-            // Side chats go once idle; they are never switched to, nor
-            // Sonny's own bots, nor a workflow's workers.
-            .filter(|bot| bot["expire_ms"].is_null())
-            .filter(|bot| {
-                bot["name"].as_str().is_some_and(|n| {
-                    !crate::project::is_internal(n) && !crate::workflow::is_worker(n)
-                })
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            (rank(a).cmp(&rank(b))).then_with(|| {
-                let first = |bot: &Value| !bot["name"].as_str().unwrap_or("").ends_with(".lead");
-                (first(a).cmp(&first(b))).then(a["name"].as_str().cmp(&b["name"].as_str()))
-            })
-        });
-        let agents: Vec<Agent> = rows
-            .into_iter()
-            .map(|bot| {
-                let state = state(bot, waits(bot["name"].as_str().unwrap_or("")));
-                // Another project's folder tells it apart; this project's
-                // are this folder or its copies, which say nothing more.
-                let folder = (bot["workspace"].as_str())
-                    .filter(|w| rank(bot) > 1 && *w != workspace)
-                    .map(|folder| crate::footer::fish(&crate::tilde(folder)));
-                Agent {
-                    name: bot["name"].as_str().unwrap_or("").to_owned(),
-                    title: title(bot).unwrap_or_default(),
-                    about: Agent::about(&state, folder.as_deref()),
-                    state,
-                    folder,
-                    ended: (bot["running_turn"].is_null())
-                        .then(|| bot["last"]["turn"].as_i64())
-                        .flatten(),
-                }
-            })
-            .collect();
-        let pick = (agents.iter())
-            .position(|agent| Some(agent.name.as_str()) == beside)
-            .or_else(|| agents.iter().position(|agent| agent.name != current))
-            .unwrap_or(0);
-        // Found by name only: what an agent is doing is no name of it.
-        let names = (agents.iter())
-            .map(|agent| (agent.name.clone(), String::new()))
-            .collect();
+        let (agents, pick) = listed(bots, waits, title, current, project, workspace, beside);
+        Self::of(agents, pick, picks, current)
+    }
+
+    /// `agents` as [`listed`] gave them, `pick` picked.
+    pub fn of(agents: Vec<Agent>, pick: usize, picks: Picks, current: &str) -> Self {
         Self {
-            list: crate::list::Picker::new(names, pick).weighed(picks),
+            list: crate::list::Picker::new(names(&agents), pick).weighed(picks),
             agents,
             current: current.to_owned(),
+            reading: None,
+            failed: None,
+            wide: Default::default(),
+        }
+    }
+
+    /// The list open before anything of it is read, read since `since`.
+    pub fn reading(current: &str, since: std::time::Instant) -> Self {
+        Self {
+            reading: Some(since),
+            ..Self::of(Vec::new(), 0, Picks::default(), current)
+        }
+    }
+
+    /// `agents` in place of those listed, as the list is read in parts:
+    /// what was typed still narrows it, and the agent the person picked
+    /// stays picked where it is still listed. `whole` once the last part
+    /// came; `picks` once read.
+    pub fn refill(&mut self, agents: Vec<Agent>, pick: usize, picks: Option<Picks>, whole: bool) {
+        if let Some(picks) = picks {
+            self.list.weigh(picks);
+        }
+        let kept = self.list.refill(names(&agents), pick);
+        self.agents = agents;
+        if whole {
+            self.reading = None;
+        }
+        if !kept {
+            self.pick_other();
         }
     }
 
@@ -164,16 +217,22 @@ impl Picker {
         (self.agents.iter()).filter_map(|agent| Some((agent.name.as_str(), agent.ended?)))
     }
 
-    /// `name`'s question of its turn `turn` is open, as its history reads:
-    /// it needs the person, while that turn is still its last.
-    pub fn asks(&mut self, name: &str, turn: i64) {
-        let Some(agent) =
-            (self.agents.iter_mut()).find(|agent| agent.name == name && agent.ended == Some(turn))
-        else {
+    /// Each agent's question of its turn in `open` is open, as its history
+    /// reads: it needs the person, while that turn is still its last. One
+    /// pass over the list, however many there are.
+    pub fn asks(&mut self, open: &[(String, i64)]) {
+        if open.is_empty() {
             return;
-        };
-        agent.state = "needs you".to_owned();
-        agent.about = Agent::about(&agent.state, agent.folder.as_deref());
+        }
+        let open: std::collections::HashSet<(&str, i64)> = (open.iter())
+            .map(|(name, turn)| (name.as_str(), *turn))
+            .collect();
+        for agent in &mut self.agents {
+            if (agent.ended).is_some_and(|turn| open.contains(&(agent.name.as_str(), turn))) {
+                agent.state = crate::status::NEEDS_YOU.to_owned();
+                agent.about = Agent::about(&agent.state, agent.folder.as_deref());
+            }
+        }
     }
 
     /// What is typed to narrow the list.
@@ -184,10 +243,38 @@ impl Picker {
 
     /// The agents typing leaves, best first, each with the chars of its
     /// name typed.
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<(&Agent, Vec<usize>)> {
         (self.list.shown().iter())
             .map(|(at, found)| (&self.agents[*at], found.clone()))
             .collect()
+    }
+
+    /// The rows drawn, with `room` rows free above the composer: the
+    /// row the first of them is among `rows()`, and the columns the
+    /// longest name shown takes, as [`crate::list::lines_of`] pads them.
+    /// Only those drawn are gathered, of a list of thousands.
+    pub fn drawn(&self, room: usize) -> (Vec<(&Agent, Vec<usize>)>, usize, usize) {
+        use unicode_width::UnicodeWidthStr;
+        let shown = self.list.shown();
+        let window = crate::list::window(shown.len(), self.at(), room);
+        let mut was = self.wide.borrow_mut();
+        let wide = match &*was {
+            Some((rows, wide)) if std::rc::Rc::ptr_eq(rows, &shown) => *wide,
+            _ => {
+                let wide = (shown.iter())
+                    .map(|(at, _)| self.agents[*at].name.width())
+                    .max()
+                    .unwrap_or(0);
+                *was = Some((shown.clone(), wide));
+                wide
+            }
+        };
+        let first = window.start;
+        let rows = (shown[window].iter())
+            .map(|(at, found)| (&self.agents[*at], found.clone()))
+            .collect();
+        (rows, first, wide)
     }
 
     /// Where the pick is among `rows()`.
@@ -199,9 +286,17 @@ impl Picker {
     /// window's own agent.
     pub fn narrow(&mut self, filter: String) {
         self.list.narrow(filter);
-        if !self.list.filter().is_empty()
-            && let Some(at) = (self.rows().iter()).position(|(agent, _)| agent.name != self.current)
-        {
+        self.pick_other();
+    }
+
+    /// While something is typed, the best row picked that is not this
+    /// window's own agent.
+    fn pick_other(&mut self) {
+        if self.list.filter().is_empty() {
+            return;
+        }
+        let shown = self.list.shown();
+        if let Some(at) = (shown.iter()).position(|(at, _)| self.agents[*at].name != self.current) {
             self.list.pick_at(at);
         }
     }
@@ -212,8 +307,7 @@ impl Picker {
         let before = self.list.filter().to_owned();
         let act = self.list.event(event);
         if self.list.filter() != before {
-            let filter = self.list.filter().to_owned();
-            self.narrow(filter);
+            self.pick_other();
         }
         if let crate::list::Act::Take(_) = act {
             self.list.took();
@@ -401,5 +495,85 @@ mod tests {
         );
         assert_eq!(names(&picker)[0], "blog.lead");
         assert_eq!(names(&picker).len(), 7);
+    }
+
+    fn part(bots: &[Value]) -> (Vec<Agent>, usize) {
+        listed(
+            bots,
+            |_| false,
+            |_| None,
+            "shop.lead",
+            Some("shop"),
+            "/w/shop",
+            None,
+        )
+    }
+
+    #[test]
+    fn only_the_rows_drawn_are_gathered() {
+        let bots: Vec<Value> = (0..500)
+            .map(|n| json!({"name": format!("shop.t{n:03}"), "workspace": "/w/shop"}))
+            .collect();
+        let (agents, pick) = part(&bots);
+        let mut picker = Picker::of(agents, pick, Picks::default(), "shop.lead");
+        let (rows, first, wide) = picker.drawn(30);
+        assert_eq!(
+            (rows.len(), first, wide),
+            (crate::list::ROWS, 0, "shop.t000".len())
+        );
+        for _ in 0..20 {
+            picker.event(&ratatui::crossterm::event::Event::Key(
+                ratatui::crossterm::event::KeyCode::Down.into(),
+            ));
+        }
+        let (rows, first, _) = picker.drawn(30);
+        assert_eq!(first, 20 + 1 - crate::list::ROWS);
+        assert_eq!(rows.last().unwrap().0.name, "shop.t020");
+    }
+
+    #[test]
+    fn a_list_read_in_parts_fills_in_under_what_the_person_did() {
+        let every = bots();
+        let shop: Vec<Value> = (every.iter())
+            .filter(|bot| bot["name"].as_str().unwrap().starts_with("shop."))
+            .cloned()
+            .collect();
+        let since = std::time::Instant::now();
+        // Open before anything is read; the project's own come first.
+        let mut picker = Picker::reading("shop.lead", since);
+        assert!(picker.reading.is_some() && picker.rows().is_empty());
+        assert!(picker.chosen().is_none());
+        let (agents, pick) = part(&shop);
+        picker.refill(agents, pick, None, false);
+        assert_eq!(picker.reading, Some(since));
+        assert_eq!(picker.chosen().as_deref(), Some("shop.lead.ok"));
+        // Untouched, the whole list picks as a list read at once does.
+        let (agents, pick) = part(&every);
+        let whole = Picker::of(agents, pick, Picks::default(), "shop.lead");
+        let (agents, pick) = part(&every);
+        picker.refill(agents, pick, None, true);
+        assert!(picker.reading.is_none());
+        assert_eq!(names(&picker), names(&whole));
+        assert_eq!(picker.chosen(), whole.chosen());
+        // Moved by the person, their pick stays where it was, and what
+        // they typed still narrows.
+        let mut picker = Picker::reading("shop.lead", since);
+        let (agents, pick) = part(&shop);
+        picker.refill(agents, pick, None, false);
+        picker.narrow("web".into());
+        assert_eq!(picker.chosen().as_deref(), Some("shop.lead.web"));
+        let (agents, pick) = part(&every);
+        picker.refill(agents, pick, None, true);
+        assert_eq!(picker.filter(), "web");
+        assert_eq!(picker.chosen().as_deref(), Some("shop.lead.web"));
+        // Typed for one not read yet: the best row once it is.
+        let mut picker = Picker::reading("shop.lead", since);
+        let (agents, pick) = part(&shop);
+        picker.refill(agents, pick, None, false);
+        picker.narrow("notes".into());
+        assert_eq!(picker.chosen(), None);
+        let (agents, pick) = part(&every);
+        picker.refill(agents, pick, None, true);
+        assert_eq!(picker.chosen().as_deref(), Some("notes"));
     }
 }

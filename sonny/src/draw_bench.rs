@@ -26,12 +26,12 @@ fn rows(p: usize, per: usize) -> Vec<status::Row> {
                 k => (format!("t{}", k - 1), format!("p{p}.t{}", k - 1)),
             };
             let state = match k {
-                0 => "idle",
-                k if (k - 1) % 3 == 0 => "done",
-                1..=4 => "working",
-                _ => "idle",
+                0 => status::IDLE,
+                k if (k - 1) % 3 == 0 => status::DONE,
+                1..=4 => status::WORKING,
+                _ => status::IDLE,
             };
-            let running = state == "working";
+            let running = state == status::WORKING;
             status::Row {
                 name,
                 bot,
@@ -56,7 +56,7 @@ fn rows(p: usize, per: usize) -> Vec<status::Row> {
                 } else {
                     format!("p{p}.lead")
                 },
-                group: status::group(state, running, false, state == "done"),
+                group: status::State::of(state).group,
                 ..Default::default()
             }
         })
@@ -114,7 +114,7 @@ fn draw_bench_projects() {
                     title: format!("Proj {p:03}"),
                     folder: format!("/tmp/w/p{p}"),
                     counts,
-                    state: "working".to_owned(),
+                    state: status::WORKING.to_owned(),
                     last: NOW,
                     agents: status::agents(&format!("Proj {p:03}"), &rows),
                     ..Default::default()
@@ -193,5 +193,59 @@ fn draw_bench_switch() {
                 std::hint::black_box(picker.rows().len());
             }
         });
+    }
+}
+
+/// A tab of `count` rows, long ones wrapping, a lead's task list tagged
+/// at `tasks`, drawn once at 100 columns.
+fn tab(count: usize, tasks: usize) -> crate::screen::Screen {
+    use ratatui::text::Line;
+    let lines: Vec<Line<'static>> = (0..count)
+        .map(|i| match i % 3 {
+            0 => Line::from(format!("• Row {i} of the lead's long day, ").repeat(3)),
+            1 => Line::from(format!("  row {i}")),
+            _ => Line::default(),
+        })
+        .collect();
+    let mut screen = crate::screen::Screen::default();
+    let tag = crate::screen::Mark::Tag(crate::screen::Tag::Tasks(1));
+    screen.push_marked(lines, vec![(tasks, tag)]);
+    drawn(&mut screen);
+    screen
+}
+
+fn drawn(screen: &mut crate::screen::Screen) {
+    let area = ratatui::layout::Rect::new(0, 0, 100, 30);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    screen.render(area, &mut buf, |_| None);
+    std::hint::black_box(buf);
+}
+
+/// A tagged row's change in a tab of 50, 2,000 and 12,000 rows, as a
+/// lead's task states read again every 3 s change it, then the frame:
+/// near the top of the tab, and at its newest rows. The column says rows.
+#[test]
+#[ignore]
+fn draw_bench_relay() {
+    use ratatui::text::Line;
+    for count in [50, 2_000, 12_000] {
+        for (name, at) in [("relay_far_up", 4), ("relay_newest", count - 2)] {
+            let mut screen = tab(count, at);
+            let mut open = false;
+            timed(name, count, || {
+                open = !open;
+                let lines = match open {
+                    true => vec![
+                        Line::from("• Started 2 tasks ▾"),
+                        Line::from("  a: working on the tallies"),
+                        Line::from("  b: done"),
+                    ],
+                    false => vec![Line::from("• Started 2 tasks ▸")],
+                };
+                let tag = crate::screen::Tag::Tasks(1);
+                assert!(screen.replace_tagged(tag, lines, Vec::new()));
+                drawn(&mut screen);
+            });
+        }
     }
 }

@@ -20,8 +20,8 @@ const COMMANDS: &[Command] = &[
         name: "run",
         about: "Send a prompt to a bot, or make one with --new; prints the turn as it runs",
         usage: "run [OPTIONS] [--] PROMPT...",
-        flags: "--bot --new --created-by --fork --allow --expires --detach --delivery --attach-wait --turn --model --workspace --effort --turn-budget-tokens --budget-counts --image --quote --replaces --agents --profile --profile-name --request-id --bot-id --pretty --no-spawn",
-        settings: "--tools --instructions --instructions-file --budget-tokens --compaction-instructions --compaction-instructions-file --compaction-model --no-compaction --fallback --approval --approve --context-bytes --context-items --note-turns --compact-at --compact-keep --compact-tokens --post-turn-compact-percent --max-rounds --max-drops --max-restarts --keep-turns --approval-hold --max-output-tokens --cache-ttl --speed --sandbox --writable --network --trailer --quiet-background --hold --unix-socket --domain --outputs --namespace",
+        flags: "--bot --new --created-by --fork --allow --expires --detach --delivery --attach-wait --turn --model --workspace --effort --speed --turn-budget-tokens --budget-counts --image --quote --replaces --agents --profile --profile-name --request-id --bot-id --pretty --no-spawn",
+        settings: "--tools --without --instructions --instructions-file --budget-tokens --compaction-instructions --compaction-instructions-file --compaction-model --no-compaction --fallback --approval --approve --context-bytes --context-items --note-turns --compact-at --compact-keep --compact-tokens --post-turn-compact-percent --usable-window-percent --max-rounds --max-drops --max-restarts --keep-turns --approval-hold --max-output-tokens --cache-ttl --sandbox --writable --network --trailer --quiet-background --hold --unix-socket --domain --outputs --namespace",
         startup: true,
     },
     Command {
@@ -124,7 +124,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "close",
         about: "Close bots done with, keeping their history: by name, several names, or a pattern's open bots, those with no turn for a while alone; a turn one runs stops",
-        usage: "close (--bot NAME|GLOB [--bot-id N] [--no-turn-since DURATION] | NAME...)",
+        usage: "close (--bot NAME [--bot-id N] | --bot GLOB [--no-turn-since DURATION] | NAME...)",
         flags: "--bot --bot-id --no-turn-since --pretty --no-spawn",
         settings: "",
         startup: true,
@@ -150,6 +150,14 @@ const COMMANDS: &[Command] = &[
         about: "Every tool call of every bot, newest first: tool, where it ran, who allowed it, how it ended",
         usage: "audit [--bot NAME] [--turn ID] [--kind KIND] [--place PLACE] [--approved WHO] [--access ACCESS] [--outcome OUTCOME] [--tool NAME] [--since DURATION] [--before ID] [--limit N] | audit trim (--before ID | --older-than DURATION)",
         flags: "--bot --turn --kind --place --approved --access --outcome --tool --since --before --older-than --limit --pretty --no-spawn",
+        settings: "",
+        startup: true,
+    },
+    Command {
+        name: "store",
+        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk",
+        usage: "store shrink [--dry-run]",
+        flags: "--dry-run --pretty --no-spawn",
         settings: "",
         startup: true,
     },
@@ -180,16 +188,16 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "login",
         about: "Sign in with ChatGPT so the chatgpt provider spends your plan",
-        usage: "login chatgpt [--port N]",
-        flags: "--port --pretty",
+        usage: "login chatgpt [--as ACCOUNT] [--port N]",
+        flags: "--as --port --pretty",
         settings: "",
         startup: false,
     },
     Command {
         name: "companion",
         about: "Keep a command running for as long as the daemon runs, stop one, or list them",
-        usage: "companion (add NAME [--cwd DIR] [--env KEY=VALUE]... -- COMMAND [ARGS]... | rm NAME | ls)",
-        flags: "--cwd --env --pretty",
+        usage: "companion (add NAME [--cwd DIR] [--env KEY=VALUE]... [--env-var NAME]... -- COMMAND [ARGS]... | rm NAME | ls)",
+        flags: "--cwd --env --env-var --pretty",
         settings: "",
         startup: true,
     },
@@ -315,7 +323,7 @@ pub fn help(name: Option<&str>) -> Result<()> {
         );
     }
     println!(
-        "\nValue flags accept --flag VALUE or --flag=VALUE; -- ends option parsing.\nJSON is the default; --pretty selects human output.\nExit status: 0 success, 1 failed/incomplete operation, 2 invalid usage; serve exits 75 when another daemon owns the store; sandbox exits with its command's status, or 125 for a failure of its own.\nProvider: NAME[=FAMILY[,BASE_URL[,KEY_ENV]]]; families: responses, responses-ws (Responses over WebSocket), anthropic."
+        "\nValue flags accept --flag VALUE or --flag=VALUE; -- ends option parsing.\nJSON is the default; --pretty selects human output.\nExit status: 0 success, 1 failed/incomplete operation, 2 invalid usage; serve exits 75 when another daemon owns the store; sandbox exits with its command's status, or 125 for a failure of its own.\nProvider: NAME[@ACCOUNT][=FAMILY[,BASE_URL[,KEY_ENV]]], several of one NAME sharing its load; families: responses, responses-ws (Responses over WebSocket), anthropic."
     );
     Ok(())
 }
@@ -422,6 +430,10 @@ fn print_flags(flags: &str) {
                 "Keep the latest N turns' operational records; for a new bot, after each of its turns",
             ),
             "--provider" => ("SPEC", "Register a provider; repeat for multiple providers"),
+            "--dry-run" => (
+                "",
+                "Print what a shrink would do and need, as JSON, and change nothing",
+            ),
             "--discover" => (
                 "",
                 "Rewrite the model catalog ~/.agent/models.discovered from the providers' own listings, as each daemon start does",
@@ -433,6 +445,10 @@ fn print_flags(flags: &str) {
             "--tools" => (
                 "LIST",
                 "A new bot's tools: the daemon's, and of the tools its creator declared, those it gets (none named, none); default every one its creator passes on and shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent, apply_patch for a Responses model else edit, web_fetch, and web_search where the provider offers it",
+            ),
+            "--without" => (
+                "LIST",
+                "Of the tools a new bot's creator passes on, those it goes without ('' for none of them); with it, --tools names the daemon's tools only",
             ),
             "--allow" => (
                 "LIST",
@@ -481,7 +497,7 @@ fn print_flags(flags: &str) {
             ),
             "--speed" => (
                 "standard|fast|ultrafast",
-                "A new bot's speed tier, sent to each model that serves it, at a higher price per token; standard on the rest; default standard",
+                "Speed tier, sent to each model that serves it, at a higher price per token; standard on the rest. A new bot keeps it (default AGENT_SPEED on AGENT_MODEL, else standard); on an existing bot, for this turn",
             ),
             "--idle-exit" => ("DURATION", "Exit after this long idle; 0 disables"),
             "--durability" => (
@@ -540,6 +556,10 @@ fn print_flags(flags: &str) {
                 "N",
                 "Wait for the browser's sign-in on 127.0.0.1:N; default 1455",
             ),
+            "--as" => (
+                "ACCOUNT",
+                "Save the sign-in as ACCOUNT, for the provider instance chatgpt@ACCOUNT, in ~/.agent/keys",
+            ),
             "--context-bytes" => ("N", "A new bot's model context bytes; default 8 MiB"),
             "--context-items" => ("N", "A new bot's model context items; default 4096"),
             "--max-rounds" => (
@@ -574,6 +594,10 @@ fn print_flags(flags: &str) {
                 "PERCENT",
                 "Share of its model's context window at which a new bot's turn that ends on its reply is compacted then, rather than mid-turn at --compact-tokens; 0 turns it off; default 70",
             ),
+            "--usable-window-percent" => (
+                "PERCENT",
+                "Share of its model's context window a new bot's request may send, the rest headroom; 1 to 100; default 95",
+            ),
             "--compaction-instructions" => (
                 "TEXT",
                 "A new bot's summarizer instructions; default: the built-in text",
@@ -593,6 +617,10 @@ fn print_flags(flags: &str) {
             ),
             "--cwd" => ("DIR", "The folder a companion runs in"),
             "--env" => ("KEY=VALUE", "A variable a companion gets; repeat for more"),
+            "--env-var" => (
+                "NAME",
+                "A variable of the daemon's a companion keeps; with any, it gets only those and Codex's defaults; repeat for more",
+            ),
             "--writable" => (
                 "PATH",
                 "Another folder a workspace-write bot, or a sandboxed command, may change; repeat for more",
@@ -601,6 +629,10 @@ fn print_flags(flags: &str) {
             "--held" => (
                 "",
                 "Run while stdin stays open: once it closes, the call stops, its commands with it",
+            ),
+            "--workdir" => (
+                "DIR",
+                "The folder the call runs in and reads relative paths from; default here",
             ),
             "--outputs" => (
                 "PATH",
@@ -698,7 +730,7 @@ fn print_flags(flags: &str) {
             ),
             "--outcome" => (
                 "OUTCOME",
-                "Only calls that ended so: completed, failed, denied or unknown",
+                "Only calls that ended so: completed, failed, denied, interrupted or unknown",
             ),
             "--tool" => ("NAME", "Only calls of this tool, or steps of this name"),
             "--before" => (
@@ -721,7 +753,7 @@ fn print_flags(flags: &str) {
                 "DURATION",
                 "A new bot's gated calls wait this long for a verdict, and its terminal reads for output, before the turn parks; default 2s",
             ),
-            _ => unreachable!("flag missing help"),
+            _ => unreachable!("{flag} has no help"),
         };
         println!(
             "  {:<28} {description}",
@@ -854,6 +886,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
                     | "--unix-socket"
                     | "--domain"
                     | "--env"
+                    | "--env-var"
                     | "--shell-exclude"
                     | "--protect"
                     | "--protect-existing"
@@ -887,6 +920,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
                 | "--held"
                 | "--quiet-background"
                 | "--discover"
+                | "--dry-run"
         ) {
             if inline.is_some() {
                 return fail_with("usage", format!("{flag} takes no value"));
@@ -956,12 +990,16 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         }
     }
     let has = |f: &str| flags.iter().any(|seen| seen == f);
+    if has("--bot-id") && !has("--bot") {
+        return fail_with("usage", "--bot-id needs --bot NAME");
+    }
     for (a, b) in [
         ("--all", "--bot"),
         ("--after", "--since"),
         ("--fork", "--new"),
         ("--fork", "--turn"),
         ("--fork", "--bot-id"),
+        ("--new", "--bot-id"),
         ("--instructions", "--instructions-file"),
         ("--agents", "--instructions"),
         ("--agents", "--instructions-file"),
@@ -992,6 +1030,10 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
     } else if c.name == "tool" {
         if positional != 2 {
             return fail_with("usage", "tool needs a tool's name and its arguments");
+        }
+    } else if c.name == "store" {
+        if positional != 1 {
+            return fail_with("usage", "store needs one word: shrink");
         }
     } else if c.name == "audit" && positional != 0 {
         // `audit trim` deletes what it names and nothing else.
@@ -1062,6 +1104,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
             "--domain",
             "--approval",
             "--approve",
+            "--without",
             "--no-compaction",
             "--compaction-model",
             "--compaction-instructions",
@@ -1081,6 +1124,15 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_prints_its_help() {
+        // A flag with no help row panics, naming it.
+        for c in COMMANDS {
+            help(Some(c.name)).unwrap();
+        }
+        help(None).unwrap();
+    }
 
     #[test]
     fn durations_name_their_unit() {
@@ -1104,6 +1156,19 @@ mod tests {
         }
         assert_eq!(duration_secs("--idle-exit", "4m").ok(), Some(240));
         assert!(duration_secs("--idle-exit", "1500ms").is_err());
+    }
+
+    #[test]
+    fn a_bot_id_only_guards_an_existing_named_bot() {
+        for words in [
+            vec!["close", "--bot-id", "7", "a", "b"],
+            vec!["wait", "--bot-id", "7", "a/12"],
+            vec!["run", "--bot-id", "7", "hello"],
+            vec!["run", "--new", "--bot", "a", "--bot-id", "7", "hello"],
+        ] {
+            let refused = prepare(words.into_iter().map(str::to_owned).collect()).unwrap_err();
+            assert_eq!(refused.code, "usage");
+        }
     }
 
     #[test]

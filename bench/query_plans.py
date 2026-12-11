@@ -8,7 +8,14 @@ are bounded by a window or one turn, or by one bot's descendants (`kin`,
 each step found by the `bots_maker` index), the `held` turns (each half
 found by the `turns_ready` or `turns_paced` index), and per-turn sorts over a turn's tool
 rows, plus schema metadata (`sqlite_sequence` holds one row per
-autoincrement table). Statements inside
+autoincrement table), the tool sets, read whole once at open: a row for
+each set a client declares, which no turn or bot adds to, the keys a page
+of history reads relations by (`keys`): each node of the page and its
+switch copies, and the sets kept
+for turns a set changed under (`turn_sets`): a row for each such turn
+still running, read at open and when a list is let go, and the forks
+(`forks`), read whole by a page of the relations a pattern names: a row
+for each fork, fewer than the bots the pattern names. Statements inside
 the one-time migration function are skipped. Exit
 status 1 when any runtime statement scans a table by an unindexed column.
 
@@ -20,7 +27,7 @@ import sys
 from pathlib import Path
 
 # Clauses a listing formats in by name, each planned with every value it
-# takes: keep in step with `list`, `usage`, `turns` and `messages` in
+# takes: keep in step with `page`, `usage`, `turns` and `messages` in
 # src/store/db.rs.
 OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)",
                        " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)"
@@ -31,17 +38,18 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{maker}': ('', ' AND created_by_id = ?4'),
             '{running}': ('', ' AND running_turn IS NOT NULL'),
             '{open}': ('', ' AND closed_ms IS NULL'),
+            '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
-            '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE bot=?1 AND status='queued' "
-                           "UNION ALL SELECT id FROM messages WHERE bot=?1 AND status='ready')"),
-            '{bots}': ('m.bot=?1', 'm.bot GLOB ?1'),
+            '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "
+                           "UNION ALL SELECT id FROM messages WHERE {pick} AND status='ready')"),
+            '{pick}': ('bot=?1', 'bot GLOB ?1'),
             '{kinds}': ('', ' AND m.from_bot IS NULL AND m.origin IS NULL', ' AND m.from_bot IS NOT NULL'),
             '{quiet}': ('', ' AND running_turn IS NULL AND COALESCE(last_finished_ms,last_started_ms,-1) < ?5'),
             '{text}': ('',),
             '{text_node}': ('',)}
 
-STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'SCAN kin', 'SCAN sqlite_master',
-                    'SCAN sqlite_sequence'}
+STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'SCAN keys', 'SCAN kin', 'SCAN sqlite_master',
+                    'SCAN forks', 'SCAN sqlite_sequence', 'SCAN tool_sets', 'SCAN turn_sets'}
 
 
 def unpacked(name=''):
@@ -70,8 +78,8 @@ def expanded(source):
 def statements(source):
     source = expanded(source)
     constants = {name: value.replace('\\"', '"') for name, value in re.findall(
-        r'const (COLUMNS|READING_ITEM|TURN_VIEW|PICTURELESS|REPLY_NODE|HELD|MESSAGE_FROM|MESSAGE_TEXT|MESSAGE_NODE|'
-        r'PREVIEW|PREVIEW_NODE|N_ITEM|WOKEN): &str =\s*"((?:[^"\\]|\\.)*)";', source, re.S)}
+        r'const (COLUMNS|RELATION|AUTHOR|READING_ITEM|TURN_VIEW|PICTURELESS|REPLY_NODE|HELD|MESSAGE_FROM|MESSAGE_TEXT|MESSAGE_NODE|'
+        r'PREVIEW|PREVIEW_NODE|N_ITEM|WOKEN|KEYS): &str =\s*"((?:[^"\\]|\\.)*)";', source, re.S)}
     literals = re.findall(r'r?#?"((?:[^"\\]|\\.)*)"#?', source, re.S)
     for literal in literals:
         text = re.sub(r'\s+', ' ', literal.replace('\\n', ' ')).strip()
@@ -112,12 +120,19 @@ def main():
         print(__doc__)
         return 2
     root = Path(__file__).resolve().parent.parent
-    source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in ('src/store/db.rs', 'src/store/artifact.rs'))
+    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/db/relations.rs', 'src/store/artifact.rs')
+    source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in modules)
     # One-time migrations may read a whole table by design; audit the runtime
     # paths. Every `fn migrate*` is one, including the backfills it calls.
     while '\nfn migrate' in source:
         head, _, tail = source.partition('\nfn migrate')
         source = head + '\nfn ' + tail.partition('\nfn ')[2]
+    # So is a shrink by hand (`store_shrink`), which reads every bot to say
+    # what it will pack before its VACUUM reads the whole file: never on a
+    # turn's path. Its method is `pub fn shrinkable`.
+    while '\n    pub fn shrinkable' in source:
+        head, _, tail = source.partition('\n    pub fn shrinkable')
+        source = head + '\n    pub fn ' + tail.partition('\n    pub fn ')[2]
     conn = connect(sys.argv[1])
     seen, scans, structural = set(), [], []
     for statement in statements(source):

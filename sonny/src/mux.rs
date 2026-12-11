@@ -29,11 +29,12 @@ pub fn output(command: &mut Command) -> std::io::Result<Output> {
 }
 
 fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = agent_client::process::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
     // Each pipe read to its end on a thread of its own, so a full one
     // never holds the other up.
     fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
@@ -807,12 +808,12 @@ impl Layout {
         std::thread::spawn(move || {
             let (stream, lines): (_, Box<dyn BufRead + Send>) = match from {
                 Stream::Command(mut command) => {
-                    let Ok(mut child) = command
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    else {
+                    let Ok(mut child) = agent_client::process::spawn(
+                        command
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null()),
+                    ) else {
                         return;
                     };
                     let Some(out) = child.stdout.take() else {
@@ -1327,9 +1328,15 @@ impl Worker {
     /// a view that opens: what was last read may be from long before,
     /// with windows closed and opened since. Waits at most `limit`, for
     /// a multiplexer slow to answer, and then gives what was last read.
-    pub async fn places_now(&self, limit: Duration) -> Places {
+    /// The read is asked for at the call; what it gives is awaited
+    /// wherever the caller likes, beside the window's loop included.
+    pub fn places_now(
+        &self,
+        limit: Duration,
+    ) -> impl std::future::Future<Output = Places> + Send + 'static {
         let (read, now) = tokio::sync::oneshot::channel();
         let kept = self.places.clone();
+        let last = self.places.clone();
         let _ = self.work.send(Work::Job(Box::new(move |layout| {
             let places = layout.places();
             if let Ok(mut kept) = kept.lock() {
@@ -1337,9 +1344,11 @@ impl Worker {
             }
             let _ = read.send(places);
         })));
-        match tokio::time::timeout(limit, now).await {
-            Ok(Ok(places)) => places,
-            _ => self.places.lock().map(|p| p.clone()).unwrap_or_default(),
+        async move {
+            match tokio::time::timeout(limit, now).await {
+                Ok(Ok(places)) => places,
+                _ => last.lock().map(|p| p.clone()).unwrap_or_default(),
+            }
         }
     }
 
@@ -2555,7 +2564,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let me = std::process::id();
         let gone = {
-            let mut child = Command::new("true").spawn().unwrap();
+            let mut child = agent_client::process::spawn(&mut Command::new("true")).unwrap();
             let pid = child.id();
             child.wait().unwrap();
             pid
@@ -2683,7 +2692,7 @@ mod tests {
     #[test]
     fn a_process_that_runs_is_alive_and_one_gone_is_not() {
         assert!(alive(std::process::id()));
-        let mut child = Command::new("true").spawn().unwrap();
+        let mut child = agent_client::process::spawn(&mut Command::new("true")).unwrap();
         let pid = child.id();
         child.wait().unwrap();
         assert!(!alive(pid));

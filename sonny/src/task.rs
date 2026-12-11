@@ -57,6 +57,7 @@ pub struct Start {
     pub setup: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     /// An empty folder of the task's own, rather than a worktree or, outside
     /// git, the lead's folder itself.
     pub own_folder: bool,
@@ -74,7 +75,7 @@ pub struct Start {
     /// What the agent commands run with beyond Sonny's own environment,
     /// when a window of Sonny's starts the task rather than an agent's
     /// shell, which has them already: the daemon it starts the task on,
-    /// and the lead's model and effort, which it inherits.
+    /// and the lead's model, effort and speed, which it inherits.
     pub env: Vec<(String, String)>,
     /// The lead a window of Sonny's starts the task for, which makes it
     /// that lead's task while its brief stays the person's words; an
@@ -147,6 +148,9 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     }
     if let Some(effort) = start.effort.clone().filter(|e| !e.is_empty()) {
         flags.extend(["--effort".to_owned(), effort]);
+    }
+    if let Some(speed) = start.speed.clone().filter(|s| !s.is_empty()) {
+        flags.extend(["--speed".to_owned(), speed]);
     }
     // A helper works in the repository inside the lead's folder that its
     // task works in, unless told another.
@@ -404,14 +408,10 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
             ));
         }
     }
-    // The starter's speed is a setting of its own, which its record holds.
-    let speed = (lead.as_ref())
-        .and_then(|lead| lead["settings"]["speed"].as_str())
-        .map(str::to_owned);
     let lead_picks = Picks {
         model: env_of(start, "AGENT_MODEL"),
         effort: env_of(start, "AGENT_EFFORT"),
-        speed,
+        speed: env_of(start, "AGENT_SPEED"),
     };
     let task_picks = Picks {
         model: None,
@@ -425,13 +425,18 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     let roles = here;
     // The role first, so its model is named before the defaults fill one,
     // as `spawn_agent` and `agent run --profile` take it.
-    let (flags, role_sandbox) = match told(&place.told, roles, here, &info, &flags) {
+    let (flags, role_sandbox, taken) = match told(&place.told, roles, here, &info, &flags) {
         Ok(told) => told,
         Err(error) => return failed(&place, false, error),
     };
     let flags: Vec<&String> = flags.iter().collect();
     let mut flags = with_defaults(&info, &flags, lead_picks, task_picks);
     with_cache(&mut flags);
+    let search = (config.web_search, config.web_search_off.as_slice());
+    let taken = taken.unwrap_or_default();
+    if let Err(error) = profile_flags(&mut flags, &taken, &start.providers, search) {
+        return failed(&place, false, error);
+    }
     // A task works in its lead's mode's sandbox: confined to its folder,
     // committing to its repository and running the commands the config
     // lets out of it, or, in `full`, unconfined, as nothing would answer a
@@ -443,8 +448,7 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         (Some(row), lead) => {
             if let Some(approval) = crate::approvals::added(row, lead.as_ref()) {
                 flags.extend(["--approval".to_owned(), approval.to_owned()]);
-                let search = (config.web_search, config.web_search_off.as_slice());
-                let list = approved(row, &flags, lead.as_ref(), &start.providers, search);
+                let list = approved(row, &flags, lead.as_ref(), &taken, &start.providers, search);
                 flags.extend(list.into_iter().flatten());
             }
         }
@@ -523,16 +527,17 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         }
         // The brief goes in on stdin, never as an argument: Linux refuses an
         // argument of 128 KiB or more, and a pasted brief can be longer.
-        command
-            .args(["--bot", name, "--workspace"])
-            .arg(&place.dir)
-            .args(flags)
-            .args(["--", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .and_then(|child| given(child, brief.clone()))
+        agent_client::process::spawn(
+            command
+                .args(["--bot", name, "--workspace"])
+                .arg(&place.dir)
+                .args(flags)
+                .args(["--", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .and_then(|child| given(child, brief.clone()))
     };
     let output = match run(command, &flags) {
         Ok(output) if output.status.success() => output,
@@ -609,103 +614,6 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     Ok(said.join("\n"))
 }
 
-/// The upgrade that moves the profile Sonny noted for each task and lead
-/// it started, in a file beside the store, onto the agent, which the
-/// daemon keeps now (0.10.3).
-pub const PROFILES_ON_AGENTS: &str = "profiles-on-agents";
-
-/// [`PROFILES_ON_AGENTS`] for the daemon of `store`: each note in the
-/// folder `STORE.profiles` named for an agent with no profile of its own
-/// goes onto it with `configure`, and the folder goes once every note is
-/// taken or its agent is gone. Only the agents noted are read, by name.
-/// Whether it is done.
-pub async fn profiles_onto_agents(client: &agent_client::Client, store: &Path) -> bool {
-    let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.to_owned());
-    let mut dir = store.into_os_string();
-    dir.push(".profiles");
-    let dir = PathBuf::from(dir);
-    let read = dir.clone();
-    // A note that cannot be read leaves the move undone, the folder kept
-    // for the next start: none is dropped unread.
-    let Ok(Ok(notes)) =
-        tokio::task::spawn_blocking(move || -> std::io::Result<Vec<(String, String)>> {
-            let entries = match std::fs::read_dir(&read) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                entries => entries?,
-            };
-            let mut notes = Vec::new();
-            for entry in entries {
-                let entry = entry?;
-                // Notes are named for agents; no agent's name is anything else.
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                let text = std::fs::read_to_string(entry.path())?;
-                notes.push((name, text.trim().to_owned()));
-            }
-            Ok(notes)
-        })
-        .await
-    else {
-        return false;
-    };
-    let noted: Vec<&str> = notes.iter().map(|(name, _)| name.as_str()).collect();
-    let Some(bots) = rows_named(client, &noted).await else {
-        return false;
-    };
-    let by_name: std::collections::HashMap<&str, &Value> = (bots.iter())
-        .filter_map(|bot| Some((bot["name"].as_str()?, bot)))
-        .collect();
-    let mut all = true;
-    for (name, profile) in notes {
-        let Some(bot) = by_name.get(name.as_str()) else {
-            continue;
-        };
-        if profile.is_empty() || !bot["profile"].is_null() {
-            continue;
-        }
-        let asked = json!({"bot": name, "bot_id": bot["bot_id"], "profile": profile});
-        match client.request("configure", asked).await {
-            Ok(_) => {}
-            Err(error) if error.code == "bot_not_found" => {}
-            // Said nowhere: a window's screen is up. Tried again at the
-            // next start.
-            Err(_) => all = false,
-        }
-    }
-    if all {
-        let gone = tokio::task::spawn_blocking(move || {
-            std::fs::remove_dir_all(&dir).map_or_else(
-                |error| error.kind() == std::io::ErrorKind::NotFound,
-                |()| true,
-            )
-        });
-        all = gone.await.unwrap_or(false);
-    }
-    all
-}
-
-/// The `bots` rows of the agents `names`, closed or not, 256 names a
-/// request and every page of each; none where a read failed.
-async fn rows_named(client: &agent_client::Client, names: &[&str]) -> Option<Vec<Value>> {
-    let mut rows = Vec::new();
-    for chunk in names.chunks(256) {
-        let mut after = Value::Null;
-        loop {
-            let asked = json!({"names": chunk, "limit": 256, "after": after});
-            let mut page = client.request("bots", asked).await.ok()?;
-            if let Value::Array(bots) = page["bots"].take() {
-                rows.extend(bots);
-            }
-            match page["next_after"].take() {
-                next @ Value::String(_) if next != after => after = next,
-                _ => break,
-            }
-        }
-    }
-    Some(rows)
-}
-
 /// Whether two paths name one folder, links followed.
 fn same(one: &Path, other: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
@@ -760,13 +668,14 @@ pub(crate) fn worktree_of(here: &Path, name: &str) -> Option<PathBuf> {
 fn branch_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('/')
-        && Command::new("git")
-            .args(["check-ref-format", "--branch", &format!("agent/{name}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        && agent_client::process::status(
+            Command::new("git")
+                .args(["check-ref-format", "--branch", &format!("agent/{name}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .is_ok_and(|status| status.success())
 }
 
 /// What `child` makes of `input` on its stdin, written from a thread of
@@ -815,22 +724,106 @@ fn env_of(start: &Start, key: &str) -> Option<String> {
 
 /// A model, effort and speed a task may start with.
 #[derive(Default)]
-struct Picks {
-    model: Option<String>,
-    effort: Option<String>,
-    speed: Option<String>,
+pub(crate) struct Picks {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub speed: Option<String>,
+}
+
+/// The declarations `maker` passes on to the agents it makes.
+fn passed_on(maker: Option<&Value>) -> impl Iterator<Item = &Value> + Clone {
+    (maker.map(|maker| &maker["declared"]))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
+}
+
+/// The run flags with `--tools` naming the daemon's tools a task whose
+/// profile takes `taken` away gets, those `--tools` names, else its
+/// model's defaults, none of them taken, and `--without` naming the tools
+/// it goes without of those its maker passes on, Sonny's included: it
+/// follows its maker's sets but those. Its own can't be known without the
+/// daemon's providers or a model, and then it is not started: it would
+/// get what its profile takes away.
+fn profile_flags(
+    flags: &mut Vec<String>,
+    taken: &[String],
+    providers: &Value,
+    (search, off): (agent_client::config::WebSearch, &[String]),
+) -> Result<(), String> {
+    let at = |flags: &[String], name: &str| {
+        flags.iter().position(|flag| {
+            flag == name || flag.strip_prefix(name).is_some_and(|r| r.starts_with('='))
+        })
+    };
+    let value = |flags: &[String], at: usize| match flags[at].split_once('=') {
+        Some((_, value)) => value.to_owned(),
+        None => flags.get(at + 1).cloned().unwrap_or_default(),
+    };
+    let own: Option<Vec<String>> = match at(flags, "--tools") {
+        Some(named) => {
+            let tools = value(flags, named);
+            let width = if flags[named].contains('=') { 1 } else { 2 };
+            flags.drain(named..(named + width).min(flags.len()));
+            Some(
+                (tools.split(','))
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+        // Its model's defaults, which the CLI gives it, whole.
+        None if taken.is_empty() => None,
+        None => {
+            let model = at(flags, "--model").map(|named| value(flags, named));
+            match model.filter(|_| providers.is_object()) {
+                Some(model) => Some(
+                    agent_client::default_tools(providers, &model, search, off)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                None => {
+                    return Err(format!(
+                        "its profile takes away {}, and the tools it would get without them can't be told here",
+                        taken.join(", ")
+                    ));
+                }
+            }
+        }
+    };
+    if let Some(own) = own {
+        let mut tools: Vec<String> = Vec::new();
+        for name in own {
+            if !taken.contains(&name) && !tools.contains(&name) {
+                tools.push(name);
+            }
+        }
+        flags.extend(["--tools".to_owned(), tools.join(",")]);
+    }
+    // By name: an entry that is no tool's name, such as a command
+    // pattern, takes none away.
+    let named: Vec<&str> = (taken.iter())
+        .map(String::as_str)
+        .filter(|name| crate::declared::tool_named(name))
+        .collect();
+    flags.extend(["--without".to_owned(), named.join(",")]);
+    Ok(())
 }
 
 /// The `--approve` list for the gate a task in `row` adds to its maker's,
 /// as Sonny gates the row: the tools it will have, its own as the CLI picks
 /// them (`--tools`, else its model's defaults) and the ones it inherits
 /// from `maker` that Sonny gates, but those the row leaves ungated, such
-/// as reads. None when its tools can't be known here, which leaves the
-/// list to the CLI.
+/// as reads, and those its profile takes away (`taken`). A name `--tools`
+/// gives that `maker` passes on is one it inherits. None when its tools
+/// can't be known here, which leaves the list to the CLI.
 fn approved(
     row: &crate::approvals::Mode,
     flags: &[String],
     maker: Option<&Value>,
+    taken: &[String],
     providers: &Value,
     (search, off): (agent_client::config::WebSearch, &[String]),
 ) -> Option<[String; 2]> {
@@ -843,10 +836,15 @@ fn approved(
             None => flags.get(at + 1).cloned(),
         }
     };
+    // Its maker's declarations, those it passes on, but those taken away.
+    let inherited: Vec<Value> = passed_on(maker)
+        .filter(|tool| !taken.iter().any(|name| tool["name"] == name.as_str()))
+        .cloned()
+        .collect();
     let own: Vec<String> = match named("--tools") {
         Some(tools) => tools
             .split(',')
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !passed_on(maker).any(|tool| tool["name"] == *t))
             .map(str::to_owned)
             .collect(),
         None if providers.is_object() => {
@@ -857,15 +855,17 @@ fn approved(
         }
         None => return None,
     };
-    // Its maker's declarations, those it passes on.
-    let inherited: Vec<Value> = (maker.map(|maker| &maker["declared"]))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
-        .cloned()
-        .collect();
-    let tools = crate::approvals::gateable(&own, &Value::Array(inherited));
+    // Of those, the ones Sonny gates by name: a tool of a set no bot it
+    // makes follows (a lead's) is not passed on.
+    let mut tools = own;
+    for name in inherited.iter().filter_map(|tool| tool["name"].as_str()) {
+        if crate::served::GATED.contains(&name)
+            && crate::declared::set_of(name) != Some(crate::declared::LEAD)
+            && !tools.iter().any(|have| have == name)
+        {
+            tools.push(name.to_owned());
+        }
+    }
     let gate = crate::approvals::gate(row.name, &tools);
     let approve: Vec<&str> = (gate.get("approve").and_then(Value::as_array))
         .into_iter()
@@ -875,14 +875,9 @@ fn approved(
     (!approve.is_empty()).then(|| ["--approve".to_owned(), approve.join(",")])
 }
 
-/// The run flags with the task's model, effort and speed, unless they
-/// name their own, as the call or its role (--profile, which `told`
-/// names first) does: the project's `task_model`, else the lead's (`lead`,
-/// its AGENT_MODEL and AGENT_EFFORT, and the speed its record holds); the
-/// project's `task_effort`, else
-/// the config's `[sonny] task_effort` (`task`), else the lead's own when
-/// the task runs its model; and the speed the same way, from
-/// `task_speed` and `[sonny] task_speed`. Standard needs no flag.
+/// The run flags with the task's model, effort and speed, as [`picks`]
+/// gives them, unless they name their own, as the call or its role
+/// (--profile, which `told` names first) does. Standard needs no flag.
 fn with_defaults(info: &Value, flags: &[&String], lead: Picks, task: Picks) -> Vec<String> {
     let mut flags: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
     // A value flag is --flag VALUE or --flag=VALUE.
@@ -895,45 +890,54 @@ fn with_defaults(info: &Value, flags: &[&String], lead: Picks, task: Picks) -> V
             None => flags.get(at + 1).cloned(),
         })
     };
-    let Picks {
-        model: lead_model,
-        effort: lead_effort,
-        speed: lead_speed,
-    } = lead;
-    let model = match value(&flags, "--model") {
-        Some(model) => model,
-        None => {
-            let model = info["task_model"]
-                .as_str()
-                .map(str::to_owned)
-                .or(lead_model.clone());
-            if let Some(model) = &model {
-                flags.extend(["--model".to_owned(), model.clone()]);
-            }
-            model
-        }
+    let (model, effort, speed) = (
+        value(&flags, "--model"),
+        value(&flags, "--effort"),
+        value(&flags, "--speed"),
+    );
+    let named = Picks {
+        model: model.clone().flatten(),
+        effort: effort.clone().flatten(),
+        speed: speed.clone().flatten(),
     };
-    if value(&flags, "--effort").is_none() {
-        let effort = info["task_effort"]
-            .as_str()
-            .map(str::to_owned)
-            .or(task.effort)
-            .or(lead_effort.filter(|_| model.is_some() && model == lead_model));
-        if let Some(effort) = effort {
-            flags.extend(["--effort".to_owned(), effort]);
-        }
+    let picked = picks(info, named, lead, task);
+    if let (None, Some(model)) = (model, picked.model) {
+        flags.extend(["--model".to_owned(), model]);
     }
-    if value(&flags, "--speed").is_none() {
-        let speed = info["task_speed"]
-            .as_str()
-            .map(str::to_owned)
-            .or(task.speed)
-            .or(lead_speed.filter(|_| model.is_some() && model == lead_model));
-        if let Some(speed) = speed.filter(|speed| speed != "standard") {
-            flags.extend(["--speed".to_owned(), speed]);
-        }
+    if let (None, Some(effort)) = (effort, picked.effort) {
+        flags.extend(["--effort".to_owned(), effort]);
+    }
+    if let (None, Some(speed)) = (speed, picked.speed.filter(|speed| speed != "standard")) {
+        flags.extend(["--speed".to_owned(), speed]);
     }
     flags
+}
+
+/// The model, effort and speed a task starts with, and a workflow's
+/// worker, with its caller as the lead: each `named` names, else the
+/// project's `task_model` (`info`), else the lead's (`lead`); the
+/// project's `task_effort`, else the config's `[sonny] task_effort`
+/// (`task`), else the lead's own when the task runs its model; and the
+/// speed the same way, from `task_speed` and `[sonny] task_speed`.
+pub(crate) fn picks(info: &Value, named: Picks, lead: Picks, task: Picks) -> Picks {
+    let project = |key: &str| info[key].as_str().map(str::to_owned);
+    let model = (named.model)
+        .or_else(|| project("task_model"))
+        .or(lead.model.clone());
+    let leads = model.is_some() && model == lead.model;
+    let effort = (named.effort)
+        .or_else(|| project("task_effort"))
+        .or(task.effort)
+        .or(lead.effort.filter(|_| leads));
+    let speed = (named.speed)
+        .or_else(|| project("task_speed"))
+        .or(task.speed)
+        .or(lead.speed.filter(|_| leads));
+    Picks {
+        model,
+        effort,
+        speed,
+    }
 }
 
 /// The run flags with the prompt-cache lifetime Sonny gives the model it
@@ -956,20 +960,27 @@ fn with_cache(flags: &mut Vec<String>) {
     }
 }
 
+/// What [`told`] gives: the run flags, and its role's sandbox and the
+/// tools it takes away.
+type Told = (Vec<String>, Option<String>, Option<Vec<String>>);
+
 /// The run flags with what `--agents` or `--profile ROLE` would compose
 /// for a task in `dir` given as `--instructions`, with what every task is
 /// told (`task.md`, or the task profile the project `info` or the config
 /// names) after it, and the role's model and tools unless the flags name
 /// their own, so the role's model comes before the project's `task_model`
 /// and the lead's, which `with_defaults` fills after; and the role's
-/// sandbox. Roles are found from `roles`. Other flags pass as they are.
+/// sandbox and the tools it takes away, or with no role named, those the
+/// task profile takes away ([`profile_flags`] takes them once the model is
+/// known). Roles are found from `roles`. Other flags pass as
+/// they are.
 fn told(
     dir: &Path,
     roles: &Path,
     lead: &Path,
     info: &Value,
     flags: &[&String],
-) -> Result<(Vec<String>, Option<String>), String> {
+) -> Result<Told, String> {
     let mut kept = Vec::new();
     let (mut agents, mut profile) = (false, None);
     let mut flags = flags.iter().map(|flag| flag.as_str());
@@ -984,7 +995,7 @@ fn told(
         }
     }
     if !agents && profile.is_none() {
-        return Ok((kept, None));
+        return Ok((kept, None, None));
     }
     // A value flag is --flag VALUE or --flag=VALUE.
     let named = |flag: &str| {
@@ -1011,10 +1022,13 @@ fn told(
     };
     // The memory of the lead's project, wherever the task works.
     let memory = agent_client::policy::memory_indexes(lead).map_err(|e| e.to_string())?;
-    let composed = agent_client::policy::hiding(&agent_client::hidden::known(), || {
-        agent_client::policy::instructions(dir, role.as_ref().filter(|r| !told_after(r)), &memory)
-    })
-    .map_err(|e| format!("{}: {e}", e.code()))?;
+    let instructions = crate::project::composed_as_task(
+        dir,
+        roles,
+        info,
+        role.as_ref().filter(|r| !told_after(r)),
+        &memory,
+    )?;
     let mut added = Vec::new();
     if let Some(role) = &role {
         if let Some(model) = role.model.as_ref().filter(|_| !named("--model")) {
@@ -1024,12 +1038,15 @@ fn told(
             added.extend(["--tools".to_owned(), tools.join(",")]);
         }
     }
-    added.extend([
-        "--instructions".to_owned(),
-        crate::project::as_task(roles, info, &composed.text)?,
-    ]);
+    added.extend(["--instructions".to_owned(), instructions]);
     kept.extend(added);
-    Ok((kept, role.and_then(|role| role.sandbox)))
+    // What it goes without is its role's, or with none named, the task
+    // profile's, which it is told and runs as.
+    let (sandbox, taken) = match role {
+        Some(role) => (role.sandbox, role.disallowed_tools),
+        None => (None, crate::project::disallowed_tools(roles, &task)?),
+    };
+    Ok((kept, sandbox, taken))
 }
 
 /// `brief` with each path in the folder `from` turned into the same path
@@ -1195,13 +1212,13 @@ fn ends_name(after: &str, part_of_name: impl Fn(char) -> bool) -> bool {
 
 /// The bot `name` as `inspect` gives it: none when it can't be read.
 fn bot_record(agent: &Path, env: &[(String, String)], name: &str) -> Option<Value> {
-    let output = Command::new(agent)
-        .envs(env.iter().map(|(key, value)| (key, value)))
-        .args(["inspect", "--bot", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .args(["inspect", "--bot", name])
+            .stdin(Stdio::null()),
+    )
+    .ok()?;
     serde_json::from_slice(&output.stdout).ok()
 }
 
@@ -1212,12 +1229,11 @@ pub fn still_there(project: &str, starter: &str) -> Vec<(String, String)> {
     let Some(agent) = crate::agent_bin() else {
         return Vec::new();
     };
-    let Ok(output) = Command::new(agent)
-        .args(["ls", "--name", &format!("{project}.*")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", &format!("{project}.*")])
+            .stdin(Stdio::null()),
+    ) else {
         return Vec::new();
     };
     match serde_json::from_slice::<Value>(&output.stdout) {
@@ -1237,12 +1253,11 @@ pub fn left_behind(here: &Path, project: &str) -> Vec<(String, Size)> {
     let (Some(agent), Ok(home)) = (crate::agent_bin(), home_dir()) else {
         return Vec::new();
     };
-    let Ok(output) = Command::new(agent)
-        .args(["ls", "--name", &format!("{project}.*")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", &format!("{project}.*")])
+            .stdin(Stdio::null()),
+    ) else {
         return Vec::new();
     };
     let Ok(Value::Array(bots)) = serde_json::from_slice::<Value>(&output.stdout) else {
@@ -1381,12 +1396,12 @@ pub fn agents_of(name: &str) -> Vec<(u64, Value)> {
 /// read.
 fn listed(name: &str) -> Option<Vec<Value>> {
     let agent = crate::agent_bin()?;
-    let output = Command::new(agent)
-        .args(["ls", "--name", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", name])
+            .stdin(Stdio::null()),
+    )
+    .ok()?;
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(bots)) => Some(bots),
         _ => None,
@@ -1424,13 +1439,12 @@ fn gone_from(bots: &[Value], name: &str, id: Option<i64>) -> bool {
 /// it can't be read, to keep a task's folder. One whose start failed after
 /// it was made keeps its folder, since a retry continues it there.
 fn listed_on(agent: &Path, env: &[(String, String)], name: &str) -> bool {
-    let Ok(output) = Command::new(agent)
-        .envs(env.iter().map(|(key, value)| (key, value)))
-        .args(["ls", "--name", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = agent_client::process::output(
+        Command::new(agent)
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .args(["ls", "--name", name])
+            .stdin(Stdio::null()),
+    ) else {
         return true;
     };
     match serde_json::from_slice::<Value>(&output.stdout) {
@@ -2003,12 +2017,12 @@ pub fn record_of_bot(name: &str) -> Option<Value> {
 }
 
 fn record(agent: &Path, name: &str) -> Option<Value> {
-    let output = Command::new(agent)
-        .args(["ls", "--name", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", name])
+            .stdin(Stdio::null()),
+    )
+    .ok()?;
     let bots: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
     bots.into_iter().find(|bot| bot["name"] == name)
 }
@@ -2086,7 +2100,8 @@ fn confined_in(
     for key in crate::git::LOCATING {
         command.env_remove(key);
     }
-    let output = command.output().map_err(|e| format!("running git: {e}"))?;
+    let output =
+        agent_client::process::output(&mut command).map_err(|e| format!("running git: {e}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {}: {}", args.join(" "), said.trim()));
@@ -2101,15 +2116,15 @@ fn sandboxer() -> Option<&'static Path> {
     FOUND
         .get_or_init(|| {
             let agent = crate::agent_bin()?;
-            Command::new(&agent)
-                .args(["sandbox", "--"])
-                .arg(crate::git::git_program())
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"git version"))
-                .then_some(agent)
+            agent_client::process::output(
+                Command::new(&agent)
+                    .args(["sandbox", "--"])
+                    .arg(crate::git::git_program())
+                    .arg("--version")
+                    .stdin(Stdio::null()),
+            )
+            .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"git version"))
+            .then_some(agent)
         })
         .as_deref()
 }
@@ -2172,7 +2187,7 @@ fn provider_keys(specs: &str) -> Vec<String> {
 fn run_keeping_tail(
     command: &mut Command,
 ) -> std::io::Result<(std::process::ExitStatus, Vec<String>)> {
-    let mut child = command.spawn()?;
+    let mut child = agent_client::process::spawn(command)?;
     let lines = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     let (read, done) = std::sync::mpsc::channel::<()>();
     if let Some(stderr) = child.stderr.take() {
@@ -2601,9 +2616,8 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                         Ok(page) if page["approvals"].as_array().is_some_and(Vec::is_empty) => {}
                         _ => return true,
                     }
-                    let last = bot["last"]["turn"].as_i64();
-                    match runtime.block_on(crate::needs::scan(&client, &task.name, last)) {
-                        Some(seen) => seen.open(crate::resolved::closed(bot), false).is_some(),
+                    match runtime.block_on(crate::needs::scan(&client, &task.name)) {
+                        Some(seen) => !seen.open(crate::resolved::closed(bot), false).is_empty(),
                         // Unread, it may be waiting on the person.
                         None => true,
                     }
@@ -2718,13 +2732,14 @@ fn turns_of(
     (store, socket): (&Path, &Path),
     name: &str,
 ) -> Result<Vec<Value>, String> {
-    let output = std::process::Command::new(agent)
-        .args(["turns", "--bot", name, "--newest", "--limit", "16"])
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        std::process::Command::new(agent)
+            .args(["turns", "--bot", name, "--newest", "--limit", "16"])
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     let said = String::from_utf8_lossy(&output.stderr);
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(turns)) if output.status.success() => Ok(turns),
@@ -2738,13 +2753,14 @@ fn messages_of(
     (store, socket): (&Path, &Path),
     name: &str,
 ) -> Result<Vec<Value>, String> {
-    let output = std::process::Command::new(agent)
-        .args(["messages", "--bot", name, "--newest", "--limit", "16"])
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        std::process::Command::new(agent)
+            .args(["messages", "--bot", name, "--newest", "--limit", "16"])
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     let said = String::from_utf8_lossy(&output.stderr);
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(messages)) if output.status.success() => Ok(messages),
@@ -2768,12 +2784,13 @@ fn close(
     if let Some(id) = id {
         command.args(["--bot-id", &id.to_string()]);
     }
-    let output = command
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        command
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     match output.status.success() {
         true => Ok(()),
         false => Err(format!(
@@ -2805,13 +2822,14 @@ fn listing(
     (store, socket): (&Path, &Path),
     name: &str,
 ) -> Result<Option<Value>, String> {
-    let output = Command::new(agent)
-        .args(["ls", "--name", name])
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", name])
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(bots)) => Ok(bots.into_iter().find(|bot| bot["name"] == name)),
         _ => Err(format!(
@@ -2863,6 +2881,80 @@ mod tests {
     }
 
     #[test]
+    fn a_task_goes_without_what_its_profile_takes_away() {
+        use agent_client::config::WebSearch;
+        let off: Vec<String> = Vec::new();
+        let search = (WebSearch::Disabled, off.as_slice());
+        let providers = serde_json::json!({"openai": {"family": "responses", "web_search": false}});
+        // Its lead passes on Sonny's tools, but one only a lead keeps.
+        let maker = serde_json::json!({"declared": [{"name": "start_task"},
+            {"name": "new_project", "inherit": false}, {"name": "memory"},
+            {"name": "commons"}, {"name": "exec"}]});
+        let taken: Vec<String> = ["memory", "commons", "write", "Bash(git push *)"]
+            .map(str::to_owned)
+            .to_vec();
+        let tools = |flags: &[String]| -> Vec<String> {
+            let at = flags.iter().position(|flag| flag == "--tools").unwrap();
+            assert_eq!(
+                flags
+                    .iter()
+                    .filter(|flag| flag.starts_with("--tools"))
+                    .count(),
+                1
+            );
+            flags[at + 1].split(',').map(str::to_owned).collect()
+        };
+        let without = |flags: &[String]| {
+            let at = flags.iter().position(|flag| flag == "--without").unwrap();
+            flags[at + 1].clone()
+        };
+        // The daemon's tools its profile names, none taken; of its lead's,
+        // all but those taken.
+        let mut flags: Vec<String> = ["--model", "openai/m", "--tools=read,write"]
+            .map(str::to_owned)
+            .to_vec();
+        profile_flags(&mut flags, &taken, &providers, search).unwrap();
+        assert_eq!(tools(&flags), ["read"]);
+        assert_eq!(without(&flags), "memory,commons,write");
+        assert_eq!(flags[..2], ["--model", "openai/m"]);
+        // Naming none, its model's defaults, none taken.
+        let mut flags: Vec<String> = ["--model", "openai/m"].map(str::to_owned).to_vec();
+        profile_flags(&mut flags, &taken, &providers, search).unwrap();
+        let expected: Vec<String> =
+            agent_client::default_tools(&providers, "openai/m", WebSearch::Disabled, &off)
+                .into_iter()
+                .filter(|tool| *tool != "write")
+                .map(str::to_owned)
+                .collect();
+        assert_eq!(tools(&flags), expected);
+        // Without them known, it is not started.
+        let mut flags: Vec<String> = ["--model", "openai/m"].map(str::to_owned).to_vec();
+        let why = profile_flags(&mut flags, &taken, &Value::Null, search).unwrap_err();
+        assert!(
+            why.contains("memory, commons, write, Bash(git push *)"),
+            "{why}"
+        );
+        // A profile that takes nothing leaves its tools to the CLI, and
+        // goes without none of its lead's.
+        let mut flags: Vec<String> = ["--model", "openai/m"].map(str::to_owned).to_vec();
+        profile_flags(&mut flags, &[], &Value::Null, search).unwrap();
+        assert!(!flags.iter().any(|flag| flag.starts_with("--tools")));
+        assert_eq!(without(&flags), "");
+        // Its gate holds none of them, nor Sonny's names as its own.
+        let row = crate::approvals::find("ask").unwrap();
+        let named: Vec<String> = ["--tools", "read,shell,start_task,exec"]
+            .map(str::to_owned)
+            .to_vec();
+        let gated = |taken: &[String]| {
+            let [_, list] =
+                approved(&row, &named, Some(&maker), taken, &providers, search).unwrap();
+            list
+        };
+        assert_eq!(gated(&["exec".to_owned()]), "shell,start_task");
+        assert_eq!(gated(&[]), "shell,start_task,exec");
+    }
+
+    #[test]
     fn a_tighter_row_gates_the_task_as_sonny_gates_the_row() {
         use agent_client::config::WebSearch;
         let row = crate::approvals::find("ask").unwrap();
@@ -2875,6 +2967,7 @@ mod tests {
             &row,
             &flags,
             Some(&maker),
+            &[],
             &providers,
             (WebSearch::Disabled, &off),
         )
@@ -2895,6 +2988,7 @@ mod tests {
             &row,
             &named,
             None,
+            &[],
             &Value::Null,
             (WebSearch::Disabled, &off),
         )
@@ -2906,6 +3000,7 @@ mod tests {
                 &row,
                 &flags,
                 None,
+                &[],
                 &Value::Null,
                 (WebSearch::Disabled, &off)
             )
@@ -2927,11 +3022,12 @@ mod tests {
     fn sandbox_here(name: &str) -> Option<(PathBuf, PathBuf)> {
         let built = std::env::current_exe().ok()?.parent()?.parent()?.to_owned();
         let agent = built.join("agent");
-        let runs = Command::new(&agent)
-            .args(["sandbox", "--", "true"])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let runs = agent_client::process::status(
+            Command::new(&agent)
+                .args(["sandbox", "--", "true"])
+                .stderr(Stdio::null()),
+        )
+        .is_ok_and(|status| status.success());
         let temporary = std::fs::canonicalize(std::env::temp_dir()).ok()?;
         let built = std::fs::canonicalize(&built).ok()?;
         if !runs || built.starts_with(&temporary) || built.starts_with("/tmp") {
@@ -3143,13 +3239,14 @@ mod tests {
         let entry = format!("160000,{head},");
         let mut entry = std::ffi::OsString::from(entry);
         entry.push(name);
-        let added = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["update-index", "--add", "--cacheinfo"])
-            .arg(&entry)
-            .status()
-            .unwrap();
+        let added = agent_client::process::status(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(&entry),
+        )
+        .unwrap();
         assert!(added.success());
         assert!(!has_submodules(&repo).unwrap(), "not checked out");
         match std::fs::create_dir_all(repo.join(name).join(".git")) {
@@ -3544,7 +3641,7 @@ mod tests {
         // As start_task runs them: the role first, then the defaults.
         let run = |info: Value, flags: &[&str]| {
             let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
-            let (flags, _) =
+            let (flags, _, _) =
                 told(&dir, &dir, &dir, &info, &flags.iter().collect::<Vec<_>>()).unwrap();
             let lead = Picks {
                 model: Some("x/y".to_owned()),
@@ -3668,6 +3765,7 @@ mod tests {
             setup: false,
             model: None,
             effort: None,
+            speed: None,
             own_folder: false,
             here: false,
             folder: None,
@@ -3690,13 +3788,14 @@ mod tests {
     fn a_brief_longer_than_an_argument_may_be_reaches_the_task() {
         // Past Linux's 128 KiB for one argument.
         let brief = "word ".repeat(40_000);
-        let child = Command::new("wc")
-            .arg("-c")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = agent_client::process::spawn(
+            Command::new("wc")
+                .arg("-c")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let output = given(child, brief.clone()).unwrap();
         assert!(output.status.success());
         let counted = String::from_utf8_lossy(&output.stdout);
@@ -3753,7 +3852,7 @@ mod tests {
                 &project.borrow(),
                 &flags.iter().collect::<Vec<_>>(),
             )
-            .map(|(flags, _)| flags)
+            .map(|(flags, _, _)| flags)
         };
         let person = |flags: &[String]| {
             let at = flags.iter().position(|f| f == "--instructions").unwrap();
@@ -3788,6 +3887,36 @@ mod tests {
         );
         assert_eq!(sandbox(&["--profile", "reviewer"]), None);
         assert_eq!(sandbox(&["--agents"]), None);
+        // And what it takes away, which its tools go without once its
+        // model is known.
+        std::fs::write(
+            dir.join(".agents/agents/reader.md"),
+            "---\nextends: reviewer\ndisallowedTools: memory, shell\n---\nRead it.\n",
+        )
+        .unwrap();
+        let taken = |flags: &[&str]| {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            let flags: Vec<&String> = flags.iter().collect();
+            super::told(&dir, &dir, &dir, &project.borrow(), &flags)
+                .unwrap()
+                .2
+        };
+        assert_eq!(
+            taken(&["--profile", "reader"]),
+            Some(vec!["memory".to_owned(), "shell".to_owned()])
+        );
+        assert_eq!(taken(&["--profile", "reviewer"]), None);
+        // With none named, the task profile's, which every task runs as.
+        assert_eq!(taken(&["--agents"]), None);
+        std::fs::write(
+            dir.join(".agents/agents/careful.md"),
+            "---\nextends: task\ndisallowedTools: [commons]\n---\nCareful.\n",
+        )
+        .unwrap();
+        *project.borrow_mut() = serde_json::json!({"task_profile": "careful"});
+        assert_eq!(taken(&["--agents"]), Some(vec!["commons".to_owned()]));
+        *project.borrow_mut() = serde_json::json!({"task_profile": "task"});
+        std::fs::remove_file(dir.join(".agents/agents/careful.md")).unwrap();
         std::fs::remove_file(dir.join(".agents/agents/reader.md")).unwrap();
         // The task's own picks win over the role's.
         let flags = told(&["--profile", "reviewer", "--model", "x/y"]).unwrap();

@@ -7,15 +7,16 @@
 //! the MCP events extension: those are a lookout source, `mcp.NAME`,
 //! which `sonny mcp events NAME` reads ([`crate::mcp_events`]).
 use agent_client::config::McpServer;
-use rmcp::ServiceExt;
 use rmcp::model::{
-    CallToolRequestParams, ClientConfig, ClientRequest, CustomRequest, ServerResult,
+    CallToolRequestParams, ClientConfig, ClientJsonRpcMessage, ClientRequest, CustomRequest,
+    ErrorCode, ErrorData, JsonRpcMessage, ProtocolVersion, RequestId, ServerJsonRpcMessage,
+    ServerResult,
 };
-use rmcp::service::{RoleClient, RunningService};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess, Transport};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,9 @@ pub const IDLE: Duration = Duration::from_secs(600);
 /// unless its config says otherwise.
 const START: Duration = Duration::from_secs(30);
 const CALL: Duration = Duration::from_secs(60);
+/// How long a stdio server has to end once its stdin is closed before it
+/// is killed.
+const GRACE: Duration = Duration::from_secs(2);
 /// The last lines a stdio server wrote to stderr, for when it fails, and
 /// the bytes of each kept: a server that writes megabytes with no newline
 /// costs no more than one that writes a line.
@@ -93,8 +97,9 @@ struct Live {
     /// The events it offers, as `events/list` gives them.
     events: Arc<[Value]>,
     instructions: Option<String>,
-    /// A stdio server's process group, stopped with it.
-    group: Option<u32>,
+    /// What ends a stdio server: its process group, or its process alone
+    /// when it runs in its command's group.
+    group: Option<Target>,
 }
 
 /// What is known of a server: its tools and instructions, from its last
@@ -126,11 +131,17 @@ impl Hub {
 
     /// The person's servers for a command, `sonny mcp exec`: each stdio
     /// server in the command's own process group, so whatever stops the
-    /// command stops them, as a source's command is stopped by its group.
+    /// command stops them, as a source's command is stopped by its group;
+    /// and the command, ending, stops each it started.
     pub fn for_command() -> Hub {
+        Hub::in_command(cache_dir())
+    }
+
+    /// `for_command`, its listings kept in `cache`.
+    pub(crate) fn in_command(cache: Option<PathBuf>) -> Hub {
         Hub(Arc::new(Inner {
             slots: Mutex::default(),
-            cache: cache_dir(),
+            cache,
             catalogs: Mutex::default(),
             config: Mutex::default(),
             grouped: false,
@@ -247,6 +258,28 @@ impl Hub {
         Ok(tools)
     }
 
+    /// `server`'s tools for a script's catalog: what is known of it, the
+    /// server started only when nothing is. A server whose last start on
+    /// this config failed is known by that failure, so a script that may
+    /// never call it does not wait on it again; a call of one of its tools,
+    /// `sonny mcp list` or `sonny mcp add`, or a changed config starts it
+    /// again. One listed with no tools has none to start it for.
+    pub async fn listing(&self, server: &str) -> Result<Arc<[Value]>, String> {
+        let slot = self.slot(server)?;
+        if let Some(live) = slot.live.lock().await.as_ref() {
+            return Ok(live.tools.clone());
+        }
+        match self.cached(&slot) {
+            Some(Known {
+                tools,
+                error: Some(error),
+                ..
+            }) if tools.is_empty() => Err(error),
+            Some(known) => Ok(known.tools),
+            None => self.tools(server).await,
+        }
+    }
+
     /// Call `tool` of `server`, starting it if need be: its whole
     /// `CallToolResult`, or why there is none.
     pub async fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<Called, String> {
@@ -311,12 +344,14 @@ impl Hub {
         }
     }
 
-    /// Stop every server.
+    /// Stop every server, all at once: each has its grace together.
     pub async fn stop(&self) {
         let slots: Vec<Arc<Slot>> = self.0.slots.lock().unwrap().values().cloned().collect();
+        let mut stopping = tokio::task::JoinSet::new();
         for slot in slots {
-            slot.stop().await;
+            stopping.spawn(async move { slot.stop().await });
         }
+        while stopping.join_next().await.is_some() {}
     }
 
     async fn start<'a>(&self, slot: &Slot, live: &'a mut Option<Live>) -> Result<&'a Live, String> {
@@ -428,12 +463,20 @@ impl Slot {
 }
 
 impl Live {
+    /// Close its stdin and give it `GRACE` to end, as the MCP spec stops a
+    /// stdio server, then kill it.
     async fn stop(self) {
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.client.cancel()).await;
-        // What a wrapper such as npx started goes with it.
-        if let Some(group) = self.group {
-            GROUPS.lock().unwrap().retain(|g| *g != group);
-            kill(group);
+        let ended = tokio::time::timeout(GRACE, self.client.cancel())
+            .await
+            .is_ok();
+        if let Some(target) = self.group {
+            GROUPS.lock().unwrap().retain(|g| *g != target);
+            // A group goes whole, so what a wrapper such as npx started goes
+            // with it. A process alone goes only while it runs: one that
+            // ended was waited for, and its number may be another's now.
+            if target.0 < 0 || !ended {
+                kill(target);
+            }
         }
     }
 }
@@ -464,20 +507,25 @@ fn parse_kept(bytes: &[u8], config: &McpServer) -> Option<Known> {
     })
 }
 
-/// The process groups of the stdio servers running, which `kill_all` ends.
-static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// What ends a stdio server, as `kill` takes it: its process group's
+/// number negated, or its process's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Target(libc::pid_t);
+
+/// The stdio servers running, which `kill_all` ends.
+static GROUPS: Mutex<Vec<Target>> = Mutex::new(Vec::new());
 
 /// Stop every stdio server at once, as a tool host that exits does.
 pub fn kill_all() {
-    for group in std::mem::take(&mut *GROUPS.lock().unwrap()) {
-        kill(group);
+    for target in std::mem::take(&mut *GROUPS.lock().unwrap()) {
+        kill(target);
     }
 }
 
-fn kill(group: u32) {
-    // SAFETY: a signal to the group a server's process leads.
+fn kill(target: Target) {
+    // SAFETY: a signal to a server's process group, or its process.
     unsafe {
-        libc::kill(-(group as libc::pid_t), libc::SIGKILL);
+        libc::kill(target.0, libc::SIGKILL);
     }
 }
 
@@ -537,13 +585,131 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&staged, file)
 }
 
-/// Who Sonny is to a server, and that it takes the events extension.
+/// Who Sonny is to a server, and that it takes the events extension; and,
+/// to a server of the older protocols, which open with `initialize`, the
+/// newest of those.
 pub(crate) fn client_info() -> ClientConfig {
     let mut info = ClientConfig::default();
+    info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
     info.client_info.name = "sonny".into();
     info.client_info.version = env!("CARGO_PKG_VERSION").into();
     info.capabilities.extensions = Some(BTreeMap::from([(EVENTS.to_owned(), Default::default())]));
     info
+}
+
+/// The HTTP servers, by origin, found to speak only the older protocols:
+/// Sonny opens those with `initialize` straight, as the protocol has a
+/// client keep what it found of an origin, until such an opening fails.
+static OLDER: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Open a connection on `transport` as protocol 2026-07-28 has a client
+/// that speaks it and the older ones do: `server/discover` first, and
+/// unless the answer says the server speaks 2026-07-28, by a discovery
+/// naming it or an error only that protocol has, `initialize` on the same
+/// connection (`Probed`). A refusal of the version that names only older
+/// protocols says the server does not speak it. A server silent for 10
+/// seconds is of the older protocols too. An HTTP server's `origin` found to
+/// speak those is opened with `initialize` straight from then on (`OLDER`).
+async fn serve<H, T, E, A>(
+    handler: H,
+    transport: T,
+    origin: Option<&str>,
+) -> Result<RunningService<RoleClient, H>, String>
+where
+    H: rmcp::ClientHandler,
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let older = origin.is_some_and(|origin| OLDER.lock().unwrap().contains(origin));
+    let lifecycle = match older {
+        true => ClientLifecycleMode::Initialize,
+        false => ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: None,
+        },
+    };
+    let transport = Probed {
+        inner: transport.into_transport(),
+        probe: None,
+    };
+    let served = handler.serve_with_lifecycle(transport, lifecycle).await;
+    if let Some(origin) = origin {
+        let mut found = OLDER.lock().unwrap();
+        match served.as_ref().ok().and_then(|client| client.peer_info()) {
+            Some(info) if info.protocol_version.has_initialize() => found.insert(origin.to_owned()),
+            _ => found.remove(origin),
+        };
+    }
+    served.map_err(|error| error.to_string())
+}
+
+/// A transport that reads the answer to `server/discover` as the protocol
+/// does: only a discovery naming 2026-07-28 says the server speaks it. Any
+/// other result, an empty one from a server that answers every method it
+/// does not know so, or a discovery naming only older protocols, says it
+/// does not, as an error would. So does the error that refuses a protocol
+/// version when it names, of those the server speaks, only ones that open
+/// with `initialize`. Either way the connection goes on to `initialize`.
+struct Probed<T> {
+    inner: T,
+    /// The `server/discover` sent, until it is answered.
+    probe: Option<RequestId>,
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for Probed<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: ClientJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        if let JsonRpcMessage::Request(sent) = &item
+            && matches!(sent.request, ClientRequest::DiscoverRequest(_))
+        {
+            self.probe = Some(sent.id.clone());
+        }
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        let message = self.inner.receive().await?;
+        let Some(probe) = &self.probe else {
+            return Some(message);
+        };
+        let (id, keep) = match &message {
+            JsonRpcMessage::Response(answer) => (
+                Some(&answer.id),
+                matches!(&answer.result, ServerResult::DiscoverResult(found)
+                    if found.supported_versions.contains(&ProtocolVersion::V_2026_07_28)),
+            ),
+            JsonRpcMessage::Error(refused) => {
+                let supported: Vec<ProtocolVersion> = (refused.error.data.as_ref())
+                    .and_then(|data| serde_json::from_value(data["supported"].clone()).ok())
+                    .unwrap_or_default();
+                let older = refused.error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+                    && !supported.contains(&ProtocolVersion::V_2026_07_28)
+                    && supported.iter().any(ProtocolVersion::has_initialize);
+                (refused.id.as_ref(), !older)
+            }
+            _ => return Some(message),
+        };
+        // An error without an id answers the request too, as rmcp reads it.
+        if id.is_some_and(|id| id != probe) {
+            return Some(message);
+        }
+        let probe = self.probe.take();
+        match keep {
+            true => Some(message),
+            false => Some(ServerJsonRpcMessage::error(
+                ErrorData::invalid_request("server/discover: no discovery of 2026-07-28", None),
+                probe,
+            )),
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
 }
 
 /// A running connection to a server, as `handler` hears it: the stdio
@@ -578,19 +744,19 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
             if let Some(cwd) = config.cwd.as_ref().map(|cwd| home_relative(cwd)) {
                 process.current_dir(cwd);
             }
-            let (transport, stderr) = TokioChildProcess::builder(process)
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("{command}: {e}"))?;
-            let group = match grouped {
-                true => Group::of(transport.id()),
-                false => Group(None),
+            let started = {
+                let _held = agent_client::process::held();
+                TokioChildProcess::builder(process)
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
             };
+            let (transport, stderr) = started.map_err(|e| format!("{command}: {e}"))?;
+            let group = Group::of(transport.id(), grouped);
             let tail = Arc::new(Mutex::new(VecDeque::new()));
             if let Some(stderr) = stderr {
                 tokio::spawn(collect(stderr, Arc::clone(&tail)));
             }
-            match handler.serve(transport).await {
+            match serve(handler, transport, None).await {
                 Ok(client) => Ok((client, group, tail)),
                 Err(error) => {
                     drop(group);
@@ -598,7 +764,7 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let said: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
                     Err(match said.is_empty() {
-                        true => error.to_string(),
+                        true => error,
                         false => format!("{error}: {}", said.join(" / ")),
                     })
                 }
@@ -618,18 +784,10 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
                 let value = value.parse().map_err(|_| "bad header value".to_owned())?;
                 transport.custom_headers.insert(name, value);
             }
-            let client = match &config.sigv4 {
-                Some(sigv4) => {
-                    let signed = crate::sigv4::Signed::new(sigv4)?;
-                    let transport = StreamableHttpClientTransport::with_client(signed, transport);
-                    handler.serve(transport).await
-                }
-                None => {
-                    let transport = StreamableHttpClientTransport::from_config(transport);
-                    handler.serve(transport).await
-                }
-            };
-            let client = client.map_err(|e| e.to_string())?;
+            let http = crate::sigv4::Http::new(config.sigv4.as_ref())?;
+            let transport = StreamableHttpClientTransport::with_client(http, transport);
+            let origin = reqwest::Url::parse(url).map(|url| url.origin().ascii_serialization());
+            let client = serve(handler, transport, origin.ok().as_deref()).await?;
             Ok((client, Group(None), Arc::default()))
         }
         (None, None) => Err("no command or url".into()),
@@ -766,30 +924,35 @@ pub fn sources(servers: &Servers) -> Vec<agent_client::config::Source> {
         .collect()
 }
 
-/// A stdio server's process group while it starts, stopped if it never
-/// does: when it fails, and when its start is given up, as a script whose
-/// time runs out gives it up.
-pub(crate) struct Group(Option<u32>);
+/// A stdio server while it starts, killed if it never does: when it
+/// fails, and when its start is given up, as a script whose time runs out
+/// gives it up. Its process group when it leads one of its own, else its
+/// process alone.
+pub(crate) struct Group(Option<Target>);
 
 impl Group {
-    fn of(group: Option<u32>) -> Group {
-        if let Some(group) = group {
-            GROUPS.lock().unwrap().push(group);
+    fn of(process: Option<u32>, grouped: bool) -> Group {
+        let target = process.map(|process| match grouped {
+            true => Target(-(process as libc::pid_t)),
+            false => Target(process as libc::pid_t),
+        });
+        if let Some(target) = target {
+            GROUPS.lock().unwrap().push(target);
         }
-        Group(group)
+        Group(target)
     }
 
-    /// Started: the group is the server's, stopped with it.
-    fn keep(mut self) -> Option<u32> {
+    /// Started: the server's, stopped with it.
+    fn keep(mut self) -> Option<Target> {
         self.0.take()
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(group) = self.0.take() {
-            GROUPS.lock().unwrap().retain(|g| *g != group);
-            kill(group);
+        if let Some(target) = self.0.take() {
+            GROUPS.lock().unwrap().retain(|g| *g != target);
+            kill(target);
         }
     }
 }
@@ -905,10 +1068,7 @@ pub fn card() -> Vec<ratatui::text::Line<'static>> {
         Ok(servers) => servers,
         Err(error) => {
             lines.push(Line::default());
-            lines.push(Line::from(vec![
-                Span::raw("✗ ").red(),
-                Span::raw(format!("could not read MCP servers: {error}")),
-            ]));
+            lines.push(crate::reading::failed("MCP servers", &error));
             return lines;
         }
     };
@@ -948,16 +1108,34 @@ pub fn card() -> Vec<ratatui::text::Line<'static>> {
 
 const USAGE: &str = "sonny mcp list [--json]
 sonny mcp add NAME [--env KEY=VALUE]... [--description TEXT] -- COMMAND [ARG]...
-sonny mcp add NAME --url URL [--bearer-token-env-var VAR | --sigv4 SERVICE --region REGION] [--description TEXT]
+sonny mcp add NAME --url URL [--bearer-token-env-var VAR | --sigv4 SERVICE --region REGION [--profile PROFILE]] [--description TEXT]
 sonny mcp remove NAME
 sonny mcp import [--yes | --json]
 sonny mcp tool
-sonny mcp exec (SCRIPT | -)
+sonny mcp exec [--read-only] (SCRIPT | -)
 sonny mcp events NAME [CONFIG]";
 
 /// `sonny mcp`: the person's servers, as `codex mcp` keeps Codex's, in
 /// `[sonny.mcp_servers]` of ~/.agent/config.toml.
 pub fn cli(args: &[String]) -> Result<(), String> {
+    if asks_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    match args {
+        // A script against the servers, outside any agent, as a source's
+        // command runs one: each server on one connection for the whole
+        // script. From stdin when it is `-`. A command its agent's sandbox
+        // runs in the foreground of a call runs it as its agent's own
+        // `exec` instead, each call put to the agent's gate, with no HOME
+        // of its own needed. `--read-only` shows it only the tools a
+        // server marks read-only.
+        [verb, flag, script] if verb == "exec" && flag == "--read-only" => {
+            return exec_cli(script, true);
+        }
+        [verb, script] if verb == "exec" => return exec_cli(script, false),
+        _ => {}
+    }
     let path = agent_client::config::path().ok_or("no HOME")?;
     match args.split_first() {
         Some((verb, rest)) if verb == "list" => {
@@ -1042,30 +1220,6 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         Some((verb, [name, config @ ..])) if verb == "events" && config.len() <= 1 => {
             crate::mcp_events::cli(name, config.first().map(String::as_str))
         }
-        // A script against the servers, outside any agent, as a source's
-        // command runs one: each server on one connection for the whole
-        // script. From stdin when it is `-`.
-        Some((verb, [script])) if verb == "exec" => {
-            let script = match script.as_str() {
-                "-" => {
-                    let mut read = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut read)
-                        .map_err(|e| format!("reading the script: {e}"))?;
-                    read
-                }
-                script => script.to_owned(),
-            };
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?
-                .block_on(async {
-                    let hub = Hub::for_command();
-                    let ran = crate::exec::printed(&hub, &script).await;
-                    hub.stop().await;
-                    ran
-                })
-        }
         Some((verb, [name])) if verb == "remove" => {
             let servers = agent_client::config::read(&path)?.sonny.mcp_servers;
             if !servers.contains_key(name) {
@@ -1077,6 +1231,47 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// `sonny mcp exec`: `script`, or stdin's when it is `-`, run through the
+/// agent's own `exec` when a command of its sandbox asks in the foreground
+/// of a call, else against the servers here; shown only the tools a server
+/// marks read-only when `read_only`.
+fn exec_cli(script: &str, read_only: bool) -> Result<(), String> {
+    let script = match script {
+        "-" => {
+            let mut read = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut read)
+                .map_err(|e| format!("reading the script: {e}"))?;
+            read
+        }
+        script => script.to_owned(),
+    };
+    let script = match read_only {
+        true => crate::exec::read_only(&script)?,
+        false => script,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(async {
+            if let Some(ran) = crate::exec::through_agent(&script).await {
+                return ran;
+            }
+            let hub = Hub::for_command();
+            let ran = crate::exec::printed(&hub, &script).await;
+            hub.stop().await;
+            ran
+        })
+}
+
+/// Whether `args` ask for the usage: `--help` or `-h` before any `--`,
+/// after which the words are a server's command and its own.
+pub(crate) fn asks_help(args: &[String]) -> bool {
+    (args.iter())
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--help" || arg == "-h")
 }
 
 /// The keys `sonny mcp add`'s flags name.
@@ -1102,6 +1297,9 @@ fn added(args: &[String]) -> Result<toml::Table, String> {
             }
             "--region" => {
                 keys.insert("region".into(), value()?.into());
+            }
+            "--profile" => {
+                keys.insert("profile".into(), value()?.into());
             }
             "--description" => {
                 keys.insert("description".into(), value()?.into());
@@ -1203,10 +1401,46 @@ mod tests {
         .unwrap();
         assert_eq!(keys["sigv4"].as_str(), Some("execute-api"));
         assert_eq!(keys["region"].as_str(), Some("us-east-1"));
+        let account = added(&args(
+            "--url https://x --sigv4 execute-api --region us-east-1 --profile ledger",
+        ))
+        .unwrap();
+        assert_eq!(account["profile"].as_str(), Some("ledger"));
         let both = added(&args(
             "--url https://x --sigv4 execute-api --region us-east-1 --bearer-token-env-var T",
         ));
         assert!(both.unwrap_err().contains("one or the other"));
+    }
+
+    /// `--help` or `-h` prints the usage and does nothing else, before a
+    /// `--`: after it, the words are a server's command.
+    #[test]
+    fn help_is_asked_before_any_double_dash_and_does_nothing_else() {
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for asked in [
+            "--help",
+            "-h",
+            "add --help",
+            "add -h",
+            "exec --help",
+            "exec -h",
+            "add s --env A=1 --help -- server",
+        ] {
+            assert!(asks_help(&words(asked)), "{asked}");
+        }
+        for not in [
+            "list",
+            "exec -",
+            "add s -- server --help",
+            "add s -- server -h",
+        ] {
+            assert!(!asks_help(&words(not)), "{not}");
+        }
+        // Answered before the config is read, or a script run.
+        assert_eq!(cli(&words("add --help")), Ok(()));
+        assert_eq!(cli(&words("exec --help")), Ok(()));
+        assert_eq!(crate::trigger::cli(&words("list --help")), 0);
+        assert_eq!(crate::trigger::cli(&words("remove -h")), 0);
     }
 
     #[test]

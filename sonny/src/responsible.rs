@@ -49,11 +49,67 @@ pub async fn output(
                 None => command.env_remove(name),
             };
         }
-        let out = command.output().await?;
+        let out = agent_client::process::output_tokio(&mut command).await?;
         Ok(Output {
             stdout: out.stdout,
             stderr: out.stderr,
             success: out.status.success(),
+        })
+    }
+}
+
+/// A program started with pipes to its input and from its output, its
+/// errors dropped; killed, if still running, when this is dropped.
+pub struct Piped {
+    pub stdin: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    pub stdout: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    /// What kills it when dropped.
+    _running: Box<dyn std::any::Any + Send>,
+}
+
+/// Start `program` with `args` in `dir`, responsible for itself as
+/// [`output`] starts one, its input and output piped to this process for
+/// as long as it runs.
+pub fn piped(
+    program: &Path,
+    args: &[String],
+    dir: &Path,
+    changes: &[Change<'_>],
+) -> std::io::Result<Piped> {
+    #[cfg(target_os = "macos")]
+    {
+        let (pid, stdin, stdout) = own::piped(program, args, dir, changes)?;
+        let reaped = own::Reaped(pid);
+        Ok(Piped {
+            stdin: Box::new(tokio::net::unix::pipe::Sender::from_owned_fd(stdin)?),
+            stdout: Box::new(tokio::net::unix::pipe::Receiver::from_owned_fd(stdout)?),
+            _running: Box::new(reaped),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        for (name, value) in changes {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let mut child = agent_client::process::spawn_tokio(&mut command)?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(std::io::Error::other("no pipes"));
+        };
+        Ok(Piped {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            _running: Box::new(child),
         })
     }
 }
@@ -132,6 +188,22 @@ mod own {
         dir: &Path,
         changes: &[super::Change<'_>],
     ) -> std::io::Result<(libc::pid_t, OwnedFd, OwnedFd)> {
+        let (pid, _, out, err) = spawn_with(program, args, dir, changes, false)?;
+        Ok((pid, out, err.expect("its errors are piped")))
+    }
+
+    /// Start `program`, responsible for itself: its output on a pipe and,
+    /// with `input`, its input on one and its errors dropped, else its
+    /// input empty and its errors on a pipe; nothing else of this
+    /// process's open in it.
+    #[allow(clippy::type_complexity)]
+    fn spawn_with(
+        program: &Path,
+        args: &[String],
+        dir: &Path,
+        changes: &[super::Change<'_>],
+        input: bool,
+    ) -> std::io::Result<(libc::pid_t, Option<OwnedFd>, OwnedFd, Option<OwnedFd>)> {
         let path = c(program.as_os_str().as_bytes())?;
         let mut argv = vec![path.clone()];
         for arg in args {
@@ -148,8 +220,23 @@ mod own {
         let (argv_p, envp_p) = (pointers(&argv), pointers(&envp));
         let null = c(b"/dev/null")?;
         let dir = c(dir.as_os_str().as_bytes())?;
-        let (out_r, out_w) = std::io::pipe()?;
-        let (err_r, err_w) = std::io::pipe()?;
+        let (out_r, out_w) = agent_client::process::pipe()?;
+        // With input piped, errors go nowhere; else input is empty and
+        // errors are kept.
+        let (in_r, in_w) = match input {
+            true => {
+                let (r, w) = agent_client::process::pipe()?;
+                (Some(r), Some(w))
+            }
+            false => (None, None),
+        };
+        let (err_r, err_w) = match input {
+            true => (None, None),
+            false => {
+                let (r, w) = agent_client::process::pipe()?;
+                (Some(r), Some(w))
+            }
+        };
         // SAFETY: the initialized spawn objects are destroyed after use. The file
         // descriptors, C strings and null-terminated pointer arrays outlive spawn.
         unsafe {
@@ -161,23 +248,39 @@ mod own {
                 return Err(e);
             }
             let started = (|| -> std::io::Result<libc::pid_t> {
-                check(libc::posix_spawn_file_actions_addopen(
-                    &mut actions,
-                    0,
-                    null.as_ptr(),
-                    libc::O_RDONLY,
-                    0,
-                ))?;
+                match &in_r {
+                    Some(in_r) => check(libc::posix_spawn_file_actions_adddup2(
+                        &mut actions,
+                        in_r.as_raw_fd(),
+                        0,
+                    ))?,
+                    None => check(libc::posix_spawn_file_actions_addopen(
+                        &mut actions,
+                        0,
+                        null.as_ptr(),
+                        libc::O_RDONLY,
+                        0,
+                    ))?,
+                }
                 check(libc::posix_spawn_file_actions_adddup2(
                     &mut actions,
                     out_w.as_raw_fd(),
                     1,
                 ))?;
-                check(libc::posix_spawn_file_actions_adddup2(
-                    &mut actions,
-                    err_w.as_raw_fd(),
-                    2,
-                ))?;
+                match &err_w {
+                    Some(err_w) => check(libc::posix_spawn_file_actions_adddup2(
+                        &mut actions,
+                        err_w.as_raw_fd(),
+                        2,
+                    ))?,
+                    None => check(libc::posix_spawn_file_actions_addopen(
+                        &mut actions,
+                        2,
+                        null.as_ptr(),
+                        libc::O_WRONLY,
+                        0,
+                    ))?,
+                }
                 check(libc::posix_spawn_file_actions_addchdir_np(
                     &mut actions,
                     dir.as_ptr(),
@@ -196,6 +299,7 @@ mod own {
                 check(libc::posix_spawnattr_setflags(&mut attrs, flags as _))?;
                 check(responsibility_spawnattrs_setdisclaim(&mut attrs, 1))?;
                 let mut pid: libc::pid_t = 0;
+                let _held = agent_client::process::held();
                 check(libc::posix_spawn(
                     &mut pid,
                     path.as_ptr(),
@@ -208,8 +312,47 @@ mod own {
             })();
             libc::posix_spawn_file_actions_destroy(&mut actions);
             libc::posix_spawnattr_destroy(&mut attrs);
-            Ok((started?, out_r.into(), err_r.into()))
+            Ok((
+                started?,
+                in_w.map(Into::into),
+                out_r.into(),
+                err_r.map(Into::into),
+            ))
         }
+    }
+
+    /// A program started by [`piped`]: killed if still running when
+    /// dropped, then waited for, so its ID is never another's when
+    /// signaled and it is never left a zombie.
+    pub struct Reaped(pub libc::pid_t);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let pid = self.0;
+            // SAFETY: not yet waited for, the ID is still this child's.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            std::thread::spawn(move || {
+                let mut status = 0;
+                // SAFETY: status is writable; pid is this process's child.
+                while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                }
+            });
+        }
+    }
+
+    /// Start `program`, responsible for itself, with its input and output
+    /// on pipes to this process.
+    pub fn piped(
+        program: &Path,
+        args: &[String],
+        dir: &Path,
+        changes: &[super::Change<'_>],
+    ) -> std::io::Result<(libc::pid_t, OwnedFd, OwnedFd)> {
+        let (pid, input, out, _) = spawn_with(program, args, dir, changes, true)?;
+        let input = input.expect("its input is piped");
+        Ok((pid, input, out))
     }
 
     fn drain(end: OwnedFd) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>> {
@@ -321,12 +464,12 @@ mod own {
                 .unwrap();
             let pid: libc::pid_t = said.trim().parse().unwrap();
             let mut parent = None;
-            for line in std::process::Command::new("/bin/ps")
-                .args(["-axo", "pid=,ppid="])
-                .output()
-                .unwrap()
-                .stdout
-                .split(|b| *b == b'\n')
+            for line in agent_client::process::output(
+                std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid="]),
+            )
+            .unwrap()
+            .stdout
+            .split(|b| *b == b'\n')
             {
                 let line = String::from_utf8_lossy(line);
                 let words: Vec<&str> = line.split_whitespace().collect();
@@ -356,6 +499,30 @@ mod own {
         }
 
         #[tokio::test]
+        async fn a_program_piped_is_responsible_for_itself() {
+            use std::io::{BufRead, Write};
+            let args = vec!["-c".to_owned(), "echo $$; cat".to_owned()];
+            let (pid, input, out) =
+                piped(Path::new("/bin/sh"), &args, Path::new("/"), &[]).unwrap();
+            let reaped = Reaped(pid);
+            let mut out = std::io::BufReader::new(std::fs::File::from(out));
+            let mut said = String::new();
+            out.read_line(&mut said).unwrap();
+            assert_eq!(said.trim(), pid.to_string());
+            assert_eq!(
+                // SAFETY: this lookup takes only a process ID.
+                unsafe { responsibility_get_pid_responsible_for_pid(pid) },
+                pid
+            );
+            let mut input = std::fs::File::from(input);
+            input.write_all(b"back\n").unwrap();
+            said.clear();
+            out.read_line(&mut said).unwrap();
+            assert_eq!(said, "back\n");
+            drop(reaped);
+        }
+
+        #[tokio::test]
         async fn a_program_dropped_before_its_end_is_killed() {
             let args = ["30".to_owned()];
             let ran = output(Path::new("/bin/sleep"), &args, Path::new("/"), &[]);
@@ -367,11 +534,11 @@ mod own {
             );
             // Its drop killed it: nothing under this process sleeps on.
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let listed = std::process::Command::new("/bin/ps")
-                .args(["-axo", "ppid=,command="])
-                .output()
-                .unwrap()
-                .stdout;
+            let listed = agent_client::process::output(
+                std::process::Command::new("/bin/ps").args(["-axo", "ppid=,command="]),
+            )
+            .unwrap()
+            .stdout;
             let me = std::process::id().to_string();
             assert!(
                 !String::from_utf8_lossy(&listed)
@@ -382,6 +549,36 @@ mod own {
                 String::from_utf8_lossy(&listed)
             );
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_program_piped_hears_what_is_written_and_is_killed_when_dropped() {
+        let args = vec!["-c".to_owned(), "echo $$; cat".to_owned()];
+        let changes = [("SONNY_GIVEN", Some(OsStr::new("given")))];
+        let mut running = piped(Path::new("/bin/sh"), &args, Path::new("/"), &changes).unwrap();
+        let mut out = tokio::io::BufReader::new(&mut running.stdout);
+        let mut pid = String::new();
+        out.read_line(&mut pid).await.unwrap();
+        let pid: i32 = pid.trim().parse().unwrap();
+        running.stdin.write_all(b"back\n").await.unwrap();
+        running.stdin.flush().await.unwrap();
+        let mut said = String::new();
+        out.read_line(&mut said).await.unwrap();
+        assert_eq!(said, "back\n");
+        drop(running);
+        // Killed, then waited for: gone, not a zombie.
+        let gone = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(std::time::Instant::now() < gone, "{pid} still runs");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 }

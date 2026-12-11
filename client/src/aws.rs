@@ -5,7 +5,9 @@
 //! Credentials come from the AWS chain in its own order: static keys from the
 //! environment first, then everything else the AWS CLI resolves (profiles,
 //! SSO, assumed roles, container and instance roles) through its standard
-//! `credential_process` output. Temporary keys are re-resolved in the
+//! `credential_process` output. A signer opened for a named profile takes
+//! that profile's keys alone, as `aws --profile NAME` resolves them, and
+//! never the environment's: a stray key pair cannot sign as another account. Temporary keys are re-resolved in the
 //! background shortly before they expire, and once when the caller says the
 //! service called them expired, so a long-lived process outlives any one
 //! session and no request waits on the CLI while its keys still work. Keys
@@ -18,6 +20,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     sync::{Arc, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -55,12 +58,10 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Where a process keeps the values it must never show, told each key as it
-/// is installed and each name the signer's choices come from. The runtime
-/// keeps them out of its tools' shells and output.
-pub trait Redact: Send + Sync {
-    /// `value`, held under the variable `name`, is a secret.
-    fn set(&self, name: &str, value: &str);
+/// Where a process keeps the variables that are the signer's, told each
+/// name a key set and the signer's choices come from. The runtime keeps
+/// them out of its tools' shells.
+pub trait Withhold: Send + Sync {
     /// The variable `name` is the signer's, not a shell's.
     fn withhold(&self, name: &str);
 }
@@ -143,9 +144,23 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// binding's first call.
 const START: Duration = Duration::from_secs(3);
 
-/// What the AWS CLI gave when the process started, asked once for every
-/// signer opened with it: they all read the same profile.
-pub type Start = tokio::sync::OnceCell<Result<Keys>>;
+/// What the AWS CLI gave when the process started, asked once per profile
+/// for every signer opened with it: signers of one profile read the same
+/// keys.
+#[derive(Default)]
+pub struct Start(std::sync::Mutex<HashMap<Option<String>, Answer>>);
+/// The AWS CLI's answer for one profile, asked once.
+type Answer = Arc<tokio::sync::OnceCell<Result<Keys>>>;
+impl Start {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// The one answer for `profile`, the chain's default with none.
+    fn of(&self, profile: Option<&str>) -> Answer {
+        let mut answers = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(answers.entry(profile.map(str::to_owned)).or_default())
+    }
+}
 /// Re-resolution runs at most this often, so neither a CLI outage nor a
 /// fleet refused for another reason (a model not enabled, a missing
 /// permission) can spawn the CLI once per request.
@@ -179,17 +194,19 @@ pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 pub const DEFAULT_REGION: &str = "us-east-1";
 
 /// The region signed calls are made in, in Claude Code's order:
-/// `AWS_REGION`, `AWS_DEFAULT_REGION`, the active profile's `region`
-/// (`AWS_PROFILE`, else `default`) in the shared credentials file and then
-/// the config file; `None` when none names one. An empty value is unset; the first one
+/// `AWS_REGION`, `AWS_DEFAULT_REGION`, the profile's `region` (`profile`,
+/// else `AWS_PROFILE`, else `default`) in the shared credentials file and
+/// then the config file; `None` when none names one. An empty value is unset; the first one
 /// set must be shaped like a region, or the reason names where it came
 /// from, so a typo never sends signed calls to another region. `read`
 /// reads a file; tests give it their own.
 pub fn region(
+    profile: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<Option<String>, String> {
-    let profile = env("AWS_PROFILE")
+    let profile = (profile.map(str::to_owned))
+        .or_else(|| env("AWS_PROFILE"))
         .map(|profile| profile.trim().to_owned())
         .filter(|profile| !profile.is_empty())
         .unwrap_or_else(|| "default".to_owned());
@@ -304,10 +321,24 @@ struct Cli {
     env: Box<[(String, String)]>,
 }
 impl Cli {
+    #[cfg(test)]
     fn new(argv: Box<[String]>) -> Self {
         Self {
             argv,
             env: Box::default(),
+        }
+    }
+    /// The credential export for `profile` under `env`: with a profile,
+    /// `--profile NAME` and none of the environment's keys.
+    fn export(profile: Option<&str>, mut env: Vec<(String, String)>) -> Self {
+        let mut argv: Vec<String> = AWS_CLI.map(str::to_owned).into();
+        if let Some(profile) = profile {
+            argv.extend(["--profile".to_owned(), profile.to_owned()]);
+            env.extend(ENVIRONMENT.map(|name| (name.to_owned(), String::new())));
+        }
+        Self {
+            argv: argv.into(),
+            env: env.into(),
         }
     }
 }
@@ -320,7 +351,6 @@ pub struct Aws {
     keys: RwLock<Arc<Keys>>,
     /// Single flight for re-resolution, and when it last began.
     refresh: Arc<tokio::sync::Mutex<Option<Instant>>>,
-    redaction: Option<Box<dyn Redact>>,
 }
 impl std::fmt::Debug for Aws {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -332,70 +362,75 @@ impl std::fmt::Debug for Aws {
 }
 
 impl Aws {
-    /// A signer for `service` in `region` whose CLI keys are resolved once
-    /// now, through `start`, shared by every signer the process opens. Keys
-    /// the AWS CLI cannot resolve yet (no login, an expired SSO session) do
-    /// not stop the caller: the signer is returned with the reason, and its
+    /// A signer for `service` in `region` with `profile`'s keys, else the
+    /// chain's, whose CLI keys are resolved once now, through `start`,
+    /// shared by every signer of the profile the process opens. Keys the
+    /// AWS CLI cannot resolve yet (no login, an expired SSO session) do not
+    /// stop the caller: the signer is returned with the reason, and its
     /// first call resolves again, so `aws sso login` fixes it in place.
     pub async fn open(
         region: String,
         service: &str,
-        redaction: Option<Box<dyn Redact>>,
+        profile: Option<&str>,
+        withheld: Option<&dyn Withhold>,
         start: &Start,
     ) -> (Self, Option<Error>) {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        match Self::environment(redaction.as_deref(), var) {
+        match Self::environment(profile, withheld, var) {
             Some(keys) => {
-                let aws = Self::unresolved(region, service, Source::Environment, redaction);
+                let aws = Self::unresolved(region, service, Source::Environment);
                 aws.install(keys);
                 (aws, None)
             }
             None => {
-                let command: Box<[String]> = AWS_CLI.map(str::to_owned).into();
-                Self::from_cli(region, service, command, redaction, start).await
+                let cli = Cli::export(profile, Vec::new());
+                Self::from_cli(region, service, cli, &start.of(profile)).await
             }
         }
     }
 
-    /// A signer for `service` in `region` that asks the AWS CLI for keys
-    /// only when it first signs, bounded by the CLI's own timeout. `env`
-    /// holds variables that stand over the process's own, for the keys
-    /// read from it and for the CLI, as a client's kept variables stand over
-    /// its shell's: an empty value unsets one.
+    /// A signer for `service` in `region` with `profile`'s keys, else the
+    /// chain's, that asks the AWS CLI for keys only when it first signs,
+    /// bounded by the CLI's own timeout. `env` holds variables that stand
+    /// over the process's own, for the keys read from it and for the CLI,
+    /// as a client's kept variables stand over its shell's: an empty value
+    /// unsets one.
     pub fn new(
         region: String,
         service: &str,
-        redaction: Option<Box<dyn Redact>>,
+        profile: Option<&str>,
+        withheld: Option<&dyn Withhold>,
         env: Vec<(String, String)>,
     ) -> Self {
         let var = |name: &str| match env.iter().rev().find(|(key, _)| key == name) {
             Some((_, value)) => Some(value.clone()).filter(|v| !v.is_empty()),
             None => std::env::var(name).ok().filter(|v| !v.is_empty()),
         };
-        match Self::environment(redaction.as_deref(), var) {
+        match Self::environment(profile, withheld, var) {
             Some(keys) => {
-                let aws = Self::unresolved(region, service, Source::Environment, redaction);
+                let aws = Self::unresolved(region, service, Source::Environment);
                 aws.install(keys);
                 aws
             }
             None => {
-                let cli = Cli {
-                    argv: AWS_CLI.map(str::to_owned).into(),
-                    env: env.into(),
-                };
-                Self::unresolved(region, service, Source::Cli(cli), redaction)
+                let cli = Cli::export(profile, env);
+                Self::unresolved(region, service, Source::Cli(cli))
             }
         }
     }
 
-    /// The environment's key pair, when it holds one, whatever part of a
-    /// set it holds withheld first.
+    /// The environment's key pair, when it holds one and no profile is
+    /// named, whatever part of a set it holds withheld first.
     fn environment(
-        redaction: Option<&dyn Redact>,
+        profile: Option<&str>,
+        withheld: Option<&dyn Withhold>,
         var: impl Fn(&str) -> Option<String>,
     ) -> Option<Keys> {
-        if let Some(redaction) = redaction {
-            withhold(redaction, &var);
+        if let Some(withheld) = withheld {
+            withhold(withheld, &var);
+        }
+        if profile.is_some() {
+            return None;
         }
         let (access, secret) = var(ENVIRONMENT[0]).zip(var(ENVIRONMENT[1]))?;
         Some(Keys::new(access, secret, var(ENVIRONMENT[2])))
@@ -404,11 +439,9 @@ impl Aws {
     async fn from_cli(
         region: String,
         service: &str,
-        command: Box<[String]>,
-        redaction: Option<Box<dyn Redact>>,
-        start: &Start,
+        cli: Cli,
+        start: &tokio::sync::OnceCell<Result<Keys>>,
     ) -> (Self, Option<Error>) {
-        let cli = Cli::new(command);
         let resolved = start
             .get_or_init(|| async {
                 tokio::time::timeout(START, resolve(&cli))
@@ -422,7 +455,7 @@ impl Aws {
             })
             .await
             .clone();
-        let aws = Self::unresolved(region, service, Source::Cli(cli), redaction);
+        let aws = Self::unresolved(region, service, Source::Cli(cli));
         let unresolved = match resolved {
             Ok(keys) if !keys.expired(SystemTime::now()) => {
                 aws.install(keys);
@@ -436,12 +469,7 @@ impl Aws {
 
     /// A signer holding no keys yet: expired placeholders, so the first
     /// call resolves before it signs.
-    fn unresolved(
-        region: String,
-        service: &str,
-        source: Source,
-        redaction: Option<Box<dyn Redact>>,
-    ) -> Self {
+    fn unresolved(region: String, service: &str, source: Source) -> Self {
         let mut none = Keys::new(String::new(), String::new(), None);
         none.expires = Some(UNIX_EPOCH);
         Self {
@@ -450,7 +478,6 @@ impl Aws {
             source,
             keys: RwLock::new(Arc::new(none)),
             refresh: Arc::default(),
-            redaction,
         }
     }
 
@@ -463,14 +490,7 @@ impl Aws {
             source: Source::Environment,
             keys: RwLock::new(Arc::new(keys)),
             refresh: Arc::default(),
-            redaction: None,
         }
-    }
-
-    /// This signer, telling `redaction` each key it installs from now on.
-    pub fn with_redaction(mut self, redaction: Box<dyn Redact>) -> Self {
-        self.redaction = Some(redaction);
-        self
     }
 
     pub fn region(&self) -> &str {
@@ -492,23 +512,6 @@ impl Aws {
     }
 
     fn install(&self, keys: Keys) {
-        if let Some(redaction) = &self.redaction {
-            // The key id too: it names the account's credential, and a shell
-            // left with it alone is no use to anyone.
-            let names = match self.source {
-                Source::Environment => ENVIRONMENT,
-                Source::Cli(_) => [
-                    "AGENT_AWS_ACCESS_KEY_ID",
-                    "AGENT_AWS_SECRET_ACCESS_KEY",
-                    "AGENT_AWS_SESSION_TOKEN",
-                ],
-            };
-            redaction.set(names[0], &keys.access);
-            redaction.set(names[1], &keys.secret);
-            if let Some(token) = &keys.token {
-                redaction.set(names[2], token);
-            }
-        }
         *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(keys);
     }
 
@@ -585,23 +588,80 @@ impl Aws {
         now: SystemTime,
         payload: &str,
     ) -> Vec<(&'static str, String)> {
+        sign(keys, &self.region, &self.service, method, url, now, payload).0
+    }
+
+    /// [`Aws::sign`]'s headers and the signature they carry: the seed the
+    /// first event of a bidirectional event stream is signed after.
+    pub fn sign_seeded(
+        &self,
+        keys: &Keys,
+        method: &str,
+        url: &url::Url,
+        now: SystemTime,
+        payload: &str,
+    ) -> (Vec<(&'static str, String)>, String) {
         sign(keys, &self.region, &self.service, method, url, now, payload)
+    }
+
+    /// The signature of one event of a bidirectional event stream, as AWS's
+    /// SDKs sign each (aws-sigv4's `event_stream`): chained to `prior`, the
+    /// request's signature for the first event and the last event's after
+    /// it, over `date`, the encoded `:date` header the event carries, and
+    /// `payload`, the encoded event (empty for the one that ends the
+    /// stream). `now` is whole seconds, as `:date` says it.
+    pub fn sign_event(
+        &self,
+        keys: &Keys,
+        now: SystemTime,
+        prior: &str,
+        date: &[u8],
+        payload: &[u8],
+    ) -> String {
+        sign_event(keys, &self.region, &self.service, now, prior, date, payload)
     }
 }
 
+/// [`Aws::sign_event`] for `region` and `service`.
+fn sign_event(
+    keys: &Keys,
+    region: &str,
+    service: &str,
+    now: SystemTime,
+    prior: &str,
+    date: &[u8],
+    payload: &[u8],
+) -> String {
+    let stamp = amz_date(now);
+    let day = &stamp[..8];
+    let sha = |bytes: &[u8]| hex(digest::digest(&digest::SHA256, bytes).as_ref());
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256-PAYLOAD\n{stamp}\n{day}/{region}/{service}/aws4_request\n{prior}\n{}\n{}",
+        sha(date),
+        sha(payload)
+    );
+    let key = [region, service, "aws4_request"].iter().fold(
+        mac(format!("AWS4{}", keys.secret).as_bytes(), day.as_bytes()),
+        |key, part| mac(key.as_ref(), part.as_bytes()),
+    );
+    hex(mac(key.as_ref(), to_sign.as_bytes()).as_ref())
+}
+
 /// Keep whatever part of an environment key set the process inherited out
-/// of shells and tool output, whichever source signs: an incomplete set
-/// leaves the CLI to sign, but its values are still credentials.
-fn withhold(redaction: &dyn Redact, var: impl Fn(&str) -> Option<String>) {
+/// of shells, whichever source signs: an incomplete set leaves the CLI to
+/// sign, but its values are still credentials. The key id too: it names
+/// the account's credential, and a shell left with it alone is no use to
+/// anyone.
+fn withhold(withheld: &dyn Withhold, var: impl Fn(&str) -> Option<String>) {
     for name in ENVIRONMENT {
-        if let Some(value) = var(name) {
-            redaction.set(name, &value);
+        if var(name).is_some() {
+            withheld.withhold(name);
         }
     }
     // The profile and region the process signs with are its own too: a
     // bot's AWS commands choose theirs.
     for name in SELECTION {
-        redaction.withhold(name);
+        withheld.withhold(name);
     }
 }
 
@@ -650,7 +710,7 @@ async fn resolve(cli: &Cli) -> Result<Keys> {
             false => command.env(name, value),
         };
     }
-    let output = tokio::time::timeout_at(deadline, command.output())
+    let output = tokio::time::timeout_at(deadline, crate::process::output_tokio(&mut command))
         .await
         .map_err(|_| unavailable("aws configure export-credentials timed out".into()))?
         .map_err(|error| {
@@ -692,7 +752,7 @@ async fn version(aws: &str, deadline: tokio::time::Instant) -> Option<String> {
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout_at(deadline, command.output())
+    let output = tokio::time::timeout_at(deadline, crate::process::output_tokio(&mut command))
         .await
         .ok()?
         .ok()?;
@@ -886,7 +946,7 @@ fn sign(
     url: &url::Url,
     now: SystemTime,
     payload: &str,
-) -> Vec<(&'static str, String)> {
+) -> (Vec<(&'static str, String)>, String) {
     let stamp = amz_date(now);
     let date = &stamp[..8];
     let host = match url.port() {
@@ -931,7 +991,7 @@ fn sign(
             keys.access
         ),
     ));
-    headers
+    (headers, signature)
 }
 
 #[cfg(test)]
@@ -1016,7 +1076,11 @@ mod tests {
                     .map(|(_, value)| (*value).to_owned())
             }
         };
-        let resolve = |pairs| region(&env(pairs), &read).unwrap().unwrap_or_default();
+        let resolve = |pairs| {
+            region(None, &env(pairs), &read)
+                .unwrap()
+                .unwrap_or_default()
+        };
         assert_eq!(
             resolve(&[("AWS_REGION", "us-east-2"), ("HOME", "/h")]),
             "us-east-2"
@@ -1031,7 +1095,7 @@ mod tests {
             resolve(&[("AWS_REGION", " "), ("AWS_DEFAULT_REGION", "eu-north-1")]),
             "eu-north-1"
         );
-        let refused = |pairs| region(&env(pairs), &read).unwrap_err();
+        let refused = |pairs| region(None, &env(pairs), &read).unwrap_err();
         assert_eq!(
             refused(&[
                 ("AWS_REGION", "US-EAST-1"),
@@ -1064,6 +1128,21 @@ mod tests {
         // Nothing names one: the caller picks the fallback.
         assert_eq!(resolve(&[("HOME", "/h"), ("AWS_PROFILE", "other")]), "");
         assert_eq!(resolve(&[]), "");
+        // A profile named by its caller stands over AWS_PROFILE's; the
+        // environment's region still comes first, as the AWS CLI's does.
+        let named = |profile, pairs| region(Some(profile), &env(pairs), &read).unwrap();
+        assert_eq!(
+            named("work", &[("HOME", "/h"), ("AWS_PROFILE", "other")]).as_deref(),
+            Some("ca-central-1")
+        );
+        assert_eq!(
+            named("default", &[("HOME", "/h"), ("AWS_PROFILE", "work")]).as_deref(),
+            Some("eu-west-1")
+        );
+        assert_eq!(
+            named("work", &[("HOME", "/h"), ("AWS_REGION", "us-east-2")]).as_deref(),
+            Some("us-east-2")
+        );
     }
 
     #[test]
@@ -1148,12 +1227,12 @@ echo '{{"Version":1,"AccessKeyId":"LATE","SecretAccessKey":"S"}}'"#,
             ready.display()
         );
         let command: Box<[String]> = ["sh".into(), "-c".into(), script].into();
+        let start = Start::new();
         let (aws, unresolved) = Aws::from_cli(
             "us-east-1".into(),
             "bedrock-mantle",
-            command,
-            None,
-            &Start::new(),
+            Cli::new(command),
+            &start.of(None),
         )
         .await;
         assert_eq!(
@@ -1173,12 +1252,13 @@ echo '{{"Version":1,"AccessKeyId":"LATE","SecretAccessKey":"S"}}'"#,
     #[cfg(unix)]
     fn script(path: &std::path::Path, text: &str) {
         use std::io::Write;
-        let mut sh = std::process::Command::new("sh")
-            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
-            .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut sh = crate::process::spawn(
+            std::process::Command::new("sh")
+                .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+                .arg(path)
+                .stdin(std::process::Stdio::piped()),
+        )
+        .unwrap();
         sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
         assert!(sh.wait().unwrap().success());
     }
@@ -1240,8 +1320,13 @@ exit 252
         let command = || -> Box<[String]> { ["sh".into(), "-c".into(), script.clone()].into() };
         let (start, began) = (Start::new(), Instant::now());
         for service in ["bedrock-mantle", "bedrock"] {
-            let (_, unresolved) =
-                Aws::from_cli("us-east-1".into(), service, command(), None, &start).await;
+            let (_, unresolved) = Aws::from_cli(
+                "us-east-1".into(),
+                service,
+                Cli::new(command()),
+                &start.of(None),
+            )
+            .await;
             assert_eq!(
                 unresolved.unwrap().code,
                 "provider_aws_credentials_unavailable"
@@ -1318,67 +1403,34 @@ exit 252
         }
     }
 
-    /// What a signer told its redaction, in order: `(name, Some(value))` for
-    /// a secret, `(name, None)` for a withheld name.
-    type Said = Vec<(String, Option<String>)>;
+    /// The names a signer withheld, in order.
     #[derive(Clone, Default)]
-    struct Told(Arc<std::sync::Mutex<Said>>);
-    impl Redact for Told {
-        fn set(&self, name: &str, value: &str) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((name.into(), Some(value.into())));
-        }
+    struct Told(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Withhold for Told {
         fn withhold(&self, name: &str) {
-            self.0.lock().unwrap().push((name.into(), None));
+            self.0.lock().unwrap().push(name.into());
         }
     }
 
-    /// The key id, secret and token are each told to the redaction under the
-    /// names that carried them, and the environment names a key set and its
-    /// choice of profile and region come from are withheld, even when they
-    /// do not make a whole set.
+    /// The environment names a key set and its choice of profile and
+    /// region come from are withheld, even when they do not make a whole
+    /// set.
     #[test]
-    fn every_part_of_the_keys_is_told_to_the_redaction() {
-        let told = Told::default();
-        let aws = Aws::fixed(
-            "us-east-1",
-            "bedrock-mantle",
-            Keys::new("A".into(), "S".into(), None),
-        )
-        .with_redaction(Box::new(told.clone()));
-        aws.install(Keys::new(
-            "AKIDEXAMPLE".into(),
-            "s3cr3t".into(),
-            Some("t0k3n".into()),
-        ));
+    fn every_name_the_keys_come_from_is_withheld() {
         let pairs = |told: &Told| told.0.lock().unwrap().clone();
-        let set = |name: &str, value: &str| (name.to_owned(), Some(value.to_owned()));
-        let held = |name: &str| (name.to_owned(), None);
-        assert_eq!(
-            pairs(&told),
-            [
-                set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
-                set("AWS_SECRET_ACCESS_KEY", "s3cr3t"),
-                set("AWS_SESSION_TOKEN", "t0k3n"),
-            ]
-        );
-        // Keys the CLI gave are told under names no shell sets.
         let told = Told::default();
-        let mut aws = Aws::fixed(
-            "us-east-1",
-            "execute-api",
-            Keys::new("A".into(), "S".into(), None),
-        )
-        .with_redaction(Box::new(told.clone()));
-        aws.source = Source::Cli(Cli::new(AWS_CLI.map(str::to_owned).into()));
-        aws.install(Keys::new("AKID".into(), "s3".into(), None));
+        withhold(&told, |name| {
+            (name != "AWS_SESSION_TOKEN").then(|| "set".into())
+        });
         assert_eq!(
             pairs(&told),
             [
-                set("AGENT_AWS_ACCESS_KEY_ID", "AKID"),
-                set("AGENT_AWS_SECRET_ACCESS_KEY", "s3"),
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE",
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
             ]
         );
         // A leftover token with no key pair beside it leaves the CLI to sign,
@@ -1390,11 +1442,11 @@ exit 252
         assert_eq!(
             pairs(&told),
             [
-                set("AWS_SESSION_TOKEN", "l3ft0ver"),
-                held("AWS_PROFILE"),
-                held("AWS_DEFAULT_PROFILE"),
-                held("AWS_REGION"),
-                held("AWS_DEFAULT_REGION"),
+                "AWS_SESSION_TOKEN",
+                "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE",
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
             ]
         );
     }
@@ -1409,6 +1461,7 @@ exit 252
             "us-east-1".into(),
             "execute-api",
             None,
+            None,
             vec![
                 pair("AWS_ACCESS_KEY_ID", "AKIDKEPT"),
                 pair("AWS_SECRET_ACCESS_KEY", "s"),
@@ -1421,6 +1474,7 @@ exit 252
         let unset = Aws::new(
             "us-east-1".into(),
             "execute-api",
+            None,
             None,
             vec![
                 pair("AWS_ACCESS_KEY_ID", ""),
@@ -1444,6 +1498,65 @@ exit 252
         assert_eq!(aws.current().await.unwrap().access, "work-unset");
     }
 
+    /// A named profile signs with its own keys alone: the environment's
+    /// key pair, kept or inherited, is withheld and never signs, and the
+    /// CLI exports that profile with none of the environment's keys.
+    #[tokio::test]
+    async fn a_named_profile_signs_as_its_own_account_alone() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let told = Told::default();
+        let aws = Aws::new(
+            "us-east-1".into(),
+            "execute-api",
+            Some("work"),
+            Some(&told),
+            vec![
+                pair("AWS_ACCESS_KEY_ID", "AKIDSTRAY"),
+                pair("AWS_SECRET_ACCESS_KEY", "s"),
+                pair("HOME", "/h"),
+            ],
+        );
+        assert_eq!(aws.source(), "aws-cli");
+        assert!(
+            told.0
+                .lock()
+                .unwrap()
+                .contains(&"AWS_ACCESS_KEY_ID".to_owned())
+        );
+        let Source::Cli(cli) = &aws.source else {
+            unreachable!()
+        };
+        assert_eq!(
+            &cli.argv[..],
+            [
+                "aws",
+                "configure",
+                "export-credentials",
+                "--format",
+                "process",
+                "--profile",
+                "work"
+            ]
+        );
+        // The kept pair, and then its unsetting: the last word stands.
+        let unset = |name: &str| {
+            cli.env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(unset("AWS_ACCESS_KEY_ID"), Some(""));
+        assert_eq!(unset("AWS_SECRET_ACCESS_KEY"), Some(""));
+        assert_eq!(unset("AWS_SESSION_TOKEN"), Some(""));
+        assert_eq!(unset("HOME"), Some("/h"));
+        // Signers of two profiles ask the CLI once each; of one, once.
+        let start = Start::new();
+        assert!(Arc::ptr_eq(&start.of(Some("a")), &start.of(Some("a"))));
+        assert!(!Arc::ptr_eq(&start.of(Some("a")), &start.of(Some("b"))));
+        assert!(!Arc::ptr_eq(&start.of(Some("a")), &start.of(None)));
+    }
+
     /// A whole body's digest is the streamed one's.
     #[tokio::test]
     async fn a_whole_body_digests_as_its_stream_does() {
@@ -1465,7 +1578,7 @@ exit 252
     /// Stale keys keep signing while one background run re-resolves them,
     /// and a failed run is not repeated within the interval. Expired keys
     /// wait for a run and fail with the CLI's reason, or at once when a run
-    /// has just failed.
+    /// has just failed; past the interval, a login made meanwhile is used.
     #[tokio::test]
     async fn stale_keys_refresh_in_the_background_and_failures_wait_their_turn() {
         let dir = std::env::temp_dir().join(format!("agent-aws-refresh-{}", std::process::id()));
@@ -1526,6 +1639,14 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
         let error = aws.current().await.unwrap_err();
         assert_eq!(error.code, "provider_aws_credentials_expired");
         assert_eq!(runs(), 3);
+
+        // A login made while the turn is held: its next try, after the
+        // hold's wait (a minute at least, past the interval), asks the CLI
+        // again and signs with what it gives.
+        std::fs::write(&fresh, "").unwrap();
+        *aws.refresh.lock().await = Some(Instant::now() - RELOAD_INTERVAL);
+        assert_eq!(aws.current().await.unwrap().access, "FRESH");
+        assert_eq!(runs(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1578,7 +1699,7 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
             Some("FQoGZXIvYXdzEXAMPLE+/token=".into()),
         );
         let empty = hex(digest::digest(&digest::SHA256, b"").as_ref());
-        let headers = sign(
+        let (headers, _) = sign(
             &keys,
             "us-west-2",
             "bedrock",

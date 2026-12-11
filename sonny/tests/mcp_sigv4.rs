@@ -47,17 +47,24 @@ fn keep(home: &Path, text: &str) {
 /// The signature-checking server on a free port, logging each request to
 /// `home/signed`: it, and its URL.
 fn server(home: &Path) -> (Child, String) {
-    let mut child = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../tests/mcp_sigv4_server.py"
-        ))
-        .env("MCP_SIGV4", "execute-api/us-east-1")
-        .env("MCP_KEYS", KEYS)
-        .env("MCP_SIGNED", home.join("signed"))
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    serving(home, &[])
+}
+
+/// The server, with `env` beside.
+fn serving(home: &Path, env: &[(&str, &str)]) -> (Child, String) {
+    let mut child = agent_client::process::spawn(
+        Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/mcp_sigv4_server.py"
+            ))
+            .envs(env.iter().copied())
+            .env("MCP_SIGV4", "execute-api/us-east-1")
+            .env("MCP_KEYS", KEYS)
+            .env("MCP_SIGNED", home.join("signed"))
+            .stdout(Stdio::piped()),
+    )
+    .unwrap();
     let mut port = String::new();
     std::io::BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut port)
@@ -99,13 +106,14 @@ fn sonny(home: &Path, keys: &str) -> Command {
 
 /// `sonny mcp exec -` running `script`.
 fn exec(home: &Path, keys: &str, script: &str) -> std::process::Output {
-    let mut child = sonny(home, keys)
-        .args(["mcp", "exec", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        sonny(home, keys)
+            .args(["mcp", "exec", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
     (child.stdin.take().unwrap())
         .write_all(script.as_bytes())
         .unwrap();
@@ -166,24 +174,22 @@ text((await tools.mcp__ledger__echo({text: 'three'})).content[0].text);"#;
     let _ = std::fs::remove_dir_all(&home);
 }
 
-#[test]
-fn events_are_listed_and_polled_signed() {
-    let home = home("events");
-    let (mut server, url) = server(&home);
-    configure(&home, &url, "us-east-1");
+/// `sonny mcp events ledger` following `deploy.done` until it prints the
+/// deploy, which comes on the poll after the first; then stopped.
+fn deploy(home: &Path) -> serde_json::Value {
     let source = home.join("source");
     std::fs::create_dir_all(&source).unwrap();
     let wants = home.join("wants.json");
     std::fs::write(&wants, r#"{"follows": [{"topics": ["deploy.done"]}]}"#).unwrap();
-    let mut child = sonny(&home, r#"[["AKIDONE", "secret-one", 3600]]"#)
-        .args(["mcp", "events", "ledger"])
-        .env("SONNY_SOURCE_DIR", &source)
-        .env("SONNY_SOURCE_WANTS", &wants)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The deploy comes on the poll after the first, a second later.
+    let mut child = agent_client::process::spawn(
+        sonny(home, r#"[["AKIDONE", "secret-one", 3600]]"#)
+            .args(["mcp", "events", "ledger"])
+            .env("SONNY_SOURCE_DIR", &source)
+            .env("SONNY_SOURCE_WANTS", &wants)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
     let (lines, read) = std::sync::mpsc::channel();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -205,7 +211,15 @@ fn events_are_listed_and_polled_signed() {
     };
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(event["topic"], "deploy.done");
+    event
+}
+
+#[test]
+fn events_are_listed_and_polled_signed() {
+    let home = home("events");
+    let (mut server, url) = server(&home);
+    configure(&home, &url, "us-east-1");
+    assert_eq!(deploy(&home)["topic"], "deploy.done");
     let signed = signed(&home);
     let methods: Vec<&str> = signed.iter().filter_map(|r| r["method"].as_str()).collect();
     assert!(methods.contains(&"events/list"), "{methods:?}");
@@ -219,6 +233,99 @@ fn events_are_listed_and_polled_signed() {
             .all(|request| request["verified"] == true && request["key"] == "AKIDONE"),
         "{signed:?}"
     );
+    // Of the older protocols: its refusal of `server/discover`, a 400
+    // without a session, opened it with `initialize`.
+    assert_eq!(
+        methods[..2],
+        ["server/discover", "initialize"],
+        "{methods:?}"
+    );
+    let _ = server.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A server of protocol 2026-07-28 alone, which refuses `initialize` and
+/// any request not of that protocol: opened with `server/discover`, its
+/// events asked as requests of that protocol, each naming its event in
+/// `Mcp-Name`, and signed.
+#[test]
+fn a_server_of_protocol_2026_07_28_has_its_events_polled_naming_their_event() {
+    let home = home("newer");
+    let (mut server, url) = serving(&home, &[("MCP_ERA", "newer")]);
+    configure(&home, &url, "us-east-1");
+    assert_eq!(deploy(&home)["topic"], "deploy.done");
+    let signed = signed(&home);
+    let asked = |method: &'static str| signed.iter().filter(move |r| r["method"] == method);
+    assert_eq!(signed[0]["method"], "server/discover", "{signed:?}");
+    assert_eq!(asked("initialize").count(), 0, "{signed:?}");
+    assert!(asked("events/poll").count() >= 2, "{signed:?}");
+    assert!(
+        asked("events/poll").all(|r| r["name"] == "deploy.done"),
+        "{signed:?}"
+    );
+    assert!(
+        asked("events/list").all(|r| r["name"].is_null()),
+        "{signed:?}"
+    );
+    assert!(
+        signed
+            .iter()
+            .all(|r| r["verified"] == true && r["version"] == "2026-07-28"),
+        "{signed:?}"
+    );
+    let _ = server.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A server of the older protocols that refuses `server/discover` with
+/// the error that refuses a protocol version, naming only those: opened
+/// with `initialize` after it, on the same connection.
+#[test]
+fn a_server_refusing_discover_for_the_older_protocols_is_opened_with_initialize() {
+    let home = home("older");
+    let (mut server, url) = serving(&home, &[("MCP_ERA", "older")]);
+    configure(&home, &url, "us-east-1");
+    assert_eq!(deploy(&home)["topic"], "deploy.done");
+    let signed = signed(&home);
+    let methods: Vec<&str> = signed.iter().filter_map(|r| r["method"].as_str()).collect();
+    assert_eq!(
+        methods[..2],
+        ["server/discover", "initialize"],
+        "{methods:?}"
+    );
+    let _ = server.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Two servers at one origin, of the older protocols, their tools kept
+/// from a listing, so a script starts each as it calls it: the first
+/// opened with `server/discover`, refused, then `initialize`; the second
+/// with `initialize` straight, as the first found.
+#[test]
+fn an_origin_found_to_speak_the_older_protocols_is_not_asked_to_discover_again() {
+    let home = home("origin");
+    let (mut server, url) = server(&home);
+    let server_at = |name: &str| {
+        format!(
+            "[sonny.mcp_servers.{name}]\nurl = \"{url}\"\nsigv4 = \"execute-api\"\nregion = \"us-east-1\"\n"
+        )
+    };
+    let config = server_at("ledger") + &server_at("books");
+    std::fs::write(home.join(".agent/config.toml"), config).unwrap();
+    let keys = r#"[["AKIDONE", "secret-one", 3600]]"#;
+    let listed = agent_client::process::output(sonny(&home, keys).args(["mcp", "list"])).unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    std::fs::remove_file(home.join("signed")).unwrap();
+    let ran = exec(
+        &home,
+        keys,
+        "await tools.mcp__ledger__echo({text: 'one'}); await tools.mcp__books__echo({text: 'two'});",
+    );
+    assert!(ran.status.success(), "{ran:?}");
+    let signed = signed(&home);
+    let asked = |method: &str| signed.iter().filter(|r| r["method"] == method).count();
+    assert_eq!(asked("server/discover"), 1, "{signed:?}");
+    assert_eq!(asked("initialize"), 2, "{signed:?}");
     let _ = server.kill();
     let _ = std::fs::remove_dir_all(&home);
 }

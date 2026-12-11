@@ -16,6 +16,8 @@ struct Lab {
     bot: std::cell::RefCell<String>,
     /// The model the calling agent runs, AGENT_MODEL, when a test sets it.
     model: std::cell::RefCell<Option<String>>,
+    /// The speed its turn runs at, when faster than standard.
+    speed: std::cell::RefCell<Option<String>>,
 }
 
 impl Lab {
@@ -52,6 +54,7 @@ impl Lab {
             agent,
             bot: std::cell::RefCell::new("demo.lead".into()),
             model: std::cell::RefCell::new(None),
+            speed: std::cell::RefCell::new(None),
         };
         for args in [
             &["init", "-q", "-b", "main"][..],
@@ -116,11 +119,12 @@ impl Lab {
         if stdin.is_some() {
             command.stdin(std::process::Stdio::piped());
         }
-        let mut child = command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = agent_client::process::spawn(
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .unwrap();
         if let Some(stdin) = stdin {
             use std::io::Write;
             child
@@ -162,6 +166,7 @@ impl Lab {
             "bot_id": 1,
             "call": "call-1",
             "model": self.model.borrow().clone().unwrap_or_default(),
+            "speed": self.speed.borrow().clone(),
             "pwd": dir,
             "folder": std::fs::canonicalize(dir).unwrap(),
             "store": self.store(),
@@ -365,9 +370,10 @@ fn a_brief_that_names_the_lead_s_folder_names_the_task_s_copy() {
 }
 
 #[test]
-fn a_task_runs_at_its_lead_s_speed() {
+fn a_task_runs_at_the_speed_of_the_lead_s_turn() {
     let lab = Lab::new("speed");
     *lab.model.borrow_mut() = Some("a/lead".into());
+    // A fast lead whose turn runs at standard starts a standard task.
     let log = lab.scratch.join("run.log");
     let at = |suffix: &str| PathBuf::from(format!("{}.{suffix}", log.display()));
     std::fs::write(
@@ -377,10 +383,35 @@ fn a_task_runs_at_its_lead_s_speed() {
     .unwrap();
     let (ok, said) = lab.task(false, false);
     assert!(ok, "{said}");
+    assert!(!lab.ran().iter().any(|a| a == "--speed"), "{:?}", lab.ran());
+    let (ok, said) = lab.remove(&lab.repo, true);
+    assert!(ok, "{said}");
+    // A turn at fast starts a fast one.
+    *lab.speed.borrow_mut() = Some("fast".into());
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
     let ran = lab.ran();
     let speed = ran.iter().position(|a| a == "--speed").expect("a speed");
     assert_eq!(ran[speed + 1], "fast");
     assert!(!said.contains("standard speed"), "{said}");
+}
+
+#[test]
+fn a_task_runs_at_the_speed_its_start_names() {
+    let lab = Lab::new("named-speed");
+    *lab.model.borrow_mut() = Some("a/lead".into());
+    *lab.speed.borrow_mut() = Some("fast".into());
+    let start = serde_json::json!({"title": "Synthetic work", "name": "demo.fix", "brief": "fix it",
+        "speed": "ultrafast"});
+    let (ok, said) = lab.tool(&lab.repo.join("src"), "start_task", start, false);
+    assert!(ok, "{said}");
+    let ran = lab.ran();
+    let at: Vec<usize> = (ran.iter().enumerate())
+        .filter(|(_, a)| *a == "--speed")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "{ran:?}");
+    assert_eq!(ran[at[0] + 1], "ultrafast");
 }
 
 #[test]
@@ -473,23 +504,24 @@ fn a_task_starts_with_the_agent_installed_beside_sonny() {
         std::fs::copy(env!("CARGO_BIN_EXE_sonny"), &sonny).unwrap();
     }
     std::fs::rename(&lab.agent, lab.scratch.join("libexec/agent")).unwrap();
-    let mut child = Command::new(&sonny)
-        .args(["tool", "start_task"])
-        .current_dir(&lab.repo)
-        .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
-        .env("HOME", &lab.home)
-        .env_remove("XDG_STATE_HOME")
-        // Run from an agent's shell, the store and socket would be its
-        // daemon's: the lab's are found from its home.
-        .env_remove("AGENT_STORE")
-        .env_remove("AGENT_SOCKET")
-        .env("AGENT_BOT", "demo.lead")
-        .env_remove("AGENT_BIN")
-        .env("AGENT_LOG", lab.scratch.join("run.log"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        Command::new(&sonny)
+            .args(["tool", "start_task"])
+            .current_dir(&lab.repo)
+            .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
+            .env("HOME", &lab.home)
+            .env_remove("XDG_STATE_HOME")
+            // Run from an agent's shell, the store and socket would be its
+            // daemon's: the lab's are found from its home.
+            .env_remove("AGENT_STORE")
+            .env_remove("AGENT_SOCKET")
+            .env("AGENT_BOT", "demo.lead")
+            .env_remove("AGENT_BIN")
+            .env("AGENT_LOG", lab.scratch.join("run.log"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()),
+    )
+    .unwrap();
     use std::io::Write;
     let start = serde_json::json!({"title": "Synthetic work", "name": "fix", "brief": "fix it"});
     let invocation = serde_json::json!({

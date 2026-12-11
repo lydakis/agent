@@ -41,24 +41,12 @@ pub const BUILTINS: [(&str, &str); 3] = [("lead", LEAD), ("task", TASK), ("super
 #[cfg(test)]
 const BUDGETS: [(&str, usize); 3] = [
     ("lead", 16 * 1024 + 512),
-    ("task", 4 * 1024),
+    ("task", 4 * 1024 + 128),
     ("superlead", 3 * 1024),
 ];
 
-/// The project in `dir` (`agent_client::project::read`), its file's
-/// `threads_*` keys renamed `task_*` and its `coordinator` key `lead`
-/// first, once for the file each (`TASK_KEYS`, `LEAD_KEY`, recorded in
-/// `~/.agent/sonny/migrated` when it renamed some), so old keys a checkout
-/// brings back after are refused by name.
+/// The project in `dir` (`agent_client::project::read`).
 pub fn read(dir: &Path) -> Result<Value, String> {
-    use agent_client::project::{FILE, LEAD_KEY, TASK_KEYS, rename_lead_key, rename_task_keys};
-    if let Some(home) = std::env::var_os("HOME") {
-        let record = Path::new(&home).join(".agent/sonny/migrated");
-        let file = dir.join(FILE);
-        let file = file.to_string_lossy();
-        crate::upgrade::once_for(&record, TASK_KEYS, &file, || rename_task_keys(dir));
-        crate::upgrade::once_for(&record, LEAD_KEY, &file, || rename_lead_key(dir));
-    }
     agent_client::project::read(dir)
 }
 
@@ -77,6 +65,16 @@ pub fn profile(dir: &Path, name: &str) -> Result<agent_client::policy::Profile, 
     agent_client::policy::profile_with(dir, name, &roles, &skills)
         .map_err(|e| format!("{}: {e}", e.code()))?
         .ok_or_else(|| missing_profile(name))
+}
+
+/// The tools the profile `name` takes away, as [`profile`] reads it for an
+/// agent in `dir` with what it extends, its skills unread: `None` when it
+/// names none. A profile `dir` has none of is an error.
+pub fn disallowed_tools(dir: &Path, name: &str) -> Result<Option<Vec<String>>, String> {
+    let roles = builtins();
+    let roles = roles.each_ref().map(|(name, text)| (*name, text.as_ref()));
+    agent_client::policy::disallowed_tools(dir, name, &roles)
+        .map_err(|e| format!("{}: {e}", e.code()))
 }
 
 /// The role `name` as Sonny ships it, none of the person's files read;
@@ -129,11 +127,32 @@ fn named(
 /// fields, names (`task.md`, the folder's or the person's, else Sonny's,
 /// unless set to another).
 pub fn as_task(dir: &Path, info: &Value, text: &str) -> Result<String, String> {
-    let task = profile(dir, &task_profile(info)?)?;
-    Ok(match task.body.as_str() {
+    Ok(ended(text, &task_text(dir, info)?))
+}
+
+/// What every agent but a lead is told after its composed instructions:
+/// the body of the task profile `info` names ([`as_task`]).
+pub fn task_text(dir: &Path, info: &Value) -> Result<String, String> {
+    Ok(profile(dir, &task_profile(info)?)?.body)
+}
+
+/// `text`, composed instructions, with `end` after a blank line, unless
+/// `end` is empty.
+pub fn ended(text: &str, end: &str) -> String {
+    match end {
         "" => text.to_owned(),
-        body => format!("{text}\n\n{body}"),
-    })
+        end => format!("{text}\n\n{end}"),
+    }
+}
+
+/// The bytes `end` takes after composed instructions ([`ended`]): what
+/// composing leaves room for, so memory and the lists shorten to make it
+/// and the whole stays within the daemon's limit.
+pub fn end_room(end: &str) -> usize {
+    match end {
+        "" => 0,
+        end => 2 + end.len(),
+    }
 }
 
 /// The mark that starts the name of each bot Sonny makes for itself, not
@@ -523,11 +542,29 @@ fn memory(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// skills and memory, in no role, then what every task is told.
 pub fn plain(dir: &Path) -> Result<String, String> {
     let memory = agent_client::policy::memory_indexes(dir).map_err(|e| e.to_string())?;
+    composed_as_task(dir, dir, &read(dir)?, None, &memory)
+}
+
+/// What an agent but a lead in `dir` is told: the folder's rules and
+/// skills and the heads of the `memory` indexes, in `role` when given,
+/// then what every agent but a lead is told after ([`as_task`]), the task
+/// profile the project `info` names, found from `roles`. That text counts
+/// as a role does: memory and the lists shorten to make room for it, so
+/// the whole stays within what composing keeps to, under the daemon's
+/// limit.
+pub fn composed_as_task(
+    dir: &Path,
+    roles: &Path,
+    info: &Value,
+    role: Option<&agent_client::policy::Profile>,
+    memory: &[PathBuf],
+) -> Result<String, String> {
+    let end = task_text(roles, info)?;
     let composed = agent_client::policy::hiding(&agent_client::hidden::known(), || {
-        agent_client::policy::instructions(dir, None, &memory)
+        agent_client::policy::instructions_before(dir, role, memory, end_room(&end))
     })
     .map_err(|e| format!("{}: {e}", e.code()))?;
-    as_task(dir, &read(dir)?, &composed.text)
+    Ok(ended(&composed.text, &end))
 }
 
 /// The folder's instructions for a lead, when they are not the ones it
@@ -703,18 +740,52 @@ pub fn keep_model(dir: &Path, model: &str, effort: Option<&str>) -> Result<(), S
         )
     })?;
     let said = |key: &str| read.get(key).and_then(toml::Value::as_str);
-    if said("model") != Some(model)
-        || said("effort") != effort
-        || edited.len() as u64 > agent_client::project::LIMIT
-    {
+    if said("model") != Some(model) || said("effort") != effort {
         return Err(format!(
             "{} could not be edited; set the model there",
             path.display()
         ));
     }
+    replace(dir, &path, &edited, "model")
+}
+
+/// Keep a lead's speed in its project's file, when the folder has one, as
+/// [`keep_model`] keeps its model: only the `speed` line changes. Standard
+/// is written too, so it stands over `[sonny] lead_speed`.
+pub fn keep_speed(dir: &Path, speed: &str) -> Result<(), String> {
+    let path = dir.join(agent_client::project::FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Ok(text) => text,
+    };
+    let edited = with_speed(&text, speed);
+    if edited == text {
+        return Ok(());
+    }
+    let read: Option<toml::Table> = edited.parse().ok();
+    let said = (read.as_ref()).map(|read| read.get("speed").and_then(toml::Value::as_str));
+    if said != Some(Some(speed)) {
+        return Err(format!(
+            "{} could not be edited; set the speed there",
+            path.display()
+        ));
+    }
+    replace(dir, &path, &edited, "speed")
+}
+
+/// The project file at `path` replaced by `edited`, which says what was
+/// asked of it, `what` it sets, and read back as the app reads it.
+fn replace(dir: &Path, path: &Path, edited: &str, what: &str) -> Result<(), String> {
+    if edited.len() as u64 > agent_client::project::LIMIT {
+        return Err(format!(
+            "{} could not be edited; set the {what} there",
+            path.display()
+        ));
+    }
     let temp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    std::fs::write(&temp, &edited)
-        .and_then(|()| std::fs::rename(&temp, &path))
+    std::fs::write(&temp, edited)
+        .and_then(|()| std::fs::rename(&temp, path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&temp);
             format!("{}: {error}", path.display())
@@ -723,20 +794,48 @@ pub fn keep_model(dir: &Path, model: &str, effort: Option<&str>) -> Result<(), S
     self::read(dir).map(|_| ())
 }
 
+/// A line's bare key, or one in quotes.
+fn key(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let name = line.split(['=', ' ', '\t']).next().unwrap_or_default();
+    line[name.len()..]
+        .trim_start()
+        .starts_with('=')
+        .then(|| name.trim_matches(['"', '\'']))
+}
+
+/// `text` with its top-level `speed` set in place when there, else added
+/// after `model` and `effort`, else at the end.
+fn with_speed(text: &str, speed: &str) -> String {
+    let line = format!("speed = {}", Value::from(speed));
+    let mut lines: Vec<String> = Vec::new();
+    let (mut after, mut placed) = (None, false);
+    for text in text.lines() {
+        match key(text) {
+            Some("speed") => {
+                placed = true;
+                lines.push(line.clone());
+            }
+            Some("model" | "effort") => {
+                lines.push(text.to_owned());
+                after = Some(lines.len());
+            }
+            _ => lines.push(text.to_owned()),
+        }
+    }
+    if !placed {
+        lines.insert(after.unwrap_or(lines.len()), line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 /// `text` with its top-level `model` and `effort` set (or `effort`
 /// removed), each in place when there, else added after `model`.
 fn with_model(text: &str, model: &str, effort: Option<&str>) -> String {
     // A JSON string is a TOML basic string.
     let quote = |s: &str| Value::from(s).to_string();
-    // A bare key, or one in quotes.
-    fn key(line: &str) -> Option<&str> {
-        let line = line.trim_start();
-        let name = line.split(['=', ' ', '\t']).next().unwrap_or_default();
-        line[name.len()..]
-            .trim_start()
-            .starts_with('=')
-            .then(|| name.trim_matches(['"', '\'']))
-    }
     let mut lines: Vec<String> = Vec::new();
     let (mut at, mut placed) = (None, false);
     for line in text.lines() {
@@ -787,7 +886,20 @@ pub async fn open(
     model: Option<&str>,
     pick: &Pick,
 ) -> Result<Lead, String> {
-    let (project, dir) = folder_project(dir)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    open_in(client, dir, model, pick, home.as_deref()).await
+}
+
+/// [`open`], with `home` the home folder.
+async fn open_in(
+    client: &Client,
+    dir: &Path,
+    model: Option<&str>,
+    pick: &Pick,
+    home: Option<&Path>,
+) -> Result<Lead, String> {
+    let dir = folder_in(&dir.canonicalize().map_err(|e| e.to_string())?, home)?;
+    let project = default_name(&dir)?;
     let first = format!("{project}.lead");
     let chosen = match pick {
         Pick::Made { profile, .. } => profile.as_deref(),
@@ -831,7 +943,7 @@ pub async fn open(
                 return Err(format!("lead_missing: {project} has no lead {name} yet"));
             }
         }
-        create(client, &dir, model, None, chosen).await?;
+        create(client, &dir, model, None, chosen, home).await?;
         return Ok(Lead {
             project,
             bot: first,
@@ -860,7 +972,7 @@ pub async fn open(
                 ));
             }
             // Made by another thread since the look above: theirs.
-            if !create(client, &dir, model, Some(&bot), chosen).await? {
+            if !create(client, &dir, model, Some(&bot), chosen, home).await? {
                 return Err(format!(
                     "lead_exists: {bot} is there already; /switch {} opens it",
                     lead_short(&bot)
@@ -1008,6 +1120,14 @@ fn folder_in(dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
+/// Whether `dir` (canonical) is the home folder itself, where no project
+/// is made, as git makes no repository outside one: its `.agents` is the
+/// person's own (skills, profiles, memory). A lead made there before
+/// still opens; the folders below are folders like any other.
+fn is_home(dir: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| home.canonicalize().unwrap_or_else(|_| home.to_owned()) == dir)
+}
+
 /// The project folder above `folder` that keeps the folders below it as
 /// its own (`subfolders = "project"`), when `folder` has no project file:
 /// the nearest project above decides, looking no higher than the home
@@ -1035,7 +1155,8 @@ fn above(dir: &Path) -> Option<String> {
     Some(format!("{name}.lead"))
 }
 
-async fn find(client: &Client, bot: &str) -> Result<Option<Value>, String> {
+/// The agent named `bot`, when the daemon keeps one.
+pub async fn find(client: &Client, bot: &str) -> Result<Option<Value>, String> {
     let page = client
         .request("bots", json!({"name": bot, "limit": 1}))
         .await
@@ -1078,14 +1199,22 @@ async fn newest(client: &Client) -> Result<Option<String>, String> {
 }
 
 /// Make the folder's first lead, or `bot`, another lead of it: whether
-/// this made it, not found it there already.
+/// this made it, not found it there already. None is made in `home`.
 async fn create(
     client: &Client,
     dir: &Path,
     model: Option<&str>,
     bot: Option<&str>,
     chosen: Option<&str>,
+    home: Option<&Path>,
 ) -> Result<bool, String> {
+    if is_home(dir, home) {
+        return Err(
+            "home_folder: ~ is your home folder, not a project; run sonny in a \
+                    project's folder, or set opens to an agent"
+                .into(),
+        );
+    }
     // What it was made without is said where it opens, as each window
     // reviews its instructions.
     let role = role_or_shipped(dir, chosen, &mut Vec::new())?;
@@ -1093,10 +1222,11 @@ async fn create(
     // A project file that names a model keeps it; otherwise asked for,
     // the role's, AGENT_MODEL's, the config's `model`, then the newest
     // agent's, so a bare `sonny` needs no flag. With none, the person picks
-    // one, kept as the config's `model` for later projects. Its effort: the
-    // config's `[sonny] lead_effort`, else AGENT_EFFORT with AGENT_MODEL's
-    // model, as the CLI takes them.
-    let (mut effort, model) = (None, model.map(str::to_owned));
+    // one, kept as the config's `model` for later projects. Its effort and
+    // speed: the config's `[sonny] lead_effort` and `lead_speed`, else
+    // AGENT_EFFORT and AGENT_SPEED with AGENT_MODEL's model, as the CLI
+    // takes them.
+    let (mut effort, mut speed, model) = (None, None, model.map(str::to_owned));
     // A config that does not read is said as the window opens; until it
     // reads, a lead is made with the defaults.
     let config = agent_client::config::load().unwrap_or_default();
@@ -1108,6 +1238,7 @@ async fn create(
         None => match std::env::var("AGENT_MODEL").ok() {
             Some(model) => {
                 effort = std::env::var("AGENT_EFFORT").ok();
+                speed = std::env::var("AGENT_SPEED").ok();
                 model
             }
             None => match config.model.clone() {
@@ -1123,6 +1254,7 @@ async fn create(
     let picks = agent_client::project::Picks {
         model: Some(model),
         effort: (config.sonny.lead_effort.clone()).or(effort.filter(|e| !e.is_empty())),
+        speed: (config.sonny.lead_speed.clone()).or(speed.filter(|s| !s.is_empty())),
         web_search: config.web_search,
         web_search_off: config.web_search_off,
         ..Default::default()
@@ -1143,9 +1275,59 @@ async fn make(
     chosen: Option<&str>,
 ) -> Result<Value, String> {
     let instructions = folder(dir, role, &memory(dir)?)?.text;
-    // Gated and confined from the start, as a new lead's mode makes it,
-    // whoever opens it first.
-    let mode = crate::approvals::default();
+    // Writing its own state folder, by the name it is made under.
+    let lead = (bot.map(str::to_owned)).or_else(|| {
+        let info = read(dir).ok()?;
+        info["lead"].as_str().map(str::to_owned)
+    });
+    let state = lead.as_deref().and_then(crate::state::folder);
+    // As in `create`: a config that does not read is said where the lead
+    // opens, and the defaults stand until it reads.
+    let config = agent_client::config::load().unwrap_or_default();
+    let given = Given {
+        config: &config,
+        rules: crate::rules::given(),
+        mode: crate::approvals::default(),
+        providers: client.providers(),
+    };
+    let policy = lead_policy(
+        &given,
+        dir,
+        role,
+        picks,
+        state.as_deref(),
+        chosen,
+        instructions,
+    );
+    agent_client::project::create(client, dir, &policy, client.providers(), picks, bot).await
+}
+
+/// What a lead is made with that is the person's: their config, their
+/// command rules, the row a new lead's mode is, and the providers' tools.
+struct Given<'a> {
+    config: &'a agent_client::config::Config,
+    rules: Option<agent_client::rules::Policy>,
+    mode: &'static str,
+    providers: &'a Value,
+}
+
+/// A lead's policy, for `agent_client::project::create`: its role's
+/// model, tools, tools taken away and `instructions`, Sonny's sets a lead
+/// follows but the tools its role takes away, gated
+/// and confined from the start as a new lead's mode makes it, whoever
+/// opens it first, and the settings every agent Sonny makes starts with
+/// ([`crate::starts_with`]), so its first turn already goes by the
+/// person's rules and model tables. Its model's `cache_ttl` and its
+/// project's `namespace` go on where the model and name are settled.
+fn lead_policy(
+    given: &Given<'_>,
+    dir: &Path,
+    role: &agent_client::policy::Profile,
+    picks: &agent_client::project::Picks,
+    state: Option<&str>,
+    chosen: Option<&str>,
+    instructions: String,
+) -> Value {
     let tools: Vec<String> = match &role.tools {
         Some(tools) => tools.clone(),
         // The tools the client will give it; one the gate names that the
@@ -1153,7 +1335,7 @@ async fn make(
         None => {
             let model = picks.model.as_deref().or(role.model.as_deref());
             agent_client::default_tools(
-                client.providers(),
+                given.providers,
                 model.unwrap_or(""),
                 picks.web_search,
                 &picks.web_search_off,
@@ -1163,41 +1345,26 @@ async fn make(
             .collect()
         }
     };
-    // Writing its own state folder, by the name it is made under.
-    let lead = (bot.map(str::to_owned)).or_else(|| {
-        let info = read(dir).ok()?;
-        info["lead"].as_str().map(str::to_owned)
-    });
-    let state = lead.as_deref().and_then(crate::state::folder);
-    let mut settings = crate::approvals::sandbox(mode, dir, state.as_deref());
-    let held = crate::served::Role::LEAD.within(&json!(settings));
-    let declare = json!(crate::declared::tools(held));
-    let gate = crate::approvals::gate(mode, &crate::approvals::gateable(&tools, &declare));
-    if let Some(state) = &state {
-        settings.insert("env".into(), json!({crate::state::VAR: state}));
-    }
-    // As in `create`: a config that does not read is said where the lead
-    // opens, and the defaults stand until it reads.
-    let config = agent_client::config::load().unwrap_or_default();
-    settings.insert("trailer".into(), json!(crate::stamp::trailer(&config)));
-    settings.insert("steps_only".into(), crate::exec::steps_only(&config));
-    if let Some(ms) = config.hold_ms {
-        settings.insert("hold_ms".into(), json!(ms));
-    }
-    if let Some(outputs) = crate::outputs() {
-        settings.insert("outputs".into(), json!(outputs));
-    }
-    let policy = json!({
+    // None its role takes away, the client's or Sonny's.
+    let tools: Vec<String> = tools.into_iter().filter(|tool| role.allows(tool)).collect();
+    let settings = crate::starts_with(given.config, given.rules.as_ref(), given.mode, dir, state);
+    // Sonny's six sets, but the tools its profile takes away, recorded as
+    // it is made.
+    let chosen_sets =
+        crate::declared::chosen(crate::served::Role::LEAD, role.disallowed_tools.as_deref());
+    let gate = crate::approvals::gate(given.mode, &tools);
+    json!({
         "instructions": instructions,
         "compaction_instructions": agent_client::policy::DEFAULT_COMPACTION_INSTRUCTIONS,
         "model": role.model,
         "tools": role.tools,
-        "declare": declare,
+        "disallowed_tools": role.disallowed_tools,
+        "sets": chosen_sets["sets"],
+        "select": chosen_sets.get("select").cloned().unwrap_or(Value::Null),
         "gate": gate,
         "settings": settings,
         "profile": chosen,
-    });
-    agent_client::project::create(client, dir, &policy, client.providers(), picks, bot).await
+    })
 }
 
 /// A `new_project` call of `caller`'s: the project Sonny makes for a
@@ -1205,9 +1372,18 @@ async fn make(
 /// already), its lead opened in a workspace of its own.
 pub async fn add(caller: &str, model: Option<&str>, arguments: &Value) -> Result<Value, String> {
     let (dir, mut picks) = picks(arguments, model)?;
+    if is_home(&dir, std::env::var_os("HOME").as_deref().map(Path::new)) {
+        return Err(format!(
+            "home_folder: {} is the person's home folder, not a project; name a project's folder",
+            dir.display()
+        ));
+    }
     let config = agent_client::config::load()?;
     if picks.effort.is_none() {
         picks.effort = config.sonny.lead_effort;
+    }
+    if picks.speed.is_none() {
+        picks.speed = config.sonny.lead_speed;
     }
     picks.web_search = config.web_search;
     picks.web_search_off = config.web_search_off;
@@ -1273,19 +1449,22 @@ fn picks(
         title: Some(title),
         model: text("model").or_else(|| model.map(str::to_owned)),
         effort: text("effort"),
+        speed: text("speed"),
         ..Default::default()
     };
     let (task_model, task_effort) = (text("task_model"), text("task_effort"));
+    let task_speed = text("task_speed");
     let task_in = text("task_in");
     let in_project = match task_in.as_deref() {
         None | Some("worktree") => false,
         Some("project") => true,
         Some(other) => return Err(format!("project_invalid: task_in {other:?}")),
     };
-    if task_model.is_some() || task_effort.is_some() || task_in.is_some() {
+    if task_model.is_some() || task_effort.is_some() || task_speed.is_some() || task_in.is_some() {
         picks.tasks = Some(agent_client::project::TaskPicks {
             model: task_model,
             effort: task_effort,
+            speed: task_speed,
             in_project,
         });
     }
@@ -1317,6 +1496,96 @@ fn picks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new lead, made for a folder or by `new_project`, starts with what
+    /// every agent Sonny makes starts with: the person's command rules and
+    /// model tables are its from its first turn, not only once the tool host
+    /// next reads a changed config (#404).
+    #[test]
+    fn a_new_lead_starts_with_the_person_s_rules_and_model_tables() {
+        let mut config = agent_client::config::Config::default();
+        config
+            .speeds
+            .insert("openai/gpt-6.2-*".into(), vec!["fast".into()]);
+        config.context_windows.insert("openai/*".into(), 400_000);
+        config.hold_ms = Some(1_500);
+        let mut rules = agent_client::rules::Policy::default();
+        crate::rules::parse(
+            &mut rules,
+            "synthetic.rules",
+            r#"prefix_rule(pattern = ["cargo", "test"])"#,
+        )
+        .unwrap();
+        let given = Given {
+            config: &config,
+            rules: Some(rules.clone()),
+            mode: "auto",
+            providers: &json!({}),
+        };
+        let role = agent_client::policy::Profile {
+            name: "lead".into(),
+            path: None,
+            model: None,
+            tools: None,
+            disallowed_tools: None,
+            sandbox: None,
+            body: String::new(),
+        };
+        let picks = agent_client::project::Picks {
+            model: Some("openai/gpt-6.2-astra".into()),
+            ..Default::default()
+        };
+        let dir = Path::new("/work/synthetic-shop");
+        let state = Some("/state/synthetic-shop.lead");
+        let policy = lead_policy(&given, dir, &role, &picks, state, None, "Lead.".into());
+        let settings = &policy["settings"];
+        assert_eq!(settings["rules"], json!(rules));
+        assert_eq!(settings["speeds"], json!({"openai/gpt-6.2-*": ["fast"]}));
+        assert_eq!(settings["context_windows"], json!({"openai/*": 400_000}));
+        assert_eq!(settings["hold_ms"], json!(1_500));
+        // One way in: the same settings an agent `made` starts with.
+        let made = crate::starts_with(&config, Some(&rules), "auto", dir, state);
+        assert_eq!(*settings, Value::Object(made));
+        // No tools taken away: all six of Sonny's sets, and the daemon's
+        // tools for its model, which the client fills in.
+        assert_eq!(policy["tools"], Value::Null);
+        assert_eq!(policy["disallowed_tools"], Value::Null);
+        assert_eq!(policy["sets"], json!(crate::declared::ALL));
+        assert_eq!(policy["select"], Value::Null);
+        assert_eq!(policy["declare"], Value::Null);
+        // A role that takes some away: gone from what it takes of Sonny's
+        // sets and passed to the client for the daemon's, and its gate asks
+        // for none of them.
+        let reader = agent_client::policy::Profile {
+            disallowed_tools: Some(
+                ["memory", "follows", "shell", "start_task"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            ..role.clone()
+        };
+        let policy = lead_policy(&given, dir, &reader, &picks, state, None, "Lead.".into());
+        assert_eq!(policy["sets"], json!(crate::declared::ALL));
+        assert_eq!(
+            policy["select"],
+            json!({"remove": ["memory", "follows", "shell", "start_task"]})
+        );
+        assert_eq!(
+            policy["disallowed_tools"],
+            json!(["memory", "follows", "shell", "start_task"])
+        );
+        let approve = policy["gate"]["approve"].as_array().unwrap();
+        assert!(
+            !approve
+                .iter()
+                .any(|tool| tool == "shell" || tool == "start_task")
+        );
+        assert!(approve.iter().any(|tool| tool == "write"));
+        assert_eq!(
+            policy["gate"]["approve_sets"],
+            json!(crate::declared::GATED)
+        );
+    }
 
     #[test]
     fn a_lead_is_one_no_agent_made_whatever_its_name() {
@@ -1468,6 +1737,15 @@ mod tests {
         assert!(picks.tasks.is_some_and(|t| t.model.is_none()
             && t.effort.as_deref() == Some("xhigh")
             && !t.in_project));
+        // And a speed, as the lead may.
+        let (_, picks) = picked(
+            json!({"folder": "/", "title": "Root", "speed": "fast", "task_speed": "ultrafast"}),
+        )
+        .unwrap();
+        assert_eq!(picks.speed.as_deref(), Some("fast"));
+        assert!(picks.tasks.is_some_and(|t| t.model.is_none()
+            && t.speed.as_deref() == Some("ultrafast")
+            && !t.in_project));
     }
 
     #[test]
@@ -1591,12 +1869,13 @@ mod tests {
         }
         std::fs::write(ws.join(".agents/project.toml"), "name = \"ws\"\n").unwrap();
         let git = |dir: &Path| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["init", "-q"])
-                .output()
-                .unwrap();
+            let out = agent_client::process::output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(["init", "-q"]),
+            )
+            .unwrap();
             assert!(out.status.success());
         };
         git(&repo);
@@ -1639,6 +1918,77 @@ mod tests {
     }
 
     #[test]
+    fn only_the_home_folder_itself_is_home() {
+        let base = std::env::temp_dir().join(format!("sonny-is-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join("code/app")).unwrap();
+        // The home folder by another name is the home folder.
+        std::os::unix::fs::symlink(&home, base.join("link")).unwrap();
+        let real = home.canonicalize().unwrap();
+        assert!(is_home(&real, Some(&home)));
+        assert!(is_home(&real, Some(&base.join("link"))));
+        // A folder below it is a folder like any other, its own project.
+        let app = real.join("code/app");
+        assert!(!is_home(&app, Some(&home)));
+        assert_eq!(folder_in(&app, Some(&home)).unwrap(), app);
+        assert!(!is_home(&real, None));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn no_project_is_made_in_the_home_folder_but_a_lead_there_opens() {
+        let base = std::env::temp_dir().join(format!("sonny-home-lead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let open = |leads: Value, pick: Pick| {
+            let home = home.clone();
+            async move {
+                let client =
+                    crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+                        Some("bots") => leads.clone(),
+                        _ => json!({"error": {"code": "unexpected", "message": "asked"}}),
+                    })
+                    .await;
+                open_in(&client, &home, Some("a/b"), &pick, Some(&home)).await
+            }
+        };
+        // None there: refused, and nothing written in the home folder.
+        let error = open(json!({"bots": []}), Pick::Last).await.err().unwrap();
+        assert!(
+            error.starts_with("home_folder: ~ is your home folder"),
+            "{error}"
+        );
+        assert!(std::fs::read_dir(&home).unwrap().next().is_none());
+        // One made there before opens, as it always did.
+        let lead = json!({"bots": [{"name": "home.lead", "workspace": home}]});
+        let opened = open(lead.clone(), Pick::Last).await.unwrap();
+        assert_eq!((opened.bot.as_str(), opened.new), ("home.lead", false));
+        // Another lead is not made there either.
+        let error = open(lead, Pick::New(Some("fix".into())))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.starts_with("home_folder: "), "{error}");
+        assert!(std::fs::read_dir(&home).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn new_project_refuses_the_home_folder() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        // Refused before any daemon is reached.
+        let named = json!({"folder": home, "title": "Home"});
+        let error = add("work.lead", Some("a/b"), &named).await.unwrap_err();
+        assert!(error.starts_with("home_folder: "), "{error}");
+        assert!(error.contains("the person's home folder"), "{error}");
+    }
+
+    #[test]
     fn a_project_that_keeps_its_subfolders_is_their_lead() {
         let base = std::env::temp_dir().join(format!("sonny-subfolders-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1654,12 +2004,13 @@ mod tests {
         file(&a, "name = \"a\"\nsubfolders = \"project\"\n");
         file(&own, "name = \"own\"\n");
         for repo in [&pkg, &own] {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["init", "-q"])
-                .output()
-                .unwrap();
+            let out = agent_client::process::output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["init", "-q"]),
+            )
+            .unwrap();
             assert!(out.status.success());
         }
         std::fs::create_dir_all(pkg.join("src")).unwrap();
@@ -1764,6 +2115,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// What every task is told after its composed instructions counts as a
+    /// role does: as memory grows, its head shortens to make room, and a
+    /// task's instructions never cross the daemon's 64 KiB (Dec 3: every
+    /// start_task failed once a project's reached 65,540 bytes).
+    #[test]
+    fn a_task_s_instructions_stay_under_the_limit_as_memory_grows() {
+        let dir = std::env::temp_dir().join(format!("sonny-task-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for n in 0..12 {
+            let about = format!("Use skill {n} when {}", "the subject comes up ".repeat(8));
+            let skill = format!("---\nname: skill{n}\ndescription: {about}\n---\nDo it.");
+            write(
+                &dir.join(format!(".agents/skills/skill{n}/SKILL.md")),
+                &skill,
+            );
+        }
+        write(
+            &dir.join("AGENTS.md"),
+            &format!("Run the tests.\n{}\n", "x".repeat(45_000)),
+        );
+        // Two indexes, the person's and the project's, each past a head's
+        // room, as a busy project's are.
+        let index = |scope: &str| {
+            let facts: String = (0..300)
+                .map(|n| {
+                    format!(
+                        "- {scope}-{n:03}.md (project): {}\n",
+                        "a saved fact ".repeat(20)
+                    )
+                })
+                .collect();
+            format!("# Memory in {scope}\n\n{facts}")
+        };
+        let memory = [dir.join("memory/user.md"), dir.join("memory/project.md")];
+        write(&memory[0], &index("user"));
+        write(&memory[1], &index("shop"));
+        let info = json!({"task_profile": "task"});
+        let role = agent_client::policy::Profile::parse("worker", None, &"You work. ".repeat(200));
+        // Sonny's task.md, and a person's own, larger.
+        for size in [4_085, 9_000] {
+            let task = format!("{}\n", "t".repeat(size - 1));
+            write(&dir.join(".agents/agents/task.md"), &task);
+            let alone = agent_client::policy::instructions(&dir, None, &memory).unwrap();
+            assert!(
+                alone.text.len() + 2 + task.trim_end().len() > 60 * 1024,
+                "the cliff it was: {}",
+                alone.text.len()
+            );
+            for role in [None, Some(&role)] {
+                let told = composed_as_task(&dir, &dir, &info, role, &memory).unwrap();
+                assert!(
+                    told.len() <= agent_client::policy::MAX_INSTRUCTIONS,
+                    "{}",
+                    told.len()
+                );
+                assert!(told.len() < 64 * 1024);
+                // The task text whole, last; memory shortened, not gone.
+                assert!(told.ends_with(task.trim_end()));
+                assert!(told.contains("- user-000.md") && told.contains("- shop-000.md"));
+                assert!(told.contains("Run the tests."));
+            }
+        }
+        // With room for all of it, the text is as before: composed, then
+        // what every task is told.
+        write(&dir.join("AGENTS.md"), "Run the tests.\n");
+        write(&memory[1], "# Memory in shop\n\n- first.md: a fact\n");
+        std::fs::remove_file(&memory[0]).unwrap();
+        let composed = agent_client::policy::instructions(&dir, None, &memory).unwrap();
+        assert_eq!(
+            composed_as_task(&dir, &dir, &info, None, &memory).unwrap(),
+            as_task(&dir, &info, &composed.text).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn near_the_size_limit_memory_that_shortens_the_skill_lists_is_still_no_change() {
         let base = std::env::temp_dir().join(format!("sonny-changed-full-{}", std::process::id()));
@@ -1831,6 +2261,34 @@ mod tests {
         let next = changed_with(&dir, &taken, None, &memory, Some(&edited.known)).unwrap();
         assert_eq!(next.text, None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_project_file_keeps_its_other_lines_when_the_speed_moves() {
+        let file = "# mine\nname = \"shop\"\nmodel = \"openai/a\"\neffort = \"low\"\ntask_in = \"project\"\n";
+        let fast = with_speed(file, "fast");
+        assert_eq!(
+            fast,
+            "# mine\nname = \"shop\"\nmodel = \"openai/a\"\neffort = \"low\"\nspeed = \"fast\"\ntask_in = \"project\"\n"
+        );
+        // In place when there.
+        assert_eq!(
+            with_speed(&fast, "ultrafast"),
+            fast.replace("\"fast\"", "\"ultrafast\"")
+        );
+        // A file of the lead's, kept in agreement with it.
+        let dir = std::env::temp_dir().join(format!("sonny-keep-speed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".agents")).unwrap();
+        std::fs::write(dir.join(agent_client::project::FILE), file).unwrap();
+        keep_speed(&dir, "fast").unwrap();
+        assert_eq!(read(&dir).unwrap()["speed"], "fast");
+        // Standard is kept as said, over a configured lead_speed.
+        keep_speed(&dir, "standard").unwrap();
+        assert_eq!(read(&dir).unwrap()["speed"], "standard");
+        let _ = std::fs::remove_dir_all(&dir);
+        // No file, nothing to keep.
+        assert_eq!(keep_speed(&dir, "fast"), Ok(()));
     }
 
     #[test]

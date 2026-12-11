@@ -1,6 +1,8 @@
 //! The commit a build from a checkout was made at, for `--version`: a
 //! local build says which it is, as cargo's and rustc's do. A build from
 //! a source archive has none.
+// One thread, alone in its process: no other start can catch its pipes.
+#![allow(clippy::disallowed_methods)]
 fn main() {
     let git = |args: &[&str]| {
         std::process::Command::new("git")

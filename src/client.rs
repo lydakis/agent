@@ -72,11 +72,16 @@ struct Options {
     providers_explicit: bool,
     tools_explicit: bool,
     tools: String,
+    /// `--without`: of the tools a new bot's creator passes on, those it
+    /// goes without, comma-separated.
+    without: Option<String>,
     /// A fork's allowed tools, comma-separated; empty allows none.
     allow: Option<String>,
     model: Option<String>,
     instructions: Option<String>,
     effort: Option<String>,
+    /// `--speed`: a new bot's own, or this turn's on an existing bot.
+    speed: Option<String>,
     workspace: Option<PathBuf>,
     bot: Option<String>,
     source: Option<String>,
@@ -93,6 +98,7 @@ struct Options {
     compaction_model: Option<String>,
     fallback: Option<String>,
     discover: bool,
+    dry_run: bool,
     after: i64,
     /// Listing filters: a GLOB on bot names, bots with a turn running,
     /// newest first.
@@ -168,9 +174,10 @@ struct Options {
     settings: serde_json::Map<String, Value>,
     settings_flags: Vec<String>,
     positional: Vec<String>,
-    /// A companion's folder and variables.
+    /// A companion's folder and variables, and the daemon's it keeps.
     cwd: Option<PathBuf>,
     env: Vec<String>,
+    env_vars: Vec<String>,
     /// The `--store` and `--socket` flags, shell-quoted, that reach this
     /// daemon from any shell; empty when both are the defaults.
     target: String,
@@ -184,11 +191,13 @@ fn parse(args: &[String]) -> Result<Options> {
         providers_from_config: false,
         providers_explicit: false,
         tools_explicit: false,
+        without: None,
         tools: String::new(),
         allow: None,
         model: None,
         instructions: None,
         effort: None,
+        speed: None,
         workspace: None,
         bot: None,
         source: None,
@@ -201,6 +210,7 @@ fn parse(args: &[String]) -> Result<Options> {
         compaction_model: None,
         fallback: None,
         discover: false,
+        dry_run: false,
         after: 0,
         name: None,
         active: false,
@@ -250,6 +260,7 @@ fn parse(args: &[String]) -> Result<Options> {
         positional: Vec::new(),
         cwd: None,
         env: Vec::new(),
+        env_vars: Vec::new(),
         target: String::new(),
     };
     let mut iter = args.iter();
@@ -264,6 +275,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--agents" => options.agents = true,
             "--no-compaction" => options.compaction_instructions = None,
             "--discover" => options.discover = true,
+            "--dry-run" => options.dry_run = true,
             "--detach" => options.detach = true,
             "--all" => options.all = true,
             "--any" => options.any = true,
@@ -291,6 +303,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--socket" => socket = Some(PathBuf::from(value)),
                     "--cwd" => options.cwd = Some(std::path::absolute(&value)?),
                     "--env" => options.env.push(value),
+                    "--env-var" => options.env_vars.push(value),
                     "--provider" => {
                         options.providers.push(value);
                         options.providers_explicit = true;
@@ -299,6 +312,7 @@ fn parse(args: &[String]) -> Result<Options> {
                         options.tools = value;
                         options.tools_explicit = true;
                     }
+                    "--without" => options.without = Some(value),
                     "--model" => options.model = Some(value),
                     "--profile" => options.profile = Some(value),
                     "--profile-name" => options.profile_name = Some(value),
@@ -450,6 +464,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     | "--compact-keep"
                     | "--compact-tokens"
                     | "--post-turn-compact-percent"
+                    | "--usable-window-percent"
                     | "--max-rounds"
                     | "--max-drops"
                     | "--max-restarts"
@@ -572,8 +587,7 @@ fn parse(args: &[String]) -> Result<Options> {
                         if !matches!(value.as_str(), "standard" | "fast" | "ultrafast") {
                             return fail_with("usage", "--speed needs standard, fast or ultrafast");
                         }
-                        options.settings.insert("speed".to_owned(), json!(value));
-                        options.settings_flags.push(flag.to_owned());
+                        options.speed = Some(value);
                     }
                     "--budget-tokens" => {
                         options.budget_tokens = Some(value.parse().map_err(|_| {
@@ -869,9 +883,16 @@ fn check_daemon(options: &Options, ready: &Value) -> Result<()> {
     if options.providers_explicit {
         for spec in &options.providers {
             let requested = crate::server::ProviderSpec::parse(spec)?;
+            // One of several instances is compared with its own binding.
             let running = &ready["providers"][&requested.name];
+            let instance = requested.instance();
+            let running = match running.get("instances") {
+                Some(each) => &each[&instance],
+                None if requested.account.is_none() => running,
+                None => &Value::Null,
+            };
             if running.is_null() {
-                differences.push(format!("--provider {}: not registered", requested.name));
+                differences.push(format!("--provider {instance}: not registered"));
             } else if running["family"] != requested.family.name()
                 || running["url"] != requested.url
                 || running["transport"] != requested.transport()
@@ -880,7 +901,7 @@ fn check_daemon(options: &Options, ready: &Value) -> Result<()> {
                 let signed = |sigv4| if sigv4 { " signed with SigV4" } else { "" };
                 differences.push(format!(
                     "--provider {}: requested {},{} over {}{} but daemon has {},{} over {}{}",
-                    requested.name,
+                    instance,
                     requested.family.name(),
                     requested.url,
                     requested.transport(),
@@ -1624,51 +1645,39 @@ fn author() -> Result<Value> {
     }
 }
 
-/// The tools a bot record declares, and passes to the bots it makes, that
-/// one of its gates holds back.
-fn held_declared(bot: &Value) -> Vec<&str> {
-    let gated = |name: &str| {
-        (bot["gates"].as_array().into_iter().flatten())
-            .any(|gate| (gate["tools"].as_array().into_iter().flatten()).any(|tool| tool == name))
-    };
-    // `false`, or no generations left, is kept from the bots it makes.
-    let passed =
-        |tool: &&Value| !matches!(&tool["inherit"], Value::Bool(false)) && tool["inherit"] != 0;
-    (bot["declared"].as_array().into_iter().flatten())
-        .filter(passed)
-        .filter_map(|tool| tool["name"].as_str())
-        .filter(|name| gated(name))
-        .collect()
-}
-
-/// `named` split into the daemon's tools and the tools `maker` declared
-/// that are named, as it passes them on: each a generation fewer, as the
-/// daemon passes them, and none it keeps from the bots it makes.
-fn named_tools(named: &[String], maker: &Value) -> (Vec<String>, Vec<Value>) {
-    let passed = (maker["declared"].as_array().into_iter().flatten())
-        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0);
-    let (mut tools, mut declare) = (Vec::new(), Vec::new());
-    for name in named {
-        match passed.clone().find(|tool| tool["name"] == name.as_str()) {
-            Some(tool)
-                if !declare
-                    .iter()
-                    .any(|had: &Value| had["name"] == name.as_str()) =>
-            {
-                let mut tool = tool.clone();
-                if let Some(left) = tool["inherit"].as_u64() {
-                    tool["inherit"] = match left - 1 {
-                        0 => json!(false),
-                        left => json!(left),
-                    };
+/// A `select` that goes without `taken` too: an exact list less those
+/// taken, else all but those it removes and those taken.
+pub(crate) fn going_without(select: &Value, taken: &[String]) -> Value {
+    let taken_away = |name: &&Value| taken.iter().any(|taken| **name == taken.as_str());
+    match select {
+        Value::Array(only) => json!(
+            only.iter()
+                .filter(|name| !taken_away(name))
+                .collect::<Vec<&Value>>()
+        ),
+        _ => {
+            let mut remove = select["remove"].as_array().cloned().unwrap_or_default();
+            for name in taken {
+                if !remove.iter().any(|had| had == name.as_str()) {
+                    remove.push(json!(name));
                 }
-                declare.push(tool);
             }
-            Some(_) => {}
-            None => tools.push(name.clone()),
+            json!({ "remove": remove })
         }
     }
-    (tools, declare)
+}
+
+/// Of the tools `passed` on, those a bot with `select` gets.
+fn selected<'a>(passed: &'a [String], select: &Value) -> Vec<&'a String> {
+    let named =
+        |list: &Value, name: &str| (list.as_array().into_iter().flatten()).any(|had| had == name);
+    (passed.iter())
+        .filter(|name| match select {
+            Value::Null => true,
+            Value::Array(_) => named(select, name.as_str()),
+            _ => !named(&select["remove"], name.as_str()),
+        })
+        .collect()
 }
 
 /// Whether a bot record has a gate the `auto` approver answers: none for
@@ -1706,7 +1715,10 @@ fn require_approver(connection: &mut Connection) -> Result<()> {
 /// gated (`UNGATED`), for a person or a program to answer; `auto`
 /// leaves `read` ungated too. `never` asks for no gate and the setting
 /// that refuses what any gate it keeps would ask about.
-fn requested_gate(options: &Options, tools: &[String]) -> Result<Value> {
+/// The gate `options` ask for over `tools`; with `sets`, sets its
+/// creator's gates name, which it holds too, it is kept though no tool it
+/// has now is gated, for the tools those sets gain later.
+fn requested_gate(options: &Options, tools: &[String], sets: bool) -> Result<Value> {
     // The tools gated: --approve, or every tool but the ungated ones.
     let approve = |ungated: &[&str]| -> Result<Vec<String>> {
         let approve: Vec<String> = match &options.approve {
@@ -1736,13 +1748,13 @@ fn requested_gate(options: &Options, tools: &[String]) -> Result<Value> {
         "full" | "never" => Ok(json!({})),
         // A bot with only ungated tools has nothing to wait for.
         "manual" => Ok(match approve(&UNGATED)? {
-            approve if approve.is_empty() => json!({}),
+            approve if approve.is_empty() && !sets => json!({}),
             approve => json!({"approve":approve,"approver":"manual"}),
         }),
         // The same tools, answered by the approver serving `auto`, which
         // has until the expiry before the call is denied and the turn ends.
         "auto" => Ok(match approve(&AUTO_UNGATED)? {
-            approve if approve.is_empty() => json!({}),
+            approve if approve.is_empty() && !sets => json!({}),
             approve => json!({"approve":approve,"approver":"auto",
                 "approve_expire_ms":AUTO_EXPIRE_MS}),
         }),
@@ -1821,6 +1833,7 @@ pub fn main(args: Vec<String>) -> Result<i32> {
         "compact" => compact(&options),
         "approvals" => approvals(&options),
         "audit" => audit(&options),
+        "store" => store(&options),
         "answer" => answer(&options),
         "companion" => companion(&options),
         "models" => models(&options),
@@ -2134,16 +2147,25 @@ fn workspace(options: &Options) -> Result<String> {
 }
 
 fn run(options: &Options) -> Result<i32> {
-    let mut prompt = options.positional.join(" ");
-    if prompt == "-" || (prompt.is_empty() && !std::io::stdin().is_terminal()) {
-        prompt.clear();
-        std::io::stdin().read_to_string(&mut prompt)?;
+    let mut words = options.positional.join(" ").into_bytes();
+    if words == b"-" || (words.is_empty() && !std::io::stdin().is_terminal()) {
+        words.clear();
+        std::io::stdin()
+            .take(agent_client::PROMPT_BYTES as u64 + 1)
+            .read_to_end(&mut words)?;
     }
+    if words.len() > agent_client::PROMPT_BYTES {
+        return fail_with(
+            "prompt_limit",
+            format!("prompt may be up to {} bytes", agent_client::PROMPT_BYTES),
+        );
+    }
+    let prompt = std::str::from_utf8(&words)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     if prompt.trim().is_empty() {
         return fail_with("usage", "run needs a prompt");
     }
     let from = author()?;
-    let mut connection = ensure_daemon(options)?;
     // A named bot is continued, never silently replaced: an unknown name is an
     // error unless --new asks for creation. No name means a fresh identity.
     let created = options.new || options.bot.is_none();
@@ -2193,12 +2215,37 @@ fn run(options: &Options) -> Result<i32> {
             );
         }
     };
+    // Unsaid, a message steers: it joins the running turn at its next
+    // round, or starts one, as the person's own words do. A folder or a
+    // turn cap belongs to a turn of its own, which a steer may not be, so
+    // with either it queues instead.
+    let delivery = options.delivery.as_deref().unwrap_or(
+        match options.workspace.is_some() || options.turn_budget_tokens.is_some() {
+            true => "queue",
+            false => "steer",
+        },
+    );
+    agent_runtime::store::Delivery::requested(delivery)?;
+    if options.attach_wait_ms.is_some() && delivery != "attach" {
+        return fail_with("usage", "--attach-wait needs --delivery attach");
+    }
+    // How long an attached message waits is the client's to say, as its
+    // delivery is: the flag, then config.toml, then a day.
+    let wait_ms = match (delivery, options.attach_wait_ms) {
+        ("attach", Some(ms)) => Some(ms).filter(|&ms| ms > 0),
+        ("attach", None) => config()?.attach_wait(),
+        _ => None,
+    };
+    let images = images(&options.images)?;
+    let mut connection = ensure_daemon(options)?;
     // One key for the creation and the submission, so resending the same
     // command gets the bot and the turn it made the first time.
     let request_id = options.request_id.clone().unwrap_or_else(|| unique("run"));
-    if let Some(source) = &options.fork {
+    // A name may be reused between this request and submit. Carry the
+    // identity that was actually inspected, created or forked.
+    let bot_id = if let Some(source) = &options.fork {
         // The copy keeps its source's model, instructions, tools and folder.
-        make_fork(options, &mut connection, source, &bot, Some(&request_id))?;
+        make_fork(options, &mut connection, source, &bot, Some(&request_id))?["bot_id"].as_i64()
     } else if created {
         // The client chooses; the bot retains. Nothing about a bot comes
         // from the daemon or from whichever client connects later.
@@ -2217,6 +2264,15 @@ fn run(options: &Options) -> Result<i32> {
                 .flatten()
                 .filter(|level| !level.is_empty())
         });
+        // Its speed the same way: --speed, else on its creator's model its
+        // creator's, which a turn's shell has as AGENT_SPEED.
+        let speed = options.speed.clone().or_else(|| {
+            chosen
+                .is_none()
+                .then(|| std::env::var("AGENT_SPEED").ok())
+                .flatten()
+                .filter(|speed| !speed.is_empty())
+        });
         let model = match chosen.or_else(|| std::env::var("AGENT_MODEL").ok()) {
             Some(model) => model,
             None => config()?.model.ok_or(Error::with(
@@ -2230,7 +2286,7 @@ fn run(options: &Options) -> Result<i32> {
         let instructions = composed_instructions(options, workspace, role.as_ref())?;
         let (created_by, created_by_id) = made_by(options, &mut connection)?;
         // --tools, else the role's, else the default set for its model.
-        let tools: Vec<String> = match role.as_ref().and_then(|r| r.tools.clone()) {
+        let mut tools: Vec<String> = match role.as_ref().and_then(|r| r.tools.clone()) {
             Some(tools) if !options.tools_explicit => tools,
             _ if !options.tools_explicit => {
                 let config = config()?;
@@ -2251,19 +2307,67 @@ fn run(options: &Options) -> Result<i32> {
                 .map(str::to_owned)
                 .collect(),
         };
-        // --tools names every tool it gets: the daemon's and, of those its
-        // maker declared and passes on, the ones named. Without it, it gets
-        // every one its maker passes on.
-        let (tools, declare) = match (&created_by, options.tools_explicit) {
-            (Some(by), true) => {
+        // None the role's disallowedTools takes away, whoever names it.
+        let taken = role.as_ref().and_then(|r| r.disallowed_tools.clone());
+        tools.retain(|tool| agent_client::policy::allows(taken.as_deref(), tool));
+        let without: Option<Vec<String>> = (options.without.as_deref()).map(|list| {
+            (list.split(','))
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .chain(
+                    (taken.iter().flatten())
+                        .filter(|name| agent_runtime::tools::tool_name(name))
+                        .cloned(),
+                )
+                .collect()
+        });
+        // Its creator, and the client tools it passes on by name.
+        let maker = match &created_by {
+            Some(by) => {
                 let maker =
                     connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
-                let (tools, declare) = named_tools(&tools, &maker);
-                (tools, Some(declare))
+                let passed: Vec<String> = (maker["passes"].as_array().into_iter().flatten())
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect();
+                Some((maker, passed))
             }
-            _ => (tools, None),
+            None => None,
+        };
+        // --without: all its creator passes on but those. Else --tools
+        // names every tool it gets: the daemon's and, of those its creator
+        // passes on, the ones named, exactly. Else every one its creator
+        // passes on the role leaves it.
+        let (tools, select) = match (&maker, without, options.tools_explicit) {
+            (Some((maker, _)), Some(without), _) => {
+                (tools, Some(going_without(&maker["select"], &without)))
+            }
+            (None, Some(without), _) => (tools, Some(going_without(&Value::Null, &without))),
+            (None, None, true) => (tools, None),
+            (Some((_, passed)), None, true) => {
+                let (named, tools): (Vec<String>, Vec<String>) =
+                    tools.into_iter().partition(|tool| passed.contains(tool));
+                (tools, Some(json!(named)))
+            }
+            // A profile's disallowedTools, by name: an entry that is no
+            // tool's name, such as a command pattern, takes none away.
+            (maker, None, false) => {
+                let named: Vec<String> = (taken.iter().flatten())
+                    .filter(|name| agent_runtime::tools::tool_name(name))
+                    .cloned()
+                    .collect();
+                let select = maker
+                    .as_ref()
+                    .map_or(&Value::Null, |(maker, _)| &maker["select"]);
+                (
+                    tools,
+                    (!named.is_empty()).then(|| going_without(select, &named)),
+                )
+            }
         };
         let mut settings = options.settings.clone();
+        if let Some(speed) = speed {
+            settings.insert("speed".to_owned(), json!(speed));
+        }
         // The role's sandbox, unless --sandbox names one; the daemon keeps
         // it no looser than its creator's.
         if let Some(sandbox) = role.as_ref().and_then(|r| r.sandbox.as_deref())
@@ -2281,9 +2385,12 @@ fn run(options: &Options) -> Result<i32> {
         if let Some(ms) = config()?.hold_ms {
             settings.entry("hold_ms").or_insert(json!(ms));
         }
-        // The tiers and windows the person says models have, as Sonny gives
-        // its agents; each `run` sends them again as they change.
-        for (key, table) in agent_client::config::model_tables(&config()?) {
+        // The tiers and windows the person says models have, and the
+        // long-context thresholds of their price sheet, as Sonny gives its
+        // agents; each `run` sends them again as they change.
+        let config = config()?;
+        let prices = agent_client::config::prices(&config).ok();
+        for (key, table) in agent_client::config::model_tables(&config, prices.as_deref()) {
             if !table.is_null() {
                 settings.entry(key).or_insert(table);
             }
@@ -2304,34 +2411,53 @@ fn run(options: &Options) -> Result<i32> {
             // The role it is composed in, or the one its client composed
             // it in, kept on the bot.
             "profile":options.profile.as_ref().or(options.profile_name.as_ref())});
-        if let Some(declare) = &declare {
-            create["declare"] = json!(declare);
+        if let Some(select) = &select {
+            create["select"] = select.clone();
         }
-        // Its gate asks for the tools it gets, those chosen of its maker's too.
-        let gated: Vec<String> = (tools.iter().cloned())
-            .chain(
-                (declare.iter().flatten())
-                    .filter_map(|tool| tool["name"].as_str().map(str::to_owned)),
-            )
-            .collect();
-        if let Value::Object(mut gate) = requested_gate(options, &gated)? {
-            // The tools its creator declared, which it inherits, held by
-            // its own gate too where its creator's gates hold them, so a
-            // gate it asks for beside its creator's reaches them as well.
-            if options.approve.is_none()
-                && gate.contains_key("approver")
-                && let Some(by) = &created_by
+        // Its gate asks for the tools it gets, those it takes of its
+        // creator's too: with no `select` of its own, as its creator
+        // selects.
+        let taken_on: Vec<String> = (maker.as_ref())
+            .map(|(maker, passed)| {
+                let select = select.as_ref().unwrap_or(&maker["select"]);
+                selected(passed, select).into_iter().cloned().collect()
+            })
+            .unwrap_or_default();
+        let gated: Vec<String> = tools.iter().chain(&taken_on).cloned().collect();
+        let gated_sets = (maker.as_ref()).is_some_and(|(maker, _)| {
+            (maker["gates"].as_array().into_iter().flatten())
+                .any(|gate| gate["sets"].as_array().is_some_and(|sets| !sets.is_empty()))
+        });
+        if let Value::Object(mut gate) = requested_gate(options, &gated, gated_sets)? {
+            // The tools it takes of its creator's, and the sets, that its
+            // creator's gates hold, held by its own gate too, so a gate it
+            // asks for beside its creator's reaches them as well: the sets
+            // whatever --approve names, as no list of tools names a tool a
+            // set gains later.
+            if gate.contains_key("approver")
+                && let Some((maker, _)) = &maker
             {
-                let maker =
-                    connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
-                if let Some(Value::Array(approve)) = gate.get_mut("approve") {
-                    for name in held_declared(&maker) {
-                        let has = (declare.as_ref())
-                            .is_none_or(|declare| declare.iter().any(|tool| tool["name"] == name));
-                        if has && !approve.iter().any(|have| have == name) {
-                            approve.push(json!(name));
+                let gates = maker["gates"].as_array().into_iter().flatten();
+                if options.approve.is_none()
+                    && let Some(Value::Array(approve)) = gate.get_mut("approve")
+                {
+                    for name in (gates.clone())
+                        .flat_map(|gate| gate["tools"].as_array().into_iter().flatten())
+                        .filter(|name| taken_on.iter().any(|taken| *name == taken.as_str()))
+                    {
+                        if !approve.contains(name) {
+                            approve.push(name.clone());
                         }
                     }
+                }
+                let mut sets: Vec<Value> = Vec::new();
+                for name in gates.flat_map(|gate| gate["sets"].as_array().into_iter().flatten()) {
+                    if !sets.contains(name) {
+                        sets.push(name.clone());
+                    }
+                }
+                if !sets.is_empty() {
+                    gate.insert("approve_sets".into(), json!(sets));
                 }
             }
             // An approver first, so a gate nobody serves leaves no bot behind.
@@ -2340,16 +2466,17 @@ fn run(options: &Options) -> Result<i32> {
             }
             create.as_object_mut().expect("object").extend(gate);
         }
-        connection.request("create", create)?;
+        connection.request("create", create)?["bot_id"].as_i64()
     } else {
         // Gates are the bot's own, set when it was made: a bot gated for
         // `auto` gets its approver back, as after a daemon restart.
-        let record = connection.request("inspect", json!({"bot":bot}))?;
+        let record = connection.request("inspect", json!({"bot":bot,"bot_id":options.bot_id}))?;
         if answered_by_auto(&record) {
             require_approver(&mut connection)?;
         }
-        // The person's `[speeds]` and `[context_windows]` as they are now,
-        // for the bot's next turn, as Sonny keeps its agents on them. Not
+        // The person's `[speeds]`, `[context_windows]` and price sheet's
+        // long-context thresholds as they are now, for the bot's next turn,
+        // as Sonny keeps its agents on them. Not
         // from inside a bot's turn, whose socket configures no bot.
         if std::env::var_os("AGENT_BOT_ID").is_none() {
             // Against what it will have once the daemon takes a change kept
@@ -2360,7 +2487,10 @@ fn run(options: &Options) -> Result<i32> {
                     settings[name] = value.clone();
                 }
             }
-            let changed = agent_client::config::model_tables_changed(&config()?, &settings);
+            let config = config()?;
+            let prices = agent_client::config::prices(&config).ok();
+            let changed =
+                agent_client::config::model_tables_changed(&config, prices.as_deref(), &settings);
             if !changed.is_empty() {
                 connection.request(
                     "configure",
@@ -2368,35 +2498,9 @@ fn run(options: &Options) -> Result<i32> {
                 )?;
             }
         }
+        record["bot_id"].as_i64()
     }
-    // Existing bots keep their model and effort unless --model or
-    // --effort overrides them for this turn. AGENT_MODEL and
-    // AGENT_EFFORT are only creation defaults, including in a peer's shell.
-    let images = options
-        .images
-        .iter()
-        .map(|path| image(path))
-        .collect::<Result<Vec<_>>>()?;
-    // Unsaid, a message steers: it joins the running turn at its next
-    // round, or starts one, as the person's own words do. A folder or a
-    // turn cap belongs to a turn of its own, which a steer may not be, so
-    // with either it queues instead.
-    let delivery = options.delivery.as_deref().unwrap_or(
-        match options.workspace.is_some() || options.turn_budget_tokens.is_some() {
-            true => "queue",
-            false => "steer",
-        },
-    );
-    if options.attach_wait_ms.is_some() && delivery != "attach" {
-        return fail_with("usage", "--attach-wait needs --delivery attach");
-    }
-    // How long an attached message waits is the client's to say, as its
-    // delivery is: the flag, then config.toml, then a day.
-    let wait_ms = match (delivery, options.attach_wait_ms) {
-        ("attach", Some(ms)) => Some(ms).filter(|&ms| ms > 0),
-        ("attach", None) => config()?.attach_wait(),
-        _ => None,
-    };
+    .ok_or_else(|| Error::new("daemon_protocol_mismatch"))?;
     // Live before the turn can start: text deltas go only to live
     // followers, so a follow sent after the submit could miss a fast
     // answer, whole or its start, while its replay caught up.
@@ -2407,11 +2511,12 @@ fn run(options: &Options) -> Result<i32> {
     let submitted = connection
         .request(
             "submit",
-            json!({"bot":bot,"bot_id":options.bot_id,"request_id":request_id,"prompt":prompt,
+            json!({"bot":bot,"bot_id":bot_id,"request_id":request_id,"prompt":prompt,
                 "images":(!images.is_empty()).then_some(images),
                 "workspace":options.workspace.as_ref().and(workspace.as_ref()),
                 "model":if created { Value::Null } else { json!(options.model) },
                 "effort":if created { Value::Null } else { json!(options.effort) },
+                "speed":if created { Value::Null } else { json!(options.speed) },
                 "delivery":delivery,"expected_turn":options.turn,"from":from,
                 "quotes":(!options.quotes.is_empty()).then_some(&options.quotes),
                 "replaces":replaces,
@@ -2497,32 +2602,53 @@ fn follow_live(connection: &mut Connection, bot: &str) -> Result<Value> {
     }
 }
 
-/// `run --image PATH`: the file as the daemon takes a picture, its media
-/// type from its name.
-fn image(path: &str) -> Result<agent_runtime::codec::Image> {
+/// Read the prompt's pictures within the same total the daemon accepts,
+/// including files that grow while the command reads them.
+fn images(paths: &[String]) -> Result<Vec<agent_runtime::codec::Image>> {
+    use agent_runtime::codec::{IMAGES, IMAGES_BYTES, Image};
     use base64::Engine;
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
-    let media_type = match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => {
-            return fail_with(
-                "usage",
-                format!("--image {path}: name a .png, .jpg, .jpeg, .gif or .webp file"),
-            );
-        }
-    };
-    let data = std::fs::read(path)
-        .map_err(|error| Error::with("image_unreadable", format!("--image {path}: {error}")))?;
-    Ok(agent_runtime::codec::Image {
-        media_type: media_type.into(),
-        data: base64::engine::general_purpose::STANDARD.encode(data),
-    })
+    if paths.len() > IMAGES {
+        return fail_with(
+            "image_limit",
+            format!("a prompt may carry up to {IMAGES} images"),
+        );
+    }
+    let mut remaining = IMAGES_BYTES;
+    let mut images = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        let media_type = match ext.as_deref() {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            _ => {
+                return fail_with(
+                    "usage",
+                    format!("--image {path}: name a .png, .jpg, .jpeg, .gif or .webp file"),
+                );
+            }
+        };
+        let mut data = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(remaining as u64 + 1).read_to_end(&mut data))
+            .map_err(|error| Error::with("image_unreadable", format!("--image {path}: {error}")))?;
+        remaining = remaining.checked_sub(data.len()).ok_or_else(|| {
+            Error::with(
+                "image_limit",
+                format!("a prompt's images may be up to {IMAGES_BYTES} bytes together, decoded"),
+            )
+        })?;
+        Image::check_signature(media_type, &data, index)?;
+        images.push(Image {
+            media_type: media_type.into(),
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+        });
+    }
+    Ok(images)
 }
 /// A busy bot's refusal, with the ways past it as flags to copy: callers,
 /// models included, do not act on a description of them. The daemon names
@@ -3109,6 +3235,46 @@ fn whole_arguments(connection: &mut Connection, calls: &mut [Value]) -> Result<(
 }
 
 /// `companion add`, `rm` or `ls`: what the daemon keeps running beside it.
+/// `store shrink`: what a shrink would do and need, on stderr (with
+/// `--dry-run`, as JSON on stdout, and nothing else), then the shrink,
+/// whose result is printed once it is done.
+fn store(options: &Options) -> Result<i32> {
+    if options.positional.iter().map(String::as_str).ne(["shrink"]) {
+        return fail_with("usage", "store needs shrink");
+    }
+    let mut connection = ensure_existing_daemon(options)?;
+    let plan = connection.request("store_shrink", json!({"dry_run": true}))?;
+    if options.dry_run {
+        print_json(&plan, options.pretty)?;
+        return Ok(0);
+    }
+    let gb = |bytes: &Value| format!("{:.1} GB", bytes.as_f64().unwrap_or(0.0) / 1e9);
+    let needs = (plan["needs"].as_array().into_iter().flatten())
+        .map(|need| {
+            let free = match need["free"].is_null() {
+                true => "unknown".to_owned(),
+                false => gb(&need["free"]),
+            };
+            format!(
+                "up to {} free on {}'s disk (has {free})",
+                gb(&need["bytes"]),
+                need["folder"].as_str().unwrap_or("?")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "agent: shrinking a {} store: {} agents to pack ({} of items), about {}s; needs {needs}",
+        gb(&plan["bytes"]),
+        plan["due_bots"],
+        gb(&plan["due_bytes"]),
+        plan["estimate_ms"].as_u64().unwrap_or(0).div_ceil(1000),
+    );
+    let shrunk = connection.request("store_shrink", json!({}))?;
+    print_json(&shrunk, options.pretty)?;
+    Ok(0)
+}
+
 fn companion(options: &Options) -> Result<i32> {
     let usage = || {
         fail_with(
@@ -3138,13 +3304,19 @@ fn companion(options: &Options) -> Result<i32> {
                         .ok_or(Error::with("usage", "--cwd needs a UTF-8 path"))
                 })
                 .transpose()?;
-            json!({"add": {"name": name, "command": command,
-                "args": options.positional[3..], "env": env, "cwd": cwd}})
+            let mut add = json!({"name": name, "command": command,
+                "args": options.positional[3..], "env": env, "cwd": cwd});
+            if !options.env_vars.is_empty() {
+                add["env_vars"] = json!(options.env_vars);
+            }
+            json!({"add": add})
         }
         _ => return usage(),
     };
-    if !request["add"].is_object() && (options.cwd.is_some() || !options.env.is_empty()) {
-        return fail_with("usage", "--cwd and --env go with companion add");
+    if !request["add"].is_object()
+        && (options.cwd.is_some() || !options.env.is_empty() || !options.env_vars.is_empty())
+    {
+        return fail_with("usage", "--cwd, --env and --env-var go with companion add");
     }
     let mut connection = ensure_daemon(options)?;
     let answer = connection.request("companions", request)?;
@@ -4298,16 +4470,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_made_bot_s_own_gate_holds_the_tools_it_inherits_as_its_creator_s_do() {
-        let maker = json!({"gates": [{"tag": "auto", "tools": ["shell", "start_task"]}],
-            "declared": [{"name": "start_task"}, {"name": "memory"}]});
-        assert_eq!(held_declared(&maker), ["start_task"]);
-        // One it keeps from the bots it makes is none of theirs to gate.
-        let kept = json!({"gates": [{"tag": "auto", "tools": ["new_project", "start_task"]}],
-            "declared": [{"name": "new_project", "inherit": false},
-                {"name": "start_task", "inherit": 2}]});
-        assert_eq!(held_declared(&kept), ["start_task"]);
-        assert!(held_declared(&json!({"declared": [{"name": "start_task"}]})).is_empty());
+    fn a_made_bot_goes_without_those_taken() {
+        let passed = ["memory".to_owned(), "start_task".to_owned()];
+        let taken = ["start_task".to_owned()];
+        assert_eq!(
+            going_without(&Value::Null, &taken),
+            json!({"remove": ["start_task"]})
+        );
+        assert_eq!(
+            going_without(&json!({"remove": ["memory"]}), &taken),
+            json!({"remove": ["memory", "start_task"]})
+        );
+        assert_eq!(
+            going_without(&json!(["memory", "start_task"]), &taken),
+            json!(["memory"])
+        );
+        assert_eq!(selected(&passed, &Value::Null), ["memory", "start_task"]);
+        assert_eq!(
+            selected(&passed, &json!({"remove": ["memory"]})),
+            ["start_task"]
+        );
+        assert_eq!(selected(&passed, &json!(["memory"])), ["memory"]);
+        assert!(selected(&passed, &json!([])).is_empty());
     }
 
     #[test]
@@ -4886,6 +5070,38 @@ mod tests {
                 .contains("over http signed with SigV4 but daemon has")
         );
         assert!(check_daemon(&keyed, &ready(Some("sigv4"))).is_err());
+    }
+
+    /// Each instance a client names is compared with its own binding, so
+    /// accounts in two regions attach as they started.
+    #[test]
+    fn attach_compares_each_instance_with_its_own_binding() {
+        let url =
+            |region: &str| format!("https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1");
+        let (east, west) = (url("us-east-1"), url("us-west-2"));
+        let args = [
+            "stats".to_owned(),
+            "--store".into(),
+            "s".into(),
+            "--provider".into(),
+            format!("b@a=anthropic,{east}"),
+            "--provider".into(),
+            format!("b@c=anthropic,{west}"),
+        ];
+        let options = parse(&args).unwrap();
+        let binding =
+            |url: &str| json!({"family":"anthropic","url":url,"transport":"http","auth":"sigv4"});
+        let mut first = binding(&east);
+        first["instances"] = json!({"b@a": binding(&east), "b@c": binding(&west)});
+        assert!(check_daemon(&options, &json!({"providers":{"b":first}})).is_ok());
+        first["instances"]["b@c"] = binding(&east);
+        let refused = check_daemon(&options, &json!({"providers":{"b":first}})).unwrap_err();
+        assert!(
+            refused
+                .detail
+                .unwrap()
+                .contains("--provider b@c: requested")
+        );
     }
 
     #[test]

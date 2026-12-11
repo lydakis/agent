@@ -25,6 +25,50 @@ pub fn path() -> Option<PathBuf> {
     folder().map(|folder| folder.join("env"))
 }
 
+/// `~/.agent/keys/chatgpt.json`, the ChatGPT sign-in, kept with the keys
+/// so no sandboxed command reads its tokens.
+pub fn chatgpt_login() -> Option<PathBuf> {
+    folder().map(|folder| folder.join("chatgpt.json"))
+}
+
+/// Moves a ChatGPT sign-in saved before it was kept with the keys,
+/// `~/.agent/chatgpt.json`, and the host id beside it, into
+/// `~/.agent/keys`, so signing in again is not needed. Where both places
+/// hold a sign-in, the one written last is kept. Run where a sign-in is
+/// read or written: the daemon's start, `agent login chatgpt`, Sonny's
+/// setup. A file `AGENT_CHATGPT_LOGIN` names is the person's own, so with
+/// it set nothing moves.
+pub fn move_chatgpt_login() -> std::io::Result<()> {
+    let named = std::env::var_os("AGENT_CHATGPT_LOGIN").is_some_and(|path| !path.is_empty());
+    match std::env::var_os("HOME") {
+        Some(home) if !named => move_login(&PathBuf::from(home).join(".agent")),
+        _ => Ok(()),
+    }
+}
+
+/// [`move_chatgpt_login`] in the state folder `old`.
+fn move_login(old: &Path) -> std::io::Result<()> {
+    let keys = old.join("keys");
+    let login = old.join("chatgpt.json");
+    if !login.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&keys)?;
+    let kept = keys.join("chatgpt.json");
+    let written = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if written(&kept).is_some_and(|kept| written(&login).is_none_or(|login| login <= kept)) {
+        std::fs::remove_file(&login)?;
+    } else {
+        std::fs::rename(&login, &kept)?;
+    }
+    let host = old.join("host-id");
+    if host.is_file() && !keys.join("host-id").exists() {
+        std::fs::rename(&host, keys.join("host-id"))?;
+    }
+    let _ = std::fs::remove_file(old.join("chatgpt.json.lock"));
+    Ok(())
+}
+
 /// `KEY=VALUE` lines, `export` optional, `#` comments, and values optionally
 /// in matching quotes. A missing file is empty. One others can read, or a line
 /// that is not an assignment, is refused by path and line, never by value.
@@ -200,6 +244,52 @@ pub fn set(path: &Path, pairs: &[(&str, &str)]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sign-in saved before it was kept with the keys moves there with
+    /// its host id; where both places hold one, the newer stays.
+    #[test]
+    fn an_old_chatgpt_login_moves_in_with_the_keys() {
+        let root = std::env::temp_dir().join(format!("agent-client-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (login, kept) = (root.join("chatgpt.json"), root.join("keys/chatgpt.json"));
+        std::fs::write(&login, "old").unwrap();
+        std::fs::write(root.join("host-id"), "host").unwrap();
+        move_login(&root).unwrap();
+        assert!(!login.exists());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(root.join("keys/host-id")).unwrap(),
+            "host"
+        );
+        // An older sign-in left behind goes; the kept one stays.
+        std::fs::write(&login, "stale").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&login)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        move_login(&root).unwrap();
+        assert!(!login.exists());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "old");
+        // A newer one, written by a daemon still running the old place, wins.
+        std::fs::write(&login, "newer").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&login)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        move_login(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "newer");
+        // Nothing to move: nothing changes.
+        move_login(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "newer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn the_env_file_takes_assignments_and_refuses_anything_else() {

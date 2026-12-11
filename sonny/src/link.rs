@@ -14,9 +14,14 @@
 //! agent's gate there. What a call asks to confirm comes back up the link
 //! to that gate.
 //!
-//! Each side speaks JSON, one object a line. Down the SSH session, each
-//! call carries the number the server gave it.
+//! Each side speaks frames ([`codec`]): JSON, or JSON and the raw bytes
+//! it carries, a file, a picture or audio, as they are.
+//! Down the SSH session, each call carries the number the server gave it.
+mod codec;
+pub mod voice;
+
 use crate::exec::Steps;
+use codec::{EncodedFrame, Frame, Payload};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -28,7 +33,34 @@ use tokio::sync::{mpsc, oneshot};
 
 /// What the two ends of a link speak: one that speaks another is refused,
 /// so both run a Sonny built from the same commit, or near it.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
+
+/// A decoded link message: JSON metadata plus an optional raw binary
+/// attachment carried without base64 on the wire.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Message {
+    pub(crate) value: Value,
+    pub(crate) bin: Vec<u8>,
+}
+
+impl Message {
+    pub(crate) fn json(value: Value) -> Self {
+        Self {
+            value,
+            bin: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_bin(value: Value, bin: Vec<u8>) -> Self {
+        Self { value, bin }
+    }
+}
+
+impl From<Value> for Message {
+    fn from(value: Value) -> Self {
+        Self::json(value)
+    }
+}
 
 /// How long a machine has to take a call before it counts as not
 /// connected, and a connection to prove itself.
@@ -42,12 +74,15 @@ const SILENT: Duration = Duration::from_secs(45);
 const BACKOFF: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const HEALTHY: Duration = Duration::from_secs(60);
-/// The largest line either end reads: a file opened there, as base64.
+/// The largest frame either end reads: a file opened there, with its JSON.
 pub(crate) const LINE_BYTES: usize = 48 << 20;
 /// The most bytes of payloads either end holds queued to send: the
-/// longest line. Lines up to `SMALL` go ahead of them, whatever waits.
+/// longest frame. Frames up to `SMALL` go ahead of them, whatever waits.
 const QUEUED_BYTES: usize = LINE_BYTES;
 const SMALL: usize = 64 << 10;
+/// Room for two maximum-sized transfers in each direction. A forwarded
+/// local reply holds only its encoded capacity while its caller reads.
+const BULK_BYTES: usize = 2 * LINE_BYTES;
 /// How many calls of the host's agents a machine runs at once unless its
 /// link says, for each of its CPUs.
 const CALLS_PER_CPU: usize = 4;
@@ -61,8 +96,9 @@ const VIEWED: [&str; 14] = [
 ];
 
 /// The codes a call's error may carry back, as typed here.
-const CODES: [&str; 14] = [
+const CODES: [&str; 15] = [
     "tool_refused",
+    "voice_refused",
     "browser_refused",
     "desktop_refused",
     "exec_refused",
@@ -85,7 +121,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// Where the machines linked here keep their sockets and what they lend.
-fn here() -> Option<PathBuf> {
+pub(crate) fn here() -> Option<PathBuf> {
     Some(home()?.join(".agent/links"))
 }
 
@@ -122,6 +158,9 @@ pub struct Machine {
     pub id: Option<String>,
     /// Whether its browser runs commands sent here.
     pub browser: bool,
+    /// Whether that browser takes the files of an `upload` sent with the
+    /// call, which a Sonny from before it did refuses as outside a folder.
+    pub uploads: bool,
     /// Whether that browser starts on a profile kept for the person there.
     pub signed_in: bool,
     /// Whether that profile takes the person's own sign-ins as it starts,
@@ -134,6 +173,9 @@ pub struct Machine {
     /// Whether it hands over a file dropped from it and its clipboard's
     /// picture, for the person at it whose window is here.
     pub files: bool,
+    /// Whether it lends its mic and speaker to `/voice` in a window here
+    /// of the person at it: Sonny's voice helper is there.
+    pub voice: bool,
     /// The address its link's SSH session comes from, as this machine sees
     /// it.
     pub from: Option<String>,
@@ -181,11 +223,13 @@ impl Machine {
             name: name.to_owned(),
             id: said["id"].as_str().map(str::to_owned),
             browser: said["browser"] == true,
+            uploads: said["uploads"] == true,
             signed_in: said["signed_in"] == true,
             copies_signins: said["signins"] == "copied",
             desktop: said["desktop"] == true,
             open: said["open"] == true,
             files: said["files"] == true,
+            voice: said["voice"] == true,
             from: said["from"].as_str().map(str::to_owned),
             servers,
             build: said["build"].clone(),
@@ -228,24 +272,6 @@ fn machines_in(dir: &Path) -> Vec<Machine> {
     machines
 }
 
-/// What the machines linked here lend, as one stamp: it changes when one
-/// comes, goes or lends otherwise.
-pub fn stamp() -> Vec<(String, std::time::SystemTime)> {
-    let Some(dir) = here() else {
-        return Vec::new();
-    };
-    let mut stamp: Vec<(String, std::time::SystemTime)> =
-        (std::fs::read_dir(dir).into_iter().flatten().flatten())
-            .filter_map(|entry| {
-                let name = entry.file_name().to_str()?.to_owned();
-                name.ends_with(".json").then_some(())?;
-                Some((name, entry.metadata().ok()?.modified().ok()?))
-            })
-            .collect();
-    stamp.sort();
-    stamp
-}
-
 /// When `machine` last said a word here, in milliseconds.
 fn seen(machine: &str) -> Option<u64> {
     seen_in(&here()?, machine)
@@ -282,6 +308,52 @@ fn since_in(dir: &Path, machine: &str) -> Option<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     Some(started.as_millis() as u64)
+}
+
+/// What `machine`'s record `kind` in `dir` says: null while there is none.
+fn said_in(dir: &Path, machine: &str, kind: &str) -> Value {
+    (std::fs::read(dir.join(format!("{machine}.{kind}"))).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Why a session ends that hears nothing from its machine for too long.
+fn quiet_why() -> String {
+    format!("nothing came from it for {} s", SILENT.as_secs())
+}
+
+/// Why the session that served `machine` in `dir` ended, while it is not
+/// connected: as the session said as it ended, or, while its socket is
+/// still there, its silence, which ends it within seconds.
+fn why_down(dir: &Path, machine: &str) -> Option<String> {
+    let ended = said_in(dir, machine, "ended");
+    // One that ended before the session last heard ended another session.
+    if ended["heard"]
+        .as_u64()
+        .is_some_and(|heard| Some(heard) == seen_in(dir, machine))
+    {
+        return ended["why"].as_str().map(str::to_owned);
+    }
+    dir.join(format!("{machine}.sock")).exists().then(quiet_why)
+}
+
+/// What `machine` said in `dir` as it last came back, and why the session
+/// before ended here, each when: none when it never said.
+fn back_in(dir: &Path, machine: &str) -> Option<String> {
+    let away = said_in(dir, machine, "away");
+    let back = away["back"].as_u64()?;
+    let mut said = String::new();
+    let ended = said_in(dir, machine, "ended");
+    if let (Some(at), Some(why)) = (ended["at"].as_u64(), ended["why"].as_str()) {
+        said = format!("ended {}: {why} · ", ago(at));
+    }
+    said += &format!(
+        "back {} after {} away; its last dial said: {}",
+        ago(back),
+        span(back.saturating_sub(away["since"].as_u64().unwrap_or(back))),
+        away["error"].as_str().unwrap_or("nothing")
+    );
+    Some(said)
 }
 
 /// What Sonny's own `links` source says since its last look: a line for
@@ -328,10 +400,13 @@ fn news_in(dir: &Path, cursor: &Path) -> crate::lookout::sources::News {
         let line = match since {
             Some(_) => json!({"id": id, "topic": name, "text": "connected", "state": "up"}),
             None => {
-                let text = seen_in(dir, &name).map_or_else(
+                let mut text = seen_in(dir, &name).map_or_else(
                     || "not connected".to_owned(),
                     |ms| format!("not connected, last heard {}", ago(ms)),
                 );
+                if let Some(why) = why_down(dir, &name) {
+                    text = format!("{text}: {why}");
+                }
                 json!({"id": id, "topic": name, "text": text, "state": "down"})
             }
         };
@@ -373,12 +448,20 @@ fn news_in(dir: &Path, cursor: &Path) -> crate::lookout::sources::News {
 
 /// How long ago `ms` was, in a few words.
 fn ago(ms: u64) -> String {
-    let secs = now_ms().saturating_sub(ms) / 1000;
+    match now_ms().saturating_sub(ms) {
+        0..60_000 => "just now".into(),
+        past => format!("{} ago", span(past)),
+    }
+}
+
+/// `ms` milliseconds, in a few words.
+fn span(ms: u64) -> String {
+    let secs = ms / 1000;
     match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", secs / 60),
-        3600..86400 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86400),
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        3600..86400 => format!("{} h", secs / 3600),
+        _ => format!("{} days", secs / 86400),
     }
 }
 
@@ -401,58 +484,186 @@ fn unknown(machine: &str, how: &str) -> Failed {
     )
 }
 
-/// A line of JSON from `reader`, at most `max` bytes; none at its end.
+/// One JSON message from `reader`, at most `max` bytes; none at its end.
 /// `heard`, when given, is set to when the last of its bytes came, so a
-/// line that takes long to come still says the other end is there.
+/// frame that takes long to come still says the other end is there.
 async fn line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max: usize,
     heard: Option<&AtomicU64>,
 ) -> std::io::Result<Option<Value>> {
-    let mut read = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
+    Ok(receive(reader, max, heard)
+        .await?
+        .map(|(msg, _slot)| msg.value))
+}
+
+async fn receive<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    heard: Option<&AtomicU64>,
+) -> std::io::Result<Option<Received>> {
+    match read_frame(reader, max, heard, &INCOMING, None).await? {
+        Some(wire) => wire.decode(heard).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+// Reserve a bulk input slot before growing past SMALL. If a decode is
+// cancelled its worker keeps the reservation until it drops the bytes.
+pub(crate) type BulkSlot = tokio::sync::SemaphorePermit<'static>;
+pub(crate) type Received = (Message, Option<BulkSlot>);
+// A relay must be able to drain SSH replies even while local uploads
+// wait to be forwarded in the other direction.
+static INCOMING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+static LOCAL_CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+
+/// A frame as read: its JSON not yet parsed.
+struct WireFrame {
+    meta: Vec<u8>,
+    /// The bytes of a binary frame; none for a JSON frame.
+    body: Vec<u8>,
+    slot: Option<BulkSlot>,
+}
+
+async fn acquire_slot(
+    slots: &'static tokio::sync::Semaphore,
+    heard: Option<&AtomicU64>,
+) -> BulkSlot {
+    if let Some(heard) = heard {
+        heard.store(u64::MAX, Ordering::Relaxed);
+    }
+    let permit = slots.acquire_many(LINE_BYTES as u32).await.unwrap();
+    if let Some(heard) = heard {
+        heard.store(now_ms(), Ordering::Relaxed);
+    }
+    permit
+}
+
+impl WireFrame {
+    /// The frame's message: its JSON parsed, on a codec worker when long.
+    async fn decode(self, heard: Option<&AtomicU64>) -> std::io::Result<Received> {
+        let Self { meta, body, slot } = self;
+        let long = meta.len() > SMALL;
+        let parse = move || {
+            Ok((
+                Message::with_bin(serde_json::from_slice(&meta)?, body),
+                slot,
+            ))
+        };
+        if !long {
+            return parse();
+        }
+        if let Some(heard) = heard {
+            heard.store(u64::MAX, Ordering::Relaxed);
+        }
+        let result = codec::work(parse).await;
+        if let Some(heard) = heard {
+            heard.store(now_ms(), Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+async fn read_exact_paced<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    heard: Option<&AtomicU64>,
+    idle: Option<Duration>,
+    eof_at_start: bool,
+) -> std::io::Result<bool> {
+    let mut got = 0;
+    let mut since_yield = 0;
+    while got < buf.len() {
+        let available = match idle {
+            Some(idle) => tokio::time::timeout(idle, reader.fill_buf()).await??,
+            None => reader.fill_buf().await?,
+        };
         if let Some(heard) = heard {
             heard.store(now_ms(), Ordering::Relaxed);
         }
         if available.is_empty() {
-            return match read.is_empty() {
-                true => Ok(None),
+            return match eof_at_start && got == 0 {
+                true => Ok(false),
                 false => Err(std::io::ErrorKind::UnexpectedEof.into()),
             };
         }
-        let (taken, ended) = match available.iter().position(|&b| b == b'\n') {
-            Some(n) => (n + 1, true),
-            None => (available.len(), false),
-        };
-        read.extend_from_slice(&available[..taken]);
-        reader.consume(taken);
-        if read.len() > max {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "a line too long",
-            ));
-        }
-        if ended {
-            let value = serde_json::from_slice(&read)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            return Ok(Some(value));
+        let take = available.len().min(buf.len() - got).min(SMALL);
+        buf[got..got + take].copy_from_slice(&available[..take]);
+        reader.consume(take);
+        got += take;
+        since_yield += take;
+        if since_yield >= 256 << 10 {
+            tokio::task::yield_now().await;
+            since_yield = 0;
         }
     }
+    Ok(true)
 }
 
-/// The lines of JSON from `reader`, each at most `max` bytes, read by a
-/// task of their own: a line half read is never lost to a `select!` that
-/// took another branch. They end at the reader's end or its first fault.
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    heard: Option<&AtomicU64>,
+    slots: &'static tokio::sync::Semaphore,
+    idle: Option<Duration>,
+) -> std::io::Result<Option<WireFrame>> {
+    let mut header = [0u8; codec::HEADER_BYTES];
+    if !read_exact_paced(reader, &mut header, heard, idle, true).await? {
+        return Ok(None);
+    }
+    let kind = header[0];
+    if kind > codec::FLAG_BINARY {
+        // Protocol 1 sent a JSON object a line.
+        return Err(codec::invalid_frame(match kind {
+            b'{' => "the other end speaks link protocol 1: run the same Sonny on both",
+            _ => "unknown link frame kind",
+        }));
+    }
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > max.saturating_sub(codec::HEADER_BYTES) {
+        return Err(codec::too_long());
+    }
+    let slot = if codec::HEADER_BYTES + len > SMALL {
+        Some(acquire_slot(slots, heard).await)
+    } else {
+        None
+    };
+    let (meta_len, body_len) = match kind {
+        codec::FLAG_JSON => (len, 0),
+        _ => {
+            let Some(rest) = len.checked_sub(codec::META_LEN_BYTES) else {
+                return Err(codec::invalid_frame("truncated binary link frame header"));
+            };
+            let mut meta_len = [0u8; codec::META_LEN_BYTES];
+            read_exact_paced(reader, &mut meta_len, heard, idle, false).await?;
+            let meta_len = u32::from_be_bytes(meta_len) as usize;
+            let Some(body_len) = rest.checked_sub(meta_len) else {
+                return Err(codec::invalid_frame(
+                    "binary link frame metadata exceeds payload length",
+                ));
+            };
+            (meta_len, body_len)
+        }
+    };
+    let mut meta = vec![0u8; meta_len];
+    read_exact_paced(reader, &mut meta, heard, idle, false).await?;
+    let mut body = vec![0u8; body_len];
+    read_exact_paced(reader, &mut body, heard, idle, false).await?;
+    Ok(Some(WireFrame { meta, body, slot }))
+}
+
+/// The frames from `reader`, each at most `max` bytes, read by a task of
+/// their own: a frame half read is never lost to a `select!` that took
+/// another branch. They end at the reader's end or its first fault.
 fn lines<R: AsyncBufRead + Unpin + Send + 'static>(
     mut reader: R,
     max: usize,
     heard: Option<Arc<AtomicU64>>,
-) -> mpsc::Receiver<std::io::Result<Value>> {
+) -> mpsc::Receiver<std::io::Result<Received>> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
         loop {
-            let read = line(&mut reader, max, heard.as_deref()).await;
+            let read = receive(&mut reader, max, heard.as_deref()).await;
             let ended = !matches!(read, Ok(Some(_)));
             let sent = match read {
                 Ok(Some(value)) => tx.send(Ok(value)).await,
@@ -467,13 +678,13 @@ fn lines<R: AsyncBufRead + Unpin + Send + 'static>(
     rx
 }
 
-/// What one end sends down the link. Lines of `SMALL` bytes or fewer, the
+/// What one end sends down the link. Frames of `SMALL` bytes or fewer, the
 /// pings, asks, verdicts and cancels, go first; longer ones, calls and
 /// their answers, wait for room once `QUEUED_BYTES` are queued, so a slow
 /// link holds what is queued for it to that, and its pings and cancels
-/// wait behind at most the one line being written.
+/// wait behind at most the one frame being written.
 ///
-/// A long call keeps its place behind the long lines before it, so its
+/// A long call keeps its place behind the long frames before it, so its
 /// cancel, which would go ahead of it, takes it out of the queue instead
 /// while it waits there.
 #[derive(Clone)]
@@ -481,24 +692,29 @@ struct Out {
     small: mpsc::UnboundedSender<Short>,
     large: mpsc::UnboundedSender<Long>,
     room: Arc<tokio::sync::Semaphore>,
+    encoding: Arc<tokio::sync::Mutex<()>>,
     /// The long calls queued, by number, and whether each was let go.
     held: Held,
 }
 
-/// A short line queued, and the gate it waits at, if a call's.
-type Short = (String, Option<Gate>);
-/// A long line queued: the call it is, if one, the room it holds, and the
+/// A short frame queued, the gate it waits at, if a call's, and the count
+/// of a stream's bytes not yet written, if a stream's, which it leaves once
+/// it is written.
+type Short = (EncodedFrame, Option<Gate>, Option<Queued>);
+/// A stream's bytes queued and not yet written.
+type Queued = Arc<std::sync::atomic::AtomicUsize>;
+/// A long frame queued: the call it is, if one, the room it holds, and the
 /// gate it waits at.
 type Long = (
     Option<u64>,
-    String,
+    EncodedFrame,
     tokio::sync::OwnedSemaphorePermit,
     Option<Gate>,
 );
 
-/// What a call's line waits on before it is written, so that whoever made
+/// What a call's frame waits on before it is written, so that whoever made
 /// the call hears it may be sent before it may be read at the other end:
-/// asked with a sender for the go-ahead, the line is written only on a
+/// asked with a sender for the go-ahead, the frame is written only on a
 /// yes, and `written` is told once it is.
 struct Gate {
     ready: oneshot::Sender<oneshot::Sender<bool>>,
@@ -506,7 +722,7 @@ struct Gate {
 }
 
 /// The call's side of its gate: asked for the go-ahead, then told the
-/// line is written.
+/// frame is written.
 struct Gated {
     ready: oneshot::Receiver<oneshot::Sender<bool>>,
     written: oneshot::Receiver<()>,
@@ -527,50 +743,104 @@ impl Out {
             small,
             large,
             room,
+            encoding: Arc::default(),
             held,
         };
         (out, writing)
     }
 
-    /// Send `value`: at once when small, else once there is room.
-    async fn send(&self, value: &Value) {
-        self.queue(None, value).await;
+    /// Send `msg`: at once when small, else once there is room.
+    async fn send(&self, msg: impl Into<Message>) -> std::io::Result<()> {
+        self.queue(None, Payload::Owned(msg.into()), None).await
     }
 
-    /// Send call `id`, `value`, as `send` does, for `cancel` to take back
-    /// while it waits: its gate, which asks before the line is written and
+    /// Send call `id`, `msg`, as `send` does, for `cancel` to take back
+    /// while it waits: its gate, which asks before the frame is written and
     /// tells once it is.
-    async fn call(&self, id: u64, value: &Value) -> Gated {
+    #[cfg(test)]
+    async fn call(&self, id: u64, msg: impl Into<Message>) -> std::io::Result<Gated> {
+        self.call_payload(id, Payload::Owned(msg.into()), None)
+            .await
+    }
+
+    async fn call_payload(
+        &self,
+        id: u64,
+        payload: Payload,
+        slot: Option<BulkSlot>,
+    ) -> std::io::Result<Gated> {
         let (ready, asked) = oneshot::channel();
         let (written, told) = oneshot::channel();
         let gate = Gate { ready, written };
-        self.queue(Some((id, gate)), value).await;
-        Gated {
+        self.queue(Some((id, gate)), payload, slot).await?;
+        Ok(Gated {
             ready: asked,
             written: told,
-        }
+        })
     }
 
-    async fn queue(&self, call: Option<(u64, Gate)>, value: &Value) {
-        let (call, written) = call.unzip();
-        // Measured before it is written out, so that what waits for room
-        // holds no copy of it.
-        let length = written_length(value) + 1;
-        if length <= SMALL {
-            let mut text = value.to_string();
-            text.push('\n');
-            let _ = self.small.send((text, written));
-            return;
-        }
-        let bytes = length.min(QUEUED_BYTES) as u32;
-        if let Ok(room) = self.room.clone().acquire_many_owned(bytes).await {
-            let mut text = value.to_string();
-            text.push('\n');
-            if let Some(id) = call {
-                self.held.lock().unwrap().insert(id, false);
+    async fn queue(
+        &self,
+        call: Option<(u64, Gate)>,
+        payload: Payload,
+        slot: Option<BulkSlot>,
+    ) -> std::io::Result<()> {
+        let (id, gate) = call.unzip();
+        match Frame::prepare(payload)? {
+            Frame::Small(frame) => {
+                self.small
+                    .send((frame, gate, None))
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
             }
-            let _ = self.large.send((call, text, room, written));
+            Frame::ReadyLarge(frame) => {
+                let _order = self.encoding.lock().await;
+                let need = frame.capacity().min(QUEUED_BYTES);
+                let room = self
+                    .room
+                    .clone()
+                    .acquire_many_owned(need as u32)
+                    .await
+                    .unwrap();
+                drop(slot);
+                if let Some(id) = id {
+                    self.held.lock().unwrap().insert(id, false);
+                }
+                if self.large.send((id, frame, room, gate)).is_err() {
+                    if let Some(id) = id {
+                        self.held.lock().unwrap().remove(&id);
+                    }
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+            }
+            Frame::Large {
+                payload,
+                initial,
+                reserve,
+            } => {
+                // FIFO per link until enqueue. The worker owns both its byte
+                // reservation and CPU permit if its caller goes away.
+                let _order = self.encoding.lock().await;
+                let room = self
+                    .room
+                    .clone()
+                    .acquire_many_owned(reserve as u32)
+                    .await
+                    .unwrap();
+                let (frame, (mut room, _slot)) =
+                    codec::large(payload, initial, reserve, (room, slot)).await?;
+                drop(room.split(reserve.saturating_sub(frame.capacity())));
+                if let Some(id) = id {
+                    self.held.lock().unwrap().insert(id, false);
+                }
+                if self.large.send((id, frame, room, gate)).is_err() {
+                    if let Some(id) = id {
+                        self.held.lock().unwrap().remove(&id);
+                    }
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+            }
         }
+        Ok(())
     }
 
     /// Let call `id` go: out of the queue while it waits there, else by
@@ -583,33 +853,47 @@ impl Out {
         self.tell(&json!({"id": id, "cancel": true}));
     }
 
-    /// Send `value` now, whatever its size: what this end says of itself,
-    /// as its hello, which never waits behind the calls.
+    /// A fixed-size control message goes ahead of queued payloads.
     fn tell(&self, value: &Value) {
-        let mut text = value.to_string();
-        text.push('\n');
-        let _ = self.small.send((text, None));
+        let _ = self.small.send((codec::encode_control(value), None, None));
+    }
+
+    /// Send a frame of a live stream, such as a mic's audio, ahead of
+    /// payloads as a small frame goes, unless the stream already has `most`
+    /// bytes queued and not yet written: then it is dropped, as live audio
+    /// that falls behind is, and `false` said.
+    fn stream(&self, msg: Message, queued: &Queued, most: usize) -> std::io::Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frame = codec::encode_inline(msg)?;
+        let bytes = frame.wire_len();
+        if queued.load(Relaxed) + bytes > most {
+            return Ok(false);
+        }
+        queued.fetch_add(bytes, Relaxed);
+        (self.small)
+            .send((frame, None, Some(queued.clone())))
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        Ok(true)
+    }
+
+    /// Tell the other end what this machine lends, and, as it comes back,
+    /// how long it was away and the last its dials said ([`redial`]). The
+    /// hello is kept for comparison without copying its schemas.
+    async fn tell_lends(&self, lends: Value, away: Option<&Value>) -> Result<Arc<Value>, String> {
+        let mut hello = json!({"hello": {"protocol": PROTOCOL}});
+        hello["hello"]["lends"] = lends;
+        if let Some(away) = away {
+            hello["hello"]["away"] = away.clone();
+        }
+        let hello = Arc::new(hello);
+        self.queue(None, Payload::Shared(hello.clone()), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(hello)
     }
 }
 
-/// How many bytes `value` is written as, counted without writing it.
-fn written_length(value: &Value) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    let _ = serde_json::to_writer(&mut count, value);
-    count.0
-}
-
-/// Write the lines given, the small ones first, until the writer fails.
+/// Write the frames given, the small ones first, until the writer fails.
 async fn write_out<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut smalls: mpsc::UnboundedReceiver<Short>,
@@ -617,16 +901,16 @@ async fn write_out<W: AsyncWrite + Unpin>(
     held: Held,
 ) {
     loop {
-        // The room a long line holds is given back once it is written.
-        let (text, _room, written) = tokio::select! {
+        // The room a long frame holds is given back once it is written.
+        let (frame, _room, written, queued) = tokio::select! {
             biased;
-            Some((text, written)) = smalls.recv() => (text, None, written),
-            Some((call, text, room, written)) = larges.recv() => {
+            Some((frame, written, queued)) = smalls.recv() => (frame, None, written, queued),
+            Some((call, frame, room, written)) = larges.recv() => {
                 let let_go = call.is_some_and(|id| held.lock().unwrap().remove(&id) == Some(true));
                 if let_go {
                     continue;
                 }
-                (text, Some(room), written)
+                (frame, Some(room), written, None)
             }
             else => return,
         };
@@ -642,8 +926,12 @@ async fn write_out<W: AsyncWrite + Unpin>(
             }
             None => None,
         };
-        if writer.write_all(text.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        let bytes = frame.wire_len();
+        if write_frame(&mut writer, &frame).await.is_err() {
             return;
+        }
+        if let Some(queued) = queued {
+            queued.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(written) = gate {
             let _ = written.send(());
@@ -651,11 +939,60 @@ async fn write_out<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> std::io::Result<()> {
-    let mut text = value.to_string();
-    text.push('\n');
-    writer.write_all(text.as_bytes()).await?;
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &EncodedFrame,
+) -> std::io::Result<()> {
+    writer.write_all(&frame.head).await?;
+    if !frame.body.is_empty() {
+        writer.write_all(&frame.body).await?;
+    }
     writer.flush().await
+}
+
+async fn send<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: impl Into<Message>,
+) -> std::io::Result<()> {
+    let (frame, _slot) = socket_frame(Payload::Owned(msg.into()), None).await?;
+    write_frame(writer, &frame).await
+}
+
+pub(crate) async fn output_slot() -> BulkSlot {
+    static OUTGOING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+    OUTGOING.acquire_many(LINE_BYTES as u32).await.unwrap()
+}
+
+async fn socket_frame(
+    payload: Payload,
+    slot: Option<BulkSlot>,
+) -> std::io::Result<(EncodedFrame, Option<BulkSlot>)> {
+    match Frame::prepare(payload)? {
+        Frame::Small(frame) => Ok((frame, None)),
+        Frame::ReadyLarge(frame) => {
+            let mut slot = match slot {
+                Some(slot) => slot,
+                None => output_slot().await,
+            };
+            let release = slot.num_permits().saturating_sub(frame.capacity());
+            drop(slot.split(release));
+            Ok((frame, Some(slot)))
+        }
+        Frame::Large {
+            payload,
+            initial,
+            reserve,
+        } => {
+            let slot = match slot {
+                Some(slot) => slot,
+                None => output_slot().await,
+            };
+            let (frame, mut slot) = codec::large(payload, initial, reserve, slot).await?;
+            let release = slot.num_permits().saturating_sub(frame.capacity());
+            drop(slot.split(release));
+            Ok((frame, Some(slot)))
+        }
+    }
 }
 
 /// 32 hex digits no one can guess.
@@ -702,10 +1039,18 @@ fn id_in(file: &Path) -> Option<String> {
 }
 
 /// A call's end as the link carries it.
-fn done(answer: Result<Value, Failed>) -> Value {
+fn done(answer: Result<Message, Failed>) -> Message {
+    let mut reply = json!({});
     match answer {
-        Ok(output) => json!({"output": output}),
-        Err((code, detail)) => json!({"error": {"code": code, "detail": detail}}),
+        Ok(Message { value, bin }) => {
+            reply["done"]["output"] = value;
+            Message::with_bin(reply, bin)
+        }
+        Err((code, detail)) => {
+            reply["done"]["error"] = json!({"code": code});
+            reply["done"]["error"]["detail"] = Value::String(detail);
+            Message::json(reply)
+        }
     }
 }
 
@@ -720,9 +1065,9 @@ fn busy(machine: &str, most: u64) -> Failed {
 }
 
 /// A call's end as the link carried it.
-fn ended(done: &Value) -> Result<Value, Failed> {
-    match done.get("error") {
-        None => Ok(done["output"].clone()),
+fn ended(done: &mut Value) -> Result<Value, Failed> {
+    match done.get_mut("error") {
+        None => Ok(done.get_mut("output").map(Value::take).unwrap_or_default()),
         Some(error) => {
             let said = error["code"].as_str().unwrap_or_default();
             let code = CODES
@@ -732,7 +1077,10 @@ fn ended(done: &Value) -> Result<Value, Failed> {
                 .unwrap_or("link_refused");
             Err((
                 code,
-                error["detail"].as_str().unwrap_or_default().to_owned(),
+                match error.get_mut("detail").map(Value::take) {
+                    Some(Value::String(detail)) => detail,
+                    _ => String::new(),
+                },
             ))
         }
     }
@@ -746,8 +1094,23 @@ pub async fn call(
     payload: Value,
     steps: Option<&Steps>,
 ) -> Result<Value, Failed> {
+    Ok(
+        call_admitted(machine, tool, Message::json(payload), steps, None)
+            .await?
+            .0
+            .value,
+    )
+}
+
+pub(crate) async fn call_admitted(
+    machine: &str,
+    tool: &str,
+    payload: Message,
+    steps: Option<&Steps>,
+    slot: Option<BulkSlot>,
+) -> Result<Received, Failed> {
     let dir = here().ok_or(("no_machine", "HOME is not set".to_owned()))?;
-    call_in(&dir, machine, tool, payload, steps).await
+    call_in(&dir, machine, tool, payload, steps, slot).await
 }
 
 /// `call`, with the machines linked here kept in `dir`.
@@ -755,9 +1118,106 @@ async fn call_in(
     dir: &Path,
     machine: &str,
     tool: &str,
-    payload: Value,
+    payload: Message,
     steps: Option<&Steps>,
-) -> Result<Value, Failed> {
+    slot: Option<BulkSlot>,
+) -> Result<Received, Failed> {
+    let (mut read, mut write) = connect(dir, machine, tool, payload, slot).await?;
+    let gone = |_| not_connected(machine);
+    // Queued at once while the machine is there, however long the call
+    // then takes to carry, and behind whatever else is on its way.
+    let first = tokio::time::timeout(ACK, receive(&mut read, LINE_BYTES, None)).await;
+    let mut next = Some(first.map_err(|_| not_connected(machine))?.map_err(gone)?);
+    // How far the call went: one never sent down the link never ran there,
+    // so a link gone before then is a machine not connected; after, the
+    // call may have run.
+    let mut sent = false;
+    let mut taken = false;
+    loop {
+        let said = match next.take() {
+            Some(said) => Ok(said),
+            None => receive(&mut read, LINE_BYTES, None).await,
+        };
+        let Ok(Some((mut said, slot))) = said else {
+            return Err(match (sent, taken) {
+                (false, _) => not_connected(machine),
+                (true, false) => unknown(
+                    machine,
+                    "may have been sent the call, and its link closed before it took it",
+                ),
+                (true, true) => unknown(
+                    machine,
+                    "took the call, then its link closed before the call ended",
+                ),
+            });
+        };
+        sent |= said.value.get("sent").is_some();
+        if said.value.get("ack").is_some() {
+            (sent, taken) = (true, true);
+        }
+        if said.value.get("done").is_some() {
+            return Ok((
+                Message::with_bin(ended(&mut said.value["done"])?, said.bin),
+                slot,
+            ));
+        }
+        drop(slot); // An approval can wait indefinitely.
+        if let Some(asked) = said.value.get_mut("ask") {
+            let verdict = match steps {
+                Some(steps) => {
+                    let parameters = asked
+                        .get_mut("parameters")
+                        .filter(|p| p.is_object())
+                        .map(|p| Arc::new(p.take()));
+                    let arguments = asked
+                        .get_mut("arguments")
+                        .map(Value::take)
+                        .unwrap_or_default();
+                    let tool = asked["tool"].as_str().unwrap_or_default();
+                    let called = asked["called"].as_str().unwrap_or(tool);
+                    let facts = crate::exec::Facts::of(asked);
+                    let asks = asked["record"] != true;
+                    (steps.ask_checked(tool, called, arguments, parameters, facts, asks)).await
+                }
+                None => Err(format!("{tool} asks no approval")),
+            };
+            let mut answer = json!({});
+            answer["seq"] = said
+                .value
+                .get_mut("seq")
+                .map(Value::take)
+                .unwrap_or_default();
+            match verdict {
+                Ok(step) => answer["verdict"]["allowed"] = Value::String(step),
+                Err(why) => answer["verdict"]["refused"] = Value::String(why),
+            }
+            // A link gone meanwhile ends the next read, which says how.
+            let _ = send(&mut write, answer).await;
+        }
+        if let (Some(ran), Some(steps)) = (said.value.get("ran"), steps)
+            && let Some(step) = ran["step"].as_str()
+        {
+            steps.ran(step.to_owned(), ran["failed"] == true).await;
+        }
+    }
+}
+
+/// A connection to the session serving `machine`, proved, with the call
+/// of `tool` with `payload` written down it: what comes back is read from
+/// the first half, and what else goes with the call written to the second.
+async fn connect(
+    dir: &Path,
+    machine: &str,
+    tool: &str,
+    payload: Message,
+    slot: Option<BulkSlot>,
+) -> Result<
+    (
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::unix::OwnedWriteHalf,
+    ),
+    Failed,
+> {
     if !agent_client::config::named(machine) || !dir.join(format!("{machine}.json")).exists() {
         let linked: Vec<String> = machines_in(dir).into_iter().map(|m| m.name).collect();
         return Err((
@@ -771,6 +1231,13 @@ async fn call_in(
             },
         ));
     }
+    // Do not start the local proof/read deadlines while waiting for a worker
+    // or an output slot. Once connected, this caller has its full frame.
+    let mut called = json!({"call": {"tool": tool}});
+    called["call"]["payload"] = payload.value;
+    let frame = socket_frame(Payload::Owned(Message::with_bin(called, payload.bin)), slot)
+        .await
+        .map_err(|e| ("link_refused", e.to_string()))?;
     let socket = dir.join(format!("{machine}.sock"));
     let stream =
         (tokio::net::UnixStream::connect(&socket).await).map_err(|_| not_connected(machine))?;
@@ -794,73 +1261,15 @@ async fn call_in(
         .create_new(true)
         .open(proofs.join(&challenge))
         .map_err(|e| ("link_refused", format!("{}: {e}", proofs.display())))?;
-    send(&mut write, &json!({"proof": challenge}))
-        .await
-        .map_err(gone)?;
-    let called = json!({"call": {"tool": tool, "payload": payload}});
-    send(&mut write, &called).await.map_err(gone)?;
-    // Queued at once while the machine is there, however long the call
-    // then takes to carry, and behind whatever else is on its way.
-    let first = tokio::time::timeout(ACK, line(&mut read, LINE_BYTES, None)).await;
-    let mut next = Some(first.map_err(|_| not_connected(machine))?.map_err(gone)?);
-    // How far the call went: one never sent down the link never ran there,
-    // so a link gone before then is a machine not connected; after, the
-    // call may have run.
-    let mut sent = false;
-    let mut taken = false;
-    loop {
-        let said = match next.take() {
-            Some(said) => Ok(said),
-            None => line(&mut read, LINE_BYTES, None).await,
-        };
-        let Ok(Some(said)) = said else {
-            return Err(match (sent, taken) {
-                (false, _) => not_connected(machine),
-                (true, false) => unknown(
-                    machine,
-                    "may have been sent the call, and its link closed before it took it",
-                ),
-                (true, true) => unknown(
-                    machine,
-                    "took the call, then its link closed before the call ended",
-                ),
-            });
-        };
-        sent |= said.get("sent").is_some();
-        if said.get("ack").is_some() {
-            (sent, taken) = (true, true);
-        }
-        if said.get("done").is_some() {
-            return ended(&said["done"]);
-        }
-        if let Some(asked) = said.get("ask") {
-            let verdict = match steps {
-                Some(steps) => {
-                    let tool = asked["tool"].as_str().unwrap_or_default();
-                    let called = asked["called"].as_str().unwrap_or(tool);
-                    let facts = crate::exec::Facts::of(asked);
-                    let asks = asked["record"] != true;
-                    let parameters = (asked.get("parameters").filter(|p| p.is_object()))
-                        .map(|p| std::sync::Arc::new(p.clone()));
-                    let arguments = asked["arguments"].clone();
-                    (steps.ask_checked(tool, called, arguments, parameters, facts, asks)).await
-                }
-                None => Err(format!("{tool} asks no approval")),
-            };
-            let verdict = match verdict {
-                Ok(step) => json!({"allowed": step}),
-                Err(why) => json!({"refused": why}),
-            };
-            // A link gone meanwhile ends the next read, which says how.
-            let answer = json!({"verdict": verdict, "seq": said["seq"]});
-            let _ = send(&mut write, &answer).await;
-        }
-        if let (Some(ran), Some(steps)) = (said.get("ran"), steps)
-            && let Some(step) = ran["step"].as_str()
-        {
-            steps.ran(step.to_owned(), ran["failed"] == true).await;
-        }
-    }
+    write_frame(
+        &mut write,
+        &codec::encode_control(&json!({"proof": challenge})),
+    )
+    .await
+    .map_err(gone)?;
+    write_frame(&mut write, &frame.0).await.map_err(gone)?;
+    drop(frame);
+    Ok((read, write))
 }
 
 /// Open `target`, a web address or a file here, on a machine linked here
@@ -874,7 +1283,7 @@ pub fn open(target: &str) -> Result<String, String> {
         return Err("no machine linked here is connected".into());
     }
     let payload = match target.starts_with("https://") || target.starts_with("http://") {
-        true => json!({"url": target}),
+        true => Message::json(json!({"url": target})),
         false => {
             let path = Path::new(target.strip_prefix("file://").unwrap_or(target));
             let name = path
@@ -894,9 +1303,7 @@ pub fn open(target: &str) -> Result<String, String> {
             if bytes.len() > OPEN_BYTES {
                 return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
             }
-            use base64::Engine;
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            json!({"file": {"name": name, "data": data}})
+            Message::with_bin(json!({"file": {"name": name}}), bytes)
         }
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -912,10 +1319,17 @@ pub fn open(target: &str) -> Result<String, String> {
             }
         };
         let mut why = String::new();
-        for machine in connected {
+        let total = connected.len();
+        let mut payload = Some(payload);
+        for (idx, machine) in connected.into_iter().enumerate() {
             // Which it is going to, for a window that stops waiting.
             let _ = tx.send(Ok(Err(machine.name.clone())));
-            match runtime.block_on(call(&machine.name, "open", payload.clone(), None)) {
+            let msg = if idx + 1 == total {
+                payload.take().unwrap()
+            } else {
+                payload.as_ref().unwrap().clone()
+            };
+            match runtime.block_on(call_admitted(&machine.name, "open", msg, None, None)) {
                 Ok(_) => {
                     let _ = tx.send(Ok(Ok(machine.name)));
                     return;
@@ -958,7 +1372,7 @@ fn viewed(name: &str) -> bool {
 // ---- `sonny link serve`: the end on the machine that borrows ----
 
 /// The calls in flight down the link, by number, each to its connection.
-type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Value>>>>;
+type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Received>>>>;
 
 /// How the lender stands: unknown until it says hello, then its protocol
 /// matched or why not.
@@ -991,7 +1405,7 @@ async fn serve(machine: String) -> Result<(), String> {
     let waiting: Waiting = Arc::default();
     let ready: Ready = Arc::default();
     let next = Arc::new(AtomicU64::new(1));
-    // When the lender last sent a byte: a ping a `PING`, or a line long
+    // When the lender last sent a byte: a ping a `PING`, or a frame long
     // in coming.
     let heard = Arc::new(AtomicU64::new(now_ms()));
     let mut stdin = lines(
@@ -999,17 +1413,21 @@ async fn serve(machine: String) -> Result<(), String> {
         LINE_BYTES,
         Some(heard.clone()),
     );
-    let mut told = Instant::now() - PING;
+    let mut told: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
-    loop {
+    let why = loop {
         tokio::select! {
             said = stdin.recv() => {
-                let Some(Ok(said)) = said else { break };
-                if told.elapsed() >= Duration::from_secs(10) {
-                    told = Instant::now();
+                let (mut said, slot) = match said {
+                    Some(Ok(said)) => said,
+                    Some(Err(e)) => break format!("its SSH session ended: {e}"),
+                    None => break "its SSH session ended".to_owned(),
+                };
+                if crate::scheduler::due(told, Duration::from_secs(10)) {
+                    told = Some(Instant::now());
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
                 }
-                if let Some(hello) = said.get("hello") {
+                if let Some(hello) = said.value.get_mut("hello") {
                     let matched = match hello["protocol"].as_u64() {
                         Some(PROTOCOL) => Ok(()),
                         other => Err(format!(
@@ -1024,28 +1442,35 @@ async fn serve(machine: String) -> Result<(), String> {
                         // Where its SSH session comes from, for a window
                         // reached over SSH from the same place to know it
                         // is the machine the person is at.
-                        let mut lent = hello["lends"].clone();
-                        if let (Some(lent), Some(from)) = (lent.as_object_mut(), ssh_client()) {
-                            lent.insert("from".into(), Value::String(from));
-                        }
-                        let lent = lent.to_string();
-                        let file = dir.join(format!("{machine}.json"));
-                        if std::fs::read_to_string(&file).ok().as_deref() != Some(lent.as_str()) {
-                            let _ = replace(&file, &lent);
-                        }
-                        if let Some(id) = hello["lends"]["id"].as_str() {
-                            renamed(&dir, &machine, id);
-                        }
+                        let mut lent = hello.get_mut("lends").map(Value::take).unwrap_or_default();
+                        let away = hello.get_mut("away").map(Value::take);
+                        let (dir, machine) = (dir.clone(), machine.clone());
+                        codec::work(move || {
+                            let _slot = slot;
+                            if let Some(mut away) = away {
+                                away["back"] = now_ms().into();
+                                let _ = replace(&dir.join(format!("{machine}.away")), &away.to_string());
+                            }
+                            if let (Some(lent), Some(from)) = (lent.as_object_mut(), ssh_client()) {
+                                lent.insert("from".into(), Value::String(from));
+                            }
+                            let file = dir.join(format!("{machine}.json"));
+                            let text = lent.to_string();
+                            if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+                                let _ = replace(&file, &text);
+                            }
+                            if let Some(id) = lent["id"].as_str() { renamed(&dir, &machine, id); }
+                            Ok(())
+                        }).await.map_err(|e| e.to_string())?;
                     }
                     *ready.lock().unwrap() = Some(matched);
                     continue;
                 }
-                let Some(id) = said["id"].as_u64() else { continue };
+                let Some(id) = said.value["id"].as_u64() else { continue };
                 let to = waiting.lock().unwrap().get(&id).cloned();
                 if let Some(to) = to {
-                    let mut said = said;
-                    said.as_object_mut().map(|said| said.remove("id"));
-                    let _ = to.send(said);
+                    said.value.as_object_mut().map(|meta| meta.remove("id"));
+                    let _ = to.send((said, slot));
                 }
             }
             accepted = listener.accept() => {
@@ -1065,19 +1490,24 @@ async fn serve(machine: String) -> Result<(), String> {
                 // socket in this one's place; or another Sonny installed
                 // here since, however (`brew upgrade` by hand too), which
                 // the machine dials again onto, saying the build it runs.
-                let replaced = std::fs::metadata(&path).map(|m| m.ino()).ok() != ours;
                 let quiet = now_ms().saturating_sub(heard.load(Ordering::Relaxed));
-                if quiet >= SILENT.as_millis() as u64
-                    || replaced
-                    || crate::update::installed_since().is_some()
-                {
-                    break;
+                if quiet >= SILENT.as_millis() as u64 {
+                    break quiet_why();
+                }
+                if std::fs::metadata(&path).map(|m| m.ino()).ok() != ours {
+                    break "a new session of it took this one's place".to_owned();
+                }
+                if crate::update::installed_since().is_some() {
+                    break "Sonny was upgraded here".to_owned();
                 }
             }
         }
-    }
-    // When it was last heard, which a session ended by its silence is not.
-    let last = heard.load(Ordering::Relaxed);
+    };
+    // When it was last heard, which a session ended by its silence is not,
+    // and why it ended, said first, so it is there once it is not connected.
+    let last = heard.load(Ordering::Relaxed).min(now_ms());
+    let ended = json!({"at": now_ms(), "heard": last, "why": why});
+    let _ = replace(&dir.join(format!("{machine}.ended")), &ended.to_string());
     let _ = replace(&dir.join(format!("{machine}.seen")), &last.to_string());
     if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
         let _ = std::fs::remove_file(&path);
@@ -1094,7 +1524,7 @@ fn renamed(dir: &Path, machine: &str, id: &str) {
             continue;
         }
         // Its session sees its socket gone and ends.
-        for suffix in ["json", "seen", "sock"] {
+        for suffix in ["json", "seen", "sock", "ended", "away"] {
             let _ = std::fs::remove_file(dir.join(format!("{}.{suffix}", other.name)));
         }
     }
@@ -1128,66 +1558,100 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let challenge = nonce();
-    send(&mut write, &json!({"challenge": challenge})).await?;
+    write_frame(
+        &mut write,
+        &codec::encode_control(&json!({"challenge": challenge})),
+    )
+    .await?;
     let proof = tokio::time::timeout(ACK, line(&mut read, 1024, None)).await;
     let proved = matches!(&proof, Ok(Ok(Some(said))) if said["proof"] == challenge.as_str())
         && proved(&dir.join(".proof").join(&challenge));
     if !proved {
         return Ok(());
     }
-    let Some(called) = tokio::time::timeout(ACK, line(&mut read, LINE_BYTES, None))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-    else {
-        return Ok(());
-    };
     let standing = ready.lock().unwrap().clone();
-    if let Some(Err(why)) = standing {
-        return send(
-            &mut write,
-            &json!({"done": done(Err(("link_refused", why)))}),
-        )
-        .await;
-    }
-    // Not there: nothing heard from it in longer than it goes between
-    // pings, and a little.
     let quiet = now_ms().saturating_sub(heard.load(Ordering::Relaxed));
-    if quiet > (PING + ACK).as_millis() as u64 {
-        let gone = done(Err(not_connected(machine)));
-        return send(&mut write, &json!({"done": gone})).await;
-    }
     let id = next.fetch_add(1, Ordering::SeqCst);
-    let mut read = lines(read, LINE_BYTES, None);
     let (to, mut from) = mpsc::unbounded_channel();
-    // No more waiting at once than the machine takes.
     let most = calls.load(Ordering::Relaxed);
-    let full = {
+    let refused = {
         let mut waiting = waiting.lock().unwrap();
-        let full = waiting.len() as u64 >= most;
-        if !full {
+        if let Some(Err(why)) = standing {
+            Some(("link_refused", why))
+        } else if quiet > (PING + ACK).as_millis() as u64 {
+            Some(not_connected(machine))
+        } else if waiting.len() as u64 >= most {
+            Some(busy(machine, most))
+        } else {
             waiting.insert(id, to);
+            None
         }
-        full
     };
-    if full {
-        let refused = done(Err(busy(machine, most)));
-        return send(&mut write, &json!({"done": refused})).await;
+    if let Some(why) = refused {
+        send(&mut write, done(Err(why))).await?;
+        // A caller writes its request before reading the refusal. Drain it
+        // without allocating a payload or cutting the socket out from under it.
+        let drain = async {
+            let mut header = [0u8; codec::HEADER_BYTES];
+            tokio::io::AsyncReadExt::read_exact(&mut read, &mut header).await?;
+            let mut left = (u32::from_be_bytes([header[1], header[2], header[3], header[4]])
+                as usize)
+                .min(LINE_BYTES);
+            while left > 0 {
+                let buf = read.fill_buf().await?;
+                if buf.is_empty() {
+                    break;
+                }
+                let n = left.min(buf.len());
+                read.consume(n);
+                left -= n;
+            }
+            std::io::Result::Ok(())
+        };
+        let _ = tokio::time::timeout(ACK, drain).await;
+        return Ok(());
     }
-    // Queued at once, though a long call may wait for room on a slow link,
-    // its caller watched the while: one gone takes it back before it goes.
-    let mut queued = send(&mut write, &json!({"queued": true})).await.is_ok();
+    // Acknowledge local admission before waiting for input capacity. Only
+    // time waiting for the caller's bytes counts against its read deadline.
+    let bytes = async {
+        write_frame(&mut write, &codec::encode_control(&json!({"queued": true}))).await?;
+        read_frame(&mut read, LINE_BYTES, None, &LOCAL_CALLS, Some(ACK)).await
+    }
+    .await;
+    let bytes = match bytes {
+        Ok(Some(bytes)) => bytes,
+        other => {
+            waiting.lock().unwrap().remove(&id);
+            return other.map(|_| ());
+        }
+    };
+    let mut read = lines(read, LINE_BYTES, None);
+    let mut queued = true;
     let mut early = Vec::new();
     let mut gated = None;
-    if queued {
-        let call = json!({"id": id, "call": called["call"]});
-        let sending = out.call(id, &call);
+    {
+        let sending = async {
+            let (mut called, slot) = bytes.decode(None).await?;
+            let mut call = json!({"id": id});
+            call["call"] = called
+                .value
+                .get_mut("call")
+                .map(Value::take)
+                .unwrap_or_default();
+            called.value = call;
+            out.call_payload(id, Payload::Owned(called), slot).await
+        };
         tokio::pin!(sending);
         loop {
             tokio::select! {
                 gate = &mut sending => {
-                    gated = Some(gate);
+                    match gate {
+                        Ok(gate) => gated = Some(gate),
+                        Err(e) => {
+                            waiting.lock().unwrap().remove(&id);
+                            return send(&mut write, done(Err(("link_refused", e.to_string())))).await;
+                        }
+                    }
                     break;
                 }
                 said = read.recv() => match said {
@@ -1204,9 +1668,13 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         waiting.lock().unwrap().remove(&id);
         return Ok(());
     }
-    for mut said in early {
-        said["id"] = json!(id);
-        out.send(&said).await;
+    for (mut said, slot) in early {
+        said.value["id"] = json!(id);
+        if out.queue(None, Payload::Owned(said), slot).await.is_err() {
+            waiting.lock().unwrap().remove(&id);
+            out.cancel(id);
+            return Ok(());
+        }
     }
     // From here the call is the link's: whatever ends this connection,
     // its entry goes and, unless it finished, the other end hears to stop.
@@ -1226,9 +1694,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         let quiet_by = match (sent, taken) {
             (Some(at), false) => {
                 let last = at.max(heard.load(Ordering::Relaxed));
-                Some(Duration::from_millis(
-                    (last + ACK.as_millis() as u64).saturating_sub(now_ms()),
-                ))
+                Some(ACK.saturating_sub(Duration::from_millis(now_ms().saturating_sub(last))))
             }
             _ => None,
         };
@@ -1236,7 +1702,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             asked = async { ready.as_mut().unwrap().await }, if ready.is_some() => {
                 ready = None;
                 if let Ok(go) = asked {
-                    let told = send(&mut write, &json!({"sent": true})).await.is_ok();
+                    let told = write_frame(&mut write, &codec::encode_control(&json!({"sent": true}))).await.is_ok();
                     let _ = go.send(told);
                     if !told {
                         break false;
@@ -1251,20 +1717,24 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             }
             () = tokio::time::sleep(quiet_by.unwrap_or_default()), if quiet_by.is_some() => {
                 let last = sent.unwrap_or_default().max(heard.load(Ordering::Relaxed));
-                if now_ms() >= last + ACK.as_millis() as u64 {
+                if now_ms().saturating_sub(last) >= ACK.as_millis() as u64 {
                     let lost = done(Err(unknown(machine, "was sent the call and went quiet before taking it")));
-                    let _ = send(&mut write, &json!({"done": lost})).await;
+                    let _ = send(&mut write, lost).await;
                     break false;
                 }
             }
             said = from.recv() => {
-                let Some(said) = said else { break false };
-                let finished = said.get("done").is_some();
-                if said.get("ack").is_some() || finished {
+                let Some((said, slot)) = said else { break false };
+                let finished = said.value.get("done").is_some();
+                if said.value.get("ack").is_some() || finished {
                     taken = true;
                     sent.get_or_insert_with(now_ms);
                 }
-                if send(&mut write, &said).await.is_err() {
+                // Move the input reservation through encoding. A stalled local
+                // reader holds only its wire bytes, leaving room for replies
+                // and approvals going to other callers.
+                let Ok((frame, _room)) = socket_frame(Payload::Owned(said), slot).await else { break false };
+                if write_frame(&mut write, &frame).await.is_err() {
                     break false;
                 }
                 if finished {
@@ -1273,9 +1743,9 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             }
             said = read.recv() => {
                 match said {
-                    Some(Ok(mut said)) => {
-                        said["id"] = json!(id);
-                        out.send(&said).await;
+                    Some(Ok((mut said, slot))) => {
+                        said.value["id"] = json!(id);
+                        if out.queue(None, Payload::Owned(said), slot).await.is_err() { break false; }
                     }
                     _ => break false,
                 }
@@ -1329,18 +1799,22 @@ impl Asker {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
         self.verdicts.lock().unwrap().insert((self.id, seq), tx);
-        let mut step = json!({"tool": tool, "called": called, "arguments": arguments,
-            "record": !asks});
+        let mut step = json!({"tool": tool, "called": called, "record": !asks});
+        step["arguments"] = arguments;
         if let Some(parameters) = parameters.filter(|_| asks) {
-            step["parameters"] = Value::clone(&parameters);
+            step["parameters"] = Arc::unwrap_or_clone(parameters);
         }
         facts.into(&mut step);
-        let asked = json!({"id": self.id, "seq": seq, "ask": step});
-        self.out.send(&asked).await;
-        let verdict = rx.await;
+        let mut asked = json!({"id": self.id, "seq": seq});
+        asked["ask"] = step;
+        let verdict = match self.out.send(asked).await {
+            Ok(()) => rx
+                .await
+                .map_err(|_| format!("{called} could not be approved: the link closed")),
+            Err(e) => Err(e.to_string()),
+        };
         self.verdicts.lock().unwrap().remove(&(self.id, seq));
-        let verdict =
-            verdict.map_err(|_| format!("{called} could not be approved: the link closed"))?;
+        let verdict = verdict?;
         match (verdict.get("refused"), verdict["allowed"].as_str()) {
             (Some(why), _) => Err(why.as_str().unwrap_or("denied").to_owned()),
             (None, Some(step)) => Ok(step.to_owned()),
@@ -1349,8 +1823,8 @@ impl Asker {
     }
 
     pub async fn ran(&self, step: String, failed: bool) {
-        (self.out)
-            .send(&json!({"id": self.id, "ran": {"step": step, "failed": failed}}))
+        let _ = (self.out)
+            .send(json!({"id": self.id, "ran": {"step": step, "failed": failed}}))
             .await;
     }
 }
@@ -1404,10 +1878,15 @@ async fn redial(key: String, link: agent_client::config::Link, hub: crate::mcp::
         }
     };
     let mut wait = BACKOFF;
+    // Since when this machine has been away from the host and the last its
+    // dials said, told to the host as it comes back.
+    let mut away: Option<Value> = None;
     loop {
         let started = Instant::now();
-        let ended = dial(&key, &link, &hub).await;
-        stood(&key, &link, false, ended.err(), None);
+        let ended = dial(&key, &link, &hub, &mut away).await;
+        let gone = away.get_or_insert_with(|| json!({"since": now_ms()}));
+        gone["error"] = ended.err().into();
+        stood(&key, &link, Some(gone), None);
         if started.elapsed() >= HEALTHY {
             wait = BACKOFF;
         }
@@ -1416,13 +1895,13 @@ async fn redial(key: String, link: agent_client::config::Link, hub: crate::mcp::
     }
 }
 
-/// Say how `key` stands, for `sonny link`: with the build the host last
-/// said it runs, `there`, or the one said before.
+/// Say how `key` stands, for `sonny link`: connected, or `away` since
+/// when and why; with the build the host last said it runs, `there`, or
+/// the one said before.
 fn stood(
     key: &str,
     link: &agent_client::config::Link,
-    connected: bool,
-    error: Option<String>,
+    away: Option<&Value>,
     there: Option<&Value>,
 ) {
     let Some(dir) = mine() else {
@@ -1437,8 +1916,9 @@ fn stood(
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .map_or(Value::Null, |said| said["there"].clone())
     });
-    let said = json!({"host": link.host, "machine": machine_of(link), "connected": connected,
-        "at": now_ms(), "error": error, "there": there});
+    let said = json!({"host": link.host, "machine": machine_of(link), "connected": away.is_none(),
+        "at": now_ms(), "error": away.map(|away| &away["error"]),
+        "since": away.map(|away| &away["since"]), "there": there});
     let _ = replace(&file, &said.to_string());
 }
 
@@ -1511,13 +1991,14 @@ fn behind(here: &Value, there: &Value) -> Behind {
 }
 
 /// How long a pair of builds that are still apart after an upgrade waits
-/// to be tried again: a release the host has but Homebrew does not yet.
-const AGAIN: Duration = Duration::from_secs(60 * 60);
+/// to be tried again: a release the host has but Homebrew does not yet,
+/// which it has minutes later.
+const AGAIN: Duration = Duration::from_secs(5 * 60);
 
 /// Whether to upgrade for the builds `here` and `there` now, after what
 /// was `tried` last: always for another pair; for the same pair, never
 /// once it failed, as T3 Code never installs again on its own a version
-/// that did not apply, else an hour after the last try.
+/// that did not apply, else [`AGAIN`] after the last try.
 fn due(tried: &Value, here: &Value, there: &Value, now: u64) -> bool {
     if tried["here"] != *here || tried["there"] != *there {
         return true;
@@ -1609,13 +2090,14 @@ async fn upgrading(
     if matches!(which, Behind::There | Behind::Both) {
         let _ = writeln!(out, "{}: sonny upgrade", link.host);
         let sonny = link.command.as_deref().unwrap_or("sonny");
-        let status = (ssh(link).arg(format!("{} upgrade", quoted(sonny))))
-            .stdin(std::process::Stdio::null())
-            .stdout(pipe(&out)?)
-            .stderr(pipe(&out)?)
-            .status()
-            .await
-            .map_err(|e| format!("ssh could not start: {e}"))?;
+        let status = agent_client::process::status_tokio(
+            (ssh(link).arg(format!("{} upgrade", quoted(sonny))))
+                .stdin(std::process::Stdio::null())
+                .stdout(pipe(&out)?)
+                .stderr(pipe(&out)?),
+        )
+        .await
+        .map_err(|e| format!("ssh could not start: {e}"))?;
         if !status.success() {
             return Err(last_line(log).unwrap_or_else(|| format!("exited with {status}")));
         }
@@ -1625,17 +2107,18 @@ async fn upgrading(
         let me = (crate::skills::sonny_path())
             .or_else(|| crate::named::me().ok())
             .ok_or("this Sonny's program is not found")?;
-        let status = tokio::process::Command::new(me)
-            .arg("upgrade")
-            .current_dir("/")
-            .env_remove("AGENT_COMPANION")
-            .stdin(std::process::Stdio::null())
-            .stdout(pipe(&out)?)
-            .stderr(pipe(&out)?)
-            .process_group(0)
-            .status()
-            .await
-            .map_err(|e| format!("sonny upgrade could not start: {e}"))?;
+        let status = agent_client::process::status_tokio(
+            tokio::process::Command::new(me)
+                .arg("upgrade")
+                .current_dir("/")
+                .env_remove("AGENT_COMPANION")
+                .stdin(std::process::Stdio::null())
+                .stdout(pipe(&out)?)
+                .stderr(pipe(&out)?)
+                .process_group(0),
+        )
+        .await
+        .map_err(|e| format!("sonny upgrade could not start: {e}"))?;
         if !status.success() {
             return Err(last_line(log).unwrap_or_else(|| format!("exited with {status}")));
         }
@@ -1711,7 +2194,7 @@ fn reconnected_in(dir: &Path, mine: &Value) -> Vec<String> {
 }
 
 /// What the agents over `link` call this machine: its own `machine`, else
-/// this machine's hostname, as `laptop` of `Laptop.local`.
+/// [`this_machine`].
 pub fn machine_of(link: &agent_client::config::Link) -> String {
     match link.machine.is_empty() {
         true => this_machine(),
@@ -1719,17 +2202,45 @@ pub fn machine_of(link: &agent_client::config::Link) -> String {
     }
 }
 
-/// This machine's hostname, made a name: its first word, lowercase.
-fn this_machine() -> String {
+/// This machine's name, made a name: its first word, lowercase, as
+/// `laptop` of `Laptop.local`. On macOS the computer's own local name, as
+/// Sharing settings show it, since its hostname follows the network it is
+/// on; elsewhere its hostname.
+pub fn this_machine() -> String {
+    name_of(&own_name().to_lowercase())
+}
+
+#[cfg(target_os = "macos")]
+fn own_name() -> String {
+    // Asked once: `machine_of` asks as often as a link says how it stands.
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        agent_client::process::output(
+            std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]),
+        )
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(hostname)
+    })
+    .clone()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn own_name() -> String {
+    hostname()
+}
+
+fn hostname() -> String {
     let mut bytes = [0u8; 256];
     // SAFETY: the buffer is as long as said, and gethostname writes within it.
     let read = unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) };
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let host = match read {
+    match read {
         0 => String::from_utf8_lossy(&bytes[..end]).into_owned(),
         _ => String::new(),
-    };
-    name_of(&host.to_lowercase())
+    }
 }
 
 /// The words of a remote command, each quoted for the shell there.
@@ -1765,21 +2276,24 @@ fn ssh(link: &agent_client::config::Link) -> tokio::process::Command {
 }
 
 /// One SSH session to `link`: what comes down it answered, until it ends.
+/// The host is told how long this machine was `away`, which is then over.
 async fn dial(
     key: &str,
     link: &agent_client::config::Link,
     hub: &crate::mcp::Hub,
+    away: &mut Option<Value>,
 ) -> Result<(), String> {
     let sonny = link.command.as_deref().unwrap_or("sonny");
     let remote = format!("{} link serve {}", quoted(sonny), quoted(&machine_of(link)));
-    let mut child = ssh(link)
-        .arg(remote)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("ssh could not start: {e}"))?;
+    let mut child = agent_client::process::spawn_tokio(
+        ssh(link)
+            .arg(remote)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true),
+    )
+    .map_err(|e| format!("ssh could not start: {e}"))?;
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
@@ -1804,6 +2318,9 @@ async fn dial(
     // with it, they are aborted too.
     let mut running = tokio::task::JoinSet::new();
     let mut calls: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
+    // What else comes down with a call that runs while it streams, as the
+    // voice call does, by its number.
+    let mut streams: HashMap<u64, mpsc::UnboundedSender<Message>> = HashMap::new();
     let mut stdout = lines(BufReader::new(stdout), LINE_BYTES, None);
     let mut ping = tokio::time::interval(PING);
     let mut refused = None;
@@ -1812,7 +2329,7 @@ async fn dial(
     // What the host was last told this machine has, told again as it
     // changes: a server added or taken away, agent-browser installed. Read
     // apart from the calls, since a server starting holds what it knows.
-    let mut told: Option<Value> = None;
+    let mut told: Option<Arc<Value>> = None;
     let (fresh, mut freshened) = mpsc::channel::<Value>(1);
     let refresher = {
         let (link, hub) = (link.clone(), hub.clone());
@@ -1828,37 +2345,44 @@ async fn dial(
     };
     // Aborted however the dial ends, dropped included.
     let _refresher = AbortOnDrop(refresher);
+    // What this machine lends, being gathered for the host's hello.
+    let mut gathering: Option<AbortOnDrop<Value>> = None;
     loop {
         tokio::select! {
             said = stdout.recv() => {
-                let Some(Ok(said)) = said else { break };
-                if let Some(hello) = said.get("hello") {
+                let Some(Ok((mut said, slot))) = said else { break };
+                if let Some(hello) = said.value.get("hello") {
                     if hello["protocol"].as_u64() != Some(PROTOCOL) {
                         refused = Some(format!(
                             "{} runs another Sonny (link protocol {}, here {PROTOCOL}): run the same Sonny on both",
                             link.host, hello["protocol"]
                         ));
                     }
-                    let lends = lends(link, hub, most).await;
-                    out.tell(&json!({"hello": {"protocol": PROTOCOL, "lends": lends}}));
-                    told = Some(lends);
-                    stood(key, link, refused.is_none(), refused.clone(), Some(&hello["build"]));
                     // Whatever the protocols: ends apart are what an
                     // upgrade brings together.
                     upgrade_behind(key, link, &hello["build"]);
                     there = Some(hello["build"].clone());
+                    // What this machine lends is gathered beside the
+                    // session, which pings on meanwhile: a server another
+                    // call is starting can hold its listing past the
+                    // host's patience for a machine that says nothing.
+                    let (link, hub) = (link.clone(), hub.clone());
+                    gathering = Some(AbortOnDrop(tokio::spawn(async move { lends(&link, &hub, most).await })));
                     continue;
                 }
-                let Some(id) = said["id"].as_u64() else { continue };
-                if let Some(called) = said.get("call") {
+                let Some(id) = said.value["id"].as_u64() else { continue };
+                if let Some(called) = said.value.get_mut("call") {
                     while running.try_join_next().is_some() {}
                     calls.retain(|_, job| !job.is_finished());
+                    streams.retain(|_, stream| !stream.is_closed());
                     // Those let go count no more, though their tasks may
                     // not have ended yet.
                     if calls.len() >= most {
                         let (out, busy) = (out.clone(), busy(&machine_of(link), most as u64));
                         tokio::spawn(async move {
-                            out.send(&json!({"id": id, "done": done(Err(busy))})).await;
+                            let mut reply = done(Err(busy));
+                            reply.value["id"] = id.into();
+                            let _ = out.send(reply).await;
                         });
                         continue;
                     }
@@ -1868,23 +2392,55 @@ async fn dial(
                         verdicts: verdicts.clone(),
                         seq: AtomicU64::new(0),
                     };
-                    let (called, link, hub, out, key) =
-                        (called.clone(), link.clone(), hub.clone(), out.clone(), key.to_owned());
+                    // Taken, not copied: it may carry a file's whole bytes.
+                    let (called, bin, link, hub, out, key) = (
+                        called.take(),
+                        said.bin,
+                        link.clone(),
+                        hub.clone(),
+                        out.clone(),
+                        key.to_owned(),
+                    );
+                    let stream = (called["tool"] == voice::NAME).then(|| {
+                        let (to, from) = mpsc::unbounded_channel();
+                        streams.insert(id, to);
+                        from
+                    });
                     let job = running.spawn(async move {
                         out.tell(&json!({"id": id, "ack": true}));
-                        let answer = lend(&key, &link, &hub, &called, asker).await;
-                        out.send(&json!({"id": id, "done": done(answer)})).await;
+                        let answer = match stream {
+                            Some(down) => voice::lend(id, &called["payload"], down, &out)
+                                .await
+                                .map(|value| (Message::json(value), None)),
+                            None => lend(&key, &link, &hub, called, bin, asker, slot).await,
+                        };
+                        let (answer, slot) = match answer {
+                            Ok((msg, slot)) => (Ok(msg), slot),
+                            Err(error) => (Err(error), None),
+                        };
+                        let mut reply = done(answer);
+                        reply.value["id"] = id.into();
+                        if let Err(e) = out.queue(None, Payload::Owned(reply), slot).await {
+                            let mut failed = done(Err(("link_refused", e.to_string())));
+                            failed.value["id"] = id.into();
+                            let _ = out.send(failed).await;
+                        }
                     });
                     calls.insert(id, job);
-                } else if said.get("cancel").is_some() {
+                } else if said.value.get("cancel").is_some() {
+                    streams.remove(&id);
                     if let Some(job) = calls.remove(&id) {
                         job.abort();
                     }
-                } else if let Some(verdict) = said.get("verdict")
-                    && let Some(seq) = said["seq"].as_u64()
+                } else if said.value.get("audio").is_some() {
+                    if let Some(stream) = streams.get(&id) {
+                        let _ = stream.send(said);
+                    }
+                } else if let Some(seq) = said.value["seq"].as_u64()
+                    && let Some(verdict) = said.value.get_mut("verdict")
                     && let Some(waiting) = verdicts.lock().unwrap().remove(&(id, seq))
                 {
-                    let _ = waiting.send(verdict.clone());
+                    let _ = waiting.send(verdict.take());
                 }
             }
             _ = ping.tick() => {
@@ -1892,7 +2448,7 @@ async fn dial(
                 // Said again while the session is up, so how the link
                 // stands follows the session whatever wrote it last.
                 if told.is_some() && refused.is_none() {
-                    stood(key, link, true, None, None);
+                    stood(key, link, None, None);
                 }
                 // Looked at again while the session lasts, which it may for
                 // days: a pair still apart is tried again when it is due.
@@ -1900,10 +2456,23 @@ async fn dial(
                     upgrade_behind(key, link, there);
                 }
             }
+            gathered = async { (&mut gathering.as_mut().unwrap().0).await }, if gathering.is_some() => {
+                gathering = None;
+                let Ok(lends) = gathered else { break };
+                let back = away.as_ref().filter(|_| refused.is_none());
+                told = Some(out.tell_lends(lends, back).await?);
+                match &refused {
+                    None => *away = None,
+                    Some(refused) => {
+                        let gone = away.get_or_insert_with(|| json!({"since": now_ms()}));
+                        gone["error"] = refused.clone().into();
+                    }
+                }
+                stood(key, link, away.as_ref(), there.as_ref());
+            }
             Some(lends) = freshened.recv() => {
-                if told.is_some() && refused.is_none() && told.as_ref() != Some(&lends) {
-                    out.tell(&json!({"hello": {"protocol": PROTOCOL, "lends": lends}}));
-                    told = Some(lends);
+                if refused.is_none() && told.as_ref().is_some_and(|hello| hello["hello"]["lends"] != lends) {
+                    told = Some(out.tell_lends(lends, None).await?);
                 }
             }
         }
@@ -1927,8 +2496,8 @@ fn notice(said: &str) -> bool {
 }
 
 /// A task aborted when this is dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
+struct AbortOnDrop<T = ()>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -1956,6 +2525,7 @@ async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: 
     json!({
         "id": this_id(),
         "browser": crate::trusted::here("agent-browser"),
+        "uploads": true,
         "signed_in": !link.browser_profile.is_empty(),
         "signins": match copies_signins(link) {
             true => "copied",
@@ -1965,6 +2535,7 @@ async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: 
         "desktop": crate::desktop::here(),
         "open": true,
         "files": true,
+        "voice": crate::voice::helper().is_some(),
         "servers": servers,
         "build": build(),
         "upgrade": link.upgrade,
@@ -2036,8 +2607,7 @@ async fn lent_tool(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = command
-        .spawn()
+    let mut child = agent_client::process::spawn_tokio(&mut command)
         .map_err(|e| ("tool_refused", e.to_string()))?;
     let mut held = child.stdin.take();
     if let Some(stdin) = &mut held {
@@ -2066,37 +2636,47 @@ async fn lend(
     key: &str,
     link: &agent_client::config::Link,
     hub: &crate::mcp::Hub,
-    called: &Value,
+    mut called: Value,
+    bin: Vec<u8>,
     asker: Asker,
-) -> Result<Value, Failed> {
-    let payload = &called["payload"];
+    slot: Option<BulkSlot>,
+) -> Result<Received, Failed> {
+    let mut payload = called["payload"].take();
     let steps = Steps::over(asker);
     let left = Duration::from_millis(payload["timeout_ms"].as_u64().unwrap_or(600_000));
-    match called["tool"].as_str() {
+    // Browser uploads keep their input slot through staging. An ordinary
+    // tool may wait on its agent's approval, which holds no codec capacity.
+    let slot = slot.filter(|_| called["tool"] == crate::browser::NAME);
+    let answer = match called["tool"].as_str() {
         Some(crate::browser::NAME) => {
             let browsed = crate::browser::lent(
-                payload,
+                &mut payload,
+                bin,
                 key,
                 &link.host,
                 &link.browser_profile,
                 link.browser_signins,
                 &steps,
+                slot,
             );
-            match tokio::time::timeout(left.min(crate::browser::TIMEOUT), browsed).await {
+            return match tokio::time::timeout(left.min(crate::browser::TIMEOUT), browsed).await {
                 Ok(answer) => answer,
                 Err(_) => Err(("timed_out", "the browser's commands ran out of time".into())),
-            }
+            };
         }
         Some(crate::desktop::NAME) => {
-            let driven = crate::desktop::lent(payload, &steps);
+            let driven = crate::desktop::lent(&payload, &steps);
             match tokio::time::timeout(left.min(crate::desktop::TIMEOUT), driven).await {
-                Ok(answer) => answer,
+                Ok(answer) => answer.map(Message::json),
                 Err(_) => Err(("timed_out", "the desktop's commands ran out of time".into())),
             }
         }
         Some(crate::exec::NAME) => {
             let input = payload["input"].as_str().unwrap_or_default();
-            let bot = format!("{key}.{}", payload["bot"].as_str().unwrap_or_default());
+            let bot = match lent_agent(key, &payload) {
+                Ok(bot) => bot,
+                Err(e) => return Err(("exec_refused", e)),
+            };
             let named = payload["whole"].as_str().map(Path::new);
             // Kept apart from this machine's agents, and by the store there
             // too, since two stores may each have an agent of one name.
@@ -2109,34 +2689,45 @@ async fn lend(
             let space = Path::new(key).join(store);
             crate::exec::lent(hub, &bot, input, left, steps, named, &space)
                 .await
+                .map(Message::json)
                 .map_err(|e| ("exec_refused", e))
         }
         Some(TOOL) => match crate::agent_at(&crate::agent_places_here()) {
-            Ok(agent) => lent_tool(&agent, link, payload, left).await,
+            Ok(agent) => lent_tool(&agent, link, &payload, left)
+                .await
+                .map(Message::json),
             Err(missing) => Err(("tool_refused", missing)),
         },
-        // Its decoding, writing and marking block, so off the runtime the
-        // link's other calls and pings run on.
-        Some("open") => {
-            let payload = payload.clone();
-            match tokio::task::spawn_blocking(move || opened(&payload)).await {
-                Ok(opened) => opened.map(Value::String).map_err(|e| ("open_refused", e)),
-                Err(e) => Err(("open_refused", e.to_string())),
-            }
-        }
+        // Its writing and marking block, so off the runtime the link's
+        // other calls and pings run on.
+        Some("open") => match tokio::task::spawn_blocking(move || opened(&payload, &bin)).await {
+            Ok(opened) => opened
+                .map(|s| Message::json(Value::String(s)))
+                .map_err(|e| ("open_refused", e)),
+            Err(e) => Err(("open_refused", e.to_string())),
+        },
         // Reading and converting block, as opening does.
-        Some("file") => {
-            let payload = payload.clone();
-            match tokio::task::spawn_blocking(move || handed(&payload)).await {
-                Ok(handed) => handed.map_err(|e| ("file_refused", e)),
-                Err(e) => Err(("file_refused", e.to_string())),
-            }
-        }
+        Some("file") => match tokio::task::spawn_blocking(move || handed(&payload)).await {
+            Ok(handed) => handed.map_err(|e| ("file_refused", e)),
+            Err(e) => Err(("file_refused", e.to_string())),
+        },
         other => Err((
             "link_refused",
             format!("{} is not lent here", other.unwrap_or("that")),
         )),
+    }?;
+    Ok((answer, None))
+}
+
+/// The name the exec of `payload`'s agent keeps its state under here, by
+/// the machine `key` that lent it: one file name, never a path, whatever
+/// that machine sent.
+fn lent_agent(key: &str, payload: &Value) -> Result<String, String> {
+    let agent = payload["bot"].as_str().unwrap_or_default();
+    if agent.contains(['/', '\0']) {
+        return Err(format!("{agent:?} is not an agent's name"));
     }
+    Ok(format!("{key}.{agent}"))
 }
 
 /// What the window of a machine this one links to asks of the person at
@@ -2145,12 +2736,14 @@ async fn lend(
 /// own window asks, as a drop or Ctrl-V: what an agent there could already
 /// see through the desktop it is lent, so no gate asks again. `missing`
 /// says the file is not here, for the next machine to be asked.
-fn handed(payload: &Value) -> Result<Value, String> {
-    use base64::Engine;
+fn handed(payload: &Value) -> Result<Message, String> {
     if payload["clipboard"] == true {
         return Ok(match crate::attach::clipboard()? {
-            Some(picture) => json!({"picture": crate::attach::to_json(&picture)}),
-            None => json!({"none": true}),
+            Some(picture) => {
+                let (meta, bin) = crate::attach::to_link(picture);
+                Message::with_bin(json!({"picture": meta}), bin)
+            }
+            None => Message::json(json!({"none": true})),
         });
     }
     let path = Path::new(payload["path"].as_str().unwrap_or_default());
@@ -2159,7 +2752,9 @@ fn handed(payload: &Value) -> Result<Value, String> {
     }
     let found = match std::fs::metadata(path) {
         Ok(found) => found,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"missing": true})),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Message::json(json!({"missing": true})));
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if !found.is_file() {
@@ -2167,14 +2762,23 @@ fn handed(payload: &Value) -> Result<Value, String> {
     }
     if payload["picture"] == true {
         let picture = crate::attach::load(path)?;
-        return Ok(json!({"picture": crate::attach::to_json(&picture)}));
+        let (meta, bin) = crate::attach::to_link(picture);
+        return Ok(Message::with_bin(json!({"picture": meta}), bin));
     }
     let name = path.display();
     if found.len() > OPEN_BYTES as u64 {
         return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
-    Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(found.len() as usize);
+    (std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?)
+        .take(OPEN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{name}: {e}"))?;
+    if bytes.len() > OPEN_BYTES {
+        return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
+    }
+    Ok(Message::with_bin(json!({"file": true}), bytes))
 }
 
 /// Whether a machine linked here that hands over files is connected.
@@ -2246,7 +2850,7 @@ impl Unhanded {
 /// has it: its answer, or why none did. A machine whose calls are all
 /// taken is asked again until one frees. Blocks while it waits, on a
 /// thread of its own.
-fn hand(payload: Value, asked: Vec<String>) -> Result<Value, Unhanded> {
+fn hand(payload: Value, asked: Vec<String>) -> Result<Message, Unhanded> {
     if asked.is_empty() {
         return Err(Unhanded::Failed(
             "no machine linked here is connected".into(),
@@ -2260,9 +2864,15 @@ fn hand(payload: Value, asked: Vec<String>) -> Result<Value, Unhanded> {
         for machine in &asked {
             let until = Instant::now() + BUSY_WAIT;
             loop {
-                match runtime.block_on(call(machine, "file", payload.clone(), None)) {
-                    Ok(answer) if answer["missing"] == true => break,
-                    Ok(answer) => return Ok(answer),
+                match runtime.block_on(call_admitted(
+                    machine,
+                    "file",
+                    Message::json(payload.clone()),
+                    None,
+                    None,
+                )) {
+                    Ok((answer, _slot)) if answer.value["missing"] == true => break,
+                    Ok((answer, _slot)) => return Ok(answer),
                     Err(("not_connected", _)) => break,
                     Err(("link_busy", _)) if Instant::now() < until => {
                         std::thread::sleep(BUSY_AGAIN)
@@ -2284,7 +2894,8 @@ fn hand(payload: Value, asked: Vec<String>) -> Result<Value, Unhanded> {
 pub fn picture(path: &str) -> Result<crate::attach::Picture, String> {
     let asked = json!({"path": path, "picture": true});
     let answer = hand(asked, handers(false)).map_err(|why| why.dropped(path))?;
-    crate::attach::from_json(&answer["picture"]).map_err(|why| Unhanded::Failed(why).dropped(path))
+    crate::attach::from_link(&answer.value["picture"], answer.bin)
+        .map_err(|why| Unhanded::Failed(why).dropped(path))
 }
 
 /// The picture on the clipboard of a machine linked here, if it holds one.
@@ -2295,25 +2906,21 @@ pub fn clipboard() -> Result<Option<crate::attach::Picture>, String> {
         Unhanded::Nowhere(asked) => format!("not on {}", asked.join(" or ")),
         Unhanded::Failed(why) => why,
     })?;
-    match answer["none"] == true {
+    match answer.value["none"] == true {
         true => Ok(None),
-        false => crate::attach::from_json(&answer["picture"]).map(Some),
+        false => crate::attach::from_link(&answer.value["picture"], answer.bin).map(Some),
     }
 }
 
 /// A file dropped from a machine linked here, at `path` there, copied to
 /// `to` here for the agent to read; or why not, said of the file.
 pub fn copy(path: &str, to: &Path) -> Result<(), String> {
-    use base64::Engine;
     let failed = |why: String| Unhanded::Failed(why).dropped(path);
     let answer = hand(json!({"path": path}), handers(false)).map_err(|why| why.dropped(path))?;
-    let bytes = (base64::engine::general_purpose::STANDARD)
-        .decode(answer["data"].as_str().unwrap_or_default())
-        .map_err(|e| failed(e.to_string()))?;
     if let Some(dir) = to.parent() {
         private(dir).map_err(|e| failed(e.to_string()))?;
     }
-    std::fs::write(to, bytes).map_err(|e| failed(format!("{}: {e}", to.display())))
+    std::fs::write(to, answer.bin).map_err(|e| failed(format!("{}: {e}", to.display())))
 }
 
 /// Where a file dropped from another machine is kept here, by its name
@@ -2360,12 +2967,16 @@ fn bounded(name: &str, most: usize) -> String {
 
 /// Open what another machine sent: a web address in the browser, or a file
 /// a viewer shows, kept in Sonny's folder and marked as downloaded.
-fn opened(payload: &Value) -> Result<String, String> {
+fn opened(payload: &Value, bytes: &[u8]) -> Result<String, String> {
     if let Some(url) = payload["url"].as_str() {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err("only web addresses open here".into());
         }
-        open::that_detached(url).map_err(|e| e.to_string())?;
+        {
+            let _held = agent_client::process::held();
+            open::that_detached(url)
+        }
+        .map_err(|e| e.to_string())?;
         return Ok(format!("opened {url}"));
     }
     let name = payload["file"]["name"].as_str().unwrap_or_default();
@@ -2379,10 +2990,6 @@ fn opened(payload: &Value) -> Result<String, String> {
     if name.is_empty() || !viewed(&name) {
         return Err(format!("{name} is not a file a viewer opens"));
     }
-    use base64::Engine;
-    let data = payload["file"]["data"].as_str().unwrap_or_default();
-    let bytes =
-        (base64::engine::general_purpose::STANDARD.decode(data)).map_err(|e| e.to_string())?;
     if bytes.len() > OPEN_BYTES {
         return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
     }
@@ -2393,12 +3000,17 @@ fn opened(payload: &Value) -> Result<String, String> {
     if cfg!(target_os = "macos") {
         // As a browser marks what it downloads, so Gatekeeper asks first.
         let mark = format!("0081;{:x};Sonny;", now_ms() / 1000);
-        let _ = std::process::Command::new("/usr/bin/xattr")
-            .args(["-w", "com.apple.quarantine", &mark])
-            .arg(&file)
-            .status();
+        let _ = agent_client::process::status(
+            std::process::Command::new("/usr/bin/xattr")
+                .args(["-w", "com.apple.quarantine", &mark])
+                .arg(&file),
+        );
     }
-    open::that_detached(&file).map_err(|e| e.to_string())?;
+    {
+        let _held = agent_client::process::held();
+        open::that_detached(&file)
+    }
+    .map_err(|e| e.to_string())?;
     Ok(format!("opened {name}"))
 }
 
@@ -2425,6 +3037,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         [serve, machine] if serve == "serve" => runtime()?.block_on(serve_machine(machine.clone())),
+        // Run by the voice helper as its audio half, not by the person.
+        [lent, machine] if lent == voice::NAME => runtime()?.block_on(voice::borrow(machine)),
         [forget, machine] if forget == "forget" => forget_machine(machine),
         [off, name] if off == "off" => off_link(name),
         [browser, rest @ ..] if browser == "browser" && rest.len() <= 2 => {
@@ -2530,7 +3144,17 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
         }
     }
     let name = name.unwrap_or_else(|| name_of(host));
-    let machine = machine.unwrap_or_else(this_machine);
+    let path = agent_client::config::path().ok_or("HOME is not set")?;
+    let kept = (std::fs::read_to_string(&path).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|whole| {
+            let kept = whole.get("sonny")?.get("links")?.get(name.as_str())?;
+            kept.as_table().cloned()
+        });
+    // Linked again, it keeps the name its agents know it by.
+    let machine = machine
+        .or_else(|| Some(kept.as_ref()?.get("machine")?.as_str()?.to_owned()))
+        .unwrap_or_else(this_machine);
     if !agent_client::config::named(&name) || !agent_client::config::named(&machine) {
         return Err("a name is 1 to 64 letters, digits, _ or -".into());
     }
@@ -2539,10 +3163,9 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
     }
     println!("Looking for Sonny on {host}…");
     let found = |host: &str| -> Result<Option<String>, String> {
-        let out = std::process::Command::new("ssh")
+        let out = agent_client::process::output(std::process::Command::new("ssh")
             .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "--", host])
-            .arg("sh -lc 'command -v sonny || { test -x \"$HOME/.local/bin/sonny\" && echo \"$HOME/.local/bin/sonny\"; }'")
-            .output()
+            .arg("sh -lc 'command -v sonny || { test -x \"$HOME/.local/bin/sonny\" && echo \"$HOME/.local/bin/sonny\"; }'"))
             .map_err(|e| format!("ssh could not start: {e}"))?;
         match out.status.code() {
             Some(255) => Err(format!(
@@ -2569,37 +3192,29 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
             let install = format!(
                 "curl -fsSL https://raw.githubusercontent.com/lydakis/agent/main/install.sh | {pinned}sh"
             );
-            let status = std::process::Command::new("ssh")
-                .args(["-t", "--", host, &install])
-                .status()
-                .map_err(|e| format!("ssh could not start: {e}"))?;
+            let status = agent_client::process::status(
+                std::process::Command::new("ssh").args(["-t", "--", host, &install]),
+            )
+            .map_err(|e| format!("ssh could not start: {e}"))?;
             if !status.success() {
                 return Err(format!("installing Sonny on {host} failed"));
             }
             found(host)?.ok_or(format!("Sonny is still not found on {host}"))?
         }
     };
-    let there = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "--",
-            host,
-            &format!("{} --version", quoted(&command)),
-        ])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .unwrap_or_default();
-    let path = agent_client::config::path().ok_or("HOME is not set")?;
+    let there = agent_client::process::output(std::process::Command::new("ssh").args([
+        "-o",
+        "BatchMode=yes",
+        "--",
+        host,
+        &format!("{} --version", quoted(&command)),
+    ]))
+    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    .unwrap_or_default();
     // What the person set on this link besides stays when it is linked
-    // again: its browser profile above all, which would otherwise fall
-    // back to their signed-in one.
-    let mut table = (std::fs::read_to_string(&path).ok())
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|whole| {
-            let kept = whole.get("sonny")?.get("links")?.get(name.as_str())?;
-            kept.as_table().cloned()
-        })
+    // again to the same host: its browser profile above all, which would
+    // otherwise fall back to their signed-in one.
+    let mut table = (kept)
         .filter(|kept| kept.get("host").and_then(toml::Value::as_str) == Some(host))
         .unwrap_or_default();
     table.insert("host".into(), toml::Value::String(host.to_owned()));
@@ -2656,18 +3271,16 @@ fn off_link(name: &str) -> Result<(), String> {
     let sonny = link.command.as_deref().unwrap_or("sonny");
     let machine = machine_of(link);
     let forget = format!("{} link forget {}", quoted(sonny), quoted(&machine));
-    let told = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=20",
-            "--",
-            &link.host,
-            &forget,
-        ])
-        .status()
-        .is_ok_and(|status| status.success());
+    let told = agent_client::process::status(std::process::Command::new("ssh").args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=20",
+        "--",
+        &link.host,
+        &forget,
+    ]))
+    .is_ok_and(|status| status.success());
     if let Some(dir) = mine() {
         let _ = std::fs::remove_file(dir.join(format!("{key}.json")));
     }
@@ -2706,7 +3319,7 @@ fn forget_in(dir: &Path, machine: &str) -> String {
             ),
         };
     }
-    for suffix in ["json", "seen"] {
+    for suffix in ["json", "seen", "ended", "away"] {
         let _ = std::fs::remove_file(dir.join(format!("{machine}.{suffix}")));
     }
     format!("{machine} is forgotten here, until it connects again.")
@@ -2747,7 +3360,9 @@ fn releases(key: &str, link: &agent_client::config::Link, there: &Value) -> Stri
             " · the upgrade to match failed {at}: {}; `sonny upgrade` on the end behind tries again (output: {log})",
             tried["detail"].as_str().unwrap_or("no reason given")
         ),
-        _ => format!(" · upgraded {at}, still apart; tried again within the hour (output: {log})"),
+        _ => format!(
+            " · upgraded {at}, still apart; tried again within five minutes (output: {log})"
+        ),
     };
     said
 }
@@ -2768,7 +3383,13 @@ fn list() {
         .unwrap_or_default();
         let how = match (said["connected"].as_bool(), said["error"].as_str()) {
             (Some(true), _) => "connected".to_owned(),
-            (_, Some(error)) => format!("not connected: {error}"),
+            (_, Some(error)) => {
+                let since = said["since"].as_u64().unwrap_or_default();
+                format!(
+                    "not connected for {}: {error}",
+                    span(now_ms().saturating_sub(since))
+                )
+            }
             _ => "not connected yet".to_owned(),
         };
         // As the link in use names it, which a config just changed, or a
@@ -2786,10 +3407,17 @@ fn list() {
             releases(key, link, &said["there"])
         );
     }
+    let dir = here();
     for machine in machines() {
+        let why = || {
+            (dir.as_deref())
+                .and_then(|dir| why_down(dir, &machine.name))
+                .map_or_else(String::new, |why| format!(": {why}"))
+        };
+        let connected = up(&machine.name);
         let how = match seen(&machine.name) {
-            _ if up(&machine.name) => "connected".to_owned(),
-            Some(ms) => format!("last connected {}", ago(ms)),
+            _ if connected => "connected".to_owned(),
+            Some(ms) => format!("last connected {}{}", ago(ms), why()),
             None => "not connected yet".to_owned(),
         };
         let mut lends = Vec::new();
@@ -2814,6 +3442,12 @@ fn list() {
             machine.name,
             lends.join(", ")
         );
+        // How it last came back: where a link that went and came back while
+        // no one looked says why.
+        if connected && let Some(back) = dir.as_deref().and_then(|dir| back_in(dir, &machine.name))
+        {
+            println!("    {back}");
+        }
     }
     if loaded && config.sonny.links.is_empty() && machines().is_empty() {
         println!("No links. {USAGE}");
@@ -2822,6 +3456,15 @@ fn list() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lent_agents_name_is_one_file_name() {
+        let named = |bot: &str| super::lent_agent("box", &serde_json::json!({"bot": bot}));
+        assert_eq!(named("calc.lead").unwrap(), "box.calc.lead");
+        for bad in ["../../x", "a/b", "a\0b"] {
+            assert!(named(bad).is_err(), "{bad:?}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2871,7 +3514,7 @@ mod tests {
             (&went[0]["state"], &went[0]["text"]),
             (
                 &json!("down"),
-                &json!("not connected, last heard 1 min ago")
+                &json!("not connected, last heard 1 min ago: nothing came from it for 45 s")
             )
         );
         // A machine linked for the first time tells only that it came.
@@ -2914,6 +3557,45 @@ mod tests {
             &unlinked[0]["id"],
         ];
         assert!(!ids.contains(&&again[0]["id"]), "{ids:?}");
+    }
+
+    #[test]
+    fn a_machine_that_went_says_why_its_session_ended() {
+        let dir = scratch("why");
+        let cursor = dir.join("cursor");
+        std::fs::write(dir.join("laptop.json"), "{}").unwrap();
+        std::fs::write(dir.join("laptop.sock"), "").unwrap();
+        std::fs::write(dir.join("laptop.seen"), now_ms().to_string()).unwrap();
+        assert!(news_in(&dir, &cursor).mark_read());
+        let down = |dir: &Path| -> Value {
+            let news = news_in(dir, &cursor);
+            let line = serde_json::from_str(&news.lines[0]).unwrap();
+            assert!(news.mark_read());
+            line
+        };
+        // Quiet with its session still there: its silence, which ends it.
+        let quiet = now_ms() - SILENT.as_millis() as u64 - 60_000;
+        std::fs::write(dir.join("laptop.seen"), quiet.to_string()).unwrap();
+        assert_eq!(
+            down(&dir)["text"],
+            "not connected, last heard 1 min ago: nothing came from it for 45 s"
+        );
+        // Back, then its session ends as it says.
+        std::fs::write(dir.join("laptop.seen"), now_ms().to_string()).unwrap();
+        assert!(news_in(&dir, &cursor).mark_read());
+        let heard = now_ms() - 120_000;
+        let ended = json!({"at": now_ms(), "heard": heard, "why": "its SSH session ended"});
+        std::fs::write(dir.join("laptop.ended"), ended.to_string()).unwrap();
+        std::fs::write(dir.join("laptop.seen"), heard.to_string()).unwrap();
+        std::fs::remove_file(dir.join("laptop.sock")).unwrap();
+        assert_eq!(
+            down(&dir)["text"],
+            "not connected, last heard 2 min ago: its SSH session ended"
+        );
+        // A session that ended unseen says nothing of the one before it.
+        let older = now_ms() - 300_000;
+        std::fs::write(dir.join("laptop.seen"), older.to_string()).unwrap();
+        assert_eq!(why_down(&dir, "laptop"), None);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -2978,19 +3660,13 @@ mod tests {
 
     #[test]
     fn a_file_dropped_from_here_is_handed_over_whole_and_one_not_here_is_missing() {
-        use base64::Engine;
         let dir = scratch("handed");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("report final.pdf");
         std::fs::write(&file, b"%PDF").unwrap();
         let handed_over = handed(&json!({"path": file.to_str().unwrap()})).unwrap();
-        let data = handed_over["data"].as_str().unwrap();
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .unwrap(),
-            b"%PDF"
-        );
+        assert_eq!(handed_over.value, json!({"file": true}));
+        assert_eq!(handed_over.bin, b"%PDF");
         let png = resvg::tiny_skia::Pixmap::new(3, 3)
             .unwrap()
             .encode_png()
@@ -2999,13 +3675,16 @@ mod tests {
         std::fs::write(&shot, &png).unwrap();
         let picture = handed(&json!({"path": shot.to_str().unwrap(), "picture": true})).unwrap();
         assert_eq!(
-            crate::attach::from_json(&picture["picture"]).unwrap().data,
+            crate::attach::from_link(&picture.value["picture"], picture.bin)
+                .unwrap()
+                .data,
             png
         );
         // Not here: the next machine is asked.
         let gone = dir.join("gone.pdf");
         let missing = handed(&json!({"path": gone.to_str().unwrap()})).unwrap();
-        assert_eq!(missing, json!({"missing": true}));
+        assert_eq!(missing.value, json!({"missing": true}));
+        assert!(missing.bin.is_empty());
         // Only a whole path, and only a file.
         assert!(handed(&json!({"path": "report final.pdf"})).is_err());
         assert!(handed(&json!({"path": dir.to_str().unwrap()})).is_err());
@@ -3089,9 +3768,9 @@ mod tests {
         assert!(!viewed("run.command"));
         assert!(!viewed("app.html"));
         assert!(!viewed("noext"));
-        assert!(opened(&json!({"url": "file:///etc/passwd"})).is_err());
-        assert!(opened(&json!({"url": "javascript:alert(1)"})).is_err());
-        assert!(opened(&json!({"file": {"name": "x.sh", "data": ""}})).is_err());
+        assert!(opened(&json!({"url": "file:///etc/passwd"}), &[]).is_err());
+        assert!(opened(&json!({"url": "javascript:alert(1)"}), &[]).is_err());
+        assert!(opened(&json!({"file": {"name": "x.sh"}}), &[]).is_err());
     }
 
     #[test]
@@ -3103,22 +3782,26 @@ mod tests {
     #[test]
     fn an_error_comes_back_with_its_code_or_one_of_ours() {
         assert_eq!(
-            ended(&done(Err(("timed_out", "slow".into())))),
+            ended(&mut done(Err(("timed_out", "slow".into()))).value["done"]),
             Err(("timed_out", "slow".into()))
         );
-        let made_up = json!({"error": {"code": "anything", "detail": "x"}});
-        assert_eq!(ended(&made_up), Err(("link_refused", "x".into())));
-        assert_eq!(ended(&done(Ok(json!("hi")))), Ok(json!("hi")));
+        let mut made_up = json!({"error": {"code": "anything", "detail": "x"}});
+        assert_eq!(ended(&mut made_up), Err(("link_refused", "x".into())));
+        assert_eq!(
+            ended(&mut done(Ok(Message::json(json!("hi")))).value["done"]),
+            Ok(json!("hi"))
+        );
     }
 
     #[tokio::test]
     async fn a_line_that_comes_in_pieces_is_read_whole_whatever_else_wakes() {
         let (mut write, read) = tokio::io::duplex(64);
         let mut said = lines(BufReader::new(read), 1024, None);
+        let wire = codec::encode_control(&json!({"a": 1})).to_bytes();
         tokio::spawn(async move {
-            write.write_all(b"{\"a\":").await.unwrap();
+            write.write_all(&wire[..7]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
-            write.write_all(b"1}\n").await.unwrap();
+            write.write_all(&wire[7..]).await.unwrap();
         });
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         let got = loop {
@@ -3127,7 +3810,7 @@ mod tests {
                 _ = tick.tick() => {}
             }
         };
-        assert_eq!(got.unwrap().unwrap(), json!({"a": 1}));
+        assert_eq!(got.unwrap().unwrap().0.value, json!({"a": 1}));
         assert!(said.recv().await.is_none());
     }
 
@@ -3135,45 +3818,178 @@ mod tests {
     async fn small_lines_go_ahead_of_long_ones_and_long_ones_wait_for_room() {
         let (write, read) = tokio::io::duplex(1024);
         let (out, _writing) = Out::to(write);
-        let long =
-            |n: usize| json!({"id": n, "done": {"output": "x".repeat(QUEUED_BYTES * 2 / 3)}});
-        // The writer has not run yet: what it finds queued, it sends small
-        // first.
-        out.send(&long(1)).await;
-        out.send(&json!({"id": 9, "ask": {}})).await;
+        let blob = vec![b'x'; QUEUED_BYTES * 2 / 3];
+        let long = |n: usize| {
+            Message::with_bin(
+                json!({"id": n, "done": {"output": {"file": true}}}),
+                blob.clone(),
+            )
+        };
+        // Hold the writer at a gate until both lanes have frames to choose from.
+        let gate = out
+            .call(0, json!({"id": 0}))
+            .await
+            .unwrap()
+            .ready
+            .await
+            .unwrap();
+        out.send(long(1)).await.unwrap();
+        out.send(json!({"id": 9, "ask": {}})).await.unwrap();
         out.tell(&json!({"ping": true}));
         // A second long one finds no room until the first is written.
         let second = {
             let out = out.clone();
-            tokio::spawn(async move { out.send(&long(2)).await })
+            let msg = long(2);
+            tokio::spawn(async move { out.send(msg).await })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.send(false).unwrap();
         let mut said = lines(BufReader::new(read), LINE_BYTES, None);
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 9);
-        assert_eq!(said.recv().await.unwrap().unwrap(), json!({"ping": true}));
+        assert_eq!(said.recv().await.unwrap().unwrap().0.value["id"], 9);
+        assert_eq!(
+            said.recv().await.unwrap().unwrap().0.value,
+            json!({"ping": true})
+        );
         assert!(!second.is_finished());
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 1);
-        second.await.unwrap();
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 2);
+        let first = said.recv().await.unwrap().unwrap().0;
+        assert_eq!(first.value["id"], 1);
+        assert_eq!(first.bin.len(), blob.len());
+        second.await.unwrap().unwrap();
+        assert_eq!(said.recv().await.unwrap().unwrap().0.value["id"], 2);
     }
 
     #[test]
-    fn a_value_s_length_is_counted_as_it_is_written() {
-        let value = json!({"a": "é\n\"", "b": [1, 2.5, null], "c": {"d": true}});
-        assert_eq!(written_length(&value), value.to_string().len());
+    fn large_socket_and_queued_writes_wait_for_a_worker_while_pings_go_through() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, busy) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            busy.await.unwrap();
+            let (write, read) = tokio::io::duplex(1024);
+            let (out, _writing) = Out::to(write);
+            let mut read = BufReader::new(read);
+            let mut socket = Vec::new();
+            let payload = || Value::String("x".repeat(SMALL));
+            let direct = send(&mut socket, payload());
+            let queued = out.send(payload());
+            tokio::pin!(direct, queued);
+            tokio::select! {
+                biased;
+                _ = &mut direct => panic!("the local socket encoded on the runtime"),
+                _ = &mut queued => panic!("the link encoded on the runtime"),
+                () = std::future::ready(()) => {}
+            }
+            out.tell(&json!({"ping": true}));
+            assert_eq!(
+                line(&mut read, SMALL, None).await.unwrap(),
+                Some(json!({"ping": true}))
+            );
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            direct.await.unwrap();
+            queued.await.unwrap();
+            assert_eq!(
+                line(&mut read, LINE_BYTES, None).await.unwrap(),
+                Some(payload())
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn slow_local_readers_hold_only_their_encoded_reply_bytes() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            let slot = SLOTS.try_acquire_many(LINE_BYTES as u32).unwrap();
+            let (frame, room) = socket_frame(
+                Payload::Owned(Message::json(Value::String("x".repeat(SMALL)))),
+                Some(slot),
+            )
+            .await
+            .unwrap();
+            let room = room.unwrap();
+            assert_eq!(room.num_permits(), frame.capacity());
+            pending.push((frame, room));
+        }
+        drop(pending);
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_consumer_bounds_large_reads_while_small_lines_still_pass() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        let wire = codec::encode_inline(Message::with_bin(
+            json!({"file": true}),
+            vec![b'x'; SMALL + 1024],
+        ))
+        .unwrap()
+        .to_bytes();
+        let small = codec::encode_control(&json!({})).to_bytes();
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let bytes = read_frame(&mut wire.as_slice(), LINE_BYTES, None, &SLOTS, None)
+                .await
+                .unwrap()
+                .unwrap();
+            held.push(bytes.decode(None).await.unwrap());
+        }
+        // All readers share the same test input. Each pauses before it
+        // allocates a full frame while the first two consumers hold theirs.
+        let mut reads = Vec::new();
+        for _ in 0..64 {
+            let mut bytes = wire.as_slice();
+            let mut read =
+                Box::pin(
+                    async move { read_frame(&mut bytes, LINE_BYTES, None, &SLOTS, None).await },
+                );
+            tokio::select! {
+                biased;
+                _ = &mut read => panic!("reader grew past SMALL without a slot"),
+                () = std::future::ready(()) => {}
+            }
+            reads.push(read);
+        }
+        assert!(
+            read_frame(&mut small.as_slice(), LINE_BYTES, None, &SLOTS, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .slot
+                .is_none()
+        );
+        let next = reads.remove(0);
+        drop(reads);
+        held.pop();
+        drop(next.await.unwrap());
+        drop(held);
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES);
     }
 
     #[tokio::test]
     async fn a_long_call_let_go_while_queued_never_goes_and_one_gone_is_cancelled_after_it() {
         let (write, read) = tokio::io::duplex(1024);
         let (out, _writing) = Out::to(write);
-        let long = |n: u64| json!({"id": n, "call": {"input": "x".repeat(QUEUED_BYTES / 3)}});
-        out.send(&long(1)).await;
-        let five = out.call(5, &long(5)).await;
+        let long = |n: u64| json!({"id": n, "call": {"input": "x".repeat(SMALL * 2)}});
+        let gate = out
+            .call(0, json!({"id": 0}))
+            .await
+            .unwrap()
+            .ready
+            .await
+            .unwrap();
+        out.send(long(1)).await.unwrap();
+        let five = out.call(5, long(5)).await.unwrap();
         // Its cancel would go ahead of it: it takes it out instead.
         out.cancel(5);
-        let six = out.call(6, &json!({"id": 6, "call": {}})).await;
+        let six = out.call(6, json!({"id": 6, "call": {}})).await.unwrap();
         out.cancel(6);
+        gate.send(false).unwrap();
         for gated in [five, six] {
             tokio::spawn(async move {
                 // One let go never asks.
@@ -3184,25 +4000,28 @@ mod tests {
         }
         let mut said = lines(BufReader::new(read), LINE_BYTES, None);
         assert_eq!(
-            said.recv().await.unwrap().unwrap(),
+            said.recv().await.unwrap().unwrap().0.value,
             json!({"id": 6, "call": {}})
         );
         assert_eq!(
-            said.recv().await.unwrap().unwrap(),
+            said.recv().await.unwrap().unwrap().0.value,
             json!({"id": 6, "cancel": true})
         );
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 1);
+        assert_eq!(said.recv().await.unwrap().unwrap().0.value["id"], 1);
         out.tell(&json!({"ping": true}));
-        assert_eq!(said.recv().await.unwrap().unwrap(), json!({"ping": true}));
+        assert_eq!(
+            said.recv().await.unwrap().unwrap().0.value,
+            json!({"ping": true})
+        );
         assert!(out.held.lock().unwrap().is_empty());
     }
 
     /// A host's end of a link to machine `m`, in a folder of its own: the
-    /// lines its session sends the machine, which take `room` bytes unread,
+    /// frames its session sends the machine, which take `room` bytes unread,
     /// the calls waiting on the machine, and the session's connection.
     struct Lab {
         dir: PathBuf,
-        machine: mpsc::Receiver<std::io::Result<Value>>,
+        machine: mpsc::Receiver<std::io::Result<Received>>,
         waiting: Waiting,
         session: tokio::task::JoinHandle<()>,
         out: Out,
@@ -3216,7 +4035,7 @@ mod tests {
             private(&dir).unwrap();
             std::fs::write(dir.join("m.json"), "{}").unwrap();
             let listener = tokio::net::UnixListener::bind(dir.join("m.sock")).unwrap();
-            let (write, read) = tokio::io::duplex(1);
+            let (write, read) = tokio::io::duplex(if reads { 8192 } else { 1 });
             let (out, writing) = Out::to(write);
             let waiting: Waiting = Arc::default();
             let (owned, kept, lent) = (dir.clone(), waiting.clone(), out.clone());
@@ -3254,7 +4073,27 @@ mod tests {
 
         fn call(&self, payload: Value) -> tokio::task::JoinHandle<Result<Value, Failed>> {
             let dir = self.dir.clone();
-            tokio::spawn(async move { call_in(&dir, "m", "open", payload, None).await })
+            tokio::spawn(async move {
+                call_in(
+                    &dir,
+                    "m",
+                    crate::browser::NAME,
+                    Message::json(payload),
+                    None,
+                    None,
+                )
+                .await
+                .map(|reply| reply.0.value)
+            })
+        }
+
+        fn call_msg(&self, payload: Message) -> tokio::task::JoinHandle<Result<Message, Failed>> {
+            let dir = self.dir.clone();
+            tokio::spawn(async move {
+                call_in(&dir, "m", crate::browser::NAME, payload, None, None)
+                    .await
+                    .map(|reply| reply.0)
+            })
         }
     }
 
@@ -3274,24 +4113,265 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_payloads_cross_the_local_socket_and_link_in_both_directions() {
+        let mut lab = Lab::new(true);
+        let data = "é\n\"".repeat(SMALL);
+        let call = lab.call_msg(Message::with_bin(
+            json!({"uploads": [{"path": "a.txt", "name": "a.txt", "offset": 0, "len": data.len()}]}),
+            data.as_bytes().to_vec(),
+        ));
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(sent.value["call"]["tool"], crate::browser::NAME);
+        assert_eq!(sent.bin, data.as_bytes());
+        let id = sent.value["id"].as_u64().unwrap();
+        let to = lab.waiting.lock().unwrap()[&id].clone();
+        let reply_msg = done(Ok(Message::with_bin(
+            json!({"files": [{"path": "a.txt", "offset": 0, "len": data.len()}]}),
+            data.as_bytes().to_vec(),
+        )));
+        to.send((Message::with_bin(reply_msg.value, reply_msg.bin), None))
+            .unwrap();
+        let answer = call.await.unwrap().unwrap();
+        assert_eq!(answer.value["files"][0]["path"], "a.txt");
+        assert_eq!(answer.bin, data.as_bytes());
+    }
+
+    fn frame_of(bytes: &[u8]) -> Vec<u8> {
+        let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(bytes);
+        frame
+    }
+
+    async fn frame_from<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut len = [0u8; 4];
+        reader.read_exact(&mut len).await.unwrap();
+        let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
+        reader.read_exact(&mut frame).await.unwrap();
+        frame
+    }
+
+    #[tokio::test]
+    async fn voice_goes_down_the_link_as_lines_and_comes_back_as_frames() {
+        let mut lab = Lab::new(true);
+        let (mut mic, stdin) = tokio::io::duplex(1 << 16);
+        let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
+        let dir = lab.dir.clone();
+        let borrowed = tokio::spawn(async move {
+            voice::borrow_in(
+                &dir,
+                "m",
+                json!({"name": "lead", "microphone": "USB Mic"}),
+                stdin,
+                stdout,
+            )
+            .await;
+        });
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(
+            sent.value["call"],
+            json!({"tool": "voice", "payload": {"name": "lead", "microphone": "USB Mic"}})
+        );
+        let id = sent.value["id"].as_u64().unwrap();
+        let to = lab.waiting.lock().unwrap()[&id].clone();
+        to.send((Message::json(json!({"ack": true})), None))
+            .unwrap();
+        // The mic's frames go up the link as binary attachments, kind byte and all.
+        mic.write_all(&frame_of(&[1, 5, 0])).await.unwrap();
+        let up = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(up.value["id"], id);
+        assert_eq!(up.value["audio"], true);
+        assert_eq!(up.bin, [1, 5, 0]);
+        // What the machine says comes back as frames.
+        to.send((
+            Message::with_bin(json!({"audio": true}), vec![1, 9, 9]),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(frame_from(&mut speaker).await, [1, 9, 9]);
+        // The machine refusing ends it, said to the helper as the link's.
+        let refused = done(Err(("voice_refused", "no helper there".into())));
+        to.send((Message::json(refused.value), None)).unwrap();
+        let failed = frame_from(&mut speaker).await;
+        assert_eq!(failed[0], 0);
+        let said: Value = serde_json::from_slice(&failed[1..]).unwrap();
+        assert_eq!(
+            said,
+            json!({"type": "device_error", "code": "link", "detail": "no helper there"})
+        );
+        tokio::time::timeout(Duration::from_secs(5), borrowed)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_frame_half_read_when_the_machine_speaks_goes_up_whole() {
+        let mut lab = Lab::new(true);
+        let (mut mic, stdin) = tokio::io::duplex(1 << 16);
+        let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
+        let dir = lab.dir.clone();
+        let _borrowed = tokio::spawn(async move {
+            voice::borrow_in(&dir, "m", json!({}), stdin, stdout).await;
+        });
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
+        let id = sent.value["id"].as_u64().unwrap();
+        let to = lab.waiting.lock().unwrap()[&id].clone();
+        to.send((Message::json(json!({"ack": true})), None))
+            .unwrap();
+        // The mic's frame comes in two writes, the machine speaking between.
+        let whole = frame_of(&[1, 2, 3, 4, 5, 6]);
+        mic.write_all(&whole[..6]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        to.send((Message::with_bin(json!({"audio": true}), vec![1, 9]), None))
+            .unwrap();
+        assert_eq!(frame_from(&mut speaker).await, [1, 9]);
+        mic.write_all(&whole[6..]).await.unwrap();
+        let up = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(up.value["audio"], true);
+        assert_eq!(up.bin, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_on_a_slow_link_drops_past_its_bytes_and_goes_on_once_written() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        let (writer, mut far) = tokio::io::duplex(64);
+        let (out, _writing) = Out::to(writer);
+        let queued: Queued = Arc::default();
+        let chunk = vec![b'x'; 200];
+        let audio = || Message::with_bin(json!({"id": 1, "audio": true}), chunk.clone());
+        let most = 4096;
+        let mut sent = 0;
+        while out.stream(audio(), &queued, most).unwrap() {
+            sent += 1;
+            assert!(
+                sent < 1000,
+                "a stream nobody reads never stops taking frames"
+            );
+        }
+        assert!(queued.load(Relaxed) <= most);
+        // Control frames still go, ahead of nothing they wait on.
+        out.tell(&json!({"id": 2, "cancel": true}));
+        // Once the link catches up, the stream sends again.
+        let mut taken = Vec::new();
+        let mut buf = [0u8; 1 << 12];
+        while queued.load(Relaxed) > 0 {
+            let n = far.read(&mut buf).await.unwrap();
+            taken.extend_from_slice(&buf[..n]);
+        }
+        assert!(out.stream(audio(), &queued, most).unwrap());
+        let mut cursor = taken.as_slice();
+        let mut decoded = 0;
+        while let Ok(Some(_)) = receive(&mut cursor, LINE_BYTES, None).await {
+            decoded += 1;
+        }
+        assert!(decoded >= sent, "{decoded} frames written of {sent} sent");
+    }
+
+    #[tokio::test]
+    async fn voice_from_a_machine_not_linked_says_so_as_the_link_s_failure() {
+        let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
+        private(&dir).unwrap();
+        let (_mic, stdin) = tokio::io::duplex(64);
+        let (stdout, mut speaker) = tokio::io::duplex(1 << 12);
+        voice::borrow_in(&dir, "laptop", json!({}), stdin, stdout).await;
+        let failed = frame_from(&mut speaker).await;
+        let said: Value = serde_json::from_slice(&failed[1..]).unwrap();
+        assert_eq!(said["code"], "link");
+        assert_eq!(said["detail"], "no machine laptop is linked here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_lent_voice_runs_the_helper_and_carries_its_frames_both_ways() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
+        private(&dir).unwrap();
+        // A helper that says back what it hears, and keeps what it was
+        // told to open with.
+        let helper = dir.join("sonny-voice");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '%s|%s|%s' \"$SONNY_VOICE_NAME\" \"$SONNY_VOICE_MICROPHONE\" \"$SONNY_VOICE_SPEAKER\" > \"$0.name\"\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (write, read) = tokio::io::duplex(1 << 16);
+        let (out, writing) = Out::to(write);
+        let _writing = AbortOnDrop(writing);
+        let mut up = lines(BufReader::new(read), LINE_BYTES, None);
+        let (to, down) = mpsc::unbounded_channel();
+        let program = helper.clone();
+        let lent = tokio::spawn(async move {
+            let payload = json!({"name": "lead", "microphone": "USB Mic"});
+            voice::lend_with(&program, 4, &payload, down, &out).await
+        });
+        to.send(Message::with_bin(
+            json!({"id": 4, "audio": true}),
+            vec![1, 2, 3],
+        ))
+        .unwrap();
+        let msg = up.recv().await.unwrap().unwrap().0;
+        assert_eq!(msg.value, json!({"id": 4, "audio": true}));
+        assert_eq!(msg.bin, [1, 2, 3]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sonny-voice.name")).unwrap(),
+            "lead|USB Mic|"
+        );
+        // The call let go here ends it, the helper with it.
+        drop(to);
+        let ended = tokio::time::timeout(Duration::from_secs(5), lent).await;
+        assert_eq!(ended.unwrap().unwrap(), Ok(json!({"ended": true})));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_input_admission_does_not_start_the_remote_ack_deadline() {
+        let mut lab = Lab::new(true);
+        let slots = LOCAL_CALLS.acquire_many(BULK_BYTES as u32).await.unwrap();
+        let blob = vec![b'x'; SMALL + 1024];
+        let call = lab.call_msg(Message::with_bin(json!({"file": true}), blob));
+        tokio::time::timeout(ACK, async {
+            while lab.waiting.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(ACK + Duration::from_millis(100)).await;
+        assert!(!call.is_finished());
+        drop(slots);
+        let (sent, _slot) = lab.machine.recv().await.unwrap().unwrap();
+        let id = sent.value["id"].as_u64().unwrap();
+        lab.waiting.lock().unwrap()[&id]
+            .send((
+                Message::json(done(Ok(Message::json(json!("ok")))).value),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(call.await.unwrap().unwrap().value, "ok");
+    }
+
+    #[tokio::test]
     async fn a_call_sent_to_a_machine_gone_quiet_ends_unknown_within_ack_and_is_let_go() {
         let mut lab = Lab::new(true);
         let call = lab.call(json!({}));
-        let sent = lab.machine.recv().await.unwrap().unwrap();
-        assert_eq!(sent["id"], 1);
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(sent.value["id"], 1);
         let started = Instant::now();
         let (code, detail) = ended_by(call).await;
         assert_eq!(code, "tool_outcome_unknown", "{detail}");
         assert!(detail.contains("went quiet before taking it"), "{detail}");
         assert!(started.elapsed() < ACK + Duration::from_secs(2));
         // Should it reach the machine yet, it is not to run.
-        let cancel = lab.machine.recv().await.unwrap().unwrap();
-        assert_eq!(cancel, json!({"id": 1, "cancel": true}));
+        let cancel = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(cancel.value, json!({"id": 1, "cancel": true}));
     }
 
     #[tokio::test]
     async fn a_link_gone_before_the_call_is_sent_is_not_connected_and_after_unknown() {
-        // A long call waits for room behind other long lines: never written.
+        // A long call waits for room behind other long frames: never written.
         let lab = Lab::new(true);
         let full = lab.out.room.clone().acquire_many_owned(QUEUED_BYTES as u32);
         let _full = full.await.unwrap();
@@ -3317,7 +4397,8 @@ mod tests {
         let call = lab.call(json!({}));
         lab.machine.recv().await.unwrap().unwrap();
         let to = lab.waiting.lock().unwrap().get(&1).cloned().unwrap();
-        to.send(json!({"ack": true})).unwrap();
+        to.send((Message::json(json!({"ack": true})), None))
+            .unwrap();
         // Long past `ACK`: a machine that took the call is waited for.
         tokio::time::sleep(ACK + Duration::from_secs(1)).await;
         assert!(!call.is_finished());
@@ -3338,14 +4419,79 @@ mod tests {
 
     #[tokio::test]
     async fn a_line_too_long_is_refused_and_one_at_its_end_is_none() {
-        let mut short: &[u8] = b"{\"a\":1}\n";
+        let short_bytes = codec::encode_control(&json!({"a": 1})).to_bytes();
+        let mut short = short_bytes.as_slice();
         assert_eq!(
             line(&mut short, 100, None).await.unwrap(),
             Some(json!({"a": 1}))
         );
         assert_eq!(line(&mut short, 100, None).await.unwrap(), None);
-        let mut long: &[u8] = b"{\"a\":\"0123456789\"}\n";
+        let long_bytes = codec::encode_control(&json!({"a": "0123456789"})).to_bytes();
+        let mut long = long_bytes.as_slice();
         assert!(line(&mut long, 8, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bytes_go_as_they_are_where_base64_was_a_third_larger() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        // A file's answer, and a voice frame on the fast lane.
+        let file = vec![0x89; 128 << 10];
+        let (framed, _) = socket_frame(
+            Payload::Owned(done(Ok(Message::with_bin(
+                json!({"file": true}),
+                file.clone(),
+            )))),
+            None,
+        )
+        .await
+        .unwrap();
+        let pcm = vec![7; 1025];
+        let voice = codec::encode_inline(Message::with_bin(
+            json!({"id": 1, "audio": true}),
+            pcm.clone(),
+        ))
+        .unwrap();
+        for (frame, was, bytes) in [
+            (
+                framed,
+                json!({"done": {"output": {"data": b64.encode(&file)}}}),
+                file,
+            ),
+            (voice, json!({"id": 1, "audio": b64.encode(&pcm)}), pcm),
+        ] {
+            assert_eq!(frame.flags(), codec::FLAG_BINARY);
+            let json = frame.head.len() - codec::HEADER_BYTES - codec::META_LEN_BYTES;
+            assert!(json < 40, "only the JSON beside the bytes: {json}");
+            assert!(frame.wire_len() * 4 < serde_json::to_vec(&was).unwrap().len() * 3 + 200);
+            let wire = frame.to_bytes();
+            let (msg, _) = receive(&mut wire.as_slice(), LINE_BYTES, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg.bin, bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_frames_are_refused() {
+        for wire in [
+            // An unknown kind.
+            &[9, 0, 0, 0, 2, b'{', b'}'][..],
+            // A binary frame too short for its JSON's length.
+            &[codec::FLAG_BINARY, 0, 0, 0, 2, 0, 0],
+            // A JSON length past the frame.
+            &[codec::FLAG_BINARY, 0, 0, 0, 6, 0, 0, 0, 99, b'{', b'}'],
+            // A frame cut short.
+            &[codec::FLAG_JSON, 0, 0, 0, 9, b'{', b'}'],
+        ] {
+            let mut wire = wire;
+            assert!(receive(&mut wire, 1024, None).await.is_err());
+        }
+        // A Sonny of protocol 1 is told apart from noise.
+        let mut old = &b"{\"hello\":{\"protocol\":1}}\n"[..];
+        let refused = receive(&mut old, 1024, None).await.unwrap_err();
+        assert!(refused.to_string().contains("run the same Sonny on both"));
     }
 
     fn built(version: &str, commit: Option<&str>, installed: &str) -> Value {
@@ -3386,23 +4532,24 @@ mod tests {
     }
 
     #[test]
-    fn an_upgrade_is_tried_once_for_a_pair_of_builds_and_again_an_hour_on_unless_it_failed() {
+    fn an_upgrade_is_tried_once_for_a_pair_of_builds_and_again_minutes_on_unless_it_failed() {
         let (here, there) = (
             built("0.10.4", None, "brew"),
             built("0.10.5", None, "tarball"),
         );
-        let hour = AGAIN.as_millis() as u64;
+        let again = AGAIN.as_millis() as u64;
         assert!(due(&Value::Null, &here, &there, 0));
         let tried =
             |ended: &str| json!({"here": here, "there": there, "at": 1_000, "ended": ended});
         // Running, or done with the builds still apart (Homebrew without
-        // the release yet): the same pair again in an hour.
+        // the release yet): the same pair again five minutes on.
+        assert_eq!(AGAIN, Duration::from_secs(5 * 60));
         for ended in ["running", "ok"] {
-            assert!(!due(&tried(ended), &here, &there, 1_000 + hour - 1));
-            assert!(due(&tried(ended), &here, &there, 1_000 + hour));
+            assert!(!due(&tried(ended), &here, &there, 1_000 + again - 1));
+            assert!(due(&tried(ended), &here, &there, 1_000 + again));
         }
         // Failed: never again on its own for that pair.
-        assert!(!due(&tried("failed"), &here, &there, 1_000 + 100 * hour));
+        assert!(!due(&tried("failed"), &here, &there, 1_000 + 100 * again));
         // Another build at either end is another pair.
         assert!(due(
             &tried("failed"),
@@ -3499,11 +4646,12 @@ mod tests {
             .find(|dir| dir.join("agent").is_file())?
             .to_owned();
         let agent = built.join("agent");
-        let runs = std::process::Command::new(&agent)
-            .args(["sandbox", "--", "true"])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let runs = agent_client::process::status(
+            std::process::Command::new(&agent)
+                .args(["sandbox", "--", "true"])
+                .stderr(std::process::Stdio::null()),
+        )
+        .is_ok_and(|status| status.success());
         let temporary = std::fs::canonicalize(std::env::temp_dir()).ok()?;
         let built = std::fs::canonicalize(&built).ok()?;
         if !runs || built.starts_with(&temporary) || built.starts_with("/tmp") {

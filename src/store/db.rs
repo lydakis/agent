@@ -1,3 +1,5 @@
+mod message_pairs;
+
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
 /// its length) unpacked, a plain one as it is. `unpacked!(n)` reads the
@@ -20,15 +22,18 @@ macro_rules! unpacked {
         )
     };
 }
+mod relations;
 use crate::rules::{Rules, Ruling};
 use crate::{
     Error, Result,
     codec::Family,
     fail, fail_with,
+    output::Reply,
     provider::{ToolCall, Usage},
-    tools::{Declared, Outcome, ToolList},
+    tools::{Choice, Declared, Outcome, Select, Sets, ToolList, ToolSet},
 };
 use bytes::Bytes;
+pub use relations::{Flag, Placed, RelatesTo};
 use rusqlite::{Connection, OptionalExtension, config::DbConfig, params};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
@@ -120,6 +125,15 @@ impl Serialize for Holding {
         }
         map.end()
     }
+}
+fn unlisted(list: &ToolList) -> bool {
+    list.digest().is_none()
+}
+fn list_digest<S: serde::Serializer>(
+    list: &ToolList,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(list.digest().unwrap_or_default())
 }
 /// How the daemon takes one call, from [`Bot::plan`]: what holds it, what
 /// the command rules make of it, and where it runs.
@@ -244,9 +258,30 @@ pub struct Bot {
     /// call is recorded with the tool's fixed result. A bot it creates
     /// takes them unless its client declares others; a fork keeps them.
     /// One list, stored once and shared by every bot that holds it; the
-    /// record shows it with its digest.
+    /// record shows it with its digest. What the bot has: the tool sets it
+    /// follows and its own list, through its selection (`choice`).
     #[serde(flatten)]
     pub declared: Holding,
+    /// Its own list, which `declare` sets: all of `declared` for a bot
+    /// that follows no set and selects nothing.
+    #[serde(
+        rename = "own_digest",
+        skip_serializing_if = "unlisted",
+        serialize_with = "list_digest"
+    )]
+    pub own: ToolList,
+    /// The tool sets it follows, by name, and which of their tools and its
+    /// own it takes.
+    #[serde(flatten)]
+    pub choice: crate::tools::Choice,
+    /// The sets it names that the daemon holds none of now: they give it
+    /// nothing until one is declared.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_sets: Vec<String>,
+    /// The tool sets it was resolved with, which say what a gate that
+    /// names a set holds ([`Bot::holds`]).
+    #[serde(skip)]
+    pub sets: Arc<Sets>,
     /// The bot whose client created or forked this one, as that client
     /// declared it (the CLI takes it from `AGENT_BOT`). Bots are peers;
     /// this is lineage for people, not authority.
@@ -331,6 +366,16 @@ pub struct Bot {
     /// it: a fact about the bot, kept and listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// What its next model call reads before anything new, in tokens: its
+    /// last round's input and what that round wrote, the last attempt's
+    /// after a fallback. A summary's own call is not its conversation's.
+    /// `None` until its first round; a fork's until its own first.
+    #[serde(rename = "context_tokens", skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    /// The context window of the model that served that round, when the
+    /// daemon knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 /// A bot's denials under one gate tag in the turn that gave the last: how
 /// many in a row, reset when a call every gate allowed starts, and which of
@@ -411,6 +456,12 @@ pub struct Settings {
     /// leaves only the hard limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_turn_compact_percent: Option<u64>,
+    /// The share of the model's context window a request may send, once
+    /// the bot's last call gives its bytes a token: the input limit when
+    /// it comes before `context_bytes`, the rest headroom for what the
+    /// estimate misses. Codex's `effective_context_window_percent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_window_percent: Option<u64>,
     /// After each of its turns finishes, prune the bot to this many turns'
     /// records; none keeps them until an explicit `prune`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -444,6 +495,16 @@ pub struct Settings {
     /// the person's `[context_windows]`, as `speeds`.
     #[serde(default, skip_serializing_if = "crate::provider::Windows::is_empty")]
     pub context_windows: crate::provider::Windows,
+    /// The input tokens past which each model's provider prices a whole
+    /// request at its long-context rates, by `PROVIDER/MODEL` pattern as
+    /// `speeds` takes them: a call past its model's is filed under the
+    /// `long` tier in `usage`. Its client sends the thresholds of the
+    /// person's price sheet, as `speeds`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::provider::LongContext::is_empty"
+    )]
+    pub long_context: crate::provider::LongContext,
     /// How its shell, write and edit calls are confined, by Codex's
     /// sandbox modes; none runs them unconfined.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -482,8 +543,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<usize>,
     /// Replies in a row the model's own output cap may cut short in one of
-    /// its turns, the last ending the turn on it; each before goes dropped,
-    /// the model told. Unset, `MAX_DROPS`.
+    /// its turns, the last ending the turn on it; each is kept, marked as
+    /// cut, and the model told. Unset, `MAX_DROPS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_drops: Option<usize>,
     /// Times in a row the daemon's process may end while one of its turns
@@ -526,8 +587,8 @@ pub struct Settings {
     pub approval_policy: Option<ApprovalPolicy>,
     /// Tools left out of what its model is shown and callable only as
     /// steps of a script: each by name, the daemon's or its client's, and
-    /// `"*"` for every one of the daemon's tools that runs as a step
-    /// ([`crate::tools::STEP_TOOLS`]). `"*"` hides nothing while the bot
+    /// `"*"` for the daemon's shell and file tools
+    /// ([`crate::tools::STAR_TOOLS`]). `"*"` hides nothing while the bot
     /// has no declared tool that takes steps. A bot made by another takes
     /// its creator's unless its client sets one; an empty list hides
     /// nothing. Unset, every tool is shown.
@@ -546,6 +607,9 @@ pub const NAMESPACE_BYTES: usize = 128;
 /// The most names a bot's `steps_only` lists.
 pub const STEPS_ONLY_NAMES: usize = 256;
 /// Why a call that would need approval fails on a bot that never asks.
+/// Why a command's call takes no step of the bot's own tools.
+pub const COMMAND_STEPS: &str =
+    "a command's call runs only its client's own steps: the command is one already";
 pub const NEVER_ASKS: &str =
     "approval_policy is never: this call would need approval, and no one is asked";
 /// How a bot's gated calls are decided, by Codex's `approval_policy`
@@ -587,6 +651,9 @@ pub fn compact_threshold(window: u64) -> u64 {
 /// The soft limit's percent of the window unless the bot sets
 /// `post_turn_compact_percent`.
 pub const POST_TURN_COMPACT_PERCENT: u64 = 70;
+/// The share of the window a request may send unless the bot sets
+/// `usable_window_percent`: Codex's default.
+pub const USABLE_WINDOW_PERCENT: u64 = 95;
 const MIN_CONTEXT_ITEMS: usize = 2;
 /// Replies in a row the model's cap may cut short before a turn ends on
 /// the last, unless the bot sets `max_drops`.
@@ -625,6 +692,10 @@ impl Settings {
             .unwrap_or(POST_TURN_COMPACT_PERCENT);
         let hard = self.compact_tokens(window)?;
         (percent > 0).then(|| (window * percent / 100).min(hard))
+    }
+    /// The percent of the model's context window a request may send.
+    pub fn usable_window_percent(&self) -> u64 {
+        self.usable_window_percent.unwrap_or(USABLE_WINDOW_PERCENT)
     }
     /// Model calls a turn may make; unset, more than any turn reaches.
     pub fn max_rounds(&self) -> usize {
@@ -673,6 +744,9 @@ impl Settings {
         }
         if self.context_windows.is_empty() {
             self.context_windows = creator.context_windows.clone();
+        }
+        if self.long_context.is_empty() {
+            self.long_context = creator.long_context.clone();
         }
         if creator.never_asks() {
             self.approval_policy = creator.approval_policy;
@@ -792,6 +866,12 @@ impl Settings {
                 "post_turn_compact_percent is a percentage from 0 to 100; 0 turns it off",
             );
         }
+        if self
+            .usable_window_percent
+            .is_some_and(|n| !(1..=100).contains(&n))
+        {
+            return refuse("usable_window_percent is a percentage from 1 to 100");
+        }
         if self.max_rounds == Some(0) {
             return refuse("max_rounds is at least 1");
         }
@@ -872,8 +952,11 @@ impl Settings {
         }
         if crate::output::encoded_len(&self.speeds).unwrap_or(usize::MAX) > ENV_JSON
             || crate::output::encoded_len(&self.context_windows).unwrap_or(usize::MAX) > ENV_JSON
+            || crate::output::encoded_len(&self.long_context).unwrap_or(usize::MAX) > ENV_JSON
         {
-            return refuse("speeds and context_windows each take at most 16 KiB as JSON");
+            return refuse(
+                "speeds, context_windows and long_context each take at most 16 KiB as JSON",
+            );
         }
         for (name, value) in &self.env {
             // A name a shell can set: a letter or `_`, then letters,
@@ -920,6 +1003,7 @@ impl Settings {
             "compact_keep":self.compact_keep(),"compact_tokens":self.compact_tokens,
             "post_turn_compact_percent":self.post_turn_compact_percent
                 .unwrap_or(POST_TURN_COMPACT_PERCENT),
+            "usable_window_percent":self.usable_window_percent(),
             "keep_turns":self.keep_turns,"max_rounds":self.max_rounds,
             "max_drops":self.max_drops(),
             // Null when never set: the daemon's own limit applies.
@@ -936,7 +1020,8 @@ impl Settings {
             "unix_sockets":self.unix_sockets,"domains":self.domains,
             "rules":self.rules,"env":self.env,"approval_policy":self.approval_policy,
             "steps_only":self.steps_only,"speeds":self.speeds,
-            "context_windows":self.context_windows,"namespace":self.namespace})
+            "context_windows":self.context_windows,"long_context":self.long_context,
+            "namespace":self.namespace})
     }
     fn stored(&self) -> Result<Option<String>> {
         Ok((*self != Self::default())
@@ -957,7 +1042,7 @@ pub fn web(name: &str) -> bool {
     matches!(name, "web_fetch" | "web_search")
 }
 /// Every setting's name, as `create` and `configure` take it.
-pub const SETTINGS: [&str; 31] = [
+pub const SETTINGS: [&str; 33] = [
     "context_bytes",
     "context_items",
     "note_turns",
@@ -965,6 +1050,7 @@ pub const SETTINGS: [&str; 31] = [
     "compact_keep",
     "compact_tokens",
     "post_turn_compact_percent",
+    "usable_window_percent",
     "keep_turns",
     "approval_hold_ms",
     "max_output_tokens",
@@ -988,6 +1074,7 @@ pub const SETTINGS: [&str; 31] = [
     "steps_only",
     "speeds",
     "context_windows",
+    "long_context",
     "namespace",
 ];
 /// Settings as their stored fields, those at their defaults left out.
@@ -1302,6 +1389,16 @@ impl Bot {
     pub fn gated(&self, call: &ToolCall, workspace: &std::path::Path, rules: &Rules) -> bool {
         !self.settings.never_asks() && self.held(call, workspace, rules)
     }
+    /// Whether `gate` holds calls of `tool`: it names the tool, or a set
+    /// the bot follows that has a tool of that name. The one test of a
+    /// gate against a tool; a set the bot does not follow holds nothing.
+    pub fn holds(&self, gate: &Gate, tool: &str) -> bool {
+        gate.holds(tool, &self.choice, &self.sets)
+    }
+    /// Whether one of its gates holds calls of `tool`.
+    pub fn gates_hold(&self, tool: &str) -> bool {
+        self.gates.iter().any(|gate| self.holds(gate, tool))
+    }
     /// Whether this call would wait for a verdict, but the bot never asks,
     /// so it is refused: an escape from the sandbox as when no gate holds
     /// it, any other call for needing approval.
@@ -1329,7 +1426,7 @@ impl Bot {
         let confinable = self.sandboxed() && crate::sandbox::confinable(&call.name);
         // As `confines` finds it: false for a tool no sandbox holds.
         let confines = confinable && self.confines(call, workspace);
-        let held = gated(&self.gates, &call.name)
+        let held = self.gates_hold(&call.name)
             && self.may_call(&call.name)
             && !self.declared(&call.name).is_some_and(|tool| tool.steps)
             && fits()
@@ -1363,7 +1460,7 @@ impl Bot {
     /// Whether one of the bot's gates holds this call, from its model, back,
     /// asked or not: never a call of a tool kept for steps, which is refused.
     fn held(&self, call: &ToolCall, workspace: &std::path::Path, rules: &Rules) -> bool {
-        gated(&self.gates, &call.name)
+        self.gates_hold(&call.name)
             && self.may_call(&call.name)
             && !self.steps_only(&call.name)
             && !self.declared(&call.name).is_some_and(|tool| tool.steps)
@@ -1456,6 +1553,11 @@ impl Bot {
     pub fn callable(&self) -> &[String] {
         self.allowed.as_deref().unwrap_or(&self.tools)
     }
+    /// Whether a call of `name` may answer with the end mark: `close_agent`,
+    /// closing this bot, or a declared tool whose result carries it.
+    pub fn may_end_turn(&self, name: &str) -> bool {
+        name == "close_agent" || self.declared(name).is_some_and(|tool| tool.ends_turn)
+    }
     /// The declared tool `name`, when the bot may call it: a fork's allowed
     /// list narrows declared tools as it does the daemon's.
     pub fn declared(&self, name: &str) -> Option<&Declared> {
@@ -1506,8 +1608,8 @@ impl Bot {
     }
     /// Whether `name` is left out of what its model is shown, callable only
     /// as a step of a script: named in its `steps_only`, or one of the
-    /// daemon's step tools under `"*"` while it has a declared tool that
-    /// takes steps. A direct call of it is `tool_not_available`.
+    /// daemon's shell and file tools under `"*"` while it has a declared
+    /// tool that takes steps. A direct call of it is `tool_not_available`.
     pub fn steps_only(&self, name: &str) -> bool {
         let Some(names) = &self.settings.steps_only else {
             return false;
@@ -1518,7 +1620,7 @@ impl Bot {
         // What is shown, not what the bot may call: a fork that `allow`
         // narrows is shown its source's tools, as its prompt cache is.
         names.iter().any(|hidden| hidden == "*")
-            && crate::tools::STEP_TOOLS.contains(&name)
+            && crate::tools::STAR_TOOLS.contains(&name)
             && !(self.declared.iter()).any(|tool| tool.name == name)
             && (self.declared.iter()).any(|tool| tool.steps)
     }
@@ -1592,6 +1694,12 @@ pub struct Binding<'a> {
     /// The tools its client declares, already checked; `None` takes its
     /// creator's.
     pub declared: Option<&'a ToolList>,
+    /// The tool sets it follows; `None` takes its creator's, but those its
+    /// creator's followers do not pass on.
+    pub sets: Option<&'a [String]>,
+    /// Which of its client tools it takes: `Some(None)` every one, `None`
+    /// its creator's selection.
+    pub select: Option<Option<&'a Select>>,
     /// The client's idempotency key: a resend with the same key and fields
     /// gets the bot it made.
     pub request_id: Option<&'a str>,
@@ -1640,6 +1748,9 @@ pub struct TurnOptions {
     pub model: Option<String>,
     /// The effort level this turn runs at; none is the bot's own.
     pub effort: Option<String>,
+    /// The speed this turn's calls on its own model are served at; none
+    /// is the bot's own.
+    pub speed: Option<crate::provider::Speed>,
     pub delivery: Delivery,
     /// A strict steer: for this running turn or nobody. Never absorbed by
     /// another turn, never started as new work; `stale_turn` instead.
@@ -1654,6 +1765,9 @@ pub struct TurnOptions {
     /// them; none with no `from` or `origin` either is the daemon's own
     /// person, unnamed.
     pub person: Option<String>,
+    /// The words came from speech, as the submitting client transcribed
+    /// them, not typing.
+    pub spoken: bool,
     /// Turns whose words the store copies after this prompt's, each with
     /// who wrote them.
     pub quotes: Vec<QuoteRef>,
@@ -1679,6 +1793,9 @@ pub struct TurnOptions {
     /// such as a dropped reply: no budget refuses it, since that turn's
     /// calls are what the budget bounds, and its last call should read it.
     pub fact: bool,
+    /// What the message says of an entry already in the bot's history,
+    /// which happens when a turn takes it in.
+    pub relates_to: Option<RelatesTo>,
 }
 /// A message's provenance as its first admission checked it: its
 /// sender's bot id, and the words it quoted as JSON.
@@ -1779,9 +1896,14 @@ const UNTELLING: &str = "UPDATE processes SET told=0 WHERE id IN (
 /// The origin of the message that tells a bot its background commands
 /// ended.
 pub const BACKGROUND_ORIGIN: &str = "background";
-/// The origin of the message that tells a bot its last reply was dropped:
-/// the model's own output cap cut it short.
+/// The origin of the message that tells a bot its last reply was cut short
+/// by the model's own output cap.
 pub const LIMIT_ORIGIN: &str = "limit";
+/// The error a call in a reply the model's output cap cut is answered
+/// with, never run, as Pi answers it; and its detail.
+pub const CUT_CALL: &str = "output_limit";
+pub const CUT_CALL_DETAIL: &str =
+    "not run: the output limit cut this reply short, so its arguments may be incomplete";
 /// The fields of a result that say how its command ended, in the order
 /// `UNTOLD` reads them.
 const ENDED: [&str; 9] = [
@@ -1904,6 +2026,15 @@ pub const HOLD_MS: u64 = agent_client::HOLD_MS;
 /// The longest hold a bot may ask for.
 pub const HOLD_MAX_MS: u64 = 365 * 86_400_000;
 pub const HOLD_LAST_MS: u64 = 3_600_000;
+/// A view the provider refused with a 400 alone, taken for the model's
+/// whole window for the rest of its turn: the bytes and tokens the turn's
+/// estimate reads from it, and what the bot had recorded before, which it
+/// keeps if the call sent once more is refused too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Unproven {
+    pub sent: (u64, u64),
+    pub before: Option<(u64, u64)>,
+}
 /// A turn parked on handles; it holds no task or memory until they resolve.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Waiting {
@@ -1997,11 +2128,19 @@ pub struct Waiting {
     /// view as past the model's window: a second refusal ends the turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refilled: bool,
+    /// The unfinished call fell back to standard speed after capacity
+    /// refused its faster tier: its later attempts go at standard too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standard: bool,
     /// The provider refused the unfinished call's view as past the model's
     /// window, with the refusal's detail, and no summary has made room
     /// yet: the turn summarizes first as it resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// That refusal was a 400 alone, whose view the turn counts as the
+    /// model's window until a call after it is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unproven: Option<Unproven>,
     /// What the command rules made of the calls still to run, as their
     /// round was announced, by call id: read from them as the park resumes.
     #[serde(skip)]
@@ -2049,16 +2188,19 @@ impl Waiting {
 pub struct Gate {
     pub tag: String,
     pub tools: Vec<String>,
+    /// Tool sets: the gate also holds every tool the bot has from a set
+    /// it names and follows ([`Bot::holds`]), a tool that joins the set
+    /// later too. Kept as given: a set it does not follow holds nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
     /// A call still without this gate's verdict this long after it was
     /// announced is denied, and its turn ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_ms: Option<u64>,
 }
-fn gated(gates: &[Gate], tool: &str) -> bool {
-    gates.iter().any(|g| g.tools.iter().any(|t| t == tool))
-}
 /// A new bot's gates: every gate it descends from plus its own, each kept to
-/// the bot's tools. Gates with the same tag merge, keeping the shorter expiry.
+/// the bot's tools, and the sets each names. Gates with the same tag merge,
+/// keeping the shorter expiry.
 pub fn merge_gates<'a>(gates: impl IntoIterator<Item = &'a Gate>, tools: &[String]) -> Vec<Gate> {
     let mut merged: Vec<Gate> = Vec::new();
     for gate in gates {
@@ -2070,6 +2212,13 @@ pub fn merge_gates<'a>(gates: impl IntoIterator<Item = &'a Gate>, tools: &[Strin
                         existing.tools.push(tool.clone());
                     }
                 }
+                let mut named: std::collections::HashSet<String> =
+                    existing.sets.iter().cloned().collect();
+                for set in &gate.sets {
+                    if named.insert(set.clone()) {
+                        existing.sets.push(set.clone());
+                    }
+                }
                 existing.expire_ms = match (existing.expire_ms, gate.expire_ms) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -2078,12 +2227,35 @@ pub fn merge_gates<'a>(gates: impl IntoIterator<Item = &'a Gate>, tools: &[Strin
             None => merged.push(Gate {
                 tag: gate.tag.clone(),
                 tools: kept.cloned().collect(),
+                sets: gate.sets.clone(),
                 expire_ms: gate.expire_ms,
             }),
         }
     }
-    merged.retain(|g| !g.tools.is_empty());
+    merged.retain(|g| !g.tools.is_empty() || !g.sets.is_empty());
     merged
+}
+impl Gate {
+    /// Whether it holds calls of `tool` for a bot that chose `choice` of
+    /// `sets`: it names the tool, or a set the bot follows that has a tool
+    /// of that name. A set the bot does not follow holds nothing.
+    pub fn holds(&self, tool: &str, choice: &crate::tools::Choice, sets: &Sets) -> bool {
+        if self.tools.iter().any(|t| t == tool) {
+            return true;
+        }
+        if self.sets.is_empty() || choice.sets.is_empty() {
+            return false;
+        }
+        // One pass over each list: both may name thousands of sets, and
+        // this runs on the daemon's thread for each call it decides.
+        let named: std::collections::HashSet<&str> = self.sets.iter().map(String::as_str).collect();
+        choice.sets.iter().any(|set| {
+            named.contains(set.as_str())
+                && sets
+                    .get(set)
+                    .is_some_and(|held| held.tools.iter().any(|t| t.name == tool))
+        })
+    }
 }
 /// An answered call's result when nobody answered it in time.
 pub fn unserved(detail: String) -> Outcome {
@@ -2093,6 +2265,8 @@ pub fn unserved(detail: String) -> Outcome {
         files: Default::default(),
         parts: Vec::new(),
         failed: true,
+        dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 /// The tools a gate may hold back: the daemon's a bot has and those its
@@ -2377,6 +2551,8 @@ pub struct Capture {
     pub workspace: Option<String>,
     pub model: String,
     pub effort: Option<String>,
+    /// The turn's own speed, else the bot's.
+    pub speed: Option<crate::provider::Speed>,
 }
 /// A daemon step a client asked for: step `step` of call `call_id`, of
 /// the daemon's tool `tool`.
@@ -2474,6 +2650,8 @@ pub struct LiftedRun {
     pub workspace: Option<String>,
     pub model: String,
     pub effort: Option<String>,
+    /// The turn's own speed, else the bot's now.
+    pub speed: Option<crate::provider::Speed>,
     /// What the command rules made of it as its round was announced.
     pub ruling: Option<String>,
     /// Whether it runs in its bot's sandbox.
@@ -2503,6 +2681,9 @@ pub struct Answered {
     /// The background command of a call a message lifted that this may
     /// have decided or answered: its caller checks it.
     pub lifted: Option<i64>,
+    /// A command's call that this answered: its id, and the result the
+    /// command waiting on it is given.
+    pub called: Option<(String, Value)>,
 }
 /// The fields of a stored item that say which calls it plans, in either
 /// encoding: a Responses `function_call` or `custom_tool_call`, or an Anthropic message's
@@ -2675,6 +2856,43 @@ pub struct ElisionPlan {
     pub results: i64,
     pub saved_bytes: i64,
 }
+/// What a stored item is, for where a cut inside a turn may fall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Result,
+    Message,
+    /// The model's output that calls a tool, whose result follows it.
+    Call,
+    /// The model's other output: a reply, or its reasoning.
+    Output,
+}
+impl Part {
+    fn of(item: &[u8]) -> Part {
+        if super::context::is_tool_result(item) {
+            Part::Result
+        } else if !super::context::model_output(item) {
+            Part::Message
+        } else if super::context::calls_tool(item) {
+            Part::Call
+        } else {
+            Part::Output
+        }
+    }
+    /// Whether a cut may fall at `next`, the item after this one: the
+    /// start of a round, after a tool result and not one, so no call is
+    /// parted from its result; or a message someone sent the bot after
+    /// another message or after the model's reply (a steer or note after
+    /// the prompt, another note, or the words the model answered with), so
+    /// a turn of notes and replies with no rounds can be split, as Pi cuts
+    /// at any message but a tool result.
+    fn starts(self, next: Part) -> bool {
+        match self {
+            Part::Result => next != Part::Result,
+            Part::Message | Part::Output => next == Part::Message,
+            Part::Call => false,
+        }
+    }
+}
 /// A summary started as `turn` ended, planned while the bot's summary
 /// was `base` and its model and summarizer were `setup`
 /// ([`Bot::summary_setup`]).
@@ -2688,8 +2906,10 @@ pub struct AfterTurn {
 #[derive(Debug, Clone)]
 pub struct CompactionPlan {
     /// Where the verbatim tail starts, the new context start: a turn's
-    /// prompt, or a round start inside a turn: the first item after a tool
-    /// result that is not one, a model output or an absorbed steer.
+    /// prompt, or inside a turn a round start, the first item after a tool
+    /// result that is not one, a model output or an absorbed steer, or a
+    /// message someone sent the bot that follows another or the model's
+    /// reply.
     pub cut: i64,
     /// For a cut inside a turn, that turn's prompt, sent whole ahead of it.
     pub pinned: Option<i64>,
@@ -2706,6 +2926,8 @@ pub struct CompactionPlan {
     /// A bounded step through a backlog larger than the budget: the span
     /// ends where the next step starts, not at the verbatim tail.
     pub catch_up: bool,
+    /// The most the summary may take: the summarizer's share of its budget,
+    /// and no more than what it replaces ([`Self::replaces`]).
     pub summary_bytes: usize,
     /// The elision floor the span is read under: results through it go to
     /// the summarizer as their stubs, which `sizes` counts.
@@ -2714,15 +2936,29 @@ pub struct CompactionPlan {
     /// of the threshold: the messages kept beside a pinned prompt take no
     /// more than it, newest first.
     pub keep_bytes: i64,
+    /// Whether the rest of the turn after `ids`, up to `cut`, is too large
+    /// for the request even as stubs: it goes unread, and the request
+    /// says so.
+    pub unread: bool,
 }
 impl CompactionPlan {
+    /// The characters a request asks for in a summary of at most `bytes`:
+    /// a model can aim at a count of characters but not of bytes. Half, so
+    /// a summary that keeps to it fits when written in Latin, Greek,
+    /// Cyrillic, Hebrew or Arabic letters, which take at most two bytes
+    /// each; English and code take one.
+    pub fn characters(bytes: usize) -> usize {
+        bytes / 2
+    }
     /// The summarizer request around the span's items: the previous summary
     /// to merge, if any, with its separating comma, and the request to
-    /// write, with its leading comma.
+    /// write, with its leading comma, after a note on the part left unread
+    /// when there is one.
     pub fn frame(
         family: Family,
         previous_summary: Option<&str>,
         summary_bytes: usize,
+        unread: bool,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut head = Vec::new();
         if let Some(previous) = previous_summary {
@@ -2731,18 +2967,41 @@ impl CompactionPlan {
             ))?;
             head.push(b',');
         }
-        let mut tail = family.user_item(&format!(
-            "[compaction request] Write the summary of the conversation above now, following your instructions. Keep the summary within {summary_bytes} UTF-8 bytes."
-        ))?;
-        tail.insert(0, b',');
+        let mut tail = Vec::new();
+        if unread {
+            tail.push(b',');
+            tail.extend(family.user_item(
+                "[not shown: the rest of this turn, larger than a summary request can take]",
+            )?);
+        }
+        tail.push(b',');
+        tail.extend(family.user_item(&format!(
+            "[compaction request] Write the summary of the conversation above now, following your instructions. Keep the summary within {} characters.",
+            Self::characters(summary_bytes)
+        ))?);
         Ok((head, tail))
+    }
+    /// Bound the summary by what it replaces: the previous summary and the
+    /// span, less a prompt the view keeps ahead of a cut inside its turn. A
+    /// summary any larger would make the view bigger, and the install
+    /// refuses it. False when the span takes nothing off the view.
+    fn replaces(&mut self) -> bool {
+        let kept = self
+            .pinned
+            .and_then(|prompt| self.ids.iter().position(|id| *id == prompt))
+            .map_or(0, |index| self.sizes[index] as usize);
+        let replaced = self.previous_summary.as_ref().map_or(0, String::len)
+            + self.sizes.iter().map(|size| *size as usize).sum::<usize>();
+        self.summary_bytes = self.summary_bytes.min(replaced.saturating_sub(kept));
+        self.summary_bytes > 0
     }
     /// The request that turns a copy of the bot's call into a summary
     /// request, with its leading comma: the client's instructions travel
     /// in it, since the copy keeps the bot's own.
     pub fn request(family: Family, instructions: &str, summary_bytes: usize) -> Result<Vec<u8>> {
         let mut request = family.user_item(&format!(
-            "[compaction request] Write the summary of the conversation above now, following these instructions, without calling tools. Keep the summary within {summary_bytes} UTF-8 bytes.\n\n{instructions}"
+            "[compaction request] Write the summary of the conversation above now, following these instructions, without calling tools. Keep the summary within {} characters.\n\n{instructions}",
+            Self::characters(summary_bytes)
         ))?;
         request.insert(0, b',');
         Ok(request)
@@ -2784,15 +3043,18 @@ pub struct CatchUp {
     elision: (i64, i64),
     /// A previous cut inside a turn: that turn's prompt and ordinal.
     partial: Option<(i64, i64)>,
-    /// The depth of the newest prompt on the lineage: the running turn's,
-    /// or the first the walk passes.
-    newest_prompt: Option<i64>,
     /// Verbatim tail byte/item targets, then input byte/item limits.
     bounds: (i64, i64, i64, i64),
     /// Where the next piece starts, and the child it continues from.
     next: Option<(i64, Option<i64>, Option<i64>)>,
     /// Rows inside the budget, in no particular order.
     rows: Vec<CatchUpRow>,
+    /// Whether every result is sized as its stub
+    /// ([`Database::compaction_plan`]).
+    stubbed: bool,
+    /// In a stubbed walk, the oldest prompt past the budget so far: where
+    /// a part left unread ends.
+    beyond: Option<CatchUpRow>,
 }
 impl CatchUp {
     pub fn done(&self) -> bool {
@@ -2817,6 +3079,8 @@ pub struct TurnContext {
     pub model: String,
     /// The effort level this turn runs at: its own, else the bot's.
     pub effort: Option<String>,
+    /// The speed this turn asked for; none runs at the bot's own.
+    pub speed: Option<crate::provider::Speed>,
     /// The token cap it was submitted with.
     pub budget: Option<TurnBudget>,
     /// The JSON Schema its reply follows, as JSON text, when it was
@@ -3133,6 +3397,9 @@ fn glob_in<T: Copy + Ord + From<u8>>(pattern: &[T], name: &[T]) -> bool {
 }
 pub struct Database {
     conn: Connection,
+    /// The background commands this open found lost, whose output the
+    /// daemon looks for in their files once (`take_lost`).
+    lost: Vec<LostRow>,
     /// Bounds on submissions waiting to start, turns and prompt bytes; zero
     /// is unbounded. Daemon configuration, set once after open.
     pending_limits: (usize, usize),
@@ -3161,6 +3428,18 @@ pub struct Database {
     live: HashMap<i64, Live>,
     /// What it shares with the readers and the service; see `Shared`.
     shared: Arc<Shared>,
+    /// The tool sets as the group in progress left them, when one of its
+    /// jobs changed one: published to `shared` once it commits.
+    sets_changed: Option<Arc<Sets>>,
+    /// The sets each running turn was shown, for the turns of bots whose
+    /// sets changed while they ran: every read of the bot for that turn
+    /// resolves with them, so a call is checked as the model was shown it.
+    /// Taken when a set changes under a running turn, dropped as the turn
+    /// ends; memory only, so a turn resumed after a restart reads the
+    /// stored sets.
+    pins: HashMap<i64, Arc<Sets>>,
+    /// The turns the group in progress pinned, unpinned if it abandons.
+    pinned_now: Vec<i64>,
     /// A reader: held verdicts are the shared copy, not `live`.
     reading: bool,
     /// Each turn's `live` entry as it was before the current group changed
@@ -3189,6 +3468,266 @@ pub struct Database {
     calls_ended: Vec<(i64, String)>,
     /// Where an answered call's end is told: the daemon's steps of it.
     call_ends: Option<CallEnds>,
+    /// The daemon steps of calls still running, as they were asked and
+    /// how they ended, written to `step_calls` with their call's end.
+    held_steps: HeldSteps,
+}
+/// A savepoint whose statements are kept prepared, for the writes every
+/// daemon step makes: one rusqlite opens parses its SQL each time. Rolled
+/// back unless committed, as one rusqlite opens is.
+struct Quick<'a> {
+    conn: &'a Connection,
+    done: bool,
+}
+impl<'a> Quick<'a> {
+    fn savepoint(conn: &'a Connection) -> Result<Self> {
+        conn.prepare_cached("SAVEPOINT quick")?.execute([])?;
+        Ok(Self { conn, done: false })
+    }
+    fn commit(mut self) -> Result<()> {
+        self.conn.prepare_cached("RELEASE quick")?.execute([])?;
+        self.done = true;
+        Ok(())
+    }
+}
+impl std::ops::Deref for Quick<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+impl Drop for Quick<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.execute_batch("ROLLBACK TO quick; RELEASE quick");
+        }
+    }
+}
+/// The most bytes of daemon steps held for their calls' ends: past it,
+/// the ended ones are written at once, as their calls' ends would.
+const HELD_STEP_BYTES: usize = 32 << 20;
+/// What a call's daemon steps were asked and how they ended, held from
+/// each step's start till its call ends, which writes the call's ended
+/// steps to `step_calls` in one go: keeping each as it ended would add a
+/// write to every step's commit. A daemon that stops without its store
+/// closing loses the steps of calls still running; their rows in the
+/// audit trail and their events stay.
+#[derive(Default)]
+struct HeldSteps {
+    /// By turn, then call: its steps, in the order they started.
+    turns: HashMap<i64, HashMap<String, Vec<HeldStep>>>,
+    /// The steps held, and their words' bytes.
+    steps: usize,
+    bytes: usize,
+    /// What to undo, newest last, if what changed them does not commit.
+    undo: Vec<HeldUndo>,
+}
+/// One step, its words in one piece: one allocation a step, where one for
+/// each part would multiply what memory holds.
+struct HeldStep {
+    audit: i64,
+    /// Its id (`CALL/STEP`), tool, arguments and, once it ended, its
+    /// output, one after another.
+    text: String,
+    /// Where its tool, its arguments and its output start in `text`.
+    at: [u32; 3],
+    /// Once it ended: whether it failed.
+    failed: Option<bool>,
+}
+enum HeldUndo {
+    Started(i64, String, i64),
+    Ended(i64, String, i64),
+    Taken(i64, String, Vec<HeldStep>),
+}
+/// Which held steps to write.
+enum HeldOf<'a> {
+    /// Every ended step of call `CALL`.
+    Call(&'a str),
+    /// Step `CALL/STEP`, once ended.
+    Step(&'a str),
+    /// Every ended step of the turn.
+    Turn,
+}
+impl HeldStep {
+    fn id(&self) -> &str {
+        &self.text[..self.at[0] as usize]
+    }
+    fn name(&self) -> &str {
+        &self.text[self.at[0] as usize..self.at[1] as usize]
+    }
+    fn arguments(&self) -> &str {
+        &self.text[self.at[1] as usize..self.at[2] as usize]
+    }
+    /// Its output, once it ended.
+    fn output(&self) -> Option<&str> {
+        self.failed.map(|_| &self.text[self.at[2] as usize..])
+    }
+}
+impl HeldSteps {
+    /// Daemon step `id` (`CALL/STEP`) of `turn` started, allowed as audit
+    /// row `audit`.
+    fn start(&mut self, turn: i64, id: &str, audit: i64, name: &str, arguments: &str) {
+        let Some(call) = step_parent(id) else {
+            return;
+        };
+        let mut text = String::with_capacity(id.len() + name.len() + arguments.len());
+        text.push_str(id);
+        text.push_str(name);
+        text.push_str(arguments);
+        let at = [
+            id.len() as u32,
+            (id.len() + name.len()) as u32,
+            text.len() as u32,
+        ];
+        self.steps += 1;
+        self.bytes += text.len();
+        let calls = self.turns.entry(turn).or_default();
+        match calls.get_mut(call) {
+            Some(steps) => steps.push(HeldStep {
+                audit,
+                text,
+                at,
+                failed: None,
+            }),
+            None => {
+                calls.insert(
+                    call.to_owned(),
+                    vec![HeldStep {
+                        audit,
+                        text,
+                        at,
+                        failed: None,
+                    }],
+                );
+            }
+        }
+        self.undo
+            .push(HeldUndo::Started(turn, call.to_owned(), audit));
+    }
+    /// Daemon step `id` of `turn` ended: `output`, as its script read it.
+    fn end(&mut self, turn: i64, id: &str, output: &str, failed: bool) {
+        let Some(call) = step_parent(id) else {
+            return;
+        };
+        let Some(steps) = self
+            .turns
+            .get_mut(&turn)
+            .and_then(|calls| calls.get_mut(call))
+        else {
+            return;
+        };
+        // Most often the newest: a call runs one daemon step at a time.
+        let Some(step) = steps.iter_mut().rev().find(|step| step.id() == id) else {
+            return;
+        };
+        if step.failed.is_none() {
+            step.text.push_str(output);
+            step.failed = Some(failed);
+            self.bytes += output.len();
+            self.undo
+                .push(HeldUndo::Ended(turn, call.to_owned(), step.audit));
+        }
+    }
+    /// Whether any step of call `call` of `turn` is held.
+    fn any(&self, turn: i64, call: &str) -> bool {
+        (self.turns.get(&turn))
+            .and_then(|calls| calls.get(call))
+            .is_some_and(|steps| !steps.is_empty())
+    }
+    /// Take out the ended steps of `turn` that `which` names, or of every
+    /// turn when `None`.
+    fn take(&mut self, turn: Option<i64>, which: HeldOf) -> Vec<(i64, &HeldStep)> {
+        let start = self.undo.len();
+        let turns: Vec<i64> = match turn {
+            Some(turn) => vec![turn],
+            None => self.turns.keys().copied().collect(),
+        };
+        for turn in turns {
+            let Some(calls) = self.turns.get_mut(&turn) else {
+                continue;
+            };
+            let named: Vec<String> = match which {
+                HeldOf::Call(call) => vec![call.to_owned()],
+                HeldOf::Step(id) => step_parent(id).map(str::to_owned).into_iter().collect(),
+                HeldOf::Turn => calls.keys().cloned().collect(),
+            };
+            for call in named {
+                let Some(steps) = calls.get_mut(&call) else {
+                    continue;
+                };
+                let (ended, running): (Vec<HeldStep>, Vec<HeldStep>) =
+                    std::mem::take(steps).into_iter().partition(|step| {
+                        step.failed.is_some()
+                            && match which {
+                                HeldOf::Step(id) => step.id() == id,
+                                _ => true,
+                            }
+                    });
+                *steps = running;
+                if steps.is_empty() {
+                    calls.remove(&call);
+                }
+                if !ended.is_empty() {
+                    self.steps -= ended.len();
+                    self.bytes -= ended.iter().map(|step| step.text.len()).sum::<usize>();
+                    self.undo.push(HeldUndo::Taken(turn, call, ended));
+                }
+            }
+            if calls.is_empty() {
+                self.turns.remove(&turn);
+            }
+        }
+        let mut taken: Vec<(i64, &HeldStep)> = (self.undo[start..].iter())
+            .flat_map(|undo| match undo {
+                HeldUndo::Taken(turn, _, steps) => steps.iter().map(|step| (*turn, step)).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        taken.sort_unstable_by_key(|(_, step)| step.audit);
+        taken
+    }
+    /// Put back what changed since the undo log held `mark` entries.
+    fn undo_to(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let undo = self.undo.pop().expect("longer than mark");
+            let (turn, call) = match &undo {
+                HeldUndo::Started(turn, call, _)
+                | HeldUndo::Ended(turn, call, _)
+                | HeldUndo::Taken(turn, call, _) => (*turn, call.clone()),
+            };
+            let calls = self.turns.entry(turn).or_default();
+            let steps = calls.entry(call.clone()).or_default();
+            match undo {
+                HeldUndo::Started(_, _, audit) => {
+                    if let Some(at) = steps.iter().rposition(|step| step.audit == audit) {
+                        let step = steps.remove(at);
+                        self.steps -= 1;
+                        self.bytes -= step.text.len();
+                    }
+                }
+                HeldUndo::Ended(_, _, audit) => {
+                    if let Some(step) = steps.iter_mut().find(|step| step.audit == audit)
+                        && step.failed.take().is_some()
+                    {
+                        let words = step.at[2] as usize;
+                        self.bytes -= step.text.len() - words;
+                        step.text.truncate(words);
+                    }
+                }
+                HeldUndo::Taken(_, _, taken) => {
+                    self.steps += taken.len();
+                    self.bytes += taken.iter().map(|step| step.text.len()).sum::<usize>();
+                    steps.extend(taken);
+                }
+            }
+            if steps.is_empty() {
+                calls.remove(&call);
+            }
+            if calls.is_empty() {
+                self.turns.remove(&turn);
+            }
+        }
+    }
 }
 /// Told each answered call that ended, by turn and id, from the storage
 /// worker, before any job of the group that ended it is answered.
@@ -3202,6 +3741,11 @@ pub type CallEnds = Box<dyn Fn(i64, String) + Send>;
 pub struct Shared {
     held: std::sync::Mutex<Arc<HashMap<i64, Held>>>,
     identities: std::sync::Mutex<Identities>,
+    /// The tool sets as of the last commit, read at open and replaced by
+    /// a commit that changed one, and what each bot's choice of them
+    /// resolved to, by the digests it depends on (`Choice::resolve`).
+    sets: std::sync::Mutex<Arc<Sets>>,
+    resolved: std::sync::Mutex<HashMap<Box<str>, ToolList>>,
     /// A turn of a bot with packed items ended: packing unpacks them.
     woken: tokio::sync::Notify,
 }
@@ -3306,6 +3850,23 @@ impl Shared {
         }
         identities.generation += 1;
     }
+    /// What `choice` over `own` resolves to with the tool sets as of the
+    /// last commit.
+    pub fn resolve(&self, choice: &Choice, own: &ToolList) -> Result<ToolList> {
+        choice.resolve(&self.sets(), own, &self.resolved)
+    }
+    /// The tool sets as of the last commit.
+    pub fn sets(&self) -> Arc<Sets> {
+        self.sets.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// A commit changed the tool sets to `sets`: every identity kept may
+    /// hold tools of the old ones.
+    fn sets_changed(&self, sets: Arc<Sets>) {
+        *self.sets.lock().unwrap_or_else(|e| e.into_inner()) = sets;
+        let mut identities = self.identities();
+        identities.known.clear();
+        identities.generation += 1;
+    }
 }
 /// What a bot's own requests are held to: who it is, its tools, and where
 /// it may write.
@@ -3316,7 +3877,16 @@ pub struct Identity {
     pub workspace: Option<String>,
     pub allowed: Option<Vec<String>>,
     pub declared: Holding,
+    /// Its own list and its choice, which `declared` resolves from: none
+    /// for a bot that follows no set and selects nothing, so an identity
+    /// kept in memory grows by a pointer.
+    chosen: Option<Box<Chosen>>,
     pub settings: Settings,
+}
+#[derive(Debug)]
+struct Chosen {
+    own: ToolList,
+    choice: Choice,
 }
 impl From<Bot> for Identity {
     fn from(bot: Bot) -> Self {
@@ -3326,11 +3896,33 @@ impl From<Bot> for Identity {
             workspace: bot.workspace,
             allowed: bot.allowed,
             declared: bot.declared,
+            chosen: (!bot.choice.is_empty()).then(|| {
+                Box::new(Chosen {
+                    own: bot.own,
+                    choice: bot.choice,
+                })
+            }),
             settings: bot.settings,
         }
     }
 }
 impl Identity {
+    /// Its own list: all of `declared` for a bot that follows no set and
+    /// selects nothing.
+    pub fn own(&self) -> &ToolList {
+        self.chosen
+            .as_ref()
+            .map_or(&self.declared.0, |chosen| &chosen.own)
+    }
+    /// The tool sets it follows and which of their tools and its own it
+    /// takes.
+    pub fn choice(&self) -> &Choice {
+        static NONE: Choice = Choice {
+            sets: Vec::new(),
+            select: None,
+        };
+        self.chosen.as_ref().map_or(&NONE, |chosen| &chosen.choice)
+    }
     /// Whether the bot's commands run in a sandbox.
     pub fn sandboxed(&self) -> bool {
         use crate::sandbox::Mode;
@@ -3343,9 +3935,9 @@ impl Identity {
 /// The bots columns an `Identity` is read from: a change to any of them,
 /// or the bot's deletion, makes its kept identity stale.
 const IDENTITY_TRIGGERS: &str = "
-    CREATE TEMP TRIGGER identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings,tool_choice
         ON main.bots BEGIN SELECT agent_identity_changed(OLD.id); END;
-    CREATE TEMP TRIGGER identity_deleted AFTER DELETE ON main.bots
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_deleted AFTER DELETE ON main.bots
         BEGIN SELECT agent_identity_changed(OLD.id); END;";
 /// Held verdicts as a listing sees them: the worker's own, in the group in
 /// progress, or the copy of its last commit's, on a reader.
@@ -3422,11 +4014,11 @@ const TURN_VIEW: &str = "m.id,m.bot,b.id,m.request_id,COALESCE(t.status,m.status
     json_extract(t.waiting,'$.halt'),json_extract(t.waiting,'$.load'),
     json_extract(t.waiting,'$.blocked'),m.held,m.due_ms,COALESCE(t.work,0),t.limited,m.turn,
     t.error,json_extract(t.waiting,'$.retrying'),json_extract(t.waiting,'$.holder'),
-    json_extract(t.waiting,'$.since_ms')";
+    json_extract(t.waiting,'$.since_ms'),COALESCE(t.cut,0)";
 /// Where `TURN_VIEW` reads: the message, its bot, and the turn it opened.
 const MESSAGE_FROM: &str = "messages m JOIN bots b ON b.name=m.bot LEFT JOIN turns t ON t.id=m.id";
 /// Columns `TURN_VIEW` takes, for queries that select more after it.
-const TURN_VIEW_COLUMNS: usize = 31;
+const TURN_VIEW_COLUMNS: usize = 32;
 /// A message's words, from `messages m` joined by `MESSAGE_NODE`: kept on
 /// the message, or once 4 KiB or more were taken in, read from its node.
 const MESSAGE_TEXT: &str = concat!(
@@ -3530,6 +4122,12 @@ fn turn_view(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     if let Some(limit) = r.get::<_, Option<String>>(25)? {
         view["limit"] = json!(limit);
     }
+    // Replies the model's output cap cut short in the turn, each kept and
+    // marked in its history: none is left out.
+    let cut = r.get::<_, i64>(31)?;
+    if cut > 0 {
+        view["cut"] = json!(cut);
+    }
     // A turn that failed says how: its error and detail, and the facts
     // beside them, under the view's own names where they meet.
     if let Some(failure) = r.get::<_, Option<String>>(27)?
@@ -3630,10 +4228,22 @@ pub fn cache_hit(cached: i64, input: i64) -> f64 {
 /// delegations, so the bound keeps every bot row, event, and request small.
 pub const MAX_GATES: usize = 8;
 /// A bot's gates as stored: none is NULL, so an ungated bot reads nothing.
-/// More than `MAX_GATES` is refused before anything is written.
+/// More than `MAX_GATES` is refused before anything is written, as are
+/// gates whose sets' names together take more than a declared list may,
+/// merged down a line of bots or not.
 fn stored_gates(gates: &[Gate]) -> Result<Option<String>> {
     if gates.len() > MAX_GATES {
         return fail_with("gate_limit", MAX_GATES.to_string());
+    }
+    let named: Vec<&[String]> = gates.iter().map(|gate| gate.sets.as_slice()).collect();
+    if serde_json::to_vec(&named)?.len() > crate::tools::DECLARED_BYTES {
+        return fail_with(
+            "invalid_gate",
+            format!(
+                "a bot's gates' sets may take up to {} bytes",
+                crate::tools::DECLARED_BYTES
+            ),
+        );
     }
     Ok((!gates.is_empty())
         .then(|| serde_json::to_string(gates))
@@ -3666,9 +4276,80 @@ fn drop_list(conn: &Connection, digest: Option<&str>) -> Result<()> {
     if let Some(digest) = digest {
         conn.prepare_cached(
             "DELETE FROM tool_lists WHERE digest=?1
-              AND NOT EXISTS(SELECT 1 FROM bots WHERE declared=?1)",
+              AND NOT EXISTS(SELECT 1 FROM bots WHERE declared=?1)
+              AND NOT EXISTS(SELECT 1 FROM tool_sets WHERE digest=?1)
+              AND NOT EXISTS(SELECT 1 FROM turn_sets, json_each(turn_sets.sets) j
+                             WHERE json_extract(j.value,'$[0]')=?1)",
         )?
         .execute([digest])?;
+    }
+    Ok(())
+}
+/// The tool sets the store keeps, each list found as [`tool_list`] finds it.
+fn stored_sets(conn: &Connection) -> Result<Sets> {
+    let rows: Vec<(String, String, bool)> = conn
+        .prepare_cached("SELECT name,digest,inherit FROM tool_sets")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut sets = Sets::default();
+    for (name, digest, inherit) in rows {
+        let tools = tool_list(conn, &digest)?;
+        sets.0.insert(name.into(), ToolSet { tools, inherit });
+    }
+    Ok(sets)
+}
+/// The sets a turn was shown, as `turn_sets` keeps them: each name with
+/// its list's digest and whether its followers' bots follow it.
+fn pinned_sets(sets: &Sets) -> Result<String> {
+    let kept: BTreeMap<&str, (Option<&str>, bool)> = (sets.0.iter())
+        .map(|(name, set)| (&**name, (set.tools.digest(), set.inherit)))
+        .collect();
+    Ok(serde_json::to_string(&kept)?)
+}
+/// The running turns a set changed under, each with the sets it was
+/// shown. A kept turn that is no longer running ends here, with the lists
+/// only it held.
+fn stored_pins(conn: &Connection) -> Result<HashMap<i64, Arc<Sets>>> {
+    let rows: Vec<(i64, String, bool)> = conn
+        .prepare_cached(
+            "SELECT turn,sets,EXISTS(SELECT 1 FROM bots WHERE running_turn=turn_sets.turn)
+             FROM turn_sets",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut pins = HashMap::new();
+    for (turn, kept, running) in rows {
+        let kept: BTreeMap<String, (Option<String>, bool)> = serde_json::from_str(&kept)?;
+        if !running {
+            unpin(
+                conn,
+                turn,
+                kept.values().map(|(digest, _)| digest.as_deref()),
+            )?;
+            continue;
+        }
+        let mut sets = Sets::default();
+        for (name, (digest, inherit)) in kept {
+            let tools = match digest {
+                Some(digest) => tool_list(conn, &digest)?,
+                None => ToolList::default(),
+            };
+            sets.0.insert(name.into(), ToolSet { tools, inherit });
+        }
+        pins.insert(turn, Arc::new(sets));
+    }
+    Ok(pins)
+}
+/// Let go of `turn`'s kept sets, and of each list only they held.
+fn unpin<'a>(
+    conn: &Connection,
+    turn: i64,
+    digests: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<()> {
+    conn.prepare_cached("DELETE FROM turn_sets WHERE turn=?")?
+        .execute([turn])?;
+    for digest in digests {
+        drop_list(conn, digest)?;
     }
     Ok(())
 }
@@ -4035,6 +4716,36 @@ impl Packing {
     pub fn bot_id(&self) -> i64 {
         self.bot_id
     }
+    /// How many items it packs, or unpacks.
+    pub fn items(&self) -> usize {
+        self.items.len()
+    }
+    /// Whether it unpacks a woken bot's items.
+    pub fn unpacks(&self) -> bool {
+        self.unpack
+    }
+}
+/// The store as a shrink (`store_shrink`) finds it, read on a reader: its
+/// pages, and the bots packing would pack now with the bytes of their
+/// items still plain.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shrinkable {
+    pub page_size: i64,
+    pub pages: i64,
+    /// Pages free inside the file, which a `VACUUM` gives back.
+    pub free_pages: i64,
+    pub due_bots: i64,
+    /// The bytes of the items of their histories not yet packed, from
+    /// `total_bytes`: what packing reads, a fork's inherited part counted
+    /// with it, pictures left out.
+    pub due_bytes: i64,
+}
+impl Shrinkable {
+    /// The bytes of the pages that hold anything: the most a `VACUUM`
+    /// writes, both into its temporary copy and back through the WAL.
+    pub fn used_bytes(&self) -> i64 {
+        (self.pages - self.free_pages) * self.page_size
+    }
 }
 /// What a process row runs: a background command, a terminal, or a
 /// detached command.
@@ -4053,6 +4764,16 @@ impl ProcessKind {
             ProcessKind::Detached => "detached",
         }
     }
+}
+
+/// A background command the daemon lost while it ran, found as the store
+/// opened: its handle, bot, and the turn and call its files are named by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostRow {
+    pub id: i64,
+    pub bot: String,
+    pub turn: i64,
+    pub call_id: String,
 }
 
 /// A detached command an earlier daemon started, as its row keeps it.
@@ -4098,7 +4819,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 115;
+    pub const SCHEMA: i32 = 127;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -4133,6 +4854,7 @@ impl Database {
         ))?;
         Ok(Self {
             conn,
+            lost: Vec::new(),
             pending_limits: (0, 0),
             max_depth: None,
             pending: (0, 0),
@@ -4149,9 +4871,13 @@ impl Database {
             stepped: Vec::new(),
             steps_gone: Vec::new(),
             steps_ended: HashMap::new(),
+            held_steps: HeldSteps::default(),
             files_gone: Vec::new(),
             calls_ended: Vec::new(),
             call_ends: None,
+            sets_changed: None,
+            pins: HashMap::new(),
+            pinned_now: Vec::new(),
         })
     }
 
@@ -4333,9 +5059,13 @@ impl Database {
         )?;
         conn.execute_batch(&format!("PRAGMA journal_size_limit={WAL_KEPT};"))?;
         // An older store is copied and the copy checked before migrating,
-        // so a release can go back to the store as it was.
+        // so a release can go back to the store as it was, unless every
+        // step it takes only adds ([`ADDS_ONLY`]): release/store_down.py
+        // takes those back with nothing lost.
         if version != 0 && version < Self::SCHEMA {
-            back_up(&conn, version)?;
+            if !only_adds(version) {
+                back_up(&conn, version)?;
+            }
             // A migration that rebuilds a table others point at runs with
             // foreign keys off, as SQLite's rebuild steps ask, and checks
             // them itself before it commits. Off only outside a transaction.
@@ -4399,11 +5129,13 @@ impl Database {
             CREATE TABLE IF NOT EXISTS declined(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 item BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS stop_notes(node INTEGER PRIMARY KEY REFERENCES nodes(id));
+            CREATE TABLE IF NOT EXISTS cut_replies(node INTEGER PRIMARY KEY REFERENCES nodes(id),
+                facts TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS openings(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 text TEXT, chars INTEGER);
             CREATE TABLE IF NOT EXISTS senders(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 bot TEXT, bot_id INTEGER, turn INTEGER, origin TEXT, person TEXT, quotes TEXT,
-                attached INTEGER);
+                attached INTEGER, spoken INTEGER);
             CREATE TABLE IF NOT EXISTS elisions(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 previous INTEGER REFERENCES elisions(node), through INTEGER NOT NULL,
                 saved INTEGER NOT NULL);
@@ -4441,7 +5173,8 @@ impl Database {
                 started_ms INTEGER, waiting_on TEXT, last_turn INTEGER, last_status TEXT,
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
-                family_start INTEGER, packed_node INTEGER);
+                family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
+                context_tokens INTEGER, context_window INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -4456,10 +5189,42 @@ impl Database {
                 WHERE configure_pending IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_declared ON bots(declared) WHERE declared IS NOT NULL;
             CREATE TABLE IF NOT EXISTS tool_lists(digest TEXT PRIMARY KEY, tools TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS tool_sets_digest ON tool_sets(digest);
+            CREATE TABLE IF NOT EXISTS turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS steps(turn INTEGER NOT NULL, call_id TEXT NOT NULL,
                 step_of TEXT NOT NULL, bot TEXT NOT NULL, audit INTEGER, started_ms INTEGER NOT NULL,
                 ended_ms INTEGER, PRIMARY KEY(turn,call_id)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS steps_running ON steps(turn,call_id) WHERE ended_ms IS NULL;
+            CREATE TABLE IF NOT EXISTS step_calls(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL,
+                call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, output TEXT,
+                failed INTEGER);
+            CREATE UNIQUE INDEX IF NOT EXISTS step_calls_call ON step_calls(turn,call_id);
+            CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
+                turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);
+            CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
+                kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
+                body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL, flag TEXT,
+                raised INTEGER, applied INTEGER);
+            CREATE INDEX IF NOT EXISTS relations_node ON relations(node);
+            CREATE INDEX IF NOT EXISTS relations_at ON relations(at);
+            CREATE INDEX IF NOT EXISTS relations_kind ON relations(bot_id,kind,id);
+            CREATE INDEX IF NOT EXISTS relations_message ON relations(message)
+                WHERE message IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS relations_request ON relations(bot_id,request_id)
+                WHERE request_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS relations_flag ON relations(bot_id,id) WHERE flag IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS relations_applied ON relations(applied)
+                WHERE applied IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS flags(bot_id INTEGER NOT NULL, flag TEXT NOT NULL,
+                node INTEGER NOT NULL, call_id TEXT NOT NULL, relation INTEGER NOT NULL,
+                PRIMARY KEY(bot_id,flag,node,call_id)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS flags_flag ON flags(flag,relation,bot_id);
+            CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
+                node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
+                WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS bot_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_id INTEGER NOT NULL CHECK(last_id>=0));
             INSERT OR IGNORE INTO bot_sequence VALUES (1,0);
@@ -4481,7 +5246,7 @@ impl Database {
                 origin TEXT, person TEXT, expected_turn INTEGER,
                 workspace TEXT, model TEXT, reasoning TEXT, budget_tokens INTEGER, budget_counts TEXT,
                 output_schema TEXT, wait_ms INTEGER, due_ms INTEGER, held TEXT,
-                sent_ms INTEGER, taken_ms INTEGER,
+                sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER,
                 UNIQUE(bot,request_id));
             CREATE INDEX IF NOT EXISTS messages_bot_id ON messages(bot,id);
             CREATE INDEX IF NOT EXISTS messages_turn ON messages(turn) WHERE turn IS NOT NULL;
@@ -4515,16 +5280,18 @@ impl Database {
                 tools_until_ms INTEGER, timed_rounds INTEGER NOT NULL DEFAULT 0,
                 timed_output_tokens INTEGER NOT NULL DEFAULT 0, model_ms INTEGER NOT NULL DEFAULT 0,
                 first_token_ms INTEGER NOT NULL DEFAULT 0,
-                restarts INTEGER NOT NULL DEFAULT 0, restart_head INTEGER);
+                restarts INTEGER NOT NULL DEFAULT 0, restart_head INTEGER, speed TEXT,
+                cut INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS turns_bot_id ON turns(bot,id);
             CREATE INDEX IF NOT EXISTS turns_started_ms ON turns(started_ms);
             CREATE TABLE IF NOT EXISTS turn_models(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-                model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+                model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard',
+                tier TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
                 cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
                 cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
                 timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
                 model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(turn,model,speed)) WITHOUT ROWID;
+                PRIMARY KEY(turn,model,speed,tier)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS retained_turns(turn INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
                 bot TEXT NOT NULL REFERENCES bots(name));
             CREATE INDEX IF NOT EXISTS retained_turns_bot ON retained_turns(bot,turn);
@@ -4556,7 +5323,8 @@ impl Database {
             CREATE TABLE IF NOT EXISTS answers(id INTEGER PRIMARY KEY AUTOINCREMENT, turn INTEGER NOT NULL REFERENCES turns(id),
                 call_id TEXT NOT NULL, tag TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL,
                 expires_ms INTEGER NOT NULL, output TEXT, failed INTEGER NOT NULL DEFAULT 0, paused_ms INTEGER,
-                parts TEXT, taken_ms INTEGER, process INTEGER, yielded INTEGER NOT NULL DEFAULT 0);
+                parts TEXT, taken_ms INTEGER, process INTEGER, yielded INTEGER NOT NULL DEFAULT 0,
+                parent TEXT, audit INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS answers_call ON answers(turn,call_id);
             CREATE INDEX IF NOT EXISTS answers_waiting ON answers(tag,id) WHERE output IS NULL;
             CREATE INDEX IF NOT EXISTS answers_paused ON answers(turn) WHERE paused_ms IS NOT NULL;
@@ -4607,12 +5375,42 @@ impl Database {
         // a row and nothing running: it waits on.
         // A detached command outlives the daemon by design: the daemon
         // that opens the store looks for it again (`detached_running`).
-        conn.execute(
-            "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
-             AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
-             AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)",
-            [json!({"error":"process_lost"}).to_string()],
-        )?;
+        // A call a message lifted that ran as one of these commands was cut
+        // off with it: its row in the audit trail says so, in the same
+        // commit, so a stop between them never leaves it unknown.
+        // A command's output went to its file as it ran: the daemon finds
+        // what is there once it knows where the bot's folder is
+        // (`take_lost`, `lost_output`).
+        let tx = conn.unchecked_transaction()?;
+        let rows: Vec<(LostRow, bool, bool)> = tx
+            .prepare(
+                "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
+                 AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
+                 AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)
+                 RETURNING id,bot,turn,call_id,kind='background',call IS NOT NULL",
+            )?
+            .query_map([json!({"error":"process_lost"}).to_string()], |r| {
+                let bot: Option<String> = r.get(1)?;
+                let shell = bot.is_some() && r.get::<_, Option<bool>>(4)? == Some(true);
+                let row = LostRow {
+                    id: r.get(0)?,
+                    bot: bot.unwrap_or_default(),
+                    turn: r.get(2)?,
+                    call_id: r.get(3)?,
+                };
+                Ok((row, shell, r.get(5)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for (row, _, lifted) in &rows {
+            if *lifted {
+                lifted_audit(&tx, row.turn, &row.call_id, End::Interrupted)?;
+            }
+        }
+        tx.commit()?;
+        // A terminal's output went to no file.
+        let lost = (rows.into_iter())
+            .filter_map(|(row, shell, _)| shell.then_some(row))
+            .collect();
         // A step lives only as long as the `approve_step` waiting on it,
         // which a restart ended: its call's time runs again.
         conn.execute(
@@ -4652,9 +5450,14 @@ impl Database {
             stepped: Vec::new(),
             steps_gone: Vec::new(),
             steps_ended: HashMap::new(),
+            held_steps: HeldSteps::default(),
             files_gone: Vec::new(),
             calls_ended: Vec::new(),
             call_ends: None,
+            sets_changed: None,
+            pins: HashMap::new(),
+            pinned_now: Vec::new(),
+            lost,
         };
         // A switch a stop cut short is let go: what it wrote goes, and the
         // bot's turns go on in the family it is in.
@@ -4732,6 +5535,9 @@ impl Database {
             },
         )?;
         db.conn.execute_batch(IDENTITY_TRIGGERS)?;
+        *db.shared.sets.lock().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new(stored_sets(&db.conn)?);
+        db.pins = stored_pins(&db.conn)?;
         Ok(db)
     }
     /// What the worker shares with the readers and the service.
@@ -4771,6 +5577,7 @@ impl Database {
             self.abandon_group()?;
         }
         self.live_before.clear();
+        self.held_steps.undo.clear();
         // IMMEDIATE takes the write lock here, where SQLite waits out the
         // busy timeout for it. A group that read first and asked later would
         // get SQLITE_BUSY at once if the reader held the lock at that moment,
@@ -4792,6 +5599,7 @@ impl Database {
         );
         let announced = self.outcomes.len();
         let deleted = self.deletions.len();
+        let held = self.held_steps.undo.len();
         let done = work(self);
         if done.is_ok() {
             self.conn.execute_batch("RELEASE atomic")?;
@@ -4806,9 +5614,28 @@ impl Database {
             self.outcomes.truncate(announced);
             self.deletions.truncate(deleted);
             self.restore_steps(gone);
+            self.held_steps.undo_to(held);
             self.recount_pending()?;
         }
         done
+    }
+    /// Where a job starts, for [`Database::job_failed`].
+    pub fn job_mark(&self) -> usize {
+        self.held_steps.undo.len()
+    }
+    /// The job started at `mark` failed, and its writes with it: what it
+    /// held goes back to what it was.
+    pub fn job_failed(&mut self, mark: usize) {
+        self.held_steps.undo_to(mark);
+    }
+    /// Write the ended steps held for calls still running, as their calls'
+    /// ends would: the store is closing.
+    pub fn keep_held_steps(&mut self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        write_steps(&tx, &self.held_steps.take(None, HeldOf::Turn))?;
+        tx.commit()?;
+        self.held_steps.undo.clear();
+        Ok(())
     }
     /// Whether the group's transaction is still open. A full disk or an I/O
     /// error can make SQLite roll back the whole transaction mid-job.
@@ -4827,9 +5654,14 @@ impl Database {
         if !self.live_before.is_empty() {
             self.shared.commit_held(&self.live, self.live_before.keys());
         }
+        if let Some(sets) = self.sets_changed.take() {
+            self.shared.sets_changed(sets);
+        }
+        self.pinned_now.clear();
         self.shared.forget_changed();
         self.live_before.clear();
         self.steps_gone.clear();
+        self.held_steps.undo.clear();
         artifact::remove(&std::mem::take(&mut self.files_gone));
         Ok(())
     }
@@ -4886,6 +5718,10 @@ impl Database {
     /// turns they counted.
     pub fn abandon_group(&mut self) -> Result<()> {
         self.shared.forget_changed();
+        self.sets_changed = None;
+        for turn in std::mem::take(&mut self.pinned_now) {
+            self.pins.remove(&turn);
+        }
         self.outcomes.clear();
         self.deletions.clear();
         self.served.clear();
@@ -4893,6 +5729,7 @@ impl Database {
         self.calls_ended.clear();
         self.files_gone.clear();
         self.restore_steps(0);
+        self.held_steps.undo_to(0);
         self.pending_stale = true;
         for (turn, before) in self.live_before.drain() {
             match before {
@@ -5029,6 +5866,16 @@ impl Database {
             |r| r.get(0),
         )?)
     }
+    /// Whether the bot's open round ended its turn ([`ended_by_call`]):
+    /// `Some` with whether a steer is joining it meanwhile, which still
+    /// gets its round, as one does after a reply that called nothing.
+    pub fn round_ended(&self, name: &str) -> Result<Option<bool>> {
+        if !ended_by_call(&self.conn, name)? {
+            return Ok(None);
+        }
+        Ok(Some(self.joining_steer(name)?))
+    }
+
     /// Whether the bot's running turn takes a steer at its next boundary:
     /// one is queued for it, as `absorb` reads them, whatever folder, model
     /// or effort it names, as Codex steers any input into its running turn.
@@ -5182,19 +6029,58 @@ impl Database {
             },
             // Found by its digest once the row is read (`Self::with_tools`).
             declared: Holding::default(),
+            own: ToolList::default(),
+            choice: Choice::from_stored(r.get::<_, Option<String>>(54)?.as_deref()).map_err(
+                |error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        55,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                },
+            )?,
+            missing_sets: Vec::new(),
+            sets: Arc::default(),
             profile: r.get(53)?,
+            context: r
+                .get::<_, Option<i64>>(55)?
+                .map(|tokens| tokens.max(0) as u64),
+            context_window: r
+                .get::<_, Option<i64>>(56)?
+                .map(|tokens| tokens.max(0) as u64),
         })
     }
     /// A bot's row and the digest of its declared tools.
     fn row_held(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Bot, Option<String>)> {
         Ok((Self::row(r)?, r.get(39)?))
     }
-    /// A bot read with its declared tools: the copy in use, or the store's.
+    /// A bot read with its declared tools: its own list, the copy in use
+    /// or the store's, and what it has, resolved through its choice.
     fn with_tools(&self, (mut bot, digest): (Bot, Option<String>)) -> Result<Bot> {
         if let Some(digest) = digest {
-            bot.declared = Holding(self.tool_list(&digest)?);
+            bot.own = self.tool_list(&digest)?;
         }
+        if bot.choice.is_empty() {
+            bot.declared = Holding(bot.own.clone());
+            return Ok(bot);
+        }
+        let sets = self.sets();
+        bot.missing_sets = bot.choice.missing(&sets);
+        bot.declared = Holding(self.resolve(&sets, &bot.choice, &bot.own)?);
+        bot.sets = sets;
         Ok(bot)
+    }
+    /// The tool sets as this connection sees them: as the group in
+    /// progress left them, on the writer, or as of the last commit.
+    pub fn sets(&self) -> Arc<Sets> {
+        match &self.sets_changed {
+            Some(sets) => sets.clone(),
+            None => self.shared.sets(),
+        }
+    }
+    /// What `choice` over `own` resolves to with `sets`.
+    fn resolve(&self, sets: &Sets, choice: &Choice, own: &ToolList) -> Result<ToolList> {
+        choice.resolve(sets, own, &self.shared.resolved)
     }
     /// The list of declared tools `digest` names: the copy in use in this
     /// process, or the store's, parsed once; `tool_list_unknown` when the
@@ -5202,8 +6088,22 @@ impl Database {
     pub fn tool_list(&self, digest: &str) -> Result<ToolList> {
         tool_list(&self.conn, digest)
     }
+    /// The list the store keeps under `digest`, a bot's own or a set's,
+    /// for a client that declares it by its digest: only a stored list,
+    /// so a list only resolved in memory is `tool_list_unknown` whether
+    /// or not it is in use.
+    pub fn stored_list(&self, digest: &str) -> Result<ToolList> {
+        let stored: bool = self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM tool_lists WHERE digest=?)")?
+            .query_row([digest], |r| r.get(0))?;
+        if !stored {
+            return fail_with("tool_list_unknown", digest);
+        }
+        tool_list(&self.conn, digest)
+    }
     /// A bot's row and its instructions, read from `texts`.
-    const COLUMNS: &str = "name,head,workspace,status,running_turn,provider,family,model,it.text,reasoning,budget_tokens,tokens_used,tools,input_tokens,cached_input_tokens,bots.id,created_by,created_by_id,compaction,ct.text,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,elision,thinking_from,thinking_to,thinking_elided,gates,denials,allowed,closed,settings,expire_ms,expires_at,sent_bytes,sent_tokens,compact_asked,declared,work,work_read,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,last_started_ms,last_finished_ms,last_error,configure_pending,closed_ms,profile";
+    const COLUMNS: &str = "name,head,workspace,status,running_turn,provider,family,model,it.text,reasoning,budget_tokens,tokens_used,tools,input_tokens,cached_input_tokens,bots.id,created_by,created_by_id,compaction,ct.text,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,elision,thinking_from,thinking_to,thinking_elided,gates,denials,allowed,closed,settings,expire_ms,expires_at,sent_bytes,sent_tokens,compact_asked,declared,work,work_read,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,last_started_ms,last_finished_ms,last_error,configure_pending,closed_ms,profile,tool_choice,context_tokens,context_window";
     /// Validate the caller's captured identity in the same transaction that
     /// creates the child. Never resolve a stale shell's name to a new bot.
     /// Its id and depth, read in the same query.
@@ -5301,20 +6201,44 @@ impl Database {
         let Some(stored) = stored else {
             return Ok(ToolList::default());
         };
-        let list = tool_list(conn, &stored)?;
-        // Tools every generation takes pass on as they are: the same list.
-        if list
-            .iter()
-            .all(|tool| tool.inherit == crate::tools::Inherit::All)
-        {
-            return Ok(list);
-        }
-        let mut declared = list.to_vec();
-        declared.retain(|tool| tool.inherit.passes());
-        for tool in &mut declared {
-            tool.inherit = tool.inherit.passed();
-        }
-        ToolList::new(declared)
+        tool_list(conn, &stored)?.passed_on()
+    }
+    /// What the creating bot chose of the client tools, which a bot it
+    /// creates takes unless its own client chooses: the sets it follows
+    /// but those whose followers do not pass them on, and its selection.
+    /// The tools bot `id` has now, the daemon's and those a client
+    /// answers, by the names its gates hold.
+    fn holds_now(
+        conn: &Connection,
+        id: i64,
+        sets: &Sets,
+        resolved: &std::sync::Mutex<HashMap<Box<str>, ToolList>>,
+    ) -> Result<Vec<String>> {
+        let (tools, declared, choice): (String, Option<String>, Option<String>) = conn.query_row(
+            "SELECT tools,declared,tool_choice FROM bots WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let own = match declared {
+            Some(digest) => tool_list(conn, &digest)?,
+            None => ToolList::default(),
+        };
+        let has = Choice::from_stored(choice.as_deref())?.resolve(sets, &own, resolved)?;
+        let tools: Vec<String> = (tools.split(','))
+            .filter(|tool| !tool.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(gateable(&tools, &has))
+    }
+    fn creator_choice(conn: &Connection, creator: Option<i64>, sets: &Sets) -> Result<Choice> {
+        let Some(id) = creator else {
+            return Ok(Choice::default());
+        };
+        let stored: Option<String> =
+            conn.query_row("SELECT tool_choice FROM bots WHERE id=?", [id], |r| {
+                r.get(0)
+            })?;
+        Ok(Choice::from_stored(stored.as_deref())?.passed_on(sets))
     }
     /// The bot holding identity `id`, whatever it is named.
     pub fn inspect_id(&self, id: i64) -> Result<Bot> {
@@ -5449,6 +6373,153 @@ impl Database {
         drop_list(&tx, before.as_deref())?;
         tx.commit()?;
         Ok(true)
+    }
+    /// Replace what bot `name` chose of the client tools: the sets it
+    /// follows, `null` (`Some(None)`) for none, and its selection, `null`
+    /// for every tool; a field left out stays. Whether it changed. A name
+    /// no set holds is kept, and gives the bot nothing until one does. Its
+    /// next request shows what it has then, so a fork keys its own cache
+    /// from then on, as for its own list.
+    pub fn set_choice(
+        &mut self,
+        name: &str,
+        bot_id: Option<i64>,
+        sets: Option<Option<&[String]>>,
+        select: Option<Option<&Select>>,
+    ) -> Result<bool> {
+        let id = self.identity(name, bot_id)?;
+        let before: Option<String> = (self
+            .conn
+            .prepare_cached("SELECT tool_choice FROM bots WHERE id=?")?)
+        .query_row([id], |r| r.get(0))?;
+        let mut choice = Choice::from_stored(before.as_deref())?;
+        if let Some(sets) = sets {
+            choice.sets = sets.map(<[String]>::to_vec).unwrap_or_default();
+        }
+        if let Some(select) = select {
+            choice.select = select.cloned();
+        }
+        choice.validate()?;
+        let stored = choice.stored()?;
+        if stored == before {
+            return Ok(false);
+        }
+        self.conn
+            .prepare_cached("UPDATE bots SET tool_choice=?, cache_bot=NULL WHERE id=?")?
+            .execute(params![stored, id])?;
+        Ok(true)
+    }
+    /// Declare tool set `name` as `tools`, replacing the set of that name,
+    /// with whether a bot made by one that follows it follows it too. The
+    /// same tools and `inherit` change nothing; no tools removes the set.
+    /// No bot's row changes: each that follows it has its tools from its
+    /// next turn. A turn running meanwhile keeps the tools it was shown.
+    pub fn declare_set(&mut self, name: &str, tools: &ToolList, inherit: bool) -> Result<Value> {
+        crate::tools::set_name(name)?;
+        crate::tools::set_tools(tools)?;
+        let sets = self.sets();
+        let before = sets.get(name);
+        let digest = tools.digest();
+        let unchanged = match before {
+            Some(set) => set.tools.digest() == digest && set.inherit == inherit,
+            None => digest.is_none(),
+        };
+        if unchanged {
+            return Ok(json!({"set":name,"digest":digest,"changed":false}));
+        }
+        // Each running turn of a bot that follows it keeps the sets it was
+        // shown: those it follows, as they are now.
+        let running: Vec<(i64, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT running_turn,name FROM bots
+                 WHERE running_turn IS NOT NULL AND tool_choice IS NOT NULL",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut pins = Vec::new();
+        for (turn, bot) in running {
+            if self.pins.contains_key(&turn) {
+                continue;
+            }
+            let bot = self.inspect(&bot)?;
+            if bot.choice.sets.iter().any(|set| set == name) {
+                pins.push(turn);
+            }
+        }
+        let tx = self.conn.savepoint()?;
+        let old: Option<String> = tx
+            .prepare_cached("SELECT digest FROM tool_sets WHERE name=?")?
+            .query_row([name], |r| r.get(0))
+            .optional()?;
+        match keep_list(&tx, tools)? {
+            Some(digest) => {
+                tx.prepare_cached(
+                    "INSERT INTO tool_sets(name,digest,inherit) VALUES (?1,?2,?3)
+                     ON CONFLICT(name) DO UPDATE SET digest=?2,inherit=?3",
+                )?
+                .execute(params![name, digest, inherit])?;
+            }
+            None => {
+                tx.prepare_cached("DELETE FROM tool_sets WHERE name=?")?
+                    .execute([name])?;
+            }
+        }
+        // Kept in the store too, so a turn resumed after a restart is
+        // checked as it was shown.
+        if !pins.is_empty() {
+            let kept = pinned_sets(&sets)?;
+            for &turn in &pins {
+                tx.prepare_cached("INSERT INTO turn_sets(turn,sets) VALUES (?,?)")?
+                    .execute(params![turn, kept])?;
+            }
+        }
+        drop_list(&tx, old.as_deref())?;
+        tx.commit()?;
+        for turn in pins {
+            self.pins.insert(turn, sets.clone());
+            if self.in_group() {
+                self.pinned_now.push(turn);
+            }
+        }
+        let mut changed = (*sets).clone();
+        match digest {
+            Some(_) => {
+                changed.0.insert(
+                    name.into(),
+                    ToolSet {
+                        tools: tools.clone(),
+                        inherit,
+                    },
+                );
+            }
+            None => {
+                changed.0.remove(name);
+            }
+        }
+        let changed = Arc::new(changed);
+        match self.in_group() {
+            true => self.sets_changed = Some(changed),
+            false => self.shared.sets_changed(changed),
+        }
+        Ok(json!({"set":name,"digest":digest,"changed":true}))
+    }
+    /// Every tool set held: its name, the digest of its list, its tools'
+    /// names, and whether bots made by its followers follow it, by name.
+    pub fn tool_sets(&self) -> Value {
+        let sets = self.sets();
+        let mut listed: Vec<(&str, &ToolSet)> =
+            sets.0.iter().map(|(name, set)| (&**name, set)).collect();
+        listed.sort_by_key(|(name, _)| *name);
+        let listed: Vec<Value> = listed
+            .into_iter()
+            .map(|(name, set)| {
+                json!({"set":name,"digest":set.tools.digest(),
+                    "tools":set.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
+                    "inherit":set.inherit})
+            })
+            .collect();
+        json!({"sets": listed})
     }
     /// Name the profile a bot's instructions are composed from, or none;
     /// whether it changed.
@@ -6051,19 +7122,23 @@ impl Database {
     /// Replace a bot's gates, those it took from its creator or its source
     /// included: whoever configures it decides, as the person overriding a
     /// bot another bot made does. Whether anything changed.
-    /// `declared` is the set the same change declares, when it does.
+    /// `declared` is the list the same change declares, when it does.
     pub fn set_gate(
         &mut self,
         name: &str,
         bot_id: Option<i64>,
         gate: Option<Gate>,
-        declared: Option<&[Declared]>,
+        declared: Option<&ToolList>,
     ) -> Result<bool> {
         let id = self.identity(name, bot_id)?;
         let bot = self.inspect(name)?;
         if let Some(gate) = &gate {
-            let declared = declared.unwrap_or(&**bot.declared);
-            not_in_tools(&gate.tools, &gateable(&bot.tools, declared))?;
+            // What it will have: its choice over the list declared with it.
+            let declared = match declared {
+                Some(own) => self.resolve(&self.sets(), &bot.choice, own)?,
+                None => bot.declared.0.clone(),
+            };
+            not_in_tools(&gate.tools, &gateable(&bot.tools, &declared))?;
         }
         let gates = stored_gates(gate.as_slice())?;
         let changed = self.conn.execute(
@@ -6323,6 +7398,64 @@ impl Database {
         open: bool,
         names: Option<&[String]>,
     ) -> Result<Value> {
+        match self.page(
+            after, limit, name, active, created_by, open, names, false, false,
+        )? {
+            Reply::Value(page) => Ok(page),
+            Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
+        }
+    }
+    /// The page [`Database::list`] reads, as the JSON a client is sent:
+    /// each bot written once, as it is measured against the page's room,
+    /// and not encoded again to go out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_json(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        name: Option<&str>,
+        active: bool,
+        created_by: Option<i64>,
+        open: bool,
+        names: Option<&[String]>,
+    ) -> Result<Reply> {
+        self.page(
+            after, limit, name, active, created_by, open, names, false, true,
+        )
+    }
+    /// A page as [`Database::list`] reads it, each bot with its record:
+    /// its settings as they apply, the variables of its `env` by name
+    /// alone, its declared tools by name, its fallback and its summarizer.
+    /// Its instructions stay out. One snapshot, so a list the page names
+    /// is still kept when it is read.
+    pub fn records(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        name: Option<&str>,
+        active: bool,
+        open: bool,
+    ) -> Result<Value> {
+        self.snapshot(|| {
+            match self.page(after, limit, name, active, None, open, None, true, false)? {
+                Reply::Value(page) => Ok(page),
+                Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
+            }
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        name: Option<&str>,
+        active: bool,
+        created_by: Option<i64>,
+        open: bool,
+        names: Option<&[String]>,
+        records: bool,
+        written: bool,
+    ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
         }) {
@@ -6404,13 +7537,22 @@ impl Database {
             "SELECT name,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,tools,
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
-                    last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile
-             FROM bots WHERE {from}{maker}{running}{open} ORDER BY name LIMIT ?2"
+                    last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
+                    tool_choice{record}
+             FROM bots WHERE {from}{maker}{running}{open} ORDER BY name LIMIT ?2",
+            record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;
+        let sets = self.sets();
+        // The page's bots, as values or as their JSON, written once: what
+        // each takes of the page's room is what it is sent as.
         let mut bots = Vec::new();
+        let mut json = Vec::new();
+        let (mut taken, mut last) = (0, Value::Null);
         let mut bytes = 0;
         let mut more = false;
+        // Each list's names, read once a page: agents made alike share one.
+        let mut lists: HashMap<String, Value> = HashMap::new();
         while let Some(r) = rows.next()? {
             let bot = json!({"name":r.get::<_, String>(0)?,"bot_id":r.get::<_, i64>(14)?,
                 "head":r.get::<_, Option<i64>>(1)?,
@@ -6441,9 +7583,44 @@ impl Database {
                 bot["expires_at"] = json!(r.get::<_, Option<i64>>(20)?);
             }
             // Its declared tools by digest alone: a client that knows the
-            // list needs no `inspect` to see the bot holds it.
-            if let Some(digest) = r.get::<_, Option<String>>(31)? {
-                bot["declared_digest"] = json!(digest);
+            // list needs no `inspect` to see the bot holds it. For a bot
+            // that follows sets or selects, what that resolves to, and
+            // what it chose.
+            let own = r.get::<_, Option<String>>(31)?;
+            // What it holds, when its choice was resolved here.
+            let mut holds = None;
+            match r.get::<_, Option<String>>(34)? {
+                None => {
+                    if let Some(digest) = own {
+                        bot["declared_digest"] = json!(digest);
+                    }
+                }
+                Some(stored) => {
+                    let choice = Choice::from_stored(Some(&stored))?;
+                    let own = match own {
+                        Some(digest) => tool_list(&self.conn, &digest)?,
+                        None => ToolList::default(),
+                    };
+                    let resolved = self.resolve(&sets, &choice, &own)?;
+                    if let Some(digest) = resolved.digest() {
+                        bot["declared_digest"] = json!(digest);
+                    }
+                    if !choice.sets.is_empty() {
+                        bot["sets"] = json!(choice.sets);
+                    }
+                    if let Some(select) = &choice.select {
+                        bot["select"] = json!(select);
+                    }
+                    if records {
+                        let missing: Vec<&String> = (choice.sets.iter())
+                            .filter(|set| sets.get(set).is_none())
+                            .collect();
+                        if !missing.is_empty() {
+                            bot["missing_sets"] = json!(missing);
+                        }
+                    }
+                    holds = Some(resolved);
+                }
             }
             if let Some(closed_ms) = r.get::<_, Option<i64>>(32)? {
                 bot["closed_ms"] = json!(closed_ms);
@@ -6451,19 +7628,84 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
-            let size = crate::output::encoded_len(&bot)? + 1;
-            if bots.len() == limit || bytes + size > crate::output::MAX_EVENT / 2 {
-                if bots.is_empty() {
+            if records {
+                let settings: Settings = match r.get::<_, Option<String>>(35)? {
+                    None => Settings::default(),
+                    Some(text) => serde_json::from_str(&text)?,
+                };
+                // Its variables by name: their values stay with its shells.
+                let env: Vec<&str> = settings.env.keys().map(String::as_str).collect();
+                let mut resolved = settings.resolved();
+                resolved["env"] = json!(env);
+                bot["settings"] = resolved;
+                bot["fallback"] = json!(r.get::<_, Option<String>>(36)?);
+                bot["compaction_model"] = json!(r.get::<_, Option<String>>(37)?);
+                // What its choice resolved to, or its own list.
+                if let Some(digest) = bot["declared_digest"].as_str() {
+                    let names = match lists.get(digest) {
+                        Some(names) => names.clone(),
+                        None => {
+                            let list = match holds {
+                                Some(list) => list,
+                                None => self.tool_list(digest)?,
+                            };
+                            let names = json!(list.iter().map(|t| &t.name).collect::<Vec<_>>());
+                            lists.insert(digest.to_owned(), names.clone());
+                            names
+                        }
+                    };
+                    bot["declared"] = names;
+                }
+            }
+            if taken == limit {
+                more = true;
+                break;
+            }
+            // Its bytes and a separator, as each was measured before.
+            let mark = json.len();
+            let size = if written {
+                if taken > 0 {
+                    json.push(b',');
+                }
+                serde_json::to_writer(&mut json, &bot)?;
+                json.len() - mark + usize::from(taken == 0)
+            } else {
+                crate::output::encoded_len(&bot)? + 1
+            };
+            if bytes + size > crate::output::MAX_EVENT / 2 {
+                if taken == 0 {
                     return fail("bot_page_item_limit");
                 }
+                json.truncate(mark);
                 more = true;
                 break;
             }
             bytes += size;
-            bots.push(bot);
+            taken += 1;
+            if written {
+                last = bot["name"].take();
+            } else {
+                bots.push(bot);
+            }
         }
-        let next = more.then(|| bots.last().unwrap()["name"].clone());
-        Ok(json!({"bots":bots,"next_after":next,"cursor":cursor}))
+        if !written {
+            let next = more.then(|| bots.last().unwrap()["name"].clone());
+            return Ok(Reply::Value(
+                json!({"bots":bots,"next_after":next,"cursor":cursor}),
+            ));
+        }
+        let next = if more { last } else { Value::Null };
+        // The page around its bots, its fields in the order a value of it
+        // encodes them in (by name).
+        let mut page = Vec::with_capacity(json.len() + 64);
+        page.extend_from_slice(br#"{"bots":["#);
+        page.extend_from_slice(&json);
+        page.extend_from_slice(br#"],"cursor":"#);
+        serde_json::to_writer(&mut page, &cursor)?;
+        page.extend_from_slice(br#","next_after":"#);
+        serde_json::to_writer(&mut page, &next)?;
+        page.push(b'}');
+        Ok(Reply::Json(page))
     }
     /// Close bot `name` at `at`, done with: it says when until a turn of
     /// its starts, and a `closed` event in its log tells followers, as
@@ -6698,6 +7940,12 @@ impl Database {
             if binding.starts_line {
                 request["starts_line"] = json!(true);
             }
+            if let Some(sets) = binding.sets {
+                request["sets"] = json!(sets);
+            }
+            if let Some(select) = binding.select {
+                request["select"] = json!(select);
+            }
             if let Some(profile) = binding.profile {
                 request["profile"] = json!(profile);
             }
@@ -6710,6 +7958,7 @@ impl Database {
             return Ok((bot, None));
         }
         binding.settings.validate()?;
+        let (sets, memo) = (self.sets(), self.shared.clone());
         let tx = self.conn.savepoint()?;
         let id = identity(&tx)?;
         let creator = Self::creator(&tx, binding.created_by, binding.created_by_id)?;
@@ -6723,15 +7972,44 @@ impl Database {
             Some(declared) => declared.clone(),
             None => Self::creator_declared(&tx, created_by_id)?,
         };
-        // A gate may hold back the tools the bot is declared, its own or
-        // its creator's.
-        let tools = gateable(binding.tools, &declared);
+        // What it follows and selects, as given or as its creator does.
+        let mut choice = match (binding.sets, binding.select) {
+            (Some(_), Some(_)) => Choice::default(),
+            _ => Self::creator_choice(&tx, created_by_id, &sets)?,
+        };
+        if let Some(named) = binding.sets {
+            choice.sets = named.to_vec();
+        }
+        if let Some(select) = binding.select {
+            choice.select = select.cloned();
+        }
+        choice.validate()?;
+        // A gate may hold back the tools the bot has, its own, its
+        // creator's or its sets'.
+        let resolved = choice.resolve(&sets, &declared, &memo.resolved)?;
+        let tools = gateable(binding.tools, &resolved);
         let declared = keep_list(&tx, &declared)?;
         if let Some(gate) = binding.gate {
             not_in_tools(&gate.tools, &tools)?;
         }
+        // Its creator's gates hold what they hold for it too, but a tool it
+        // was made without: a name its creator lacks as well, such as one
+        // out of a set for now, stays, so the set's next change finds it
+        // held.
         let inherited = Self::creator_gates(&tx, created_by_id)?;
-        let gates = stored_gates(&merge_gates(inherited.iter().chain(binding.gate), &tools))?;
+        let mut held = tools.clone();
+        let absent: Vec<&String> = (inherited.iter().flat_map(|gate| &gate.tools))
+            .filter(|name| !tools.contains(name))
+            .collect();
+        if let (false, Some(creator)) = (absent.is_empty(), created_by_id) {
+            let has = Self::holds_now(&tx, creator, &sets, &memo.resolved)?;
+            held.extend(
+                (absent.into_iter())
+                    .filter(|name| !has.contains(name))
+                    .cloned(),
+            );
+        }
+        let gates = stored_gates(&merge_gates(inherited.iter().chain(binding.gate), &held))?;
         let settings = match Self::creator_settings(&tx, created_by_id)? {
             Some(creator) => {
                 if let Some(why) = binding.settings.beyond(&creator) {
@@ -6752,7 +8030,7 @@ impl Database {
             None => binding.settings.clone(),
         };
         tx.execute(
-            "INSERT INTO bots(name,id,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,context_start,pruned_cursor,tools,created_by,created_by_id,compaction_model,fallback,gates,settings,creation,declared,budget_counts,depth,profile) VALUES (?,?,NULL,?,'idle',NULL,?,?,?,?,?,0,NULL,0,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO bots(name,id,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,context_start,pruned_cursor,tools,created_by,created_by_id,compaction_model,fallback,gates,settings,creation,declared,budget_counts,depth,profile,tool_choice) VALUES (?,?,NULL,?,'idle',NULL,?,?,?,?,?,0,NULL,0,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 name,
                 id,
@@ -6774,6 +8052,7 @@ impl Database {
                 binding.budget_counts.stored(),
                 depth as i64,
                 binding.profile,
+                choice.stored()?,
             ],
         )?;
         instruct(
@@ -6801,33 +8080,14 @@ impl Database {
             Some(entry(cursor, name, None, "created", data)),
         ))
     }
-    /// Is `node` on the path from `head` back to the root?
     /// Whether `head`'s history holds `node`, as written or as written
     /// again for a switch to the other family.
     fn history_holds(&self, head: Option<i64>, node: i64) -> Result<bool> {
-        if self.in_lineage(head, node)? {
-            return Ok(true);
-        }
-        let copies: Vec<i64> = self
-            .conn
-            .prepare_cached("SELECT node FROM translated WHERE source=?")?
-            .query_map([node], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for copy in copies {
-            if self.in_lineage(head, copy)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        history_holds(&self.conn, head, node)
     }
+    /// Is `node` on the path from `head` back to the root?
     fn in_lineage(&self, head: Option<i64>, node: i64) -> Result<bool> {
-        let Some(head) = head else {
-            return Ok(false);
-        };
-        let (Some(top), Some(below)) = (place(&self.conn, head)?, place(&self.conn, node)?) else {
-            return Ok(false);
-        };
-        Ok(ancestor(&self.conn, head, top.depth, below.depth)? == Some(node))
+        in_lineage(&self.conn, head, node)
     }
     /// The bounded model context for the bot's next request: the newest
     /// turns that fit `context_bytes` and `context_items`, starting at a turn
@@ -7489,9 +8749,17 @@ impl Database {
     /// span since the previous compaction, keep the newest whole turns that
     /// reach either the byte or item tail target, and summarize everything older,
     /// back to the previous cut. Returns nothing when no whole older turn
-    /// exists to summarize. A span larger than the budget is caught up
+    /// exists to summarize, or when the span takes nothing off the view
+    /// ([`CompactionPlan::replaces`]). A span larger than the budget is caught up
     /// oldest first instead: this returns the walk to take in pieces with
     /// `catch_up_piece`, and `catch_up_plan` chooses from it.
+    ///
+    /// With `stubbed`, every tool result that has a stub goes to the
+    /// summarizer as that stub, even above the bot's elision floor, as Pi
+    /// shortens every tool result in its summary requests, and the span is
+    /// always caught up in steps. The caller asks for this when no step
+    /// fits otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub fn compaction_plan(
         &self,
         name: &str,
@@ -7500,6 +8768,7 @@ impl Database {
         max_bytes: i64,
         max_items: i64,
         again: bool,
+        stubbed: bool,
     ) -> Result<Option<Planning>> {
         let bot = self.inspect(name)?;
         let Some(head) = bot.head else {
@@ -7541,9 +8810,9 @@ impl Database {
         ): Span = self
             .conn
                 .prepare_cached(
-                    "SELECT COALESCE(c.cut,-1),h.total_bytes-MIN(h.total_elided,COALESCE(e.saved,0)),
-                        h.depth,COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(e.saved,0)),0),
-                        COALESCE(p.depth,0),COALESCE(e.through,0),COALESCE(e.saved,0),c.pinned,pn.turn_seq,
+                    "SELECT COALESCE(c.cut,-1),h.total_bytes-MIN(h.total_elided,COALESCE(?4,e.saved,0)),
+                        h.depth,COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(?4,e.saved,0)),0),
+                        COALESCE(p.depth,0),COALESCE(?4,e.through,0),COALESCE(?4,e.saved,0),c.pinned,pn.turn_seq,
                         h.total_thinking,COALESCE(p.total_thinking,0)
                  FROM nodes h LEFT JOIN compactions c ON c.node=?2
                  LEFT JOIN nodes cut ON cut.id=c.cut LEFT JOIN nodes p ON p.id=cut.parent
@@ -7551,7 +8820,7 @@ impl Database {
                  LEFT JOIN elisions e ON e.node=?3
                  WHERE h.id=?1",
                 )?
-                .query_row(params![head, bot.compaction, bot.elision], |r| {
+                .query_row(params![head, bot.compaction, bot.elision, stubbed.then_some(i64::MAX)], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -7567,7 +8836,8 @@ impl Database {
                     ))
                 })?;
         let totals = (head_total, before, depth_before, thinking_before);
-        if head_total - head_thinking - (before - thinking_before) > max_bytes
+        if stubbed
+            || head_total - head_thinking - (before - thinking_before) > max_bytes
             || head_depth - depth_before > max_items
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
@@ -7576,10 +8846,11 @@ impl Database {
                 totals,
                 elision: (elided, saved),
                 partial,
-                newest_prompt: self.running_prompt_depth(&bot)?,
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
+                stubbed,
+                beyond: None,
             })));
         }
         // A source bot's turn records may be deleted while its nodes survive
@@ -7631,22 +8902,23 @@ impl Database {
         // turn's prompt, or, inside any turn the walk covers, a round start:
         // the first item after a tool result that is not one, a model output
         // or an absorbed steer, so no call is parted from its result and a
-        // steer is kept whole. A turn that follows a long one can so still
-        // summarize the long one's rest. Only items near the boundary are
-        // read.
+        // steer is kept whole; or a message someone sent the bot that
+        // follows another or the model's reply, so a turn of notes and
+        // replies with no rounds can be split. A turn that follows a long one
+        // can so still summarize the long one's rest. Only items near the
+        // boundary are read.
         let mut item =
             self.conn
                 .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
-        let mut results: Vec<Option<bool>> = vec![None; rows.len()];
-        let mut result = |index: usize| -> Result<bool> {
-            if let Some(result) = results[index] {
-                return Ok(result);
+        let mut kinds: Vec<Option<Part>> = vec![None; rows.len()];
+        let mut kind = |index: usize| -> Result<Part> {
+            if let Some(kind) = kinds[index] {
+                return Ok(kind);
             }
-            let result = item.query_row([rows[index].0], |r| {
-                Ok(super::context::is_tool_result(r.get_ref(0)?.as_blob()?))
-            })?;
-            results[index] = Some(result);
-            Ok(result)
+            let kind =
+                item.query_row([rows[index].0], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?;
+            kinds[index] = Some(kind);
+            Ok(kind)
         };
         let mut cut = None;
         for (index, (id, _, before, seq, ..)) in rows.iter().enumerate() {
@@ -7657,7 +8929,7 @@ impl Database {
                 cut = Some((index, *id, false));
                 break;
             }
-            if index + 1 < rows.len() && result(index + 1)? && !result(index)? {
+            if index + 1 < rows.len() && kind(index + 1)?.starts(kind(index)?) {
                 cut = Some((index, *id, true));
                 break;
             }
@@ -7714,6 +8986,7 @@ impl Database {
             bot.family()?,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
+            false,
         )?;
         if plan.sizes.iter().map(|s| *s as usize).sum::<usize>()
             + plan.ids.len().saturating_sub(1)
@@ -7729,25 +9002,14 @@ impl Database {
                 totals,
                 elision: (elided, saved),
                 partial,
-                newest_prompt: self.running_prompt_depth(&bot)?,
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
+                stubbed,
+                beyond: None,
             })));
         }
-        Ok(Some(Planning::Plan(plan)))
-    }
-    /// The depth of the running turn's prompt, which a catch-up walk would
-    /// otherwise find by passing every prompt back to it.
-    fn running_prompt_depth(&self, bot: &Bot) -> Result<Option<i64>> {
-        let Some(turn) = bot.running_turn else {
-            return Ok(None);
-        };
-        Ok(self
-            .conn
-            .prepare_cached("SELECT depth FROM nodes WHERE turn=?")?
-            .query_row([turn], |r| r.get(0))
-            .optional()?)
+        Ok(plan.replaces().then_some(Planning::Plan(plan)))
     }
     /// One piece of a catch-up walk: at most `limit` nodes further back
     /// along the head's lineage toward the previous cut, reading node
@@ -7762,9 +9024,10 @@ impl Database {
         let (elided, saved) = walk.elision;
         // Each row carries its child on the lineage, so cutting at a prompt
         // child needs no parent lookup: the span ends at this row. Only rows
-        // inside the budget, the piece's oldest row, and, until the newest
-        // prompt is found, prompts leave SQLite. The budget holds bytes as
-        // the summarizer is sent them, without thinking.
+        // inside the budget, the piece's oldest row, and, throughout a
+        // stubbed walk, prompts leave SQLite; a stubbed walk keeps the
+        // oldest past the budget. The budget holds bytes as the summarizer
+        // is sent them, without thinking.
         let mut statement = self.conn.prepare_cached(
             "WITH RECURSIVE chain(id,parent,depth,total_bytes,turn_seq,child,child_seq,k,total_thinking,pictured) AS (
                 SELECT id,parent,depth,total_bytes-MIN(total_elided,?9),turn_seq,?3,?4,1,total_thinking,
@@ -7794,7 +9057,7 @@ impl Database {
             max_total,
             max_depth,
             saved,
-            walk.newest_prompt.is_none(),
+            walk.stubbed,
             elided
         ])?;
         let mut last: Option<(i64, i64, Option<i64>, Option<i64>)> = None;
@@ -7802,21 +9065,24 @@ impl Database {
             let (id, parent, depth, total, seq): (i64, Option<i64>, i64, i64, Option<i64>) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
             let thinking: i64 = r.get(8)?;
+            let row = (
+                id,
+                depth,
+                total,
+                seq,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                thinking,
+                r.get(9)?,
+            );
             if total - thinking <= max_total && depth <= max_depth {
-                walk.rows.push((
-                    id,
-                    depth,
-                    total,
-                    seq,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    thinking,
-                    r.get(9)?,
-                ));
-            }
-            if seq.is_some() && walk.newest_prompt.is_none_or(|newest| depth > newest) {
-                walk.newest_prompt = Some(depth);
+                walk.rows.push(row);
+            } else if walk.stubbed
+                && seq.is_some()
+                && walk.beyond.as_ref().is_none_or(|oldest| depth < oldest.1)
+            {
+                walk.beyond = Some(row);
             }
             if last.is_none_or(|(_, oldest, _, _)| depth < oldest) {
                 last = Some((id, depth, parent, seq));
@@ -7832,9 +9098,15 @@ impl Database {
     }
     /// Choose a finished catch-up walk's step: the longest run from the
     /// previous cut whose summarizer request, previous summary included,
-    /// fits the budget, cut at the next prompt or, inside the newest turn,
-    /// at the next round that follows a tool result. A turn older than the
-    /// newest that alone exceeds the budget is cut at a round too.
+    /// fits the budget and leaves the tail targets verbatim, cut at the next
+    /// prompt or, inside any turn, at the next round that follows a tool
+    /// result, or a message that follows another or the model's reply. As
+    /// in Pi, the tail targets are aims, not limits: when no end leaves
+    /// them, the shortest run that fits is taken, which keeps the most.
+    /// Refused with `compaction_span_limit` when no end fits; the caller
+    /// then plans a stubbed walk, in which the part of a turn past the
+    /// budget goes unread, up to the next prompt. Nothing when the step
+    /// takes nothing off the view ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
         let bot = self.inspect(name)?;
         if walk.next.is_some() || bot.head != Some(walk.head) {
@@ -7844,25 +9116,30 @@ impl Database {
             totals: (head_total, before, depth_before, thinking_before),
             elision: (elided, _),
             partial,
-            newest_prompt,
             bounds: (keep_bytes, keep_items, max_bytes, max_items),
             mut rows,
+            stubbed,
+            beyond,
             ..
         } = walk;
         // Oldest first.
+        rows.extend(beyond);
         rows.sort_unstable_by_key(|row| row.1);
         // The request carries the previous summary and the request to write
         // besides the span, and a comma between the span's items.
         let previous_summary = self.previous_summary(&bot)?;
-        let (head_frame, tail_frame) = CompactionPlan::frame(
-            bot.family()?,
-            previous_summary.as_deref(),
-            (max_bytes as usize / 3).min(64 * 1024),
-        )?;
-        let span_bytes = max_bytes - (head_frame.len() + tail_frame.len()) as i64 + 1;
+        let (family, summary_bytes) = (bot.family()?, (max_bytes as usize / 3).min(64 * 1024));
+        // The bytes left for the span, with or without the note on a part
+        // left unread.
+        let room = |unread: bool| -> Result<i64> {
+            let (head, tail) =
+                CompactionPlan::frame(family, previous_summary.as_deref(), summary_bytes, unread)?;
+            Ok(max_bytes - (head.len() + tail.len()) as i64 + 1)
+        };
+        let span_bytes = room(false)?;
         let span_items = max_items - 1 - previous_summary.is_some() as i64;
         // The span ending at row i is cut at its child, which must start a
-        // turn, leave keep_bytes verbatim, and follow at least one prompt.
+        // turn and follow at least one prompt.
         let head_depth: i64 =
             self.conn
                 .query_row("SELECT depth FROM nodes WHERE id=?", [walk.head], |r| {
@@ -7871,36 +9148,42 @@ impl Database {
         // The rest of a turn a previous cut split may end a step alone.
         let first_prompt = rows.iter().position(|row| row.3.is_some());
         let prompted = |index: usize| partial.is_some() || first_prompt.is_some_and(|p| p <= index);
-        // The newest turn: after the newest prompt, or all of it when the
-        // previous cut split that turn and no later prompt followed.
-        let newest_depth = newest_prompt.unwrap_or(depth_before);
-        let fits = rows
+        let fit = |span_bytes: i64, span_items: i64| {
+            rows.iter()
+                .take_while(|(_, depth, total, .., thinking, _)| {
+                    let items = depth - depth_before;
+                    items <= span_items
+                        && total - thinking - (before - thinking_before) + items <= span_bytes
+                })
+                .count()
+        };
+        let fits = fit(span_bytes, span_items);
+        // Ends before `kept` leave a tail that reaches either target.
+        let kept = rows[..fits]
             .iter()
-            .take_while(|(_, depth, total, .., thinking, _)| {
-                let items = depth - depth_before;
-                items <= span_items
-                    && total - thinking - (before - thinking_before) + items <= span_bytes
+            .take_while(|(_, depth, total, ..)| {
+                head_total - total >= keep_bytes || head_depth - depth >= keep_items
             })
             .count();
         let mut item =
             self.conn
                 .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
-        let mut result = |id: i64| -> Result<bool> {
-            Ok(item.query_row([id], |r| {
-                Ok(super::context::is_tool_result(r.get_ref(0)?.as_blob()?))
-            })?)
+        let mut kind = |id: i64| -> Result<Part> {
+            Ok(item.query_row([id], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?)
         };
-        // The longest step, newest end first: a prompt child, or a round
-        // start inside the newest turn; failing both, a round start inside
-        // the oldest turn, which alone exceeds the budget. Only items at
-        // candidate ends are read.
+        // The longest step that keeps the tail, newest end first, else the
+        // shortest that does not: a prompt child, or, inside any turn, a
+        // round start or a message after another or after a reply. Only items at candidate ends are read.
         let mut end = None;
-        'search: for any_turn in [false, true] {
-            for index in (0..fits).rev() {
-                let (id, depth, total, _, child, child_seq, ..) = rows[index];
-                if !prompted(index)
-                    || (head_total - total < keep_bytes && head_depth - depth < keep_items)
-                {
+        'search: for (ends, newest_first) in [(kept, true), (fits - kept, false)] {
+            for step in 0..ends {
+                let index = if newest_first {
+                    kept - 1 - step
+                } else {
+                    kept + step
+                };
+                let (id, _, _, _, child, child_seq, ..) = rows[index];
+                if !prompted(index) {
                     continue;
                 }
                 if child_seq.is_some() {
@@ -7908,13 +9191,31 @@ impl Database {
                     break 'search;
                 }
                 if let Some(child) = child
-                    && (any_turn || depth > newest_depth)
-                    && result(id)?
-                    && !result(child)?
+                    && kind(id)?.starts(kind(child)?)
                 {
                     end = Some((index, true));
                     break 'search;
                 }
+            }
+        }
+        // A stubbed walk past every end: the person's messages that open the
+        // stretch go whole, as far as they fit, so no call is parted from
+        // its result; the rest of the turn goes unread, and the next prompt
+        // is the cut.
+        let mut unread = None;
+        if end.is_none() && stubbed {
+            let fits = fit(room(true)?, span_items - 1);
+            let mut read = 0;
+            while read < fits && kind(rows[read].0)? == Part::Message {
+                read += 1;
+            }
+            let next = (read.max(1)..rows.len()).find(|&index| rows[index].3.is_some());
+            if let Some(next) = next
+                && read > 0
+                && prompted(next - 1)
+            {
+                end = Some((read - 1, false));
+                unread = Some(rows[next].0);
             }
         }
         let Some((end, within)) = end else {
@@ -7924,7 +9225,10 @@ impl Database {
             );
         };
         // The cut is the node that follows the span on the head's lineage.
-        let cut = rows[end].4.ok_or(Error::new("storage_error"))?;
+        let cut = match unread {
+            Some(next) => next,
+            None => rows[end].4.ok_or(Error::new("storage_error"))?,
+        };
         let mut previous = before;
         let span = rows[..=end]
             .iter()
@@ -7939,10 +9243,11 @@ impl Database {
             partial.map(|(_, turn)| turn),
             previous_summary,
             true,
-            (max_bytes as usize / 3).min(64 * 1024),
+            summary_bytes,
             elided,
         );
         plan.keep_bytes = keep_bytes;
+        plan.unread = unread.is_some();
         if let Some((_, turn)) = partial {
             plan.covered = (plan.covered.0.min(turn), plan.covered.1.max(turn));
         }
@@ -7957,29 +9262,33 @@ impl Database {
             plan.pinned = Some(prompt);
             plan.covered = (plan.covered.0.min(turn), turn);
         }
-        Ok(Some(plan))
+        Ok(plan.replaces().then_some(plan))
     }
-    /// The start of the newest round that follows a tool result, walking
-    /// back from `head` no further than `stop`. Rounds are short, so the
-    /// walk reads a few items.
+    /// The newest place a cut inside a turn may fall, walking back from
+    /// `head` no further than `stop`: the start of a round that follows a
+    /// tool result, or a message that follows another or the model's reply
+    /// ([`Part::starts`]).
+    /// Rounds are short, so the walk reads a few items.
     fn newest_round(&self, head: i64, stop: i64) -> Result<Option<i64>> {
         let mut node = self.conn.prepare_cached(concat!(
             "SELECT parent,",
             unpacked!(),
             " FROM nodes WHERE id=?"
         ))?;
-        let (mut id, mut start) = (head, None);
+        let (mut id, mut after) = (head, None);
         while id != stop {
-            let (parent, is_result) = node.query_row([id], |r| {
+            let (parent, kind) = node.query_row([id], |r| {
                 Ok((
                     r.get::<_, Option<i64>>(0)?,
-                    super::context::is_tool_result(r.get_ref(1)?.as_blob()?),
+                    Part::of(r.get_ref(1)?.as_blob()?),
                 ))
             })?;
-            if is_result && start.is_some() {
-                return Ok(start);
+            if let Some((start, next)) = after
+                && kind.starts(next)
+            {
+                return Ok(Some(start));
             }
-            start = (!is_result).then_some(id);
+            after = Some((id, kind));
             let Some(parent) = parent else { break };
             id = parent;
         }
@@ -8043,6 +9352,7 @@ impl Database {
             summary_bytes,
             elided,
             keep_bytes: 0,
+            unread: false,
         }
     }
     /// Record a compaction at the current head. The separate cut marks the
@@ -8112,6 +9422,11 @@ impl Database {
         ended: Option<AfterTurn>,
     ) -> Result<Value> {
         let bot = self.inspect(name)?;
+        // A summary that lands as the bot is deleted has no view to start:
+        // the deletion cleared it, and frees the nodes a summary would name.
+        if bot.status == "deleting" {
+            return fail_with("compaction_stale", "the bot is being deleted");
+        }
         if let Some(ended) = ended
             && (bot.compaction != ended.base || bot.summary_setup() != ended.setup)
         {
@@ -8214,17 +9529,31 @@ impl Database {
             let fits = smaller
                 && self.active_turn_fits(&bot, plan, &pins, &candidate, after, input_limit)?;
             if fits || pins.is_empty() {
+                // What a refusal weighed, so its event shows why.
+                let sizes = || {
+                    json!({
+                        "before_bytes": before.bytes, "before_items": before.items,
+                        "after_bytes": after.bytes, "after_items": after.items,
+                        "summary_bytes": summary.len(),
+                        "previous_summary_bytes": plan.previous_summary.as_ref().map_or(0, String::len),
+                        "span_bytes": plan.sizes.iter().map(|size| *size as u64).sum::<u64>(),
+                        "span_items": plan.ids.len(),
+                        "pinned": plan.pinned.is_some(),
+                    })
+                };
                 if !smaller {
-                    return fail_with(
+                    return Err(Error::with(
                         "compaction_not_smaller",
                         "the summary, retained prompts and omission listing did not reduce the context view",
-                    );
+                    )
+                    .facts(sizes()));
                 }
                 if !fits {
-                    return fail_with(
+                    return Err(Error::with(
                         "compaction_context_limit",
                         "the new pinned prefix leaves insufficient room for the active turn",
-                    );
+                    )
+                    .facts(sizes()));
                 }
                 break after;
             }
@@ -9540,7 +10869,8 @@ impl Database {
             .prepare_cached(
                 "SELECT m.id,m.text,COALESCE(t.status,m.status),m.workspace,m.model,m.delivery,m.expected_turn,
                     m.node,m.from_bot,m.from_turn,m.origin,m.reasoning,m.budget_tokens,m.images,
-                    m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL
+                    m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL,m.speed,
+                    m.spoken IS NOT NULL
                  FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.bot=? AND m.request_id=?",
             )?
             .query_row(
@@ -9554,6 +10884,7 @@ impl Database {
                             workspace: r.get(3)?,
                             model: r.get(4)?,
                             effort: r.get(11)?,
+                            speed: stored_speed(r.get(20)?),
                             // One whose wait ran out is a steer now, and
                             // was sent as an attach: only an attach waits.
                             delivery: match r.get::<_, Option<i64>>(16)? {
@@ -9567,6 +10898,7 @@ impl Database {
                             },
                             origin: r.get(10)?,
                             person: r.get(14)?,
+                            spoken: r.get(21)?,
                             quotes: match r.get::<_, Option<String>>(15)? {
                                 // Kept with who wrote each and its words,
                                 // and those they brought; a retry names the
@@ -9598,6 +10930,8 @@ impl Database {
                             wait_ms: r.get::<_, Option<i64>>(16)?.map(|n| n as u64),
                             output_schema: r.get(18)?,
                             fact: false,
+                            // Read from its relation below.
+                            relates_to: None,
                         },
                         r.get(7)?,
                         r.get(13)?,
@@ -9631,11 +10965,13 @@ impl Database {
                 workspace,
                 model,
                 effort,
+                speed,
                 delivery,
                 expected_turn,
                 from,
                 origin,
                 person,
+                spoken,
                 quotes,
                 // As `from` and `quotes` were admitted.
                 kept: _,
@@ -9646,23 +10982,28 @@ impl Database {
                 output_schema,
                 // Admission alone: not kept with the turn.
                 fact: _,
+                relates_to: _,
             } = &saved_options;
+            let relates_to = relations::kept(&self.conn, turn)?;
             let images = saved_images.map(|kept| pictures_digest(&kept));
             let differs = [
                 ("prompt", saved != prompt),
                 ("workspace", *workspace != same.workspace),
                 ("model", *model != same.model),
                 ("effort", *effort != same.effort),
+                ("speed", *speed != same.speed),
                 ("delivery", *delivery != same.delivery),
                 ("expected_turn", *expected_turn != same.expected_turn),
                 ("from", *from != same.from),
                 ("origin", *origin != same.origin),
                 ("person", *person != same.person),
+                ("spoken", *spoken != same.spoken),
                 ("quotes", *quotes != same.quotes),
                 ("budget_tokens", *budget_tokens != same.budget_tokens),
                 ("budget_counts", *budget_counts != same.budget_counts),
                 ("wait_ms", *wait_ms != same.wait_ms),
                 ("output_schema", *output_schema != same.output_schema),
+                ("relates_to", relates_to != same.relates_to),
                 (
                     "images",
                     images != stored_images(&same.images)?.map(|json| pictures_digest(&json)),
@@ -9735,6 +11076,9 @@ impl Database {
             None => self.quote(&options.quotes, prompt.len())?,
         };
         let attach = options.delivery == Delivery::Attach;
+        if let Some(node) = options.relates_to.as_ref().and_then(|to| to.node) {
+            self.must_hold(bot.head, node)?;
+        }
         // An attached message runs on no model of its own: it joins
         // whichever call the bot makes next.
         if !attach && let Err(error) = validate(&bot, options.model.as_deref()) {
@@ -9855,9 +11199,9 @@ impl Database {
         // range of numbers (`first_sent`), as the audit trail's are.
         tx.prepare_cached(
             "INSERT INTO messages(id,bot,request_id,text,status,workspace,model,delivery,expected_turn,from_bot,from_turn,from_id,origin,reasoning,budget_tokens,images,person,quotes,
-                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms)
+                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?)",
+                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?)",
         )?.execute(
             // Queued work keeps the folder it was sent to even if the bot
             // moves before it starts; a steer without one joins any turn.
@@ -9872,8 +11216,12 @@ impl Database {
                 options.wait_ms.map(|n| n as i64),
                 options.wait_ms.map(|n| now.saturating_add(n as i64)),
                 options.budget_counts.stored(), options.output_schema, now,
-                (status == "running").then_some(turn), (status == "running").then_some(now)],
+                (status == "running").then_some(turn), (status == "running").then_some(now),
+                options.speed.map(crate::provider::Speed::name), options.spoken.then_some(1)],
         )?;
+        if let Some(to) = &options.relates_to {
+            relations::keep(&tx, bot.bot_id, turn, to)?;
+        }
         if moved {
             // A running turn that named no folder keeps the one it began in.
             if let Some(running) = bot.running_turn {
@@ -9888,15 +11236,16 @@ impl Database {
             .clone()
             .unwrap_or_else(|| format!("{}/{}", bot.provider, bot.model));
         let effort = options.effort.as_ref().or(bot.effort.as_ref());
+        let speed = turn_speed(options.speed, &bot);
         let (kind, mut data) = if status == "running" {
             let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
-                "effort":effort});
+                "effort":effort,"speed":speed});
             start_locked(&tx, &bot, turn, prompt, &mut data, true)?;
             ("accepted", data)
         } else {
             let mut data = json!({"request_id":request_id,"status":status,
                 "delivery":options.delivery.name(),"workspace":workspace,"model":model,
-                "effort":effort});
+                "effort":effort,"speed":speed});
             sender_fields(
                 &mut data,
                 options
@@ -9908,11 +11257,16 @@ impl Database {
                 options.person.as_deref(),
                 quotes.as_deref(),
                 false,
+                options.spoken,
             );
             (if attach { "attached" } else { "queued" }, data)
         };
-        // A steer that joins a running turn on another model or effort
-        // makes them the bot's own, as Codex keeps a turn's settings:
+        // Its event says what it relates to, as `submit` was given it.
+        if let Some(to) = &options.relates_to {
+            data["relates_to"] = to.echoed();
+        }
+        // A steer that joins a running turn on another model, effort or
+        // speed makes them the bot's own, as Codex keeps a turn's settings:
         // kept as a `configure` sent now would be, so the turn running
         // goes on with its own and the next one takes them. Whichever it
         // does not name stays as the bot has it, or as a `configure` kept
@@ -9921,27 +11275,38 @@ impl Database {
         let carried = options.delivery == Delivery::Steer
             && status == "queued"
             && bot.running_turn.is_some()
-            && (options.model.is_some() || options.effort.is_some());
+            && (options.model.is_some() || options.effort.is_some() || options.speed.is_some());
         if carried {
             let mut pending = bot.configure_pending.clone().unwrap_or_else(|| json!({}));
-            let effort = match (&options.effort, pending.get("model")) {
-                (Some(effort), _) => Some(json!(effort)),
-                (None, Some(_)) => pending.get("effort").cloned(),
-                (None, None) => bot.effort.as_ref().map(|effort| json!(effort)),
-            };
-            if let Some(model) = &options.model {
-                pending["model"] = json!(model);
-            } else if pending.get("model").is_none() {
-                pending["model"] = json!(format!("{}/{}", bot.provider, bot.model));
+            if options.model.is_some() || options.effort.is_some() {
+                let effort = match (&options.effort, pending.get("model")) {
+                    (Some(effort), _) => Some(json!(effort)),
+                    (None, Some(_)) => pending.get("effort").cloned(),
+                    (None, None) => bot.effort.as_ref().map(|effort| json!(effort)),
+                };
+                if let Some(model) = &options.model {
+                    pending["model"] = json!(model);
+                } else if pending.get("model").is_none() {
+                    pending["model"] = json!(format!("{}/{}", bot.provider, bot.model));
+                }
+                match (effort, pending.as_object_mut()) {
+                    (Some(effort), Some(fields)) => {
+                        fields.insert("effort".into(), effort);
+                    }
+                    (None, Some(fields)) => {
+                        fields.remove("effort");
+                    }
+                    _ => {}
+                }
             }
-            match (effort, pending.as_object_mut()) {
-                (Some(effort), Some(fields)) => {
-                    fields.insert("effort".into(), effort);
+            // Its speed is a setting of the bot's, as `configure` names it.
+            if let Some(speed) = options.speed {
+                match pending.get_mut("settings").and_then(Value::as_object_mut) {
+                    Some(settings) => {
+                        settings.insert("speed".into(), json!(speed.name()));
+                    }
+                    None => pending["settings"] = json!({"speed": speed.name()}),
                 }
-                (None, Some(fields)) => {
-                    fields.remove("effort");
-                }
-                _ => {}
             }
             tx.prepare_cached("UPDATE bots SET configure_pending=? WHERE id=?")?
                 .execute(params![pending.to_string(), bot.bot_id])?;
@@ -9952,6 +11317,9 @@ impl Database {
         // The message's own event; one that opened a turn names it too.
         let opened = (status == "running").then_some(turn);
         let cursor = message_event(&tx, name, opened, Some(turn), kind, data.clone())?;
+        if let (Some(turn), Some(node)) = (opened, data["node"].as_i64()) {
+            relations::taken(&tx, name, turn, turn, node)?;
+        }
         tx.commit()?;
         if status != "running" && !attach {
             self.pending.0 += 1;
@@ -9986,7 +11354,7 @@ impl Database {
         validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<(Value, bool)> {
         // Bot, request, prompt, status, folder, model, strict, effort,
-        // waiting bytes.
+        // waiting bytes, speed.
         type Queued = (
             String,
             String,
@@ -9997,12 +11365,14 @@ impl Database {
             bool,
             Option<String>,
             i64,
+            Option<crate::provider::Speed>,
         );
-        let (name, request_id, prompt, status, workspace, model, strict, reasoning, waiting): Queued = self
+        let (name, request_id, prompt, status, workspace, model, strict, reasoning, waiting, speed): Queued = self
             .conn
             .query_row(
                 "SELECT bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
-                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0) FROM messages WHERE id=?",
+                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
+                 FROM messages WHERE id=?",
                 [turn],
                 |r| {
                     Ok((
@@ -10015,6 +11385,7 @@ impl Database {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        stored_speed(r.get(9)?),
                     ))
                 },
             )
@@ -10054,9 +11425,13 @@ impl Database {
         let effort = reasoning.or(bot.effort.clone());
         let tx = self.conn.savepoint()?;
         let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
-            "effort":effort});
-        start_locked(&tx, &bot, turn, &prompt, &mut data, false)?;
+            "effort":effort,"speed":turn_speed(speed, &bot)});
+        let node = start_locked(&tx, &bot, turn, &prompt, &mut data, false)?;
+        relations::echo(&tx, turn, &mut data)?;
         let cursor = message_event(&tx, &name, Some(turn), Some(turn), "accepted", data.clone())?;
+        if let Some(node) = node {
+            relations::taken(&tx, &name, turn, turn, node)?;
+        }
         tx.commit()?;
         self.pending_left(waiting as usize);
         let steers = self.steers_waiting(&name)?;
@@ -10525,7 +11900,7 @@ impl Database {
                 let (images, (after, quotes)) = self
                     .conn
                     .prepare_cached(
-                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms FROM messages WHERE id=?",
+                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken FROM messages WHERE id=?",
                     )?
                     .query_row([id], |r| {
                         Ok((
@@ -10573,6 +11948,7 @@ impl Database {
             // `accepted` does for a turn's first.
             let mut data = json!({"message":steer,"node":id});
             keep_sender(&tx, steer, id, &mut data)?;
+            relations::echo(&tx, steer, &mut data)?;
             let cursor = message_event(
                 &tx,
                 &bot.name,
@@ -10581,6 +11957,7 @@ impl Database {
                 "steered",
                 data.clone(),
             )?;
+            relations::taken(&tx, &bot.name, turn, steer, id)?;
             absorbed.entries.push(message_entry(
                 cursor,
                 &bot.name,
@@ -10593,7 +11970,7 @@ impl Database {
         }
         // Steers go in only at a round boundary and hold no calls.
         tx.execute(
-            "UPDATE bots SET head=?1,closed=?1,open_calls=0 WHERE name=?2",
+            "UPDATE bots SET head=?1,closed=?1,open_calls=0,ending=NULL WHERE name=?2",
             params![head, bot.name],
         )?;
         tx.commit()?;
@@ -10627,11 +12004,27 @@ impl Database {
     ) -> Result<Vec<Value>> {
         // All its input new, as a bot's first call's is.
         let added = usage.map_or(0, |usage| usage.input_tokens);
-        self.append_under(turn, items, calls, usage, &Rules::default(), None, added)
+        self.append_under(
+            turn,
+            items,
+            calls,
+            usage,
+            &Rules::default(),
+            None,
+            added,
+            None,
+        )
     }
     /// A round's items and calls, under the `rules` its turn runs with, the
     /// `limit` that sent its call without tool calls, if one did, and the
     /// input tokens its request `added` (see [`Work`]).
+    ///
+    /// A reply the model's output cap `cut` (its facts, as
+    /// `provider::cut_short` made them) is kept as any other, as Pi keeps
+    /// it: its last item is marked with the facts, the turn counts it, and
+    /// its calls never run. Each is answered in this commit with an error
+    /// result naming the cut, as Pi answers them, so none is ever gated,
+    /// planned to run, or found open after a restart.
     #[allow(clippy::too_many_arguments)]
     pub fn append_under(
         &mut self,
@@ -10642,11 +12035,13 @@ impl Database {
         rules: &Rules,
         limit: Option<Limit>,
         added: u64,
+        cut: Option<&Value>,
     ) -> Result<Vec<Value>> {
         let bot = self.active(turn)?;
         // A gated round notes which item plans each call. Whether a
         // sandboxed bot's call is gated can turn on the folder it runs in.
-        let workspace: Option<String> = match calls.is_empty() || !bot.sandboxed() {
+        let workspace: Option<String> = match calls.is_empty() || !bot.sandboxed() || cut.is_some()
+        {
             true => None,
             false => self
                 .conn
@@ -10660,7 +12055,7 @@ impl Database {
         let tx = self.conn.savepoint()?;
         let mut head = bot.head;
         let mut entries = Vec::new();
-        let gated = calls.iter().any(|call| bot.gated(call, workspace, rules));
+        let gated = cut.is_none() && calls.iter().any(|call| bot.gated(call, workspace, rules));
         let mut planned = HashMap::new();
         let last_reasoning = items.last().is_some_and(|item| {
             serde_json::from_slice::<Kind>(item).is_ok_and(|k| k.kind == "reasoning")
@@ -10680,6 +12075,23 @@ impl Database {
         if let Some(usage) = usage {
             entries.push(record_usage(&tx, &bot, turn, usage, added, head)?);
         }
+        // A cut reply's last item carries its mark, and the facts kept
+        // beside it whole; the event says it with them, less what was kept
+        // beside the items, which can be as long as the reply.
+        if let Some(facts) = cut {
+            let mut data = facts.clone();
+            if let Some(data) = data.as_object_mut() {
+                data.remove("arguments");
+                data.remove("thinking");
+            }
+            if let Some(node) = head.filter(|_| head != bot.head) {
+                tx.prepare_cached("INSERT INTO cut_replies(node,facts) VALUES (?,?)")?
+                    .execute(params![node, facts.to_string()])?;
+                data["node"] = json!(node);
+            }
+            let cursor = event(&tx, &bot.name, Some(turn), "reply_cut", data.clone())?;
+            entries.push(entry(cursor, &bot.name, Some(turn), "reply_cut", data));
+        }
         // A turn keys its calls by id. The provider checks one response's ids;
         // one that reuses an id from an earlier round of the turn is refused
         // the same way, and the round commits nothing.
@@ -10697,6 +12109,26 @@ impl Database {
                 return Err(Error::new("invalid_tool_call_id"));
             }
         }
+        // A cut reply's calls are answered here, each never run.
+        if cut.is_some() {
+            let family = bot.family()?;
+            for call in calls {
+                let output = json!({"error":CUT_CALL,"detail":CUT_CALL_DETAIL}).to_string();
+                let item = family.tool_result_item(&call.call_id, call.custom, &output)?;
+                tx.prepare_cached(
+                    "UPDATE tools SET status='completed' WHERE turn=? AND call_id=? AND status='planned'",
+                )?
+                .execute(params![turn, call.call_id])?;
+                let id = node(&tx, head, &item)?;
+                head = Some(id);
+                let mut data = started(call);
+                data["node"] = json!(id);
+                data["artifacts"] = json!([]);
+                data["cut"] = json!(true);
+                let cursor = event(&tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
+                entries.push(entry(cursor, &bot.name, Some(turn), "tool_completed", data));
+            }
+        }
         // Every gated call of the round is announced in the commit that
         // plans it, one event for the round.
         let mut announced_calls = 0;
@@ -10712,7 +12144,7 @@ impl Database {
                 let gates: Vec<CallGate> = bot
                     .gates
                     .iter()
-                    .filter(|g| g.tools.contains(&call.name))
+                    .filter(|g| bot.holds(g, &call.name))
                     .map(|g| CallGate {
                         tag: g.tag.clone(),
                         expire_ms: g.expire_ms,
@@ -10787,26 +12219,37 @@ impl Database {
         // request that produced it began, since that request answered every
         // earlier call; one without calls closes at its last item, unless
         // that item is reasoning, which a fork cannot split off.
+        // A cut reply's calls, answered, close at their last result.
+        let open = match cut {
+            Some(_) => 0,
+            None => calls.len(),
+        };
         let closed = match (calls.len(), last_reasoning) {
             (0, false) => head,
+            _ if open == 0 && !calls.is_empty() => head,
             _ => bot.head,
         };
         tx.prepare_cached(
-            "UPDATE bots SET head=?,closed=CASE WHEN ?3 THEN closed ELSE ?2 END,open_calls=?4 WHERE name=?5",
+            "UPDATE bots SET head=?,closed=CASE WHEN ?3 THEN closed ELSE ?2 END,open_calls=?4,
+             ending=NULLIF(?4,0) WHERE name=?5",
         )?
         .execute(params![
             head,
             closed,
             calls.is_empty() && last_reasoning,
-            calls.len() as i64,
+            open as i64,
             bot.name
         ])?;
         // A successful response consumes a round in the same durable commit
         // as its messages and tool plans. Failed requests end the turn.
+        // `drops` counts the replies cut in a row, `cut` every one of the
+        // turn's, which the turn keeps when it ends.
+        let cut = cut.is_some() as i64;
         tx.prepare_cached(
-            "UPDATE turns SET model_rounds=model_rounds+1,view_sent=1,limited=?,drops=0 WHERE id=?",
+            "UPDATE turns SET model_rounds=model_rounds+1,view_sent=1,limited=?,
+                drops=CASE WHEN ?3 THEN drops+1 ELSE 0 END,cut=cut+?3 WHERE id=?2",
         )?
-        .execute(params![limit.map(Limit::as_str), turn])?;
+        .execute(params![limit.map(Limit::as_str), turn, cut])?;
         tx.commit()?;
         self.approvals += announced_calls;
         self.served.extend(served);
@@ -10947,58 +12390,38 @@ impl Database {
             .execute_batch("ROLLBACK TO trial; RELEASE trial")?;
         tried
     }
-    /// Drop a turn's reply that the model's own output cap cut short: none
-    /// of it is recorded. One commit tells the model what cut it, a strict
-    /// steer for this turn from the `limit` origin whose words are
-    /// `{"dropped":facts}`, records the `dropped` event windows read, and,
-    /// when the provider billed nothing for the call (`count`), counts its
-    /// round, as a billed failure's usage counts it.
-    pub fn drop_reply(&mut self, turn: i64, facts: &Value, count: bool) -> Result<()> {
+    /// Tell the model its reply was cut short by its own output cap, as a
+    /// reply with no calls is kept so, in the same commit (see
+    /// [`Database::atomic`]): a strict steer for this turn from the `limit` origin
+    /// whose words are `{"cut":facts}`, which the next boundary takes, so
+    /// the turn goes on.
+    pub fn cut_note(&mut self, turn: i64, facts: &Value) -> Result<()> {
         let bot = self.active(turn)?;
-        self.conn.execute_batch("SAVEPOINT drop_reply")?;
-        let dropped = (|| {
-            self.conn.execute(
-                "UPDATE turns SET model_rounds=model_rounds+?,drops=drops+1 WHERE id=?",
-                params![count as i64, turn],
-            )?;
-            event(&self.conn, &bot.name, Some(turn), "dropped", facts.clone())?;
-            let rounds: i64 =
-                self.conn
-                    .query_row("SELECT model_rounds FROM turns WHERE id=?", [turn], |r| {
-                        r.get(0)
-                    })?;
-            let options = TurnOptions {
-                delivery: Delivery::Steer,
-                expected_turn: Some(turn),
-                origin: Some(LIMIT_ORIGIN.to_owned()),
-                fact: true,
-                ..TurnOptions::default()
-            };
-            // Not held to the bounds on submissions, as a background note
-            // is not: the turn's own calls bound it.
-            let limits = std::mem::take(&mut self.pending_limits);
-            let begun = self.begin(
-                &bot.name,
-                &format!("{LIMIT_ORIGIN}-{turn}-{rounds}"),
-                &json!({"dropped": facts}).to_string(),
-                false,
-                &options,
-                |_, _| Ok(()),
-            );
-            self.pending_limits = limits;
-            begun.map(|_| ())
-        })();
-        match dropped {
-            Ok(()) => {
-                self.conn.execute_batch("RELEASE drop_reply")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.conn
-                    .execute_batch("ROLLBACK TO drop_reply; RELEASE drop_reply")?;
-                Err(error)
-            }
-        }
+        let rounds: i64 =
+            self.conn
+                .query_row("SELECT model_rounds FROM turns WHERE id=?", [turn], |r| {
+                    r.get(0)
+                })?;
+        let options = TurnOptions {
+            delivery: Delivery::Steer,
+            expected_turn: Some(turn),
+            origin: Some(LIMIT_ORIGIN.to_owned()),
+            fact: true,
+            ..TurnOptions::default()
+        };
+        // Not held to the bounds on submissions, as a background note
+        // is not: the turn's own calls bound it.
+        let limits = std::mem::take(&mut self.pending_limits);
+        let begun = self.begin(
+            &bot.name,
+            &format!("{LIMIT_ORIGIN}-{turn}-{rounds}"),
+            &json!({"cut": facts}).to_string(),
+            false,
+            &options,
+            |_, _| Ok(()),
+        );
+        self.pending_limits = limits;
+        begun.map(|_| ())
     }
     /// Record a model call's retry: its attempt, the error it answers and
     /// how long it waits.
@@ -11188,11 +12611,11 @@ impl Database {
         // with its answer: the model never saw them. A lifted call's handle
         // is no answer: its script runs on and may page them, and they go
         // when the call ends.
-        let stepped = !lifted
-            && name
-                .as_deref()
-                .and_then(|name| bot.declared(name))
-                .is_some_and(|tool| tool.steps);
+        let takes_steps = name
+            .as_deref()
+            .and_then(|name| bot.declared(name))
+            .is_some_and(|tool| tool.steps);
+        let stepped = !lifted && takes_steps;
         // Verdicts are for the round as planned: after a failure the gated
         // calls still to run are announced again, in this same commit.
         // Unless one of them lapsed while this call ran: a new request would
@@ -11223,7 +12646,7 @@ impl Database {
             artifact::put_file(&tx, turn, call_id, stream, file)?;
         }
         let gone = match stepped {
-            true => drop_step_outputs(&tx, turn, call_id)?,
+            true => drop_step_outputs(&tx, &mut self.held_steps, turn, call_id)?,
             false => Vec::new(),
         };
         // A parked answer's pictures were kept for the result, which now
@@ -11272,10 +12695,13 @@ impl Database {
                 .execute(params![head, stub])?;
         }
         // The round's last result closes it.
+        // So does each result that carries the end mark count down the
+        // round's `ending`; one that does not leaves none to count.
         tx.execute(
             "UPDATE bots SET head=?1,open_calls=open_calls-1,
-             closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END WHERE name=?2",
-            params![head, bot.name],
+             closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END,
+             ending=CASE WHEN ?3 THEN ending-1 END WHERE name=?2",
+            params![head, bot.name, outcome.ends_turn && !outcome.failed],
         )?;
         let artifacts: Vec<&str> = (outcome.artifacts.iter().map(|(s, _)| *s))
             .chain(outcome.files.iter().map(|(s, _)| *s))
@@ -11283,6 +12709,17 @@ impl Database {
         let mut data = json!({"call_id":call_id,"node":head,"artifacts":artifacts});
         if outcome.failed {
             data["failed"] = json!(true);
+        }
+        if lifted && takes_steps {
+            // Its script runs on past the handle that answers it now: the
+            // steps it runs are kept with this node, which its end tells of
+            // ([`lifted_stepped`]).
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO stepped_calls(node,call_id,turn) VALUES (?,?,?)",
+            )?
+            .execute(params![head, call_id, turn])?;
+        } else if called_stepped(&tx, &self.held_steps, head, turn, call_id)? {
+            data["stepped"] = json!(true);
         }
         let cursor = event(&tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
         let served = match reannounce_rest {
@@ -11622,7 +13059,9 @@ impl Database {
             poll: false,
             load: false,
             refilled: false,
+            standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -11693,7 +13132,9 @@ impl Database {
             poll: false,
             load: true,
             refilled: false,
+            standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -11785,6 +13226,8 @@ impl Database {
                     .transpose()?
                     .unwrap_or_default(),
                 failed,
+                dropped: Vec::new(),
+                ends_turn: false,
             }),
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
@@ -11907,7 +13350,9 @@ impl Database {
             poll: false,
             load: false,
             refilled: false,
+            standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -11977,6 +13422,12 @@ impl Database {
         let Some(name) = name else {
             return fail("no_pending_call");
         };
+        if self.command_parent(turn, call_id)?.is_some() {
+            return fail_with(
+                "call_not_yieldable",
+                "a command's call is never handed back: only its answer ends it",
+            );
+        }
         let yields = self
             .inspect(bot)?
             .declared(&name)
@@ -12007,6 +13458,7 @@ impl Database {
             notify,
             resume,
             lifted: None,
+            called: None,
         })
     }
     fn record_answer(
@@ -12026,6 +13478,9 @@ impl Database {
         let Some((_, status)) = owner.filter(|(owner, _)| owner == bot) else {
             return fail("turn_not_found");
         };
+        if let Some(parent) = self.command_parent(turn, call_id)? {
+            return self.command_answer(bot, turn, call_id, &parent, outcome, now_ms);
+        }
         type Call = (bool, Option<String>, i64, bool, Option<i64>, bool);
         let call: Option<Call> = self
             .conn
@@ -12088,6 +13543,7 @@ impl Database {
                 notify: None,
                 resume: false,
                 lifted: process,
+                called: None,
             });
         }
         match status.as_str() {
@@ -12100,6 +13556,7 @@ impl Database {
                     notify: Some(live.notify.clone()),
                     resume: false,
                     lifted: None,
+                    called: None,
                 })
             }
             "waiting" => {
@@ -12122,6 +13579,7 @@ impl Database {
                     notify: None,
                     resume,
                     lifted: None,
+                    called: None,
                 })
             }
             _ => Err(Error::with(
@@ -12207,7 +13665,10 @@ impl Database {
         if answered || held {
             return fail("call_already_answered");
         }
-        if status.as_deref() != Some("executing") && !lifted {
+        if status.as_deref() != Some("executing")
+            && !lifted
+            && self.command_parent(turn, call_id)?.is_none()
+        {
             return fail_with("no_pending_call", "the call ended unanswered");
         }
         // A step waiting on a gate stops the call's time; a yielded call
@@ -12217,6 +13678,9 @@ impl Database {
         }
         if !bot.declared(&parent).is_some_and(|tool| tool.steps) {
             return fail_with("invalid_step", format!("{parent} does not take steps"));
+        }
+        if self.command_parent(turn, call_id)?.is_some() && tool != parent && own_step(&bot, tool) {
+            return fail_with("invalid_step", COMMAND_STEPS);
         }
         let id = format!("{call_id}/{step}");
         if self.request(turn, &id)?.is_some() {
@@ -12233,7 +13697,7 @@ impl Database {
         let gates: Vec<CallGate> = bot
             .gates
             .iter()
-            .filter(|g| g.tools.contains(&parent))
+            .filter(|g| bot.holds(g, &parent))
             .map(|g| CallGate {
                 tag: g.tag.clone(),
                 expire_ms: g.expire_ms,
@@ -12241,7 +13705,8 @@ impl Database {
             .collect();
         if record || gates.is_empty() {
             let tx = self.conn.savepoint()?;
-            audit::insert(
+            let arguments = arguments.to_string();
+            let row = audit::insert(
                 &tx,
                 now_ms as i64,
                 bot.bot_id,
@@ -12253,8 +13718,9 @@ impl Database {
                 facts,
                 "nobody",
                 "unknown",
-                &arguments.to_string(),
+                &arguments,
             )?;
+            keep_step(&tx, row, turn, &id, tool, &arguments)?;
             tx.commit()?;
             return Ok(Stepped {
                 step: Step::Decided(json!({"call_id":id,"decision":"allow","approvals":[]})),
@@ -12366,9 +13832,7 @@ impl Database {
             .is_some_and(|declared| declared.gate_daemon_steps);
         let mut gates: Vec<CallGate> = Vec::new();
         for g in bot.gates.iter().filter(|g| {
-            g.tools
-                .iter()
-                .any(|t| (plan.gated && t == tool) || (gates_parent && t == parent))
+            (plan.gated && bot.holds(g, tool)) || (gates_parent && bot.holds(g, parent))
         }) {
             if !gates.iter().any(|kept| kept.tag == g.tag) {
                 gates.push(CallGate {
@@ -12427,7 +13891,7 @@ impl Database {
             );
         }
         let tx = self.conn.savepoint()?;
-        audit::insert(
+        let row = audit::insert(
             &tx,
             now_ms as i64,
             bot.bot_id,
@@ -12441,6 +13905,7 @@ impl Database {
             "unknown",
             &text,
         )?;
+        keep_step(&tx, row, turn, id, tool, &text)?;
         tx.commit()?;
         Ok(Stepped {
             step: Step::Decided(json!({"call_id":id,"decision":"allow","approvals":[]})),
@@ -12646,6 +14111,7 @@ impl Database {
         };
         let resumed = end_step(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             &request,
@@ -12681,6 +14147,7 @@ impl Database {
         let tx = self.conn.savepoint()?;
         let resumed = end_step(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             &request,
@@ -12731,6 +14198,11 @@ impl Database {
         let Some((parent, answered, status, expires_ms, untimed, lifted)) = call else {
             return fail("no_pending_call");
         };
+        // A command's call runs no step of the bot's own tools, so it
+        // never waits on a place its launching command may hold.
+        if self.command_parent(turn, call_id)?.is_some() {
+            return fail_with("invalid_step", COMMAND_STEPS);
+        }
         // A running turn's answer is held, or taken by the turn, and not
         // yet stored.
         let held = self
@@ -12801,11 +14273,7 @@ impl Database {
         };
         let mut gates: Vec<CallGate> = Vec::new();
         let mut gate = |named: &str| {
-            for g in bot
-                .gates
-                .iter()
-                .filter(|g| g.tools.iter().any(|t| t == named))
-            {
+            for g in bot.gates.iter().filter(|g| bot.holds(g, named)) {
                 if !gates.iter().any(|kept| kept.tag == g.tag) {
                     gates.push(CallGate {
                         tag: g.tag.clone(),
@@ -12878,7 +14346,7 @@ impl Database {
                 stepped,
             });
         }
-        let tx = self.conn.savepoint()?;
+        let tx = Quick::savepoint(&self.conn)?;
         let row = audit::insert(
             &tx,
             now_ms as i64,
@@ -12893,7 +14361,17 @@ impl Database {
             "unknown",
             &ask.arguments,
         )?;
-        step_started(&tx, &bot.name, turn, &id, call_id, row, now_ms)?;
+        step_started(
+            &tx,
+            &mut self.held_steps,
+            &bot.name,
+            turn,
+            &id,
+            call_id,
+            row,
+            now_ms,
+            (&ask.tool, &ask.arguments),
+        )?;
         if ask.tool == "shell" {
             pause_call(&tx, turn, call_id, now_ms)?;
         }
@@ -12908,20 +14386,28 @@ impl Database {
     /// the turn ran, else the bot's now, as a lifted call reads them.
     fn capture(&self, turn: i64, call_id: &str) -> Result<Capture> {
         let bot = self.call_bot(turn, call_id)?;
-        let (workspace, model, effort): (Option<String>, String, Option<String>) = self
+        type Row = (
+            Option<String>,
+            String,
+            Option<String>,
+            Option<crate::provider::Speed>,
+        );
+        let (workspace, model, effort, speed): Row = self
             .conn
             .prepare_cached(
                 "SELECT t.workspace,COALESCE(t.model,t.bot_model,?2),
-                        COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?3 ELSE t.bot_reasoning END)
+                        COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?3 ELSE t.bot_reasoning END),
+                        t.speed
                  FROM turns t WHERE t.id=?1",
             )?
             .query_row(
                 params![turn, format!("{}/{}", bot.provider, bot.model), bot.effort],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, stored_speed(r.get(3)?))),
             )?;
         let rules = Arc::new(Rules::new(bot.settings.rules.clone().unwrap_or_default()));
         Ok(Capture {
             workspace: workspace.or_else(|| bot.workspace.clone()),
+            speed: speed.or(bot.settings.speed),
             bot,
             rules,
             model,
@@ -12946,10 +14432,11 @@ impl Database {
         now_ms: u64,
     ) -> Result<Option<Resumed>> {
         let parent = step_parent(id).ok_or(Error::new("invalid_step"))?;
-        let tx = self.conn.savepoint()?;
+        let tx = Quick::savepoint(&self.conn)?;
         let Some(bot) = step_ended(&tx, turn, id, outcome.failed, error, now_ms)? else {
             return Ok(None);
         };
+        (self.held_steps).end(turn, id, &outcome.words(), outcome.failed);
         let waiting: bool = tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM answers WHERE turn=? AND call_id=? AND output IS NULL)",
@@ -12963,9 +14450,15 @@ impl Database {
                 artifact::put_file(&tx, turn, id, stream, file)?;
             }
         } else {
-            // Its call ended while it ran: nothing of it is kept.
+            // Its call ended while it ran: nothing of it is kept but its
+            // place in its turn's history.
+            keep_steps(&tx, &mut self.held_steps, turn, HeldOf::Step(id))?;
             tx.prepare_cached("DELETE FROM steps WHERE turn=? AND call_id=?")?
                 .execute(params![turn, id])?;
+        }
+        // Held past their bound: written now, as their calls' ends would.
+        if self.held_steps.bytes > HELD_STEP_BYTES {
+            write_steps(&tx, &self.held_steps.take(None, HeldOf::Turn))?;
         }
         // Read only when its time runs again: a step that never stopped
         // it, such as a file's, costs one keyed update that changes nothing.
@@ -13004,6 +14497,7 @@ impl Database {
         call_id: &str,
         step: &str,
         failed: bool,
+        output: Option<&str>,
     ) -> Result<Value> {
         self.step_turn(name, turn, Some(call_id))?;
         let id = format!("{call_id}/{step}");
@@ -13013,7 +14507,8 @@ impl Database {
             .conn
             .prepare_cached(
                 "SELECT a.id,a.approved,a.outcome FROM audit a
-                 WHERE a.id>(SELECT audit FROM tools WHERE turn=?1 AND call_id=?2)
+                 WHERE a.id>COALESCE((SELECT audit FROM tools WHERE turn=?1 AND call_id=?2),
+                                     (SELECT audit FROM answers WHERE turn=?1 AND call_id=?2 AND parent IS NOT NULL))
                    AND a.turn=?1 AND a.call_id=?2 AND a.step=?3
                  ORDER BY a.id DESC LIMIT 1",
             )?
@@ -13059,11 +14554,16 @@ impl Database {
             .as_ref()
             .filter(|(_, _, outcome)| outcome == "unknown")
             .map(|(row, _, _)| *row);
-        if unfinished.is_some() || (gated && allowed && !done) {
+        // Every step told of here was allowed: what came of it is kept
+        // with it, whatever else is left to finish.
+        {
             let tx = self.conn.savepoint()?;
             if let Some(row) = unfinished {
                 audit::finish(&tx, row, epoch_ms(), failed)?;
             }
+            // What came of it, kept with it in its turn's history: the
+            // words its client says its script read.
+            step_kept_end(&tx, turn, &id, output.unwrap_or_default(), failed)?;
             if gated && allowed && !done {
                 let mut data = json!({"call_id":id,"step_of":call_id});
                 if failed {
@@ -13098,11 +14598,8 @@ impl Database {
     fn step_turn(&self, name: &str, turn: i64, call_id: Option<&str>) -> Result<()> {
         let status: Option<String> = self
             .conn
-            .query_row(
-                "SELECT status FROM turns WHERE id=? AND bot=?",
-                params![turn, name],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT status FROM turns WHERE id=? AND bot=?")?
+            .query_row(params![turn, name], |r| r.get(0))
             .optional()?;
         match status {
             None => fail("turn_not_found"),
@@ -13282,7 +14779,10 @@ impl Database {
         if stored || held {
             return fail("call_already_answered");
         }
-        if tool.as_deref() != Some("executing") && !lifted {
+        if tool.as_deref() != Some("executing")
+            && !lifted
+            && self.command_parent(turn, call_id)?.is_none()
+        {
             return fail_with("no_pending_call", "the call ended unanswered");
         }
         if !paused && now_ms >= expires_ms.max(0) as u64 {
@@ -13300,6 +14800,275 @@ impl Database {
             .execute(params![now_ms as i64, turn, call_id])?;
         Ok(json!({"bot":bot,"turn":turn,"call_id":call_id,"taken_ms":now_ms}))
     }
+    /// The call or step that launched the command that made `call_id`,
+    /// when a command made it ([`Database::command_call`]).
+    fn command_parent(&self, turn: i64, call_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT parent FROM answers WHERE turn=? AND call_id=? AND parent IS NOT NULL",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))
+            .optional()?)
+    }
+    /// A sandboxed command's call of one of its bot's declared tools, made
+    /// while `parent`, the call or step (`CALL/STEP`) that launched the
+    /// command, runs it in the foreground: decided as the same call from
+    /// the model would be, recorded in the audit trail as a step of the
+    /// launching call, and handed to the tool's client as any of its calls
+    /// is, under `call_id`. Refused at once when it cannot run, never
+    /// queued: its bot is not `bot_id`, the launching call no longer runs,
+    /// the bot may not call the tool, its arguments do not fit, or a rule
+    /// or gate holds it. A call its gates would put to a person is
+    /// refused `call_gated`: a command's own call waits on no one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn command_call(
+        &mut self,
+        bot_id: i64,
+        turn: i64,
+        parent: &str,
+        call_id: &str,
+        tool: &str,
+        arguments: &str,
+        now_ms: u64,
+    ) -> Result<Value> {
+        let no_call = || {
+            fail_with(
+                "no_call",
+                "the command that asked no longer runs in its call's foreground",
+            )
+        };
+        let launcher = parent.split('/').next().unwrap_or(parent);
+        let name: Option<String> = self
+            .conn
+            .prepare_cached("SELECT bot FROM turns WHERE id=? AND status IN ('running','waiting')")?
+            .query_row([turn], |r| r.get(0))
+            .optional()?;
+        let Some(name) = name else {
+            return no_call();
+        };
+        let bot = self.inspect(&name)?;
+        if bot.bot_id != bot_id || bot.running_turn != Some(turn) {
+            return no_call();
+        }
+        let executing: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM tools WHERE turn=? AND call_id=? AND status='executing')",
+            )?
+            .query_row(params![turn, launcher], |r| r.get(0))?;
+        if !executing {
+            return no_call();
+        }
+        let Some(declared) = bot
+            .declared(tool)
+            .filter(|_| bot.may_call(tool) && !bot.steps_only(tool))
+        else {
+            return Err(Error::with("tool_not_available", tool));
+        };
+        let (Some(tag), Some(expires_ms)) =
+            (declared.answered_by.clone(), declared.answer_by(now_ms))
+        else {
+            return Err(Error::with(
+                "tool_not_available",
+                format!("{tool} has no client that answers it"),
+            ));
+        };
+        let kind = declared.kind.clone();
+        let call = ToolCall {
+            name: tool.to_owned(),
+            call_id: call_id.to_owned(),
+            arguments: arguments.to_owned(),
+            custom: false,
+            links: Default::default(),
+        };
+        bot.arguments(&call)?;
+        let capture = self.capture(turn, launcher)?;
+        let Some(workspace) = capture.workspace.as_deref() else {
+            return fail("workspace_required");
+        };
+        let plan = bot.plan(&call, std::path::Path::new(workspace), &capture.rules);
+        if plan.refused_unasked() {
+            return Err(Error::with("approval_refused", NEVER_ASKS));
+        }
+        if let Some(error) = plan.ruled_out() {
+            return Err(error);
+        }
+        if plan.gated {
+            return fail_with(
+                "call_gated",
+                format!("{tool} waits for a gate as a whole: only the model calls it"),
+            );
+        }
+        let step = &call_id[launcher.len() + 1..];
+        let facts = audit::of_call(tool, kind.as_deref(), plan.in_sandbox());
+        let tx = self.conn.savepoint()?;
+        let row = audit::insert(
+            &tx,
+            now_ms as i64,
+            bot.bot_id,
+            &bot.name,
+            turn,
+            launcher,
+            Some(step),
+            tool,
+            facts,
+            if plan.ruled() { "rule" } else { "nobody" },
+            "unknown",
+            arguments,
+        )?;
+        tx.prepare_cached(
+            "INSERT INTO answers(turn,call_id,tag,name,arguments,expires_ms,parent,audit)
+             VALUES (?,?,?,?,?,?,?,?)",
+        )?
+        .execute(params![
+            turn,
+            call_id,
+            tag,
+            tool,
+            arguments,
+            expires_ms as i64,
+            parent,
+            row
+        ])?;
+        let mut data = started(&call);
+        data["parent"] = json!(parent);
+        data["answered_by"] = json!(tag);
+        data["expires_ms"] = json!(expires_ms);
+        event(&tx, &bot.name, Some(turn), "tool_started", data)?;
+        tx.commit()?;
+        Ok(
+            json!({"bot":bot.name,"turn":turn,"call_id":call_id,"parent":parent,
+            "expires_ms":expires_ms}),
+        )
+    }
+    /// A client's answer to a command's call: recorded, its row in the
+    /// audit trail ended, and its result given to the command waiting on
+    /// it. The model never reads it: it is no call of the model's.
+    fn command_answer(
+        &mut self,
+        bot: &str,
+        turn: i64,
+        call_id: &str,
+        parent: &str,
+        outcome: Outcome,
+        now_ms: u64,
+    ) -> Result<Answered> {
+        let row: (bool, Option<i64>, bool, i64) = self
+            .conn
+            .prepare_cached(
+                "SELECT output IS NOT NULL,audit,paused_ms IS NOT NULL,expires_ms FROM answers
+                 WHERE turn=? AND call_id=?",
+            )?
+            .query_row(params![turn, call_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        let (answered, audit_row, paused, expires_ms) = row;
+        if answered {
+            return fail("call_already_answered");
+        }
+        // As the model's own call's: past its time, unless a step of it
+        // stops its clock, it is no longer answered, whenever its end lands.
+        if !paused && now_ms >= expires_ms.max(0) as u64 {
+            return fail_with("no_pending_call", "the call ran out of time");
+        }
+        if paused {
+            self.end_steps(turn, call_id)?;
+        }
+        let tx = self.conn.savepoint()?;
+        tx.prepare_cached("UPDATE answers SET output=?,failed=? WHERE turn=? AND call_id=?")?
+            .execute(params![outcome.output, outcome.failed, turn, call_id])?;
+        if let Some(row) = audit_row {
+            audit::finish(&tx, row, now_ms as i64, outcome.failed)?;
+        }
+        let mut data = json!({"call_id":call_id,"parent":parent});
+        if outcome.failed {
+            data["failed"] = json!(true);
+        }
+        event(&tx, bot, Some(turn), "tool_completed", data)?;
+        tx.commit()?;
+        let result = json!({"output":outcome.output,"failed":outcome.failed});
+        Ok(Answered {
+            reply: json!({"bot":bot,"turn":turn,"call_id":call_id}),
+            notify: None,
+            resume: false,
+            lifted: None,
+            called: Some((call_id.to_owned(), result)),
+        })
+    }
+    /// End a command's call that no answer ended, as `code` says (the
+    /// command left the foreground, or its caller went): a step of it
+    /// still waiting on a gate is denied, its client is told with
+    /// `tool_completed` to stop, and its row in the audit trail ends,
+    /// `interrupted` once a client took it, `denied` when none had. A
+    /// step its client already ran keeps its own row: one whose end never
+    /// comes stays `unknown`. Nothing when it ended already.
+    pub fn command_call_end(
+        &mut self,
+        turn: i64,
+        call_id: &str,
+        code: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let row: Option<(String, Option<i64>, Option<i64>, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT a.parent,a.audit,a.taken_ms,t.bot FROM answers a JOIN turns t ON t.id=a.turn
+                 WHERE a.turn=? AND a.call_id=? AND a.parent IS NOT NULL AND a.output IS NULL",
+            )?
+            .query_row(params![turn, call_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((parent, audit_row, taken_ms, name)) = row else {
+            return Ok(false);
+        };
+        let bot = self.inspect(&name)?;
+        self.end_steps_of(&bot, turn, call_id, reason)?;
+        let output = json!({"error":code,"detail":reason}).to_string();
+        let tx = self.conn.savepoint()?;
+        tx.prepare_cached("UPDATE answers SET output=?,failed=1 WHERE turn=? AND call_id=?")?
+            .execute(params![output, turn, call_id])?;
+        if let Some(row) = audit_row {
+            match taken_ms {
+                Some(_) => audit::interrupted(&tx, row, now_ms as i64)?,
+                None => {
+                    tx.prepare_cached(
+                        "UPDATE audit SET outcome='denied',ms=MAX(?2-at_ms,0) WHERE id=?1 AND outcome='unknown'",
+                    )?
+                    .execute(params![row, now_ms as i64])?;
+                }
+            }
+        }
+        let data =
+            json!({"call_id":call_id,"parent":parent,"failed":true,"error":code,"reason":reason});
+        event(&tx, &bot.name, Some(turn), "tool_completed", data)?;
+        tx.commit()?;
+        self.call_ended(turn, call_id);
+        Ok(true)
+    }
+    /// How long a command's own call may still wait for its answer: `0`
+    /// once its time ran out; `Some(None)` while a step of it waits on a
+    /// gate, which stops its clock; and none once it is answered or gone.
+    pub fn command_call_due(
+        &self,
+        turn: i64,
+        call_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<Option<u64>>> {
+        let row: Option<(i64, bool)> = self
+            .conn
+            .prepare_cached(
+                "SELECT expires_ms,paused_ms IS NOT NULL FROM answers
+                 WHERE turn=? AND call_id=? AND parent IS NOT NULL AND output IS NULL",
+            )?
+            .query_row(params![turn, call_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.map(|(expires_ms, paused)| {
+            (!paused).then(|| (expires_ms.max(0) as u64).saturating_sub(now_ms))
+        }))
+    }
     /// Answered calls still waiting for the client `tag` names, oldest
     /// first: at most `limit` and 256 KiB of them (or the one call, when it
     /// alone is larger). `next_after` continues the listing.
@@ -13311,10 +15080,12 @@ impl Database {
         // one written since is in the rows.
         let held = self.held_view();
         let mut statement = self.conn.prepare_cached(
-            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process FROM answers a
-             JOIN turns t ON t.id=a.turn JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
+            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent
+             FROM answers a
+             JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
-               AND (a.process IS NOT NULL OR (l.status='executing' AND t.status IN ('running','waiting')))
+               AND (a.process IS NOT NULL
+                    OR ((l.status='executing' OR a.parent IS NOT NULL) AND t.status IN ('running','waiting')))
              ORDER BY a.id LIMIT ?",
         )?;
         let mut listed = Vec::new();
@@ -13336,6 +15107,10 @@ impl Database {
             // One a message lifted waits on past its turn, as its handle.
             if let Some(process) = r.get::<_, Option<i64>>(8)? {
                 entry["handle"] = format!("proc:{process}").into();
+            }
+            // One a command made names the call or step that launched it.
+            if let Some(parent) = r.get::<_, Option<String>>(9)? {
+                entry["parent"] = parent.into();
             }
             let size = crate::output::encoded_len(&entry)? + 1;
             if listed.len() == limit || (!listed.is_empty() && bytes + size > 256 * 1024) {
@@ -13529,6 +15304,7 @@ impl Database {
             notify: None,
             resume: false,
             lifted: None,
+            called: None,
         })
     }
     /// Record one gate's verdict on the current request of a planned call.
@@ -13574,6 +15350,7 @@ impl Database {
                 notify: None,
                 resume: false,
                 lifted: None,
+                called: None,
             });
         }
         if status == "running" && request.process.is_none() {
@@ -13595,6 +15372,7 @@ impl Database {
                 notify: Some(live.notify.clone()),
                 resume: false,
                 lifted: None,
+                called: None,
             });
         }
         // A verdict that leaves the call waiting on other gates may change
@@ -13623,6 +15401,7 @@ impl Database {
             notify: None,
             resume,
             lifted: request.process.filter(|_| request.decided()),
+            called: None,
         })
     }
     /// Planned calls still waiting on a gate, in announcement order, each
@@ -13990,7 +15769,7 @@ impl Database {
     /// `calls_more`, and `more` say older steers, calls, and earlier prompts
     /// were left out.
     pub fn prompts(&self, name: &str, turn: i64, bytes: usize) -> Result<Value> {
-        self.prompts_and_persons(name, turn, bytes, 0, 0)
+        self.prompts_and_persons(name, turn, bytes, 0, 0, true)
     }
     /// [`Self::prompts`], and with `persons` above 0 the person's own
     /// earlier words to the bot, as Codex's reviewer keeps every message
@@ -14003,7 +15782,10 @@ impl Database {
     /// words before the turn, such as notes a client sent, never crowd the
     /// person's out; those listed under `earlier` are listed again. At most
     /// `PROMPTS_SCANNED` of the person's messages are looked at, and one
-    /// whose length alone puts it past `each` is not read.
+    /// whose length alone puts it past `each` is not read. Without `calls`,
+    /// the turn's events are not read for its calls: `calls`, `written`
+    /// and each prompt's `refused` are left out, and what is read does not
+    /// grow with the turn.
     pub fn prompts_and_persons(
         &self,
         name: &str,
@@ -14011,6 +15793,7 @@ impl Database {
         bytes: usize,
         persons: usize,
         each: usize,
+        calls: bool,
     ) -> Result<Value> {
         if !(1..=Self::PROMPTS_BYTES).contains(&bytes)
             || persons > Self::PROMPTS_BYTES
@@ -14117,11 +15900,62 @@ impl Database {
         let mut prompts = Vec::with_capacity(kept.len() + 1);
         prompts.push(first);
         prompts.extend(kept.into_iter().rev());
+        if calls {
+            for (after, call) in self.refused(turn, &mut left)? {
+                attach(&mut prompts, after, call);
+            }
+        }
+        let mut earlier = Vec::new();
+        let mut more = false;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT m.id,m.turn<>m.id,{MESSAGE_TEXT},m.from_bot,m.from_turn,m.origin,m.person,m.quotes
+             FROM messages m {MESSAGE_NODE}
+             WHERE m.bot=? AND m.id<? AND m.status='taken'
+             ORDER BY m.id DESC"
+        ))?;
+        let mut rows = statement.query(params![name, turn])?;
+        while let Some(r) = rows.next()? {
+            if left < Self::PROMPTS_ENTRY {
+                more = true;
+                break;
+            }
+            left -= Self::PROMPTS_ENTRY;
+            let mut entry = self.prompt_entry(r.get(0)?, Words::read(r, 2)?, &mut left)?;
+            if r.get::<_, bool>(1)? {
+                entry["steer"] = json!(true);
+            }
+            let steer = entry["steer"] == true;
+            earlier.push(entry);
+            // Its steers, newer, are listed already.
+            if calls && !steer {
+                for (after, call) in self.refused(r.get(0)?, &mut left)? {
+                    attach(&mut earlier, after, call);
+                }
+            }
+        }
+        let mut read = json!({"bot":name,"turn":turn,"status":turn_status_name(&status),
+            "workspace":workspace,"prompts":prompts,"prompts_more":prompts_more,
+            "earlier":earlier,"more":more});
+        if calls {
+            let listed = self.prompted_calls(turn, bytes)?;
+            for (key, value) in listed.as_object().into_iter().flatten() {
+                read[key] = value.clone();
+            }
+        }
+        if persons > 0 {
+            let each = if each == 0 { persons } else { each };
+            let (said, more) = self.persons(name, turn, persons, each)?;
+            read["persons"] = json!(said);
+            read["persons_more"] = json!(more);
+        }
+        Ok(read)
+    }
+    /// The calls `turn` started, newest kept first within `bytes`, and the
+    /// files they wrote by name: what [`Self::prompts_and_persons`] lists
+    /// under `calls` and `written`.
+    fn prompted_calls(&self, turn: i64, bytes: usize) -> Result<Value> {
         let mut failed = std::collections::HashSet::new();
         let mut done = std::collections::HashSet::new();
-        for (after, call) in self.refused(turn, &mut left)? {
-            attach(&mut prompts, after, call);
-        }
         // A step its gates allowed is among the calls, done once its
         // client says it ran.
         let mut completed = self.conn.prepare_cached(
@@ -14255,45 +16089,10 @@ impl Database {
             calls.push(call);
         }
         calls.reverse();
-        let mut earlier = Vec::new();
-        let mut more = false;
-        let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT m.id,m.turn<>m.id,{MESSAGE_TEXT},m.from_bot,m.from_turn,m.origin,m.person,m.quotes
-             FROM messages m {MESSAGE_NODE}
-             WHERE m.bot=? AND m.id<? AND m.status='taken'
-             ORDER BY m.id DESC"
-        ))?;
-        let mut rows = statement.query(params![name, turn])?;
-        while let Some(r) = rows.next()? {
-            if left < Self::PROMPTS_ENTRY {
-                more = true;
-                break;
-            }
-            left -= Self::PROMPTS_ENTRY;
-            let mut entry = self.prompt_entry(r.get(0)?, Words::read(r, 2)?, &mut left)?;
-            if r.get::<_, bool>(1)? {
-                entry["steer"] = json!(true);
-            }
-            let steer = entry["steer"] == true;
-            earlier.push(entry);
-            // Its steers, newer, are listed already.
-            if !steer {
-                for (after, call) in self.refused(r.get(0)?, &mut left)? {
-                    attach(&mut earlier, after, call);
-                }
-            }
-        }
-        let mut read = json!({"bot":name,"turn":turn,"status":turn_status_name(&status),
-            "workspace":workspace,"prompts":prompts,"prompts_more":prompts_more,"calls":calls,
-            "calls_more":calls_more,"written":written,"written_more":written_more,
-            "earlier":earlier,"more":more});
-        if persons > 0 {
-            let each = if each == 0 { persons } else { each };
-            let (said, more) = self.persons(name, turn, persons, each)?;
-            read["persons"] = json!(said);
-            read["persons_more"] = json!(more);
-        }
-        Ok(read)
+        Ok(
+            json!({"calls":calls,"calls_more":calls_more,"written":written,
+            "written_more":written_more}),
+        )
     }
     /// The person's own words to `name` before `turn` that fit `left`,
     /// each within `each` bytes, newest first, and whether any were left
@@ -14420,9 +16219,6 @@ impl Database {
     /// kept: at most `PROMPTS_REPLY` bytes, or the budget left, starting at
     /// a whole word when cut (`truncated`).
     fn reply(text: &str, left: &mut usize) -> Value {
-        // Redacted whole before its end is kept: a private key whose
-        // opening line is cut away would no longer read as one.
-        let text = agent_client::approver::Redactor::default().redact(text);
         let limit = Self::PROMPTS_REPLY.min(*left);
         let mut start = text.len().saturating_sub(limit);
         while !text.is_char_boundary(start) {
@@ -14430,7 +16226,7 @@ impl Database {
         }
         let truncated = start > 0;
         if truncated {
-            // Never a part-word, so a secret is not shown without what marks it.
+            // Never a part-word.
             start = text[start..]
                 .find(char::is_whitespace)
                 .map_or(text.len(), |at| start + at);
@@ -14503,6 +16299,11 @@ impl Database {
         }
         Ok(refused)
     }
+    /// The daemon steps held for their calls' ends, and their bytes, for
+    /// `stats`.
+    pub fn held_steps(&self) -> (usize, usize) {
+        (self.held_steps.steps, self.held_steps.bytes)
+    }
     /// Planned calls announced and not yet started or denied, for `stats`.
     pub fn approval_requests(&self) -> i64 {
         self.approvals
@@ -14520,7 +16321,7 @@ impl Database {
             return fail("stale_turn");
         }
         let context = self.context_for(turn, &bot)?;
-        Ok((bot, context))
+        Ok((self.pinned(turn, bot)?, context))
     }
     fn context_for(&self, turn: i64, bot: &Bot) -> Result<TurnContext> {
         // Workspace, model, rounds, view sent, effort, cap, what it spent,
@@ -14536,6 +16337,7 @@ impl Database {
             Counts,
             Option<String>,
             usize,
+            Option<crate::provider::Speed>,
         );
         let (
             workspace,
@@ -14548,11 +16350,12 @@ impl Database {
             counts,
             output_schema,
             drops,
+            speed,
         ): Row = self
             .conn
             .prepare_cached(
                 "SELECT workspace,model,model_rounds,view_sent,reasoning,budget_tokens,
-                        input_tokens+output_tokens,work,budget_counts,output_schema,drops
+                        input_tokens+output_tokens,work,budget_counts,output_schema,drops,speed
                FROM turns WHERE id=?1 AND bot=?2",
             )?
             .query_row(params![turn, bot.name], |r| {
@@ -14570,6 +16373,7 @@ impl Database {
                     Counts::from_stored(r.get::<_, Option<String>>(8)?.as_deref()),
                     r.get(9)?,
                     r.get::<_, u32>(10)? as usize,
+                    stored_speed(r.get(11)?),
                 ))
             })?;
         let spent_now = bot.spent();
@@ -14605,6 +16409,7 @@ impl Database {
                 .ok_or(Error::new("workspace_required"))?,
             model: model.unwrap_or(default),
             effort: reasoning.or_else(|| bot.effort.clone()),
+            speed,
             // Every token the turn counts counts toward the bot's too, so
             // the cap is where the bot's count will stand once the turn
             // spent it.
@@ -14642,6 +16447,15 @@ impl Database {
         let bot = self.inspect(&name)?;
         if bot.running_turn != Some(turn) {
             return fail("stale_turn");
+        }
+        self.pinned(turn, bot)
+    }
+    /// `bot`, read for its running `turn`, with the tools that turn was
+    /// shown if a set changed while it ran.
+    fn pinned(&self, turn: i64, mut bot: Bot) -> Result<Bot> {
+        if let Some(sets) = self.pins.get(&turn) {
+            bot.declared = Holding(self.resolve(sets, &bot.choice, &bot.own)?);
+            bot.sets = sets.clone();
         }
         Ok(bot)
     }
@@ -14688,6 +16502,7 @@ impl Database {
             let parked = waiting.is_some();
             (head, entries) = close_unanswered(
                 &tx,
+                &self.held_steps,
                 &bot,
                 turn,
                 head,
@@ -14791,10 +16606,11 @@ impl Database {
                 .query_map([turn], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for call in &calls {
-                outputs_gone.extend(drop_step_outputs(&tx, turn, call)?);
+                outputs_gone.extend(drop_step_outputs(&tx, &mut self.held_steps, turn, call)?);
             }
             // The ended steps of a call that ended unanswered with its turn,
             // an interrupted one's; a running step's row goes as it ends.
+            keep_steps(&tx, &mut self.held_steps, turn, HeldOf::Turn)?;
             tx.prepare_cached(
                 "DELETE FROM steps WHERE turn=?1 AND ended_ms IS NOT NULL
                  AND step_of NOT IN (SELECT call_id FROM answers WHERE turn=?1)",
@@ -14895,14 +16711,22 @@ impl Database {
         // at that limit, not failing; one that did not keeps no limit.
         let finished = epoch_ms();
         let mut started: Option<i64> = None;
+        let mut cut: i64 = 0;
+        // A turn that completed on a round whose every result carried the
+        // end mark ended on those calls: it has no final message, whatever
+        // the model wrote beside them, as Codex drops the commentary
+        // around a worker's stop.
+        let by_call = status == "completed" && ended_by_call(&tx, &bot.name)?;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
-                "UPDATE turns SET status=?1,finished_ms=?2,reply_node={REPLY_NODE},
+                "UPDATE turns SET status=?1,finished_ms=?2,
+                    reply_node=CASE WHEN ?5 THEN NULL ELSE {REPLY_NODE} END,
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
-                  WHERE id=?3 RETURNING limited,started_ms"
+                  WHERE id=?3 RETURNING limited,started_ms,cut"
             ))?
-            .query_row(params![status, finished, turn, failure], |r| {
+            .query_row(params![status, finished, turn, failure, by_call], |r| {
                 started = r.get(1)?;
+                cut = r.get(2)?;
                 r.get(0)
             })?;
         // An expiring bot's clock starts again from this turn's end. It
@@ -14912,7 +16736,7 @@ impl Database {
         // the row as it was.
         let packed: Option<i64> = tx
             .prepare_cached(
-                "UPDATE bots SET head=?1,running_turn=NULL,closed=NULL,open_calls=NULL,
+                "UPDATE bots SET head=?1,running_turn=NULL,closed=NULL,open_calls=NULL,ending=NULL,
                 started_ms=NULL,waiting_on=NULL,expires_at=?2+expire_ms,
                 status=CASE WHEN last_turn>?4 THEN last_status ELSE ?5 END,
                 last_status=CASE WHEN last_turn>?4 THEN last_status ELSE ?5 END,
@@ -14944,8 +16768,14 @@ impl Database {
         if let Some(limit) = limit {
             data["limit"] = json!(limit);
         }
+        if cut > 0 {
+            data["cut"] = json!(cut);
+        }
         if summary_after {
             data["summary_after"] = json!(true);
+        }
+        if by_call {
+            data["ended_by_call"] = json!(true);
         }
         // The turn's last summary did not apply: why, as it was recorded.
         let failed: Option<String> = tx
@@ -14960,6 +16790,9 @@ impl Database {
             data["compaction"] = serde_json::from_str(&failed)?;
         }
         let cursor = event(&tx, &bot.name, Some(turn), "turn_finished", data.clone())?;
+        if let Some(sets) = self.pins.get(&turn) {
+            unpin(&tx, turn, sets.0.values().map(|set| set.tools.digest()))?;
+        }
         tx.commit()?;
         self.forget_files(outputs_gone);
         // Its answered calls end with it, but a lifted one's.
@@ -14968,6 +16801,7 @@ impl Database {
         }
         self.approvals -= unstarted;
         self.forget_live(turn);
+        self.pins.remove(&turn);
         entries.push(entry(cursor, &bot.name, Some(turn), "turn_finished", data));
         // What its background commands did while it ran, uncollected.
         self.tell_finished(&bot.name)?;
@@ -15078,11 +16912,14 @@ impl Database {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<crate::provider::Speed>,
+            bool,
         );
-        let (effort, from, from_turn, from_id, origin, person, quotes): Row = self
+        let (effort, from, from_turn, from_id, origin, person, quotes, speed, spoken): Row = self
             .conn
             .prepare_cached(
-                "SELECT reasoning,from_bot,from_turn,from_id,origin,person,quotes FROM messages WHERE id=?",
+                "SELECT reasoning,from_bot,from_turn,from_id,origin,person,quotes,speed,
+                    spoken IS NOT NULL FROM messages WHERE id=?",
             )?
             .query_row([steer], |r| {
                 Ok((
@@ -15093,6 +16930,8 @@ impl Database {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    stored_speed(r.get(7)?),
+                    r.get(8)?,
                 ))
             })?;
         // The messages it quoted, as a retry names them, with the words it
@@ -15118,10 +16957,12 @@ impl Database {
             prompt,
             TurnOptions {
                 effort,
+                speed,
                 delivery: Delivery::Queue,
                 from: from.zip(from_turn),
                 origin,
                 person,
+                spoken,
                 quotes,
                 kept: Some(Kept {
                     from_id,
@@ -15223,7 +17064,9 @@ impl Database {
             poll,
             load: false,
             refilled: false,
+            standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -15263,7 +17106,8 @@ impl Database {
         blocked: Option<Blocked>,
         retrying: Option<String>,
         held_since_ms: Option<u64>,
-        (refilled, refused): (bool, Option<String>),
+        (refilled, refused, unproven): (bool, Option<String>, Option<Unproven>),
+        standard: bool,
     ) -> Result<Value> {
         let bot = self.active(turn)?;
         if bot.status != "running" {
@@ -15303,7 +17147,9 @@ impl Database {
             poll: false,
             load: false,
             refilled,
+            standard,
             refused,
+            unproven,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -15342,7 +17188,7 @@ impl Database {
         stop: Halt,
         (retries, paced_ms, summary_ms): (u64, u64, u64),
         route: Option<&str>,
-        (refilled, refused): (bool, Option<String>),
+        (refilled, refused, unproven): (bool, Option<String>, Option<Unproven>),
     ) -> Result<Halted> {
         let bot = self.active(turn)?;
         match bot.status.as_str() {
@@ -15394,7 +17240,9 @@ impl Database {
             poll: false,
             load: false,
             refilled,
+            standard: false,
             refused,
+            unproven,
             rulings: BTreeMap::new(),
         };
         // An answer the worker holds for a call a client answered is the
@@ -15428,6 +17276,7 @@ impl Database {
         };
         let (mut entries, released) = release_unanswered(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             reason,
@@ -15542,8 +17391,10 @@ impl Database {
             let bot = self.active(turn)?;
             // Cut off after its final reply was recorded and before its end
             // was: the turn has its answer, so it ends as it would have,
-            // with no model call asked again.
-            if self.answered(turn, bot.head)? {
+            // with no model call asked again; so does one cut off after a
+            // round that ended it, unless a steer joins it meanwhile, which
+            // the continued turn lets in, as it would have.
+            if self.answered(turn, bot.head)? || self.round_ended(&bot.name)? == Some(false) {
                 self.finish(turn, None)?;
                 self.retain(&bot.name, Some(turn))?;
                 continue;
@@ -15628,6 +17479,7 @@ impl Database {
         let kept = kept(&tx, &bot, turn)?;
         let (_, released) = release_unanswered(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             "the daemon's process ended",
@@ -15686,7 +17538,9 @@ impl Database {
             since_ms: None,
             served: Vec::new(),
             refilled: false,
+            standard: false,
             refused: None,
+            unproven: None,
             answer: None,
             copied: None,
             summary_retry_ms: None,
@@ -16006,7 +17860,9 @@ impl Database {
             .optional()?
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .and_then(|data| data["node"].as_i64());
-        let text = match last {
+        // One that ended on calls carrying the end mark has no final text,
+        // whatever its model wrote beside them.
+        let text = match last.filter(|_| outcome["ended_by_call"] != true) {
             Some(node) => {
                 let item: Vec<u8> = self.conn.query_row(
                     concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"),
@@ -16221,6 +18077,32 @@ impl Database {
             next_after,
         })
     }
+    /// The background commands this open found lost, once: their output,
+    /// if their files hold any, goes in with `lost_output`.
+    pub fn take_lost(&mut self) -> Vec<LostRow> {
+        std::mem::take(&mut self.lost)
+    }
+    /// Lost command `id`'s result, `result`, now with the output its files
+    /// held, and those files, `files`, as a finished command's are kept.
+    pub fn lost_output(&mut self, id: i64, result: &Value, files: &[(&str, String)]) -> Result<()> {
+        let tx = self.conn.savepoint()?;
+        let found: Option<(i64, String)> = tx
+            .prepare_cached(
+                "UPDATE processes SET result=? WHERE id=? AND status='lost' RETURNING turn,call_id",
+            )?
+            .query_row(params![result.to_string(), id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((turn, call_id)) = found else {
+            return Ok(());
+        };
+        for (stream, file) in files {
+            artifact::put_file(&tx, turn, &call_id, stream, file)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     /// The outcome and its overflow become visible in one transaction.
     /// `failed` is whoever ran it saying the call failed, never read back
     /// from the result's fields.
@@ -16248,7 +18130,7 @@ impl Database {
         // A call a message lifted ran as this command: its row in the
         // audit trail ends with it.
         if lifted {
-            lifted_audit(&tx, turn, &call_id, failed)?;
+            lifted_audit(&tx, turn, &call_id, End::Ended(failed))?;
         }
         if !artifacts.is_empty() || !files.is_empty() {
             for (stream, data) in artifacts {
@@ -16658,6 +18540,66 @@ impl Database {
         tx.commit()?;
         Ok(held)
     }
+    /// What a shrink would find now (see [`Shrinkable`]): the bots packing
+    /// would pack, by the rule [`Self::to_pack`] uses when no turn runs.
+    pub fn shrinkable(&self, now_ms: i64) -> Result<Shrinkable> {
+        let pragma = |name: &str| -> Result<i64> {
+            Ok(self
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
+        };
+        let (due_bots, due_bytes) = self.conn.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
+             FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
+             WHERE b.status!='deleting' AND b.running_turn IS NULL
+               AND b.head>COALESCE(b.packed_node,0) AND b.last_finished_ms<=?",
+            [now_ms - super::pack::IDLE_MS],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Shrinkable {
+            page_size: pragma("page_size")?,
+            pages: pragma("page_count")?,
+            free_pages: pragma("freelist_count")?,
+            due_bots,
+            due_bytes,
+        })
+    }
+    /// Rewrite the file with no room left inside its pages (SQLite's
+    /// `VACUUM`), then copy the WAL back and empty it, as the one-time
+    /// rewrite at open does ([`incremental`]): lossless, one transaction
+    /// that a failure takes back whole. Its temporary copy goes to disk
+    /// (SQLite's temporary folder), never memory. The group this job is
+    /// in commits first, since a `VACUUM` runs outside any transaction,
+    /// and the jobs after it start a new one. Every write waits meanwhile.
+    pub fn vacuum(&mut self) -> Result<()> {
+        let grouped = self.in_group();
+        if grouped {
+            self.commit_group()?;
+        }
+        let vacuumed = self
+            .conn
+            .execute_batch("PRAGMA temp_store=FILE; VACUUM;")
+            .map_err(Error::from);
+        // Setting `temp_store` drops every TEMP object, the identity
+        // triggers among them: they go back whatever the VACUUM did.
+        let restored = self
+            .conn
+            .execute_batch("PRAGMA temp_store=MEMORY;")
+            .and_then(|()| self.conn.execute_batch(IDENTITY_TRIGGERS));
+        // A reader still on the old pages leaves the rest to the
+        // checkpoints that follow.
+        let copied = vacuumed.as_ref().ok().map(|()| {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        });
+        if grouped {
+            self.begin_group()?;
+        }
+        vacuumed?;
+        restored?;
+        copied.transpose()?;
+        Ok(())
+    }
     /// How many commands run now: a call a message lifted that still
     /// waits for its verdict or its client's answer runs nothing here, and
     /// outlives a restart, so it is not one.
@@ -16936,8 +18878,9 @@ impl Database {
         let tx = self.conn.savepoint()?;
         tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
             .execute(params![turn, call_id])?;
-        let gone = drop_step_outputs(&tx, turn, &call_id)?;
-        lifted_ended(&tx, process, &result, failed, outcome)?;
+        let gone = drop_step_outputs(&tx, &mut self.held_steps, turn, &call_id)?;
+        let stepped = lifted_stepped(&tx, &self.held_steps, turn, &call_id)?;
+        lifted_ended(&tx, process, &result, (failed, stepped), outcome)?;
         tx.commit()?;
         self.forget_files(gone);
         self.call_ended(turn, &call_id);
@@ -16985,7 +18928,7 @@ impl Database {
             tx.prepare_cached("DELETE FROM approvals WHERE id=?")?
                 .execute([request.id])?;
             let result = json!({"error":"approval_denied","detail":denial.reason});
-            lifted_ended(&tx, process, &result, true, "denied")?;
+            lifted_ended(&tx, process, &result, (true, false), "denied")?;
             tx.commit()?;
             (result, "denied")
         } else if request.unanswered().next().is_none() {
@@ -16996,12 +18939,19 @@ impl Database {
             // The turn's own model and effort, else the bot's as it was
             // while the turn ran (kept when the bot's changed since), else
             // the bot's now, as `turns` reads them.
-            let context: (Option<String>, String, Option<String>, Option<String>) = self
+            type Context = (
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<crate::provider::Speed>,
+            );
+            let context: Context = self
                 .conn
                 .prepare_cached(
                     "SELECT t.workspace,COALESCE(t.model,t.bot_model,?3),
                             COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?4 ELSE t.bot_reasoning END),
-                            l.ruling
+                            l.ruling,t.speed
                      FROM turns t LEFT JOIN tools l ON l.turn=t.id AND l.call_id=?1 WHERE t.id=?2",
                 )?
                 .query_row(
@@ -17011,9 +18961,18 @@ impl Database {
                         format!("{}/{}", bot.provider, bot.model),
                         bot.effort
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            stored_speed(r.get(4)?),
+                        ))
+                    },
                 )?;
-            let (workspace, model, effort, ruling) = context;
+            let (workspace, model, effort, ruling, speed) = context;
+            let speed = speed.or(bot.settings.speed);
             let workspace = workspace.or_else(|| bot.workspace.clone());
             let ruled = ruling.as_deref().map(Ruling::read);
             // Where its row in the audit trail says it runs, as a turn
@@ -17072,6 +19031,7 @@ impl Database {
                 workspace,
                 model,
                 effort,
+                speed,
                 ruling,
                 confined,
             })));
@@ -17083,7 +19043,7 @@ impl Database {
             tx.prepare_cached("DELETE FROM approvals WHERE id=?")?
                 .execute([request.id])?;
             let result = json!({"error":"approval_expired","detail":"not reviewed: no verdict"});
-            lifted_ended(&tx, process, &result, true, "expired")?;
+            lifted_ended(&tx, process, &result, (true, false), "expired")?;
             tx.commit()?;
             (result, "expired")
         } else {
@@ -17142,8 +19102,9 @@ impl Database {
         }
         tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
             .execute(params![turn, call_id])?;
-        let gone = drop_step_outputs(&tx, turn, &call_id)?;
-        lifted_ended(&tx, process, &result, true, outcome)?;
+        let gone = drop_step_outputs(&tx, &mut self.held_steps, turn, &call_id)?;
+        let stepped = lifted_stepped(&tx, &self.held_steps, turn, &call_id)?;
+        lifted_ended(&tx, process, &result, (true, stepped), outcome)?;
         tx.commit()?;
         self.forget_files(gone);
         if answering {
@@ -17394,6 +19355,7 @@ impl Database {
                 .filter(|start| *start <= node),
             _ => None,
         };
+        let (now, shared) = (self.sets(), self.shared.clone());
         let tx = self.conn.savepoint()?;
         let id = identity(&tx)?;
         let creator = Self::creator(&tx, created_by, created_by_id)?;
@@ -17407,10 +19369,30 @@ impl Database {
         };
         Self::within_depth(self.max_depth, name, depth)?;
         // A fork keeps its source's gates and its creator's, and adds its own.
+        // It has its source's tools, so a name its source's gates hold that
+        // neither has, such as one out of a set for now, stays, and one its
+        // creator's hold that the creator lacks too, as `create` keeps.
         let inherited = Self::creator_gates(&tx, created_by_id)?;
+        let mut held = tools.clone();
+        held.extend(
+            (parent.gates.iter().flat_map(|gate| &gate.tools))
+                .filter(|name| !tools.contains(name))
+                .cloned(),
+        );
+        let absent: Vec<&String> = (inherited.iter().flat_map(|gate| &gate.tools))
+            .filter(|name| !held.contains(name))
+            .collect();
+        if let (false, Some(creator)) = (absent.is_empty(), created_by_id) {
+            let has = Self::holds_now(&tx, creator, &now, &shared.resolved)?;
+            let kept: Vec<String> = (absent.into_iter())
+                .filter(|name| !has.contains(name))
+                .cloned()
+                .collect();
+            held.extend(kept);
+        }
         let gates = stored_gates(&merge_gates(
             parent.gates.iter().chain(&inherited).chain(gate),
-            &tools,
+            &held,
         ))?;
         // And the stricter of its source's sandbox and its creator's.
         let settings = match Self::creator_settings(&tx, created_by_id)? {
@@ -17418,7 +19400,7 @@ impl Database {
             None => parent.settings.clone(),
         };
         tx.execute(
-            "INSERT INTO bots(name,id,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,context_start,pruned_cursor,tools,created_by,created_by_id,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,thinking_from,thinking_to,thinking_elided,gates,allowed,settings,creation,expire_ms,expires_at,declared,budget_counts,depth,profile) VALUES (?,?,?,?,'idle',NULL,?,?,?,?,?,0,NULL,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO bots(name,id,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,context_start,pruned_cursor,tools,created_by,created_by_id,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,thinking_from,thinking_to,thinking_elided,gates,allowed,settings,creation,expire_ms,expires_at,declared,budget_counts,depth,profile,tool_choice) VALUES (?,?,?,?,'idle',NULL,?,?,?,?,?,0,NULL,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 name,
                 id,
@@ -17451,10 +19433,12 @@ impl Database {
                 creation(request_id, request),
                 expire_ms.map(|ms| ms as i64),
                 expire_ms.map(|ms| epoch_ms().saturating_add(ms as i64)),
-                parent.declared.digest(),
+                // A fork keeps its source's own list and what it follows.
+                parent.own.digest(),
                 budget_counts.stored(),
                 depth as i64,
                 parent.profile,
+                parent.choice.stored()?,
             ],
         )?;
         instruct(
@@ -17473,6 +19457,7 @@ impl Database {
             )?;
             tx.prepare_cached("INSERT INTO checkpoints VALUES (?,?)")?
                 .execute(params![name, node])?;
+            relations::forked(&tx, id, parent.bot_id, node, parent.head)?;
             // The newest compaction at or before the checkpoint, along the
             // source's version chain; ids grow along a lineage. After a
             // switch, one whose cut is not on the branch the bot's family
@@ -17837,12 +19822,13 @@ impl Database {
                 Option<String>,
                 Option<String>,
                 i64,
+                bool,
             );
-            let (request_id, workspace, model, effort, from_bot, from_turn, from_id, origin, person, quotes, held): Row = tx
+            let (request_id, workspace, model, effort, from_bot, from_turn, from_id, origin, person, quotes, held, spoken): Row = tx
                 .prepare_cached(
                     "UPDATE messages SET status=?2,delivery='steer' WHERE id=?1 AND status='attached'
                      RETURNING request_id,workspace,model,reasoning,from_bot,from_turn,from_id,origin,person,quotes,
-                        length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0)",
+                        length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),spoken IS NOT NULL",
                 )?
                 .query_row(params![turn, status], |r| {
                     Ok((
@@ -17857,13 +19843,14 @@ impl Database {
                         r.get(8)?,
                         r.get(9)?,
                         r.get(10)?,
+                        r.get(11)?,
                     ))
                 })?;
             waiting += held;
             let model = model.unwrap_or_else(|| format!("{}/{}", bot.provider, bot.model));
             let mut data = json!({"request_id":request_id,"status":status,"delivery":"steer",
                 "lapsed":true,"workspace":workspace.or(bot.workspace.clone()),"model":model,
-                "effort":effort.or(bot.effort.clone())});
+                "effort":effort.or(bot.effort.clone()),"speed":turn_speed(None, bot)});
             sender_fields(
                 &mut data,
                 from_bot.as_deref().zip(from_turn),
@@ -17872,6 +19859,7 @@ impl Database {
                 person.as_deref(),
                 quotes.as_deref(),
                 false,
+                spoken,
             );
             message_event(&tx, name, None, Some(*turn), "queued", data)?;
         }
@@ -17934,7 +19922,7 @@ impl Database {
                 }
                 return Ok(totals);
             }
-            piece = self.delete_bot_piece(name, id, Self::RETENTION_PIECE, false)?;
+            piece = self.delete_bot_piece(name, id, None, Self::RETENTION_PIECE)?;
         }
     }
     /// Bind a synchronous deletion to the current identity and commit its
@@ -17953,18 +19941,28 @@ impl Database {
     /// transaction, so a small bot, as a throwaway copy is, goes in one.
     /// The last piece removes the bot row, answers `done`, and says in
     /// `reclaim` whether anything waits for `switch_reclaim`.
+    ///
+    /// With `due_by`, the deletion is an expiry: the first piece refuses
+    /// with `not_expired` a bot whose idle time no longer runs out by then,
+    /// since a turn that ended after it was found due started that time
+    /// again.
     pub fn delete_bot_piece(
         &mut self,
         name: &str,
         expected_id: i64,
+        due_by: Option<i64>,
         piece: usize,
-        expired: bool,
     ) -> Result<Value> {
         let bot = self.inspect(name)?;
         if bot.bot_id != expected_id {
             return fail("bot_not_found");
         }
-        self.delete_bot_piece_for(name, bot, piece, expired)
+        if bot.status != "deleting"
+            && due_by.is_some_and(|now| bot.expires_at.is_none_or(|at| at > now))
+        {
+            return fail("not_expired");
+        }
+        self.delete_bot_piece_for(name, bot, piece, due_by.is_some())
     }
     fn delete_bot_piece_for(
         &mut self,
@@ -18023,6 +20021,19 @@ impl Database {
             )?;
             // Its checkpoints reference nodes the walk below will free.
             tx.execute("DELETE FROM checkpoints WHERE bot=?", [name])?;
+            // Relations no turn took in, and the bots it read relations of.
+            tx.execute(
+                "DELETE FROM relations WHERE at IS NULL AND bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
+            tx.execute(
+                "DELETE FROM forks WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
+            tx.execute(
+                "DELETE FROM flags WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
         }
         // Operational records, a piece of turns at a time.
         let turns: Vec<i64> = tx
@@ -18040,6 +20051,7 @@ impl Database {
                 }
                 // A step still running keeps its row until it ends, which
                 // finds its call gone and drops it.
+                keep_steps(&tx, &mut self.held_steps, *turn, HeldOf::Turn)?;
                 tx.prepare_cached("DELETE FROM steps WHERE turn=? AND ended_ms IS NOT NULL")?
                     .execute([turn])?;
                 events += tx
@@ -18057,6 +20069,25 @@ impl Database {
                 self.forget_files(files);
                 return Ok(out);
             }
+        }
+        // Then the steps its turns kept for calls no node answers, a few
+        // pieces' worth a job, since a turn's script may have taken
+        // thousands. Those a node answers go with that node, which a fork
+        // may still reach.
+        let most = piece * 64;
+        let steps = tx
+            .prepare_cached(
+                "DELETE FROM step_calls WHERE id IN (SELECT s.id FROM turns t
+                    JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1
+                    AND NOT EXISTS(SELECT 1 FROM stepped_calls c WHERE c.turn=s.turn
+                        AND s.call_id>=c.call_id||'/' AND s.call_id<c.call_id||'0')
+                    LIMIT ?2)",
+            )?
+            .execute(params![name, most])?;
+        if steps as i64 == most {
+            out["step_calls"] = json!(steps);
+            tx.commit()?;
+            return Ok(out);
         }
         // Then the turn rows, the messages they opened with, and what
         // remains keyed by the bot alone.
@@ -18355,6 +20386,7 @@ impl Database {
             .execute([turn])?;
             // A lifted call's steps stay while it waits; a running step's
             // row goes as it ends.
+            keep_steps(&tx, &mut self.held_steps, *turn, HeldOf::Turn)?;
             tx.prepare_cached(
                 "DELETE FROM steps WHERE turn=?1 AND ended_ms IS NOT NULL
                  AND step_of NOT IN (SELECT call_id FROM answers WHERE turn=?1 AND output IS NULL)",
@@ -18604,6 +20636,151 @@ impl Database {
             "next_newer":next_newer,"workspaces":workspaces}),
         )
     }
+    /// The calls the item kept at `node` answers whose scripts ran steps:
+    /// one keyed look. A call a message lifted is named once its wait
+    /// ends, as one not lifted is once it is answered.
+    fn calls_stepped(&self, node: i64) -> Result<Vec<String>> {
+        let mut stepped = self.conn.prepare_cached(
+            "SELECT c.call_id FROM stepped_calls c WHERE c.node=?
+             AND NOT EXISTS(SELECT 1 FROM processes p WHERE p.turn=c.turn
+                 AND p.call_id=c.call_id AND p.status='running')",
+        )?;
+        let calls = stepped.query_map([node], |r| r.get(0))?;
+        Ok(calls.collect::<rusqlite::Result<_>>()?)
+    }
+    /// A page of the steps call `call_id` ran, in the order they were
+    /// allowed: each its tool, arguments, and what came of it (`output`
+    /// and `failed`, absent while it runs). The call is the one kept at
+    /// `node`, of the bot's history, or one of the bot's own `turn`. A
+    /// call's daemon steps are written as it ends: while it runs, a read
+    /// finds its client steps only.
+    /// `after` is the last step of the page before; a page holds up to
+    /// `limit` steps, fewer past ~768 KiB.
+    pub fn step_calls(
+        &self,
+        name: &str,
+        at: StepsOf,
+        call_id: &str,
+        names: Option<&[String]>,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let bot = self.inspect(name)?;
+        let head = bot.head;
+        let turn = match at {
+            StepsOf::Node(node) => {
+                if !self.in_lineage(head, node)? {
+                    return fail("item_not_in_bot_history");
+                }
+                self.conn
+                    .prepare_cached("SELECT turn FROM stepped_calls WHERE node=? AND call_id=?")?
+                    .query_row(params![node, call_id], |r| r.get::<_, i64>(0))
+                    .optional()?
+            }
+            StepsOf::Turn(turn) => {
+                let own = self
+                    .conn
+                    .prepare_cached("SELECT 1 FROM turns WHERE id=? AND bot=?")?
+                    .exists(params![turn, name])?;
+                if !own {
+                    return fail("turn_not_found");
+                }
+                Some(turn)
+            }
+        };
+        let mut steps = Vec::new();
+        let mut next = None;
+        if let Some(turn) = turn {
+            let (from, to) = steps_range(call_id);
+            let mut read = self.conn.prepare_cached(
+                "SELECT id,call_id,name,arguments,output,failed FROM step_calls
+                 WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
+                    AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
+                 ORDER BY id LIMIT ?5",
+            )?;
+            let names = names.map(|names| json!(names).to_string());
+            let rows = read.query_map(
+                params![
+                    turn,
+                    from,
+                    to,
+                    after.unwrap_or(0),
+                    limit.clamp(1, 1000) as i64 + 1,
+                    names
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<bool>>(5)?,
+                    ))
+                },
+            )?;
+            // The page as its own bytes bound it, then what the history
+            // holds said of each of its steps, which counts too.
+            let mut bytes = 0;
+            let mut read: Vec<(Value, usize)> = Vec::new();
+            for row in rows {
+                let (id, step, tool, arguments, output, failed) = row?;
+                if read.len() >= limit.clamp(1, 1000) {
+                    next = read.last().map(|(step, _)| step["id"].clone());
+                    break;
+                }
+                let size = step.len()
+                    + tool.len()
+                    + arguments.len()
+                    + output.as_ref().map_or(0, String::len);
+                if !read.is_empty() && bytes + size > 768 * 1024 {
+                    next = read.last().map(|(step, _)| step["id"].clone());
+                    break;
+                }
+                bytes += size;
+                let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
+                if let Some(output) = output {
+                    kept["output"] = json!(output);
+                    kept["failed"] = json!(failed.unwrap_or(false));
+                }
+                read.push((kept, size));
+            }
+            let from = match at {
+                StepsOf::Node(node) => Some(node),
+                StepsOf::Turn(_) => head,
+            };
+            let named: Vec<&str> = (read.iter())
+                .filter_map(|(step, _)| step["call_id"].as_str())
+                .collect();
+            let mut related = match named.is_empty() {
+                true => HashMap::new(),
+                false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
+            };
+            let mut bytes = 0;
+            for (mut kept, size) in read {
+                let relations = kept["call_id"]
+                    .as_str()
+                    .and_then(|step| related.remove(step));
+                let size = size
+                    + match &relations {
+                        Some(relations) => serde_json::to_vec(relations)?.len(),
+                        None => 0,
+                    };
+                if !steps.is_empty() && bytes + size > 768 * 1024 {
+                    next = steps.last().map(|step: &Value| step["id"].clone());
+                    break;
+                }
+                bytes += size;
+                if let Some(relations) = relations {
+                    kept["relations"] = json!(relations);
+                }
+                steps.push(kept);
+            }
+        }
+        snapshot.commit()?;
+        Ok(json!({"steps":steps,"next_after":next}))
+    }
     /// Fetch a byte-bounded batch after one ancestry walk for all requested IDs.
     pub fn history_items(&self, name: &str, wanted: &[i64]) -> Result<Value> {
         use std::collections::HashSet;
@@ -18615,12 +20792,16 @@ impl Database {
             return fail("duplicate_history_node");
         }
         let snapshot = self.conn.unchecked_transaction()?;
-        let head = self.inspect(name)?.head;
+        let bot = self.inspect(name)?;
+        let head = bot.head;
         for &node in wanted {
             if !self.in_lineage(head, node)? {
                 return fail("item_not_in_bot_history");
             }
         }
+        // What the history holds said of each, read for the page at once.
+        let (mut related, more) =
+            self.relations_on(bot.bot_id, head, wanted, relations::PER_ENTRY)?;
         let mut items = Vec::new();
         let mut bytes = 0;
         let maximum = crate::output::MAX_EVENT - 1024;
@@ -18630,12 +20811,16 @@ impl Database {
         // bound is on the item as read, its pictures left out.
         let mut query = self.conn.prepare_cached(&format!(
             "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
-                s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL
+                s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
+                s.spoken IS NOT NULL
              FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
                 (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
              LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
              LEFT JOIN stop_notes x ON x.node=n.id"
         ))?;
+        let mut cuts = self
+            .conn
+            .prepare_cached("SELECT facts FROM cut_replies WHERE node=?")?;
         for &node in wanted {
             type Row = (
                 Option<Vec<u8>>,
@@ -18649,6 +20834,7 @@ impl Database {
                 Option<bool>,
                 Option<i64>,
                 Option<String>,
+                bool,
                 bool,
             );
             let (
@@ -18664,6 +20850,7 @@ impl Database {
                 message,
                 to,
                 stop_note,
+                spoken,
             ): Row = query.query_row(params![node, maximum as i64], |r| {
                 Ok((
                     r.get(0)?,
@@ -18678,12 +20865,18 @@ impl Database {
                     r.get(9)?,
                     r.get(10)?,
                     r.get(11)?,
+                    r.get(12)?,
                 ))
             })?;
             let mut entry = match raw {
                 Some(raw) => json!({"node":node,"item":serde_json::from_slice::<Value>(&raw)?}),
                 None => json!({"node":node,"error":"item_too_large"}),
             };
+            // The calls it answers that ran steps, which `step_calls` reads.
+            let stepped = self.calls_stepped(node)?;
+            if !stepped.is_empty() {
+                entry["stepped"] = json!(stepped);
+            }
             // When it was written: none for items older than the store
             // keeping it.
             if let Some(written) = written {
@@ -18700,6 +20893,20 @@ impl Database {
             if stop_note {
                 entry["stop_note"] = json!(true);
             }
+            // A reply the model's output cap cut: what cut it, and what of
+            // it was kept beside the item, which the model is not sent.
+            if let Some(facts) = cuts
+                .query_row([node], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                entry["cut"] = serde_json::from_str(&facts)?;
+            }
+            if let Some(relations) = related.remove(&node) {
+                entry["relations"] = json!(relations);
+                if more.contains(&node) {
+                    entry["relations_more"] = json!(true);
+                }
+            }
             sender_fields(
                 &mut entry,
                 from.as_deref().zip(from_turn),
@@ -18708,6 +20915,7 @@ impl Database {
                 person.as_deref(),
                 quotes.as_deref(),
                 attached.unwrap_or(false),
+                spoken,
             );
             let mut size = serde_json::to_vec(&entry)?.len();
             // Leave room for the protocol envelope, including extra escaping
@@ -18784,7 +20992,7 @@ impl Database {
                     COALESCE(t.model,t.bot_model,b.provider||'/'||b.model),
                     {PREVIEW},m.delivery,
                     COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN b.reasoning ELSE t.bot_reasoning END),
-                    t.summary_ms,t.budget_tokens,t.budget_counts
+                    t.summary_ms,t.budget_tokens,t.budget_counts,t.speed
              FROM turns t JOIN messages m ON m.id=t.id JOIN bots b ON b.name=t.bot {PREVIEW_NODE}
              WHERE t.bot=?1 AND t.id>?2 AND t.id<?3 ORDER BY t.id {order} LIMIT ?4"
         ))?;
@@ -18807,6 +21015,8 @@ impl Database {
             turn["delivery"] = json!(r.get::<_, String>(at + 4)?);
             turn["effort"] = json!(r.get::<_, Option<String>>(at + 5)?);
             turn["summary_ms"] = json!(r.get::<_, i64>(at + 6)?);
+            // The speed its message named; none ran at the bot's own.
+            turn["speed"] = json!(r.get::<_, Option<String>>(at + 9)?);
             let budget = r.get::<_, Option<i64>>(at + 7)?;
             turn["budget_tokens"] = json!(budget);
             if budget.is_some() {
@@ -18889,14 +21099,15 @@ impl Database {
             high = high.min(self.first_sent(until)?);
         }
         let order = if newest { "DESC" } else { "ASC" };
-        let bots = if one { "m.bot=?1" } else { "m.bot GLOB ?1" };
-        let line = match (waiting, one) {
-            (false, _) => "",
-            (true, true) => {
-                "AND m.id IN (SELECT id FROM messages WHERE bot=?1 AND status='queued'
-                    UNION ALL SELECT id FROM messages WHERE bot=?1 AND status='ready')"
-            }
-            (true, false) => "AND m.status IN ('queued','ready')",
+        let pick = if one { "bot=?1" } else { "bot GLOB ?1" };
+        // Those still in line come from the indexes of queued and ready
+        // messages, never from a walk of every message the bots ever had.
+        let line = match waiting {
+            true => format!(
+                "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued'
+                    UNION ALL SELECT id FROM messages WHERE {pick} AND status='ready')"
+            ),
+            false => String::new(),
         };
         let kinds = senders.clause();
         let (text, text_node) = match words {
@@ -18917,9 +21128,11 @@ impl Database {
                     CASE WHEN r.id IS NULL THEN COALESCE(m.reasoning,b.reasoning)
                          ELSE COALESCE(r.reasoning,CASE WHEN r.bot_model IS NULL THEN b.reasoning
                             ELSE r.bot_reasoning END) END,
-                    COALESCE(r.workspace,m.workspace){text}
-             FROM {MESSAGE_FROM} LEFT JOIN turns r ON r.id=m.turn {PREVIEW_NODE}{text_node}
-             WHERE {bots} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
+                    COALESCE(r.workspace,m.workspace),rel.kind,rel.node,rel.call_id,rel.body,
+                    rel.flag,rel.raised{text}
+             FROM {MESSAGE_FROM} LEFT JOIN turns r ON r.id=m.turn {PREVIEW_NODE}
+                LEFT JOIN relations rel ON rel.message=m.id{text_node}
+             WHERE m.{pick} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
         ))?;
         let mut rows = statement.query(params![bot, low, high, (limit + 1) as i64])?;
         let mut messages = Vec::new();
@@ -18946,9 +21159,20 @@ impl Database {
             message["effort"] = json!(r.get::<_, Option<String>>(at + 10)?);
             // The folder it runs in once taken in, else the one it named.
             message["workspace"] = json!(r.get::<_, Option<String>>(at + 11)?);
+            // What it relates to, as `submit` was given it.
+            if let Some(kind) = r.get::<_, Option<String>>(at + 12)? {
+                let to = RelatesTo {
+                    kind,
+                    node: r.get(at + 13)?,
+                    call_id: r.get(at + 14)?,
+                    body: r.get(at + 15)?,
+                    flag: relations::Flag::kept(r.get(at + 16)?, r.get(at + 17)?),
+                };
+                message["relates_to"] = to.echoed();
+            }
             if words {
                 let budget = crate::output::MAX_EVENT / 2;
-                let mut text = r.get::<_, Option<String>>(at + 12)?.unwrap_or_default();
+                let mut text = r.get::<_, Option<String>>(at + 18)?.unwrap_or_default();
                 message["text"] = json!(text);
                 let mut size = crate::output::encoded_len(&message)? + 1;
                 // A message too large for any page on its own (its words
@@ -19131,17 +21355,19 @@ impl Database {
             "SELECT m.model,COUNT(*),SUM(m.input_tokens),SUM(m.cached_input_tokens),
                     SUM(m.output_tokens),SUM(m.cache_write_tokens),SUM(m.cache_write_1h_tokens),
                     m.speed,SUM(m.timed_rounds),SUM(m.timed_output_tokens),SUM(m.model_ms),
-                    SUM(m.first_token_ms)
+                    SUM(m.first_token_ms),m.tier
              FROM turns t CROSS JOIN turn_models m ON m.turn=t.id
-             WHERE t.started_ms>=:since{glob} GROUP BY 1,8"
+             WHERE t.started_ms>=:since{glob} GROUP BY 1,8,13"
         ))?;
         let mut rows = statement.query(&*picked)?;
-        // Each model's spend at each speed, and its cache writes: 5-minute
-        // and hour. The window's turns lead, each one's rows found by its
+        // Each model's spend at each speed and tier, and its cache writes:
+        // 5-minute and hour. The window's turns lead, each one's rows found by its
         // key.
         // And what its timed calls took: rounds, their output, the time
         // from send to answer and to the start of output.
-        let mut models: Vec<(String, Spent, i64, i64, String, [i64; 4])> = Vec::new();
+        // A model, its spend, its cache writes, its speed and tier, its times.
+        type Row = (String, Spent, i64, i64, (String, String), [i64; 4]);
+        let mut models: Vec<Row> = Vec::new();
         let mut timed = [0i64; 4];
         while let Some(r) = rows.next()? {
             let spent = Spent {
@@ -19153,7 +21379,8 @@ impl Database {
             };
             let times = [r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?];
             (timed.iter_mut().zip(times)).for_each(|(sum, time)| *sum += time);
-            models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, r.get(7)?, times));
+            let key = (r.get(7)?, r.get(12)?);
+            models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, key, times));
         }
         drop(rows);
         // What the finished turns with timed calls took, by bot, from the
@@ -19228,10 +21455,11 @@ impl Database {
         };
         out["models"] = models
             .iter()
-            .map(|(model, spent, written, hourly, speed, times)| {
+            .map(|(model, spent, written, hourly, (speed, tier), times)| {
                 let mut row = spent.json();
                 row["model"] = json!(model);
                 row["speed"] = json!(speed);
+                row["tier"] = json!(tier);
                 row["cache_write_tokens"] = json!(written);
                 row["cache_write_1h_tokens"] = json!(hourly);
                 timing(&mut row, *times);
@@ -19485,6 +21713,19 @@ macro_rules! reply_node {
     };
 }
 const REPLY_NODE: &str = reply_node!(unpacked!(n));
+
+/// Whether `bot`'s open round ended its turn: it had calls, each has its
+/// result, and every one carries the end mark, counted down to none
+/// (`ending`). Anything recorded after the round, a steer joining, makes
+/// it no longer the bot's last.
+fn ended_by_call(conn: &Connection, bot: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT ending=0 AND open_calls=0 FROM bots WHERE name=?")?
+        .query_row([bot], |r| r.get::<_, Option<bool>>(0))
+        .optional()?
+        .flatten()
+        .unwrap_or(false))
+}
 /// A bot with packed items that works again: a turn running, or one
 /// ended since the cutoff (`?1`). Packing unpacks its items.
 const WOKEN: &str = "(packed_node IS NOT NULL
@@ -19527,6 +21768,8 @@ fn record_usage_for(
     charge: Charge,
     head: Option<i64>,
 ) -> Result<Value> {
+    let tiered = tiered(conn, bot, turn, usage)?;
+    let usage = tiered.as_ref().unwrap_or(usage);
     let (work, read) = bot.work.charged(usage, charge, head);
     let mut data = serde_json::to_value(usage)?;
     data["work_tokens"] = json!(work);
@@ -19569,29 +21812,72 @@ fn record_usage_for(
         read,
         bot.name
     ])?;
+    // The conversation's own round says how full its context is now, kept
+    // on the bot so a client reads it without its events.
+    if purpose.is_none() {
+        conn.prepare_cached(
+            "UPDATE bots SET context_tokens=?1,context_window=COALESCE(NULLIF(?2,0),context_window)
+             WHERE name=?3",
+        )?
+        .execute(params![
+            usage.context_after() as i64,
+            usage.context_window as i64,
+            bot.name
+        ])?;
+    }
     Ok(entry(cursor, &bot.name, Some(turn), "usage", data))
 }
 
+/// `usage` with the tier its bot's `long_context` puts each of its calls
+/// in, by the input each sent and the model that served it, as
+/// [`spent_by_model`] files them: none when the bot sets no thresholds or
+/// every call stays standard. The turn's model is read only when the bot
+/// sets some.
+fn tiered(conn: &Connection, bot: &Bot, turn: i64, usage: &Usage) -> Result<Option<Usage>> {
+    let thresholds = &bot.settings.long_context;
+    if thresholds.is_empty() {
+        return Ok(None);
+    }
+    let own: String = conn
+        .prepare_cached(
+            "SELECT COALESCE(t.model,t.bot_model,b.provider||'/'||b.model)
+             FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?1",
+        )?
+        .query_row([turn], |r| r.get(0))?;
+    let mut tiered = usage.clone();
+    if tiered.models.is_empty() {
+        tiered.tier = thresholds.tier(&own, tiered.input_tokens);
+    }
+    let binding = own.split_once('/').map_or("", |(provider, _)| provider);
+    for attempt in &mut tiered.models {
+        let provider = attempt.provider.as_deref().unwrap_or(binding);
+        let path = format!("{provider}/{}", attempt.model);
+        attempt.tier = thresholds.tier(&path, attempt.input_tokens);
+    }
+    Ok((tiered != *usage).then_some(tiered))
+}
+
 /// File a call's spend under the model that spent it, at the speed that
-/// served it: the turn's own model, unless the call names its attempts, as
-/// a summary, a refused request's fallback, or a provider-side fallback
-/// does. An attempt that names no provider binding ran on the turn's. One
+/// served it and the tier its input put it in: the turn's own model,
+/// unless the call names its attempts, as a summary, a refused request's
+/// fallback, or a provider-side fallback does, each attempt at its own
+/// tier. An attempt that names no provider binding ran on the turn's. One
 /// keyed upsert per model, in the transaction that records the call. A
 /// timed call's time goes to the model that answered it: its own, or the
 /// last of its attempts.
 fn spent_by_model(conn: &Connection, turn: i64, usage: &Usage) -> Result<()> {
     let speed = usage.speed.map_or("standard", crate::provider::Speed::name);
     let mut upsert = conn.prepare_cached(
-        "INSERT INTO turn_models(turn,model,speed,input_tokens,cached_input_tokens,
+        "INSERT INTO turn_models(turn,model,speed,tier,input_tokens,cached_input_tokens,
              cache_write_tokens,cache_write_1h_tokens,output_tokens,
              timed_rounds,timed_output_tokens,model_ms,first_token_ms)
          SELECT id,CASE WHEN ?3 IS NULL THEN model
                   ELSE COALESCE(?2,substr(model,1,instr(model,'/')-1))||'/'||?3 END,
-                ?9,?4,?5,?6,?7,?8,?10>0,CASE WHEN ?10>0 THEN ?8 ELSE 0 END,?10,?11
+                ?9,?12,?4,?5,?6,?7,?8,?10>0,CASE WHEN ?10>0 THEN ?8 ELSE 0 END,?10,?11
          FROM (SELECT t.id,COALESCE(t.model,t.bot_model,b.provider||'/'||b.model) AS model
                FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?1)
          WHERE true
-         ON CONFLICT(turn,model,speed) DO UPDATE SET
+         ON CONFLICT(turn,model,speed,tier) DO UPDATE SET
              input_tokens=input_tokens+excluded.input_tokens,
              cached_input_tokens=cached_input_tokens+excluded.cached_input_tokens,
              cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,
@@ -19619,7 +21905,8 @@ fn spent_by_model(conn: &Connection, turn: i64, usage: &Usage) -> Result<()> {
             usage.output_tokens as i64,
             speed,
             model_ms,
-            first_token_ms
+            first_token_ms,
+            usage.tier.name()
         ])?;
     }
     let last = usage.models.len().saturating_sub(1);
@@ -19636,7 +21923,8 @@ fn spent_by_model(conn: &Connection, turn: i64, usage: &Usage) -> Result<()> {
             attempt.output_tokens as i64,
             speed,
             model_ms,
-            first_token_ms
+            first_token_ms,
+            attempt.tier.name()
         ])?;
     }
     Ok(())
@@ -19831,7 +22119,7 @@ fn deny(
     let head = node(tx, bot.head, &item)?;
     // A denial answers its call like a result does, and can close the round.
     tx.execute(
-        "UPDATE bots SET head=?1,open_calls=open_calls-1,
+        "UPDATE bots SET head=?1,open_calls=open_calls-1,ending=NULL,
          closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END WHERE name=?2",
         params![head, bot.name],
     )?;
@@ -19898,6 +22186,7 @@ fn audit_step(
 #[allow(clippy::too_many_arguments)]
 fn end_step(
     tx: &Connection,
+    held: &mut HeldSteps,
     bot: &Bot,
     turn: i64,
     request: &Request,
@@ -19932,10 +22221,24 @@ fn end_step(
         &arguments,
         now_ms,
     )?;
+    // A client's step is kept as allowed; a daemon step, once it ends.
+    if allowed && !daemon {
+        keep_step(tx, row, turn, &id, &name, &arguments)?;
+    }
     // A daemon step its gates allowed is started with its decision: the
     // daemon runs it next.
     if daemon && allowed {
-        step_started(tx, &bot.name, turn, &id, parent, row, now_ms)?;
+        step_started(
+            tx,
+            held,
+            &bot.name,
+            turn,
+            &id,
+            parent,
+            row,
+            now_ms,
+            (&name, &arguments),
+        )?;
         if name == "shell" {
             pause_call(tx, turn, parent, now_ms)?;
         }
@@ -19984,9 +22287,15 @@ fn resume_call(tx: &Connection, turn: i64, parent: &str, now_ms: u64) -> Result<
 }
 /// Let go of what call `call_id`'s daemon steps kept, `CALL/STEP`: the
 /// files that held some of it, for removal once this commits.
-fn drop_step_outputs(tx: &Connection, turn: i64, call_id: &str) -> Result<Vec<String>> {
+fn drop_step_outputs(
+    tx: &Connection,
+    held: &mut HeldSteps,
+    turn: i64,
+    call_id: &str,
+) -> Result<Vec<String>> {
     // Every id `CALL/...`, and none other: '0' follows '/'.
     let (from, to) = (format!("{call_id}/"), format!("{call_id}0"));
+    keep_steps(tx, held, turn, HeldOf::Call(call_id))?;
     // A step still running keeps its row until it ends, which drops it.
     tx.prepare_cached(
         "DELETE FROM steps WHERE turn=? AND call_id>=? AND call_id<? AND ended_ms IS NOT NULL",
@@ -20005,19 +22314,117 @@ fn drop_step_outputs(tx: &Connection, turn: i64, call_id: &str) -> Result<Vec<St
 /// opening to close as of unknown outcome when the daemon stopped first.
 /// Its row stays, ended, until its call ends: a step's name is one step
 /// for its call's life.
+/// Where the call whose steps `step_calls` reads was made: kept at a node
+/// of the bot's history, or in one of its own turns, still running.
+pub enum StepsOf {
+    Node(i64),
+    Turn(i64),
+}
+/// The keys of call `call_id`'s steps, `call_id/step`: from just past
+/// the slash to just before the character after it.
+fn steps_range(call_id: &str) -> (String, String) {
+    (format!("{call_id}/"), format!("{call_id}0"))
+}
+/// Whether call `call_id` of `turn`, answered at `node`, ran steps that
+/// were kept: one keyed look; if it did, the node names it, so a read of
+/// the node finds them.
+fn called_stepped(
+    conn: &Connection,
+    held: &HeldSteps,
+    node: i64,
+    turn: i64,
+    call_id: &str,
+) -> Result<bool> {
+    let (from, to) = steps_range(call_id);
+    // Kept, or still held: a step that runs on past its call's end.
+    let ran = held.any(turn, call_id)
+        || conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?)",
+            )?
+            .query_row(params![turn, from, to], |r| r.get::<_, bool>(0))?;
+    if ran {
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO stepped_calls(node,call_id,turn) VALUES (?,?,?)",
+        )?
+        .execute(params![node, call_id, turn])?;
+    }
+    Ok(ran)
+}
+/// Keep client step `id` of a call in its turn's history, as allowed to
+/// run as audit row `audit`: its tool and arguments, as its decision read
+/// them. What came of it
+/// follows when it ends ([`step_kept_end`]). One kept already stays.
+fn keep_step(
+    tx: &Connection,
+    audit: i64,
+    turn: i64,
+    id: &str,
+    name: &str,
+    arguments: &str,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO step_calls(id,turn,call_id,name,arguments) VALUES (?,?,?,?,?)",
+    )?
+    .execute(params![audit, turn, id, name, arguments])?;
+    Ok(())
+}
+/// Keep the ended daemon steps of `turn` that `which` names in its
+/// history as their rows go: each as it was asked and how it ended, in
+/// the order they were allowed (its audit row's).
+fn keep_steps(tx: &Connection, held: &mut HeldSteps, turn: i64, which: HeldOf) -> Result<()> {
+    write_steps(tx, &held.take(Some(turn), which))
+}
+/// Write held steps to `step_calls`. One kept already stays.
+fn write_steps(tx: &Connection, steps: &[(i64, &HeldStep)]) -> Result<()> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+         VALUES (?,?,?,?,?,?,?)",
+    )?;
+    for (turn, step) in steps {
+        insert.execute(params![
+            step.audit,
+            turn,
+            step.id(),
+            step.name(),
+            step.arguments(),
+            step.output(),
+            step.failed
+        ])?;
+    }
+    Ok(())
+}
+/// What came of kept step `id`: its output, as its script read it, and
+/// whether it failed. Told once: a second telling changes nothing.
+fn step_kept_end(tx: &Connection, turn: i64, id: &str, output: &str, failed: bool) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE step_calls SET output=?,failed=? WHERE turn=? AND call_id=? AND output IS NULL",
+    )?
+    .execute(params![output, failed, turn, id])?;
+    Ok(())
+}
+/// Start daemon step `id`, allowed as audit row `audit`: its row, and
+/// how it was asked, held till its call ends ([`keep_steps`]).
+#[allow(clippy::too_many_arguments)]
 fn step_started(
     tx: &Connection,
+    held: &mut HeldSteps,
     bot: &str,
     turn: i64,
     id: &str,
     parent: &str,
     audit: i64,
     now_ms: u64,
+    (name, arguments): (&str, &str),
 ) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO steps(turn,call_id,step_of,bot,audit,started_ms) VALUES (?,?,?,?,?,?)",
     )?
     .execute(params![turn, id, parent, bot, audit, now_ms as i64])?;
+    held.start(turn, id, audit, name, arguments);
     Ok(())
 }
 /// Mark a daemon step refused: ended as it was decided, its name spent.
@@ -20045,8 +22452,10 @@ fn step_refused(
 }
 /// End a daemon step: its row in the audit trail finished, and its
 /// `step_completed` event, which a judge of a later call reads. `error`
-/// names why the daemon ended it, when it did. Nothing when it was ended
-/// already.
+/// names why the daemon ended it, when it did: one it stopped
+/// (`step_stopped`), or one its stop cut off (`tool_outcome_unknown`), was
+/// closed before its end, and its row says `interrupted`. Nothing when it
+/// was ended already.
 fn step_ended(
     tx: &Connection,
     turn: i64,
@@ -20068,7 +22477,12 @@ fn step_ended(
         return Ok(None);
     };
     if let Some(audit) = audit {
-        audit::finish(tx, audit, now_ms as i64, failed)?;
+        match error {
+            Some("step_stopped" | "tool_outcome_unknown") => {
+                audit::interrupted(tx, audit, now_ms as i64)?
+            }
+            _ => audit::finish(tx, audit, now_ms as i64, failed)?,
+        }
     }
     let mut data = json!({"call_id":id,"step_of":parent,"daemon":true,
         "ms":(now_ms as i64 - started_ms).max(0)});
@@ -20489,7 +22903,9 @@ fn kept_answer(
         poll: false,
         load: false,
         refilled: false,
+        standard: false,
         refused: None,
+        unproven: None,
         rulings: BTreeMap::new(),
     };
     let data = json!({"call_id":call_id,"answer":tag,"deadline_ms":deadline_ms});
@@ -20603,6 +23019,7 @@ fn stored_calls(item: &[u8]) -> Vec<ToolCall> {
 }
 fn release_unanswered(
     tx: &Connection,
+    held: &mut HeldSteps,
     bot: &Bot,
     turn: i64,
     reason: &str,
@@ -20621,14 +23038,14 @@ fn release_unanswered(
         .collect::<rusqlite::Result<_>>()?;
     // A call cut off while it ran may have had effects: its event says the
     // outcome is unknown, as its result does.
-    let (head, entries) = close_unanswered(tx, bot, turn, bot.head, kept, |executing| {
+    let (head, entries) = close_unanswered(tx, held, bot, turn, bot.head, kept, |executing| {
         (result(executing), executing)
     })?;
     if head != bot.head {
         // The round is closed once every call of it is answered; the calls
         // kept stay open.
         tx.execute(
-            "UPDATE bots SET head=?1,open_calls=COALESCE(open_calls,?3)-?3,
+            "UPDATE bots SET head=?1,open_calls=COALESCE(open_calls,?3)-?3,ending=NULL,
              closed=CASE WHEN COALESCE(open_calls,?3)=?3 THEN ?1 ELSE closed END WHERE name=?2",
             params![head, bot.name, entries.len() as i64],
         )?;
@@ -20665,7 +23082,7 @@ fn release_unanswered(
             // What its daemon steps kept goes with it, as when it ends.
             released
                 .files
-                .extend(drop_step_outputs(tx, turn, &call_id)?);
+                .extend(drop_step_outputs(tx, held, turn, &call_id)?);
             released.ended.push(call_id);
         }
     }
@@ -20677,6 +23094,7 @@ fn release_unanswered(
 /// than cancelled. Answers the new head and the `tool_completed` entries.
 fn close_unanswered(
     tx: &Connection,
+    held: &HeldSteps,
     bot: &Bot,
     turn: i64,
     mut head: Option<i64>,
@@ -20695,16 +23113,25 @@ fn close_unanswered(
         return Ok((head, entries));
     }
     let family = bot.family()?;
+    let now = epoch_ms();
     for (call_id, status, custom) in unanswered {
         let (said, unknown) = output(status == "executing");
         let item = family.tool_result_item(&call_id, custom, &said.to_string())?;
         let id = node(tx, head, &item)?;
         head = Some(id);
-        tx.execute(
-            "UPDATE tools SET status='completed' WHERE turn=? AND call_id=?",
-            params![turn, call_id],
-        )?;
-        let data = json!({"call_id":call_id,"node":id,"artifacts":[],"cancelled":!unknown,"outcome_unknown":unknown});
+        // Its row in the audit trail, when it has one, says it was cut off.
+        let row: Option<i64> = tx
+            .prepare_cached(
+                "UPDATE tools SET status='completed' WHERE turn=? AND call_id=? RETURNING audit",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))?;
+        if let Some(row) = row {
+            audit::interrupted(tx, row, now)?;
+        }
+        let mut data = json!({"call_id":call_id,"node":id,"artifacts":[],"cancelled":!unknown,"outcome_unknown":unknown});
+        if called_stepped(tx, held, id, turn, &call_id)? {
+            data["stepped"] = json!(true);
+        }
         let cursor = event(tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
         entries.push(entry(cursor, &bot.name, Some(turn), "tool_completed", data));
     }
@@ -20721,7 +23148,7 @@ fn lifted_ended(
     tx: &Connection,
     process: i64,
     result: &Value,
-    failed: bool,
+    (failed, stepped): (bool, bool),
     outcome: &str,
 ) -> Result<()> {
     let (bot, turn, call_id): (String, i64, String) = tx
@@ -20734,25 +23161,57 @@ fn lifted_ended(
         })
         .optional()?
         .ok_or(Error::new("invalid_process_state"))?;
-    lifted_audit(tx, turn, &call_id, failed)?;
-    event(
-        tx,
-        &bot,
-        Some(turn),
-        "lifted_ended",
-        json!({"call_id":call_id,"handle":format!("proc:{process}"),"outcome":outcome,
-            "failed":failed,"result":ended_as(result)}),
-    )?;
+    // Stopped while it waited, it was closed before its end.
+    let end = match outcome {
+        "stopped" | "withdrawn" => End::Interrupted,
+        _ => End::Ended(failed),
+    };
+    lifted_audit(tx, turn, &call_id, end)?;
+    let mut data = json!({"call_id":call_id,"handle":format!("proc:{process}"),"outcome":outcome,
+        "failed":failed,"result":ended_as(result)});
+    // Its script ran steps, kept with the node its handle answered.
+    if stepped {
+        data["stepped"] = json!(true);
+    }
+    event(tx, &bot, Some(turn), "lifted_ended", data)?;
     Ok(())
 }
+/// Lifted call `call_id` of `turn` ended, its steps written: whether its
+/// script ran any. The node its handle answered keeps the link to them
+/// only if so.
+fn lifted_stepped(tx: &Connection, held: &HeldSteps, turn: i64, call_id: &str) -> Result<bool> {
+    let (from, to) = steps_range(call_id);
+    // Kept, or still held: a step that runs on past its call's end.
+    let ran = held.any(turn, call_id)
+        || tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?)",
+            )?
+            .query_row(params![turn, from, to], |r| r.get::<_, bool>(0))?;
+    if !ran {
+        tx.prepare_cached("DELETE FROM stepped_calls WHERE turn=? AND call_id=?")?
+            .execute(params![turn, call_id])?;
+    }
+    Ok(ran)
+}
+/// How a lifted call's row in the audit trail ends: with its command,
+/// failed or not, or closed before its end.
+#[derive(Clone, Copy)]
+enum End {
+    Ended(bool),
+    Interrupted,
+}
 /// End a lifted call's row in the audit trail, if it has one still open.
-fn lifted_audit(tx: &Connection, turn: i64, call_id: &str, failed: bool) -> Result<()> {
+fn lifted_audit(tx: &Connection, turn: i64, call_id: &str, end: End) -> Result<()> {
     let row: Option<Option<i64>> = tx
         .prepare_cached("SELECT audit FROM tools WHERE turn=? AND call_id=?")?
         .query_row(params![turn, call_id], |r| r.get(0))
         .optional()?;
     if let Some(Some(row)) = row {
-        audit::finish(tx, row, epoch_ms(), failed)?;
+        match end {
+            End::Ended(failed) => audit::finish(tx, row, epoch_ms(), failed)?,
+            End::Interrupted => audit::interrupted(tx, row, epoch_ms())?,
+        }
     }
     Ok(())
 }
@@ -20905,13 +23364,13 @@ fn message_event(
 /// sent as a message of its own.
 fn keep_sender(tx: &Connection, turn: i64, node: i64, data: &mut Value) -> Result<()> {
     tx.prepare_cached(
-        "INSERT INTO senders(node,bot,bot_id,turn,origin,person,quotes,attached)
+        "INSERT INTO senders(node,bot,bot_id,turn,origin,person,quotes,attached,spoken)
          SELECT ?2,t.from_bot,t.from_id,t.from_turn,t.origin,t.person,t.quotes,
-            CASE WHEN t.delivery='attach' THEN 1 END
+            CASE WHEN t.delivery='attach' THEN 1 END,t.spoken
          FROM messages t WHERE t.id=?1 AND (t.from_bot IS NOT NULL OR t.origin IS NOT NULL
-
-            OR t.person IS NOT NULL OR t.quotes IS NOT NULL OR t.delivery='attach')
-         RETURNING bot,turn,bot_id,origin,person,quotes,attached",
+            OR t.person IS NOT NULL OR t.quotes IS NOT NULL OR t.delivery='attach'
+            OR t.spoken IS NOT NULL)
+         RETURNING bot,turn,bot_id,origin,person,quotes,attached,spoken",
     )?
     .query_row(params![turn, node], |r| {
         let (from, origin): (Option<String>, Option<String>) = (r.get(0)?, r.get(3)?);
@@ -20925,6 +23384,7 @@ fn keep_sender(tx: &Connection, turn: i64, node: i64, data: &mut Value) -> Resul
             person.as_deref(),
             quotes.as_deref(),
             r.get::<_, Option<bool>>(6)?.unwrap_or(false),
+            r.get::<_, Option<bool>>(7)?.unwrap_or(false),
         );
         Ok(())
     })
@@ -20941,8 +23401,10 @@ fn next_held(conn: &Connection, after: i64) -> Result<Option<i64>> {
 }
 /// Who sent a prompt, as events and reads name it: another bot's turn,
 /// what the submitting client called itself, or the person the client
-/// says wrote it; and the turns it quotes, each with who wrote it and,
-/// once the prompt is an item, where in the item its words are.
+/// says wrote it; whether its words were spoken; and the turns it quotes,
+/// each with who wrote it and, once the prompt is an item, where in the
+/// item its words are.
+#[allow(clippy::too_many_arguments)]
 fn sender_fields(
     data: &mut Value,
     from: Option<(&str, i64)>,
@@ -20951,9 +23413,13 @@ fn sender_fields(
     person: Option<&str>,
     quotes: Option<&str>,
     attached: bool,
+    spoken: bool,
 ) {
     if attached {
         data["attached"] = json!(true);
+    }
+    if spoken {
+        data["spoken"] = json!(true);
     }
     if let Some((bot, turn)) = from {
         data["from"] = json!({"bot":bot,"turn":turn,"bot_id":bot_id});
@@ -21007,11 +23473,13 @@ fn quote_author(quote: &Value) -> String {
     }
 }
 /// What a prompt's item carries after its words, read from a message's
-/// `from_bot`, `from_turn`, `origin`, `person` and `quotes` at `at`: a line
-/// naming the message by its number, `message` of `to`, and who sent it
-/// when another bot's turn, a named client or a named person did, so the
-/// model can quote it and does not take another's words for its own
-/// person's; then each quote's words, after a line saying whose they are.
+/// `from_bot`, `from_turn`, `origin`, `person`, `quotes`, `sent_ms` and
+/// `spoken` at `at`: a line naming the message by its number, `message`
+/// of `to`, and who sent it when another bot's turn, a named client or a
+/// named person did, so the model can quote it and does not take
+/// another's words for its own person's, and whether the words were
+/// spoken, so it reads them as a transcript; then each quote's words,
+/// after a line saying whose they are.
 /// `hide` leaves both kinds of line out. Also the quotes as the message
 /// keeps them once its item holds their words: where in the item each
 /// is, in place of its text.
@@ -21028,24 +23496,36 @@ fn after_words(
     let person: Option<String> = r.get(at + 3)?;
     let quotes: Option<String> = r.get(at + 4)?;
     let sent_ms: Option<i64> = r.get(at + 5)?;
+    let spoken = r.get::<_, Option<bool>>(at + 6)?.unwrap_or(false);
     let sender = trailer.contains(&Trailer::Sender);
     let time = sent_ms.filter(|_| trailer.contains(&Trailer::Time));
     let mut parts = Vec::new();
-    if sender || time.is_some() {
+    // Spoken words are read as such whatever the trailer names: the
+    // client chose to say so of this message.
+    if sender || time.is_some() || spoken {
         use std::fmt::Write as _;
         // One allocation, as the sender's line alone was.
-        let mut line = String::with_capacity(160);
+        let mut line = String::with_capacity(256);
         let _ = write!(line, "[Message {to}/{message}");
+        let person = person.filter(|_| sender);
         if sender {
-            let _ = match (bot, turn, origin, person) {
+            let _ = match (bot, turn, origin, &person) {
                 (Some(bot), Some(turn), _, _) => write!(
                     line,
                     ", written by the agent {bot} in {bot}/{turn}, not by a person"
                 ),
                 (_, _, Some(origin), _) => write!(line, ", sent by {origin}"),
-                (_, _, None, Some(person)) => write!(line, ", written by {person}"),
+                (_, _, None, Some(person)) if !spoken => write!(line, ", written by {person}"),
                 _ => Ok(()),
             };
+        }
+        // As Codex tells its agent of words from a voice conversation.
+        if spoken {
+            line.push_str(", spoken");
+            if let Some(person) = &person {
+                let _ = write!(line, " by {person}");
+            }
+            line.push_str(": a transcript that may be unpunctuated or contain recognition errors");
         }
         line.push('.');
         if let Some(ms) = time {
@@ -21143,6 +23623,16 @@ fn quoted(conn: &Connection, quotes: Option<&str>, cap: usize) -> Result<Vec<Val
     }
     Ok(quotes)
 }
+/// A message's `speed` column: the speed it names, none for its bot's own.
+fn stored_speed(name: Option<String>) -> Option<crate::provider::Speed> {
+    name.as_deref().and_then(crate::provider::Speed::named)
+}
+/// The speed a turn runs at, as its events name it: its own, else its
+/// bot's, `standard` when neither names a faster one.
+fn turn_speed(own: Option<crate::provider::Speed>, bot: &Bot) -> &'static str {
+    own.or(bot.settings.speed)
+        .map_or("standard", crate::provider::Speed::name)
+}
 /// Put a turn's user item on the lineage and mark the bot busy with it,
 /// adding who sent it to `data`, the turn's `accepted` event.
 fn start_locked(
@@ -21155,14 +23645,14 @@ fn start_locked(
 ) -> Result<Option<i64>> {
     let (images, (after, quotes), effort) = tx
         .prepare_cached(
-            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,reasoning
+            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,reasoning
              FROM messages WHERE id=?",
         )?
         .query_row([turn], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 after_words(r, 1, bot.settings.trailer(), &bot.name, turn)?,
-                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
     let pictures = images_from(images.as_deref())?;
@@ -21185,16 +23675,16 @@ fn start_locked(
     // The run it opens, named by its number, with what the message asked.
     tx.prepare_cached(
         "INSERT INTO turns(id,bot,status,workspace,model,reasoning,budget_tokens,budget_counts,
-            output_schema,started_ms)
+            output_schema,started_ms,speed)
          SELECT id,bot,'running',workspace,model,reasoning,budget_tokens,budget_counts,
-            output_schema,?2 FROM messages WHERE id=?1",
+            output_schema,?2,speed FROM messages WHERE id=?1",
     )?
     .execute(params![turn, now])?;
     tx.prepare_cached("INSERT INTO retained_turns(turn,bot) VALUES (?,?)")?
         .execute(params![turn, bot.name])?;
     // `finish` answers every call, so a turn starts on a closed head.
     tx.prepare_cached(
-        "UPDATE bots SET head=?1,status='running',running_turn=?2,closed=?1,open_calls=0,
+        "UPDATE bots SET head=?1,status='running',running_turn=?2,closed=?1,open_calls=0,ending=NULL,
             started_ms=?4,waiting_on=NULL,closed_ms=NULL WHERE name=?3",
     )?
     .execute(params![head, turn, bot.name, now])?;
@@ -21372,10 +23862,14 @@ fn node(conn: &Connection, parent: Option<i64>, item: &[u8]) -> Result<i64> {
 const BACKUPS: usize = 2;
 
 /// Copy the store at `version`, before it migrates, to
-/// `<store>.schema-<version>.backup` beside it, with the store's
-/// permissions, and check the copy: it opens, passes SQLite's integrity
-/// check and is at `version`. Only the newest [`BACKUPS`] are kept. A store
-/// that cannot be copied is not migrated: `store_backup_failed` says why.
+/// `<store>.schema-<version>.backup.zst` beside it, with the store's
+/// permissions. The copy is taken with `VACUUM INTO` and checked (it opens,
+/// passes SQLite's integrity check and is at `version`), then packed as one
+/// zstd frame (level 3, with its checksum) and read back against the copy;
+/// only the packed file is kept, so no full plain copy stays on the disk.
+/// [`BACKUPS`] copies are kept: this one, and the newest of each other
+/// schema, packed or not. A store that cannot
+/// be copied is not migrated: `store_backup_failed` says why.
 fn back_up(conn: &Connection, version: i32) -> Result<()> {
     let Some(store) = conn
         .path()
@@ -21391,14 +23885,30 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
     let (Some(folder), Some(name)) = (store.parent(), name) else {
         return Ok(());
     };
-    let copy = folder.join(format!("{name}.schema-{version}.backup"));
+    let copy = folder.join(format!("{name}.schema-{version}.backup.zst"));
     let partial = folder.join(format!("{name}.schema-{version}.backup.partial"));
+    let packing = folder.join(format!("{name}.schema-{version}.backup.zst.partial"));
     let _ = std::fs::remove_file(&partial);
+    let _ = std::fs::remove_file(&packing);
     // Made empty first with the store's permissions, since the copy holds
     // everything the store does.
-    let checked = std::fs::File::create_new(&partial)
-        .and_then(|file| file.set_permissions(std::fs::metadata(&store)?.permissions()))
-        .map_err(|error| format!("could not create {}: {error}", partial.display()))
+    let private = |path: &std::path::Path| {
+        std::fs::File::create_new(path)
+            .and_then(|file| {
+                file.set_permissions(std::fs::metadata(&store)?.permissions())?;
+                Ok(file)
+            })
+            .map_err(|error| format!("could not create {}: {error}", path.display()))
+    };
+    // Copying, checking and packing read the whole store before the
+    // daemon serves, so its output says so first, with the store's size.
+    let size = std::fs::metadata(&store).map_or(0, |meta| meta.len());
+    eprintln!(
+        "agent: copying the store ({}) before migrating it from schema {version} to {}",
+        store_size(size),
+        Database::SCHEMA
+    );
+    let checked = private(&partial)
         .and_then(|_| {
             conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])
                 .map_err(|error| {
@@ -21424,39 +23934,103 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
             Ok(())
         })
         .and_then(|_| {
-            std::fs::rename(&partial, &copy)
+            let file = private(&packing)?;
+            super::pack::pack_file(&partial, file).map_err(|error| {
+                format!("could not pack the copy to {}: {error}", packing.display())
+            })
+        })
+        .and_then(|_| match super::pack::same_file(&partial, &packing) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "the packed copy at {} does not read back as the copy",
+                packing.display()
+            )),
+            Err(error) => Err(format!(
+                "could not read back the packed copy at {}: {error}",
+                packing.display()
+            )),
+        })
+        .and_then(|_| {
+            std::fs::rename(&packing, &copy)
                 .map_err(|error| format!("could not name the copy {}: {error}", copy.display()))
         });
-    if let Err(why) = checked {
-        // Only a file this attempt made: what stood there before is left.
-        if std::fs::metadata(&partial).is_ok_and(|meta| meta.is_file()) {
-            let _ = std::fs::remove_file(&partial);
+    // Only files this attempt made: what stood there before is left.
+    for made in [&partial, &packing] {
+        if std::fs::symlink_metadata(made).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(made);
         }
+    }
+    if let Err(why) = checked {
         return Err(failed(format!(
             "{why}; the store was left at schema {version}"
         )));
     }
-    // The newest copies by the schema they were taken at; the rest go.
+    // The copy just taken is kept, then the newest copy (by when it was
+    // written) of each other schema, packed or from before copies were
+    // packed, until [`BACKUPS`] are kept; the rest go. A store taken back
+    // to an older schema keeps the copy it needs to undo its next
+    // migration, and an older copy of the same schema never takes a place.
     let prefix = format!("{name}.schema-");
-    let mut kept: Vec<(i32, std::path::PathBuf)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let file = entry.file_name().to_string_lossy().into_owned();
-            let at = file
-                .strip_prefix(&prefix)?
-                .strip_suffix(".backup")?
-                .parse()
-                .ok()?;
-            Some((at, entry.path()))
-        })
-        .collect();
-    kept.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    for (_, old) in kept.into_iter().skip(BACKUPS) {
-        let _ = std::fs::remove_file(old);
+    let mut others: Vec<(std::time::SystemTime, i32, std::path::PathBuf)> =
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path() != copy)
+            .filter_map(|entry| {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let file = file.strip_prefix(&prefix)?;
+                let at: i32 = file
+                    .strip_suffix(".backup.zst")
+                    .or_else(|| file.strip_suffix(".backup"))?
+                    .parse()
+                    .ok()?;
+                let written = entry.metadata().ok()?.modified().ok()?;
+                Some((written, at, entry.path()))
+            })
+            .collect();
+    others.sort_by_key(|(written, _, _)| std::cmp::Reverse(*written));
+    let mut schemas = vec![version];
+    for (_, at, old) in others {
+        if schemas.len() < BACKUPS && !schemas.contains(&at) {
+            schemas.push(at);
+        } else {
+            let _ = std::fs::remove_file(old);
+        }
     }
     Ok(())
+}
+
+/// A store's size as the copy line gives it: GB to one decimal from 1 GB,
+/// whole MB below.
+fn store_size(bytes: u64) -> String {
+    match bytes {
+        1_000_000_000.. => format!("{:.1} GB", bytes as f64 / 1e9),
+        _ => format!("{} MB", bytes.div_ceil(1_000_000)),
+    }
+}
+
+/// The schemas whose step from the one before only adds: tables, columns
+/// with a default or none, indexes, views or triggers, and nothing else.
+/// Nothing the store held changes, so the step's way back in
+/// release/store_down.py gives the store back as it was, and the daemon
+/// takes no copy before steps that are all named here. Each step is named
+/// here by whoever writes it, as it is written; a step not named here is
+/// copied before, as every step was.
+const ADDS_ONLY: &[i32] = &[
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127,
+];
+
+/// Whether every step from `from` to [`Database::SCHEMA`] only adds.
+fn only_adds(from: i32) -> bool {
+    (from + 1..=Database::SCHEMA).all(|schema| ADDS_ONLY.contains(&schema))
+}
+impl Database {
+    /// Whether a store at schema `from` is brought to this one with no
+    /// copy: every step from it only adds ([`ADDS_ONLY`]).
+    pub fn only_adds(from: i32) -> bool {
+        only_adds(from)
+    }
 }
 
 /// Bring an older versioned store forward to the current schema inside the
@@ -23048,7 +25622,377 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
             "CREATE TABLE IF NOT EXISTS stop_notes(node INTEGER PRIMARY KEY REFERENCES nodes(id));",
         )?;
     }
+    // 115 -> 116: a message, and the turn it opens, may name the speed its
+    // turn runs at, as they name its effort. None before did: each runs at
+    // its bot's own. release/store_down.py takes it back.
+    if from < 116 {
+        for table in ["messages", "turns"] {
+            let has: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='speed')"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN speed TEXT;"))?;
+            }
+        }
+    }
+    // 116 -> 117: a sandboxed command may call one of its bot's declared
+    // tools while it runs in the foreground: that call's answer row names
+    // the call or step that launched the command, and its own row in the
+    // audit trail. None did before. release/store_down.py takes it back.
+    if from < 117 {
+        for column in ["parent", "audit"] {
+            let has: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('answers') WHERE name='{column}')"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if !has {
+                let kind = if column == "parent" {
+                    "TEXT"
+                } else {
+                    "INTEGER"
+                };
+                conn.execute_batch(&format!("ALTER TABLE answers ADD COLUMN {column} {kind};"))?;
+            }
+        }
+    }
+    // 117 -> 118: a script's steps are kept with the call they are steps
+    // of, each its call and what came of it, as the model's own calls are
+    // kept in history, and the node that answers a call that ran some
+    // names it. None was before. release/store_down.py takes it back.
+    if from < 118 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS step_calls(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL,
+                call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, output TEXT,
+                failed INTEGER);
+             CREATE UNIQUE INDEX IF NOT EXISTS step_calls_call ON step_calls(turn,call_id);
+             CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
+                turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);",
+        )?;
+    }
+    // 118 -> 119: a companion's spec may name the daemon's variables it
+    // keeps (`env_vars`), which an older daemon refuses. None did, so
+    // nothing changes. release/store_down.py takes it back.
+    // 119 -> 120: a reply the model's output cap cut is kept, marked with
+    // what cut it (`cut_replies`), and a turn counts the ones it had
+    // (`cut`). Before, such a reply was dropped. release/store_down.py
+    // takes it back.
+    if from < 120 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='cut')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE turns ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cut_replies(node INTEGER PRIMARY KEY REFERENCES nodes(id),
+                facts TEXT NOT NULL);",
+        )?;
+    }
+    // 120 -> 121: a client may declare a tool set once, under a name, and a
+    // bot may follow sets by name and select of what they give it
+    // (`tool_choice`); a turn a set changed under keeps the sets it was
+    // shown (`turn_sets`). No bot followed one before: each keeps its own
+    // list as it was. release/store_down.py takes it back.
+    if from < 121 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='tool_choice')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE bots ADD COLUMN tool_choice TEXT;")?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS tool_sets_digest ON tool_sets(digest);
+            CREATE TABLE IF NOT EXISTS turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);",
+        )?;
+    }
+    // 121 -> 122: a turn's spend is kept by model, speed and the tier its
+    // calls' input put them in (`tier`, `long` past a bot's `long_context`
+    // threshold), which is part of the key. Earlier rows kept no tier, so
+    // each is filed at standard: what a call sent is not kept to file it
+    // again. release/store_down.py takes it back.
+    if from < 122 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turn_models') WHERE name='tier')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch(
+                "CREATE TABLE turn_models_tier(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                    model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard',
+                    tier TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                    timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+                    model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(turn,model,speed,tier)) WITHOUT ROWID;
+                 INSERT INTO turn_models_tier(turn,model,speed,input_tokens,cached_input_tokens,
+                        cache_write_tokens,cache_write_1h_tokens,output_tokens,timed_rounds,
+                        timed_output_tokens,model_ms,first_token_ms)
+                   SELECT turn,model,speed,input_tokens,cached_input_tokens,cache_write_tokens,
+                          cache_write_1h_tokens,output_tokens,timed_rounds,timed_output_tokens,
+                          model_ms,first_token_ms
+                   FROM turn_models ORDER BY turn,model,speed;
+                 DROP TABLE turn_models;
+                 ALTER TABLE turn_models_tier RENAME TO turn_models;",
+            )?;
+        }
+    }
+    // 122 -> 123: a bot counts the results of its open round still to
+    // carry the end mark (`ending`), so a round whose every result carries
+    // it ends the turn, after a restart too. None is open across a step
+    // forward that ends no turn, so nothing is counted yet.
+    // release/store_down.py takes it back.
+    if from < 123 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='ending')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE bots ADD COLUMN ending INTEGER;")?;
+        }
+    }
+    // 123 -> 124: relations between entries of a bot's history, and the
+    // bots each fork reads relations of, from the `forked` events still
+    // kept. Relations release/store_down.py took back are read again from
+    // the file it wrote beside the store, those whose entries are still
+    // there.
+    if from < 124 {
+        migrate_relations(conn)?;
+    }
+    // 124 -> 125: a message, and the node it became, may say its words
+    // were spoken. None said so before. release/store_down.py takes it
+    // back.
+    // An earlier step that made either table made it as it is now.
+    if from < 125 {
+        for table in ["messages", "senders"] {
+            let has: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='spoken')",
+                [table],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN spoken INTEGER;"))?;
+            }
+        }
+    }
+    // 125 -> 126: a relation may raise or lower a flag on its entry, and
+    // each bot's flags raised now are kept. No relation raised one
+    // before. release/store_down.py takes it back.
+    if from < 126 {
+        migrate_flags(conn)?;
+    }
+    // 126 -> 127: each bot keeps how full its context is, as its last
+    // round left it, read here from that round's `usage` event where the
+    // store still has it. release/store_down.py takes it back.
+    if from < 127 {
+        migrate_context(conn)?;
+    }
 
+    Ok(())
+}
+
+/// 126 -> 127: see [`migrate_since_73`]. Each bot's newest turns are read
+/// newest first, by the turn's index of its events, until one holds a
+/// round of its conversation's own.
+fn migrate_context(conn: &Connection) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='context_tokens')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE bots ADD COLUMN context_tokens INTEGER;
+             ALTER TABLE bots ADD COLUMN context_window INTEGER;",
+        )?;
+    }
+    // The window as the newest round that knew it said: a failed
+    // attempt's usage names none, and the window it was served in stands.
+    conn.execute_batch(
+        "UPDATE bots SET context_tokens=(
+             SELECT COALESCE(
+                     json_extract(e.data,'$.models[#-1].input_tokens')
+                         +json_extract(e.data,'$.models[#-1].output_tokens'),
+                     json_extract(e.data,'$.input_tokens')+json_extract(e.data,'$.output_tokens'))
+             FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
+             WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+             ORDER BY t.id DESC,e.id DESC LIMIT 1),
+           context_window=(
+             SELECT json_extract(e.data,'$.context_window')
+             FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
+             WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+               AND json_extract(e.data,'$.context_window')>0
+             ORDER BY t.id DESC,e.id DESC LIMIT 1)
+         WHERE context_tokens IS NULL;",
+    )?;
+    Ok(())
+}
+
+/// 125 -> 126: see [`migrate_since_73`].
+fn migrate_flags(conn: &Connection) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('relations') WHERE name='flag')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE relations ADD COLUMN flag TEXT;
+             ALTER TABLE relations ADD COLUMN raised INTEGER;
+             ALTER TABLE relations ADD COLUMN applied INTEGER;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS relations_flag ON relations(bot_id,id) WHERE flag IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS relations_applied ON relations(applied)
+            WHERE applied IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS flags(bot_id INTEGER NOT NULL, flag TEXT NOT NULL,
+            node INTEGER NOT NULL, call_id TEXT NOT NULL, relation INTEGER NOT NULL,
+            PRIMARY KEY(bot_id,flag,node,call_id)) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS flags_flag ON flags(flag,relation,bot_id);",
+    )?;
+    // The flags relations raised and lowered, which an earlier way back
+    // kept beside the store, back on their relations, and each bot's
+    // raised again as its history holds them.
+    let Some(store) = conn.path().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let kept = match std::fs::read_to_string(format!("{store}.flags.jsonl")) {
+        Ok(kept) => kept,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::with("store_migration_flags", error.to_string())),
+    };
+    let mut put = conn.prepare("UPDATE relations SET flag=?2,raised=?3,applied=?4 WHERE id=?1")?;
+    for line in kept.lines().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line)
+            .map_err(|e| Error::with("store_migration_flags", e.to_string()))?;
+        put.execute(params![
+            row["id"].as_i64(),
+            row["flag"].as_str(),
+            row["raised"].as_i64(),
+            row["applied"].as_i64()
+        ])?;
+    }
+    let bots: Vec<(i64, Option<i64>)> = conn
+        .prepare("SELECT id,head FROM bots")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (bot, head) in bots {
+        relations::refold(conn, bot, head)?;
+    }
+    Ok(())
+}
+
+/// 123 -> 124: see [`migrate_since_73`].
+fn migrate_relations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
+            kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
+            body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
+            node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
+            WITHOUT ROWID;",
+    )?;
+    // What an earlier way back kept beside the store comes back first.
+    if let Some(store) = conn.path().filter(|path| !path.is_empty()) {
+        match std::fs::read_to_string(format!("{store}.relations.jsonl")) {
+            Ok(kept) => relations_kept(conn, &kept)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::with("store_migration_relations", error.to_string())),
+        }
+    }
+    // No relation is numbered at or below what a fork kept reads, so none
+    // written from now on reads there.
+    conn.execute_batch(
+        "INSERT INTO sqlite_sequence(name,seq) SELECT 'relations',0
+            WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='relations');
+         UPDATE sqlite_sequence SET seq=MAX(seq,(SELECT IFNULL(MAX(upto),0) FROM forks))
+            WHERE name='relations';",
+    )?;
+    // Forks made before relations read every relation of their sources
+    // there is now.
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+            SELECT json_extract(e.data,'$.bot_id'),s.id,json_extract(e.data,'$.checkpoint'),
+                (SELECT IFNULL(MAX(id),0) FROM relations)
+            FROM events e JOIN bots s ON s.name=json_extract(e.data,'$.source')
+            JOIN bots b ON b.id=json_extract(e.data,'$.bot_id')
+            WHERE e.kind='forked' AND json_extract(e.data,'$.checkpoint') IS NOT NULL
+            ORDER BY e.id;",
+    )?;
+    // A fork of a fork reads its source's sources too.
+    while conn.execute(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+         SELECT f.bot_id,g.source,MIN(f.node,g.node),MIN(f.upto,g.upto)
+         FROM forks f JOIN forks g ON g.bot_id=f.source",
+        [],
+    )? > 0
+    {}
+    Ok(())
+}
+
+/// The relations and forks `kept`, a way back's file of them, put back:
+/// those whose entries the store still holds, and those still waiting on
+/// a message, whose message it does.
+fn relations_kept(conn: &Connection, kept: &str) -> Result<()> {
+    let mut relation = conn.prepare(
+        "INSERT OR IGNORE INTO relations(id,bot_id,kind,node,call_id,at,message,body,author,
+            request_id,written_ms)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
+         WHERE EXISTS(SELECT 1 FROM nodes WHERE id=?4)
+           AND (?6 IS NULL OR EXISTS(SELECT 1 FROM nodes WHERE id=?6))
+           AND (?6 IS NOT NULL OR EXISTS(SELECT 1 FROM messages WHERE id=?7))",
+    )?;
+    let mut fork = conn.prepare(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+         SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+    )?;
+    for line in kept.lines().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line)
+            .map_err(|e| Error::with("store_migration_relations", e.to_string()))?;
+        let text = |key: &str| row[key].as_str();
+        match &row["fork"] {
+            Value::Bool(true) => {
+                fork.execute(params![
+                    row["bot_id"].as_i64(),
+                    row["source"].as_i64(),
+                    row["node"].as_i64(),
+                    row["upto"].as_i64()
+                ])?;
+            }
+            _ => {
+                relation.execute(params![
+                    row["id"].as_i64(),
+                    row["bot_id"].as_i64(),
+                    text("kind"),
+                    row["node"].as_i64(),
+                    text("call_id"),
+                    row["at"].as_i64(),
+                    row["message"].as_i64(),
+                    text("body"),
+                    text("author"),
+                    text("request_id"),
+                    row["written_ms"].as_i64()
+                ])?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -23667,7 +26611,7 @@ fn migrate_bot_status(conn: &Connection) -> Result<()> {
             json_extract(t.waiting,'$.handles'),json_extract(t.waiting,'$.any'),
             json_extract(t.waiting,'$.deadline_ms'),json_extract(t.waiting,'$.answer'),
             json_extract(t.waiting,'$.halt'),json_extract(t.waiting,'$.load'),
-            json_extract(t.waiting,'$.blocked'),t.held,t.due_ms,0,NULL,t.id,NULL,NULL,NULL,NULL
+            json_extract(t.waiting,'$.blocked'),t.held,t.due_ms,0,NULL,t.id,NULL,NULL,NULL,NULL,0
          FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?",
     )?;
     let mut update = conn.prepare("UPDATE bots SET waiting_on=? WHERE name=?")?;
@@ -24517,6 +27461,17 @@ impl Translation {
                         "INSERT INTO stop_notes(node) SELECT ?1 FROM stop_notes WHERE node=?2",
                     )?
                     .execute(params![new, old])?;
+                    conn.prepare_cached(
+                        "INSERT INTO cut_replies(node,facts) SELECT ?1,facts FROM cut_replies WHERE node=?2",
+                    )?
+                    .execute(params![new, old])?;
+                    // The calls it answers that ran steps: the copy names
+                    // them too, and they stay while either is kept.
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO stepped_calls(node,call_id,turn)
+                         SELECT ?1,call_id,turn FROM stepped_calls WHERE node=?2",
+                    )?
+                    .execute(params![new, old])?;
                     if let Some(result) = &result
                         && single
                         && super::context::tool_result(new_item).is_none()
@@ -24529,8 +27484,8 @@ impl Translation {
                 )?
                 .execute(params![new, old])?;
                     conn.prepare_cached(
-                    "INSERT INTO senders(node,bot,bot_id,turn,origin,person,quotes,attached)
-                     SELECT ?1,bot,bot_id,turn,origin,person,quotes,attached FROM senders WHERE node=?2",
+                    "INSERT INTO senders(node,bot,bot_id,turn,origin,person,quotes,attached,spoken)
+                     SELECT ?1,bot,bot_id,turn,origin,person,quotes,attached,spoken FROM senders WHERE node=?2",
                 )?
                 .execute(params![new, old])?;
                 }
@@ -24622,6 +27577,45 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         .query_row([id], |r| r.get(0))?;
     conn.prepare_cached("UPDATE bots SET head=?1 WHERE name=?2 AND head=?3")?
         .execute(params![parent, name, id])?;
+    // The steps kept for the calls it answers go with the last node that
+    // names them, whichever bot ran them: a fork that still reaches it, or
+    // a switch's copy of it, keeps them.
+    let stepped: Vec<(String, i64)> = conn
+        .prepare_cached("DELETE FROM stepped_calls WHERE node=? RETURNING call_id,turn")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (call_id, turn) in stepped {
+        let named: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM stepped_calls WHERE turn=? AND call_id=?)",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))?;
+        if named {
+            continue;
+        }
+        let (from, to) = steps_range(&call_id);
+        conn.prepare_cached("DELETE FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?")?
+            .execute(params![turn, from, to])?;
+    }
+    // A switch's copy of the node, or the entry it copies, may outlive
+    // it: what relates at or to the node goes there, and the copy written
+    // first stands for the entry from now on.
+    let heir: Option<i64> = conn
+        .prepare_cached(
+            "SELECT COALESCE((SELECT source FROM translated WHERE node=?1),
+                (SELECT MIN(node) FROM translated WHERE source=?1))",
+        )?
+        .query_row([id], |r| r.get(0))?;
+    if let Some(heir) = heir {
+        for moved in [
+            "UPDATE relations SET at=?2 WHERE at=?1",
+            "UPDATE relations SET node=?2 WHERE node=?1",
+            "UPDATE OR REPLACE flags SET node=?2 WHERE node=?1",
+            "UPDATE translated SET source=?2 WHERE source=?1 AND node<>?2",
+        ] {
+            conn.prepare_cached(moved)?.execute(params![id, heir])?;
+        }
+    }
     for table in [
         "DELETE FROM pins WHERE compaction=?",
         "DELETE FROM compactions WHERE node=?",
@@ -24629,6 +27623,10 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         "DELETE FROM stubs WHERE node=?",
         "DELETE FROM declined WHERE node=?",
         "DELETE FROM stop_notes WHERE node=?",
+        "DELETE FROM cut_replies WHERE node=?",
+        "DELETE FROM relations WHERE at=?",
+        "DELETE FROM relations WHERE node=?",
+        "DELETE FROM flags WHERE node=?",
         "DELETE FROM openings WHERE node=?",
         "DELETE FROM senders WHERE node=?",
         "DELETE FROM translated WHERE node=?",
@@ -24751,6 +27749,32 @@ struct Place {
     skip: Option<i64>,
     start: Option<i64>,
 }
+/// [`Database::history_holds`].
+fn history_holds(conn: &Connection, head: Option<i64>, node: i64) -> Result<bool> {
+    if in_lineage(conn, head, node)? {
+        return Ok(true);
+    }
+    let copies: Vec<i64> = conn
+        .prepare_cached("SELECT node FROM translated WHERE source=?")?
+        .query_map([node], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for copy in copies {
+        if in_lineage(conn, head, copy)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// [`Database::in_lineage`].
+fn in_lineage(conn: &Connection, head: Option<i64>, node: i64) -> Result<bool> {
+    let Some(head) = head else {
+        return Ok(false);
+    };
+    let (Some(top), Some(below)) = (place(conn, head)?, place(conn, node)?) else {
+        return Ok(false);
+    };
+    Ok(ancestor(conn, head, top.depth, below.depth)? == Some(node))
+}
 fn place(conn: &Connection, node: i64) -> Result<Option<Place>> {
     Ok(conn
         .prepare_cached("SELECT parent,depth,skip,start FROM lineage WHERE node=?")?
@@ -24848,6 +27872,120 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_gate_holds_the_tools_it_names_and_those_of_the_sets_it_names_and_the_bot_follows() {
+        let tool = |name: &str| -> Declared {
+            serde_json::from_value(
+                json!({"name": name, "description": "A tool.", "parameters": {"type": "object"}}),
+            )
+            .unwrap()
+        };
+        let set = |sets: &mut Sets, name: &str, tools: &[&str]| {
+            sets.0.insert(
+                name.into(),
+                ToolSet {
+                    tools: ToolList::new(tools.iter().map(|t| tool(t)).collect()).unwrap(),
+                    inherit: true,
+                },
+            );
+        };
+        let mut sets = Sets::default();
+        set(&mut sets, "acts", &["browser"]);
+        set(&mut sets, "agent", &["plan"]);
+        let gate = Gate {
+            tag: "manual".into(),
+            tools: vec!["shell".into()],
+            sets: vec!["acts".into(), "later".into()],
+            expire_ms: None,
+        };
+        let choice: Choice = serde_json::from_value(json!({"sets": ["acts", "agent"]})).unwrap();
+        assert!(gate.holds("shell", &choice, &sets));
+        assert!(gate.holds("browser", &choice, &sets));
+        assert!(!gate.holds("plan", &choice, &sets));
+        // A set it does not follow holds nothing; one joined later, all of
+        // its tools, with no change to the gate.
+        assert!(!gate.holds("browser", &Choice::default(), &sets));
+        let later: Choice = serde_json::from_value(json!({"sets": ["later"]})).unwrap();
+        assert!(!gate.holds("desktop", &later, &sets));
+        set(&mut sets, "later", &["desktop"]);
+        assert!(gate.holds("desktop", &later, &sets));
+        // Merged down a line, gates of one tag keep every set either names,
+        // and a gate that names only sets is kept.
+        let other = Gate {
+            tag: "manual".into(),
+            tools: Vec::new(),
+            sets: vec!["agent".into(), "acts".into()],
+            expire_ms: Some(5),
+        };
+        let merged = merge_gates([&gate, &other], &["echo".into()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            (merged[0].tools.as_slice(), merged[0].sets.as_slice()),
+            (
+                &[][..],
+                &["acts".to_owned(), "later".into(), "agent".into()][..]
+            )
+        );
+        // Their names together take at most a declared list's bytes.
+        let mut many = gate.clone();
+        many.sets = (0..2000).map(|n| format!("s{n:063}")).collect();
+        assert_eq!(stored_gates(&[many]).unwrap_err().code, "invalid_gate");
+        assert!(stored_gates(&merged).unwrap().is_some());
+    }
+
+    #[test]
+    fn held_steps_go_back_to_what_they_were_when_what_changed_them_fails() {
+        let mut held = HeldSteps::default();
+        held.start(1, "c/1", 10, "echo", "{}");
+        held.end(1, "c/1", "hi", false);
+        let mark = held.undo.len();
+        held.start(1, "c/2", 11, "echo", "{\"a\":1}");
+        held.start(1, "c/3", 12, "shell", "{}");
+        held.end(1, "c/2", "ho", true);
+        let taken: Vec<String> = (held.take(Some(1), HeldOf::Call("c")).iter())
+            .map(|(turn, step)| {
+                let (id, arguments) = (step.id(), step.arguments());
+                format!(
+                    "{turn} {id} {arguments} {:?} {:?}",
+                    step.output(),
+                    step.failed
+                )
+            })
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                "1 c/1 {} Some(\"hi\") Some(false)",
+                "1 c/2 {\"a\":1} Some(\"ho\") Some(true)"
+            ]
+        );
+        assert_eq!((held.steps, held.bytes), (1, "c/3shell{}".len()));
+        held.undo_to(mark);
+        assert_eq!(held.steps, 1);
+        let step = &held.turns[&1]["c"][0];
+        assert_eq!(
+            (step.audit, step.name(), step.output()),
+            (10, "echo", Some("hi"))
+        );
+        assert_eq!(held.bytes, "c/1echo{}hi".len());
+        held.undo_to(0);
+        assert_eq!((held.steps, held.bytes, held.turns.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn only_ended_held_steps_are_taken_and_a_running_one_still_counts() {
+        let mut held = HeldSteps::default();
+        held.start(2, "c/1", 20, "shell", "{}");
+        held.start(2, "c/2", 21, "echo", "{}");
+        held.end(2, "c/2", "ok", false);
+        assert!(held.any(2, "c"));
+        assert!(!held.any(2, "d"));
+        assert_eq!(held.take(Some(2), HeldOf::Step("c/1")).len(), 0);
+        assert_eq!(held.take(None, HeldOf::Turn).len(), 1);
+        assert!(held.any(2, "c"));
+        assert_eq!(held.bytes, "c/1shell{}".len());
+    }
+
+    #[test]
     fn a_made_bot_s_outputs_are_its_creator_s_whatever_it_asks() {
         let creator = Settings {
             outputs: Some("/home/p/cut".into()),
@@ -24869,6 +28007,35 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(made.under(&sandboxed).outputs, creator.outputs);
+    }
+
+    /// A step the daemon takes no copy before is one release/store_down.py
+    /// takes back: each named in [`ADDS_ONLY`] has its way back there.
+    #[test]
+    fn each_step_that_only_adds_has_its_way_back() {
+        let down = include_str!("../../release/store_down.py");
+        for &schema in ADDS_ONLY {
+            assert!(schema <= Database::SCHEMA, "{schema}");
+            assert!(
+                down.contains(&format!("def back_{schema}(conn)"))
+                    && down.contains(&format!("{schema}: back_{schema}")),
+                "schema {schema} only adds, so release/store_down.py takes it back"
+            );
+        }
+        // A step not named is copied before, whatever the steps after it.
+        assert!(!only_adds(113));
+        assert_eq!(
+            only_adds(Database::SCHEMA - 1),
+            ADDS_ONLY.contains(&Database::SCHEMA)
+        );
+    }
+
+    #[test]
+    fn the_copy_line_gives_the_store_s_size() {
+        assert_eq!(store_size(20_400_000_000), "20.4 GB");
+        assert_eq!(store_size(1_370_000_000), "1.4 GB");
+        assert_eq!(store_size(381_500_000), "382 MB");
+        assert_eq!(store_size(4096), "1 MB");
     }
 
     #[test]
@@ -25144,6 +28311,7 @@ mod tests {
             compact_keep: Some(1),
             compact_tokens: Some(1),
             post_turn_compact_percent: Some(1),
+            usable_window_percent: Some(1),
             keep_turns: Some(1),
             approval_hold_ms: Some(1),
             max_output_tokens: Some(1),
@@ -25170,6 +28338,7 @@ mod tests {
             steps_only: Some(vec!["*".into()]),
             speeds: serde_json::from_value(json!({"a/b": ["fast"]})).unwrap(),
             context_windows: serde_json::from_value(json!({"a/b": 2000})).unwrap(),
+            long_context: serde_json::from_value(json!({"a/b": 272000})).unwrap(),
             namespace: Some("shop".into()),
         };
         let mut names: Vec<String> = settings_map(&all)
@@ -25205,6 +28374,54 @@ mod tests {
         assert_eq!(held.verdicts(7, 1, "call").map(<[_]>::len), Some(1));
         // The call announced again since, under a new row: unanswered.
         assert!(held.verdicts(7, 2, "call").is_none());
+    }
+
+    #[test]
+    fn a_kept_identity_is_still_dropped_on_a_change_after_a_vacuum() {
+        // Setting `temp_store`, as the rewrite does, drops every TEMP
+        // trigger; the identity triggers come back.
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let shared = db.shared();
+        db.conn
+            .execute_batch(
+                "INSERT INTO bots(name,id,status,provider,family,model)
+                 VALUES ('Bob',7,'idle','openai','responses','m');
+                 INSERT INTO texts(id,digest,text) VALUES
+                    (1,'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','');
+                 INSERT INTO bot_instructions(id,instructions) VALUES (7,1)",
+            )
+            .unwrap();
+        let read = |db: &Database| Arc::new(Identity::from(db.inspect_id(7).unwrap()));
+        for (grouped, workspace) in [(false, "/one"), (true, "/two")] {
+            let generation = shared.identity(7).unwrap_err();
+            shared.know(generation, read(&db));
+            assert!(shared.identity(7).is_ok());
+            if grouped {
+                db.begin_group().unwrap();
+            }
+            db.vacuum().unwrap();
+            if !grouped {
+                db.begin_group().unwrap();
+            }
+            db.conn
+                .execute("UPDATE bots SET workspace=? WHERE id=7", params![workspace])
+                .unwrap();
+            db.commit_group().unwrap();
+            assert!(shared.identity(7).is_err(), "{workspace}");
+        }
+        // Twice in a row, and the triggers are there once each.
+        db.vacuum().unwrap();
+        db.vacuum().unwrap();
+        let triggers: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='trigger'
+                 AND name IN ('identity_updated','identity_deleted')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 2);
     }
 
     #[test]
@@ -25415,6 +28632,18 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(off.compact_tokens(200_000), None);
+    }
+
+    #[test]
+    fn the_usable_window_is_codexs_share_unless_set() {
+        assert_eq!(Settings::default().usable_window_percent(), 95);
+        assert_eq!(Settings::default().resolved()["usable_window_percent"], 95);
+        let all = Settings {
+            usable_window_percent: Some(100),
+            ..Settings::default()
+        };
+        assert_eq!(all.usable_window_percent(), 100);
+        assert_eq!(all.resolved()["usable_window_percent"], 100);
     }
 
     #[test]

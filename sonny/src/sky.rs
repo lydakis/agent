@@ -1,12 +1,14 @@
-//! `/sky`: every agent the daemon keeps, as a sky of stars, lit up live as
-//! they talk. Leads sit on the inner ring and the agents each one made fan
-//! out behind it, so a project reads as one arm of the sky; the person is
-//! the middle. A message travels as a spark along its curve (the person's
+//! `/sky`: every open agent the daemon keeps, as a sky of stars, lit up
+//! live as they talk; a done one leaves, its star setting as it goes.
+//! Leads sit on the inner ring and the agents each one made fan out
+//! behind it, so a project reads as one arm of the sky; the person is the
+//! middle. A message travels as a spark along its curve (the person's
 //! from the middle, another agent's across, a lookout's or automation's in
 //! from the rim), a commons post ripples out, a tool call twinkles, and
 //! whoever is lit fades like a firefly. It is a calm window, kept open to
 //! watch: every pair that has talked keeps a faint curve, as in 0.7.0, an
-//! agent at rest is a dot, a working star breathes, and only what a glance
+//! agent at rest is a dot, plain the hour after it last did anything,
+//! muted that day and faint after, a working star breathes, and only what a glance
 //! can act on has a hue, yellow `?` for what needs you and red `✗` for
 //! what failed, with cyan for a tool call's moment. Beside it,
 //! where there is room, the chat log of who talked to whom, newest at the
@@ -35,8 +37,6 @@ use unicode_width::UnicodeWidthStr;
 /// Past turns' events read for who talked to whom.
 const PAST: &[&str] = &["accepted", "steered", "turn_finished"];
 
-/// How often a first sky keeps what it has read so far while it reads on.
-const KEEP_EVERY: Duration = Duration::from_secs(2);
 /// Live events: who is made, who talks, works, calls and posts.
 const LIVE: &[&str] = &[
     "created",
@@ -56,9 +56,19 @@ const LIVE: &[&str] = &[
     "lifted_ended",
     "configured",
     "closed",
+    // An answer waiting in line taken back: its question is open again.
+    "message_ended",
+    // An answer or close the ask backfill writes apart from any message;
+    // goes with `asks::RELATED`.
+    "related",
 ];
 /// How long a spark takes to cross.
 const FLIGHT: Duration = Duration::from_millis(1100);
+/// How long a done agent's star takes to set: it dims through the
+/// weights and sinks toward the rim, then is gone.
+const SET: Duration = Duration::from_secs(1);
+/// How far it sinks, in braille dots.
+const SINK: f32 = 5.0;
 /// More leaves than this under one agent spread into a cloud.
 const CROWD: usize = 12;
 /// The most sparks drawn at once.
@@ -106,6 +116,9 @@ const TALKS: usize = 96;
 const TICK_FLASH: Duration = Duration::from_millis(1500);
 /// What was said and called, kept an hour for the counts.
 const HOUR: Duration = Duration::from_secs(3600);
+/// An agent at rest this long is drawn muted, and this long faint.
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
 /// The haiku's first row under the key hints: twice the blank that keeps
 /// its name from its lines, so it reads as a poem of its own, not a
 /// line under the hints.
@@ -114,6 +127,10 @@ const HAIKU_TOP: usize = 1;
 /// pace of Apple's sleep light, slow enough to stay in the corner of the
 /// eye.
 const BREATH: f32 = 4.6;
+/// A working star whose turn has run this long is the big one: sixteen
+/// dots, four by four, two cells side by side, in place of four. One
+/// step, nothing in between (George, 11-28: "One step, past an hour").
+const LONG_TURN: Duration = Duration::from_secs(3600);
 /// Queued prompts remembered so their start does not spark again.
 const SENT: usize = 1024;
 /// Lines of what happened under the sky.
@@ -199,15 +216,14 @@ const MODEL_HUES: [Color; 8] = [
 ];
 
 /// An agent whose questions are to be read: the turn that ended unsure
-/// of them, and what was read of it before, to go on from.
-type Scan = (String, Option<i64>, Option<crate::needs::Seen>);
+/// of them, and whether its turn ran as it was asked for.
+type Scan = (String, Option<i64>, bool);
 
 /// What each agent waiting for its questions to be read was last asked
 /// with: an agent asked again before its read begins is read once, as of
 /// its newest ask, so what waits is one ask an agent however often its
 /// turns end.
-type Asks =
-    std::sync::Arc<std::sync::Mutex<HashMap<String, (Option<i64>, Option<crate::needs::Seen>)>>>;
+type Asks = std::sync::Arc<std::sync::Mutex<HashMap<String, (Option<i64>, bool)>>>;
 
 /// Where the view asks for agents' questions to be read: the agents, each
 /// named once while its ask waits, in the order first asked.
@@ -236,9 +252,9 @@ fn scans() -> (Scans, Asked) {
 impl Scans {
     /// Ask for `scan`'s agent to be read, in place of its ask still
     /// waiting; an error once the reads are gone.
-    fn send(&self, (bot, turn, was): Scan) -> Result<(), mpsc::error::SendError<String>> {
+    fn send(&self, (bot, turn, ran): Scan) -> Result<(), mpsc::error::SendError<String>> {
         let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
-        if asks.insert(bot.clone(), (turn, was)).is_none()
+        if asks.insert(bot.clone(), (turn, ran)).is_none()
             && let Err(gone) = self.names.send(bot)
         {
             asks.remove(&gone.0);
@@ -258,7 +274,6 @@ impl Asked {
         }
     }
 
-    #[cfg(test)]
     fn try_recv(&mut self) -> Result<Scan, mpsc::error::TryRecvError> {
         loop {
             let bot = self.names.try_recv()?;
@@ -270,8 +285,8 @@ impl Asked {
 
     fn take(&self, bot: String) -> Option<Scan> {
         let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
-        let (turn, was) = asks.remove(&bot)?;
-        Some((bot, turn, was))
+        let (turn, ran) = asks.remove(&bot)?;
+        Some((bot, turn, ran))
     }
 }
 
@@ -387,11 +402,13 @@ enum Feed {
     /// Where to ask for an agent's questions to be read, with the turn
     /// that ended unsure of them.
     Scans(Scans),
-    /// An agent's history read for its questions: none when it could not be.
-    Asked(String, Option<Box<crate::needs::Seen>>),
-    /// What windows and skies before read of each agent's questions, as
-    /// of the turn it last ended, and the daemon they were read from.
-    Kept(Option<String>, HashMap<String, (i64, crate::needs::Seen)>),
+    /// An agent's questions read, as of the turn it was asked for: none
+    /// when they could not be; and whether its turn ran as the read was
+    /// asked for.
+    Asked(String, Option<i64>, Option<Box<crate::needs::Read>>, bool),
+    /// The daemon the sky reads, by its store's identity: who told whom
+    /// is kept for it.
+    Daemon(Option<String>),
     /// Who told whom in the past the sky before read: only the past since
     /// is read.
     Talked(Talked),
@@ -474,12 +491,26 @@ enum State {
 }
 
 impl State {
-    fn mark(self) -> (&'static str, Color, &'static str) {
+    /// Its group, whose mark and word every surface draws
+    /// ([`crate::status::State`]).
+    fn group(self) -> crate::status::Group {
         match self {
-            State::NeedsYou => ("?", NEEDS, "needs you"),
-            State::Working => ("●", WORKING, "working"),
-            State::Failed => ("✗", FAILED, "failed"),
+            State::NeedsYou => crate::status::Group::NeedsYou,
+            State::Working => crate::status::Group::Working,
+            State::Failed => crate::status::Group::Failed,
         }
+    }
+
+    /// Its mark and word, as every surface draws them, in the sky's own
+    /// hue.
+    fn mark(self) -> (&'static str, Color, &'static str) {
+        let color = match self {
+            State::NeedsYou => NEEDS,
+            State::Working => WORKING,
+            State::Failed => FAILED,
+        };
+        let group = self.group();
+        (group.state().mark, color, group.own())
     }
 }
 
@@ -501,8 +532,15 @@ struct Agent {
     made_by_id: Option<i64>,
     /// The turn it runs, when it runs one.
     running: Option<i64>,
+    /// When that turn started, Unix ms: from the listing, else when it
+    /// was accepted. A turn that waits (parked, paced, held) still counts
+    /// from its start.
+    started: Option<i64>,
     /// The last turn it ended.
     ended: Option<i64>,
+    /// When it last did anything, in Unix ms: its last turn's end, or its
+    /// making if it never ran; none when not known.
+    rested: Option<i64>,
     /// When it was last lit.
     lit: Option<Instant>,
     twinkle: Option<(Instant, Color, Work)>,
@@ -536,6 +574,9 @@ struct Agent {
     gone: bool,
     /// Closed, as the daemon lists it: done once no turn of its runs.
     closed: bool,
+    /// It became done while the sky was open: its star sets for [`SET`]
+    /// (since when, the view's `settings` say), then it is gone from the sky.
+    setting: bool,
     // Laid out: where it is drawn now, gliding from where it was to where
     // the layout puts it.
     at: (f32, f32),
@@ -573,8 +614,35 @@ impl Agent {
         }
     }
 
+    /// Done: closed, and no turn of its runs.
+    fn done(&self) -> bool {
+        crate::resolved::done(self.closed, self.running.is_some())
+    }
+
+    /// Whether it is in the sky: not gone, and not done unless its star
+    /// is still setting.
+    fn in_sky(&self) -> bool {
+        !self.gone && (!self.done() || self.setting)
+    }
+
+    /// Whether it has a star the sky ranks, names and picks: in the sky
+    /// and not setting.
+    fn open(&self) -> bool {
+        !self.gone && !self.done()
+    }
+
+    /// Its turn has run [`LONG_TURN`] by `clock` (Unix ms).
+    fn long(&self, clock: i64) -> bool {
+        self.running.is_some()
+            && (self.started).is_some_and(|ms| clock - ms >= LONG_TURN.as_millis() as i64)
+    }
+
+    /// Where it is, in the state table's words. A done agent has none:
+    /// done wins over failed.
     fn state(&self) -> Option<State> {
-        if self.waits.waits(&self.name) {
+        if self.done() {
+            None
+        } else if self.waits.waits(&self.name) {
             Some(State::NeedsYou)
         } else if self.running.is_some() {
             Some(State::Working)
@@ -583,6 +651,29 @@ impl Agent {
         } else {
             None
         }
+    }
+
+    /// How its dot is drawn at rest, by how long since it last did
+    /// anything as of `clock` (Unix ms): plain this hour, muted today,
+    /// faint, as a dot in a cloud is, longer or when not known. None when
+    /// it is not at rest so: a lead, what needs the person, failed or
+    /// works, and a star a message has lit while its glow lasts are drawn
+    /// as they are.
+    fn rest(&self, now: Instant, clock: i64) -> Option<Ink> {
+        if self.root || self.state().is_some() || self.glow(now) > 0.08 {
+            return None;
+        }
+        Some(match self.rested.map(|at| clock.saturating_sub(at)) {
+            Some(ago) if ago < HOUR_MS => Ink::Plain,
+            Some(ago) if ago < DAY_MS => Ink::Muted,
+            _ => Ink::Faint,
+        })
+    }
+
+    /// It did something at `at` (Unix ms), if that is later than it last
+    /// did.
+    fn did(&mut self, at: Option<i64>) {
+        self.rested = self.rested.max(at);
     }
 
     /// Its heat now.
@@ -656,22 +747,23 @@ pub struct View {
     /// Whose questions the opening asked for and has not heard back, read
     /// before: the sky draws once none is left, so nothing pops in after.
     unread: HashSet<String>,
+    /// Whose question was read while their turn ran, to be read on once
+    /// it ends: an answer the turn took after the read is in none.
+    reread: HashSet<String>,
+    /// Each agent's [`crate::needs::Needs::stirred`] as the oldest read of
+    /// it still to come was asked for: a read older than an event since is
+    /// read again.
+    asked_stirred: HashMap<String, u64>,
     /// Whose questions the opening asked for that were never read, as on
     /// a store's first sky: the sky does not wait for them, each `?`
     /// showing as its read lands, the footer counting what is left
     /// (George, 11-14).
     filling: HashSet<String>,
-    /// When what was read was last kept while `filling`: each read is
-    /// kept as it comes, at most every `KEEP_EVERY`, so a sky closed
-    /// halfway leaves the next one less to read.
-    kept_at: Option<Instant>,
     /// Each agent's question as last read, with the turn it had ended
-    /// then: one that has run no turn since is not read again. Kept
-    /// beside the store, once the follow read what was kept there, for
-    /// the daemon it names, when it changed.
+    /// then: one that has run no turn since is not read again.
     kept: HashMap<String, (i64, crate::needs::Seen)>,
+    /// The daemon the sky reads, once the follow says.
     kept_from: Option<Option<String>>,
-    kept_changed: bool,
     paused: bool,
     /// Where the follow reads agents' questions, once it says.
     scans: Option<Scans>,
@@ -748,6 +840,9 @@ pub struct View {
     /// unique only within its turn.
     bookings: HashMap<(String, i64, String), Booking>,
     told: HashMap<String, Instant>,
+    /// The stars still setting, by agent, and since when: a few at most,
+    /// so a frame with none looks at no agent for them.
+    settings: Vec<(usize, Instant)>,
 }
 
 /// What the haiku's file work sends back, none of it on the thread that
@@ -1089,7 +1184,6 @@ impl View {
         let now = Instant::now();
         // The haiku every sky of this daemon shows, while it is fresh.
         let store = haiku::Store::new();
-        haiku::upgrade(&store);
         let kept = haiku::Kept::load(&store, &socket);
         let ago = |ms: i64| {
             let ms = (wall_ms() - ms).max(0) as u64;
@@ -1129,11 +1223,11 @@ impl View {
             live: false,
             ready: false,
             unread: HashSet::new(),
+            reread: HashSet::new(),
+            asked_stirred: HashMap::new(),
             filling: HashSet::new(),
-            kept_at: None,
             kept: HashMap::new(),
             kept_from: None,
-            kept_changed: false,
             paused: false,
             scans: None,
             legend: false,
@@ -1168,6 +1262,7 @@ impl View {
             booking: false,
             bookings: HashMap::new(),
             told: HashMap::new(),
+            settings: Vec::new(),
         }
     }
 
@@ -1211,6 +1306,7 @@ impl View {
         self.live = false;
         self.ready = false;
         self.unread.clear();
+        self.reread.clear();
         self.filling.clear();
         self.down = None;
         // The new connection's greeting says whether it still hangs.
@@ -1226,6 +1322,7 @@ impl View {
         self.pairs.clear();
         self.talks.clear();
         self.sent.clear();
+        self.settings.clear();
         self.laid = false;
         self.sparks.clear();
     }
@@ -1378,19 +1475,22 @@ impl View {
                             // Closed since its last turn, by itself or its
                             // lead: done, no question of its is open,
                             // whatever its history holds, so it is not read.
-                            let seen = crate::needs::Seen {
-                                turn: agent.ended,
-                                ..Default::default()
-                            };
-                            known.push((name, seen));
+                            known.push((name, crate::needs::Seen::default()));
                         } else if let Some(scans) = &self.scans {
-                            match self.kept.get(&name).map(|(_, seen)| seen.clone()) {
-                                // Idle and never read, as every agent on a
-                                // store's first sky: the sky shows without
-                                // it. One at work is waited for, as before.
-                                None if agent.running.is_none() => never.push(name),
-                                was => {
-                                    if scans.send((name.clone(), None, was)).is_ok() {
+                            // At rest, read as of the turn it ended.
+                            let (ran, turn) = match agent.running {
+                                Some(_) => (true, None),
+                                None => (false, agent.ended),
+                            };
+                            (self.asked_stirred.entry(name.clone()))
+                                .or_insert(agent.waits.stirred(&name));
+                            match self.kept.contains_key(&name) || ran {
+                                // Idle and never read, as every agent as
+                                // the sky opens: the sky shows without it.
+                                // One at work is waited for.
+                                false => never.push((name, turn)),
+                                true => {
+                                    if scans.send((name.clone(), turn, ran)).is_ok() {
                                         self.unread.insert(name);
                                     }
                                 }
@@ -1398,58 +1498,99 @@ impl View {
                         }
                     }
                     if let Some(scans) = &self.scans {
-                        for name in never {
-                            if scans.send((name.clone(), None, None)).is_ok() {
+                        for (name, turn) in never {
+                            if scans.send((name.clone(), turn, false)).is_ok() {
                                 self.filling.insert(name);
                             }
                         }
                     }
                     for (name, seen) in known {
-                        self.answered(&name, seen);
+                        self.answered(&name, seen.into());
                     }
                 }
                 Feed::Scans(scans) => self.scans = Some(scans),
                 // Read as of when it was asked: what an event since left
                 // unsure is read again when its turn ends.
-                Feed::Asked(name, Some(seen)) => {
-                    self.unread.remove(&name);
-                    self.filling.remove(&name);
+                Feed::Asked(name, turn, Some(seen), ran) => {
+                    // An answer came or went in its line since the read was
+                    // asked for: what was read is older, and read again.
+                    let asked = self.asked_stirred.remove(&name);
                     if let Some(at) = self.agent(&name)
                         && let agent = &self.agents[at]
-                        && agent.running.is_none()
-                        && let Some(turn) = seen.turn.filter(|turn| agent.ended == Some(*turn))
+                        && let stirred = agent.waits.stirred(&name)
+                        && asked.is_some_and(|was| was != stirred)
+                        && let Some(scans) = &self.scans
                     {
-                        self.kept.insert(name.clone(), (turn, (*seen).clone()));
-                        self.kept_changed = true;
+                        let ran = agent.running.is_some();
+                        let turn = agent.ended.filter(|_| !ran);
+                        if scans.send((name.clone(), turn, ran)).is_ok() {
+                            self.asked_stirred.insert(name, stirred);
+                            continue;
+                        }
+                    }
+                    // Read while its turn ran, it holds that turn only so
+                    // far: what came after, an answer taken in, is unread.
+                    // Ended since, it is read on from there now, and shown
+                    // then; running still, once its turn ends.
+                    if ran && let Some(at) = self.agent(&name) {
+                        let agent = &self.agents[at];
+                        if agent.running.is_some() {
+                            self.reread.insert(name.clone());
+                        } else if let Some(scans) = &self.scans
+                            && scans.send((name.clone(), agent.ended, false)).is_ok()
+                        {
+                            let stirred = agent.waits.stirred(&name);
+                            self.asked_stirred.insert(name, stirred);
+                            continue;
+                        }
+                    }
+                    self.unread.remove(&name);
+                    self.filling.remove(&name);
+                    // Kept as the turn it ended, read at rest after it.
+                    if !ran
+                        && let Some(at) = self.agent(&name)
+                        && let agent = &self.agents[at]
+                        && agent.running.is_none()
+                        && let Some(turn) = turn.filter(|turn| agent.ended == Some(*turn))
+                    {
+                        self.kept.insert(name.clone(), (turn, seen.seen.clone()));
                     }
                     self.answered(&name, *seen);
                 }
-                Feed::Kept(from, kept) => {
+                Feed::Daemon(from) => {
                     // Another daemon's store numbers its agents' turns
                     // anew: what was read from the one before is no use.
                     if self.kept_from.as_ref().is_some_and(|was| *was != from) {
                         self.kept.clear();
                     }
                     self.kept_from = Some(from);
-                    for (name, read) in kept {
-                        if self.kept.get(&name).is_none_or(|(turn, _)| *turn < read.0) {
-                            self.kept.insert(name, read);
-                        }
-                    }
                 }
-                Feed::Asked(name, None) => {
+                Feed::Asked(name, _, None, _) => {
+                    self.asked_stirred.remove(&name);
                     self.unread.remove(&name);
                     self.filling.remove(&name);
                 }
                 Feed::Live(event) => {
                     self.live = true;
                     self.event(&event, now, true);
-                    // A turn that ended unsure of its questions is read.
+                    // A turn that ended unsure of its questions is read,
+                    // and one whose question was read while it ran.
                     if let Some(at) = event["bot"].as_str().and_then(|bot| self.agent(bot)) {
-                        for (name, turn) in self.agents[at].waits.due() {
-                            let was = self.kept.get(&name).map(|(_, seen)| seen.clone());
+                        let mut due = self.agents[at].waits.due();
+                        let name = &self.agents[at].name;
+                        if event["event"] == "turn_finished"
+                            && self.agents[at].running.is_none()
+                            && self.reread.remove(name)
+                            && !due.iter().any(|(due, _)| due == name)
+                        {
+                            due.push((name.clone(), self.agents[at].ended));
+                        }
+                        let ran = self.agents[at].running.is_some();
+                        for (name, turn) in due {
+                            let stirred = self.agents[at].waits.stirred(&name);
                             if let Some(scans) = &self.scans {
-                                let _ = scans.send((name, turn, was));
+                                self.asked_stirred.entry(name.clone()).or_insert(stirred);
+                                let _ = scans.send((name, turn, ran));
                             }
                         }
                     }
@@ -1469,27 +1610,6 @@ impl View {
                 Feed::Down(why) => self.down = Some(why),
             }
         }
-        // What the opening read, kept for the next sky once it is all in,
-        // and whatever is read again after.
-        if let Some(from) = self
-            .kept_from
-            .as_ref()
-            .filter(|_| self.kept_changed && !self.opening())
-            .filter(|_| {
-                self.filling.is_empty()
-                    || self
-                        .kept_at
-                        .is_none_or(|at| now.duration_since(at) >= KEEP_EVERY)
-            })
-        {
-            let here: HashMap<String, (i64, crate::needs::Seen)> = (self.kept.iter())
-                .filter(|(name, _)| self.agent(name).is_some_and(|at| !self.agents[at].gone))
-                .map(|(name, read)| (name.clone(), read.clone()))
-                .collect();
-            crate::keep_seen(&self.resolved, ".sky", from.as_deref(), &here);
-            self.kept_changed = false;
-            self.kept_at = Some(now);
-        }
         // The tape let go of what had not played: the replay starts again
         // from what is left, seated as it was then.
         if let Some(replay) = self.replay.as_mut().filter(|r| r.ready && r.cut) {
@@ -1501,6 +1621,7 @@ impl View {
         self.sweep();
         self.sweep_cord(now);
         self.land(now);
+        self.settle(now);
         self.reign(now);
     }
 
@@ -1957,15 +2078,23 @@ impl View {
                 .cloned()
                 .collect();
             replay.at = at;
+            let from = replay.from;
             let prior: Vec<Value> = replay.prior.told.values().cloned().collect();
             self.forget();
             self.ticker.clear();
             self.recent.clear();
             self.calls.clear();
             for bot in &cast {
-                // All idle: what they did then plays from the tape.
+                // All idle: what they did then plays from the tape, and
+                // what the listing says they did after its start is not
+                // known yet. Done then only if closed before the tape
+                // starts, as no turn has started since: one closed on the
+                // tape is in the sky until its close plays.
                 if let Some(at) = self.seat(bot) {
-                    self.agents[at].running = None;
+                    let agent = &mut self.agents[at];
+                    agent.running = None;
+                    agent.rested = agent.rested.filter(|&rested| rested <= from);
+                    agent.closed = bot["closed_ms"].as_i64().is_some_and(|ms| ms < from);
                 }
             }
             // Who had talked before, as live reads past turns: the whole
@@ -1978,6 +2107,14 @@ impl View {
             replay.at = at;
         }
         self.played_to(now);
+        // A step or a jump sets no star: who closed on the way is gone.
+        if !self.settings.is_empty() {
+            self.settings.clear();
+            self.laid = false;
+        }
+        for agent in &mut self.agents {
+            agent.setting = false;
+        }
     }
 
     /// Let removed agents go for good, and whatever pointed at them.
@@ -2020,6 +2157,9 @@ impl View {
         }
         self.talks = (self.talks.iter())
             .filter_map(|&(a, b)| Some((moved[a]?, moved[b]?)))
+            .collect();
+        self.settings = (self.settings.iter())
+            .filter_map(|&(at, since)| Some((moved[at]?, since)))
             .collect();
         self.index = (self.agents.iter().enumerate())
             .map(|(at, agent)| (agent.name.clone(), at))
@@ -2123,6 +2263,7 @@ impl View {
                 self.agents.len() - 1
             }
         };
+        let was = self.agents[at].in_sky();
         let agent = &mut self.agents[at];
         agent.gone = false;
         agent.id = bot["bot_id"].as_i64();
@@ -2131,9 +2272,16 @@ impl View {
             .map(str::to_owned);
         agent.made_by_id = bot["created_by_id"].as_i64();
         agent.running = bot["running_turn"].as_i64();
+        agent.started = (agent.running).and(bot["started_ms"].as_i64());
         agent.ended = bot["last"]["turn"].as_i64();
+        agent.did(bot["last"]["finished_ms"].as_i64());
         agent.closed = crate::resolved::closed(bot);
         agent.set_model(bot["model"].as_str().unwrap_or_default());
+        // Done or open again on a fresh listing: no star sets, the sky
+        // lays out anew.
+        if agent.in_sky() != was {
+            self.laid = false;
+        }
         Some(at)
     }
 
@@ -2196,7 +2344,13 @@ impl View {
         let data = &event["data"];
         match event["event"].as_str().unwrap_or("") {
             "created" | "forked" => {
+                let when = event["written_ms"]
+                    .as_i64()
+                    .unwrap_or_else(|| self.clock(now));
                 if let Some(at) = self.seat(&made(name, data)) {
+                    // Made, it has done something: it rests from then
+                    // until it runs.
+                    self.agents[at].did(Some(when));
                     self.agents[at].lit = Some(now);
                 }
                 return;
@@ -2212,10 +2366,12 @@ impl View {
             // Done: by itself, its maker or the person.
             "closed" => {
                 if let Some(at) = self.agent(name) {
+                    let was = self.agents[at].done();
                     self.agents[at].closed = true;
+                    self.sets(at, was, now);
                     // At rest, it is done: no question of its is open.
                     if self.agents[at].running.is_none() {
-                        self.agents[at].waits.asked(name, None);
+                        self.agents[at].waits.asked(name, Vec::new());
                     }
                 }
                 return;
@@ -2254,13 +2410,24 @@ impl View {
                 // now is the listing's, and live events' after it.
                 // A copy's turn is its own: its agent's state stays its.
                 if kind == "accepted" && live && own {
+                    // A turn of its own opens it again: a done agent's star
+                    // appears in its place, as a newly made one's does.
+                    if self.agents[at].done() {
+                        self.laid = false;
+                    }
+                    // When it was written: the tape's time in a replay.
+                    let started = (self.written)
+                        .or(event["written_ms"].as_i64())
+                        .unwrap_or_else(|| self.clock(now));
                     let agent = &mut self.agents[at];
                     agent.running = Some(turn);
-                    // A turn of its own opens it again.
+                    agent.started = Some(started);
                     agent.closed = false;
+                    agent.setting = false;
                     agent.sender = Some(from);
                     // A new turn tries again what failed.
                     agent.failed = false;
+                    self.settings.retain(|&(setting, _)| setting != at);
                 }
                 // A queued prompt sparks when sent; its start, or the steer
                 // taking it, is the same message and ends the watch for it.
@@ -2365,7 +2532,8 @@ impl View {
                     let key = (name.to_owned(), turn, call.to_owned());
                     self.bookings.insert(key, booking);
                 }
-                if tool == crate::asks::TOOL && own && !waiting {
+                if tool == crate::asks::TOOL && own && !waiting && !crate::asks::lists_started(data)
+                {
                     let said = format!("? {} asks you", self.short(at));
                     self.say(now, said, Some(NEEDS), &[at]);
                 }
@@ -2425,14 +2593,19 @@ impl View {
                     .running
                     .is_none_or(|running| running == turn) =>
             {
+                let was = self.agents[at].done();
+                // It rests from when the turn ended: as the daemon wrote it,
+                // or, live, now.
+                let when = (event["written_ms"].as_i64()).or_else(|| live.then(|| self.clock(now)));
                 let agent = &mut self.agents[at];
                 agent.running = None;
                 agent.ended = Some(turn);
+                agent.did(when);
                 // Its last turn's end, past or live, says whether it failed;
                 // one that ended with nothing to say ended as it should.
                 agent.failed = data["status"] == "failed" && data["error"] != "empty_completion";
                 if live && agent.failed {
-                    agent.last = Some((now, "failed".into()));
+                    agent.last = Some((now, crate::status::FAILED.into()));
                     let said = format!("✗ {} failed", self.short(at));
                     self.say(now, said, Some(FAILED), &[at]);
                 }
@@ -2448,9 +2621,71 @@ impl View {
                     });
                 }
                 self.agents[at].sender = None;
+                // The turn that closed it has ended: it is done now.
+                if live {
+                    self.sets(at, was, now);
+                }
             }
             _ => {}
         }
+    }
+
+    /// The agent at `at` became done while the sky is open, from not done
+    /// (`was`): its star sets. Not while the sky opens, nor on a fresh
+    /// listing, which seats who is done with no setting.
+    fn sets(&mut self, at: usize, was: bool, now: Instant) {
+        if !was && self.agents[at].done() && !self.opening() {
+            self.agents[at].setting = true;
+            self.settings.retain(|&(setting, _)| setting != at);
+            self.settings.push((at, now));
+        }
+    }
+
+    /// Set stars that have set are gone from the sky, which lays out again.
+    fn settle(&mut self, now: Instant) {
+        let agents = &mut self.agents;
+        let before = self.settings.len();
+        self.settings.retain(|&(at, since)| {
+            let set = now.saturating_duration_since(since) >= SET;
+            if set {
+                agents[at].setting = false;
+            }
+            !set
+        });
+        if self.settings.len() < before {
+            self.laid = false;
+        }
+    }
+
+    /// Where a setting star is drawn now and in what weight: plain, then
+    /// muted, then faint, sinking [`SINK`] dots toward the rim along its
+    /// own radius; none once set, or for one not setting.
+    fn set_at(&self, at: usize, now: Instant) -> Option<(f32, Ink)> {
+        let &(_, since) = self.settings.iter().find(|&&(setting, _)| setting == at)?;
+        let t = now.saturating_duration_since(since).as_secs_f32() / SET.as_secs_f32();
+        let ink = match t {
+            t if t >= 1.0 => return None,
+            t if t < 1.0 / 3.0 => Ink::Plain,
+            t if t < 2.0 / 3.0 => Ink::Muted,
+            _ => Ink::Faint,
+        };
+        Some((SINK * t, ink))
+    }
+
+    /// The nearest open agent above the agent at `at`: its maker, or,
+    /// with that one done, its maker's, walked up; none with none.
+    fn above(&self, at: usize) -> Option<usize> {
+        let mut by = self.maker(at)?;
+        for _ in 0..self.agents.len() {
+            if by == at {
+                return None;
+            }
+            if self.agents[by].open() {
+                return Some(by);
+            }
+            by = self.maker(by)?;
+        }
+        None
     }
 
     /// The cord pulled: live, it drops and the stop rings out; a pause
@@ -2682,6 +2917,7 @@ impl View {
         // A throwaway copy pulls it as the agent it is drawn on.
         (by.as_deref())
             .and_then(|name| self.agent(name).or_else(|| self.copied(name)))
+            .filter(|&at| self.agents[at].open())
             .map_or(End::Person, End::Agent)
     }
 
@@ -2850,6 +3086,18 @@ impl View {
         self.say(now, said, Some(FAILED), &[at]);
     }
 
+    /// The time at `now`, Unix ms: the wall's, as far from it as `now` is
+    /// from this moment; in a replay, the tape's.
+    fn clock(&self, now: Instant) -> i64 {
+        if let Some(replay) = &self.replay {
+            return replay.at as i64;
+        }
+        let real = Instant::now();
+        let ahead = now.saturating_duration_since(real).as_millis() as i64;
+        let behind = real.saturating_duration_since(now).as_millis() as i64;
+        wall_ms() + ahead - behind
+    }
+
     /// When what happens at `now` happened, for the hour's counts: `now`
     /// live; in a replay, as long before now as it was before the
     /// replay's now, or nothing once more than the hour back.
@@ -2910,7 +3158,10 @@ impl View {
         self.laid = true;
         let count = self.agents.len();
         let (roots, children) = self.tree();
-        let (mut tree, order) = radial(&roots, &children, count);
+        // Every agent a project ever made widens its arm; only those in
+        // the sky take a place in it.
+        let here: Vec<bool> = self.agents.iter().map(Agent::in_sky).collect();
+        let (mut tree, order) = radial(&roots, &children, count, &here);
         // A crowd of leaves under one agent spreads inward, each by its
         // own name, so it reads as a cloud whose density says its size
         // rather than a hard ring; the spread is the same every time.
@@ -2952,15 +3203,13 @@ impl View {
                         near[b].push(a);
                     }
                 };
-                for (at, kids) in children.iter().enumerate() {
-                    for &kid in kids {
-                        link(at, kid);
-                    }
+                // Each agent in the sky hangs from the nearest above it in
+                // the sky, or from the person, as a lead does.
+                for at in (0..count).filter(|&at| here[at]) {
+                    let above = (self.above(at)).filter(|_| !self.agents[at].root);
+                    link(above.unwrap_or(you), at);
                 }
-                for &root in &roots {
-                    link(you, root);
-                }
-                for &(a, b) in self.pairs.keys() {
+                for &(a, b) in self.pairs.keys().filter(|&&(a, b)| here[a] && here[b]) {
                     link(a, b);
                 }
                 let name = |at: &usize| match self.agents.get(*at) {
@@ -2978,14 +3227,15 @@ impl View {
                 let mut queue = VecDeque::from([centre]);
                 while let Some(at) = queue.pop_front() {
                     for &next in &near[at] {
-                        if !seen[next] && next >= count || !seen[next] && !self.agents[next].gone {
+                        if !seen[next] && (next >= count || here[next]) {
                             seen[next] = true;
                             kids[at].push(next);
                             queue.push_back(next);
                         }
                     }
                 }
-                let (mut places, _) = radial(&kids[centre], &kids, count + 1);
+                let (mut places, _) =
+                    radial(&kids[centre], &kids, count + 1, &vec![true; count + 1]);
                 places[centre] = Some(((0.0, 0.0), 0.0));
                 if let Some((at, _)) = places[you] {
                     person = at;
@@ -2996,6 +3246,12 @@ impl View {
         };
         let first = self.moved.is_none() && self.agents.iter().all(|a| a.goal.is_none());
         for (at, agent) in self.agents.iter_mut().enumerate() {
+            // Out of the sky, it has no place: back, it appears in its
+            // new one rather than glide from where it was.
+            if !here[at] {
+                agent.goal = None;
+                continue;
+            }
             let Some(Some((goal, angle))) = places.get(at).copied() else {
                 continue;
             };
@@ -3119,12 +3375,18 @@ impl View {
     fn centred(&self) -> Option<usize> {
         let want = self.centre.as_deref()?;
         let lead = format!("{want}.lead");
-        self.agent(want)
+        self.star(want)
             .or_else(|| {
                 (0..self.agents.len())
-                    .find(|&at| !self.agents[at].gone && short(&self.agents[at].name) == want)
+                    .find(|&at| self.agents[at].open() && short(&self.agents[at].name) == want)
             })
-            .or_else(|| self.agent(&lead))
+            .or_else(|| self.star(&lead))
+    }
+
+    /// The agent `name` when it has a star: in the sky and not setting.
+    /// A done one is as a name that is not there.
+    fn star(&self, name: &str) -> Option<usize> {
+        self.agent(name).filter(|&at| self.agents[at].open())
     }
 
     /// Which agents draw as stars: all when they fit in `room`, else the
@@ -3134,9 +3396,10 @@ impl View {
     /// failed, and `always`, draw whatever the room.
     fn shown(&self, now: Instant, room: usize, always: &[Option<usize>]) -> Vec<bool> {
         let count = self.agents.len();
-        let live = self.agents.iter().filter(|a| !a.gone).count();
+        let open: Vec<bool> = self.agents.iter().map(Agent::open).collect();
+        let live = open.iter().filter(|&&open| open).count();
         if live <= room {
-            return vec![true; count];
+            return open;
         }
         let interest = |at: usize| {
             let agent = &self.agents[at];
@@ -3151,7 +3414,7 @@ impl View {
                 + if agent.root { 60.0 } else { 0.0 }
         };
         let mut ranked: Vec<(f32, usize)> = (0..count)
-            .filter(|&at| !self.agents[at].gone)
+            .filter(|&at| open[at])
             .map(|at| (interest(at), at))
             .collect();
         // The `room` most interesting, picked rather than all sorted:
@@ -3164,8 +3427,8 @@ impl View {
         for (n, (score, at)) in ranked.into_iter().enumerate() {
             shown[at] = n < room || score >= 500.0;
         }
-        for at in always.iter().flatten() {
-            shown[*at] = true;
+        for &at in always.iter().flatten().filter(|&&at| open[at]) {
+            shown[at] = true;
         }
         shown
     }
@@ -3274,10 +3537,10 @@ impl View {
     fn step_list(&mut self, down: bool) {
         let listed: Vec<usize> = (self.order.iter())
             .map(|&(at, _)| at)
-            .filter(|&at| !self.agents[at].gone)
+            .filter(|&at| self.agents[at].open())
             .collect();
         let here = (self.pick.as_deref())
-            .and_then(|name| self.agent(name))
+            .and_then(|name| self.star(name))
             .and_then(|at| listed.iter().position(|&listed| listed == at));
         let next = match (here, down) {
             (None, true) => 0,
@@ -3293,11 +3556,11 @@ impl View {
     /// Pick the star nearest the picked one, or the middle, that way.
     fn step(&mut self, way: (f32, f32)) {
         let from = (self.pick.as_deref())
-            .and_then(|name| self.agent(name))
+            .and_then(|name| self.star(name))
             .map_or((0.0, 0.0), |at| self.agents[at].at);
-        let picked = self.pick.as_deref().and_then(|name| self.agent(name));
+        let picked = self.pick.as_deref().and_then(|name| self.star(name));
         let best = (0..self.agents.len())
-            .filter(|&at| !self.agents[at].gone && Some(at) != picked)
+            .filter(|&at| self.agents[at].open() && Some(at) != picked)
             .filter_map(|at| {
                 let to = self.agents[at].at;
                 let (dx, dy) = (to.0 - from.0, to.1 - from.1);
@@ -3321,18 +3584,23 @@ impl View {
 
     /// `name`'s question as its history says, unless an event since left
     /// it unsure: that is read again once its turn ends.
-    fn answered(&mut self, name: &str, seen: crate::needs::Seen) {
+    fn answered(&mut self, name: &str, seen: crate::needs::Read) {
         if let Some(at) = self.agent(name)
             && !self.agents[at].waits.unsure(name)
         {
             let running = self.agents[at].running.is_some();
-            let ask = seen.open(self.agents[at].closed, running);
-            self.agents[at].waits.asked(name, ask);
+            let closed = self.agents[at].closed;
+            self.agents[at].waits.seen(name, seen, closed, running);
         }
     }
 
     /// The sky `cols` wide and `rows` high, what happened under it.
     pub fn card(&mut self, cols: usize, rows: usize) -> Vec<Line<'static>> {
+        self.card_at(Instant::now(), cols, rows)
+    }
+
+    /// The card as it is at `now`.
+    fn card_at(&mut self, now: Instant, cols: usize, rows: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         self.hits.clear();
         // The sky opens whole: until who is here, what they did, what they
@@ -3343,7 +3611,6 @@ impl View {
             lines.push(Line::from("Catching up with who is here…"));
             return lines;
         }
-        let now = Instant::now();
         self.lay(now);
         self.glide(now);
         let cols = cols.max(20);
@@ -3392,7 +3659,7 @@ impl View {
         };
         let mut sky = Sky::new(sky_cols, sky_rows);
         let centre = self.centred();
-        let picked = self.pick.as_deref().and_then(|name| self.agent(name));
+        let picked = self.pick.as_deref().and_then(|name| self.star(name));
         // At scale, the sky draws its most interesting agents as stars,
         // as many as the pane has room for, and folds the rest into a
         // faint cloud on their arm (Furnas' degree of interest). What
@@ -3422,11 +3689,12 @@ impl View {
             });
         }
         // Who made whom: dotted lines, dim, as all that says how things
-        // stand rather than what happens.
+        // stand rather than what happens. One whose maker is done hangs
+        // from the nearest open agent above it.
         for (at, agent) in self.agents.iter().enumerate().filter(|(_, a)| !a.gone) {
-            if let Some(by) = self.maker(at)
+            if shown[at]
                 && !agent.root
-                && shown[at]
+                && let Some(by) = self.above(at)
             {
                 sky.line(self.agents[by].at, agent.at, Ink::Muted, 3);
             }
@@ -3434,7 +3702,8 @@ impl View {
         // Who talked: a curve for each pair that has, past turns and live,
         // as in 0.7.0; told both ways, two, as each bends its own way. The
         // more a pair talked this hour the heavier its curve: denser, and
-        // plain for the busiest, so where the work is shows.
+        // plain for the busiest, so where the work is shows. None to a
+        // done agent, which has no star; its pair stays, for its return.
         let hour = &self.pairs;
         let busiest = hour.values().copied().max().unwrap_or(1);
         for &(by, to) in &self.talks {
@@ -3549,23 +3818,37 @@ impl View {
             }
         }
         let shade = Shade::now();
+        let clock = self.clock(now);
         // Only on `m` are stars in their models' colours.
         let hues: HashMap<String, Color> = match self.models {
             true => self.hues().into_iter().collect(),
             false => HashMap::new(),
         };
-        // The folded: a faint dot each, so a cloud's density says its size,
-        // and a count on each arm.
+        // An agent at rest is drawn by how long since it last did
+        // anything, on the sky's clock (`clock`): the tape's in a replay.
+        // The folded: a dot each, so a cloud's density says its size, and
+        // a count on each arm. One at rest takes its weight from how long
+        // it has rested, so what worked this hour stands out in its cloud;
+        // the rest are faint.
         let mut folded: HashMap<usize, (usize, (f32, f32))> = HashMap::new();
         for (at, agent) in self.agents.iter().enumerate() {
-            if agent.gone || shown[at] {
+            if !agent.open() || shown[at] {
                 continue;
             }
-            sky.dot(agent.at, Ink::Faint);
+            sky.dot(agent.at, agent.rest(now, clock).unwrap_or(Ink::Faint));
             let cloud = folded.entry(agent.arm).or_insert((0, (0.0, 0.0)));
             cloud.0 += 1;
             cloud.1 = (cloud.1.0 + agent.at.0, cloud.1.1 + agent.at.1);
         }
+        // A done agent's star sets: one dot, dimming as it sinks toward
+        // the rim along its own radius. Nothing names or picks it.
+        for &(at, _) in &self.settings {
+            if let Some((sunk, ink)) = self.set_at(at, now) {
+                sky.sink(self.agents[at].at, sunk, ink);
+            }
+        }
+        // How big each star is drawn, which its name keeps clear of.
+        let mut drawn = vec![Size::Dot; self.agents.len()];
         for (index, agent) in
             (self.agents.iter().enumerate()).filter(|(at, a)| !a.gone && shown[*at])
         {
@@ -3579,27 +3862,43 @@ impl View {
             // is one a message lights; one at rest is a single dot.
             // On `m`, each a blob in its model's colour instead, bold, so a
             // hue reads on a star at rest too.
+            // A working star whose turn has run an hour is the big one.
             let hue = (self.models)
                 .then(|| hues.get(agent.model_or_unknown()).copied())
                 .flatten();
             let stilled = Self::stilled(cord.as_ref(), &sky, agent.at);
-            let (ink, big) = match (hue, agent.state()) {
-                // Who pulled the cord, in its colour while it hangs.
-                _ if puller == Some(End::Agent(index)) => (Ink::Color(NEEDS, true), true),
-                // The stop holds the rest still, as it reaches them; what
-                // needs the person or failed keeps its colour.
-                (_, None | Some(State::Working)) if stilled => (Ink::Muted, false),
-                (Some(hue), _) => (Ink::Color(hue, true), true),
-                (None, Some(State::Working)) => {
-                    (shade.breathe(agent.breath(now, self.opened)), true)
-                }
-                (None, _) => (Ink::Plain, agent.glow(now) > 0.4),
+            // At rest, its dot weighs as long as it has rested.
+            let rest = agent.rest(now, clock);
+            let working = match agent.state() == Some(State::Working) && agent.long(clock) {
+                true => Size::Long,
+                false => Size::Blob,
             };
-            sky.star(agent.at, ink, big);
+            let (ink, size) = match (hue, agent.state()) {
+                // Who pulled the cord, in its colour while it hangs.
+                _ if puller == Some(End::Agent(index)) => (Ink::Color(NEEDS, true), Size::Blob),
+                // The stop holds the rest still, as it reaches them, none
+                // stronger than it was; what needs the person or failed
+                // keeps its colour.
+                (_, None | Some(State::Working)) if stilled => match rest {
+                    Some(Ink::Faint) => (Ink::Faint, Size::Dot),
+                    _ => (Ink::Muted, Size::Dot),
+                },
+                (Some(hue), _) => (Ink::Color(hue, true), working),
+                (None, Some(State::Working)) => {
+                    (shade.breathe(agent.breath(now, self.opened)), working)
+                }
+                (None, _) => match rest {
+                    Some(ink) => (ink, Size::Dot),
+                    None if agent.glow(now) > 0.4 => (Ink::Plain, Size::Blob),
+                    None => (Ink::Plain, Size::Dot),
+                },
+            };
+            drawn[index] = size;
+            sky.star(agent.at, ink, size);
             // Every row it paints: a blob across a row's edge takes two.
-            let (_, cols) = sky.covers(agent.at);
+            let (_, cols) = sky.covers(agent.at, size);
             let (from, to) = (*cols.start(), cols.end() + 1);
-            for row in sky.painted(agent.at, big).filter(|&row| row < sky_rows) {
+            for row in sky.painted(agent.at, size).filter(|&row| row < sky_rows) {
                 let agent = Some(index);
                 hits.push(Hit {
                     row,
@@ -3636,7 +3935,7 @@ impl View {
         let cord_names: Vec<usize> = [puller, resumer]
             .into_iter()
             .filter_map(|end| match end {
-                Some(End::Agent(at)) if !self.agents[at].gone => Some(at),
+                Some(End::Agent(at)) if self.agents[at].open() => Some(at),
                 _ => None,
             })
             .collect();
@@ -3648,7 +3947,7 @@ impl View {
         // The pick, the centre, then what needs the person, so none is
         // ever crowded out; leads of the biggest projects before the rest.
         let mut sizes: HashMap<usize, usize> = HashMap::new();
-        for agent in self.agents.iter().filter(|agent| !agent.gone) {
+        for agent in self.agents.iter().filter(|agent| agent.open()) {
             *sizes.entry(agent.arm).or_default() += 1;
         }
         named.sort_by_key(|&at| {
@@ -3699,7 +3998,7 @@ impl View {
                     None => name_style(agent.state(), agent.glow(now)),
                 },
             };
-            match sky.label(agent.at, mark, &short(&agent.name), style) {
+            match sky.label(agent.at, drawn[at], mark, &short(&agent.name), style) {
                 Some((row, from, to)) => hits.push(Hit {
                     row,
                     from,
@@ -3716,6 +4015,7 @@ impl View {
             let mark = Some(("?", Style::default().fg(NEEDS).bold()));
             sky.label(
                 self.agents[arm].at,
+                drawn[arm],
                 mark,
                 &n.to_string(),
                 Style::default().bold(),
@@ -3727,7 +4027,13 @@ impl View {
             clouds.sort_by_key(|&(arm, (n, _))| (std::cmp::Reverse(n), arm));
             for (_, (n, (x, y))) in clouds.into_iter().take((sky_rows / 6).max(2)) {
                 let middle = (x / n as f32, y / n as f32);
-                sky.label(middle, None, &format!("+{n}"), Ink::Muted.style());
+                sky.label(
+                    middle,
+                    Size::Dot,
+                    None,
+                    &format!("+{n}"),
+                    Ink::Muted.style(),
+                );
             }
         }
         // Zen keeps the haiku at the sky's top right, as does a sky over
@@ -3861,7 +4167,7 @@ impl View {
                     row: lines.len(),
                     from: when.width() + from,
                     to: when.width() + to,
-                    agent: self.agent(name),
+                    agent: self.star(name),
                 });
             }
             lines.push(Line::from(vec![
@@ -3978,6 +4284,7 @@ impl View {
         let projects: HashSet<&str> = (shown.iter())
             .filter_map(|a| a.name.split_once('.').map(|(project, _)| project))
             .collect();
+        let in_sky = shown.iter().filter(|a| a.in_sky()).count();
         let hour = if now.duration_since(self.opened) >= HOUR {
             "this hour"
         } else {
@@ -4003,7 +4310,7 @@ impl View {
         };
         stat("projects", projects.len().to_string());
         stat("leads", leads.to_string());
-        stat("agents", shown.len().to_string());
+        stat("agents", in_sky.to_string());
         stat("messages", format!("{} a minute", self.minute(now)));
         stat("", format!("{} {hour}", self.recent.len()));
         stat("tool calls", format!("{calls} a minute"));
@@ -4074,7 +4381,7 @@ impl View {
     /// a hue each while they last; the rest share the text's.
     fn hues(&self) -> Vec<(String, Color)> {
         let mut models: HashMap<&str, usize> = HashMap::new();
-        for agent in self.agents.iter().filter(|a| !a.gone) {
+        for agent in self.agents.iter().filter(|a| a.in_sky()) {
             *models.entry(agent.model_or_unknown()).or_default() += 1;
         }
         let mut models: Vec<(String, usize)> = (models.into_iter())
@@ -4131,7 +4438,7 @@ impl View {
     /// fit, what needs the person, what failed, works or is lit come
     /// first, the leads after them.
     fn list(&self, now: Instant, cols: usize, rows: usize) -> (Vec<Line<'static>>, Vec<Hit>) {
-        let picked = self.pick.as_deref().and_then(|name| self.agent(name));
+        let picked = self.pick.as_deref().and_then(|name| self.star(name));
         let rank = |at: usize| {
             let agent = &self.agents[at];
             let lit = agent.glow(now) > 0.08;
@@ -4147,7 +4454,12 @@ impl View {
                 None => 5,
             }
         };
-        let mut kept: Vec<usize> = self.order.iter().map(|&(at, _)| at).collect();
+        // A done agent leaves the list as it leaves the sky.
+        let mut kept: Vec<usize> = (self.order.iter())
+            .map(|&(at, _)| at)
+            .filter(|&at| self.agents[at].open())
+            .collect();
+        let listed = kept.len();
         let more = kept.len().saturating_sub(rows);
         if more > 0 {
             kept.sort_by_key(|&at| rank(at));
@@ -4207,7 +4519,7 @@ impl View {
             lines.push(line);
         }
         if more > 0 {
-            let hidden = self.order.len() - kept.len();
+            let hidden = listed - kept.len();
             lines.push(Line::from(format!("  … {hidden} more")).dim());
         }
         lines.push(Line::default());
@@ -4225,7 +4537,7 @@ impl View {
         if self.opening() {
             return Line::default();
         }
-        let shown: Vec<&Agent> = self.agents.iter().filter(|a| !a.gone).collect();
+        let shown: Vec<&Agent> = self.agents.iter().filter(|a| a.in_sky()).collect();
         let count = shown.len();
         let mut spans = vec![
             Span::raw(format!(
@@ -4285,20 +4597,35 @@ impl View {
             false => &[State::NeedsYou, State::Working, State::Failed][..],
         };
         for &state in states {
-            let n = shown.iter().filter(|a| a.state() == Some(state)).count();
+            let agents = shown.iter().filter(|a| a.state() == Some(state));
+            // What needs the person counts every question open, as every
+            // surface counts it ([`crate::status::needing`]).
+            let n: usize = match state {
+                State::NeedsYou => agents
+                    .map(|a| crate::status::needing(a.waits.asks().count()))
+                    .sum(),
+                _ => agents.count(),
+            };
             // A state with none in it is not counted, as `/status` draws
             // no empty group.
             if n > 0 {
-                let (mark, color, word) = state.mark();
-                let word = if state == State::NeedsYou && n != 1 {
-                    "need you"
-                } else {
-                    word
-                };
+                let (mark, color, _) = state.mark();
+                let word = state.group().counted(n);
                 spans.push(Span::raw(" · ").dim());
                 spans.push(Span::raw(mark).fg(color));
                 spans.push(Span::raw(format!(" {n} {word}")).dim());
             }
+        }
+        // Who is done, out of the sky, muted after the other counts, with
+        // the mark every surface gives done; not drawn at none.
+        let done = (self.agents.iter())
+            .filter(|a| !a.gone && !a.in_sky())
+            .count();
+        if done > 0 {
+            spans.push(Span::raw(" · ").dim());
+            spans.push(crate::status::sign(crate::status::DONE));
+            let n = crate::background::thousands(done as u64);
+            spans.push(Span::raw(format!(" {n} done")).dim());
         }
         // A first sky shows before every question is read: how many are
         // left, until none is.
@@ -4609,40 +4936,54 @@ fn cut(text: &str, room: usize) -> String {
 
 /// A radial tree of `nodes` nodes: each root's arm as wide as the leaves
 /// under it, the roots on the inner ring, each generation a ring further
-/// out, the outermost reaching the rim. Each node placed gets its place
-/// and its angle; the order is the tree's, each node with its depth.
+/// out, the outermost reaching the rim. Only the nodes `here` take places
+/// among the leaves: the rest still widen their root's arm, and keep the
+/// rings where they are, but leave no gap. Each node placed gets its
+/// place and its angle; the order is the tree's, each node with its depth.
 #[allow(clippy::type_complexity)]
 fn radial(
     roots: &[usize],
     children: &[Vec<usize>],
     nodes: usize,
+    here: &[bool],
 ) -> (Vec<Option<((f32, f32), f32)>>, Vec<(usize, usize)>) {
     let mut places = vec![None; nodes];
     let mut order = Vec::new();
-    // The leaves under each node, and how many generations below the
-    // leads the deepest line goes, in one pass from the roots: each node
-    // is visited once, children summed before their parent. A node met
-    // again (a tree has none) adds what it had when first met.
+    // The leaves under each node, every one and those here, and how many
+    // generations below the leads the deepest line goes, in one pass from
+    // the roots: each node is visited once, children summed before their
+    // parent. A node met again (a tree has none) adds what it had when
+    // first met.
     let mut weights = vec![0usize; nodes];
-    let mut seen = vec![false; nodes];
+    let mut placed = vec![0usize; nodes];
+    let mut depths = vec![None; nodes];
     let mut deepest = 0;
     let mut stack: Vec<(usize, usize, bool)> =
         (roots.iter().rev()).map(|&root| (root, 0, false)).collect();
     while let Some((at, depth, summed)) = stack.pop() {
         if summed {
-            weights[at] = (children[at].iter())
-                .map(|&kid| weights[kid])
-                .sum::<usize>()
-                .max(1);
+            let kids = children[at].iter();
+            weights[at] = kids.clone().map(|&kid| weights[kid]).sum::<usize>().max(1);
+            placed[at] = match kids.map(|&kid| placed[kid]).sum::<usize>() {
+                0 => usize::from(here[at]),
+                below => below,
+            };
             continue;
         }
-        if std::mem::replace(&mut seen[at], true) {
+        if depths[at].is_some() {
             continue;
         }
+        depths[at] = Some(depth);
         deepest = deepest.max(depth);
         stack.push((at, depth, true));
         stack.extend(children[at].iter().map(|&kid| (kid, depth + 1, false)));
     }
+    let ring = |at: usize, depth: usize| match (deepest, depth) {
+        (0, _) => 0.62,
+        (_, 0) => 0.45,
+        _ if children[at].is_empty() => 1.0,
+        (deepest, depth) => 0.45 + 0.55 * depth as f32 / deepest as f32,
+    };
     // Each arm as wide as the square root of what is under it, so one
     // big project can't squeeze the rest to nothing.
     let root_weights: Vec<f32> = (roots.iter())
@@ -4667,28 +5008,31 @@ fn radial(
         // outer, as a cluster dendrogram puts its leaves (d3.cluster), so
         // the stars fill the disc rather than huddle where the deepest
         // line leaves them; the agents between by their generation.
-        let radius = match (deepest, depth) {
-            (0, _) => 0.62,
-            (_, 0) => 0.45,
-            _ if children[at].is_empty() => 1.0,
-            (deepest, depth) => 0.45 + 0.55 * depth as f32 / deepest as f32,
-        };
+        let radius = ring(at, depth);
         let angle = from + span / 2.0;
         places[at] = Some(((radius * angle.cos(), radius * angle.sin()), angle));
         order.push((at, depth));
+        // The arm's span goes to the leaves here: a child with none here
+        // takes no place.
         let kids = &children[at];
-        let total: f32 = kids.iter().map(|&kid| weights[kid] as f32).sum();
+        let total: f32 = kids.iter().map(|&kid| placed[kid] as f32).sum();
         let mut start = from;
         let first = arcs.len();
-        for &kid in kids {
-            let part = span * weights[kid] as f32 / total;
+        for &kid in kids.iter().filter(|&&kid| placed[kid] > 0) {
+            let part = span * placed[kid] as f32 / total;
             arcs.push((kid, start, part, depth + 1));
             start += part;
         }
         arcs[first..].reverse();
     }
+    // The rings as every node would draw them, placed or not, so the rings
+    // stay where they are as nodes leave.
     let far = (places.iter().flatten())
         .map(|((x, y), _)| x.hypot(*y))
+        .chain((depths.iter().enumerate()).filter_map(|(at, depth)| {
+            let depth = (*depth)?;
+            places[at].is_none().then(|| ring(at, depth))
+        }))
         .fold(0.0f32, f32::max);
     if far > 0.0 {
         let grow = 0.9 / far;
@@ -4851,6 +5195,15 @@ impl Shade {
     }
 }
 
+/// How big a star is drawn: a dot at rest, a blob of four dots working
+/// or lit, sixteen once its turn has run an hour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Size {
+    Dot,
+    Blob,
+    Long,
+}
+
 /// A braille canvas: each cell two dots wide and four high, so its dots
 /// are square in a cell twice as high as wide.
 struct Sky {
@@ -4930,6 +5283,20 @@ impl Sky {
         self.plot(x, y, ink);
     }
 
+    /// A dot `sunk` dots further from the middle than a point, along the
+    /// line out through it: a setting star.
+    fn sink(&mut self, at: (f32, f32), sunk: f32, ink: Ink) {
+        let (x, y) = self.spot(at);
+        let (cx, cy) = self.spot((0.0, 0.0));
+        let (dx, dy) = (x - cx, y - cy);
+        let far = dx.hypot(dy);
+        let (ux, uy) = match far > 1e-3 {
+            true => (dx / far, dy / far),
+            false => (0.0, 1.0),
+        };
+        self.plot(x + ux * sunk, y + uy * sunk, ink);
+    }
+
     fn blob(&mut self, at: (f32, f32), ink: Ink) {
         let (x, y) = self.spot(at);
         for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
@@ -4937,32 +5304,59 @@ impl Sky {
         }
     }
 
-    /// An agent: a blob, or at rest a dot; names keep off either.
-    fn star(&mut self, at: (f32, f32), ink: Ink, big: bool) {
-        match big {
-            true => self.blob(at, ink),
-            false => self.dot(at, ink),
+    /// An agent: a blob, the big square, or at rest a dot; names keep
+    /// off each.
+    fn star(&mut self, at: (f32, f32), ink: Ink, size: Size) {
+        match size {
+            Size::Dot => self.dot(at, ink),
+            Size::Blob => self.blob(at, ink),
+            Size::Long => self.square(at, ink),
         }
-        let (row, cols) = self.covers(at);
+        let (row, cols) = self.covers(at, size);
         for col in cols.filter(|_| row < self.rows) {
             self.stars[row * self.cols + col] = true;
         }
     }
 
+    /// The big star: both cells either side of the cell edge nearest a
+    /// point, every dot of each, so it is two whole cells, `⣿⣿`, on the
+    /// point's row: four dots by four, square as dots are.
+    fn square(&mut self, at: (f32, f32), ink: Ink) {
+        if !self.holds(at) {
+            return;
+        }
+        let (row, cols) = self.covers(at, Size::Long);
+        for col in cols {
+            for (dx, dy) in (0..2).flat_map(|dx| (0..4).map(move |dy| (dx, dy))) {
+                self.plot((col * 2 + dx) as f32, (row * 4 + dy) as f32, ink);
+            }
+        }
+    }
+
     /// The rows a star at a point paints: a blob's dots, half a dot above
-    /// and below it, may fall in the rows either side of its own.
-    fn painted(&self, at: (f32, f32), big: bool) -> std::ops::RangeInclusive<usize> {
+    /// and below it, may fall in the rows either side of its own; the big
+    /// one takes its row alone.
+    fn painted(&self, at: (f32, f32), size: Size) -> std::ops::RangeInclusive<usize> {
         let (_, y) = self.spot(at);
-        let reach = if big { 0.5 } else { 0.0 };
+        let reach = if size == Size::Blob { 0.5 } else { 0.0 };
         let row = |y: f32| y.max(0.0) as usize / 4;
         row(y - reach)..=row(y + reach)
     }
 
     /// The row and columns a star at a point covers.
-    fn covers(&self, at: (f32, f32)) -> (usize, std::ops::RangeInclusive<usize>) {
+    fn covers(&self, at: (f32, f32), size: Size) -> (usize, std::ops::RangeInclusive<usize>) {
         let (x, y) = self.spot(at);
+        let row = (y / 4.0) as usize;
+        if size == Size::Long {
+            // The two cells either side of the nearest cell edge, kept on
+            // the canvas.
+            let left = ((x.max(0.0) / 2.0).round() as usize)
+                .saturating_sub(1)
+                .min(self.cols.saturating_sub(2));
+            return (row, left..=(left + 1).min(self.cols.saturating_sub(1)));
+        }
         let col = |x: f32| ((x.max(0.0) / 2.0) as usize).min(self.cols.saturating_sub(1));
-        ((y / 4.0) as usize, col(x - 0.5)..=col(x + 0.5))
+        (row, col(x - 0.5)..=col(x + 0.5))
     }
 
     fn twinkle(&mut self, at: (f32, f32), work: Work, ink: Ink) {
@@ -5053,6 +5447,7 @@ impl Sky {
     fn label(
         &mut self,
         at: (f32, f32),
+        size: Size,
         mark: Option<(&str, Style)>,
         words: &str,
         style: Style,
@@ -5070,7 +5465,7 @@ impl Sky {
         }
         // A blank cell between the words and their star, whichever cells
         // the star covers.
-        let (_, own) = self.covers(at);
+        let (_, own) = self.covers(at, size);
         let right = (own.end() + 2 + width <= self.cols).then_some(own.end() + 2);
         let left = own.start().checked_sub(width + 1);
         let sides = match at.0 >= 0.0 {
@@ -5219,7 +5614,8 @@ impl Sky {
     }
 }
 
-/// How often `sonny sky` draws: smooth enough for a spark's flight.
+/// How often `sonny sky` draws: smooth enough for a spark's flight. A
+/// frame that shows what the screen shows already is not written.
 const FRAME: Duration = Duration::from_millis(60);
 /// How often the sky looks for what it read while it opens.
 const OPENING: Duration = Duration::from_millis(4);
@@ -5264,62 +5660,58 @@ pub fn watch(
         cursor::Hide,
         event::EnableMouseCapture
     );
-    let backend = crate::frames::Backend::new(std::io::stdout());
-    let drawn = ratatui::Terminal::new(backend)
-        .map_err(|e| e.to_string())
-        .and_then(|mut terminal| {
-            let mut down_since: Option<Instant> = None;
-            loop {
-                view.drain();
-                // Gone: tried again a little later, the sky drawn anew.
-                match (view.down(), down_since) {
-                    (false, _) => down_since = None,
-                    (true, None) => down_since = Some(Instant::now()),
-                    (true, Some(at)) if at.elapsed() >= RETRY => {
-                        view.resume();
-                        down_since = None;
-                    }
-                    (true, Some(_)) => {}
+    let mut backend = crate::frames::Backend::screen();
+    let drawn = (|| -> Result<(), String> {
+        let mut down_since: Option<Instant> = None;
+        let mut shown = Shown::default();
+        loop {
+            view.drain();
+            // Gone: tried again a little later, the sky drawn anew.
+            match (view.down(), down_since) {
+                (false, _) => down_since = None,
+                (true, None) => down_since = Some(Instant::now()),
+                (true, Some(at)) if at.elapsed() >= RETRY => {
+                    view.resume();
+                    down_since = None;
                 }
-                terminal
-                    .draw(|frame| {
-                        frame.render_widget(&mut view, frame.area());
-                        crate::look::Look::now().finish(frame.buffer_mut());
-                    })
-                    .map_err(|e| e.to_string())?;
-                // Opening, the reads are taken as they land, not a frame
-                // late each: the sky shows the moment they are all in.
-                let wait = if view.opening() { OPENING } else { FRAME };
-                if !event::poll(wait).map_err(|e| e.to_string())? {
-                    continue;
-                }
-                match event::read().map_err(|e| e.to_string())? {
-                    // The terminal answering: its colors, or its light and
-                    // dark, drawn with on the next frame.
-                    event::Event::Reply(reply) => crate::term::heard(&reply),
-                    event::Event::Key(key) if key.kind != event::KeyEventKind::Release => {
-                        // Ctrl+C leaves at once, never taken for `c`; Esc
-                        // lets go of the pick and the center before it
-                        // leaves. Other keys with Ctrl are the terminal's.
-                        let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
-                        if (ctrl && quits(&key)) || (!ctrl && !view.press(key.code) && quits(&key))
-                        {
-                            return Ok(());
-                        }
-                    }
-                    // A star or a name centred on: the card is drawn a
-                    // column in and two rows down, under the title.
-                    event::Event::Mouse(mouse)
-                        if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left)
-                            && mouse.column > 0
-                            && mouse.row > 1 =>
-                    {
-                        view.click(usize::from(mouse.row - 2), usize::from(mouse.column - 1));
-                    }
-                    _ => {}
-                }
+                (true, Some(_)) => {}
             }
-        });
+            // Written whole in one synchronized update, as every
+            // window's frame is ([`crate::frames`]).
+            crate::frames::frame(|| shown.draw(&mut backend, &mut view).map(drop))
+                .map_err(|e| e.to_string())?;
+            // Opening, the reads are taken as they land, not a frame
+            // late each: the sky shows the moment they are all in.
+            let wait = if view.opening() { OPENING } else { FRAME };
+            if !event::poll(wait).map_err(|e| e.to_string())? {
+                continue;
+            }
+            match event::read().map_err(|e| e.to_string())? {
+                // The terminal answering: its colors, or its light and
+                // dark, drawn with on the next frame.
+                event::Event::Reply(reply) => crate::term::heard(&reply),
+                event::Event::Key(key) if key.kind != event::KeyEventKind::Release => {
+                    // Ctrl+C leaves at once, never taken for `c`; Esc
+                    // lets go of the pick and the center before it
+                    // leaves. Other keys with Ctrl are the terminal's.
+                    let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
+                    if (ctrl && quits(&key)) || (!ctrl && !view.press(key.code) && quits(&key)) {
+                        return Ok(());
+                    }
+                }
+                // A star or a name centred on: the card is drawn a
+                // column in and two rows down, under the title.
+                event::Event::Mouse(mouse)
+                    if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left)
+                        && mouse.column > 0
+                        && mouse.row > 1 =>
+                {
+                    view.click(usize::from(mouse.row - 2), usize::from(mouse.column - 1));
+                }
+                _ => {}
+            }
+        }
+    })();
     crate::term::follow(false);
     let _ = execute!(
         std::io::stdout(),
@@ -5330,6 +5722,48 @@ pub fn watch(
     crate::term::restore();
     let _ = terminal::disable_raw_mode();
     drawn
+}
+
+/// What `sonny sky` shows: the frame on the screen, and the next one drawn
+/// beside it. The sky is drawn every frame, as its stars move, breathe and
+/// fade by the clock; only the cells that differ from the screen's are
+/// written, and a frame that changes none writes nothing at all, so a sky
+/// left open where nothing moves gives its terminal no work.
+#[derive(Default)]
+struct Shown {
+    screen: ratatui::buffer::Buffer,
+    next: ratatui::buffer::Buffer,
+}
+
+impl Shown {
+    /// `view` drawn, and the cells that changed written to `backend`:
+    /// whether any did.
+    fn draw<B: ratatui::backend::Backend>(
+        &mut self,
+        backend: &mut B,
+        view: &mut View,
+    ) -> Result<bool, B::Error> {
+        use ratatui::widgets::Widget;
+        let size = backend.size()?;
+        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+        // A window resized is cleared, and its frame written whole.
+        if self.screen.area != area {
+            backend.clear_region(ratatui::backend::ClearType::All)?;
+            self.screen = ratatui::buffer::Buffer::empty(area);
+        }
+        self.next.resize(area);
+        self.next.reset();
+        view.render(area, &mut self.next);
+        crate::look::Look::now().finish(&mut self.next);
+        let mut changed = self.screen.diff_iter(&self.next).peekable();
+        if changed.peek().is_none() {
+            return Ok(false);
+        }
+        backend.draw(changed)?;
+        ratatui::backend::Backend::flush(backend)?;
+        std::mem::swap(&mut self.screen, &mut self.next);
+        Ok(true)
+    }
 }
 
 /// Esc and Ctrl+C leave `sonny sky`, Esc once nothing is picked or
@@ -5406,12 +5840,10 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
     {
         return;
     }
-    // What was read before, so only the agents that ran since are read,
-    // and only the past since.
+    // Who told whom before, so only the past since is read.
     let identity = client.identity().map(str::to_owned);
-    let kept = crate::kept_seen(&store, identity.as_deref());
     let talked = Talked::kept(&store, identity.as_deref());
-    if send.send(Feed::Kept(identity, kept)).is_err() {
+    if send.send(Feed::Daemon(identity)).is_err() {
         return;
     }
     // Agents' questions are read beside the follow, as the view asks: it
@@ -5639,29 +6071,54 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
     }
 }
 
-/// Read each agent's history the view asks for, one at a time and in
-/// the order asked, on a connection of the reads' own: the daemon's
-/// readers stay with the agents at work, and the follow's past, which
-/// fills its connection while it is read, holds up no answer (an answer
-/// with no room closes a connection). One read before goes on from where
-/// it ended. A connection that cannot be made reads nothing: each agent
-/// is told unread.
+/// Read the questions of each agent the view asks for, in the order
+/// asked, on a connection of the reads' own: the daemon's readers stay
+/// with the agents at work, and the follow's past, which fills its
+/// connection while it is read, holds up no answer (an answer with no room
+/// closes a connection). The agents asked for while one read ran are read
+/// together after it ([`crate::needs::scan_all`]), as every agent is when
+/// the sky opens. A connection that cannot be made reads nothing: each
+/// agent is told unread.
 async fn scan_all(socket: PathBuf, mut asked: Asked, told: Feeder) {
     // Its events, unread, kept for as long as the connection is.
     let connected = Client::connect(&socket).await.ok();
-    while let Some((bot, turn, was)) = asked.recv().await {
-        let Some((client, _)) = &connected else {
-            if told.send(Feed::Asked(bot, None)).is_err() {
+    while let Some(first) = asked.recv().await {
+        let mut batch = vec![first];
+        while let Ok(next) = asked.try_recv() {
+            batch.push(next);
+        }
+        let mut read: HashMap<String, Option<crate::needs::Read>> = match &connected {
+            None => HashMap::new(),
+            Some((client, _)) if batch.len() == 1 => {
+                let bot = &batch[0].0;
+                let read = crate::needs::scan(client, bot).await;
+                HashMap::from([(bot.clone(), read)])
+            }
+            Some((client, _)) => {
+                let names: HashSet<&str> = batch.iter().map(|(bot, ..)| bot.as_str()).collect();
+                match crate::needs::scan_all(client, "*", |bot| names.contains(bot)).await {
+                    // Those with none open ask nothing.
+                    Some(read) => (batch.iter())
+                        .map(|(bot, ..)| {
+                            let none = Some(crate::needs::Read {
+                                in_line: Some(Vec::new()),
+                                ..Default::default()
+                            });
+                            (bot.clone(), read.get(bot).cloned().unwrap_or(none))
+                        })
+                        .collect(),
+                    None => HashMap::new(),
+                }
+            }
+        };
+        for (bot, turn, ran) in batch {
+            let seen = read.remove(&bot).flatten();
+            if told
+                .send(Feed::Asked(bot, turn, seen.map(Box::new), ran))
+                .is_err()
+            {
                 return;
             }
-            continue;
-        };
-        let seen = match &was {
-            Some(was) => crate::needs::scan_since(client, &bot, turn, was).await,
-            None => crate::needs::scan(client, &bot, turn).await,
-        };
-        if told.send(Feed::Asked(bot, seen.map(Box::new))).is_err() {
-            return;
         }
     }
 }
@@ -5826,17 +6283,6 @@ async fn taped(client: &Client, event: Value, bytes: usize, send: &Feeder) -> On
 /// One that falls behind reads on from the last event it put on the tape,
 /// on a new connection.
 async fn tape(socket: PathBuf, from: i64, send: Feeder) {
-    match prior(&socket, from).await {
-        Ok(prior) => {
-            if send.send(Feed::Prior(prior)).is_err() {
-                return;
-            }
-        }
-        Err(error) => {
-            let _ = send.send(Feed::Down(error));
-            return;
-        }
-    }
     let mut cursor: Option<i64> = None;
     let mut resumed = None;
     loop {
@@ -5847,6 +6293,19 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
                 return;
             }
         };
+        if cursor.is_none() {
+            match prior(&client, from).await {
+                Ok(prior) => {
+                    if send.send(Feed::Prior(prior)).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = send.send(Feed::Down(error));
+                    return;
+                }
+            }
+        }
         if cursor.is_none() && !roll(&client, &send).await {
             return;
         }
@@ -5913,28 +6372,46 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
     }
 }
 
-/// Who told whom before `from` (Unix ms), from the turns kept, as live
-/// reads them: on a connection of its own, closed once read, so nothing
-/// it brings mixes into the tape's.
-async fn prior(socket: &std::path::Path, from: i64) -> Result<Prior, String> {
-    let (client, mut events) = Client::connect(socket).await.map_err(|e| e.to_string())?;
-    client
-        .request(
-            "follow",
-            json!({"bot": "*", "after": 0, "kinds": ["accepted", "steered"]}),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+/// Walk the retained sends newest first. Once the web is full, no older
+/// message can add a pair or replace the latest send of one already seen.
+async fn prior(client: &Client, from: i64) -> Result<Prior, String> {
     let mut prior = Prior::default();
-    while let Some(event) = events.recv().await {
-        match event["event"].as_str() {
-            Some("follow_live") => return Ok(prior),
-            Some("lagged" | "follow_lagged") => return Err("fell behind the daemon".into()),
-            _ if event["written_ms"].as_i64().is_some_and(|at| at < from) => prior.keep(&event),
-            _ => {}
+    let mut before = None::<i64>;
+    loop {
+        let mut page = client
+            .request(
+                "message_pairs",
+                json!({"before_ms": from, "before": before, "limit": PRIOR}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(Value::Array(events)) = page.get_mut("events") else {
+            return Err("missing message pairs".into());
+        };
+        for event in events.drain(..) {
+            let (Some(to), Some(by), Some(at)) = (
+                event["bot"].as_str(),
+                event["data"]["from"]["bot"].as_str(),
+                event["cursor"].as_u64(),
+            ) else {
+                return Err("invalid message pair".into());
+            };
+            if let std::collections::hash_map::Entry::Vacant(pair) =
+                prior.pairs.entry((to.into(), by.into()))
+            {
+                pair.insert(at);
+                prior.told.insert(at, event);
+                prior.next = prior.next.max(at + 1);
+                if prior.pairs.len() == PRIOR {
+                    return Ok(prior);
+                }
+            }
+        }
+        before = page["next_before"].as_i64();
+        if before.is_none() {
+            return Ok(prior);
         }
     }
-    Err("the daemon closed the connection".into())
 }
 
 /// Every agent the daemon keeps, page after page, as one roll; false when
@@ -6005,6 +6482,15 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_sky_says_a_state_as_every_surface_does() {
+        for state in [State::NeedsYou, State::Working, State::Failed] {
+            let (mark, _, word) = state.mark();
+            let said = crate::status::State::of(word);
+            assert_eq!((mark, said.group), (said.mark, state.group()));
+        }
+    }
 
     /// The layout as it was drawn before it took one pass: each child's
     /// weight walked again for every node above it.
@@ -6143,7 +6629,7 @@ mod tests {
         for (name, shape) in shapes {
             let (roots, children) = forest(400, shape);
             assert_eq!(
-                radial(&roots, &children, 400),
+                radial(&roots, &children, 400, &[true; 400]),
                 radial_by_walks(&roots, &children, 400),
                 "{name}"
             );
@@ -6155,7 +6641,7 @@ mod tests {
         // Walking each node's weight again for every node above it was
         // quadratic here, and its recursion as deep as the line.
         let (roots, children) = forest(200_000, |at| at.checked_sub(1));
-        let (places, order) = radial(&roots, &children, 200_000);
+        let (places, order) = radial(&roots, &children, 200_000, &vec![true; 200_000]);
         assert_eq!(order.len(), 200_000);
         assert!(places.iter().all(Option::is_some));
         assert_eq!(order.last(), Some(&(199_999, 199_999)));
@@ -6372,6 +6858,54 @@ mod tests {
         assert!(key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!key(KeyCode::Char('c'), KeyModifiers::NONE));
+    }
+
+    #[tokio::test]
+    async fn sonny_sky_writes_a_frame_only_when_it_changed() {
+        use ratatui::backend::TestBackend;
+        let (mut view, send) = view();
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead"}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let mut screen = TestBackend::new(80, 30);
+        let mut shown = Shown::default();
+        // The first frame is written; the same sky again is not, however
+        // often it is drawn.
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
+        for _ in 0..3 {
+            view.drain();
+            assert_eq!(shown.draw(&mut screen, &mut view), Ok(false));
+        }
+        // What the terminal shows is the sky drawn whole.
+        let whole = |view: &mut View, width, height| {
+            use ratatui::widgets::Widget;
+            let area = ratatui::layout::Rect::new(0, 0, width, height);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            view.render(area, &mut buf);
+            crate::look::Look::now().finish(&mut buf);
+            buf
+        };
+        screen.assert_buffer(&whole(&mut view, 80, 30));
+        // A key that changes what shows and a window of another size are
+        // each written once, and leave the terminal showing the sky as
+        // drawn whole; an event that lands is written too.
+        assert!(view.press(ratatui::crossterm::event::KeyCode::Char('z')));
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(false));
+        screen.assert_buffer(&whole(&mut view, 80, 30));
+        screen.resize(100, 24);
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(false));
+        screen.assert_buffer(&whole(&mut view, 100, 24));
+        assert!(view.press(ratatui::crossterm::event::KeyCode::Char('z')));
+        let event = json!({"cursor": 1, "event": "deleted", "bot": "shop.cart", "data": {}});
+        send.send(Feed::Live(event)).unwrap();
+        view.drain();
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
     }
 
     #[tokio::test]
@@ -6666,6 +7200,31 @@ mod tests {
         // Esc watches live again.
         assert!(view.press(KeyCode::Esc));
         assert!(!view.replaying());
+    }
+
+    #[tokio::test]
+    async fn reverse_pages_keep_the_latest_send_then_the_tape_can_advance() {
+        let send = |cursor, bot| {
+            json!({"cursor":cursor, "bot":bot, "event":"steered",
+            "data":{"from":{"bot":"lead"}, "message":cursor}})
+        };
+        let client = crate::tests::daemon_answering(move |q| match q["before"].as_i64() {
+            None => json!({"events":[send(6,"a")],"next_before":6}),
+            Some(6) => json!({"events":[],"next_before":4}),
+            Some(4) => json!({"events":[send(3,"b"),send(2,"a")],"next_before":null}),
+            _ => unreachable!(),
+        })
+        .await;
+        let mut prior = prior(&client, 100).await.unwrap();
+        let messages = |p: &Prior| {
+            p.told
+                .values()
+                .map(|e| e["data"]["message"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(messages(&prior), [3, 6]);
+        prior.keep(&send(8, "b"));
+        assert_eq!(messages(&prior), [6, 8]);
     }
 
     #[tokio::test]
@@ -7280,15 +7839,158 @@ mod tests {
         );
     }
 
+    /// The dots drawn in the cells the last card says `name`'s star takes.
+    fn star_dots(view: &View, lines: &[Line], name: &str) -> u32 {
+        let at = Some(view.index[name]);
+        let rows: Vec<Vec<char>> = (lines.iter())
+            .map(|line| line.spans.iter().flat_map(|s| s.content.chars()).collect())
+            .collect();
+        let cells: HashSet<(usize, usize)> = (view.hits.iter())
+            .filter(|hit| hit.agent == at)
+            .flat_map(|hit| (hit.from..hit.to).map(move |col| (hit.row, col)))
+            .collect();
+        (cells.into_iter())
+            .filter_map(|(row, col)| rows.get(row)?.get(col).copied())
+            .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch))
+            .map(|ch| (ch as u32 - 0x2800).count_ones())
+            .sum()
+    }
+
+    /// Leads of their own, so no line runs through a star, each working a
+    /// turn started this many minutes ago.
+    fn working_for(minutes: &[(&str, i64)]) -> (View, Feeder) {
+        let (mut view, send) = view();
+        let bots = (minutes.iter())
+            .enumerate()
+            .map(|(n, (name, ago))| {
+                json!({"name": name, "running_turn": n + 1,
+                    "started_ms": wall_ms() - ago * 60_000})
+            })
+            .collect();
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        (view, send)
+    }
+
+    #[tokio::test]
+    async fn a_working_star_doubles_its_side_once_its_turn_has_run_an_hour() {
+        let (mut view, send) = working_for(&[("a.lead", 59), ("b.lead", 61), ("c.lead", 120)]);
+        // Waiting on the person, a long turn is no working star.
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "tool_started", "bot": "c.lead",
+            "turn": 3, "data": {"name": "ask"}}),
+        ))
+        .unwrap();
+        view.drain();
+        let now = Instant::now();
+        let lines = view.card_at(now, 80, 30);
+        assert_eq!(star_dots(&view, &lines, "a.lead"), 4);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 16);
+        assert!(star_dots(&view, &lines, "c.lead") <= 4);
+        // The clock moves it, with no event: two minutes on, both are big.
+        let lines = view.card_at(now + Duration::from_secs(120), 80, 30);
+        assert_eq!(star_dots(&view, &lines, "a.lead"), 16);
+        // Its turn ends: a dot at rest again.
+        send.send(Feed::Live(
+            json!({"cursor": 2, "event": "turn_finished", "bot": "b.lead",
+            "turn": 2, "data": {"status": "completed"}}),
+        ))
+        .unwrap();
+        view.drain();
+        let lines = view.card_at(now, 80, 30);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 1);
+        // A new turn counts from when it was accepted.
+        send.send(Feed::Live(
+            json!({"cursor": 3, "event": "accepted", "bot": "b.lead",
+            "turn": 4, "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        // Its spark landed long before.
+        view.sparks.clear();
+        let lines = view.card_at(now + Duration::from_secs(59 * 60), 80, 30);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 4);
+        let lines = view.card_at(now + Duration::from_secs(61 * 60), 80, 30);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 16);
+    }
+
+    #[tokio::test]
+    async fn a_big_star_is_two_whole_cells_no_name_covers_and_a_click_on_either_centres() {
+        // A crowd of long turns under one lead, so names jostle for room.
+        let (mut view, send) = view();
+        let mut bots = vec![json!({"name": "shop.lead"})];
+        for n in 0..40 {
+            bots.push(
+                json!({"name": format!("shop.t{n}"), "created_by": "shop.lead",
+                "running_turn": 1, "started_ms": wall_ms() - 2 * 3_600_000}),
+            );
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let lines = view.card(80, 30);
+        let rows: Vec<Vec<char>> = (lines.iter())
+            .map(|line| line.spans.iter().flat_map(|s| s.content.chars()).collect())
+            .collect();
+        let mut seen = 0;
+        for n in 0..40 {
+            let at = Some(view.index[format!("shop.t{n}").as_str()]);
+            // Its star's cells: the first of its hits, the star's own.
+            let Some(hit) = view.hits.iter().find(|hit| hit.agent == at) else {
+                continue;
+            };
+            let (row, from, to) = (hit.row, hit.from, hit.to);
+            assert_eq!(to - from, 2);
+            // Every dot of both, so nothing else, a name least of all, is
+            // over them.
+            assert_eq!(rows[row][from..to], ['⣿', '⣿'], "{}", text(&lines));
+            for col in from..to {
+                view.pick = Some("shop.lead".into());
+                assert!(view.click(row, col));
+                assert_eq!(view.centre.as_deref(), Some(format!("shop.t{n}").as_str()));
+                view.centre = None;
+            }
+            seen += 1;
+        }
+        assert!(seen >= 10, "{seen} of 40 drawn");
+    }
+
+    #[tokio::test]
+    async fn a_replay_times_a_long_turn_by_the_tape() {
+        let (mut view, send) = view();
+        let from = wall_ms() - 3 * 3_600_000;
+        view.replay = Some(Replay::new(from, &view.socket));
+        send.send(Feed::Roll(vec![json!({"name": "shop.lead"})]))
+            .unwrap();
+        send.send(Feed::Tape(
+            json!({"cursor": 1, "event": "accepted", "bot": "shop.lead",
+            "turn": 1, "written_ms": from + 1_000, "data": {}}),
+        ))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let now = Instant::now();
+        let long = |view: &View| view.agents[view.index["shop.lead"]].long(view.clock(now));
+        view.seek((from + 1_000 + 59 * 60_000) as f64, now);
+        assert!(view.agents[view.index["shop.lead"]].running.is_some());
+        assert!(!long(&view));
+        view.seek((from + 1_000 + 61 * 60_000) as f64, now);
+        assert!(long(&view));
+        // Back before the hour, small again.
+        view.seek((from + 1_000 + 30 * 60_000) as f64, now);
+        assert!(!long(&view));
+    }
+
     #[test]
     fn a_big_star_across_a_row_s_edge_is_clicked_in_both_rows_it_paints() {
         let mut sky = Sky::new(40, 5);
         let (_, down) = sky.scale();
         // Its centre a fifth of a dot above the middle row's bottom edge.
         let at = (0.0, 1.8 / down);
-        assert_eq!(sky.painted(at, true), 2..=3);
-        assert_eq!(sky.painted(at, false), 2..=2);
-        sky.star(at, Ink::Plain, true);
+        assert_eq!(sky.painted(at, Size::Blob), 2..=3);
+        assert_eq!(sky.painted(at, Size::Dot), 2..=2);
+        sky.star(at, Ink::Plain, Size::Blob);
         let inked = |row: usize| (0..40).any(|col| sky.dots[row * 40 + col] != 0);
         assert!(inked(2) && inked(3));
     }
@@ -7439,6 +8141,468 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The style of the cell `name`'s dot is drawn in on `lines`, a zen
+    /// card `cols` by `rows`, whose sky is the whole card.
+    fn dot_style(view: &View, lines: &[Line], name: &str, (cols, rows): (usize, usize)) -> Style {
+        let (x, y) = Sky::new(cols, rows).spot(view.agents[view.index[name]].at);
+        let (row, col) = (y as usize / 4, x as usize / 2);
+        let mut from = 0;
+        for span in &lines[row].spans {
+            let to = from + span.content.chars().count();
+            if (from..to).contains(&col) {
+                return span.style;
+            }
+            from = to;
+        }
+        panic!("{name} is drawn nowhere")
+    }
+
+    /// When a turn ended `minutes` ago, as the listing says it.
+    fn ended_ago(minutes: i64) -> Value {
+        json!({"turn": 1, "status": "completed", "finished_ms": wall_ms() - minutes * 60_000})
+    }
+
+    #[tokio::test]
+    async fn an_agent_at_rest_dims_with_how_long_since_it_last_did_anything() {
+        let rested = [("hour", 10), ("today", 5 * 60), ("long", 3 * 24 * 60)];
+        // Seated first, each has a star; after a crowd, each is folded.
+        for crowd in [0, 400] {
+            let (mut view, send) = view();
+            let mut bots = vec![json!({"name": "shop.lead"})];
+            for n in 0..crowd {
+                bots.push(json!({"name": format!("shop.t{n}"), "created_by": "shop.lead"}));
+            }
+            for (name, minutes) in rested {
+                bots.push(
+                    json!({"name": format!("shop.{name}"), "created_by": "shop.lead",
+                    "last": ended_ago(minutes)}),
+                );
+            }
+            bots.push(json!({"name": "shop.never", "created_by": "shop.lead"}));
+            send.send(Feed::Roll(bots)).unwrap();
+            send.send(Feed::Ready).unwrap();
+            while !view.feed.is_empty() {
+                view.drain();
+            }
+            view.zen = true;
+            let size = (80, 40);
+            let lines = view.card(size.0, size.1);
+            let shown = view.shown(Instant::now(), size.0 * size.1 / 24, &[]);
+            assert_eq!(shown[view.index["shop.hour"]], crowd == 0);
+            // This hour plain, today muted, longer or never faint, as a
+            // dot in a cloud is.
+            let (now, clock) = (Instant::now(), wall_ms());
+            let rest = |name: &str| view.agents[view.index[name]].rest(now, clock);
+            assert_eq!(rest("shop.hour"), Some(Ink::Plain));
+            assert_eq!(rest("shop.today"), Some(Ink::Muted));
+            assert_eq!(rest("shop.long"), Some(Ink::Faint));
+            assert_eq!(rest("shop.never"), Some(Ink::Faint));
+            assert_eq!(
+                dot_style(&view, &lines, "shop.hour", size),
+                Style::default()
+            );
+            for name in ["shop.today", "shop.long", "shop.never"] {
+                let style = dot_style(&view, &lines, name, size);
+                assert!(
+                    style.add_modifier.contains(Modifier::DIM),
+                    "{name}: {style:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lead_what_needs_you_and_what_failed_keep_their_look_however_long_ago() {
+        let (mut view, send) = view();
+        let long = 3 * 24 * 60;
+        let mut broke = ended_ago(long);
+        (broke["status"], broke["error"]) = (json!("failed"), json!("provider"));
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "last": ended_ago(long)}),
+            json!({"name": "shop.asks", "created_by": "shop.lead", "last": ended_ago(long)}),
+            json!({"name": "shop.broke", "created_by": "shop.lead", "last": broke}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "tool_started", "bot": "shop.asks",
+            "turn": 1, "data": {"name": "ask"}}),
+        ))
+        .unwrap();
+        view.drain();
+        view.zen = true;
+        let lines = view.card(80, 40);
+        let (now, clock) = (Instant::now(), wall_ms());
+        for name in ["shop.lead", "shop.asks", "shop.broke"] {
+            assert_eq!(
+                view.agents[view.index[name]].rest(now, clock),
+                None,
+                "{name}"
+            );
+            // Not dimmed: the asker still twinkles for its `ask`.
+            let style = dot_style(&view, &lines, name, (80, 40));
+            assert!(
+                !style.add_modifier.contains(Modifier::DIM),
+                "{name}: {style:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_s_end_or_a_making_brightens_an_agent_and_the_clock_dims_it() {
+        // Live, its turn's end, or its making, is this hour's.
+        let (mut view, send) = view();
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead", "running_turn": 2,
+                "last": ended_ago(3 * 24 * 60)}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "turn_finished", "bot": "shop.cart", "turn": 2,
+            "written_ms": wall_ms(), "data": {"status": "completed"}}),
+        ))
+        .unwrap();
+        send.send(Feed::Live(
+            json!({"cursor": 2, "event": "created", "bot": "shop.new", "written_ms": wall_ms(),
+            "data": {"bot_id": 3, "created_by": "shop.lead"}}),
+        ))
+        .unwrap();
+        view.drain();
+        let (now, clock) = (Instant::now() + Duration::from_secs(60), wall_ms());
+        for name in ["shop.cart", "shop.new"] {
+            assert_eq!(
+                view.agents[view.index[name]].rest(now, clock),
+                Some(Ink::Plain)
+            );
+        }
+        // With no event, the clock takes it to muted an hour on and to
+        // faint a day on: in a replay, the tape's clock, not now's, and
+        // what the listing says came after the tape's start is not known
+        // at its start.
+        let (mut view, send) = self::view();
+        let from = wall_ms() - 2 * DAY_MS;
+        view.replay = Some(Replay::new(from, &view.socket));
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead", "last": ended_ago(1)}),
+        ]))
+        .unwrap();
+        send.send(Feed::Tape(
+            json!({"cursor": 1, "event": "turn_finished", "bot": "shop.cart", "turn": 1,
+            "written_ms": from + 60_000, "data": {"status": "completed"}}),
+        ))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let mut at = |minutes: i64| {
+            let now = Instant::now() + Duration::from_secs(60);
+            view.seek((from + minutes * 60_000) as f64, now);
+            view.agents[view.index["shop.cart"]].rest(now, view.clock(now))
+        };
+        assert_eq!(at(0), Some(Ink::Faint));
+        assert_eq!(at(30), Some(Ink::Plain));
+        assert_eq!(at(2 * 60), Some(Ink::Muted));
+        assert_eq!(at(25 * 60), Some(Ink::Faint));
+        // A step back plays it again.
+        assert_eq!(at(30), Some(Ink::Plain));
+    }
+
+    /// How many braille dots a card draws.
+    fn dots(lines: &[Line]) -> u32 {
+        (lines.iter().flat_map(|line| &line.spans))
+            .flat_map(|span| span.content.chars())
+            .filter(|c| ('\u{2800}'..='\u{28ff}').contains(c))
+            .map(|c| (c as u32 - 0x2800).count_ones())
+            .sum()
+    }
+
+    /// A lead and its agents, `closed` of them done, drained in.
+    fn closing_sky(agents: &[(&str, bool)]) -> (View, Feeder) {
+        let (mut view, send) = view();
+        let mut bots = vec![json!({"name": "shop.lead", "bot_id": 1})];
+        for (n, &(name, closed)) in agents.iter().enumerate() {
+            bots.push(
+                json!({"name": name, "bot_id": n + 2, "created_by": "shop.lead",
+                "created_by_id": 1, "closed_ms": closed.then_some(1_000)}),
+            );
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        (view, send)
+    }
+
+    #[tokio::test]
+    async fn a_done_agent_has_no_star_and_no_name_and_the_footer_counts_it() {
+        let (mut view, send) = view();
+        let mut bots = vec![json!({"name": "shop.lead"})];
+        // Six in ten done, one of them failed as it ended.
+        for n in 0..2000 {
+            bots.push(
+                json!({"name": format!("shop.t{n}"), "created_by": "shop.lead",
+                "closed_ms": (n % 10 < 6).then_some(1_000),
+                "last": {"turn": 1, "status": if n == 0 { "failed" } else { "completed" }}}),
+            );
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        while !view.feed.is_empty() {
+            view.drain();
+        }
+        let sky = text(&view.card(150, 46));
+        let shown = view.shown(Instant::now(), usize::MAX, &[]);
+        assert_eq!(shown.iter().filter(|&&shown| shown).count(), 801);
+        assert!(!shown[view.index["shop.t0"]] && !shown[view.index["shop.t1"]]);
+        // Done wins over failed: no red mark, no failed count.
+        assert!(!sky.contains('✗'), "{sky}");
+        let footer = text(&[view.footer(200)]);
+        assert!(
+            footer.starts_with("  801 agents · ✓ 1,200 done"),
+            "{footer}"
+        );
+        assert!(!footer.contains("failed"), "{footer}");
+        // Few enough to name every one: no done one is named.
+        let (mut view, _send) = closing_sky(&[("shop.cart", true), ("shop.login", false)]);
+        let sky = text(&view.card(150, 46));
+        assert!(sky.contains("login") && !sky.contains("cart"), "{sky}");
+        assert!(text(&[view.footer(200)]).contains("2 agents · ✓ 1 done"));
+        // With none done, none is counted.
+        let (view, _send) = closing_sky(&[("shop.login", false)]);
+        assert!(!text(&[view.footer(200)]).contains("done"));
+    }
+
+    #[tokio::test]
+    async fn a_closing_star_sets_for_a_second_then_is_gone_and_a_new_turn_brings_it_back() {
+        let (mut view, send) = closing_sky(&[("shop.cart", false), ("shop.login", false)]);
+        view.card(150, 46);
+        let cart = view.index["shop.cart"];
+        let place = view.agents[cart].at;
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "closed", "bot": "shop.cart", "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        // Half a second on: one dot, sunk off its place toward the rim and
+        // weaker, no name, already counted out of the agents.
+        assert!(view.agents[cart].setting);
+        let start = view.settings[0].1;
+        let half = start + SET / 2;
+        let (sunk, ink) = view.set_at(cart, half).unwrap();
+        assert!(
+            sunk > 1.0 && ink.rank() < Ink::Plain.rank(),
+            "{sunk} {ink:?}"
+        );
+        assert!(!view.shown(half, usize::MAX, &[])[cart]);
+        assert!(!text(&view.card(150, 46)).contains("cart"));
+        assert_eq!(view.agents[cart].at, place);
+        // After the second it is gone, and the sky lays out again.
+        view.settings = vec![(cart, start - SET)];
+        view.drain();
+        assert!(!view.agents[cart].in_sky() && !view.laid);
+        assert!(text(&[view.footer(200)]).contains("2 agents · ✓ 1 done"));
+        assert!(view.set_at(cart, Instant::now()).is_none());
+        // A new turn of its own seats it again, named as before.
+        send.send(Feed::Live(
+            json!({"cursor": 2, "event": "accepted", "bot": "shop.cart", "turn": 2, "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        assert!(view.agents[cart].in_sky());
+        assert!(text(&view.card(150, 46)).contains("cart"));
+        assert!(!text(&[view.footer(200)]).contains("done"));
+        // Closed while its turn runs, its star sets as that turn ends.
+        send.send(Feed::Live(
+            json!({"cursor": 3, "event": "closed", "bot": "shop.cart", "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        assert!(!view.agents[cart].setting && view.agents[cart].in_sky());
+        send.send(Feed::Live(json!({"cursor": 4, "event": "turn_finished",
+            "bot": "shop.cart", "turn": 2, "data": {"status": "completed"}})))
+            .unwrap();
+        view.drain();
+        assert!(view.agents[cart].setting);
+        // Done on a fresh listing: gone at once, no setting.
+        let login = view.index["shop.login"];
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "bot_id": 1}),
+            json!({"name": "shop.cart", "bot_id": 2, "created_by": "shop.lead", "closed_ms": 2}),
+            json!({"name": "shop.login", "bot_id": 3, "created_by": "shop.lead", "closed_ms": 2}),
+        ]))
+        .unwrap();
+        view.drain();
+        assert!(!view.agents[login].in_sky() && !view.agents[login].setting);
+    }
+
+    #[tokio::test]
+    async fn agents_closing_move_no_arm_and_only_their_own_cloud_closes_up() {
+        let (mut view, send) = view();
+        let mut bots = Vec::new();
+        for (p, project) in ["shop", "notes", "docs"].iter().enumerate() {
+            bots.push(json!({"name": format!("{project}.lead"), "bot_id": p * 100 + 1}));
+            for n in 0..40 {
+                bots.push(
+                    json!({"name": format!("{project}.t{n}"), "bot_id": p * 100 + 2 + n,
+                    "created_by": format!("{project}.lead")}),
+                );
+            }
+        }
+        send.send(Feed::Roll(bots.clone())).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        view.lay(Instant::now());
+        let places = |view: &View| -> Vec<(String, (f32, f32))> {
+            (view.agents.iter())
+                .filter(|agent| agent.in_sky())
+                .map(|agent| (agent.name.clone(), agent.goal.unwrap()))
+                .collect()
+        };
+        let before = places(&view);
+        // Every notes agent but its lead done, on a fresh listing.
+        for bot in bots
+            .iter_mut()
+            .filter(|bot| bot["name"].as_str().unwrap().starts_with("notes.t"))
+        {
+            bot["closed_ms"] = json!(1_000);
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        view.drain();
+        view.lay(Instant::now());
+        let after = places(&view);
+        // The other projects and every lead stay where they were: no arm's
+        // edges moved. The notes arm keeps its width, dark but for its lead.
+        let kept: Vec<_> = (before.iter())
+            .filter(|(name, _)| !name.starts_with("notes.t"))
+            .cloned()
+            .collect();
+        assert_eq!(after, kept);
+        // Half the shop's cloud done: its open leaves spread over the arm
+        // the forty had, wider apart.
+        let names: Vec<String> = (0..40).map(|n| format!("shop.t{n}")).collect();
+        let shop = |closed: bool| -> Vec<(&str, bool)> {
+            (names.iter().enumerate())
+                .map(|(n, name)| (name.as_str(), closed && n % 2 == 0))
+                .collect()
+        };
+        let (mut open, _send) = closing_sky(&shop(true));
+        let (mut all, _send) = closing_sky(&shop(false));
+        open.lay(Instant::now());
+        all.lay(Instant::now());
+        let lead = |view: &View| view.agents[view.index["shop.lead"]].goal;
+        assert_eq!(lead(&open), lead(&all));
+        let angles = |view: &View| -> Vec<f32> {
+            let mut angles: Vec<f32> = (view.agents.iter())
+                .filter(|agent| agent.in_sky() && !agent.root)
+                .map(|agent| agent.angle)
+                .collect();
+            angles.sort_by(f32::total_cmp);
+            angles
+        };
+        let (open, all) = (angles(&open), angles(&all));
+        assert_eq!(open.len(), 20);
+        let span = |angles: &[f32]| angles[angles.len() - 1] - angles[0];
+        assert!(span(&open) > 0.9 * span(&all), "{open:?} {all:?}");
+    }
+
+    #[tokio::test]
+    async fn a_curve_to_a_done_agent_is_not_drawn_and_returns_with_it() {
+        let (mut view, send) = closing_sky(&[("shop.cart", false), ("shop.login", false)]);
+        let (cart, login) = (view.index["shop.cart"], view.index["shop.login"]);
+        view.talks.push_back((cart, login));
+        // Drawn while both are open.
+        let with = dots(&view.card(150, 46));
+        let talks = std::mem::take(&mut view.talks);
+        assert!(with > dots(&view.card(150, 46)));
+        view.talks = talks;
+        // Not while one is done, its pair still kept.
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "bot_id": 1}),
+            json!({"name": "shop.cart", "bot_id": 2, "created_by": "shop.lead", "closed_ms": 2}),
+            json!({"name": "shop.login", "bot_id": 3, "created_by": "shop.lead"}),
+        ]))
+        .unwrap();
+        view.drain();
+        let without = dots(&view.card(150, 46));
+        let talks = std::mem::take(&mut view.talks);
+        assert_eq!(without, dots(&view.card(150, 46)));
+        view.talks = talks;
+        assert_eq!(view.talks, [(cart, login)]);
+        // Back with a turn of its own, so is its curve.
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "accepted", "bot": "shop.cart", "turn": 2, "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        view.sparks.clear();
+        let back = dots(&view.card(150, 46));
+        let talks = std::mem::take(&mut view.talks);
+        assert!(back > dots(&view.card(150, 46)));
+        view.talks = talks;
+    }
+
+    #[tokio::test]
+    async fn an_open_helper_of_a_done_task_hangs_from_the_nearest_open_agent_above() {
+        let (mut view, send) = view();
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "bot_id": 1}),
+            json!({"name": "shop.task", "bot_id": 2, "created_by": "shop.lead",
+                "closed_ms": 1_000}),
+            json!({"name": "shop.helper", "bot_id": 3, "created_by": "shop.task"}),
+            json!({"name": "notes.lead", "bot_id": 4, "closed_ms": 1_000}),
+            json!({"name": "notes.helper", "bot_id": 5, "created_by": "notes.lead"}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let at = |name: &str| view.index[name];
+        assert_eq!(view.above(at("shop.helper")), Some(at("shop.lead")));
+        // With none open above it, it draws no line.
+        assert_eq!(view.above(at("notes.helper")), None);
+        let sky = text(&view.card(150, 46));
+        assert!(sky.contains("helper") && !sky.contains("task"), "{sky}");
+        // The list leaves the done ones out the same way.
+        let list = text(&view.list(Instant::now(), 50, 20).0);
+        assert!(list.contains("helper") && !list.contains("task"), "{list}");
+        assert!(!list.contains("notes lead"), "{list}");
+        // Asked for by name, a done agent is as a name that is not there.
+        view.centre_on(Some("shop.task".into()));
+        assert_eq!(view.centred(), None);
+    }
+
+    #[tokio::test]
+    async fn a_replay_seats_who_was_open_until_the_tape_closes_it_and_again_on_a_step_back() {
+        use ratatui::crossterm::event::KeyCode;
+        let (mut view, send) = view();
+        let from = wall_ms() - 3_600_000;
+        view.replay = Some(Replay::new(from, &view.socket));
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead", "closed_ms": from + 60_000}),
+            json!({"name": "shop.old", "created_by": "shop.lead", "closed_ms": from - 60_000}),
+        ]))
+        .unwrap();
+        send.send(Feed::Tape(
+            json!({"cursor": 1, "event": "closed", "bot": "shop.cart",
+            "written_ms": from + 60_000, "data": {"closed_ms": from + 60_000}}),
+        ))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let here = |view: &View, name: &str| view.agents[view.index[name]].in_sky();
+        // Open at the tape's start, it is in the sky; done before, never.
+        assert!(here(&view, "shop.cart") && !here(&view, "shop.old"));
+        // A step past its close: gone, with no setting.
+        assert!(view.press(KeyCode::Right));
+        assert!(!here(&view, "shop.cart"));
+        // A step back past it seats it again.
+        for _ in 0..2 {
+            view.press(KeyCode::Left);
+        }
+        assert!(here(&view, "shop.cart") && !here(&view, "shop.old"));
     }
 
     #[tokio::test]
@@ -7988,7 +9152,7 @@ mod tests {
         .unwrap();
         view.drain();
         assert!(asking(&view), "a copy's prompt answers nothing");
-        view.agents[lead].waits.asked("shop.lead", None);
+        view.agents[lead].waits.asked("shop.lead", Vec::new());
         send.send(Feed::Live(
             json!({"event": "tool_started", "bot": "shop.lead.side",
             "turn": 1, "data": {"name": crate::asks::TOOL, "call_id": "c2"}}),
@@ -8296,7 +9460,7 @@ mod tests {
                 | Feed::Held(_)
                 | Feed::Scans(_)
                 | Feed::Asked(..)
-                | Feed::Kept(..)
+                | Feed::Daemon(_)
                 | Feed::Down(_)
                 | Feed::Model(..)
                 | Feed::Tape(_)
@@ -8637,7 +9801,7 @@ mod tests {
         };
         let (mut first, send) = view();
         first.resolved = store.clone();
-        send.send(Feed::Kept(None, HashMap::new())).unwrap();
+        send.send(Feed::Daemon(None)).unwrap();
         send.send(roll(2)).unwrap();
         // One of the hour, one long before.
         send.send(told(7, "a", "b", 60_000)).unwrap();
@@ -8651,7 +9815,7 @@ mod tests {
         // The next sky takes them as reading the past again would have.
         let (mut next, send) = view();
         next.resolved = store.clone();
-        send.send(Feed::Kept(None, HashMap::new())).unwrap();
+        send.send(Feed::Daemon(None)).unwrap();
         send.send(roll(2)).unwrap();
         send.send(Feed::Talked(kept.clone())).unwrap();
         next.drain();
@@ -8684,7 +9848,7 @@ mod tests {
         send.send(Feed::Scans(scans)).unwrap();
         send.send(Feed::Roll(vec![
             json!({"name": "done", "closed_ms": 1, "last": {"turn": 5}}),
-            // Closing itself, its turn runs on to its end.
+            // Closing itself beside other calls, its turn runs on to its end.
             json!({"name": "busy", "closed_ms": 1, "running_turn": 6, "last": {"turn": 5}}),
             json!({"name": "open", "last": {"turn": 5}}),
         ]))
@@ -8796,17 +9960,7 @@ mod tests {
         let (mut view, send) = view();
         let (scans, mut asked) = scans();
         send.send(Feed::Scans(scans)).unwrap();
-        // `a` was read before, as of a turn it has ended one since; `b`
-        // never was, as on a store's first sky; nor `c`, which works.
-        let seen = crate::needs::Seen {
-            turn: Some(0),
-            ..Default::default()
-        };
-        send.send(Feed::Kept(
-            None,
-            HashMap::from([("a".to_owned(), (0, seen))]),
-        ))
-        .unwrap();
+        // `a` and `b` rest, `c` works.
         send.send(Feed::Roll(vec![
             json!({"name": "a", "last": {"turn": 1}}),
             json!({"name": "b", "last": {"turn": 1}}),
@@ -8820,9 +9974,8 @@ mod tests {
         view.drain();
         let waiting = text(&view.card(80, 30));
         assert_eq!(waiting.trim(), "Catching up with who is here…");
-        // What they hold is in and their questions are asked for, what was
-        // read before first: still one line, ready or not, until that is
-        // read again.
+        // What they hold is in and their questions are asked for, the one
+        // at work first: still one line, ready or not, until it is read.
         send.send(Feed::Held(Vec::new())).unwrap();
         send.send(Feed::Ready).unwrap();
         view.drain();
@@ -8830,20 +9983,15 @@ mod tests {
         while let Ok((name, ..)) = asked.try_recv() {
             sent.push(name);
         }
-        assert_eq!(sent, ["a", "c", "b"]);
+        assert_eq!(sent, ["c", "a", "b"]);
         assert_eq!(
             text(&view.card(80, 30)).trim(),
             "Catching up with who is here…"
         );
-        send.send(Feed::Asked("a".into(), None)).unwrap();
-        view.drain();
-        assert_eq!(
-            text(&view.card(80, 30)).trim(),
-            "Catching up with who is here…"
-        );
-        // The sky shows while what was never read of an idle agent is
-        // read, the footer counting it, until it is in.
-        send.send(Feed::Asked("c".into(), None)).unwrap();
+        // The sky shows while what is unread of an idle agent is read, the
+        // footer counting it, until it is in.
+        send.send(Feed::Asked("c".into(), None, None, true))
+            .unwrap();
         view.drain();
         let open = text(&view.card(80, 30));
         assert!(!open.contains("Catching up"), "{open}");
@@ -8858,12 +10006,16 @@ mod tests {
                 .map(|s| s.content.as_ref())
                 .collect()
         };
+        send.send(Feed::Asked("a".into(), Some(1), None, false))
+            .unwrap();
+        view.drain();
         assert!(
             footer(&view).contains("reading what 1 agent asks"),
             "{}",
             footer(&view)
         );
-        send.send(Feed::Asked("b".into(), None)).unwrap();
+        send.send(Feed::Asked("b".into(), Some(1), None, false))
+            .unwrap();
         view.drain();
         assert!(!footer(&view).contains("reading"), "{}", footer(&view));
         // A fresh follow opens whole again.
@@ -8875,29 +10027,84 @@ mod tests {
         );
     }
 
+    /// A read asked for before an answer came into the agent's line is
+    /// older than it: not shown, the agent is read again.
     #[tokio::test]
-    async fn an_agent_that_ran_no_turn_since_its_question_was_read_is_not_read_again() {
-        let dir = std::env::temp_dir().join(format!("sky-kept-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("state.sqlite");
+    async fn a_read_older_than_an_answer_in_line_is_read_again() {
         let (mut view, send) = view();
-        view.resolved = store.clone();
         let (scans, mut asked) = scans();
         send.send(Feed::Scans(scans)).unwrap();
-        let read = |turn| {
-            let seen = crate::needs::Seen {
-                turn: Some(turn),
-                ..Default::default()
-            };
-            (turn, seen)
+        send.send(Feed::Roll(vec![
+            json!({"name": "busy", "running_turn": 8, "last": {"turn": 7}}),
+        ]))
+        .unwrap();
+        send.send(Feed::Held(Vec::new())).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        assert_eq!(asked.try_recv().unwrap().0, "busy");
+        let mut ask =
+            crate::asks::call(&crate::asks::id(8, "q1"), &json!({"question": "Ship it?"})).unwrap();
+        ask.node = Some(8);
+        let read = crate::needs::Read {
+            seen: crate::needs::Seen { asks: vec![ask] },
+            in_line: Some(Vec::new()),
         };
-        let kept = HashMap::from([
+        // The person answers while that read is under way.
+        send.send(Feed::Live(
+            json!({"event": "queued", "bot": "busy", "message": 30,
+            "data": {"status": "queued", "relates_to": {"kind": "answer",
+                "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}}),
+        ))
+        .unwrap();
+        send.send(Feed::Asked(
+            "busy".into(),
+            None,
+            Some(Box::new(read.clone())),
+            true,
+        ))
+        .unwrap();
+        view.drain();
+        let at = view.agent("busy").unwrap();
+        assert!(!view.agents[at].waits.waits("busy"), "not shown");
+        assert_eq!(asked.try_recv().unwrap().0, "busy", "read again");
+        // The read after it, with the answer in line, is shown.
+        let answered = crate::needs::Read {
+            in_line: Some(
+                crate::asks::InLine::of(
+                    30,
+                    &json!({"kind": "answer", "target": {"node": 8, "call_id": "q1"},
+                        "body": {"words": "Now"}}),
+                )
+                .into_iter()
+                .collect(),
+            ),
+            ..read
+        };
+        send.send(Feed::Asked(
+            "busy".into(),
+            None,
+            Some(Box::new(answered)),
+            true,
+        ))
+        .unwrap();
+        view.drain();
+        assert!(!view.agents[at].waits.waits("busy"));
+        assert!(view.agents[at].waits.answering("busy"));
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_ran_no_turn_since_its_question_was_read_is_not_read_again() {
+        let (mut view, send) = view();
+        let (scans, mut asked) = scans();
+        send.send(Feed::Scans(scans)).unwrap();
+        send.send(Feed::Daemon(None)).unwrap();
+        // What an earlier follow of this sky read, as of the turn each ended.
+        let read = |turn| (turn, crate::needs::Seen::default());
+        view.kept = HashMap::from([
             ("idle".to_owned(), read(5)),
             ("ran".to_owned(), read(3)),
             ("busy".to_owned(), read(7)),
         ]);
-        send.send(Feed::Kept(None, kept)).unwrap();
         send.send(Feed::Roll(vec![
             json!({"name": "idle", "last": {"turn": 5}}),
             json!({"name": "ran", "last": {"turn": 4}}),
@@ -8916,37 +10123,120 @@ mod tests {
         sent.sort();
         assert_eq!(sent, ["busy", "new", "ran"]);
         assert!(view.opening());
-        send.send(Feed::Asked("ran".into(), Some(Box::new(read(4).1))))
+        send.send(Feed::Asked(
+            "ran".into(),
+            Some(4),
+            Some(Box::default()),
+            false,
+        ))
+        .unwrap();
+        send.send(Feed::Asked("new".into(), None, Some(Box::default()), false))
             .unwrap();
-        send.send(Feed::Asked("new".into(), Some(Box::default())))
-            .unwrap();
-        send.send(Feed::Asked("busy".into(), Some(Box::new(read(8).1))))
+        send.send(Feed::Asked("busy".into(), None, Some(Box::default()), true))
             .unwrap();
         view.drain();
         assert!(!view.opening());
         // Kept as of the turn each ended: not a running turn's read, nor
         // one with no turn.
-        let kept = crate::kept_seen(&store, None);
-        let turns: BTreeMap<&str, i64> = (kept.iter())
+        let turns: BTreeMap<&str, i64> = (view.kept.iter())
             .map(|(name, (turn, _))| (name.as_str(), *turn))
             .collect();
         assert_eq!(
             turns,
             BTreeMap::from([("busy", 7), ("idle", 5), ("ran", 4)])
         );
-        // Another build reads none of it.
-        assert!(crate::kept_seen(&store, Some("another daemon")).is_empty());
         // Followed again on another daemon's store, nothing read from the
         // one before is taken.
-        send.send(Feed::Kept(Some("another store".into()), HashMap::new()))
+        send.send(Feed::Daemon(Some("another store".into())))
             .unwrap();
         view.drain();
         assert!(view.kept.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn agents_are_read_one_at_a_time_going_on_from_the_last_read() {
+    async fn a_question_read_while_its_turn_ran_is_read_on_once_the_turn_ends() {
+        let (mut view, send) = view();
+        let (scans, mut asked) = scans();
+        send.send(Feed::Scans(scans)).unwrap();
+        send.send(Feed::Daemon(None)).unwrap();
+        // Both leads run as the sky opens, each with a question the person
+        // answers into that running turn.
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "running_turn": 4, "last": {"turn": 3}}),
+            json!({"name": "cafe.lead", "running_turn": 7, "last": {"turn": 6}}),
+        ]))
+        .unwrap();
+        send.send(Feed::Held(Vec::new())).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let mut sent = Vec::new();
+        while let Ok((name, turn, ran)) = asked.try_recv() {
+            sent.push((name, turn, ran));
+        }
+        sent.sort();
+        assert_eq!(
+            sent,
+            [
+                ("cafe.lead".into(), None, true),
+                ("shop.lead".into(), None, true)
+            ]
+        );
+        let ask = crate::asks::call(
+            &crate::asks::id(4, "q1"),
+            &json!({"question": "Ship it?", "options": [{"label": "Yes"}]}),
+        );
+        let read = |ask: &Option<crate::asks::Ask>| {
+            Some(Box::new(crate::needs::Read::from(crate::needs::Seen {
+                asks: Vec::from_iter(ask.clone()),
+            })))
+        };
+        let finished = |bot: &str, turn: i64| {
+            Feed::Live(json!({"event": "turn_finished", "bot": bot, "turn": turn,
+                "data": {"status": "completed"}}))
+        };
+        let state = |view: &View, name: &str| view.agents[view.index[name]].state();
+        // The shop lead's turn ends, the answer taken in, before its read,
+        // from before the answer, is in: that read is not its turn's.
+        send.send(finished("shop.lead", 4)).unwrap();
+        send.send(Feed::Asked("shop.lead".into(), None, read(&ask), true))
+            .unwrap();
+        view.drain();
+        assert!(view.kept.is_empty(), "{:?}", view.kept.keys());
+        assert_ne!(state(&view, "shop.lead"), Some(State::NeedsYou));
+        // It is read on from there, at rest, and the sky waits for it.
+        let (name, turn, ran) = asked.try_recv().unwrap();
+        assert_eq!((name.as_str(), turn, ran), ("shop.lead", Some(4), false));
+        assert!(view.opening());
+        send.send(Feed::Asked("shop.lead".into(), Some(4), read(&None), false))
+            .unwrap();
+        view.drain();
+        assert_ne!(state(&view, "shop.lead"), Some(State::NeedsYou));
+        assert_eq!(view.kept["shop.lead"].0, 4);
+        assert!(view.kept["shop.lead"].1.asks.is_empty());
+        // The cafe lead's read lands while its turn runs: shown, kept for
+        // none, and read on once the turn ends.
+        send.send(Feed::Asked("cafe.lead".into(), None, read(&ask), true))
+            .unwrap();
+        view.drain();
+        assert!(!view.opening());
+        assert_eq!(state(&view, "cafe.lead"), Some(State::NeedsYou));
+        assert!(asked.try_recv().is_err());
+        send.send(finished("cafe.lead", 7)).unwrap();
+        view.drain();
+        assert!(!view.kept.contains_key("cafe.lead"));
+        let (name, turn, ran) = asked.try_recv().unwrap();
+        assert_eq!((name.as_str(), turn, ran), ("cafe.lead", Some(7), false));
+        send.send(Feed::Asked("cafe.lead".into(), Some(7), read(&None), false))
+            .unwrap();
+        view.drain();
+        assert_ne!(state(&view, "cafe.lead"), Some(State::NeedsYou));
+        // What a follow again takes is each turn's read at rest.
+        assert_eq!(view.kept["cafe.lead"].0, 7);
+        assert!(view.kept.values().all(|(_, seen)| seen.asks.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn agents_asked_for_together_are_read_in_one_go() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let dir = std::env::temp_dir().join(format!("sky-scans-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8955,7 +10245,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let heard_ops = asked.clone();
-        // Since node 10, `b` only worked and the person answered `c`.
+        // `a` asked nothing, the person answered `b`, and `c` asks at node 3.
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
@@ -8971,33 +10261,26 @@ mod tests {
                     asked["bot"].as_str().unwrap_or(""),
                     asked["op"].as_str().unwrap_or(""),
                 );
-                heard_ops
-                    .lock()
-                    .unwrap()
-                    .push(format!("{op} {bot} {}", asked["min_node"]));
-                let result = match op {
-                    "history_nodes" if asked["min_node"].is_i64() => {
-                        json!({"nodes": [{"node": 12, "turn": 3}, {"node": 11, "turn": 3}]})
-                    }
-                    "history_nodes" => json!({"nodes": [{"node": 4, "turn": 1}]}),
-                    _ => {
-                        let first = match bot {
-                            "c" => json!({"type": "message", "role": "user",
-                                "content": [{"type": "input_text",
-                                    "text": "You asked (ask:1/a1): Ship it?\n\nYes"}]}),
-                            _ => json!({"type": "message", "role": "user",
-                                "content": [{"type": "input_text", "text": "go on"}]}),
-                        };
-                        let mut items = vec![json!({"node": 12, "item": {"type": "message",
-                            "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}})];
-                        match bot {
-                            "b" => items.push(json!({"node": 11, "item": first,
-                                "from": {"bot": "lead", "turn": 1}})),
-                            _ => items.push(json!({"node": 11, "item": first})),
-                        }
-                        json!({"items": items})
-                    }
+                heard_ops.lock().unwrap().push(format!("{op} {bot}"));
+                let opened = |id: i64, bot: &str, node: i64| {
+                    json!({"id": id, "bot": bot, "kind": "opened", "node": node,
+                        "call_id": "a1", "at": node, "by": {"from": {"bot": bot, "turn": 1}}})
                 };
+                let mut answer = crate::asks::answer_relation("a1", 11, "Yes");
+                answer["id"] = json!(3);
+                answer["bot"] = json!("b");
+                answer["node"] = json!(5);
+                let reply = |asked: &Value| match asked["op"].as_str().unwrap_or("") {
+                    "relations" => json!({"relations": [answer.clone(), opened(2, "c", 3),
+                        opened(1, "b", 5)], "next_before": null}),
+                    "history_items" => json!({"items": [{"node": 3, "item": {
+                        "type": "function_call", "name": crate::asks::TOOL, "call_id": "a1",
+                        "arguments": json!({"question": "Ship it?"}).to_string()}}]}),
+                    "history_nodes" => json!({"nodes": [], "next_from": null}),
+                    "messages" => json!({"messages": [], "next_after": null}),
+                    _ => json!({}),
+                };
+                let result = crate::needs::flags_of_relations(&asked, &reply);
                 let answer = json!({"id": asked["id"], "result": result});
                 if write
                     .write_all(format!("{answer}\n").as_bytes())
@@ -9010,42 +10293,32 @@ mod tests {
         });
         let (ask, scans) = scans();
         let (told, mut heard) = Feeder::new();
-        let was = crate::needs::Seen {
-            itself: true,
-            turn: Some(2),
-            through: Some(10),
-            ..Default::default()
-        };
-        ask.send(("a".to_owned(), None, None)).unwrap();
-        ask.send(("b".to_owned(), None, Some(was.clone()))).unwrap();
-        ask.send(("c".to_owned(), None, Some(was))).unwrap();
+        for bot in ["a", "b", "c"] {
+            ask.send((bot.to_owned(), Some(1), false)).unwrap();
+        }
         drop(ask);
         tokio::spawn(scan_all(socket.clone(), scans, told));
         let mut seen = HashMap::new();
         while let Some(feed) = heard.recv().await {
-            if let Feed::Asked(bot, Some(read)) = feed.0 {
+            if let Feed::Asked(bot, turn, Some(read), _) = feed.0 {
+                assert_eq!(turn, Some(1));
                 seen.insert(bot, *read);
             }
         }
-        // `b` goes on from node 10: its newest turn did not resolve it.
-        assert_eq!(seen["b"].turn, Some(3));
-        assert_eq!(seen["b"].through, Some(12));
-        assert!(!seen["b"].itself);
-        // `c`'s person answered a question: read whole again.
-        assert_eq!(seen["c"].through, Some(4));
+        assert!(seen["a"].asks.is_empty());
+        assert!(seen["b"].asks.is_empty());
+        let asks: Vec<_> = (seen["c"].asks.iter())
+            .map(|ask| (ask.id.as_str(), ask.question.as_str(), ask.node))
+            .collect();
+        assert_eq!(asks, [("ask:1/a1", "Ship it?", Some(3))]);
+        // What is flagged open once, then only the question still open.
         let ops = asked.lock().unwrap();
-        assert_eq!(
-            *ops,
-            [
-                "history_nodes a null",
-                "history_items a null",
-                "history_nodes b 11",
-                "history_items b null",
-                "history_nodes c 11",
-                "history_items c null",
-                "history_nodes c null",
-                "history_items c null",
-            ]
+        assert_eq!(ops[0], "flagged *");
+        assert_eq!(ops.iter().filter(|op| op.starts_with("flagged")).count(), 1);
+        assert!(
+            ops.iter()
+                .all(|op| !op.ends_with(" a") && !op.ends_with(" b")),
+            "{ops:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9174,7 +10447,7 @@ mod tests {
         assert_eq!(state(&view, "shop.cart"), Some(State::Working));
         assert_eq!(state(&view, "shop.lead"), Some(State::NeedsYou));
         let lead = view.index["shop.lead"];
-        view.agents[lead].waits.asked("shop.lead", None);
+        view.agents[lead].waits.asked("shop.lead", Vec::new());
         assert_eq!(state(&view, "shop.lead"), None);
     }
 
@@ -9187,21 +10460,28 @@ mod tests {
             json!({"name": "shop.login", "created_by": "shop.lead"}),
         ]))
         .unwrap();
-        let seen = |turn: i64| crate::needs::Seen {
-            ask: crate::asks::call(
+        let seen = || crate::needs::Seen {
+            asks: Vec::from_iter(crate::asks::call(
                 &crate::asks::id(2, "q1"),
                 &json!({"question": "q1", "options": [{"label": "a"}]}),
-            ),
-            itself: false,
-            turn: Some(turn),
-            through: None,
+            )),
         };
         // Its lead closed the cart past the turn that asked; the login
         // still asks, as does the cart once a later turn opens it again.
-        send.send(Feed::Asked("shop.cart".into(), Some(Box::new(seen(4)))))
-            .unwrap();
-        send.send(Feed::Asked("shop.login".into(), Some(Box::new(seen(4)))))
-            .unwrap();
+        send.send(Feed::Asked(
+            "shop.cart".into(),
+            Some(4),
+            Some(Box::new(seen().into())),
+            false,
+        ))
+        .unwrap();
+        send.send(Feed::Asked(
+            "shop.login".into(),
+            Some(4),
+            Some(Box::new(seen().into())),
+            false,
+        ))
+        .unwrap();
         view.drain();
         let state = |view: &View, name: &str| view.agents[view.index[name]].state();
         assert_ne!(state(&view, "shop.cart"), Some(State::NeedsYou));
@@ -9212,8 +10492,13 @@ mod tests {
             json!({"name": "shop.login", "created_by": "shop.lead"}),
         ]))
         .unwrap();
-        send.send(Feed::Asked("shop.cart".into(), Some(Box::new(seen(6)))))
-            .unwrap();
+        send.send(Feed::Asked(
+            "shop.cart".into(),
+            Some(6),
+            Some(Box::new(seen().into())),
+            false,
+        ))
+        .unwrap();
         view.drain();
         assert_eq!(state(&view, "shop.cart"), Some(State::NeedsYou));
         // Its lead closes the login at rest while the sky is open: the
@@ -9327,7 +10612,7 @@ mod tests {
         view.drain();
         assert_eq!(state(&view, "shop.login"), Some(State::NeedsYou));
         let login = view.index["shop.login"];
-        view.agents[login].waits.asked("shop.login", None);
+        view.agents[login].waits.asked("shop.login", Vec::new());
         assert_eq!(state(&view, "shop.login"), Some(State::Working));
     }
 
@@ -9590,13 +10875,37 @@ mod scale {
         unsafe { libc::malloc_trim(0) };
         std::fs::read_to_string("/proc/self/statm")
             .ok()
-            .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
+            .and_then(|s| {
+                let mut pages = s.split_whitespace().skip(1).map(str::parse::<usize>);
+                let resident = pages.next()?.ok()?;
+                let file = pages.next()?.ok()?;
+                // SKY_ANON: only the heap and stack, not the program's own pages.
+                Some(if std::env::var_os("SKY_ANON").is_some() {
+                    resident - file
+                } else {
+                    resident
+                })
+            })
             .map_or(0, |pages| pages * 4)
     }
 
     #[cfg(not(target_os = "linux"))]
     fn rss_kib() -> usize {
         0
+    }
+
+    /// Tenths of the tasks done, as `SKY_DONE` says: 6 is six in ten,
+    /// as a fleet that has run for weeks.
+    fn done_tenths() -> usize {
+        std::env::var("SKY_DONE")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Whether task `n` is done, closed before the sky opened.
+    fn done(n: usize) -> bool {
+        n % 10 < done_tenths()
     }
 
     fn fleet(count: usize) -> (Vec<Value>, usize) {
@@ -9612,7 +10921,8 @@ mod scale {
             bots.push(
                 json!({"name": format!("p{p}.task-{n}"), "created_by": format!("p{p}.lead"),
                 "created_by_id": p + 1, "bot_id": 100_000 + n, "model": "gpt-6.1-sol",
-                "running_turn": (n % 4 == 0).then_some(1)}),
+                "running_turn": (n % 4 == 0 && !done(n)).then_some(1),
+                "closed_ms": done(n).then_some(1_000)}),
             );
         }
         (bots, projects)
@@ -9621,7 +10931,11 @@ mod scale {
     /// One live event of a busy fleet: a lead tells a task, the task
     /// works (tool calls), its turn ends.
     fn busy(n: usize, count: usize, projects: usize) -> Value {
-        let task = (n * 7919) % (count - projects);
+        // Only open tasks are told and work: the done stay done.
+        let tasks = count - projects;
+        let open = 10 - done_tenths();
+        let k = (n * 7919) % (tasks * open / 10).max(1);
+        let task = ((k / open) * 10 + done_tenths() + k % open).min(tasks - 1);
         let p = task % projects;
         let bot = format!("p{p}.task-{task}");
         let turn = 2 + (n / count) as i64;

@@ -27,9 +27,9 @@ brew install lydakis/agent/sonny
 
 Builds Sonny from source and installs the matching `agent` daemon and `ripgrep`. (If Homebrew flags the tap as untrusted, run `brew trust lydakis/agent` first.) Running `sonny setup` installs Sonny's pinned `agent-browser` and `agent-desktop` binaries automatically.
 
-### Static installer (Linux x86_64 / aarch64)
+### Release installer (Linux and macOS, x86_64 / aarch64)
 
-Downloads the latest static release, verifies its SHA-256 checksum (and GitHub build attestation if `gh` is signed in), links `sonny` into `~/.local/bin`, and installs missing `bubblewrap` and `ripgrep` packages:
+Downloads the latest release build, verifies its SHA-256 checksum (and GitHub build attestation if `gh` is signed in), links `sonny` into `~/.local/bin`, and on Linux installs missing `bubblewrap` and `ripgrep` packages. This install updates itself (see below):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/lydakis/agent/main/install.sh | sh
@@ -44,6 +44,8 @@ sonny upgrade
 ```
 
 Updates Homebrew, static, or nightly installs, seamlessly swaps the running daemon (running turns park and continue), updates companions, and reopens open Sonny windows in place with your unsent draft intact. See [upgrading](../docs/SONNY.md#upgrading).
+
+A release installer install also updates itself, as Claude Code does: a new release is downloaded in the background and the next window you open runs it (the footer says `0.12.3 ready · next window opens on it` meanwhile). A Homebrew install says `0.12.3 is out · sonny upgrade` instead. `[sonny] auto_update = false` turns it off. See [auto update](../docs/SONNY.md#auto-update).
 
 ### Nightly builds
 
@@ -92,7 +94,7 @@ Closing the window leaves the daemon and every running turn alive. Reopen `sonny
 
 ### Leads, tasks, and projects
 
-- **One lead per folder (or several):** Opening `sonny` connects to `<project>.lead`. Start extra peer leads with `sonny --new-lead [NAME]`, switch agents with `/switch`, or jump across all projects with `/projects` (`←` on an empty composer).
+- **One lead per folder (or several):** Opening `sonny` connects to `<project>.lead` (or, with `[sonny] opens = "NAME"`, to that agent from any folder; `sonny .` is always the folder's lead). Start extra peer leads with `sonny --new-lead [NAME]`, switch agents with `/switch`, or jump across all projects with `/projects` (`←` on an empty composer).
 - **Isolated worktrees:** Each task runs in its own git worktree (`agent/NAME` branch) so parallel tasks never collide. Inside Rex, Herdr, or cmux, Sonny can also lay tasks out in tabs ([terminal layout](REFERENCE.md#terminal-layout)).
 - **At-a-glance status:** The side pane shows active tasks, plans, and live notes beside your chat. Press `/status` for the full grouped view (`Needs you`, `Failed`, `Working`, `Idle`, `Done`), or `/sky` for a live constellation map and replay of your entire fleet.
 
@@ -137,6 +139,7 @@ Sonny extends Agent with background companions and shared tools—read [docs/SON
 | Inspect automations, follows, and running commands | `/background` |
 | Browse or delete saved memory | `/memory` |
 | View token usage, context fill, or audit trail | `/usage`, `/context`, `/audit` |
+| Read what agents reported as broken | `/problems` |
 | Watch the live fleet constellation & replay | `/sky` |
 | Pause or resume every agent across all projects | `/pause REASON`, `/resume` |
 | List commands or keyboard shortcuts | `/`, or `?` on an empty composer |
@@ -187,4 +190,4 @@ Run `sonny acp` as a local ACP provider in T3 Code to open project leads and nes
 
 ### Other ACP clients
 
-`sonny acp` speaks the Agent Client Protocol for any compatible editor or chat bridge, including multi-user attribution and reactions. See [ACP client details](REFERENCE.md#other-acp-clients).
+`sonny acp` speaks the Agent Client Protocol, version 2 only, for any compatible editor or chat bridge: tasks show as the lead's subagents, a session comes back with its history, and it carries multi-user attribution and reactions. See [ACP client details](REFERENCE.md#other-acp-clients).

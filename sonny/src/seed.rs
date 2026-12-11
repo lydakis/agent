@@ -151,14 +151,15 @@ fn clone(from: &Path, to: &Path) -> io::Result<()> {
 /// Reflinks where the disk has them (Btrfs, XFS); never a full copy.
 #[cfg(not(target_os = "macos"))]
 fn clone(from: &Path, to: &Path) -> io::Result<()> {
-    let status = Command::new("cp")
-        .args(["-R", "--reflink=always", "--preserve=timestamps,links"])
-        .arg(from)
-        .arg(to)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+    let status = agent_client::process::status(
+        Command::new("cp")
+            .args(["-R", "--reflink=always", "--preserve=timestamps,links"])
+            .arg(from)
+            .arg(to)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )?;
     match status.success() {
         true => Ok(()),
         false => Err(io::Error::other("this disk cannot clone")),
@@ -171,13 +172,14 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     fn git(dir: &Path, args: &[&str]) {
-        let done = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(args)
-            .output()
-            .unwrap();
+        let done = agent_client::process::output(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args),
+        )
+        .unwrap();
         assert!(done.status.success(), "{done:?}");
     }
 

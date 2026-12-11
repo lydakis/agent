@@ -62,7 +62,7 @@ const IN_LINE: [&str; 3] = ["queued", "attached", "ready"];
 const WORKFLOW: &str = include_str!("../../agents/workflow.md");
 
 /// [`WORKFLOW`] without its front matter.
-fn told_text() -> &'static str {
+pub(crate) fn told_text() -> &'static str {
     agent_client::policy::front_matter(WORKFLOW).1.trim()
 }
 
@@ -146,6 +146,8 @@ struct Plan {
     workspace: PathBuf,
     model: String,
     effort: Option<String>,
+    /// The calling turn's speed; none is standard.
+    speed: Option<String>,
     /// The caller's permissions row, whose sandbox its workers get, held
     /// to the caller's own settings as it was when the run started.
     mode: String,
@@ -200,6 +202,8 @@ struct Told {
     instructions: String,
     model: Option<String>,
     tools: Option<Vec<String>>,
+    /// The tools its profile takes away, the daemon's or Sonny's.
+    disallowed_tools: Option<Vec<String>>,
     sandbox: Option<String>,
 }
 
@@ -296,13 +300,13 @@ pub async fn call(
         STARTING.fetch_add(1, Ordering::SeqCst);
         Seat
     };
-    // As the calling turn runs: its folder, model and effort, which a
+    // As the calling turn runs: its folder, model, effort and speed, which a
     // choice for that turn alone may make other than the bot's own.
     let turn = call["turn"].as_i64().unwrap_or(0);
     let running = crate::served::running_turn(client, &bot, turn)
         .await
         .map_err(|e| ("caller_unknown", e))?;
-    let (workspace, model, effort) = crate::served::as_running(&running, &record);
+    let (workspace, model, effort, speed) = crate::served::as_running(&running, &record);
     let workspace = PathBuf::from(workspace);
     let (project, roles) = line_of(client, &record).await;
     let source = source_of(arguments, &workspace, &roles).map_err(refused)?;
@@ -342,6 +346,7 @@ pub async fn call(
         workspace,
         model,
         effort,
+        speed,
         mode: crate::approvals::mode(&record)
             .unwrap_or_else(crate::approvals::default)
             .to_owned(),
@@ -713,8 +718,9 @@ pub fn resume(store: PathBuf, socket: PathBuf) {
             // that cannot be picked up ends failed, saying why: one whose
             // journal cannot be written, or whose script no longer reads, is
             // loaded broken and ends through `finish`, its workers
-            // interrupted; this is one whose plan or journal cannot be read,
-            // so whose workers are unknown.
+            // interrupted; this is one whose journal cannot be read, so
+            // whose workers' turns are unknown. Its workers, known by their
+            // names, are closed all the same before it is recorded ended.
             None => match load(&path, &store, &socket) {
                 Ok(run) => {
                     let _ = run.note(json!({"t": "replay", "at_ms": now_ms()}));
@@ -722,13 +728,17 @@ pub fn resume(store: PathBuf, socket: PathBuf) {
                 }
                 Err(why) => {
                     if let Ok(plan) = read_plan(&path) {
-                        let mut ended = json!({"status": "failed", "result": null,
-                            "error": format!("the run could not be picked up again: {why}"),
-                            "agents": 0, "nulls": 0, "reused": 0, "output_tokens": 0,
-                            "kept": [], "ended_ms": now_ms(), "told": false});
-                        let kept = keep_result(&path, &ended);
-                        unsaved(&mut ended, kept);
-                        deliver(plan, ended, path, socket.clone());
+                        let socket = socket.clone();
+                        tokio::spawn(async move {
+                            close_workers(&plan, &socket, None).await;
+                            let mut ended = json!({"status": "failed", "result": null,
+                                "error": format!("the run could not be picked up again: {why}"),
+                                "agents": 0, "nulls": 0, "reused": 0, "output_tokens": 0,
+                                "kept": [], "ended_ms": now_ms(), "told": false});
+                            let kept = keep_result(&path, &ended);
+                            unsaved(&mut ended, kept);
+                            deliver(plan, ended, path, socket);
+                        });
                     }
                 }
             },
@@ -947,15 +957,52 @@ fn compose(dir: &Path, roles: &Path, role: Option<&str>) -> Result<Told, String>
         .map(|name| crate::project::profile(roles, name))
         .transpose()?;
     let composed = agent_client::policy::hiding(&agent_client::hidden::known(), || {
-        agent_client::policy::instructions(dir, role.as_ref(), &memory)
+        agent_client::policy::instructions_before(
+            dir,
+            role.as_ref(),
+            &memory,
+            crate::project::end_room(told_text()),
+        )
     })
     .map_err(|e| format!("{}: {e}", e.code()))?;
     Ok(Told {
-        instructions: format!("{}\n\n{}", composed.text, told_text()),
+        instructions: crate::project::ended(&composed.text, told_text()),
         model: role.as_ref().and_then(|role| role.model.clone()),
         sandbox: role.as_ref().and_then(|role| role.sandbox.clone()),
+        disallowed_tools: role.as_ref().and_then(|role| role.disallowed_tools.clone()),
         tools: role.and_then(|role| role.tools),
     })
+}
+
+/// The model, effort and speed of a worker asked `asked`, whose profile
+/// names `role`, in the project `info`: what it names, its profile's model
+/// as a role's, else what a task its caller started would run, the caller
+/// as the lead ([`crate::task::picks`]).
+fn picks(
+    info: &Value,
+    config: &agent_client::config::Config,
+    asked: &Opts,
+    role: Option<String>,
+    plan: &Plan,
+) -> (String, Option<String>, Option<String>) {
+    let named = crate::task::Picks {
+        model: asked.model.clone().or(role),
+        effort: asked.effort.clone(),
+        speed: asked.speed.clone(),
+    };
+    let caller = crate::task::Picks {
+        model: Some(plan.model.clone()),
+        effort: plan.effort.clone(),
+        speed: plan.speed.clone(),
+    };
+    let task = crate::task::Picks {
+        model: None,
+        effort: config.sonny.task_effort.clone(),
+        speed: config.sonny.task_speed.clone(),
+    };
+    let picked = crate::task::picks(info, named, caller, task);
+    let model = picked.model.unwrap_or_else(|| plan.model.clone());
+    (model, picked.effort, picked.speed)
 }
 
 /// One go at running a run's script, on one connection: a lost connection
@@ -1006,6 +1053,7 @@ struct Opts {
     schema: Option<Value>,
     model: Option<String>,
     effort: Option<String>,
+    speed: Option<String>,
     worktree: bool,
     agent_type: Option<String>,
 }
@@ -1037,6 +1085,7 @@ impl Opts {
             schema,
             model: text("model")?,
             effort: text("effort")?,
+            speed: text("speed")?,
             worktree,
             agent_type: text("agentType")?,
         })
@@ -1324,15 +1373,16 @@ impl Attempt {
         };
         let request = format!("wf-{}-{key}", plan.id);
         if let Some(told) = told {
-            let model = (asked.model.clone())
-                .or(told.model.clone())
-                .unwrap_or_else(|| plan.model.clone());
-            let effort = asked
-                .effort
-                .clone()
-                .or_else(|| plan.effort.clone().filter(|_| model == plan.model));
             let config = agent_client::config::load().unwrap_or_default();
-            let tools = told.tools.clone().unwrap_or_else(|| {
+            // A project file it cannot read makes nothing, as a task's
+            // start fails on it, and recovers only a worker this call made.
+            let (info, unread) = match crate::project::read(&plan.roles) {
+                Ok(info) => (info, None),
+                Err(why) => (Value::Null, Some(why)),
+            };
+            let (model, effort, speed) = picks(&info, &config, asked, told.model.clone(), plan);
+            let taken = told.disallowed_tools.as_deref();
+            let mut tools = told.tools.clone().unwrap_or_else(|| {
                 agent_client::default_tools(
                     self.client.providers(),
                     &model,
@@ -1343,6 +1393,7 @@ impl Attempt {
                 .map(str::to_owned)
                 .collect()
             });
+            tools.retain(|tool| agent_client::policy::allows(taken, tool));
             // Confined as the caller's row confines it, in its own folder, no
             // more than the caller is; the rest of its settings, rules and
             // environment, its maker's.
@@ -1352,9 +1403,13 @@ impl Attempt {
             // makes nothing, and recovers only a worker this call made.
             let refused = (told.sandbox.as_deref())
                 .and_then(|mode| agent_client::policy::with_sandbox(&mut settings, mode).err())
-                .map(|why| format!("invalid_setting: {why}"));
+                .map(|why| format!("invalid_setting: {why}"))
+                .or(unread);
             if let Some(ttl) = agent_client::policy::cache_ttl(&model) {
                 settings.insert("cache_ttl".into(), json!(ttl));
+            }
+            if let Some(speed) = speed {
+                settings.insert("speed".into(), json!(speed));
             }
             if let Some(outputs) = agent_client::policy::outputs_beside(&self.run.store) {
                 settings.insert("outputs".into(), json!(outputs));
@@ -1364,14 +1419,20 @@ impl Attempt {
             if let Some(ms) = config.hold_ms {
                 settings.insert("hold_ms".into(), json!(ms));
             }
-            for (key, table) in agent_client::config::model_tables(&config) {
+            let prices = agent_client::config::prices(&config).ok();
+            for (key, table) in agent_client::config::model_tables(&config, prices.as_deref()) {
                 if !table.is_null() {
                     settings.insert(key.into(), table);
                 }
             }
+            // Sonny's first three sets, but what its profile takes away,
+            // and none of its caller's own tools or selection.
+            let chosen = crate::declared::chosen(crate::served::Role::WORKER, taken);
             let create = json!({"bot": worker, "workspace": dir, "model": model,
                 "instructions": told.instructions, "effort": effort, "tools": tools,
-                "declare": crate::declared::tools(crate::served::Role::WORKER.within(&json!(settings))),
+                "sets": chosen["sets"],
+                "select": chosen.get("select"),
+                "declare": [],
                 "created_by": plan.caller, "created_by_id": plan.caller_id,
                 "compaction_instructions": agent_client::policy::DEFAULT_COMPACTION_INSTRUCTIONS,
                 "settings": settings,
@@ -1657,8 +1718,8 @@ async fn halted(run: &Run) {
     }
 }
 
-/// Record how `run` ended, take away the worktrees it left clean, and tell
-/// its caller.
+/// Record how `run` ended, close its workers, take away the worktrees it
+/// left clean, and tell its caller.
 async fn finish(run: &Run, ended: script::Ended, attempt: Option<&Attempt>) {
     let plan = &run.plan;
     // Every worktree being made is made, and known, before any is taken.
@@ -1703,6 +1764,11 @@ async fn finish(run: &Run, ended: script::Ended, attempt: Option<&Attempt>) {
             .ok()
             .map(|(client, _)| client);
     }
+    // Done with, as a subagent is once it returns: every worker of the run
+    // is closed, its history kept whole, before the run is recorded ended,
+    // so a host gone meanwhile runs it to its end again and closes them
+    // then. Its turns were interrupted above, so no close cuts one short.
+    close_workers(plan, &run.socket, client).await;
     let (mut status, result, mut error) = match ended {
         script::Ended::Returned(value) => ("completed", value, None),
         script::Ended::Threw(error) => ("failed", Value::Null, Some(error)),
@@ -1751,6 +1817,41 @@ async fn finish(run: &Run, ended: script::Ended, attempt: Option<&Attempt>) {
     let kept = keep_result(&run.dir, &ended);
     unsaved(&mut ended, kept);
     deliver(plan.clone(), ended, run.dir.clone(), run.socket.clone());
+}
+
+/// Close every worker of `plan`'s run with the daemon's `close`, which
+/// keeps each one's history whole and is undone by a turn of its: all the
+/// open bots its workers' names match, `PROJECT.wf-RUN-*`, a page at a
+/// time, on `client` or a new connection until the daemon has heard it.
+async fn close_workers(plan: &Plan, socket: &Path, mut client: Option<Arc<Client>>) {
+    let pattern = format!("{}.{WORKER}{}-*", plan.project, plan.id);
+    let mut after: Option<String> = None;
+    let mut wait = AGAIN;
+    loop {
+        if client.is_none() {
+            client = Client::connect(socket).await.ok().map(|(client, _)| client);
+        }
+        if let Some(open) = &client {
+            let mut asked = json!({"bot": pattern, "limit": 256});
+            if let Some(after) = &after {
+                asked["after"] = json!(after);
+            }
+            match open.request("close", asked).await {
+                Ok(page) => match page["next_after"].as_str() {
+                    Some(next) => {
+                        after = Some(next.to_owned());
+                        continue;
+                    }
+                    None => return,
+                },
+                Err(error) if lost(&error) => client = None,
+                // Refused outright: asking again changes nothing.
+                Err(_) => return,
+            }
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(60));
+    }
 }
 
 /// Tell `plan`'s caller how its run ended, trying until the daemon takes
@@ -2072,6 +2173,13 @@ mod tests {
         assert!(Opts::of(&json!({"schema": {"type": "array"}})).is_err());
         let opts = Opts::of(&json!({"agentType": "reviewer", "model": "openai/gpt"})).unwrap();
         assert_eq!(opts.agent_type.as_deref(), Some("reviewer"));
+        // A speed, as an effort.
+        let opts = Opts::of(&json!({"effort": "low", "speed": "fast"})).unwrap();
+        assert_eq!(
+            (opts.effort.as_deref(), opts.speed.as_deref()),
+            (Some("low"), Some("fast"))
+        );
+        assert!(Opts::of(&json!({"speed": 2})).is_err());
     }
 
     #[test]
@@ -2106,6 +2214,100 @@ mod tests {
         // Another run reads the file as it is now.
         assert!(child(&dir.join("other"), &reference, &dir, &dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worker_naming_nothing_starts_as_a_task_would() {
+        let plan: Plan = serde_json::from_value(json!({"id": "r", "caller": "shop.lead",
+            "caller_id": 1, "turn": 1, "project": "shop", "roles": "/", "workspace": "/",
+            "model": "a/lead", "effort": "high", "speed": "fast", "mode": "auto",
+            "held": null, "state": null, "args": null, "budget": null, "meta": {},
+            "resumed_from": null, "started_ms": 0, "max_agents": 1000, "at_once": 4}))
+        .unwrap();
+        let config = |effort: Option<&str>, speed: Option<&str>| {
+            let mut config = agent_client::config::Config::default();
+            config.sonny.task_effort = effort.map(str::to_owned);
+            config.sonny.task_speed = speed.map(str::to_owned);
+            config
+        };
+        let opts = |opts: Value| Opts::of(&opts).unwrap();
+        let some = |s: &str| Some(s.to_owned());
+        let none = json!({});
+        let picks = |info: &Value, config, asked: Value, role: Option<&str>| {
+            picks(info, &config, &opts(asked), role.map(str::to_owned), &plan)
+        };
+        // Nothing set: the caller's model, effort and speed.
+        assert_eq!(
+            picks(&none, config(None, None), json!({}), None),
+            ("a/lead".to_owned(), some("high"), some("fast"))
+        );
+        // On another model, the caller's effort and speed are left.
+        assert_eq!(
+            picks(&none, config(None, None), json!({"model": "b/other"}), None),
+            ("b/other".to_owned(), None, None)
+        );
+        // The config's task speed, on any model.
+        assert_eq!(
+            picks(
+                &none,
+                config(None, some("ultrafast").as_deref()),
+                json!({"model": "b/other"}),
+                None
+            ),
+            ("b/other".to_owned(), None, some("ultrafast"))
+        );
+        // A worker naming nothing whose profile runs another model too: on
+        // main it ran standard, though the config set a task speed.
+        assert_eq!(
+            picks(
+                &none,
+                config(None, some("fast").as_deref()),
+                json!({}),
+                Some("r/s")
+            ),
+            ("r/s".to_owned(), None, some("fast"))
+        );
+        // The project's task_model when it names none; its own when it does.
+        let pinned = json!({"task_model": "p/q"});
+        assert_eq!(
+            picks(&pinned, config(None, None), json!({}), None),
+            ("p/q".to_owned(), None, None)
+        );
+        assert_eq!(
+            picks(&pinned, config(None, None), json!({"model": "c/d"}), None),
+            ("c/d".to_owned(), None, None)
+        );
+        // Its profile's model over the project's, as a task's role's.
+        assert_eq!(
+            picks(&pinned, config(None, None), json!({}), Some("r/s")),
+            ("r/s".to_owned(), None, None)
+        );
+        // The project's task effort and speed over the config's and the
+        // caller's.
+        let set = json!({"task_effort": "medium", "task_speed": "fast"});
+        assert_eq!(
+            picks(
+                &set,
+                config(some("low").as_deref(), some("ultrafast").as_deref()),
+                json!({}),
+                None
+            ),
+            ("a/lead".to_owned(), some("medium"), some("fast"))
+        );
+        assert_eq!(
+            picks(&set, config(None, None), json!({"model": "b/other"}), None),
+            ("b/other".to_owned(), some("medium"), some("fast"))
+        );
+        // What it names wins.
+        assert_eq!(
+            picks(
+                &set,
+                config(None, None),
+                json!({"model": "b/other", "effort": "low", "speed": "standard"}),
+                None
+            ),
+            ("b/other".to_owned(), some("low"), some("standard"))
+        );
     }
 
     #[test]
@@ -2203,6 +2405,7 @@ mod tests {
         let run_dir = dir.join("r1");
         make(&run_dir, &plan, source, None).unwrap();
         let socket = dir.join("socket");
+        let _asked = daemon(&socket, 1, run_dir.join("result.json"));
         // A journal that cannot be read is no run to pick up, and no run
         // to resume from: never an empty one.
         let journal = run_dir.join("events.jsonl");
@@ -2284,6 +2487,182 @@ mod tests {
         assert!(run.live.lock().unwrap().contains_key("shop.wf-r1-k2"));
         let why = run.broken.lock().unwrap().clone().unwrap();
         assert!(why.contains("its script could not be read again"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A run `id` of project shop, as its caller started it.
+    fn plan_of(id: &str) -> Plan {
+        serde_json::from_value(json!({"id": id, "caller": "shop.lead",
+            "caller_id": 1, "turn": 1, "project": "shop", "roles": "/", "workspace": "/",
+            "model": "openai/m", "effort": null, "mode": "auto", "held": null, "state": null,
+            "args": null, "budget": null, "meta": {}, "resumed_from": null, "started_ms": 0,
+            "max_agents": 1000, "at_once": 4}))
+        .unwrap()
+    }
+
+    /// A daemon on `socket` that keeps every ask it is sent, with whether
+    /// `result` was written by then, and answers as a run's end needs: a
+    /// worker runs turn 3 until it is interrupted, which then spent 5
+    /// output tokens; a close by pattern answers `pages` pages; anything
+    /// else, an empty answer.
+    fn daemon(socket: &Path, pages: usize, result: PathBuf) -> Arc<Mutex<Vec<Value>>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let kept = Arc::clone(&asked);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (kept, interrupted, result) =
+                    (Arc::clone(&kept), Arc::clone(&interrupted), result.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL,
+                        "providers": {}});
+                    let _ = write.write_all(format!("{ready}\n").as_bytes()).await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let mut ask: Value = serde_json::from_str(&line).unwrap();
+                        ask["result_written"] = json!(result.exists());
+                        let closes = {
+                            let mut kept = kept.lock().unwrap();
+                            kept.push(ask.clone());
+                            kept.iter().filter(|ask| ask["op"] == "close").count()
+                        };
+                        let bot = str_of(&ask["bot"]);
+                        let said = match ask["op"].as_str() {
+                            Some("turns") => match interrupted.load(Ordering::SeqCst) {
+                                false => json!({"turns": [{"turn": 3, "status": "running",
+                                    "handle": format!("{bot}/3"), "output_tokens": 0}]}),
+                                true => json!({"turns": [{"turn": 3, "status": "interrupted",
+                                    "output_tokens": 5}]}),
+                            },
+                            Some("messages") => json!({"messages": []}),
+                            Some("interrupt") => {
+                                interrupted.store(true, Ordering::SeqCst);
+                                json!({"interrupt_requested": true})
+                            }
+                            Some("wait") => {
+                                let handle = str_of(&ask["handles"][0]);
+                                json!({"results": {handle: {"pending": false,
+                                    "status": "interrupted", "output_tokens": 5}}})
+                            }
+                            Some("close") => json!({"closed": [], "refused": [],
+                                "next_after": (closes < pages).then(|| format!("{bot}{closes}"))}),
+                            _ => json!({}),
+                        };
+                        let said = json!({"id": ask["id"], "result": said});
+                        let _ = write.write_all(format!("{said}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        asked
+    }
+
+    /// The asks of `asked` that are `op`.
+    fn of(asked: &Mutex<Vec<Value>>, op: &str) -> Vec<Value> {
+        (asked.lock().unwrap().iter())
+            .filter(|ask| ask["op"] == op)
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_run_s_end_closes_its_workers_once_their_turns_are_stopped() {
+        let dir = std::env::temp_dir().join(format!("sonny-wf-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plan = plan_of("c1");
+        let run_dir = dir.join("c1");
+        let source = "export const meta = {name: 'c1', description: 'x'}\nreturn 1\n";
+        make(&run_dir, &plan, source, None).unwrap();
+        // A worker it asked, whose answer never came: its turn still runs.
+        std::fs::write(
+            run_dir.join("events.jsonl"),
+            "{\"t\": \"submit\", \"worker\": \"shop.wf-c1-k1\"}\n",
+        )
+        .unwrap();
+        let socket = dir.join("socket");
+        let asked = daemon(&socket, 2, run_dir.join("result.json"));
+        let run = load(&run_dir, &dir, &socket).unwrap();
+        finish(&run, script::Ended::Returned(json!(1)), None).await;
+        // Its turn is interrupted and counted, then every worker of the run
+        // is closed by its name's pattern, page by page, before the run is
+        // recorded ended.
+        let ops: Vec<String> = (asked.lock().unwrap().iter())
+            .map(|ask| str_of(&ask["op"]))
+            .collect();
+        let interrupted = ops.iter().position(|op| op == "interrupt").unwrap();
+        let closed = ops.iter().position(|op| op == "close").unwrap();
+        assert!(interrupted < closed, "{ops:?}");
+        let closes = of(&asked, "close");
+        assert_eq!(closes.len(), 2, "{closes:?}");
+        assert_eq!(closes[0]["bot"], "shop.wf-c1-*");
+        assert_eq!(closes[0]["after"], Value::Null);
+        assert_eq!(closes[1]["bot"], "shop.wf-c1-*");
+        assert_eq!(closes[1]["after"], "shop.wf-c1-*1");
+        assert!(closes.iter().all(|ask| ask["result_written"] == false));
+        let ended: Value =
+            serde_json::from_slice(&std::fs::read(run_dir.join("result.json")).unwrap()).unwrap();
+        assert_eq!(
+            (&ended["status"], &ended["output_tokens"]),
+            (&json!("completed"), &json!(5))
+        );
+        // Its history stays whole: nothing but reads, the interrupt and
+        // the close reached a worker.
+        let touched: BTreeSet<String> = (asked.lock().unwrap().iter())
+            .filter(|ask| {
+                ask["bot"]
+                    .as_str()
+                    .is_some_and(|bot| bot.starts_with("shop.wf-"))
+            })
+            .map(|ask| str_of(&ask["op"]))
+            .collect();
+        let allowed = ["close", "interrupt", "messages", "turns"];
+        assert!(
+            touched.iter().all(|op| allowed.contains(&op.as_str())),
+            "{touched:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_gone_before_a_run_s_end_closes_its_workers_when_it_starts_again() {
+        let dir = std::env::temp_dir().join(format!("sonny-wf-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("store");
+        let source = |id: &str| {
+            format!("export const meta = {{name: '{id}', description: 'x'}}\nreturn 1\n")
+        };
+        // One the host was running, and one whose journal can no longer be
+        // read: neither recorded its end, so neither closed its workers.
+        let (going, unread) = (runs(&store).join("c2"), runs(&store).join("c3"));
+        make(&going, &plan_of("c2"), &source("c2"), None).unwrap();
+        make(&unread, &plan_of("c3"), &source("c3"), None).unwrap();
+        std::fs::remove_file(unread.join("events.jsonl")).unwrap();
+        let socket = dir.join("socket");
+        let asked = daemon(&socket, 1, dir.join("none"));
+        resume(store, socket);
+        let ended = |run: &Path| -> Option<Value> {
+            serde_json::from_slice(&std::fs::read(run.join("result.json")).ok()?).ok()
+        };
+        for _ in 0..500 {
+            if ended(&going).is_some() && ended(&unread).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(ended(&going).unwrap()["status"], "completed");
+        assert_eq!(ended(&unread).unwrap()["status"], "failed");
+        let closed: BTreeSet<String> = of(&asked, "close")
+            .iter()
+            .map(|ask| str_of(&ask["bot"]))
+            .collect();
+        assert_eq!(
+            closed,
+            BTreeSet::from(["shop.wf-c2-*".to_owned(), "shop.wf-c3-*".to_owned()])
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

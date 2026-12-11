@@ -19,14 +19,15 @@ pub fn environment() -> Option<Vec<(OsString, OsString)>> {
 }
 
 fn read(shell: &std::ffi::OsStr, timeout: Duration) -> Option<Vec<(OsString, OsString)>> {
-    let mut child = Command::new(shell)
-        .args(["-l", "-i", "-c"])
-        .arg(format!("echo {MARKER}; /usr/bin/env -0"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = agent_client::process::spawn(
+        Command::new(shell)
+            .args(["-l", "-i", "-c"])
+            .arg(format!("echo {MARKER}; /usr/bin/env -0"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     let stdout = child.stdout.take()?;
     let (sent, output) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

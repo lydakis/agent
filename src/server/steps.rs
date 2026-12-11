@@ -22,7 +22,7 @@
 //! way back in.
 use super::{
     Service, Stepping,
-    handles::{Completion, Waiter},
+    handles::{Completion, Handle, Waiter},
     turn,
 };
 use agent_runtime::{
@@ -166,14 +166,10 @@ enum State {
         stop: Option<oneshot::Sender<&'static str>>,
         command: bool,
     },
-    /// A poll of `owner`'s terminal `handle` past its hold, parked as a
-    /// turn's is: no task, no timer of its own, its deadline and the
-    /// terminal's end on the handles' schedule under `waiter`.
-    Parked {
-        waiter: Waiter,
-        owner: i64,
-        handle: i64,
-    },
+    /// A poll of a terminal past its hold, or a wait, parked as a turn's
+    /// is: no task, no timer of its own, its deadline and its handles'
+    /// ends on the handles' schedule under `waiter`.
+    Parked { waiter: Waiter, parks: Parks },
     /// Its end is with the store.
     Ending,
 }
@@ -182,20 +178,26 @@ enum State {
 pub(super) enum Done {
     Opened(Result<StepOpened>),
     Ran(Result<Outcome>),
-    /// A poll of `owner`'s terminal past its hold, to park until
-    /// `deadline_ms` or the terminal's end.
-    Polls {
-        owner: i64,
-        handle: i64,
-        deadline_ms: u64,
+    /// A poll or a wait to park until `deadline_ms`, if any, or its
+    /// handles' ends.
+    Parks {
+        parks: Parks,
+        deadline_ms: Option<u64>,
     },
     /// A parked poll's waiter registered; let go if its step went meanwhile.
     Attached(Waiter),
     /// Its end recorded, with its call's time running again when it was
     /// the last step that stopped it.
-    Closed(Result<Value>, Option<Resumed>),
+    Closed(Result<Answer>, Option<Resumed>),
     /// The line's waiter got a process slot, or none, the semaphore closed.
     Slot(Option<Slot>),
+}
+
+/// A step's reply: a value the session encodes, or a line already
+/// encoded off the runtime thread.
+pub(super) enum Answer {
+    Value(Value),
+    Line(output::Frame),
 }
 
 /// The key the line's waiter brings its slot back under: no call's.
@@ -218,6 +220,8 @@ struct Running {
     store: Store,
     /// What starts a background command and records its end, as a turn's.
     lifts: turn::Lifts,
+    /// What an agent tool's step makes a new agent on, as its turn would.
+    providers: Arc<HashMap<String, agent_runtime::provider::Provider>>,
 }
 
 impl Steps {
@@ -313,6 +317,29 @@ fn reply(steps: &mut Steps, flight: &Flight, result: Result<Value>) {
             steps.bytes += bytes;
             steps.sending.spawn(async move {
                 let _ = output.respond(request, result).await;
+                bytes
+            });
+        }
+        _ => {}
+    }
+}
+
+/// A step's reply already encoded as its line, sent as `reply` sends one.
+fn send_line(steps: &mut Steps, flight: &Flight, frame: output::Frame) {
+    if flight.stopped.is_some_and(|(_, gone)| gone) {
+        return;
+    }
+    let output = flight.output.clone();
+    match output.try_send_frame(&frame) {
+        Err(error) if error.code == "output_lagged" => {
+            let bytes = frame.len() + STEP_OVERHEAD;
+            if steps.bytes + bytes > MAX_STEP_BYTES {
+                output.close();
+                return;
+            }
+            steps.bytes += bytes;
+            steps.sending.spawn(async move {
+                let _ = output.send_frame(&frame).await;
                 bytes
             });
         }
@@ -479,11 +506,7 @@ impl Service {
         match done {
             Done::Opened(opened) => self.step_opened(key, opened),
             Done::Ran(ran) => self.step_ran(key, ran),
-            Done::Polls {
-                owner,
-                handle,
-                deadline_ms,
-            } => self.step_parks(key, owner, handle, deadline_ms),
+            Done::Parks { parks, deadline_ms } => self.step_parks(key, parks, deadline_ms),
             Done::Closed(closed, resumed) => {
                 if let Some(resumed) = resumed {
                     self.call_resumed(key.0, resumed);
@@ -494,7 +517,11 @@ impl Service {
                     _ => closed,
                 };
                 self.steps.ran += 1;
-                reply(&mut self.steps, &flight, closed);
+                match closed {
+                    Ok(Answer::Line(frame)) => send_line(&mut self.steps, &flight, frame),
+                    Ok(Answer::Value(value)) => reply(&mut self.steps, &flight, Ok(value)),
+                    Err(error) => reply(&mut self.steps, &flight, Err(error)),
+                }
                 self.pump_steps();
             }
             // Taken up above, under no call's key.
@@ -782,19 +809,12 @@ impl Service {
                 handles: self.handles.clone(),
                 failures: self.background_failures.clone(),
             },
+            providers: self.providers.clone(),
         };
         let (registry, serial) = (self.registry.clone(), flight.serial);
         self.steps.jobs.spawn(async move {
             let done = match run(registry, running, stopping).await {
-                Ok(Ran::Polls {
-                    owner,
-                    handle,
-                    deadline_ms,
-                }) => Done::Polls {
-                    owner,
-                    handle,
-                    deadline_ms,
-                },
+                Ok(Ran::Parks { parks, deadline_ms }) => Done::Parks { parks, deadline_ms },
                 Ok(Ran::Ended(outcome)) => Done::Ran(Ok(outcome)),
                 Err(error) => Done::Ran(Err(error)),
             };
@@ -813,10 +833,10 @@ impl Service {
             Some((self.steps.jobs).spawn(async move { (waiter_key(), 0, Done::Slot(slot.await)) }));
     }
 
-    /// A step's terminal poll past its hold parks, as a turn's does: its
-    /// task gone, until the terminal ends or the poll's time runs out. One
-    /// stopped meanwhile ends so.
-    fn step_parks(&mut self, key: Key, owner: i64, handle: i64, deadline_ms: u64) {
+    /// A step's terminal poll past its hold, or its wait, parks, as a
+    /// turn's does: its task gone, until what it waits on ends or its time
+    /// runs out. One stopped meanwhile ends so.
+    fn step_parks(&mut self, key: Key, parks: Parks, deadline_ms: Option<u64>) {
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
         if let Some((why, _)) = flight.stopped {
             flight.state = State::Ending;
@@ -824,25 +844,17 @@ impl Service {
             return;
         }
         let waiter = self.handles.request_waiter();
-        flight.state = State::Parked {
-            waiter,
-            owner,
-            handle,
+        let (waited, any) = match &parks {
+            Parks::Poll { handle, .. } => (vec![format!("proc:{handle}")], true),
+            Parks::Wait { handles, any } => (handles.clone(), *any),
         };
+        flight.state = State::Parked { waiter, parks };
         let serial = flight.serial;
         self.steps.parked.insert(waiter, (key, serial));
         let (handles, store) = (self.handles.clone(), self.store.clone());
         self.steps.jobs.spawn(async move {
-            let polled = [format!("proc:{handle}")];
             (handles)
-                .attach(
-                    &store,
-                    waiter,
-                    &polled,
-                    Some(deadline_ms),
-                    true,
-                    Completion::Step,
-                )
+                .attach(&store, waiter, &waited, deadline_ms, any, Completion::Step)
                 .await;
             (waiter_key(), 0, Done::Attached(waiter))
         });
@@ -859,8 +871,48 @@ impl Service {
             else {
                 continue;
             };
-            let State::Parked { owner, handle, .. } = flight.state else {
+            let State::Parked { parks, .. } = &flight.state else {
                 continue;
+            };
+            let (owner, handle) = match *parks {
+                Parks::Poll { owner, handle } => (owner, handle),
+                // What each handle came to, as a turn's wait tells it.
+                Parks::Wait { .. } => {
+                    flight.state = State::Running {
+                        stop: None,
+                        command: false,
+                    };
+                    // The background commands it collected, as a turn's
+                    // wait collects them: nothing is told of them later.
+                    let collected: Vec<i64> = (results.iter())
+                        .filter(|(_, result)| result["pending"] != true)
+                        .filter_map(|(handle, _)| match Handle::parse(handle) {
+                            Ok(Handle::Process(id)) => Some(id),
+                            _ => None,
+                        })
+                        .collect();
+                    let store = self.store.clone();
+                    self.steps.jobs.spawn(async move {
+                        let saw = match collected.is_empty() {
+                            true => Ok(()),
+                            false => {
+                                (store.op("saw_end", move |db| {
+                                    collected.iter().try_for_each(|id| db.saw_end(*id))
+                                }))
+                                .await
+                            }
+                        };
+                        let ran = match saw {
+                            Ok(()) => tokio::task::spawn_blocking(move || turn::waited(results))
+                                .await
+                                .map_err(|_| Error::new("turn_task_failed"))
+                                .flatten(),
+                            Err(error) => Err(error),
+                        };
+                        (key, serial, Done::Ran(ran))
+                    });
+                    continue;
+                }
             };
             flight.state = State::Running {
                 stop: None,
@@ -900,6 +952,8 @@ impl Service {
         // The reply's id, as encoded, is part of what its pictures share.
         let envelope = ENVELOPE
             + agent_runtime::output::encoded_len(&flight.request).unwrap_or(usize::MAX / 2);
+        let shell = flight.ask.tool == "shell";
+        let request = flight.request.clone();
         let capture = self.steps.captured.get(&key).cloned();
         let outputs = capture.as_ref().and_then(|capture| {
             let root = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
@@ -930,6 +984,23 @@ impl Service {
                 Ok(outcome) => outcome,
                 Err(error) => return (key, serial, Done::Closed(Err(error), None)),
             };
+            // A script reads a command's streams as data, so its reply
+            // carries each whole, as Codex's code mode hands a command's
+            // raw output to its script: copied before the store and the
+            // outputs folder take them, off the runtime thread.
+            let kept = shell && !(outcome.artifacts.is_empty() && outcome.files.is_empty());
+            let (outcome, whole) = match kept {
+                true => match tokio::task::spawn_blocking(move || {
+                    let whole = whole_streams(&outcome);
+                    (outcome, whole)
+                })
+                .await
+                {
+                    Ok(taken) => taken,
+                    Err(_) => return (key, serial, Done::Closed(Err(failed_task()), None)),
+                },
+                false => (outcome, Vec::new()),
+            };
             let outcome = match outputs {
                 Some(outputs) if !outcome.artifacts.is_empty() => {
                     outputs.keep(outcome, turn, &id).await
@@ -937,7 +1008,30 @@ impl Service {
                 _ => outcome,
             };
             let outcome = turn::packed(turn::annotate(outcome, turn, &id)).await;
+            // A command step's reply is written whole as its line here, off
+            // the runtime thread: escaped once into the output's text and
+            // again into the line, in one pass.
+            let (outcome, framed) = match kept {
+                true => {
+                    let room = output::MAX_EVENT.saturating_sub(envelope);
+                    let id = id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        let read = scripted(&outcome, whole, turn, &id, room);
+                        let framed = framed(&request, &id, outcome.failed, &read).ok();
+                        (outcome, framed)
+                    })
+                    .await
+                    {
+                        Ok(framed) => framed,
+                        Err(_) => return (key, serial, Done::Closed(Err(failed_task()), None)),
+                    }
+                }
+                false => (outcome, None),
+            };
             let built = |outcome: Outcome, id: String| {
+                if let Some(frame) = framed {
+                    return (outcome, id, Answer::Line(frame));
+                }
                 let mut reply =
                     json!({"call_id":id,"output":outcome.output,"failed":outcome.failed});
                 // A picture read goes back as one, in the parts `tool_result`
@@ -945,7 +1039,7 @@ impl Service {
                 if !outcome.parts.is_empty() {
                     reply["parts"] = json!(outcome.parts);
                 }
-                (outcome, id, reply)
+                (outcome, id, Answer::Value(reply))
             };
             let built = if pictured {
                 tokio::task::spawn_blocking(move || built(outcome, id))
@@ -1112,6 +1206,10 @@ fn stopped(why: &'static str) -> Error {
     Error::with("step_stopped", why)
 }
 
+fn failed_task() -> Error {
+    Error::new("step_task_failed")
+}
+
 fn failure(error: Error) -> Outcome {
     Outcome {
         output: json!({"error":error.code,"detail":error.detail}).to_string(),
@@ -1119,6 +1217,8 @@ fn failure(error: Error) -> Outcome {
         files: Default::default(),
         parts: Vec::new(),
         failed: true,
+        dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 
@@ -1159,14 +1259,20 @@ fn handles_now() -> u64 {
 /// Run a step's tool: in the bot's sandbox when confined, in its turn's
 /// folder, with what the turn's commands get in their environment, until
 /// it ends, is stopped, or the pause or the daemon's stop pulls the cord.
-/// How a step's run came out: ended, or a terminal poll to park.
+/// How a step's run came out: ended, or a terminal poll or a wait to park.
 enum Ran {
     Ended(Outcome),
-    Polls {
-        owner: i64,
-        handle: i64,
-        deadline_ms: u64,
+    Parks {
+        parks: Parks,
+        deadline_ms: Option<u64>,
     },
+}
+
+/// What a parked step waits on: `owner`'s terminal `handle`, polled, or a
+/// wait's handles, all of them or `any`.
+pub(super) enum Parks {
+    Poll { owner: i64, handle: i64 },
+    Wait { handles: Vec<String>, any: bool },
 }
 
 async fn run(
@@ -1184,6 +1290,7 @@ async fn run(
         id,
         store,
         lifts,
+        providers,
     } = running;
     let mut stopping = futures_util::FutureExt::fuse(stopping);
     let bot = &capture.bot;
@@ -1234,7 +1341,7 @@ async fn run(
         &capture.model,
         (&bot.name, bot.bot_id),
         turn,
-        capture.effort.as_deref(),
+        (capture.effort.as_deref(), capture.speed),
         bot.created_by.as_deref().zip(bot.created_by_id),
     );
     let held = cord.clone();
@@ -1263,10 +1370,9 @@ async fn run(
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => {
                     let owner = bot.bot_id;
-                    return Ok(Ran::Polls {
-                        owner,
-                        handle,
-                        deadline_ms,
+                    return Ok(Ran::Parks {
+                        parks: Parks::Poll { owner, handle },
+                        deadline_ms: Some(deadline_ms),
                     });
                 }
                 Err(error) if error.code == "terminal_not_running" => {
@@ -1289,6 +1395,30 @@ async fn run(
             return Ok(Ran::Ended(outcome));
         }
     }
+    // A wait checks its handles as a turn's does, stops those it was told
+    // to, then parks: no task or timer until they end or its time runs out.
+    if let Prepared::Wait {
+        handles,
+        timeout_ms,
+        any,
+        terminate,
+    } = prepared
+    {
+        turn::wait_checked(
+            &store,
+            &registry,
+            &lifts.handles,
+            &bot.name,
+            turn,
+            &handles,
+            terminate,
+        )
+        .await??;
+        return Ok(Ran::Parks {
+            parks: Parks::Wait { handles, any },
+            deadline_ms: timeout_ms.map(|t| handles_now() + t),
+        });
+    }
     let work = async {
         match prepared {
             Prepared::Shell {
@@ -1300,6 +1430,15 @@ async fn run(
                 let spill = turn::Outputs::of(bot, root.clone(), registry.daemon())
                     .map(|outputs| outputs.spill(turn, &id));
                 let (started, _running) = oneshot::channel();
+                // Its connections into the daemon are bound to this step
+                // while it runs: it never moves to the background.
+                let (sandbox, _foreground) = agent_runtime::sandbox::Policy::launched(
+                    sandbox,
+                    registry.daemon(),
+                    bot.bot_id,
+                    turn,
+                    &id,
+                );
                 registry
                     .foreground_holding(
                         command,
@@ -1574,7 +1713,58 @@ async fn run(
                     .map_err(|_| Error::new("storage_error"))??
                     .ok_or(Error::new("artifact_not_found"))?,
                 };
-                Ok(Outcome::text(registry.redact_text(page)))
+                Ok(Outcome::text(page))
+            }
+            // As the same call made directly: the bot's request of the
+            // daemon, as itself, sent from this turn, keyed by the step.
+            Prepared::Agents(asked) => {
+                let call = turn::AgentCall {
+                    bot: &bot.name,
+                    bot_id: bot.bot_id,
+                    turn,
+                    settings: &bot.settings,
+                    store: &store,
+                    registry: &registry,
+                    providers: &providers,
+                    steered: None,
+                    captured: Some((&capture.model, capture.effort.as_deref())),
+                };
+                // Boxed: its future is large, and inline it would grow
+                // every step's, an echo's too.
+                Box::pin(call.agents(&id, &workspace, asked)).await
+            }
+            // As the same call made directly reads, as the bot, but whole
+            // pages: the script reads them, not the model's context.
+            Prepared::History {
+                bot: of,
+                turn: wanted,
+                handle,
+                offset,
+            } => {
+                let read = turn::history_read(
+                    &store,
+                    &bot.name,
+                    of,
+                    wanted,
+                    handle,
+                    offset,
+                    agent_runtime::tools::HISTORY_PAGE_BYTES,
+                )
+                .await?;
+                let (turn::HistoryRead::Turns(read) | turn::HistoryRead::Page(read)) = read;
+                Ok(Outcome::text(read.to_string()))
+            }
+            Prepared::HistoryAudit(query) => {
+                let page = store.read("audit", move |db| db.audit(&query)).await?;
+                Ok(Outcome::text(page.to_string()))
+            }
+            Prepared::HistorySearch {
+                bot: of,
+                query,
+                before,
+            } => {
+                let found = turn::history_found(&store, &bot.name, turn, of, query, before).await?;
+                Ok(Outcome::text(found.to_string()))
             }
             prepared @ (Prepared::Echo(_)
             | Prepared::Read { .. }
@@ -1605,6 +1795,168 @@ async fn run(
 /// What a reply carries beside its result and its encoded id: the object
 /// around them.
 const ENVELOPE: usize = 256;
+
+/// A command's streams, as its step's reply names them.
+const STREAMS: [&str; 2] = ["stdout", "stderr"];
+
+/// Copies of a command's streams that its outcome keeps whole past what
+/// its output shows: those a script's reply may carry in place of the
+/// cut it shows the model. One that was cut, or written to a file as it
+/// ran, has no such copy.
+fn whole_streams(outcome: &Outcome) -> Vec<(&'static str, String)> {
+    let cut = |stream: &str| outcome.dropped.iter().any(|(name, _)| *name == stream);
+    (outcome.artifacts.iter())
+        .filter(|(stream, data)| {
+            STREAMS.contains(stream) && !cut(stream) && data.len() < output::MAX_EVENT
+        })
+        .filter_map(|(stream, data)| {
+            let text = std::str::from_utf8(data.whole()?).ok()?;
+            Some((*stream, text.to_owned()))
+        })
+        .collect()
+}
+
+/// A command step's output as its script reads it: each stream whole
+/// when its reply has room for it, in order, as the transport bounds a
+/// reply. One the reply does not carry is null, never a shortened
+/// string a script could take for its content, and names where it is
+/// kept: `STREAM_file`, a file holding it, or `STREAM_artifact`, the
+/// store's copy, read with `read`'s artifact; `STREAM_dropped` counts
+/// its bytes no copy holds. A stream the output shows whole stays.
+fn scripted(
+    outcome: &Outcome,
+    whole: Vec<(&'static str, String)>,
+    turn: i64,
+    id: &str,
+    room: usize,
+) -> Value {
+    let Ok(mut value) = serde_json::from_str::<Value>(&outcome.output) else {
+        return Value::String(outcome.output.clone());
+    };
+    if !value.is_object() {
+        return Value::String(outcome.output.clone());
+    }
+    let file = |stream: &str| (outcome.files.iter()).find(|(name, _)| *name == stream);
+    let stored = |stream: &str| (outcome.artifacts.iter()).any(|(name, _)| *name == stream);
+    for stream in STREAMS {
+        if file(stream).is_none() && !stored(stream) {
+            continue;
+        }
+        value[stream] = Value::Null;
+        match file(stream) {
+            Some((_, path)) => value[format!("{stream}_file")] = json!(path),
+            None => value[format!("{stream}_artifact")] = json!(format!("{turn}/{id}/{stream}")),
+        }
+        if let Some((_, dropped)) = (outcome.dropped.iter()).find(|(name, _)| *name == stream) {
+            value[format!("{stream}_dropped")] = json!(dropped);
+        }
+    }
+    // What the reply takes, as sent, its streams null: the output's text
+    // inside the reply's, so escaped twice. A stream it carries adds its
+    // text escaped twice in place of `null`, counted without a copy.
+    let size = |value: &Value| {
+        let output = value.to_string();
+        let reply = json!({"call_id":id,"output":output,"failed":outcome.failed});
+        output::encoded_len(&reply).unwrap_or(usize::MAX)
+    };
+    let mut carried = Vec::new();
+    let mut texts = 0;
+    for (stream, text) in whole {
+        let fields = value.as_object_mut().expect("an object");
+        let named: Vec<(String, Value)> = ["file", "artifact"]
+            .into_iter()
+            .filter_map(|kind| {
+                let field = format!("{stream}_{kind}");
+                fields.remove(&field).map(|named| (field, named))
+            })
+            .collect();
+        let text_bytes = escaped_twice(&text);
+        if size(&value).saturating_add(texts + text_bytes) <= room {
+            texts += text_bytes;
+            carried.push((stream, text));
+            continue;
+        }
+        let fields = value.as_object_mut().expect("an object");
+        fields.extend(named);
+    }
+    for (stream, text) in carried {
+        value[stream] = Value::String(text);
+    }
+    value
+}
+
+/// A step's reply as its line, `{"id":…,"result":{"call_id":…,"failed":…,
+/// "output":"…"}}`: `output` written as JSON text and that text as the
+/// line's string in one pass, as `Output::respond` would send it.
+fn framed(request: &Value, id: &str, failed: bool, output: &Value) -> Result<output::Frame> {
+    use std::io::Write;
+    /// Escapes what it is written as a JSON string's body: what JSON text
+    /// holds of what needs it are quotes and backslashes, and any byte
+    /// below 0x20, which JSON text never holds bare, is escaped too.
+    struct Body<'a>(&'a mut Vec<u8>);
+    impl Write for Body<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut from = 0;
+            for (at, &byte) in bytes.iter().enumerate() {
+                if byte != b'"' && byte != b'\\' && byte >= 0x20 {
+                    continue;
+                }
+                self.0.extend_from_slice(&bytes[from..at]);
+                match byte {
+                    b'"' => self.0.extend_from_slice(b"\\\""),
+                    b'\\' => self.0.extend_from_slice(b"\\\\"),
+                    _ => write!(self.0, "\\u{byte:04x}")?,
+                }
+                from = at + 1;
+            }
+            self.0.extend_from_slice(&bytes[from..]);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut line = Vec::with_capacity(output::MAX_EVENT / 4);
+    line.extend_from_slice(b"{\"id\":");
+    serde_json::to_writer(&mut line, request)?;
+    line.extend_from_slice(b",\"result\":{\"call_id\":");
+    serde_json::to_writer(&mut line, id)?;
+    line.extend_from_slice(if failed {
+        b",\"failed\":true"
+    } else {
+        b",\"failed\":false"
+    });
+    line.extend_from_slice(b",\"output\":\"");
+    serde_json::to_writer(Body(&mut line), output)?;
+    line.extend_from_slice(b"\"}}\n");
+    output::Frame::line(line)
+}
+
+/// The bytes `text` takes as a JSON string's body inside another JSON
+/// string's: escaped as `serde_json` escapes, then each escape's
+/// backslash and quote again.
+fn escaped_twice(text: &str) -> usize {
+    // By bytes, which escaping never splits: every byte of a character
+    // past ASCII is itself once each time. A table, so the sum vectorizes.
+    const WIDTH: [u8; 256] = {
+        let mut width = [1u8; 256];
+        let mut byte = 0;
+        while byte < 0x20 {
+            width[byte] = 7;
+            byte += 1;
+        }
+        let mut short = 0;
+        let shorts = [0x08, 0x0c, b'\n', b'\r', b'\t'];
+        while short < shorts.len() {
+            width[shorts[short] as usize] = 3;
+            short += 1;
+        }
+        width[b'"' as usize] = 4;
+        width[b'\\' as usize] = 4;
+        width
+    };
+    text.bytes().map(|byte| WIDTH[byte as usize] as usize).sum()
+}
 
 /// The streams a step's pictures too large for its reply are kept under.
 const PICTURES: [&str; 20] = [
@@ -1743,6 +2095,7 @@ mod tests {
             workspace: None,
             model: "synthetic".into(),
             effort: None,
+            speed: None,
         });
         let mut service = bare_service(&store);
         let (output, lines) = Output::in_process();
@@ -1865,6 +2218,8 @@ mod tests {
             files: Default::default(),
             parts: Vec::new(),
             failed: false,
+            dropped: Vec::new(),
+            ends_turn: false,
         };
         match phase {
             Phase::Asked | Phase::Lined => service.pump_steps(),
@@ -1879,7 +2234,7 @@ mod tests {
             Phase::Running => service.step_done(key, serial, Done::Ran(Ok(ran()))),
             Phase::Ending => {
                 let reply = json!({"call_id":"c/s","output":"hi","failed":false});
-                service.step_done(key, serial, Done::Closed(Ok(reply), None));
+                service.step_done(key, serial, Done::Closed(Ok(Answer::Value(reply)), None));
             }
         }
     }
@@ -1975,5 +2330,74 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A command's outcome as `shell_outcome` leaves one past the preview:
+    /// its stdout's whole text kept, the output showing a cut of it.
+    fn long(stdout: &str, dropped: Option<u64>) -> Outcome {
+        Outcome {
+            artifacts: vec![("stdout", Retained::Whole(stdout.as_bytes().to_vec()))],
+            dropped: dropped.map(|n| ("stdout", n)).into_iter().collect(),
+            ..Outcome::text(json!({"stdout":"[cut]","stderr":"","exit_code":0}).to_string())
+        }
+    }
+
+    #[test]
+    fn a_script_reads_a_stream_whole_or_null_and_named_never_cut() {
+        let room = output::MAX_EVENT - ENVELOPE;
+        let read = |outcome: &Outcome| -> Value {
+            let whole = whole_streams(outcome);
+            let output = scripted(outcome, whole, 7, "c/1", room);
+            let reply = json!({"call_id":"c/1","output":output.to_string(),"failed":false});
+            assert!(output::encoded_len(&reply).unwrap() <= room);
+            // Its line is the one the session would encode.
+            let request = json!(12);
+            let line = framed(&request, "c/1", false, &output).unwrap();
+            let sent: Value = serde_json::from_slice(line.bytes()).unwrap();
+            assert_eq!(sent, json!({"id":12,"result":reply}));
+            assert!(line.len() <= room + ENVELOPE);
+            output
+        };
+        // Counted as `serde_json` escapes it, twice.
+        let tricky = "a\"\\\n\r\t\u{8}\u{c}\u{1}\u{1f}\u{7f}é🙂";
+        let once = serde_json::to_string(tricky).unwrap();
+        let twice = serde_json::to_string(&once).unwrap();
+        assert_eq!(escaped_twice(tricky), twice.len() - 6);
+        assert_eq!(read(&long(tricky, None))["stdout"], tricky);
+        let text = "a".repeat(400_000);
+        let output = read(&long(&text, None));
+        assert_eq!(output["stdout"], text);
+        assert!(
+            output.get("stdout_artifact").is_none(),
+            "{}",
+            output["stdout_artifact"]
+        );
+        assert_eq!(
+            (output["stderr"].as_str(), &output["exit_code"]),
+            (Some(""), &json!(0))
+        );
+        // As sent, each quote takes four bytes: 400 KB of them fit no reply.
+        let quoted = read(&long(&"\"".repeat(400_000), None));
+        assert_eq!(quoted["stdout"], Value::Null);
+        assert_eq!(quoted["stdout_artifact"], "7/c/1/stdout");
+        assert!(quoted.get("stdout_dropped").is_none());
+        // A copy that is not whole is never handed on, whatever its size.
+        let cut = read(&long("head\n[... 9 bytes dropped ...]\ntail", Some(9)));
+        assert_eq!(cut["stdout"], Value::Null);
+        assert_eq!(
+            (&cut["stdout_artifact"], &cut["stdout_dropped"]),
+            (&json!("7/c/1/stdout"), &json!(9))
+        );
+        // Kept in a file, it is named by its path.
+        let mut filed = long("x", None);
+        filed.artifacts.clear();
+        filed.files = agent_runtime::tools::Files::new(vec![("stdout", "/o/7-c_1-stdout".into())]);
+        filed.dropped = vec![("stdout", 3)];
+        let filed = read(&filed);
+        assert_eq!(
+            (&filed["stdout"], &filed["stdout_file"]),
+            (&Value::Null, &json!("/o/7-c_1-stdout"))
+        );
+        assert_eq!(filed["stdout_dropped"], 3);
     }
 }

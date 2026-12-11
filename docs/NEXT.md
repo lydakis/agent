@@ -87,6 +87,25 @@ performance regression fixture. Human-readable logs remain a thin optional view.
 
 ## Immediate queue
 
+Sonny links (#1492, 2026-12-02): the runtime routes owned call and reply
+payloads through the local socket and SSH envelopes. Small lines encode and
+decode inline. Large lines share up to two codec workers per process. A
+sender reserves space before encoding and charges the queued buffer until it
+is written. Both ends enforce the 48 MiB limit including the newline. Browser
+uploads acquire a slot before the files are read. Saves stay on disk until
+the commands finish and their reply has a slot. Fitting that reply counts
+base64 lengths and includes the notices for files left out.
+The [link transfer screen](../bench/link_transfer.py) times independent socket
+challenges while the relay forwards synthetic uploads and saves. With 40 MiB
+in each direction, challenge p99 fell from 1.88 ms to 0.63 ms on Linux.
+[Matched measurements and workload](DAEMON_MEASUREMENTS.md#sonny-link-transfers-1492).
+With four links to one tool host and three concurrent file transfers, an
+independent file call had a 9.19 ms p99. The sampled busy relay spent 63% of
+its CPU decoding and encoding JSON. A raw-forwarding prototype can now be
+compared against this workload. The file reply worker also has a 40 MiB
+base64 string copy that can be removed independently.
+[Multi-link measurements](DAEMON_MEASUREMENTS.md#sonny-small-calls-during-concurrent-link-transfers).
+
 The [Prime Intellect investigation](PRIME_INTELLECT.md) adds Prime Agent as a
 long-history reference and Verifiers v1 as a candidate evaluation adapter. It
 does not establish resource measurements or change the selected Rust core.

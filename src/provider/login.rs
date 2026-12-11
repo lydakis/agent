@@ -5,7 +5,7 @@
 //! across processes, and writes the rotated pair back before using it. A
 //! token set the file holds that differs from the one in memory (a new
 //! sign-in, another daemon's refresh) is taken as it is.
-use crate::{Error, Result, tools::Credentials};
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -14,10 +14,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// The environment names the tokens are redacted under; no variable carries them.
-pub const TOKEN_NAME: &str = "AGENT_CHATGPT_TOKEN";
-const REFRESH_NAME: &str = "AGENT_CHATGPT_REFRESH";
-const ID_NAME: &str = "AGENT_CHATGPT_ID_TOKEN";
 pub const ISSUER: &str = "https://auth.openai.com";
 pub const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
 /// The audience every grant and refresh names, and the inference endpoint.
@@ -73,14 +69,30 @@ impl Saved {
     }
 }
 
-/// `AGENT_CHATGPT_LOGIN`, else `~/.agent/chatgpt.json`: where `agent login
-/// chatgpt` writes and the daemon reads.
+/// Where the login saved as `account` is kept: `chatgpt@ACCOUNT.json` in
+/// `~/.agent/keys`, which no sandboxed bot reads (beside the file
+/// `AGENT_CHATGPT_LOGIN` names, where it names one), or the default with
+/// none.
+pub fn path(account: Option<&str>) -> Result<PathBuf> {
+    let Some(account) = account else {
+        return default_path();
+    };
+    let name = format!("chatgpt@{account}.json");
+    if let Some(path) = std::env::var_os("AGENT_CHATGPT_LOGIN").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(path).with_file_name(name));
+    }
+    agent_client::env_file::folder()
+        .map(|keys| keys.join(name))
+        .ok_or(Error::with("provider_login_unavailable", "HOME is not set"))
+}
+
+/// `AGENT_CHATGPT_LOGIN`, else `~/.agent/keys/chatgpt.json`: where `agent
+/// login chatgpt` writes and the daemon reads.
 pub fn default_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("AGENT_CHATGPT_LOGIN").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(path));
     }
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".agent").join("chatgpt.json"))
+    agent_client::env_file::chatgpt_login()
         .ok_or(Error::with("provider_login_unavailable", "HOME is not set"))
 }
 
@@ -179,7 +191,6 @@ struct State {
 pub struct Login {
     path: PathBuf,
     token_url: reqwest::Url,
-    redaction: Option<Credentials>,
     /// Shared with the task an exchange runs in, which installs its pair.
     state: Arc<Mutex<State>>,
     /// One refresh at a time within the daemon; a file lock covers others.
@@ -198,20 +209,17 @@ impl Login {
     /// Read the file once. A missing, malformed or plan-less login fails
     /// `provider_login_unavailable`; an expired access token is refreshed
     /// on first use.
-    pub fn open(path: &Path, redaction: Option<Credentials>) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         let saved = read(path)?;
-        let login = Self {
+        Ok(Self {
             path: path.to_owned(),
             token_url: reqwest::Url::parse(TOKEN_URL).expect("a valid URL"),
-            redaction,
             state: Arc::new(Mutex::new(State {
-                saved: saved.clone(),
+                saved,
                 refreshed: None,
             })),
             refreshing: Arc::new(tokio::sync::Mutex::new(())),
-        };
-        login.redact(&saved);
-        Ok(login)
+        })
     }
 
     /// Send refreshes to another token endpoint; tests use a local one.
@@ -298,14 +306,12 @@ impl Login {
         // the rotated pair is still saved, and the next use takes it from
         // the file.
         let (client, url, path) = (client.clone(), self.token_url.clone(), self.path.clone());
-        let (state, redaction) = (self.state.clone(), self.redaction.clone());
+        let state = self.state.clone();
         tokio::spawn(async move {
             let _locks = (turn, file);
             let fresh = tokio::time::timeout(DEADLINE, exchange(&client, &url, &path, &on_disk))
                 .await
                 .unwrap_or_else(|_| Err(Error::new("provider_connection_timeout")))?;
-            // Redacted before it reaches the file anyone's tools can read.
-            redact(redaction.as_ref(), &fresh);
             write_off(&path, &fresh).await?;
             Ok(install(&state, fresh, true))
         })
@@ -388,12 +394,7 @@ async fn exchange(
 
 impl Login {
     fn install(&self, saved: Saved, refreshed: bool) -> Session {
-        self.redact(&saved);
         install(&self.state, saved, refreshed)
-    }
-
-    fn redact(&self, saved: &Saved) {
-        redact(self.redaction.as_ref(), saved);
     }
 
     #[cfg(test)]
@@ -409,15 +410,6 @@ fn install(state: &Mutex<State>, saved: Saved, refreshed: bool) -> Session {
     state.saved = saved;
     state.refreshed = refreshed.then(Instant::now);
     Session { token }
-}
-
-/// Have every tool's output hide `saved`'s tokens.
-fn redact(redaction: Option<&Credentials>, saved: &Saved) {
-    if let Some(redaction) = redaction {
-        redaction.set(TOKEN_NAME, &saved.access_token);
-        redaction.set(REFRESH_NAME, &saved.refresh_token);
-        redaction.set(ID_NAME, &saved.id_token);
-    }
 }
 
 /// `application/x-www-form-urlencoded`, as the token endpoint takes.
@@ -629,11 +621,7 @@ pub(crate) mod tests {
             );
             socket.write_all(reply.as_bytes()).await.unwrap();
         });
-        let credentials = Credentials::default();
-        let login = Login::open(&path, Some(credentials.clone()))
-            .unwrap()
-            .with_token_url(&url)
-            .unwrap();
+        let login = Login::open(&path).unwrap().with_token_url(&url).unwrap();
         let client = reqwest::Client::new();
         login.expire_now();
         let mut call = Box::pin(login.current(&client));
@@ -651,11 +639,6 @@ pub(crate) mod tests {
         })
         .await
         .expect("the rotated pair is saved");
-        // Hidden from every tool already, though no call has taken it yet.
-        assert_eq!(
-            credentials.redact("second refresh-second".into()),
-            "[redacted by agent] [redacted by agent]"
-        );
         // The next use takes it from the file, with no second exchange.
         assert_eq!(login.current(&client).await.unwrap().token, "second");
         std::fs::remove_dir_all(dir).unwrap();
@@ -666,16 +649,12 @@ pub(crate) mod tests {
         let dir = temp("login-refresh");
         let path = dir.join("chatgpt.json");
         save(&path, "first");
-        let credentials = Credentials::default();
         let (url, mut bodies) = token_server(vec![(
             200,
             r#"{"access_token":"second","refresh_token":"refresh-second","expires_in":3600,"token_type":"Bearer"}"#.into(),
         )])
         .await;
-        let login = Login::open(&path, Some(credentials.clone()))
-            .unwrap()
-            .with_token_url(&url)
-            .unwrap();
+        let login = Login::open(&path).unwrap().with_token_url(&url).unwrap();
         let client = reqwest::Client::new();
         assert_eq!(login.current(&client).await.unwrap().token, "first");
         login.expire_now();
@@ -698,10 +677,6 @@ pub(crate) mod tests {
         assert_eq!(saved.refresh_token, "refresh-second");
         assert_eq!(saved.client_id, "oaiapp_synthetic");
         assert!(saved.expires() > SystemTime::now() + Duration::from_secs(3000));
-        assert_eq!(
-            credentials.redact("first second refresh-second".into()),
-            "[redacted by agent] [redacted by agent] [redacted by agent]"
-        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -718,10 +693,7 @@ pub(crate) mod tests {
             (400, r#"{"error":"refresh_token_reused"}"#.into()),
         ])
         .await;
-        let login = Login::open(&path, None)
-            .unwrap()
-            .with_token_url(&url)
-            .unwrap();
+        let login = Login::open(&path).unwrap().with_token_url(&url).unwrap();
         let client = reqwest::Client::new();
         let first = login.current(&client).await.unwrap();
         assert!(login.reload(&client, &first).await.unwrap());
@@ -754,25 +726,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn every_token_in_the_file_is_redacted() {
-        let dir = temp("login-redact");
-        let path = dir.join("chatgpt.json");
-        save(&path, "access-synthetic");
-        let redaction = Credentials::default();
-        Login::open(&path, Some(redaction.clone())).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let shown = redaction.redact(text);
-        for token in [
-            "access-synthetic",
-            "refresh-access-synthetic",
-            "id-synthetic",
-        ] {
-            assert!(!shown.contains(token), "{shown}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     #[tokio::test]
     async fn a_server_error_keeps_the_token_set_for_another_try() {
         let dir = temp("login-5xx");
@@ -784,10 +737,7 @@ pub(crate) mod tests {
             (401, r#"{"error":"invalid_client"}"#.into()),
         ])
         .await;
-        let login = Login::open(&path, None)
-            .unwrap()
-            .with_token_url(&url)
-            .unwrap();
+        let login = Login::open(&path).unwrap().with_token_url(&url).unwrap();
         login.expire_now();
         let mut saved = read(&path).unwrap();
         saved.expires_at = 0;

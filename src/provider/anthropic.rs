@@ -338,6 +338,7 @@ impl State {
                     cached_input_tokens: read,
                     cache_write_tokens: written,
                     cache_write_1h_tokens: hourly,
+                    tier: Default::default(),
                 }
             })
             .collect();
@@ -379,8 +380,11 @@ impl State {
             return fail("missing_completion");
         }
         let paused = self.stop_reason.as_deref() == Some("pause_turn");
+        let mut cut = None;
         match self.stop_reason.as_deref() {
             Some("end_turn" | "stop_sequence" | "tool_use" | "pause_turn") => {}
+            // The output cap cut the reply: it is kept, as Pi keeps it,
+            // with what of it the API takes back (see below).
             Some("max_tokens") => {
                 let writing = self.blocks.last().map(|block| {
                     match block {
@@ -396,7 +400,7 @@ impl State {
                     .to_owned()
                 });
                 let tokens = self.usage.output_tokens;
-                return Err(super::cut_short("max_tokens", tokens, writing));
+                cut = Some(super::cut_short("max_tokens", tokens, writing));
             }
             // The reply reached the context window: what it wrote is
             // dropped and the turn compacts to make it room.
@@ -433,6 +437,10 @@ impl State {
         }
         let mut content = Vec::with_capacity(self.blocks.len());
         let mut calls: Vec<ToolCall> = Vec::new();
+        // Of a cut reply, what is kept beside it rather than sent back:
+        // arguments that did not parse, and thinking left unsigned.
+        let mut unparsed = serde_json::Map::new();
+        let mut unsigned = None;
         // A model that declined partway through leaves its partial output
         // before the last fallback block. Its text stays (an empty block
         // would be rejected); its thinking and tool calls are not sent back,
@@ -449,6 +457,11 @@ impl State {
             {
                 continue;
             }
+            // A cut reply's words the cap cut before any came: Messages
+            // refuses an empty text block.
+            if cut.is_some() && matches!(&block, Block::Text { text, .. } if text.is_empty()) {
+                continue;
+            }
             content.push(match block {
                 Block::Fallback(block) => block,
                 Block::Text { text, citations } if citations.is_empty() => {
@@ -460,12 +473,32 @@ impl State {
                 Block::ServerTool { mut block, input } => {
                     block["input"] = match input.trim() {
                         "" => json!({}),
-                        input => serde_json::from_str(input)
-                            .map_err(|_| Error::new("invalid_tool_arguments"))?,
+                        input => match serde_json::from_str(input) {
+                            Ok(input) => input,
+                            // A search the cap cut before it ran has no
+                            // result, which the API needs beside it: it
+                            // is kept beside the reply instead.
+                            Err(_) if cut.is_some() => {
+                                let id = block["id"].as_str().unwrap_or_default();
+                                unparsed.insert(id.to_owned(), json!(input));
+                                continue;
+                            }
+                            Err(_) => return fail("invalid_tool_arguments"),
+                        },
                     };
                     block
                 }
                 Block::ServerResult(block) => block,
+                // Thinking the cap cut before its signature came cannot be
+                // sent back; it is kept beside the reply. It is the reply's
+                // last block, so what the API checks before it stays.
+                Block::Thinking {
+                    thinking,
+                    signature,
+                } if cut.is_some() && signature.is_empty() => {
+                    unsigned = Some(thinking);
+                    continue;
+                }
                 Block::Thinking {
                     thinking,
                     signature,
@@ -477,8 +510,21 @@ impl State {
                     } else {
                         input
                     };
-                    let parsed: Value = serde_json::from_str(&arguments)
-                        .map_err(|_| Error::new("invalid_tool_arguments"))?;
+                    let parsed: Value = match serde_json::from_str(&arguments) {
+                        Ok(parsed) => parsed,
+                        // Arguments the cap cut: closed as written so far
+                        // to send back, and kept as written beside them.
+                        Err(_) if cut.is_some() => {
+                            let salvaged = super::salvage(&arguments);
+                            unparsed.insert(id.clone(), json!(arguments));
+                            salvaged
+                        }
+                        Err(_) => return fail("invalid_tool_arguments"),
+                    };
+                    let arguments = match unparsed.contains_key(&id) {
+                        true => parsed.to_string(),
+                        false => arguments,
+                    };
                     if !valid_call_id(&id) || calls.iter().any(|c| c.call_id == id) {
                         return fail("invalid_tool_call_id");
                     }
@@ -502,6 +548,9 @@ impl State {
                 &json!({"role":"assistant","content":content}),
             )?)],
         };
+        if let Some(cut) = &mut cut {
+            super::cut_facts(cut, unparsed, unsigned);
+        }
         Ok(Completion {
             thinking_dropped: self.thinking_dropped,
             fallbacks: self.fallbacks,
@@ -509,6 +558,7 @@ impl State {
             calls,
             usage: self.saw_usage.then_some(self.usage),
             paused,
+            cut,
         })
     }
 }
@@ -596,6 +646,7 @@ mod tests {
                 first_token_ms: 0,
                 daemon_ms: 0,
                 speed: Some(super::Speed::Fast),
+                tier: Default::default(),
             })
         );
     }
@@ -876,36 +927,67 @@ mod tests {
         );
     }
     #[test]
-    fn a_reply_cut_at_max_tokens_names_what_it_was_writing() {
-        let cut = |block: &str| {
+    fn a_reply_cut_at_max_tokens_is_kept_and_names_what_it_was_writing() {
+        let cut = |blocks: &[&str]| {
             let mut state = State::default();
-            let start =
-                format!(r#"{{"type":"content_block_start","index":0,"content_block":{block}}}"#);
-            feed(
-                &mut state,
-                &[
-                    r#"{"type":"message_start","message":{"usage":{"input_tokens":12}}}"#,
-                    &start,
-                    r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":32000}}"#,
-                    r#"{"type":"message_stop"}"#,
-                ],
-            );
-            let error = state.finish().unwrap_err();
+            let mut frames = vec![
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":12}}}"#.to_owned(),
+            ];
+            frames.extend(blocks.iter().map(|frame| frame.to_string()));
+            frames.push(r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":32000}}"#.into());
+            frames.push(r#"{"type":"message_stop"}"#.into());
+            let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+            feed(&mut state, &frames);
+            let completion = state.finish().unwrap();
+            let error = completion.cut.clone().unwrap();
             assert!(super::super::was_cut_short(&error));
-            (error.detail.unwrap(), Value::Object(*error.facts.unwrap()))
+            assert_eq!(error.detail.as_deref(), Some("max_tokens"));
+            let item = (completion.items.first())
+                .map(|item| serde_json::from_slice::<Value>(item).unwrap());
+            (completion, item, Value::Object(*error.facts.unwrap()))
         };
+        // Signed thinking, then a call cut partway through its arguments:
+        // sent back closed as written so far, kept beside as written.
+        let (completion, item, facts) = cut(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"write","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\",\"content\":\"par"}}"#,
+        ]);
         assert_eq!(
-            cut(r#"{"type":"tool_use","id":"toolu_1","name":"write","input":{}}"#),
-            (
-                "max_tokens".to_owned(),
-                json!({"limit":"max_tokens","output_tokens":32000,"in":"write"})
-            )
+            facts,
+            json!({"limit":"max_tokens","output_tokens":32000,"in":"write",
+                "arguments":{"toolu_1":r#"{"path":"a.txt","content":"par"#}})
         );
-        assert_eq!(cut(r#"{"type":"text","text":""}"#).1["in"], "text");
+        let item = item.unwrap();
+        assert_eq!(item["content"][0]["signature"], "sig");
         assert_eq!(
-            cut(r#"{"type":"thinking","thinking":""}"#).1["in"],
-            "reasoning"
+            item["content"][1]["input"],
+            json!({"path":"a.txt","content":"par"})
         );
+        assert_eq!(
+            completion.calls[0].arguments,
+            r#"{"content":"par","path":"a.txt"}"#
+        );
+        // Words cut partway are kept whole as written.
+        let (completion, item, facts) = cut(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Half a sen"}}"#,
+        ]);
+        assert_eq!(facts["in"], "text");
+        assert_eq!(item.unwrap()["content"][0]["text"], "Half a sen");
+        assert!(completion.calls.is_empty());
+        // Thinking cut before its signature is not sent back, but kept.
+        let (completion, item, facts) = cut(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"half a th"}}"#,
+        ]);
+        assert_eq!(
+            (&facts["in"], &facts["thinking"]),
+            (&json!("reasoning"), &json!("half a th"))
+        );
+        assert!(item.is_none() && completion.items.is_empty());
     }
     #[test]
     fn truncated_or_errored_streams_never_complete() {
@@ -921,7 +1003,10 @@ mod tests {
         );
         assert_eq!(state.usage().unwrap().input_tokens, 12);
         assert_eq!(state.usage().unwrap().output_tokens, 1);
-        assert_eq!(state.finish().unwrap_err().code, "provider_incomplete");
+        // Cut by the output cap before it wrote a word: kept as nothing,
+        // since Messages refuses an empty text block.
+        let completion = state.finish().unwrap();
+        assert!(completion.cut.is_some() && completion.items.is_empty());
         // A reply that reached the context window, billed as any.
         let mut state = State::default();
         feed(

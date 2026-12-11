@@ -24,6 +24,7 @@
 //!
 //! What a source says is no one's words here: its note goes with an
 //! origin, so the approver never reads it as the person's.
+use super::say;
 use agent_client::config::{COMMONS_SOURCE, Source};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -477,6 +478,11 @@ impl Lasting {
             health.since_ms = Some(down.since_ms);
             health.told = Some(std::time::Instant::now());
         }
+        if let Some(last) = read_last(health_file)
+            && let Ok(mut health) = lasting.health.lock()
+        {
+            health.last = Some(last);
+        }
         lasting
     }
 }
@@ -497,10 +503,33 @@ pub fn health_file(dir: &Path, source: &str) -> PathBuf {
     dir.join(".health").join(format!("{source}.json"))
 }
 
+/// The last time a source was told down and worked again: when the first
+/// of its failed runs in a row ended, and when it worked again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spell {
+    down_ms: u128,
+    back_ms: u128,
+}
+
+/// What a source's health file holds, whatever it says.
+fn read_word(file: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// When a source's health file says it last worked again after it was
+/// told down; none in a file that predates it.
+fn read_last(file: &Path) -> Option<Spell> {
+    let word = read_word(file)?;
+    Some(Spell {
+        down_ms: u128::from(word["last_down_ms"].as_u64()?),
+        back_ms: u128::from(word["last_back_ms"].as_u64()?),
+    })
+}
+
 /// What a source's health file says, while the lookout's last word there
 /// is that it is down.
 fn read_down(file: &Path) -> Option<Down> {
-    let word: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let word = read_word(file)?;
     (word["down"] == true).then(|| Down {
         since_ms: u128::from(word["since_ms"].as_u64().unwrap_or_default()),
         why: word["failed"].as_str().unwrap_or_default().to_owned(),
@@ -531,12 +560,18 @@ pub fn down(store: &Path) -> HashMap<String, Down> {
 }
 
 /// The lookout's word on a source as its health file keeps it: whether
-/// it is down, since when, and why, with its stderr's last lines.
-fn health_word(told: &Event, since_ms: Option<u128>) -> String {
+/// it is down, since when, and why, with its stderr's last lines, and
+/// when it last worked again after it was told down.
+fn health_word(told: &Event, since_ms: Option<u128>, last: Option<Spell>) -> String {
     let down = (told.id.as_deref()).is_some_and(|id| id.starts_with("lookout.down."));
-    json!({"down": down, "since_ms": since_ms.map(|ms| ms as u64), "at_ms": told.at_ms as u64,
-        "failed": told.fields["failed"], "stderr": told.fields["stderr"]})
-    .to_string()
+    let mut word = json!({"down": down, "since_ms": since_ms.map(|ms| ms as u64),
+        "at_ms": told.at_ms as u64, "failed": told.fields["failed"],
+        "stderr": told.fields["stderr"]});
+    if let Some(last) = last {
+        word["last_down_ms"] = json!(last.down_ms as u64);
+        word["last_back_ms"] = json!(last.back_ms as u64);
+    }
+    word.to_string()
 }
 
 impl Runner {
@@ -570,7 +605,7 @@ impl Runner {
             }
             Err(why) => {
                 if self.unreadable.as_ref() != Some(&why) {
-                    println!("{}", json!({"event": "sources_unread", "why": why}));
+                    say(json!({"event": "sources_unread", "why": why}));
                     self.unreadable = Some(why);
                 }
             }
@@ -591,10 +626,7 @@ impl Runner {
             if !keep || changed {
                 task.abort();
                 let why = if changed { "its command changed" } else { "" };
-                println!(
-                    "{}",
-                    json!({"event": "source_stopped", "source": name, "why": why})
-                );
+                say(json!({"event": "source_stopped", "source": name, "why": why}));
             }
             keep && !changed
         });
@@ -605,20 +637,14 @@ impl Runner {
             let every = match every(&source) {
                 Ok(every) => every,
                 Err(why) => {
-                    println!(
-                        "{}",
-                        json!({"event": "source_refused", "source": source.name, "why": why})
-                    );
+                    say(json!({"event": "source_refused", "source": source.name, "why": why}));
                     continue;
                 }
             };
             // A pattern that does not check would mark nothing as it says.
             if let Some(Err(why)) = source.steer.as_ref().map(super::pattern::check) {
-                println!(
-                    "{}",
-                    json!({"event": "source_refused", "source": source.name,
-                        "why": format!("sonny.sources.{}.steer: {why}", source.name)})
-                );
+                say(json!({"event": "source_refused", "source": source.name,
+                        "why": format!("sonny.sources.{}.steer: {why}", source.name)}));
                 continue;
             }
             let dir = self.dir.join(&source.name);
@@ -637,11 +663,8 @@ impl Runner {
                     )
                 });
                 if let Err(e) = written {
-                    println!(
-                        "{}",
-                        json!({"event": "source_refused", "source": source.name,
-                            "why": format!("{} was not written: {e}", file.display())})
-                    );
+                    say(json!({"event": "source_refused", "source": source.name,
+                            "why": format!("{} was not written: {e}", file.display())}));
                     continue;
                 }
             }
@@ -672,10 +695,7 @@ impl Runner {
                     ))
                 }
             };
-            println!(
-                "{}",
-                json!({"event": "source_started", "source": source.name})
-            );
+            say(json!({"event": "source_started", "source": source.name}));
             self.running
                 .insert(source.name.clone(), (source, stamp, task));
         }
@@ -707,9 +727,8 @@ impl Runner {
         for name in &changed {
             if let Some((.., task)) = self.running.remove(name) {
                 task.abort();
-                println!(
-                    "{}",
-                    json!({"event": "source_stopped", "source": name, "why": "what its subscriptions want changed"})
+                say(
+                    json!({"event": "source_stopped", "source": name, "why": "what its subscriptions want changed"}),
                 );
             }
         }
@@ -793,6 +812,8 @@ struct Health {
     since_ms: Option<u128>,
     /// When its subscribers last heard it is down.
     told: Option<std::time::Instant>,
+    /// The last time they heard it is down and then works again.
+    last: Option<Spell>,
 }
 
 impl Health {
@@ -809,6 +830,10 @@ impl Health {
             self.failed = 0;
             let since = self.since_ms.take();
             self.told.take()?;
+            if let Some(down_ms) = since {
+                let back_ms = super::epoch_ms();
+                self.last = Some(Spell { down_ms, back_ms });
+            }
             let since = since.map(clock).unwrap_or_default();
             return Some(Event::of_lookout(
                 source,
@@ -826,18 +851,32 @@ impl Health {
             return None;
         }
         self.told = Some(now);
+        let mut fields = json!({"failed": why, "stderr": stderr});
+        let last = match self.last {
+            Some(Spell { down_ms, back_ms }) => {
+                fields["last_down_ms"] = json!(down_ms as u64);
+                fields["last_back_ms"] = json!(back_ms as u64);
+                format!(
+                    " It was last down at {} and worked again at {}, {} later.",
+                    clock(down_ms),
+                    clock(back_ms),
+                    lasted(back_ms.saturating_sub(down_ms))
+                )
+            }
+            None => String::new(),
+        };
         Some(Event::of_lookout(
             source,
             "down",
             format!(
                 "The source {} is down: its last {} runs failed, since {}, so nothing from it \
-                 reaches you until it works again, which you will hear. Tell the person, who \
-                 set it up.",
+                 reaches you until it works again, which you will hear.{last} Tell the person, \
+                 who set it up.",
                 source.name,
                 self.failed,
                 clock(since)
             ),
-            json!({"failed": why, "stderr": stderr}),
+            fields,
         ))
     }
 }
@@ -845,6 +884,26 @@ impl Health {
 /// `ms` since the epoch in local time, as messages are stamped.
 pub fn clock(ms: u128) -> String {
     crate::stamp::when((ms / 1000) as i64)
+}
+
+/// How long `ms` lasted, in words: `less than a minute`, `12 minutes`,
+/// `3 hours 5 minutes`, `2 days 4 hours`.
+fn lasted(ms: u128) -> String {
+    let count = |n: u128, unit: &str| match n {
+        1 => format!("1 {unit}"),
+        n => format!("{n} {unit}s"),
+    };
+    let both = |big: String, small: u128, unit: &str| match small {
+        0 => big,
+        small => format!("{big} {}", count(small, unit)),
+    };
+    let minutes = ms / 60_000;
+    match minutes {
+        0 => "less than a minute".to_owned(),
+        1..60 => count(minutes, "minute"),
+        60..1440 => both(count(minutes / 60, "hour"), minutes % 60, "minute"),
+        _ => both(count(minutes / 1440, "day"), minutes % 1440 / 60, "hour"),
+    }
 }
 
 /// Run a source's command again and again, sending each new event, until
@@ -872,17 +931,13 @@ async fn run(
         let failed = match ran {
             Ok(status) if status.success() => None,
             Ok(status) => {
-                println!(
-                    "{}",
-                    json!({"event": "source_failed", "source": source.name, "status": status.to_string()})
+                say(
+                    json!({"event": "source_failed", "source": source.name, "status": status.to_string()}),
                 );
                 Some(status.to_string())
             }
             Err(why) => {
-                println!(
-                    "{}",
-                    json!({"event": "source_failed", "source": source.name, "why": why})
-                );
+                say(json!({"event": "source_failed", "source": source.name, "why": why}));
                 Some(why)
             }
         };
@@ -916,9 +971,9 @@ fn tell(
 ) {
     let told = (health.lock().ok()).and_then(|mut health| {
         let told = health.after(source, failed, stderr, std::time::Instant::now())?;
-        Some((told, health.since_ms))
+        Some((told, health.since_ms, health.last))
     });
-    let Some((told, since_ms)) = told else {
+    let Some((told, since_ms, last)) = told else {
         // Given back at once, so it holds no place meanwhile.
         return drop(place);
     };
@@ -929,7 +984,10 @@ fn tell(
     }
     // And on its own, so a view knows it is down without reading what it
     // printed.
-    shapes::write(health_file.to_path_buf(), health_word(&told, since_ms));
+    shapes::write(
+        health_file.to_path_buf(),
+        health_word(&told, since_ms, last),
+    );
     place.send(Said::Event(Box::new(told)));
 }
 
@@ -1043,9 +1101,8 @@ async fn own(
         if kept {
             let marked = tokio::task::spawn_blocking(move || news.mark_read()).await;
             if !matches!(marked, Ok(true)) {
-                println!(
-                    "{}",
-                    json!({"event": "source_failed", "source": source.name, "why": "its cursor did not save"})
+                say(
+                    json!({"event": "source_failed", "source": source.name, "why": "its cursor did not save"}),
                 );
             }
         }
@@ -1123,14 +1180,14 @@ async fn emit(
 
 /// IDs a source printed lately.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     order: VecDeque<String>,
     ids: HashSet<String>,
 }
 
 impl Seen {
     /// Whether the ID is new, remembering it.
-    fn first(&mut self, id: &str) -> bool {
+    pub(super) fn first(&mut self, id: &str) -> bool {
         if !self.ids.insert(id.to_owned()) {
             return false;
         }
@@ -1162,19 +1219,20 @@ async fn once(
     if source.wants.is_some() {
         command.env("SONNY_SOURCE_WANTS", wants_file(dir));
     }
-    let mut child = command
-        .arg("-c")
-        .arg(&source.command)
-        .env("SONNY_SOURCE", &source.name)
-        .env("SONNY_SOURCE_DIR", dir)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut child = agent_client::process::spawn_tokio(
+        command
+            .arg("-c")
+            .arg(&source.command)
+            .env("SONNY_SOURCE", &source.name)
+            .env("SONNY_SOURCE_DIR", dir)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true),
+    )
+    .map_err(|e| e.to_string())?;
     let _group = child.id().map(|pid| {
         let group = pid as i32;
         if let Ok(mut groups) = GROUPS.lock() {
@@ -1203,10 +1261,7 @@ async fn once(
                 }
                 if logged < STDERR_LINES {
                     logged += 1;
-                    println!(
-                        "{}",
-                        json!({"event": "source_stderr", "source": name, "line": line})
-                    );
+                    say(json!({"event": "source_stderr", "source": name, "line": line}));
                 }
             }
         })
@@ -1222,10 +1277,7 @@ async fn once(
             Read::End => break,
             Read::Line => {}
             Read::Long => {
-                println!(
-                    "{}",
-                    json!({"event": "source_line_skipped", "source": source.name})
-                );
+                say(json!({"event": "source_line_skipped", "source": source.name}));
                 continue;
             }
         }
@@ -1450,6 +1502,65 @@ fn lookout_line(told: &Event, since_ms: Option<u128>) -> String {
 /// An event as kept to test filters on: whole, or with its fields cut as
 /// a shape's examples are when they are too big, which it then says.
 fn recent_line(event: &Event) -> String {
+    recent_kept(event).to_string()
+}
+
+/// [`recent_line`] with `extra` beside the event, as the agent source
+/// keeps who made each task: written once, without copying the event
+/// first, unless it is too big to keep whole.
+pub(super) fn recent_line_with(event: &Event, extra: &[(&str, &Value)]) -> String {
+    #[derive(serde::Serialize)]
+    struct Line<'a> {
+        source: &'a str,
+        id: &'a Option<String>,
+        topic: &'a Option<String>,
+        text: &'a str,
+        from: &'a Option<String>,
+        details: &'a Option<String>,
+        steer: bool,
+        digest: Option<u64>,
+        at_ms: u64,
+        seq: u64,
+        fields: &'a Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        steer_by: &'a Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        lookout: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quote: Option<Value>,
+        #[serde(flatten)]
+        extra: std::collections::BTreeMap<&'a str, &'a Value>,
+    }
+    let line = serde_json::to_string(&Line {
+        source: &event.source,
+        id: &event.id,
+        topic: &event.topic,
+        text: &event.text,
+        from: &event.from,
+        details: &event.details,
+        steer: event.steer,
+        digest: event.digest.map(|d| d.as_secs()),
+        at_ms: event.at_ms as u64,
+        seq: event.seq,
+        fields: &event.fields,
+        steer_by: &event.steer_by,
+        lookout: event.lookout,
+        quote: (event.quote.as_ref()).map(|(bot, message)| json!({"bot": bot, "message": message})),
+        extra: extra.iter().copied().collect(),
+    })
+    .unwrap_or_default();
+    if line.len() <= RECENT_EVENT_BYTES {
+        return line;
+    }
+    let mut kept = recent_kept(event);
+    for (key, value) in extra {
+        kept[*key] = (*value).clone();
+    }
+    kept.to_string()
+}
+
+/// What [`recent_line`] writes, before it is written.
+pub(super) fn recent_kept(event: &Event) -> Value {
     let mut kept = event.to_json();
     if kept.to_string().len() > RECENT_EVENT_BYTES {
         let short = |text: &str| super::cut(text, RECENT_TEXT_CHARS);
@@ -1459,7 +1570,105 @@ fn recent_line(event: &Event) -> String {
             .unwrap_or_else(|| json!({"text": short(&event.text)}));
         kept["cut"] = json!(true);
     }
-    kept.to_string()
+    kept
+}
+
+/// What the lookout itself hears lately, kept as a source's printed
+/// events are, in the same file and bounds (`trim`), but held in memory
+/// and written whole as a shape is, at most every `SHAPE_EVERY` once it
+/// changed: the agent source tells far more than a source prints, most of
+/// it gone from the file again within its bounds, so every event added to
+/// the file and the file cut again on every few would cost more than
+/// telling them. Past the day, nothing is kept: no read needs a topic's
+/// last word here.
+pub(super) struct Kept {
+    file: PathBuf,
+    /// When each was heard, in epoch ms, and its line, oldest first.
+    lines: VecDeque<(u128, String)>,
+    bytes: u64,
+    /// Its bounds left out an event of the day: the oldest kept says so.
+    dropped: bool,
+    changed: bool,
+    written: Option<std::time::Instant>,
+}
+
+impl Kept {
+    /// What the file holds, taken up again.
+    pub(super) fn read(file: PathBuf) -> Kept {
+        let mut kept = Kept {
+            file,
+            lines: VecDeque::new(),
+            bytes: 0,
+            dropped: false,
+            changed: false,
+            written: None,
+        };
+        let text = std::fs::read_to_string(&kept.file).unwrap_or_default();
+        for line in text.lines() {
+            let Ok(read) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(at) = read["at_ms"].as_u64() else {
+                continue;
+            };
+            kept.dropped |= read[DROPPED_BEFORE] == true;
+            kept.add(u128::from(at), line.to_owned());
+        }
+        kept.changed = false;
+        kept
+    }
+
+    /// An event as kept ([`recent_kept`]), heard at `at_ms`.
+    pub(super) fn add(&mut self, at_ms: u128, line: String) {
+        self.bytes += line.len() as u64 + 1;
+        self.lines.push_back((at_ms, line));
+        while self.lines.len() > RECENT_EVENTS || self.bytes > RECENT_BYTES * 3 / 4 {
+            let Some((_, gone)) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= gone.len() as u64 + 1;
+            self.dropped = true;
+        }
+        self.changed = true;
+    }
+
+    /// Written whole, by the one thread that writes shapes, once it
+    /// changed and `SHAPE_EVERY` passed since it was last, or at once
+    /// (`now`); what is older than the day goes first.
+    pub(super) fn flush(&mut self, now: bool) {
+        let due = (self.written).is_none_or(|at| at.elapsed() >= SHAPE_EVERY);
+        if !self.changed || !(now || due) {
+            return;
+        }
+        let since = super::epoch_ms().saturating_sub(RECENT_SPAN.as_millis());
+        while let Some((at, gone)) = self.lines.front()
+            && *at < since
+        {
+            self.bytes -= gone.len() as u64 + 1;
+            self.lines.pop_front();
+        }
+        let mut body = String::with_capacity(self.bytes as usize);
+        for (n, (_, line)) in self.lines.iter().enumerate() {
+            match (n, self.dropped) {
+                (0, true) => {
+                    let mut marked: Value = serde_json::from_str(line).unwrap_or_default();
+                    marked[DROPPED_BEFORE] = json!(true);
+                    body.push_str(&marked.to_string());
+                }
+                _ => body.push_str(line),
+            }
+            body.push('\n');
+        }
+        shapes::write(self.file.clone(), body);
+        self.changed = false;
+        self.written = Some(std::time::Instant::now());
+    }
+}
+
+/// Waits for every line and shape handed over before it to be written.
+#[cfg(test)]
+pub(super) fn kept_written() {
+    shapes::written();
 }
 
 /// A line that clears what its source last said of a topic, as an MQTT
@@ -1583,6 +1792,16 @@ pub struct Recent {
 
 /// The events `source` printed since `since_ms`, oldest first, as kept.
 pub fn recent(store: &Path, source: &str, since_ms: u128) -> Recent {
+    recent_and(store, source, since_ms, |_| ())
+}
+
+/// As [`recent`], handing `also` each event's line as kept, in order.
+pub fn recent_and(
+    store: &Path,
+    source: &str,
+    since_ms: u128,
+    mut also: impl FnMut(&Value),
+) -> Recent {
     let file = recent_file(&super::beside(store, ".sources"), source);
     let Ok(text) = std::fs::read_to_string(file) else {
         return Recent::default();
@@ -1602,6 +1821,7 @@ pub fn recent(store: &Path, source: &str, since_ms: u128) -> Recent {
         if let Some((_, held)) = &mut whole_from {
             *held += 1;
         }
+        also(&kept);
         recent.events.push((event, kept["cut"] == true));
     }
     recent.whole_from = whole_from.filter(|&(from, _)| from > since_ms);
@@ -2092,6 +2312,42 @@ pub fn listed(store: &Path, names: &[String], subs: &[super::subs::Sub]) -> (Vec
     (listed, examples)
 }
 
+/// Each field the events `heard` had, newest first, by name: its kinds
+/// and an example from the newest event that had it, as a source's shape
+/// says them ([`listed`]), at most `SHAPE_FIELDS`. Words a note quotes
+/// from where they were written are said as the note says them.
+pub fn heard_fields<'a>(
+    heard: impl IntoIterator<Item = &'a Event>,
+) -> serde_json::Map<String, Value> {
+    let mut fields: std::collections::BTreeMap<String, (Vec<&'static str>, String)> =
+        std::collections::BTreeMap::new();
+    for event in heard {
+        let mut seen = Vec::new();
+        flatten("", &event.fields, 0, &mut seen);
+        for (name, value) in seen {
+            let example = match (name.as_str(), event.quote.is_some()) {
+                ("text", true) => json!(event.text),
+                _ => value.clone(),
+            };
+            let full = fields.len() >= SHAPE_FIELDS;
+            match fields.get_mut(&name) {
+                Some((kinds, _)) if !kinds.contains(&kind(value)) => kinds.push(kind(value)),
+                Some(_) => {}
+                None if !full => {
+                    let example = cut(&example.to_string(), EXAMPLE_CHARS);
+                    fields.insert(name, (vec![kind(value)], example));
+                }
+                None => {}
+            }
+        }
+    }
+    (fields.into_iter())
+        .map(|(name, (kinds, example))| {
+            (name, json!(format!("{}, as {example}", kinds.join(" or "))))
+        })
+        .collect()
+}
+
 /// These sources by name, each with how many events its shape counts,
 /// as a `follows` listing names them: `source` shows one whole.
 pub fn counted(store: &Path, names: &[String]) -> Vec<Value> {
@@ -2131,9 +2387,9 @@ pub fn fields_seen(store: &Path, source: &str) -> Option<Vec<String>> {
 }
 
 /// The note: each event under its header, oldest first, and what the
-/// lookout itself has to say of what waits: how many, and when it heard
-/// the first of them.
-pub fn note(heard: &[Heard], waiting: &[Heard], unkept: Option<&str>) -> String {
+/// lookout itself has to say of what was ready and waits for the next:
+/// how many, and when it heard the first of them.
+pub fn note(heard: &[Heard], waiting: &[&Heard], unkept: Option<&str>) -> String {
     let mut lines: Vec<String> = heard.iter().map(line).collect();
     if let Some(oldest) = waiting.iter().map(|heard| heard.event.at_ms).min() {
         let more = waiting.len();
@@ -2248,6 +2504,76 @@ mod tests {
             ("commons", Some("sqlite-stalls"))
         );
         assert_eq!(named("slack"), ("slack", None));
+    }
+
+    #[test]
+    fn a_line_kept_with_more_beside_it_reads_as_the_event_kept() {
+        let mut event = Event::parse(
+            "tasks",
+            r#"{"text": "hi", "topic": "t", "id": "t/1/wrote"}"#,
+            5,
+        )
+        .unwrap();
+        event.quote = Some(("t".into(), 1));
+        event.steer = true;
+        event.steer_by = Some("mine".into());
+        let makers = json!(["lead"]);
+        let check = |event: &Event| {
+            let mut read: Value =
+                serde_json::from_str(&recent_line_with(event, &[("makers", &makers)])).unwrap();
+            assert_eq!(read["makers"], makers);
+            read.as_object_mut().unwrap().remove("makers");
+            assert_eq!(read, recent_kept(event));
+        };
+        check(&event);
+        // Too big to keep whole: cut as any kept event is.
+        event.text = "x".repeat(RECENT_EVENT_BYTES);
+        Arc::make_mut(&mut event.fields)["text"] = json!(event.text);
+        check(&event);
+        assert!(recent_kept(&event)["cut"] == true);
+    }
+
+    #[test]
+    fn what_the_lookout_keeps_of_its_own_is_bounded_as_a_sources_file() {
+        let dir = std::env::temp_dir().join(format!("kept-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = recent_file(&dir, "tasks");
+        let now = super::super::epoch_ms();
+        let line = |n: usize, at: u128| {
+            json!({"source": "tasks", "topic": "t", "text": format!("event {n}"), "at_ms": at as u64,
+                "seq": n})
+            .to_string()
+        };
+        let mut kept = Kept::read(file.clone());
+        // Older than the day: gone at the write.
+        kept.add(
+            now - RECENT_SPAN.as_millis() - 1,
+            line(0, now - RECENT_SPAN.as_millis() - 1),
+        );
+        for n in 1..=RECENT_EVENTS + 5 {
+            kept.add(now - 1000, line(n, now - 1000));
+        }
+        kept.flush(true);
+        shapes::written();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // The newest 2,000, the oldest saying events of the day before it
+        // were left out, as a test reads it.
+        assert_eq!(lines.len(), RECENT_EVENTS);
+        assert_eq!(lines[0]["text"], "event 6");
+        assert_eq!(lines[0][DROPPED_BEFORE], true);
+        assert!(lines[1].get(DROPPED_BEFORE).is_none());
+        // Taken up again as it was, and not written again unchanged.
+        let mut again = Kept::read(file.clone());
+        assert_eq!(again.lines.len(), RECENT_EVENTS);
+        assert!(again.dropped);
+        assert!(!again.changed);
+        again.flush(true);
+        assert!(again.written.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2833,8 +3159,8 @@ mod tests {
                 heard(topical, &["eng"]),
             ],
             &[
-                heard(event("later", None), &["all"]),
-                heard(older, &["all"]),
+                &heard(event("later", None), &["all"]),
+                &heard(older, &["all"]),
             ],
             Some("5 more events from slack came 3 minutes ago, and they were not kept"),
         );
@@ -3443,6 +3769,115 @@ mod tests {
             assert_eq!(mine.0[0].0, PathBuf::from(home).join("poll.py"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_source_down_again_says_when_it_last_came_back() {
+        let source = source(None);
+        let mut health = Health::default();
+        let now = std::time::Instant::now();
+        let fail_thrice = |health: &mut Health| {
+            let failed = || Some("exit status: 1".to_owned());
+            assert!(health.after(&source, failed(), Vec::new(), now).is_none());
+            assert!(health.after(&source, failed(), Vec::new(), now).is_none());
+            health.after(&source, failed(), Vec::new(), now).unwrap()
+        };
+        // Down for the first time: nothing of an earlier spell.
+        let first = fail_thrice(&mut health);
+        assert!(!first.text.contains("last down"), "{}", first.text);
+        assert!(
+            first
+                .text
+                .ends_with("which you will hear. Tell the person, who set it up.")
+        );
+        assert_eq!(
+            (&first.fields["last_down_ms"], &first.fields["last_back_ms"]),
+            (&Value::Null, &Value::Null)
+        );
+        let down_ms = health.since_ms.unwrap();
+        // Back, then down again: the note says the spell before.
+        assert!(health.after(&source, None, Vec::new(), now).is_some());
+        let spell = health.last.unwrap();
+        assert_eq!(spell.down_ms, down_ms);
+        assert!(spell.back_ms >= spell.down_ms);
+        let again = fail_thrice(&mut health);
+        let said = format!(
+            "which you will hear. It was last down at {} and worked again at {}, less than a \
+             minute later. Tell the person, who set it up.",
+            clock(spell.down_ms),
+            clock(spell.back_ms)
+        );
+        assert!(again.text.ends_with(&said), "{}", again.text);
+        assert_eq!(again.fields["last_down_ms"], json!(spell.down_ms as u64));
+        assert_eq!(again.fields["last_back_ms"], json!(spell.back_ms as u64));
+        // Back again, the newest spell is the one kept.
+        assert!(health.after(&source, None, Vec::new(), now).is_some());
+        assert!(health.last.unwrap().down_ms >= spell.back_ms);
+    }
+
+    #[test]
+    fn a_sources_last_recovery_is_kept_in_its_health_file_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("lookout-last-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = health_file(&dir, "slack");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // A file from before kept no recovery: none, and the note says none.
+        let older = json!({"down": false, "since_ms": null, "at_ms": 9000,
+            "failed": null, "stderr": null});
+        std::fs::write(&file, older.to_string()).unwrap();
+        assert_eq!(read_last(&file), None);
+        assert_eq!(Lasting::after(&file).health.lock().unwrap().last, None);
+        // Back after a spell, as the lookout writes it.
+        let source = source(None);
+        let mut health = Health::default();
+        let now = std::time::Instant::now();
+        for _ in 0..DOWN_AFTER {
+            health.after(&source, Some("exit status: 1".into()), Vec::new(), now);
+        }
+        let back = health.after(&source, None, Vec::new(), now).unwrap();
+        let word = health_word(&back, health.since_ms, health.last);
+        std::fs::write(&file, word).unwrap();
+        let spell = health.last.unwrap();
+        assert_eq!(read_last(&file), Some(spell));
+        assert_eq!(read_down(&file), None);
+        // A new lookout reads it, and its next down note says it.
+        let lasting = Lasting::after(&file);
+        let mut health = lasting.health.lock().unwrap();
+        assert_eq!(health.last, Some(spell));
+        for _ in 1..DOWN_AFTER {
+            health.after(&source, Some("exit status: 1".into()), Vec::new(), now);
+        }
+        let down = health
+            .after(&source, Some("exit status: 1".into()), Vec::new(), now)
+            .unwrap();
+        assert!(
+            down.text
+                .contains(&format!("It was last down at {}", clock(spell.down_ms)))
+        );
+        // Still kept while it is down, so a restart then says it too.
+        let word = health_word(&down, health.since_ms, health.last);
+        std::fs::write(&file, word).unwrap();
+        assert!(read_down(&file).is_some());
+        assert_eq!(read_last(&file), Some(spell));
+        drop(health);
+        let lasting = Lasting::after(&file);
+        assert_eq!(lasting.health.lock().unwrap().last, Some(spell));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn how_long_a_spell_lasted_is_said_in_words() {
+        let minute = 60_000;
+        assert_eq!(lasted(59_999), "less than a minute");
+        assert_eq!(lasted(minute), "1 minute");
+        assert_eq!(lasted(12 * minute), "12 minutes");
+        assert_eq!(lasted(60 * minute), "1 hour");
+        assert_eq!(lasted(185 * minute), "3 hours 5 minutes");
+        assert_eq!(lasted(24 * 60 * minute), "1 day");
+        assert_eq!(
+            lasted((2 * 24 + 4) * 60 * minute + 7 * minute),
+            "2 days 4 hours"
+        );
     }
 
     #[test]

@@ -366,9 +366,9 @@ fn automation(words: &[String], output: &str, failed: bool) -> Option<Said> {
                     .push(Line::from(first_line(message)).italic().dim());
             }
         }
-        "rm" => said.verb = "Removed the automation".into(),
+        "remove" => said.verb = "Removed the automation".into(),
         "run" | "fire" => said.verb = "Ran the automation".into(),
-        "ls" => said.verb = "Listed the automations".into(),
+        "list" => said.verb = "Listed the automations".into(),
         _ => return None,
     }
     if let Some(refusal) = refusal {
@@ -527,7 +527,7 @@ fn agent(words: &[String], stdin: Option<&str>, output: &str, failed: bool) -> O
             };
             for (name, status) in rows {
                 said.under.push(Line::from(vec![
-                    crate::status::mark(&status),
+                    crate::status::protocol_mark(&status),
                     Span::raw(name),
                     Span::raw(format!(" {status}")).dim(),
                 ]));
@@ -1204,6 +1204,12 @@ pub fn declared(name: &str, arguments: &Value, failed: bool) -> Option<Said> {
                 _ => said("Listed automations", ""),
             },
         ),
+        // With no question, it lists what was asked: no card.
+        crate::asks::TOOL if crate::asks::lists(arguments) => Some(match field("read") {
+            Some(id) => said("Read the question", id),
+            None if arguments["open"] == true => said("Listed the open questions", ""),
+            None => said("Listed the questions", ""),
+        }),
         crate::asks::TOOL => {
             let ask = crate::asks::call("", arguments)?;
             let mut said = Said {
@@ -1256,14 +1262,8 @@ pub fn agents(name: &str, arguments: &Value, output: Option<&str>, failed: bool)
             let to = arguments["to"].as_str()?.trim();
             said.what = to.to_owned();
             let status = reply.as_ref().and_then(|r| r["status"].as_str());
-            let interrupted = reply
-                .as_ref()
-                .is_some_and(|r| !r["interrupted_turn"].is_null());
             said.verb = match (status, arguments["delivery"].as_str()) {
-                _ if interrupted => "Interrupted",
-                // Asked to, but it had no turn running: a message alone.
                 (Some("running"), _) => "Started a turn for",
-                (None, _) if arguments["interrupt"] == true => "Interrupted",
                 (_, Some("queue")) => "Queued for",
                 _ => "Steered",
             }
@@ -1296,6 +1296,9 @@ pub fn agents(name: &str, arguments: &Value, output: Option<&str>, failed: bool)
                 said.under.push(dim(format!("{agent} wants {tool}")));
             }
         }
+        "list_agents" if arguments["usage"] == true => {
+            said.verb = "Checked tokens spent".into();
+        }
         "list_agents" => {
             said.verb = match arguments["name"].as_str() {
                 None if arguments["running"] == true => "Listed running agents".into(),
@@ -1312,7 +1315,7 @@ pub fn agents(name: &str, arguments: &Value, output: Option<&str>, failed: bool)
             for row in rows.into_iter().flatten() {
                 let status = row["status"].as_str().unwrap_or_default().to_owned();
                 said.under.push(Line::from(vec![
-                    crate::status::mark(&status),
+                    crate::status::protocol_mark(&status),
                     Span::raw(row["name"].as_str().unwrap_or_default().to_owned()),
                     Span::raw(format!(" {status}")).dim(),
                 ]));
@@ -1772,26 +1775,6 @@ Keep the rest.'"#,
         );
         let queued = json!({"to": "shop.fix", "message": "m", "delivery": "queue"});
         assert_eq!(send(queued, json!({"status": "queued"})).0, "Queued for");
-        let interrupt = json!({"to": "shop.fix", "message": "m", "interrupt": true});
-        assert_eq!(
-            send(
-                interrupt.clone(),
-                json!({"status": "queued", "interrupted_turn": 3})
-            )
-            .0,
-            "Interrupted"
-        );
-        // It had no turn running: the message started one.
-        assert_eq!(
-            send(interrupt.clone(), json!({"status": "running"})).0,
-            "Started a turn for"
-        );
-        assert_eq!(
-            agents("send_message", &interrupt, None, false)
-                .unwrap()
-                .verb,
-            "Interrupted"
-        );
 
         let listed =
             |arguments: Value| agents("list_agents", &arguments, None, false).unwrap().verb;
@@ -1806,6 +1789,18 @@ Keep the rest.'"#,
             "Listed agents named *fix*"
         );
         assert_eq!(listed(json!({"running": true})), "Listed running agents");
+        let spent = json!({"bots": [{"bot": "shop.fix", "turns": 1}]}).to_string();
+        let said = agents(
+            "list_agents",
+            &json!({"usage": true, "since_ms": 1}),
+            Some(&spent),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (said.verb.as_str(), said.under.len()),
+            ("Checked tokens spent", 0)
+        );
         let rows = json!({"bots": [{"name": "shop.fix", "status": "running"}]}).to_string();
         let said = agents("list_agents", &json!({}), Some(&rows), false).unwrap();
         assert!(
@@ -1920,7 +1915,7 @@ Keep the rest.'"#,
         let under: Vec<String> = refused.under.iter().map(text).collect();
         assert_eq!(under, ["Brief me", "needs macOS (automations_unsupported)"]);
         let removed = said_or_none(
-            r#""$HOME/.agent/automation" rm watch"#,
+            r#""$HOME/.agent/automation" remove watch"#,
             r#"{"removed":"watch"}"#,
         );
         assert_eq!(

@@ -12,6 +12,7 @@
 //! Last, the commands the agents left running, which the daemon is asked
 //! for (`commands`): Enter opens a row's agent, and x stops one.
 use crate::commands::{self, Commands};
+use crate::reading::{self, Before};
 use crate::{kept, lookout, trigger};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -32,8 +33,11 @@ pub enum Kind {
     /// `unreadable-SERVER` fact.
     Server,
     /// The nightly memory cleanup Sonny turns on by default, which it
-    /// could not schedule ([`trigger::cleanup_unscheduled`]).
+    /// could not schedule ([`crate::cleanup::unscheduled`]).
     Setup,
+    /// The nightly memory cleanup, a job of the scheduler
+    /// ([`crate::cleanup`]).
+    Cleanup,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -389,8 +393,82 @@ pub fn read_around(
         let (view, cleanup) = memory(&home, &scope.project);
         items.extend(servers(&view));
         items.extend(unscheduled(cleanup));
+        items.extend(nightly(&home));
     }
     items
+}
+
+/// The nightly memory cleanup, as its job and its nights' file say, read
+/// again only once either changes.
+fn nightly(home: &Path) -> Option<Item> {
+    static KEPT: kept::Slot<Option<Value>> = kept::Slot::new(None);
+    let paths = crate::cleanup::paths(home);
+    kept::read(&KEPT, &home.to_string_lossy(), paths, || {
+        (crate::cleanup::row(home), None)
+    })
+    .map(|row| cleanup_item(&row))
+}
+
+/// The nightly memory cleanup's row: what its last night found, and how
+/// its agent's turn ended. The person's own, as its agents are: a window
+/// shows it when it failed.
+fn cleanup_item(row: &Value) -> Item {
+    let ago_of = |ms: &Value| {
+        ms.as_u64()
+            .map(|at| ago(now_ms().saturating_sub(at) / 1000))
+            .unwrap_or_default()
+    };
+    let looked = &row["looked"];
+    let mut facts = Vec::new();
+    let mut failed = None;
+    match looked["found"].as_str() {
+        Some("unchanged") => {
+            facts.push(format!("checked {}, nothing new", ago_of(&looked["at_ms"])))
+        }
+        Some("busy") => facts.push(looked["detail"].as_str().unwrap_or("busy").to_owned()),
+        Some("failed") => failed = Some(first_line(looked["detail"].as_str().unwrap_or("failed"))),
+        _ => {}
+    }
+    let night = row["running"].as_object().or(row["last"].as_object());
+    let bot = night
+        .and_then(|night| night.get("bot")?.as_str())
+        .unwrap_or(agent_client::memory::AGENT)
+        .to_owned();
+    match (row["running"].is_object(), row["last"]["ended"].as_str()) {
+        (true, _) => facts.push(format!("{bot} working")),
+        (false, Some(ended)) => {
+            facts.push(format!(
+                "{bot} {} {}",
+                ended.split(':').next().unwrap_or(ended),
+                ago_of(&row["last"]["ended_ms"])
+            ));
+            if let Some(why) = ended.strip_prefix("failed: ").filter(|_| failed.is_none()) {
+                failed = Some(first_line(why));
+            }
+        }
+        (false, None) if looked.is_null() => facts.push("not run yet".into()),
+        _ => {}
+    }
+    let model = row["model"].as_str().unwrap_or_default();
+    Item {
+        kind: Kind::Cleanup,
+        name: agent_client::memory::AGENT.into(),
+        bot: agent_client::memory::AGENT.into(),
+        bots: vec![bot],
+        when: row["when"].as_str().unwrap_or_default().to_owned(),
+        what: format!("a new agent each night on {}", crate::models::label(model)),
+        facts,
+        own: false,
+        failed,
+        episode: None,
+        sources: Vec::new(),
+        handle: None,
+        fired_ms: looked["at_ms"].as_u64(),
+        message: String::new(),
+        sub: None,
+        reminder: None,
+        row: row.clone(),
+    }
 }
 
 /// The memory's facts the person's and `project`'s, and why the nightly
@@ -402,12 +480,12 @@ fn memory(home: &Path, project: &str) -> (Value, Option<(String, i64)>) {
     let paths = vec![
         root.clone(),
         root.join("projects").join(project),
-        trigger::cleanup_unscheduled_path(home),
+        crate::cleanup::unscheduled_path(home),
     ];
     let key = format!("{}\0{project}", home.display());
     kept::read(&KEPT, &key, paths, || {
         let view = agent_client::memory::view(&root, Some(project));
-        ((view, trigger::cleanup_unscheduled(home)), None)
+        ((view, crate::cleanup::unscheduled(home)), None)
     })
 }
 
@@ -530,11 +608,15 @@ fn trigger_item(row: &Value, bots: Vec<String>) -> Item {
     // once a later check answers: the check, not that fire, is what holds.
     let gate_broke = last["gate"] == "failed";
     let mut fired_ms = last["fired_ms"].as_u64();
-    facts.push(match row["runs"].as_u64() {
-        Some(runs) => format!("sent {sent} of {runs}"),
-        None if sent == 0 && last.is_null() => "not run yet".into(),
-        None => format!("sent {sent}"),
+    facts.push(match sent {
+        0 if last.is_null() => "not run yet".into(),
+        sent => format!("sent {sent}"),
     });
+    // Its runs are its times or events come, whatever each did.
+    if let Some(runs) = row["runs"].as_u64() {
+        let ticks = row["ticks"].as_u64().unwrap_or(0);
+        facts.push(format!("ran {ticks} of {runs}"));
+    }
     if let Some(until) = row["until"].as_str() {
         let until = trigger::moment(until).map_or_else(|_| until.to_owned(), trigger::date);
         facts.push(format!("until {until}"));
@@ -766,6 +848,9 @@ pub struct View {
     /// The tasks as `/status` last read them, whose agents a follow's
     /// page lists.
     tasks: Arc<Vec<crate::status::Task>>,
+    /// The questions answered and not read yet, by agent and call, whose
+    /// reminders are not listed: answered, a question's reminder goes.
+    answered: Vec<(String, String)>,
     /// What the open follow's page says beyond its settings.
     follow: Follow,
     /// When the open automation's page says it runs next, in seconds.
@@ -777,6 +862,10 @@ pub struct View {
     /// Whether the scheduler runs, read beside the window while it lists
     /// an automation.
     scheduler: SchedulerState,
+    /// When the view opened, and when the open page did: the signs of
+    /// the reads they wait on count from them.
+    opened: std::time::Instant,
+    paged: std::time::Instant,
     /// `ctrl+f`: what is typed narrows the rows to those that say it, and
     /// the row picked when the find began, which `esc` puts back.
     finding: Option<crate::find::Find<usize>>,
@@ -832,6 +921,12 @@ impl Output {
         read.asking = false;
         read.handle = handle.to_owned();
         read.said = said;
+    }
+
+    /// Whether nothing was read for `handle` yet.
+    fn waits(&self, handle: &str) -> bool {
+        let read = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        read.handle != handle
     }
 
     /// What was last read for `handle`.
@@ -1177,11 +1272,14 @@ impl View {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
             output: Output::default(),
             scheduler: SchedulerState::default(),
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             finding: None,
         };
         view.reload();
@@ -1362,6 +1460,7 @@ impl View {
             &self.turns,
             &self.scope,
         );
+        items.retain(|item| !self.answers(item));
         items.sort_by_key(|item| (item.failed.is_none(), item.kind != Kind::Trigger));
         self.items = items;
         let at = picked
@@ -1448,7 +1547,12 @@ impl View {
     /// says: none for one that waits on a file or a commit.
     fn read_next_run(&self) -> Option<i64> {
         self.page.as_ref().filter(|page| page.handle.is_none())?;
-        let item = (self.items.get(self.selected)).filter(|item| item.kind == Kind::Trigger)?;
+        let item = self.items.get(self.selected)?;
+        if item.kind == Kind::Cleanup {
+            let cron = trigger::cron(item.when.strip_prefix("cron ")?).ok()?;
+            return crate::scheduler::next_after(&cron.entries, (now_ms() / 1000) as i64);
+        }
+        (item.kind == Kind::Trigger).then_some(())?;
         let next = next_runs(self.store_id.as_deref()?);
         next.get(&item.name).copied()
     }
@@ -1456,6 +1560,27 @@ impl View {
     /// The tasks as `/status` read them now.
     pub fn set_tasks(&mut self, tasks: &Arc<Vec<crate::status::Task>>) {
         self.tasks = tasks.clone();
+    }
+
+    /// The questions answered and not read yet, by agent and call, as
+    /// the window hears them now.
+    pub fn set_answered(&mut self, answered: Vec<(String, String)>) {
+        self.answered = answered;
+        let items = std::mem::take(&mut self.items);
+        self.items = items
+            .into_iter()
+            .filter(|item| !self.answers(item))
+            .collect();
+        self.selected = self.selected.min(self.rows().saturating_sub(1));
+    }
+
+    /// Whether `item` is the reminder of a question answered, not read
+    /// yet.
+    fn answers(&self, item: &Item) -> bool {
+        (item.reminder.as_ref()).is_some_and(|reminder| {
+            (self.answered.iter())
+                .any(|(bot, call)| *bot == reminder.asker && *call == reminder.call)
+        })
     }
 
     /// The follow whose page is open, and whom it is for.
@@ -1660,7 +1785,10 @@ impl View {
     /// follow or a command.
     fn has_page(&self) -> bool {
         match self.items.get(self.selected) {
-            Some(item) => matches!(item.kind, Kind::Trigger | Kind::Subscription),
+            Some(item) => matches!(
+                item.kind,
+                Kind::Trigger | Kind::Subscription | Kind::Cleanup
+            ),
             None => self.command().is_some(),
         }
     }
@@ -1679,6 +1807,7 @@ impl View {
             done_open: false,
             source: None,
         });
+        self.paged = std::time::Instant::now();
         self.read_page();
     }
 
@@ -1827,6 +1956,9 @@ impl View {
             Kind::Subscription => {
                 lookout::subs::remove(&self.store, &item.bot, &item.name).map(drop)
             }
+            Kind::Cleanup => std::env::var_os("HOME")
+                .ok_or_else(|| "no HOME".to_owned())
+                .and_then(|home| crate::cleanup::unschedule(Path::new(&home)).map(drop)),
             Kind::Server | Kind::Setup => return,
         };
         self.notice = Some(match done {
@@ -1882,23 +2014,22 @@ impl View {
         let mut at = 0;
         // Said empty once the commands are read too, a moment after it
         // opens.
+        // Nothing listed until the commands are read too, a moment after
+        // it opens: it says it reads them.
         if self.rows() == 0 && !self.commands.read() {
+            out.push(Line::default());
+            out.extend(reading::lines(Before::Reading(self.opened)));
             return (out, 0, Vec::new(), links);
         }
         if self.rows() == 0 && self.commands.error.is_none() {
             out.push(Line::default());
-            out.push(Line::from(
+            out.extend(reading::lines(Before::Empty(
                 "Nothing runs in the background for these agents.",
-            ));
-            out.push(
-                Line::from(
+                &[
                     "An agent adds an automation with its automations tool, and a follow with its follows tool.",
-                )
-                .dim(),
-            );
-            out.push(
-                Line::from("A command an agent leaves running shows here until it ends.").dim(),
-            );
+                    "A command an agent leaves running shows here until it ends.",
+                ],
+            )));
             return (out, 0, Vec::new(), links);
         }
         // What failed first, whatever it is; then the rest by kind.
@@ -1967,10 +2098,11 @@ impl View {
             .count();
         if let Some(error) = &self.commands.error {
             out.push(Line::default());
-            out.push(Line::from(vec![
-                Span::raw("✗ ").fg(Color::Red),
-                Span::raw(format!("could not read what runs: {error}")),
-            ]));
+            out.push(crate::reading::failed("what runs", error));
+        } else if !self.commands.read() {
+            // The commands, still read, under what is listed.
+            out.push(Line::default());
+            out.extend(reading::lines(Before::Reading(self.opened)));
         } else if shown > 0 {
             out.push(Line::default());
             out.push(Line::from(vec![
@@ -2156,15 +2288,21 @@ impl View {
                 about.push(vec![(format!("pid {pid}"), None)]);
             }
             let handle = row["handle"].as_str().unwrap_or_default();
-            if let Some(said) = self.output.of(handle) {
+            let fields = match self.output.of(handle) {
+                Some(said) => output_fields(&said),
+                // Its output, in the place it will take, until first read.
+                None if self.output.waits(handle) => vec![(
+                    "output",
+                    vec![Field {
+                        spans: vec![reading::sign(self.paged)],
+                        link: None,
+                    }],
+                )],
+                None => Vec::new(),
+            };
+            if !fields.is_empty() {
                 let pick = self.page.as_ref().and_then(|page| page.pick);
-                lay(
-                    output_fields(&said),
-                    width,
-                    pick,
-                    &mut body,
-                    &mut body_links,
-                );
+                lay(fields, width, pick, &mut body, &mut body_links);
             }
         } else if let Some((item, reminder)) = (self.items.get(self.selected))
             .and_then(|item| Some((item.clone(), item.reminder.clone()?)))
@@ -2201,31 +2339,26 @@ impl View {
             ));
         } else if let Some(item) = self.items.get(self.selected).cloned() {
             out.push(Line::from(item.name.clone()).bold());
-            let start = &item.row["start"];
             match item.kind {
                 Kind::Subscription => about.push(vec![
                     ("follow for ".into(), None),
                     (short(&item.bot), Some(item.bot.clone())),
                 ]),
-                // One that starts its agent each run has none of its own
-                // to link.
-                _ if start["fresh"] == true => {
-                    about.push(vec![(
-                        format!("starts {} each run", short(&item.bot)),
-                        None,
-                    )]);
-                    let model = start["model"].as_str().unwrap_or_default();
-                    about.push(vec![(crate::models::label(model), None)]);
+                // Sonny's own job, each night on a new agent: the last
+                // one's a link once there is one.
+                Kind::Cleanup => {
+                    about.push(vec![("Sonny's nightly memory cleanup".into(), None)]);
+                    if let Some(night) = item.bots.first().filter(|bot| **bot != item.bot) {
+                        about.push(vec![
+                            ("last night in ".into(), None),
+                            (short(night), Some(night.clone())),
+                        ]);
+                    }
                 }
-                // One whose agent its first run starts names it in plain
-                // words until it is there.
-                _ => {
-                    let there = start.is_null() || item.row["bot_id"].is_i64();
-                    about.push(vec![
-                        ("automation for ".into(), None),
-                        (short(&item.bot), there.then(|| item.bot.clone())),
-                    ]);
-                }
+                _ => about.push(vec![
+                    ("automation for ".into(), None),
+                    (short(&item.bot), Some(item.bot.clone())),
+                ]),
             }
             if let Some(by) = item.row["by"].as_str() {
                 about.push(vec![
@@ -2248,6 +2381,17 @@ impl View {
             let fields: Vec<(&str, Vec<Field>)> = match &item.sub {
                 Some(sub) => self.follow_fields(sub, &item.bot, width),
                 None if item.kind == Kind::Trigger => self.automation_fields(&item),
+                None if item.kind == Kind::Cleanup => vec![
+                    (
+                        "when",
+                        vec![Field::text(when_words(
+                            &item.when,
+                            self.next_run,
+                            (now_ms() / 1000) as i64,
+                        ))],
+                    ),
+                    ("runs", vec![Field::text(item.what.clone())]),
+                ],
                 None => vec![("when", vec![Field::text(item.when.clone())])],
             };
             // The links in the line under the name come first.
@@ -2613,7 +2757,7 @@ impl View {
 
     /// An automation's fields on its page: when it runs and when next,
     /// its check and what that last said, its last run and the agent it
-    /// ran in, what is left of it, and its budget.
+    /// ran in, and what is left of it.
     fn automation_fields(&self, item: &Item) -> Vec<(&'static str, Vec<Field>)> {
         let row = &item.row;
         let now = (now_ms() / 1000) as i64;
@@ -2660,8 +2804,8 @@ impl View {
         }
         let mut left = Vec::new();
         if let Some(runs) = row["runs"].as_u64() {
-            let sent = row["sent"].as_u64().unwrap_or(0);
-            left.push(format!("{} of {runs} runs", runs.saturating_sub(sent)));
+            let ticks = row["ticks"].as_u64().unwrap_or(0);
+            left.push(format!("{} of {runs} runs", runs.saturating_sub(ticks)));
         }
         if let Some(until) = row["until"].as_str() {
             let until = trigger::moment(until).map_or_else(|_| until.to_owned(), trigger::date);
@@ -2672,19 +2816,6 @@ impl View {
         }
         if !left.is_empty() {
             fields.push(("left", vec![Field::text(left.join(" · "))]));
-        }
-        if let Some(tokens) = row["turn_budget_tokens"].as_u64() {
-            let what = match row["budget_counts"].as_str() {
-                Some("work") => " of work",
-                _ => "",
-            };
-            fields.push((
-                "budget",
-                vec![Field::text(format!(
-                    "{} tokens{what} a run",
-                    thousands(tokens)
-                ))],
-            ));
         }
         fields
     }
@@ -2714,15 +2845,7 @@ impl View {
                 .unwrap_or(&item.bot)
                 .to_owned()
         });
-        let ended = match (last["outcome"].as_str(), last["turn_status"].as_str()) {
-            (Some("sent"), None) => Some("working".to_owned()),
-            (Some("sent"), Some("completed")) => None,
-            (Some("sent"), Some("failed")) => Some("its turn failed".into()),
-            (Some("sent"), Some(status)) => Some(status.to_owned()),
-            (Some("failed"), _) => Some("it could not send".into()),
-            (Some(outcome), _) => Some(outcome.to_owned()),
-            (None, _) => None,
-        };
+        let ended = ending(last["outcome"].as_str(), last["turn_status"].as_str());
         let when = ago(now_ms().saturating_sub(fired) / 1000);
         let mut spans = match &bot {
             Some(bot) => vec![
@@ -2792,7 +2915,7 @@ impl View {
         let mut rows: Vec<Field> = (shown.iter())
             .map(|task| {
                 let state = match task["group"] == "done" {
-                    true => crate::started::DONE,
+                    true => crate::status::DONE,
                     false => task["state"].as_str().unwrap_or_default(),
                 };
                 let named = name(task);
@@ -2813,7 +2936,7 @@ impl View {
             rows.push(Field {
                 spans: vec![
                     Span::raw("  "),
-                    crate::status::mark(crate::started::DONE),
+                    crate::status::mark(crate::status::DONE),
                     Span::raw(format!("{} done", done.len())).fg(Color::Blue),
                 ],
                 link: Some((2, Target::Done)),
@@ -2864,6 +2987,7 @@ impl View {
                 Some(icons) => Span::raw(format!("{icons} ")).dim(),
                 None => Span::raw("◎ ").dim(),
             },
+            Kind::Cleanup => Span::raw("↻ ").dim(),
             Kind::Server | Kind::Setup => Span::raw("  "),
         };
         let now = (now_ms() / 1000) as i64;
@@ -2888,6 +3012,10 @@ impl View {
             }
             Kind::Setup => {
                 spans.push(Span::raw(" is not scheduled: nothing cleans up memory").dim());
+            }
+            Kind::Cleanup => {
+                spans.push(Span::raw(format!(" {}", when_words(&item.when, None, now))));
+                spans.push(Span::raw(" cleans up memory").dim());
             }
         }
         let mut first =
@@ -3140,6 +3268,29 @@ fn when_words(when: &str, next: Option<i64>, now: i64) -> String {
         ),
         (None, Some(next)) => format!("{when} · next {}", coming(next, now)),
         (None, None) => when.to_owned(),
+    }
+}
+
+/// How an automation's last fire ended, in the page's words, only when not
+/// well: never the word the daemon or the scheduler wrote. A turn that
+/// completed, or that a running turn took in, ended well and says nothing;
+/// one stopped, running or still in line, is `interrupted`. A fire that
+/// sent no turn says why in words.
+fn ending(outcome: Option<&str>, status: Option<&str>) -> Option<&'static str> {
+    match (outcome?, status) {
+        ("sent", None) => Some("working"),
+        ("sent", Some("completed" | "taken")) => None,
+        ("sent", Some("failed")) => Some("its turn failed"),
+        ("sent", Some("interrupted" | "withdrawn")) => Some("interrupted"),
+        // A status the daemon adds later has no word here yet.
+        ("sent", Some(_)) => None,
+        ("failed", _) => Some("it could not send"),
+        ("skipped", _) => Some("not sent, its agent was busy"),
+        ("gone", _) => Some("not sent, its agent is gone"),
+        ("missed", _) => Some("missed its time"),
+        ("ended", _) => Some("not sent, it had ended"),
+        ("declined", _) => Some("its check said nothing new"),
+        (_, _) => Some("not sent"),
     }
 }
 
@@ -3450,6 +3601,8 @@ pub(crate) mod tests {
     /// A view of `items` in project `calc`, its first row picked.
     fn view_of(store: PathBuf, items: Vec<Item>) -> View {
         View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -3472,6 +3625,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -4180,10 +4334,10 @@ pub(crate) mod tests {
     fn an_automations_page_says_when_it_runs_next_and_how_its_last_run_went() {
         let now = now_ms();
         let row = json!({"name": "nightly", "when": "cron 0 3 * * *", "bot": "calc.lead",
-            "bot_id": 1, "start": null, "by": null,
+            "bot_id": 1, "by": null,
             "if": "git -C /nowhere/calc log --since=1.day --oneline | grep -q .",
             "checked": {"gate": "no", "checked_ms": now - 120_000},
-            "runs": 5, "sent": 2, "until": "2026-12-01 09:00", "turn_budget_tokens": 90000,
+            "runs": 5, "ticks": 2, "sent": 1, "until": "2099-12-01 09:00",
             "message": "Run the full test suite on main.\nOtherwise say nothing.",
             "last": {"outcome": "sent", "fired_ms": now - 9 * 3_600_000, "handle": "h1",
                 "turn_status": "completed"}});
@@ -4200,7 +4354,7 @@ pub(crate) mod tests {
         let soon = (now_ms() / 1000) as i64 + 15 * 3600 + 30;
         view.next_run = Some(soon);
         let local = trigger::local(soon);
-        let until = trigger::date(trigger::moment("2026-12-01 09:00").unwrap());
+        let until = trigger::date(trigger::moment("2099-12-01 09:00").unwrap());
         assert_eq!(
             page_text(&mut view, 60),
             [
@@ -4208,15 +4362,14 @@ pub(crate) mod tests {
                 "automation for lead".into(),
                 "".into(),
                 format!(
-                    "when    cron 0 3 * * * · next {:02}:{:02}, in 15h",
+                    "when  cron 0 3 * * * · next {:02}:{:02}, in 15h",
                     local.hour, local.minute
                 ),
-                "if      git -C /nowhere/calc log --since=1.day --oneline |".into(),
-                "        grep -q .".into(),
-                "        checked 2m ago, nothing new".into(),
-                "last    9h ago in lead".into(),
-                format!("left    3 of 5 runs · until {until}"),
-                "budget  90,000 tokens a run".into(),
+                "if    git -C /nowhere/calc log --since=1.day --oneline |".into(),
+                "      grep -q .".into(),
+                "      checked 2m ago, nothing new".into(),
+                "last  9h ago in lead".into(),
+                format!("left  3 of 5 runs · until {until}"),
                 "".into(),
                 "Run the full test suite on main.".into(),
                 "Otherwise say nothing.".into(),
@@ -4225,16 +4378,102 @@ pub(crate) mod tests {
         // The agent it ran in is a link after the one it is for.
         let links = &view.page.as_ref().unwrap().links;
         assert_eq!(links[1].3, Target::Agent("calc.lead".into()));
-        assert_eq!((links[1].0, links[1].1, links[1].2), (7, 18, 22));
+        assert_eq!((links[1].0, links[1].1, links[1].2), (7, 16, 20));
         // A folder too wide breaks after a `/`, never inside a name.
-        let narrow = page_text(&mut view, 44);
-        assert_eq!(narrow[4], "if      git -C /nowhere/calc log");
-        assert_eq!(narrow[5], "        --since=1.day --oneline | grep -q .");
+        let narrow = page_text(&mut view, 42);
+        assert_eq!(narrow[4], "if    git -C /nowhere/calc log");
+        assert_eq!(narrow[5], "      --since=1.day --oneline | grep -q .");
         // A part a ` · ` apart stays whole: a date never breaks.
-        let narrower = page_text(&mut view, 40);
+        let narrower = page_text(&mut view, 38);
         let at = narrower.iter().position(|l| l.starts_with("left")).unwrap();
-        assert_eq!(narrower[at], "left    3 of 5 runs");
-        assert_eq!(narrower[at + 1], format!("        until {until}"));
+        assert_eq!(narrower[at], "left  3 of 5 runs");
+        assert_eq!(narrower[at + 1], format!("      until {until}"));
+    }
+
+    #[test]
+    fn an_automations_last_run_ends_in_the_pages_words_never_the_daemons() {
+        let fired = now_ms() - 9_000;
+        // Each way a last fire can end, and what `last` says after when and
+        // where it ran: nothing when it ended well.
+        let cases: [(Value, &str); 12] = [
+            (json!({"outcome": "sent"}), "9s ago in lead · working"),
+            (
+                json!({"outcome": "sent", "turn_status": "completed"}),
+                "9s ago in lead",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "taken"}),
+                "9s ago in lead",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "failed"}),
+                "9s ago in lead · its turn failed",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "interrupted"}),
+                "9s ago in lead · interrupted",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "withdrawn"}),
+                "9s ago in lead · interrupted",
+            ),
+            (json!({"outcome": "failed"}), "9s ago · it could not send"),
+            (
+                json!({"outcome": "skipped"}),
+                "9s ago · not sent, its agent was busy",
+            ),
+            (
+                json!({"outcome": "gone"}),
+                "9s ago · not sent, its agent is gone",
+            ),
+            (json!({"outcome": "missed"}), "9s ago · missed its time"),
+            (
+                json!({"outcome": "ended"}),
+                "9s ago · not sent, it had ended",
+            ),
+            (
+                json!({"outcome": "declined"}),
+                "9s ago · its check said nothing new",
+            ),
+        ];
+        // The words the daemon and the scheduler write for an ending, but
+        // `interrupted`, which is the rule's own word too.
+        let raw = [
+            "completed",
+            "taken",
+            "failed",
+            "withdrawn",
+            "skipped",
+            "gone",
+            "missed",
+            "ended",
+            "declined",
+            "sent",
+        ];
+        for (ending, says) in cases {
+            let mut last = ending.clone();
+            last["fired_ms"] = json!(fired);
+            if last["outcome"] == "sent" {
+                last["handle"] = json!("calc.lead/4");
+            }
+            let row = json!({"name": "nightly", "when": "every 1d", "bot": "calc.lead",
+                "bot_id": 1, "sent": 1, "message": "Look.", "last": last});
+            let item = Item {
+                row,
+                message: "Look.".into(),
+                ..item(Kind::Trigger, "nightly", &["calc.lead"], false)
+            };
+            let mut view = view_of(std::env::temp_dir(), vec![item]);
+            view.key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                0..usize::MAX,
+            );
+            let page = page_text(&mut view, 80);
+            let at = page.iter().position(|l| l.starts_with("last")).unwrap();
+            assert_eq!(page[at], format!("last  {says}"), "{ending}");
+            let after = page[at].split(" · ").nth(1).unwrap_or_default();
+            assert!(!raw.contains(&after), "{ending}: {after}");
+        }
     }
 
     #[test]
@@ -4274,44 +4513,6 @@ pub(crate) mod tests {
         view.items[0].failed = None;
         let page = page_text(&mut view, 80);
         assert!(page.iter().all(|line| !line.contains("check")), "{page:?}");
-    }
-
-    #[test]
-    fn an_automation_that_starts_its_agent_each_run_names_it_in_words() {
-        let now = now_ms();
-        let row = json!({"name": "pushcheck", "when": "commit /nowhere/calc", "bot": "calc.pushcheck",
-            "bot_id": null, "start": {"model": "demo/scripted", "effort": null, "fresh": true},
-            "by": "calc.lead", "sent": 1,
-            "message": "Check what was pushed.",
-            "run": {"running": {"n": 1, "bot": "calc.pushcheck-1", "id": 4, "handle": "h"}},
-            "last": {"outcome": "sent", "fired_ms": now - 25_000, "handle": "h"}});
-        let item = Item {
-            row: row.clone(),
-            message: "Check what was pushed.".into(),
-            ..item(Kind::Trigger, "pushcheck", &["calc.pushcheck"], false)
-        };
-        let mut view = view_of(std::env::temp_dir(), vec![item]);
-        view.key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            0..usize::MAX,
-        );
-        let page = page_text(&mut view, 80);
-        assert_eq!(
-            page[1],
-            "starts pushcheck each run · Scripted · added by lead"
-        );
-        assert_eq!(page[3], "when  a commit lands in /nowhere/calc");
-        assert_eq!(page[4], "last  25s ago in pushcheck-1 · working");
-        let targets: Vec<Target> = (view.page.as_ref().unwrap().links.iter())
-            .map(|link| link.3.clone())
-            .collect();
-        assert_eq!(
-            targets,
-            [
-                Target::Agent("calc.lead".into()),
-                Target::Agent("calc.pushcheck-1".into()),
-            ]
-        );
     }
 
     #[test]
@@ -4510,6 +4711,8 @@ pub(crate) mod tests {
         // `/background` marks each follow as `/status` shows it: by its
         // sources' icons, or the follow mark when one has none.
         let view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -4529,6 +4732,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -4556,12 +4760,12 @@ pub(crate) mod tests {
     fn a_trigger_says_what_its_fires_did() {
         let fired = now_ms() - 3 * 3600 * 1000;
         let row = json!({"name": "nightly", "when": "cron 0 8 * * *", "bot": "calc.lead",
-            "message": "Read the inbox\nthen post", "sent": 4, "runs": 10,
+            "message": "Read the inbox\nthen post", "sent": 4, "runs": 10, "ticks": 6,
             "if": null,
             "last": {"outcome": "failed", "fired_ms": fired, "detail": "bot_busy: it works"}});
         let item = trigger_item(&row, vec!["calc.lead".into()]);
         assert_eq!(item.what, "Read the inbox…");
-        assert_eq!(item.facts, ["sent 4 of 10", "last failed 3h ago"]);
+        assert_eq!(item.facts, ["sent 4", "ran 6 of 10", "last failed 3h ago"]);
         assert_eq!(item.failed.as_deref(), Some("busy: it works"));
         // A later fire that failed the same way, sending no turn, is news.
         let mut later = row.clone();
@@ -4593,6 +4797,8 @@ pub(crate) mod tests {
         let item = trigger_item(&row, vec!["calc.halves".into()]);
         assert!(item.reminder.is_some());
         let mut view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -4612,6 +4818,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -4676,6 +4883,18 @@ pub(crate) mod tests {
             view.page.as_ref().unwrap().links[0].3,
             Target::Agent("calc.halves".into())
         );
+        // Answered, its answer not read yet: the reminder is not listed,
+        // as the question is open nowhere. Another agent's call is not it.
+        view.page = None;
+        view.set_answered(vec![("calc.other".into(), "toolu_a11".into())]);
+        assert_eq!(view.items.len(), 1);
+        view.set_answered(vec![("calc.halves".into(), "toolu_a11".into())]);
+        assert!(view.items.is_empty());
+        let lines: Vec<String> = (view.card(100).0.iter()).map(|l| l.to_string()).collect();
+        assert!(
+            !lines.iter().any(|l| l.contains("question from")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -4683,14 +4902,14 @@ pub(crate) mod tests {
         let home = std::env::temp_dir().join(format!("bg-unscheduled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".agent/sonny")).unwrap();
-        assert_eq!(unscheduled(trigger::cleanup_unscheduled(&home)), None);
+        assert_eq!(unscheduled(crate::cleanup::unscheduled(&home)), None);
         let at = now_ms() / 1000 - 120;
         std::fs::write(
             home.join(".agent/sonny/cleanup-not-scheduled.json"),
             json!({"why": "automations_unsupported: no scheduler here", "at": at}).to_string(),
         )
         .unwrap();
-        let item = unscheduled(trigger::cleanup_unscheduled(&home)).unwrap();
+        let item = unscheduled(crate::cleanup::unscheduled(&home)).unwrap();
         assert_eq!(item.kind, Kind::Setup);
         assert_eq!(
             item.failed.as_deref(),
@@ -4709,6 +4928,52 @@ pub(crate) mod tests {
         assert!(shown(&scope, &item));
         assert_eq!(failures(std::slice::from_ref(&item)).len(), 1);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_cleanups_page_says_when_it_runs_on_what_and_links_last_nights_agent() {
+        let now = now_ms();
+        let row = json!({"when": "cron 30 3 * * *", "model": "openai/gpt-6.2", "effort": null,
+            "looked": {"found": "changed", "at_ms": now - 3_600_000}, "running": null,
+            "last": {"n": 4, "bot": "memory-cleanup-4", "ended": "failed: provider_failed: login expired",
+                "ended_ms": now - 3_600_000}});
+        let mut view = view_of(std::env::temp_dir(), vec![cleanup_item(&row)]);
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            0..usize::MAX,
+        );
+        assert_eq!(
+            page_text(&mut view, 70),
+            [
+                "memory-cleanup",
+                "Sonny's nightly memory cleanup · last night in memory-cleanup-4",
+                "",
+                "✗ provider_failed: login expired",
+                "",
+                &*page_text(&mut view, 70)[5],
+                "runs  a new agent each night on GPT 6.2",
+                "      memory-cleanup-4 failed 1h ago",
+            ]
+        );
+        // When it runs next, as an automation's page says it.
+        let next = view.next_run.unwrap();
+        let local = trigger::local(next);
+        assert_eq!((local.hour, local.minute), (3, 30));
+        assert!(page_text(&mut view, 70)[5].starts_with("when  cron 30 3 * * * · next 03:30, in "));
+        let links = &view.page.as_ref().unwrap().links;
+        assert_eq!(links[0].3, Target::Agent("memory-cleanup-4".into()));
+        // Before its first night it names no agent.
+        let fresh = json!({"when": "cron 30 3 * * *", "model": "openai/gpt-6.2",
+            "looked": null, "running": null, "last": null});
+        let mut view = view_of(std::env::temp_dir(), vec![cleanup_item(&fresh)]);
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            0..usize::MAX,
+        );
+        assert_eq!(
+            page_text(&mut view, 70)[1],
+            "Sonny's nightly memory cleanup"
+        );
     }
 
     #[test]
@@ -4939,6 +5204,8 @@ pub(crate) mod tests {
         server.facts = vec!["memory fact unreadable-chat".into()];
         server.failed = Some("chat server: auth_expired".into());
         let mut view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -4962,6 +5229,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -5111,7 +5379,7 @@ pub(crate) mod tests {
         let has = |row: &str| assert!(rows.iter().any(|r| r == row), "{row} in {rows:#?}");
         has("  ↻ release-notes only when run → lead");
         has("  ↻ invoice-check once, Fri 20 Nov 09:00 → lead");
-        has("    sent 0 of 5 · until Tue 1 Dec 09:00");
+        has("    not run yet · ran 0 of 5 · until Tue 1 Dec 09:00");
         // A check that could not run, as its page's alert says it, and
         // since when as a time.
         has("    its check could not run: exit status 7");
@@ -5152,6 +5420,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("state.sqlite");
         let mut view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -5174,6 +5444,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),

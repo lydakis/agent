@@ -2,16 +2,23 @@
 //! project, so the person goes from one lead to another without a
 //! multiplexer. A project is its lead. Projects nest as their folders do,
 //! keep the order of their titles whatever their agents do, and those
-//! quiet for a week fold to one last row. The pane beside it shows the
+//! quiet for a week fold to one last row. A folder's other leads
+//! (`shop.lead.billing`, whatever made them) are not projects: they are
+//! listed apart, in a section of their own between the projects and the
+//! idle ones' fold, folded to one row. The pane beside it shows the
 //! picked project's agents, as it shows a project's own at rest.
+//!
+//! Above the projects, under a muted `Pinned`, the agents the person
+//! pinned ([`crate::pinned`]), numbered: `1` to `9` open them at once.
 //!
 //! This file holds the page: what it lists, in what order, how its keys
 //! move the pick and how it is drawn. What each project's agents are doing
 //! is read as `/status` reads it, by the window ([`crate::status`]).
+use crate::reading::{self, Before};
 use crate::status::{self, Counts, Group};
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
-    style::Stylize,
+    style::{Color, Stylize},
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
@@ -42,6 +49,19 @@ pub struct Project {
     pub last: u64,
     /// Its agents as the pane lists them at rest.
     pub agents: status::Agents,
+    /// Its agents that are pinned, as read with the rest: a pin's mark
+    /// and title come from here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<Pin>,
+}
+
+/// A pinned agent as its project's read found it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Pin {
+    pub bot: String,
+    /// Its title: a task's, a lead's project's; empty for one with none.
+    pub title: String,
+    pub state: String,
 }
 
 impl Project {
@@ -56,6 +76,13 @@ impl Project {
     fn found(&self, query: &str) -> bool {
         crate::find::says(query, &self.title) || crate::find::says(query, &self.name)
     }
+
+    /// Whether it is a project: its folder's own lead (`shop.lead`), the
+    /// superlead among them. Any other lead of a folder is not, whatever
+    /// made it, a superlead's folder's included.
+    pub fn is_project(&self) -> bool {
+        self.lead.ends_with(".lead")
+    }
 }
 
 /// The state of the most pressing of `rows`, in **States**' order, the
@@ -65,24 +92,68 @@ pub fn pressing(rows: &[status::Row]) -> String {
         .filter(|row| row.run.is_none())
         .min_by_key(|row| (row.group, row.name != "lead"))
         .map(|row| row.state.clone())
-        .unwrap_or_else(|| crate::started::IDLE.to_owned())
+        .unwrap_or_else(|| crate::status::IDLE.to_owned())
+}
+
+/// A row that folds what is under it to one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    /// The folders' other leads: `▸ N other leads`.
+    Others,
+    /// Inside it, the other leads quiet for a week: `▸ N idle leads`.
+    OthersIdle,
+    /// The projects quiet for a week: `▸ N idle projects`, the last row.
+    Idle,
+}
+
+impl Fold {
+    /// The fold that holds this one's row, if any.
+    fn holder(self) -> Option<Fold> {
+        match self {
+            Fold::OthersIdle => Some(Fold::Others),
+            Fold::Others | Fold::Idle => None,
+        }
+    }
 }
 
 /// What a row of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// The project at this index of the page's projects, this deep.
+    /// The project at this index of the page's projects (or another lead
+    /// of a folder), this deep.
     Project(usize, usize),
-    /// The idle projects, folded to one row: how many, and whether open.
-    Fold(usize, bool),
+    /// A fold: which, how many it holds, and whether open.
+    Fold(Fold, usize, bool),
 }
 
 /// Where the pick is: on a project by its lead, so it stays on that
-/// project however the rows change, or on the fold.
+/// project however the rows change, on a fold, or on a pinned agent by
+/// its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
     Project(String),
-    Fold,
+    Fold(Fold),
+    Pin(String),
+}
+
+/// A line under the head of **Projects**: one drawn as it is, with the
+/// row it shows and where its name is a link, or the shown row at this
+/// place, drawn only once in view.
+enum Body {
+    Line(
+        Line<'static>,
+        Option<usize>,
+        Option<(std::ops::Range<usize>, String)>,
+    ),
+    Shown(usize),
+}
+
+/// A row the pick can be on, in the page's order: the pinned agents (by
+/// their place among the pins), then the projects and the fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Pin(usize),
+    Shown(Shown),
 }
 
 /// What a key did.
@@ -92,8 +163,12 @@ pub enum Act {
     Stay,
     /// The page closes: the conversation is back, and what the pane showed.
     Close,
-    /// Go to this lead: the window becomes its.
+    /// Go to this agent: the window becomes its.
     Go(String),
+    /// Pin this agent, or unpin it where it is pinned.
+    Pin(String),
+    /// This pinned agent's number was pressed, and it is not there.
+    Gone(String),
 }
 
 /// The page.
@@ -105,13 +180,16 @@ pub struct View {
     /// The agent the window shows: its lead, or one of its tasks.
     window: String,
     pick: Option<Pick>,
-    /// Whether the idle projects are listed in place of their fold.
-    fold_open: bool,
+    /// Which folds are listed open: the idle projects', the other leads'
+    /// and, inside it, their idle ones'.
+    open: Folds,
     /// What `ctrl+f` narrows the rows to, while finding, and the pick
     /// as it was before.
     pub finding: Option<crate::find::Find<Option<Pick>>>,
     /// Whether a read landed: until then the page says `reading…`.
     pub read: bool,
+    /// When the page opened, which its sign counts from.
+    opened: Option<std::time::Instant>,
     /// Whether a read listed the project the window is in. Until one does
     /// (what was kept from an earlier read can leave it out), the pick
     /// waits on it, and the first that does opens the fold it is in.
@@ -122,16 +200,49 @@ pub struct View {
     /// pick is then let out of view until a key moves it.
     scrolled: bool,
     /// The rows in view, as last drawn, for the mouse: each line with the
-    /// row it draws.
+    /// row it draws, among [`View::rows`].
     drawn: Vec<Option<usize>>,
+    /// The pinned agents' names, in their order: the first is `1`.
+    pins: Vec<String>,
+    /// The pinned agents the last read did not find: not there any more.
+    gone: Vec<String>,
+    /// Where each pinned agent's name was drawn as a link: its line, its
+    /// columns, the agent.
+    linked: Vec<(usize, std::ops::Range<usize>, String)>,
 }
 
-/// The leads of `projects` in the order the page lists them, the idle
-/// ones' fold open: where `alt+n` goes once this project has no one.
+/// Which folds are open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Folds {
+    idle: bool,
+    others: bool,
+    others_idle: bool,
+}
+
+impl Folds {
+    fn of(&mut self, fold: Fold) -> &mut bool {
+        match fold {
+            Fold::Idle => &mut self.idle,
+            Fold::Others => &mut self.others,
+            Fold::OthersIdle => &mut self.others_idle,
+        }
+    }
+
+    fn is(mut self, fold: Fold) -> bool {
+        *self.of(fold)
+    }
+}
+
+/// The leads of `projects` in the order the page lists them, every fold
+/// open: where `alt+n` goes once this project has no one.
 pub fn order(projects: Vec<Project>, now: u64) -> Vec<String> {
     let view = View {
         projects,
-        fold_open: true,
+        open: Folds {
+            idle: true,
+            others: true,
+            others_idle: true,
+        },
         read: true,
         ..Default::default()
     };
@@ -151,6 +262,7 @@ impl View {
             here: here.to_owned(),
             window: here.to_owned(),
             pick: Some(Pick::Project(here.to_owned())),
+            opened: Some(std::time::Instant::now()),
             ..Default::default()
         }
     }
@@ -164,8 +276,8 @@ impl View {
 
     /// The projects as read now. The pick stays on its project; where
     /// that project is gone, on the first row. The first read that lists
-    /// the project the window is in opens the fold when that project is
-    /// in it, so the pick can start there.
+    /// the project the window is in opens the folds it is in, so the pick
+    /// can start there.
     pub fn set(&mut self, projects: Vec<Project>, now: u64) {
         self.projects = projects;
         self.read = true;
@@ -173,19 +285,109 @@ impl View {
             && let Some(at) = self.at(&self.here)
         {
             self.here_read = true;
-            if self.idle(now)[at] {
-                self.fold_open = true;
+            let idle = self.idle(now)[at];
+            match self.projects[at].is_project() {
+                true => self.open.idle |= idle,
+                false => {
+                    self.open.others = true;
+                    self.open.others_idle |= idle;
+                }
             }
         }
-        let shown = self.shown(now);
+        let rows = self.rows(now);
         let kept = match &self.pick {
             Some(Pick::Project(lead)) if !self.here_read && *lead == self.here => true,
-            Some(pick) => shown.iter().any(|row| self.is(row, pick)),
+            Some(pick) => rows.iter().any(|row| self.is(row, pick)),
             None => false,
         };
         if !kept {
-            self.pick = shown.first().map(|row| self.pick_of(*row));
+            self.pick = self.first_project(&rows);
         }
+    }
+
+    /// The pinned agents' names, as the window knows them: their rows and
+    /// numbers show at once, before any read. A pick on one unpinned
+    /// stays on the row that moves up into its place.
+    pub fn set_pins(&mut self, pins: Vec<String>, now: u64) {
+        let was = self.picked_row(&self.rows(now));
+        self.pins = pins;
+        if let Some(Pick::Pin(name)) = &self.pick
+            && !self.pins.contains(name)
+        {
+            // The pick stays where it was: on the row that moved up.
+            let rows = self.rows(now);
+            self.pick = (was.and_then(|at| rows.get(at.min(rows.len().saturating_sub(1)))))
+                .map(|row| self.pick_of(*row));
+            self.settle(now);
+        }
+    }
+
+    /// The pinned agents a read looked for and did not find.
+    pub fn set_gone(&mut self, gone: Vec<String>) {
+        self.gone = gone;
+    }
+
+    /// The pins not there any more, as the last read found them, taken
+    /// as the page closes, to be shown again as it opens.
+    pub fn take_gone(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.gone)
+    }
+
+    #[cfg(test)]
+    pub fn pins(&self) -> &[String] {
+        &self.pins
+    }
+
+    /// The pick where the page starts it, or where one went: the first
+    /// project, the pinned agents passed over, as the pick starts on the
+    /// project the window is in.
+    fn first_project(&self, rows: &[Row]) -> Option<Pick> {
+        (rows.iter().find(|row| matches!(row, Row::Shown(_))))
+            .or(rows.first())
+            .map(|row| self.pick_of(*row))
+    }
+
+    /// The pinned agent `name` as a read found it, with its project.
+    fn pinned(&self, name: &str) -> Option<(&Project, &Pin)> {
+        self.projects.iter().find_map(|project| {
+            (project.pinned.iter())
+                .find(|pin| pin.bot == name)
+                .map(|pin| (project, pin))
+        })
+    }
+
+    /// What a pinned agent's row leads with: its title, a lead's its
+    /// project's, else nothing (its name stands alone).
+    fn pin_title(&self, name: &str) -> String {
+        match self.pinned(name) {
+            Some((project, _)) if project.lead == name => project.called().to_owned(),
+            Some((_, pin)) => pin.title.clone(),
+            None => String::new(),
+        }
+    }
+
+    fn pin_found(&self, at: usize, query: &str) -> bool {
+        let name = &self.pins[at];
+        crate::find::says(query, name) || crate::find::says(query, &self.pin_title(name))
+    }
+
+    /// The pinned agents drawn, by their place among the pins: all, or
+    /// while finding those whose title or name says what is typed.
+    fn pins_shown(&self) -> Vec<usize> {
+        let query = (self.finding.as_ref())
+            .map(|find| find.query.as_str())
+            .filter(|q| !q.is_empty());
+        (0..self.pins.len())
+            .filter(|at| query.is_none_or(|query| self.pin_found(*at, query)))
+            .collect()
+    }
+
+    /// Every row the pick can be on, in order: the pinned agents drawn,
+    /// then the projects and the fold.
+    fn rows(&self, now: u64) -> Vec<Row> {
+        let mut rows: Vec<Row> = self.pins_shown().into_iter().map(Row::Pin).collect();
+        rows.extend(self.shown(now).into_iter().map(Row::Shown));
+        rows
     }
 
     /// The projects as last read, taken as the page closes, to be kept.
@@ -202,23 +404,39 @@ impl View {
         self.projects.iter().position(|p| p.lead == lead)
     }
 
-    /// The project picked, which the pane shows.
+    /// The project picked, which the pane shows: on a pinned agent, its
+    /// project, once a read found it.
     pub fn picked(&self) -> Option<&Project> {
         match &self.pick {
             Some(Pick::Project(lead)) => self.at(lead).map(|at| &self.projects[at]),
+            Some(Pick::Pin(name)) => self.pinned(name).map(|(project, _)| project),
             _ => None,
         }
     }
 
     /// Each project's holder: the project whose folder is the nearest
-    /// one its own folder is inside of.
+    /// one its own folder is inside of. Another lead of a folder holds
+    /// nothing and is held by nothing: it is listed in its own section.
+    /// Each folder is looked up among those it is inside of, the
+    /// nearest first, not tried against every project: thousands of
+    /// projects nest in a pass.
     fn holders(&self) -> Vec<Option<usize>> {
+        // Of two projects of one folder, the later holds.
+        let by_folder: std::collections::HashMap<&str, usize> = (self.projects.iter().enumerate())
+            .filter(|(_, project)| project.is_project())
+            .map(|(at, project)| (project.folder.as_str(), at))
+            .collect();
         (self.projects.iter())
             .map(|project| {
-                (self.projects.iter().enumerate())
-                    .filter(|(_, other)| inside(&project.folder, &other.folder))
-                    .max_by_key(|(_, other)| other.folder.len())
-                    .map(|(at, _)| at)
+                if !project.is_project() {
+                    return None;
+                }
+                // A folder it is inside of ends where a `/` ends or starts.
+                let folder = project.folder.as_bytes();
+                (1..folder.len())
+                    .rev()
+                    .filter(|&end| folder[end - 1] == b'/' || folder[end] == b'/')
+                    .find_map(|end| by_folder.get(&project.folder[..end]).copied())
             })
             .collect()
     }
@@ -226,7 +444,11 @@ impl View {
     /// Which projects fold away: none of whose agents had a turn in seven
     /// days, and that hold no project that had.
     fn idle(&self, now: u64) -> Vec<bool> {
-        let holders = self.holders();
+        self.idle_held(&self.holders(), now)
+    }
+
+    /// [`View::idle`], each project's holder known.
+    fn idle_held(&self, holders: &[Option<usize>], now: u64) -> Vec<bool> {
         let mut idle: Vec<bool> = (self.projects.iter())
             .map(|project| now.saturating_sub(project.last) >= IDLE_AFTER_MS)
             .collect();
@@ -247,11 +469,15 @@ impl View {
     }
 
     /// The rows in order: the projects nested by folder, each holder's in
-    /// the order of their titles, then the idle ones' fold. While finding,
-    /// the projects that match and those that hold them, with no fold.
+    /// the order of their titles; the other leads' fold, holding them in
+    /// the order of their titles and their idle ones' fold; then the idle
+    /// projects' fold. While finding, the projects that match and those
+    /// that hold them, then the other leads that match under their fold
+    /// standing open, and no other fold.
     pub fn shown(&self, now: u64) -> Vec<Shown> {
         let holders = self.holders();
-        let idle = self.idle(now);
+        let idle = self.idle_held(&holders, now);
+        let project: Vec<bool> = self.projects.iter().map(Project::is_project).collect();
         let keep: Vec<bool> = match (self.finding.as_ref())
             .map(|find| find.query.as_str())
             .filter(|q| !q.is_empty())
@@ -282,35 +508,42 @@ impl View {
             })
         };
         let mut rows = Vec::new();
-        // The active projects, nested; then the idle ones, nested among
-        // themselves, under the fold.
+        // The active projects, nested; then the other leads' section; then
+        // the idle projects, nested among themselves, under the fold.
         for folded in [false, true] {
-            let member = |at: usize| keep[at] && (finding || idle[at] == folded);
-            let mut tops: Vec<usize> = (0..self.projects.len())
-                .filter(|at| member(*at))
-                .filter(|at| holders[*at].is_none_or(|holder| !member(holder)))
-                .collect();
+            if folded {
+                rows.extend(self.others_shown(&keep, &idle, finding));
+            }
+            let member = |at: usize| project[at] && keep[at] && (finding || idle[at] == folded);
+            // Each member's members under it, gathered in one pass.
+            let mut tops = Vec::new();
+            let mut under: Vec<Vec<usize>> = vec![Vec::new(); self.projects.len()];
+            for at in (0..self.projects.len()).filter(|at| member(*at)) {
+                match holders[at].filter(|holder| member(*holder)) {
+                    Some(holder) => under[holder].push(at),
+                    None => tops.push(at),
+                }
+            }
             order(&mut tops);
             let mut listed = Vec::new();
             let mut stack: Vec<(usize, usize)> = tops.into_iter().rev().map(|at| (at, 0)).collect();
             while let Some((at, depth)) = stack.pop() {
                 listed.push(Shown::Project(at, depth + usize::from(folded)));
-                let mut children: Vec<usize> = (0..self.projects.len())
-                    .filter(|child| member(*child) && holders[*child] == Some(at))
-                    .collect();
+                let mut children = std::mem::take(&mut under[at]);
                 order(&mut children);
                 stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
             }
             if finding {
                 rows.extend(listed);
+                rows.extend(self.others_shown(&keep, &idle, finding));
                 break;
             }
             match folded {
                 false => rows.extend(listed),
                 true if listed.is_empty() => {}
                 true => {
-                    rows.push(Shown::Fold(listed.len(), self.fold_open));
-                    if self.fold_open {
+                    rows.push(Shown::Fold(Fold::Idle, listed.len(), self.open.idle));
+                    if self.open.idle {
                         rows.extend(listed);
                     }
                 }
@@ -319,34 +552,92 @@ impl View {
         rows
     }
 
-    fn is(&self, row: &Shown, pick: &Pick) -> bool {
+    /// The other leads' section: its fold, then where open the active
+    /// ones in the order of their titles and the idle ones' fold. While
+    /// finding, those that match, under the fold standing open.
+    fn others_shown(&self, keep: &[bool], idle: &[bool], finding: bool) -> Vec<Shown> {
+        let mut others: Vec<usize> = (0..self.projects.len())
+            .filter(|at| !self.projects[*at].is_project() && keep[*at])
+            .collect();
+        if others.is_empty() {
+            return Vec::new();
+        }
+        others.sort_by_cached_key(|at| {
+            let lead = &self.projects[*at];
+            (lead.called().to_lowercase(), lead.lead.clone())
+        });
+        let mut rows = Vec::with_capacity(others.len() + 2);
+        if finding {
+            rows.push(Shown::Fold(Fold::Others, others.len(), true));
+            rows.extend(others.into_iter().map(|at| Shown::Project(at, 1)));
+            return rows;
+        }
+        rows.push(Shown::Fold(Fold::Others, others.len(), self.open.others));
+        if !self.open.others {
+            return rows;
+        }
+        let (quiet, active): (Vec<usize>, Vec<usize>) =
+            others.into_iter().partition(|at| idle[*at]);
+        rows.extend(active.into_iter().map(|at| Shown::Project(at, 1)));
+        if !quiet.is_empty() {
+            let open = self.open.others_idle;
+            rows.push(Shown::Fold(Fold::OthersIdle, quiet.len(), open));
+            if open {
+                rows.extend(quiet.into_iter().map(|at| Shown::Project(at, 2)));
+            }
+        }
+        rows
+    }
+
+    fn is(&self, row: &Row, pick: &Pick) -> bool {
         match (row, pick) {
-            (Shown::Project(at, _), Pick::Project(lead)) => self.projects[*at].lead == *lead,
-            (Shown::Fold(..), Pick::Fold) => true,
+            (Row::Shown(Shown::Project(at, _)), Pick::Project(lead)) => {
+                self.projects[*at].lead == *lead
+            }
+            (Row::Shown(Shown::Fold(fold, ..)), Pick::Fold(picked)) => fold == picked,
+            (Row::Pin(at), Pick::Pin(name)) => self.pins[*at] == *name,
             _ => false,
         }
     }
 
-    fn pick_of(&self, row: Shown) -> Pick {
+    fn pick_of(&self, row: Row) -> Pick {
         match row {
-            Shown::Project(at, _) => Pick::Project(self.projects[at].lead.clone()),
-            Shown::Fold(..) => Pick::Fold,
+            Row::Shown(Shown::Project(at, _)) => Pick::Project(self.projects[at].lead.clone()),
+            Row::Shown(Shown::Fold(fold, ..)) => Pick::Fold(fold),
+            Row::Pin(at) => Pick::Pin(self.pins[at].clone()),
         }
     }
 
     /// The row the pick is on.
-    fn picked_row(&self, shown: &[Shown]) -> Option<usize> {
+    fn picked_row(&self, rows: &[Row]) -> Option<usize> {
         let pick = self.pick.as_ref()?;
-        shown.iter().position(|row| self.is(row, pick))
+        rows.iter().position(|row| self.is(row, pick))
     }
 
-    /// Whether the idle projects' fold is open and the pick is in it.
-    fn in_fold(&self, shown: &[Shown]) -> bool {
-        let Some(at) = self.picked_row(shown) else {
-            return false;
-        };
-        let fold = shown.iter().position(|row| matches!(row, Shown::Fold(..)));
-        self.fold_open && fold.is_some_and(|fold| at >= fold)
+    /// The fold the row at `at` is in: for a fold's own row, the fold
+    /// holding it; for any other, the last fold drawn above it, since
+    /// what a fold holds is drawn right under it and the projects come
+    /// before every fold.
+    fn fold_of(rows: &[Row], at: usize) -> Option<Fold> {
+        if let Row::Shown(Shown::Fold(fold, ..)) = rows[at] {
+            return fold.holder();
+        }
+        rows[..at].iter().rev().find_map(|row| match row {
+            Row::Shown(Shown::Fold(fold, ..)) => Some(*fold),
+            _ => None,
+        })
+    }
+
+    /// Where pressing a pinned agent's number, or `enter` on its row,
+    /// goes: to it, as the name the pin holds says, before any read; the
+    /// view closes on the agent the window is on; one a read did not find
+    /// is answered.
+    fn go_pin(&self, name: &str) -> Act {
+        match () {
+            _ if self.gone.iter().any(|gone| gone == name) => Act::Gone(name.to_owned()),
+            _ if name == self.window => Act::Close,
+            _ => Act::Go(name.to_owned()),
+        }
     }
 
     /// A key, the page having the keys.
@@ -370,57 +661,86 @@ impl View {
                 crate::find::Typed::Other => {}
             }
         }
-        let shown = self.shown(now);
-        let at = self.picked_row(&shown);
+        let rows = self.rows(now);
+        let at = self.picked_row(&rows);
+        let plain = !ctrl && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Up | KeyCode::Down if !shown.is_empty() => {
-                let last = shown.len() - 1;
+            KeyCode::Up | KeyCode::Down if !rows.is_empty() => {
+                let last = rows.len() - 1;
                 let next = match (key.code, at) {
                     (KeyCode::Up, Some(at)) => at.saturating_sub(1),
                     (KeyCode::Down, Some(at)) => (at + 1).min(last),
                     (KeyCode::Up, None) => last,
                     _ => 0,
                 };
-                self.pick = Some(self.pick_of(shown[next]));
+                self.pick = Some(self.pick_of(rows[next]));
                 Act::Stay
             }
-            KeyCode::Enter | KeyCode::Right => match at.map(|at| shown[at]) {
-                Some(Shown::Fold(_, open)) => {
+            KeyCode::Enter | KeyCode::Right => match at.map(|at| rows[at]) {
+                // While finding, a fold stands open.
+                Some(Row::Shown(Shown::Fold(..))) if self.finding.is_some() => Act::Stay,
+                Some(Row::Shown(Shown::Fold(fold, _, open))) => {
                     if !open {
-                        self.fold_open = true;
+                        *self.open.of(fold) = true;
                     } else if key.code == KeyCode::Enter {
-                        self.fold_open = false;
+                        *self.open.of(fold) = false;
                     }
                     Act::Stay
                 }
-                Some(Shown::Project(at, _)) => {
+                Some(Row::Shown(Shown::Project(at, _))) => {
                     let lead = self.projects[at].lead.clone();
                     match lead == self.window {
                         true => Act::Close,
                         false => Act::Go(lead),
                     }
                 }
+                Some(Row::Pin(at)) => self.go_pin(&self.pins[at].clone()),
                 None => Act::Stay,
             },
             KeyCode::Left => {
-                // In the opened fold, it folds; else to the holder.
-                if self.in_fold(&shown) {
-                    self.fold_open = false;
-                    self.pick = Some(Pick::Fold);
-                    return Act::Stay;
+                // On an open fold, it folds; in one, it folds that and the
+                // pick goes to its row; else to the holder. On a pinned
+                // agent, nothing; while finding, no fold moves.
+                if let Some(at) = at.filter(|_| self.finding.is_none()) {
+                    if let Row::Shown(Shown::Fold(fold, _, true)) = rows[at] {
+                        *self.open.of(fold) = false;
+                        return Act::Stay;
+                    }
+                    if let Some(fold) = Self::fold_of(&rows, at)
+                        && self.open.is(fold)
+                    {
+                        *self.open.of(fold) = false;
+                        self.pick = Some(Pick::Fold(fold));
+                        return Act::Stay;
+                    }
                 }
-                if let Some(Shown::Project(at, _)) = at.map(|at| shown[at]) {
+                if let Some(Row::Shown(Shown::Project(at, _))) = at.map(|at| rows[at]) {
                     let holders = self.holders();
                     if let Some(holder) = holders[at]
-                        && shown
-                            .iter()
-                            .any(|row| matches!(row, Shown::Project(h, _) if *h == holder))
+                        && rows.iter().any(
+                            |row| matches!(row, Row::Shown(Shown::Project(h, _)) if *h == holder),
+                        )
                     {
                         self.pick = Some(Pick::Project(self.projects[holder].lead.clone()));
                     }
                 }
                 Act::Stay
             }
+            // A pinned agent's number goes to it, wherever the pick is.
+            KeyCode::Char(c @ '1'..='9') if plain => {
+                let n = c as usize - '0' as usize;
+                match self.pins.get(n - 1) {
+                    Some(name) => self.go_pin(&name.clone()),
+                    None => Act::Stay,
+                }
+            }
+            // `p` pins the picked project's lead, or unpins the picked
+            // pinned agent.
+            KeyCode::Char('p') if plain => match &self.pick {
+                Some(Pick::Project(lead)) if self.at(lead).is_some() => Act::Pin(lead.clone()),
+                Some(Pick::Pin(name)) => Act::Pin(name.clone()),
+                _ => Act::Stay,
+            },
             _ if crate::find::opens(key) => {
                 self.finding = Some(crate::find::Find::new(self.pick.clone()));
                 Act::Stay
@@ -433,9 +753,9 @@ impl View {
 
     /// The pick on a row the find still shows, else its first.
     fn settle(&mut self, now: u64) {
-        let shown = self.shown(now);
-        if self.picked_row(&shown).is_none() {
-            self.pick = shown.first().map(|row| self.pick_of(*row));
+        let rows = self.rows(now);
+        if self.picked_row(&rows).is_none() {
+            self.pick = rows.first().map(|row| self.pick_of(*row));
         }
     }
 
@@ -449,23 +769,24 @@ impl View {
         self.found(now);
     }
 
-    /// The pick after what is found changed: it stays on a project that
+    /// The pick after what is found changed: it stays on a row that
     /// matches, else goes to the first that does, not to one kept only
     /// because it holds a match.
     fn found(&mut self, now: u64) {
-        let shown = self.shown(now);
+        let rows = self.rows(now);
         let query = (self.finding.as_ref())
             .map(|find| find.query.clone())
             .unwrap_or_default();
-        let matches = |row: &Shown| match row {
-            Shown::Project(at, _) => self.projects[*at].found(&query),
-            Shown::Fold(..) => false,
+        let matches = |row: &Row| match row {
+            Row::Shown(Shown::Project(at, _)) => self.projects[*at].found(&query),
+            Row::Shown(Shown::Fold(..)) => false,
+            Row::Pin(at) => self.pin_found(*at, &query),
         };
-        let picked = self.picked_row(&shown).map(|at| shown[at]);
+        let picked = self.picked_row(&rows).map(|at| rows[at]);
         if query.is_empty() || picked.as_ref().is_some_and(matches) {
             return self.settle(now);
         }
-        match shown.iter().find(|row| matches(row)) {
+        match rows.iter().find(|row| matches(row)) {
             Some(row) => self.pick = Some(self.pick_of(*row)),
             None => self.settle(now),
         }
@@ -477,8 +798,8 @@ impl View {
         let Some(Some(row)) = self.drawn.get(line).copied() else {
             return Act::Stay;
         };
-        let shown = self.shown(now);
-        let Some(row) = shown.get(row).copied() else {
+        let rows = self.rows(now);
+        let Some(row) = rows.get(row).copied() else {
             return Act::Stay;
         };
         self.pick = Some(self.pick_of(row));
@@ -494,32 +815,56 @@ impl View {
         };
     }
 
-    /// The find field, while finding: how many projects say what is
-    /// typed, of how many.
+    /// The find field, while finding: how many rows say what is typed,
+    /// of how many.
     pub fn field(&self) -> Option<crate::find::Field> {
         let find = self.finding.as_ref()?;
         let left = (self.projects.iter())
             .filter(|project| project.found(&find.query))
-            .count();
+            .count()
+            + (0..self.pins.len())
+                .filter(|at| self.pin_found(*at, &find.query))
+                .count();
         Some(crate::find::Field::rows(
             &find.query,
             left,
-            self.projects.len(),
+            self.projects.len() + self.pins.len(),
         ))
     }
 
-    /// The page's keys, as its title row says them.
+    /// The page's keys, as its title row says them: with agents pinned,
+    /// their numbers and `p`, which unpins where the pick is on one.
     pub fn keys(&self) -> crate::hint::Keys {
         use crate::hint::{Enter, Esc, Keys};
-        match self.finding {
-            Some(_) => Keys::new().pick().enter(Enter::Open).esc(Esc::Cancel),
-            None => Keys::new().pick().enter(Enter::Open).find().esc(Esc::Close),
+        if self.finding.is_some() {
+            return Keys::new().pick().enter(Enter::Open).esc(Esc::Cancel);
         }
+        let mut keys = Keys::new().pick().enter(Enter::Open);
+        if !self.pins.is_empty() {
+            keys = match self.pins.len() {
+                1 => keys.key("1", "open"),
+                n => keys.key(format!("1–{n}"), "open"),
+            };
+            keys = match &self.pick {
+                Some(Pick::Pin(_)) => keys.key("p", "unpin"),
+                Some(Pick::Project(lead)) if self.pins.contains(lead) => keys.key("p", "unpin"),
+                Some(Pick::Project(_)) => keys.key("p", "pin"),
+                _ => keys,
+            };
+        }
+        keys.find().esc(Esc::Close)
+    }
+
+    /// Where each pinned agent's name is drawn as a link, as last drawn:
+    /// its line of the page, its columns, and the agent.
+    pub fn links(&self) -> &[(usize, std::ops::Range<usize>, String)] {
+        &self.linked
     }
 
     /// The page, `width` wide and `height` tall: its title row with its
-    /// keys, the head, a blank row, then the rows, the pick reversed and
-    /// kept in view.
+    /// keys, the head, a blank row, the pinned agents under a muted
+    /// `Pinned` and a blank row, then the rows, the pick reversed and kept
+    /// in view. The pinned agents are drawn before any read.
     pub fn lines(&mut self, width: usize, height: usize, now: u64) -> Vec<Line<'static>> {
         let keys = self.keys();
         let name = "projects";
@@ -532,36 +877,70 @@ impl View {
             Line::from(title),
             Line::default(),
             head(&self.projects, width),
+            Line::default(),
         ];
-        self.drawn = vec![None, None, None];
+        self.drawn = vec![None, None, None, None];
+        self.linked.clear();
+        let rows = self.rows(now);
+        let picked = self.picked_row(&rows);
+        let pins = self.pins_shown();
+        // Under the head, the pinned rows and the projects scroll as one
+        // list, so neither hides the other on a short screen.
+        let mut body: Vec<Body> = Vec::new();
+        if !pins.is_empty() {
+            body.push(Body::Line(
+                Line::from(vec![Span::raw(" "), Span::raw("Pinned").dim()]),
+                None,
+                None,
+            ));
+            let lines = self.pin_rows(&pins, width.saturating_sub(1));
+            for (i, (line, link)) in lines.into_iter().enumerate() {
+                body.push(Body::Line(line, Some(i), link));
+            }
+            body.push(Body::Line(Line::default(), None, None));
+        }
+        let shown = match self.read {
+            true => self.shown(now),
+            false => Vec::new(),
+        };
+        let first = pins.len();
+        let projects_at = body.len();
         if !self.read {
-            out.push(Line::default());
-            out.push(Line::from(" reading…").dim());
-            self.drawn.extend([None, None]);
-            return out;
+            let since = self.opened.unwrap_or_else(std::time::Instant::now);
+            for line in indented(reading::lines(Before::Reading(since))) {
+                body.push(Body::Line(line, None, None));
+            }
+        } else if shown.is_empty() {
+            match &self.finding {
+                Some(find) if find.typed() && pins.is_empty() => {
+                    let said = format!(" nothing here matches {}", find.query);
+                    body.push(Body::Line(Line::from(said).dim(), None, None));
+                }
+                Some(find) if find.typed() => {}
+                _ => {
+                    for line in indented(reading::empty("no project yet", &[])) {
+                        body.push(Body::Line(line, None, None));
+                    }
+                }
+            }
+        } else {
+            body.extend((0..shown.len()).map(Body::Shown));
         }
-        out.push(Line::default());
-        self.drawn.push(None);
-        let shown = self.shown(now);
-        if shown.is_empty() {
-            let said = match &self.finding {
-                Some(find) if find.typed() => format!(" nothing here matches {}", find.query),
-                _ => " no project yet".to_owned(),
-            };
-            out.push(Line::from(said).dim());
-            return out;
-        }
-        let rows = height.saturating_sub(out.len()).max(1);
-        let picked = self.picked_row(&shown);
+        // Where the pick is drawn among them.
+        let picked_at = picked.map(|at| match at.checked_sub(first) {
+            None => 1 + at,
+            Some(at) => projects_at + at,
+        });
+        let room_rows = height.saturating_sub(out.len()).max(1);
         // The pick stays in view, unless the wheel moved the rows since.
-        if let Some(at) = picked.filter(|_| !self.scrolled) {
+        if let Some(at) = picked_at.filter(|_| !self.scrolled) {
             if at < self.top {
                 self.top = at;
-            } else if at >= self.top + rows {
-                self.top = at + 1 - rows;
+            } else if at >= self.top + room_rows {
+                self.top = at + 1 - room_rows;
             }
         }
-        self.top = self.top.min(shown.len().saturating_sub(rows));
+        self.top = self.top.min(body.len().saturating_sub(room_rows));
         let labels: Vec<usize> = (shown.iter())
             .map(|row| match row {
                 Shown::Project(at, depth) => label_width(&self.projects[*at], *depth),
@@ -580,23 +959,127 @@ impl View {
         let widest = counted.iter().copied().max().unwrap_or(0);
         let column =
             (labels.iter().copied().max().unwrap_or(0)).min(room.saturating_sub(2 + widest));
-        for (i, row) in shown.iter().enumerate().skip(self.top).take(rows) {
-            let mut line = match *row {
-                Shown::Fold(n, open) => {
-                    let sign = if open { "▾" } else { "▸" };
-                    let noun = if n == 1 { "project" } else { "projects" };
-                    Line::from(vec![
-                        Span::raw(" "),
-                        Span::raw(format!("{sign} {n} idle {noun}")).dim(),
-                    ])
+        let top = self.top;
+        for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
+            let (mut line, row) = match part {
+                Body::Line(line, row, link) => {
+                    if let Some((columns, bot)) = link {
+                        self.linked.push((out.len(), columns, bot));
+                    }
+                    (line, row)
                 }
-                Shown::Project(at, depth) => self.row(at, depth, column, room),
+                Body::Shown(i) => {
+                    let line = match shown[i] {
+                        Shown::Fold(fold, n, open) => {
+                            let sign = if open { "▾" } else { "▸" };
+                            let one = n == 1;
+                            let (indent, said) = match fold {
+                                Fold::Idle if one => ("", "idle project"),
+                                Fold::Idle => ("", "idle projects"),
+                                Fold::Others if one => ("", "other lead"),
+                                Fold::Others => ("", "other leads"),
+                                Fold::OthersIdle if one => ("  ", "idle lead"),
+                                Fold::OthersIdle => ("  ", "idle leads"),
+                            };
+                            Line::from(vec![
+                                Span::raw(format!(" {indent}")),
+                                Span::raw(format!("{sign} {n} {said}")).dim(),
+                            ])
+                        }
+                        Shown::Project(at, depth) => self.row(at, depth, column, room),
+                    };
+                    (line, Some(first + i))
+                }
             };
-            if Some(i) == picked {
+            if Some(at) == picked_at {
                 crate::list::pick(&mut line);
             }
             out.push(line);
-            self.drawn.push(Some(i));
+            self.drawn.push(row);
+        }
+        out
+    }
+
+    /// The pinned agents' rows (`pins`, by their place among them), in
+    /// `room` columns: the number, the agent's mark, its title (bold on
+    /// the agent the window is on) and its name in one column after the
+    /// widest title, a link, but the window's own. Before a read found
+    /// it, the number and the name; one not there any more, its name in
+    /// plain muted words. Too long, the name goes first, then the title is
+    /// cut at a word; the number and the mark stay. Each with where its
+    /// name is drawn as a link.
+    #[allow(clippy::type_complexity)]
+    fn pin_rows(
+        &self,
+        pins: &[usize],
+        room: usize,
+    ) -> Vec<(Line<'static>, Option<(std::ops::Range<usize>, String)>)> {
+        // The number and its space, then the mark and its space.
+        let fixed = 1 + 2 + 2;
+        let found: Vec<Option<(String, String)>> = (pins.iter())
+            .map(|at| {
+                let name = &self.pins[*at];
+                (self.pinned(name)).map(|(_, pin)| (pin.state.clone(), self.pin_title(name)))
+            })
+            .collect();
+        let names = (pins.iter())
+            .map(|at| self.pins[*at].width())
+            .max()
+            .unwrap_or(0);
+        let column = (found.iter().flatten())
+            .filter(|(_, title)| !title.is_empty())
+            .map(|(_, title)| fixed + title.width() + 2)
+            .max()
+            .unwrap_or(0)
+            .min(room.saturating_sub(names));
+        let mut out = Vec::with_capacity(pins.len());
+        for (at, found) in pins.iter().zip(found) {
+            let name = self.pins[*at].clone();
+            let ours = name == self.window;
+            let mut spans = vec![Span::raw(format!(" {} ", at + 1))];
+            let named = |name: &str| match ours {
+                true => Span::raw(name.to_owned()),
+                false => Span::raw(name.to_owned()).bold().fg(Color::Blue),
+            };
+            let gone = self.gone.contains(&name);
+            let (state, title) = match found {
+                _ if gone => {
+                    spans.push(Span::raw(name).dim());
+                    out.push((Line::from(spans), None));
+                    continue;
+                }
+                None => (None, String::new()),
+                Some((state, title)) => (Some(state), title),
+            };
+            if let Some(state) = &state {
+                spans.push(status::mark(state));
+            }
+            let at_name = spans_width(&spans);
+            if title.is_empty() {
+                spans.push(named(&name));
+                let link = (!ours).then(|| (at_name..at_name + name.width(), name));
+                out.push((Line::from(spans), link));
+                continue;
+            }
+            // The name gives way first, then the title is cut.
+            let whole = fixed + title.width() + 2 + name.width() <= room;
+            let said = match whole {
+                true => title,
+                false => crate::title::cut(&title, room.saturating_sub(fixed)),
+            };
+            spans.push(match ours {
+                true => Span::raw(said.clone()).bold(),
+                false => Span::raw(said.clone()),
+            });
+            let mut link = None;
+            if whole {
+                let drawn = fixed + said.width();
+                let at = column.max(drawn + 2);
+                spans.push(Span::raw(" ".repeat(at - drawn)));
+                spans.push(named(&name));
+                link = (!ours).then(|| (at..at + name.width(), name));
+            }
+            out.push((Line::from(spans), link));
         }
         out
     }
@@ -648,14 +1131,6 @@ impl View {
     }
 }
 
-/// Whether `folder` is inside `other`, not `other` itself.
-fn inside(folder: &str, other: &str) -> bool {
-    !other.is_empty()
-        && folder.len() > other.len()
-        && folder.starts_with(other)
-        && (other.ends_with('/') || folder.as_bytes()[other.len()] == b'/')
-}
-
 /// The columns a project's row takes before its counts.
 fn label_width(project: &Project, depth: usize) -> usize {
     let tail = if project.superlead {
@@ -674,11 +1149,7 @@ fn spans_width(spans: &[Span]) -> usize {
 /// `✗ 1`, `● 2`. Idle and done agents are not counted.
 pub fn counts(counts: &Counts) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    for (group, state) in [
-        (Group::NeedsYou, "needs you"),
-        (Group::Failed, "failed"),
-        (Group::Working, "working"),
-    ] {
+    for group in [Group::NeedsYou, Group::Failed, Group::Working] {
         let n = counts.of(group);
         if n == 0 {
             continue;
@@ -686,7 +1157,7 @@ pub fn counts(counts: &Counts) -> Vec<Span<'static>> {
         if !out.is_empty() {
             out.push(Span::raw("  "));
         }
-        out.push(status::sign(state));
+        out.push(group.state().sign());
         out.push(Span::raw(format!(" {n}")).dim());
     }
     out
@@ -703,12 +1174,7 @@ fn head(projects: &[Project], width: usize) -> Line<'static> {
         if n == 0 {
             continue;
         }
-        let word = match group {
-            Group::NeedsYou if n == 1 => "needs you",
-            Group::NeedsYou => "need you",
-            Group::Failed => "failed",
-            _ => "working",
-        };
+        let word = group.counted(n);
         let said = format!(" · {n} {word}");
         if used + said.width() > width {
             break;
@@ -719,9 +1185,20 @@ fn head(projects: &[Project], width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// `lines` one column in, as the page's rows are.
+fn indented(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    (lines.into_iter())
+        .map(|mut line| {
+            line.spans.insert(0, Span::raw(" "));
+            line
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::{Modifier, Style};
 
     const NOW: u64 = 100 * IDLE_AFTER_MS;
 
@@ -852,14 +1329,14 @@ mod tests {
         for _ in 0..3 {
             view.key(&key(KeyCode::Down), NOW);
         }
-        assert_eq!(view.pick, Some(Pick::Fold));
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
         view.key(&key(KeyCode::Right), NOW);
         assert!(text(&mut view, 70).contains(&" ▾ 4 idle projects".to_owned()));
         view.key(&key(KeyCode::Down), NOW);
         assert_eq!(view.picked().unwrap().lead, "a.lead");
         assert_eq!(text(&mut view, 70)[9], "   ○ a");
         view.key(&key(KeyCode::Left), NOW);
-        assert_eq!(view.pick, Some(Pick::Fold));
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
         assert_eq!(text(&mut view, 70).len(), 9);
         assert_eq!(view.key(&key(KeyCode::Tab), NOW), Act::Stay);
         assert_eq!(view.key(&key(KeyCode::Esc), NOW), Act::Close);
@@ -885,7 +1362,7 @@ mod tests {
         for _ in 0..3 {
             view.key(&KeyEvent::from(KeyCode::Up), NOW);
         }
-        view.fold_open = true;
+        view.open.idle = true;
         assert_eq!(view.picked().unwrap().lead, "books.lead");
         let rows = |view: &mut View| -> Vec<String> {
             (view.lines(70, 8, NOW).iter())
@@ -1000,8 +1477,561 @@ mod tests {
         projects[0].last = 0;
         view.set(projects, NOW);
         assert!(text(&mut view, 70).contains(&" ○ Bookkeeping  superlead".to_owned()));
-        assert!(!inside("/h/booksy", "/h/books"));
-        assert!(inside("/h/books/x", "/h/books"));
-        assert!(!inside("/h/books", "/h/books"));
+    }
+
+    #[test]
+    fn a_project_is_held_by_the_nearest_folder_it_is_inside_of() {
+        let mut view = View::new("books.lead");
+        view.set(
+            vec![
+                project("books.lead", "Books", "/h/books", (0, 0, 0)),
+                project("booksy.lead", "Booksy", "/h/booksy", (0, 0, 0)),
+                project("x.lead", "X", "/h/books/x", (0, 0, 0)),
+                project("again.lead", "Again", "/h/books", (0, 0, 0)),
+                project("root.lead", "Root", "/", (0, 0, 0)),
+                project("deep.lead", "Deep", "/h/books/x/", (0, 0, 0)),
+                project("books.review", "Review", "/h/books/y", (0, 0, 0)),
+            ],
+            NOW,
+        );
+        assert_eq!(
+            view.holders(),
+            [Some(4), Some(4), Some(3), Some(4), None, Some(2), None]
+        );
+    }
+
+    /// The Rulebook's screen with three pinned: a task that needs the
+    /// person, a lead that works and a task that is done.
+    fn pinned() -> View {
+        let mut view = rulebook();
+        let mut projects = view.projects().to_vec();
+        projects[1].pinned = vec![
+            Pin {
+                bot: "tally.readme".into(),
+                title: "Check the README examples".into(),
+                state: "needs you".into(),
+            },
+            Pin {
+                bot: "tally.halves".into(),
+                title: "Round half cents to even".into(),
+                state: "done".into(),
+            },
+        ];
+        projects[2].pinned = vec![Pin {
+            bot: "ledger.lead".into(),
+            title: String::new(),
+            state: "working".into(),
+        }];
+        view.set_pins(
+            vec![
+                "tally.readme".into(),
+                "ledger.lead".into(),
+                "tally.halves".into(),
+            ],
+            NOW,
+        );
+        view.set(projects, NOW);
+        view
+    }
+
+    fn key(view: &mut View, code: KeyCode) -> Act {
+        view.key(&KeyEvent::from(code), NOW)
+    }
+
+    #[test]
+    fn three_pinned_are_numbered_rows_under_a_muted_pinned_above_the_projects() {
+        let mut view = pinned();
+        assert_eq!(
+            text(&mut view, 80),
+            [
+                " projects   ↑↓ pick · enter open · 1–3 open · p pin · ctrl+f find · esc close",
+                "",
+                " every project · 2 need you · 3 working",
+                "",
+                " Pinned",
+                " 1 ? Check the README examples  tally.readme",
+                " 2 ● Ledger import              ledger.lead",
+                " 3 ✓ Round half cents to even   tally.halves",
+                "",
+                " ○ Bookkeeping  superlead",
+                "   ● Ledger import         ● 1",
+                "   ? Tally invoices        ? 1  ● 2",
+                " ? Site redesign           ? 1",
+                " ▸ 4 idle projects",
+            ]
+        );
+        // The number in the text's own weight, the heading muted, the
+        // name a link, as an agent's name is everywhere.
+        let lines = view.lines(80, 40, NOW);
+        let heading = &lines[4].spans[1];
+        assert!(heading.style.add_modifier.contains(Modifier::DIM));
+        let row = &lines[5];
+        assert_eq!(row.spans[0].content, " 1 ");
+        assert_eq!(row.spans[0].style, Style::default());
+        let name = row.spans.last().unwrap();
+        assert_eq!(name.content, "tally.readme");
+        assert_eq!(name.style.fg, Some(Color::Blue));
+        assert_eq!(
+            view.links()[0],
+            (5, 32..32 + "tally.readme".len(), "tally.readme".to_owned())
+        );
+        // The pick starts on the project the window is in.
+        assert_eq!(view.picked().unwrap().lead, "tally.lead");
+    }
+
+    #[test]
+    fn with_nothing_pinned_the_page_reads_as_it_did() {
+        let mut bare = rulebook();
+        let mut emptied = pinned();
+        emptied.set_pins(Vec::new(), NOW);
+        assert_eq!(text(&mut emptied, 70), text(&mut bare, 70));
+        assert_eq!(emptied.picked().unwrap().lead, "tally.lead");
+        // A number with nothing pinned does nothing.
+        assert_eq!(key(&mut emptied, KeyCode::Char('1')), Act::Stay);
+    }
+
+    #[test]
+    fn a_number_opens_its_agent_at_once_before_any_read() {
+        let mut view = View::new("tally.lead");
+        view.set_pins(vec!["shop.fix".into(), "tally.halves".into()], NOW);
+        // Opened half a second ago: the sign shows.
+        view.opened = Some(std::time::Instant::now() - crate::reading::SHOW_AFTER);
+        let drawn = text(&mut view, 60);
+        assert_eq!(
+            &drawn[4..],
+            [" Pinned", " 1 shop.fix", " 2 tally.halves", "", " reading…"]
+        );
+        assert_eq!(
+            key(&mut view, KeyCode::Char('2')),
+            Act::Go("tally.halves".into())
+        );
+        // Wherever the pick is; nothing past the last.
+        assert_eq!(key(&mut view, KeyCode::Char('3')), Act::Stay);
+        // On the agent the window is on, the page closes.
+        let mut on = View::new("tally.lead").showing("shop.fix");
+        on.set_pins(vec!["shop.fix".into()], NOW);
+        assert_eq!(key(&mut on, KeyCode::Char('1')), Act::Close);
+        // A keyboard that needs shift for a number is taken at its word.
+        assert_eq!(
+            view.key(&KeyEvent::new(KeyCode::Char('1'), KeyModifiers::SHIFT), NOW),
+            Act::Go("shop.fix".into())
+        );
+    }
+
+    #[test]
+    fn up_from_the_first_project_goes_into_pinned_and_the_pane_follows() {
+        let mut view = pinned();
+        // From Tally invoices: Ledger, Bookkeeping, then the last pin.
+        for _ in 0..3 {
+            key(&mut view, KeyCode::Up);
+        }
+        assert_eq!(view.pick, Some(Pick::Pin("tally.halves".into())));
+        assert_eq!(view.picked().unwrap().lead, "tally.lead");
+        assert_eq!(
+            text(&mut view, 80)[0],
+            " projects   ↑↓ pick · enter open · 1–3 open · p unpin · ctrl+f find · esc close"
+        );
+        key(&mut view, KeyCode::Up);
+        assert_eq!(view.picked().unwrap().lead, "ledger.lead");
+        // ← there does nothing; → and enter go to its agent.
+        assert_eq!(key(&mut view, KeyCode::Left), Act::Stay);
+        assert_eq!(view.pick, Some(Pick::Pin("ledger.lead".into())));
+        assert_eq!(
+            key(&mut view, KeyCode::Right),
+            Act::Go("ledger.lead".into())
+        );
+        assert_eq!(
+            key(&mut view, KeyCode::Enter),
+            Act::Go("ledger.lead".into())
+        );
+        // At the first pin, ↑ stays; ↓ from the last goes to the projects.
+        key(&mut view, KeyCode::Up);
+        key(&mut view, KeyCode::Up);
+        assert_eq!(view.pick, Some(Pick::Pin("tally.readme".into())));
+        for _ in 0..3 {
+            key(&mut view, KeyCode::Down);
+        }
+        assert_eq!(view.picked().unwrap().lead, "books.lead");
+    }
+
+    #[test]
+    fn p_pins_a_project_s_lead_and_unpins_a_pinned_row_the_rows_after_moving_up() {
+        let mut view = pinned();
+        // On Tally invoices: its lead.
+        assert_eq!(
+            key(&mut view, KeyCode::Char('p')),
+            Act::Pin("tally.lead".into())
+        );
+        // On the second pin: that agent; unpinned, the third moves up
+        // into its place and its number, and the pick stays there.
+        for _ in 0..4 {
+            key(&mut view, KeyCode::Up);
+        }
+        assert_eq!(
+            key(&mut view, KeyCode::Char('p')),
+            Act::Pin("ledger.lead".into())
+        );
+        let mut pins = view.pins().to_vec();
+        crate::pinned::apply(
+            &mut pins,
+            &crate::pinned::Change::Unpin("ledger.lead".into()),
+        );
+        view.set_pins(pins, NOW);
+        let drawn = text(&mut view, 80);
+        assert_eq!(drawn[5], " 1 ? Check the README examples  tally.readme");
+        assert_eq!(drawn[6], " 2 ✓ Round half cents to even   tally.halves");
+        assert_eq!(drawn[7], "");
+        assert_eq!(view.pick, Some(Pick::Pin("tally.halves".into())));
+        assert_eq!(
+            key(&mut view, KeyCode::Char('2')),
+            Act::Go("tally.halves".into())
+        );
+        // The fold pins nothing.
+        let mut view = pinned();
+        for _ in 0..2 {
+            key(&mut view, KeyCode::Down);
+        }
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
+        assert_eq!(key(&mut view, KeyCode::Char('p')), Act::Stay);
+    }
+
+    #[test]
+    fn an_agent_s_turn_ending_moves_no_pinned_row_and_no_number() {
+        let mut view = pinned();
+        let before = text(&mut view, 80);
+        let mut projects = view.projects().to_vec();
+        projects[1].pinned[0].state = "idle".into();
+        projects[2].pinned[0].state = "idle".into();
+        view.set(projects, NOW);
+        let after = text(&mut view, 80);
+        assert_eq!(after[5], " 1 ○ Check the README examples  tally.readme");
+        assert_eq!(after[6], " 2 ○ Ledger import              ledger.lead");
+        assert_eq!(after[7], before[7]);
+    }
+
+    #[test]
+    fn a_pin_not_there_keeps_its_row_muted_its_number_answered_and_p_clears_it() {
+        let mut view = pinned();
+        let mut projects = view.projects().to_vec();
+        projects[1].pinned.pop();
+        view.set(projects, NOW);
+        view.set_gone(vec!["tally.halves".into()]);
+        let lines = view.lines(80, 40, NOW);
+        assert_eq!(lines[7].to_string(), " 3 tally.halves");
+        let name = lines[7].spans.last().unwrap();
+        assert!(name.style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(name.style.fg, None);
+        assert_eq!(view.links().len(), 2);
+        assert_eq!(
+            key(&mut view, KeyCode::Char('3')),
+            Act::Gone("tally.halves".into())
+        );
+        // ↑ to it, and p clears it.
+        for _ in 0..3 {
+            key(&mut view, KeyCode::Up);
+        }
+        assert_eq!(
+            key(&mut view, KeyCode::Char('p')),
+            Act::Pin("tally.halves".into())
+        );
+    }
+
+    #[test]
+    fn while_finding_a_number_is_typed_and_pinned_rows_narrow_by_title_and_name() {
+        let mut view = pinned();
+        view.key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            NOW,
+        );
+        assert_eq!(key(&mut view, KeyCode::Char('1')), Act::Stay);
+        assert_eq!(view.finding.as_ref().unwrap().query, "1");
+        key(&mut view, KeyCode::Backspace);
+        for c in "half".chars() {
+            key(&mut view, KeyCode::Char(c));
+        }
+        let drawn = text(&mut view, 80);
+        assert_eq!(
+            &drawn[4..],
+            [" Pinned", " 3 ✓ Round half cents to even  tally.halves", "",]
+        );
+        // The pick goes to the first match; enter goes to it.
+        assert_eq!(view.pick, Some(Pick::Pin("tally.halves".into())));
+        assert_eq!(
+            key(&mut view, KeyCode::Enter),
+            Act::Go("tally.halves".into())
+        );
+        // By name too; with no pinned match the section is not drawn.
+        key(&mut view, KeyCode::Esc);
+        view.key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            NOW,
+        );
+        for c in "ledger.l".chars() {
+            key(&mut view, KeyCode::Char(c));
+        }
+        assert_eq!(text(&mut view, 80)[5], " 2 ● Ledger import  ledger.lead");
+        for c in "x".chars() {
+            key(&mut view, KeyCode::Char(c));
+        }
+        assert_eq!(
+            &text(&mut view, 80)[4..],
+            [" nothing here matches ledger.lx"]
+        );
+    }
+
+    #[test]
+    fn on_a_short_screen_the_pinned_rows_and_the_projects_scroll_as_one() {
+        let mut view = pinned();
+        let short = |view: &mut View| -> Vec<String> {
+            (view.lines(80, 9, NOW).iter())
+                .map(|line| line.to_string().trim_end().to_owned())
+                .collect()
+        };
+        // Five rows under the head: the pick goes down to the fold, which
+        // is drawn, the pinned rows scrolled away above it.
+        for _ in 0..12 {
+            key(&mut view, KeyCode::Down);
+        }
+        let drawn = short(&mut view);
+        assert_eq!(drawn.len(), 9);
+        assert_eq!(drawn.last().unwrap(), " ▸ 4 idle projects");
+        assert!(!drawn.iter().any(|line| line.contains("Pinned")));
+        // Back up to the first pin: it is drawn again.
+        for _ in 0..12 {
+            key(&mut view, KeyCode::Up);
+        }
+        let drawn = short(&mut view);
+        assert_eq!(view.pick, Some(Pick::Pin("tally.readme".into())));
+        assert!(drawn.contains(&" 1 ? Check the README examples  tally.readme".to_owned()));
+    }
+
+    #[test]
+    fn too_narrow_the_name_goes_then_the_title_is_cut_the_number_and_mark_stay() {
+        let mut view = pinned();
+        let drawn = text(&mut view, 45);
+        assert_eq!(drawn[5], " 1 ? Check the README examples  tally.readme");
+        let drawn = text(&mut view, 44);
+        assert_eq!(drawn[5], " 1 ? Check the README examples");
+        assert_eq!(drawn[6], " 2 ● Ledger import             ledger.lead");
+        let drawn = text(&mut view, 20);
+        assert_eq!(drawn[5], " 1 ? Check the…");
+        assert_eq!(drawn[6], " 2 ● Ledger import");
+    }
+
+    #[test]
+    fn the_agent_the_window_is_on_is_bold_and_its_name_plain() {
+        let mut view = pinned().showing("tally.readme");
+        let lines = view.lines(80, 40, NOW);
+        let row = &lines[5];
+        assert!(row.spans[2].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(row.spans.last().unwrap().style.fg, None);
+        assert_eq!(view.links().len(), 2);
+        assert_eq!(key(&mut view, KeyCode::Char('1')), Act::Close);
+    }
+
+    /// The Rulebook's screen with three other leads of folders: two of
+    /// the site's, one quiet for a week, and one of the books' in a
+    /// folder inside the ledger's.
+    fn with_others(here: &str) -> View {
+        let mut projects = rulebook().projects().to_vec();
+        let quiet = NOW - IDLE_AFTER_MS;
+        for (lead, folder, counts, last) in [
+            ("site.lead.billing", "/h/site", (1, 0, 0), NOW),
+            ("site.lead.support", "/h/site", (0, 0, 1), NOW),
+            ("books.lead.ops", "/h/books/ledger/ops", (0, 0, 0), quiet),
+        ] {
+            let mut other = project(lead, "", folder, counts);
+            other.name = lead.replace('.', " ");
+            other.last = last;
+            // A lead of a superlead's folder is a superlead too.
+            other.superlead = lead.starts_with("books.");
+            projects.push(other);
+        }
+        let mut view = View::new(here);
+        view.set(projects, NOW);
+        view
+    }
+
+    #[test]
+    fn other_leads_are_not_projects_and_fold_to_one_row_between_the_projects_and_the_idle_ones() {
+        let mut view = with_others("tally.lead");
+        assert_eq!(
+            text(&mut view, 70),
+            [
+                " projects   ↑↓ pick · enter open · ctrl+f find · esc close",
+                "",
+                " every project · 3 need you · 4 working",
+                "",
+                " ○ Bookkeeping  superlead",
+                "   ● Ledger import         ● 1",
+                "   ? Tally invoices        ? 1  ● 2",
+                " ? Site redesign           ? 1",
+                " ▸ 3 other leads",
+                " ▸ 4 idle projects",
+            ]
+        );
+        // The same rows in whatever order the read lists them.
+        let mut made = with_others("tally.lead");
+        let mut projects = made.projects().to_vec();
+        projects.reverse();
+        made.set(projects, NOW);
+        assert_eq!(text(&mut made, 70), text(&mut view, 70));
+    }
+
+    #[test]
+    fn the_other_leads_open_and_fold_with_the_idle_fold_s_keys_their_quiet_ones_folded_inside() {
+        let mut view = with_others("tally.lead");
+        let key = |view: &mut View, code| view.key(&KeyEvent::from(code), NOW);
+        for _ in 0..2 {
+            key(&mut view, KeyCode::Down);
+        }
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Others)));
+        key(&mut view, KeyCode::Right);
+        let drawn = text(&mut view, 70);
+        assert_eq!(
+            &drawn[8..],
+            [
+                " ▾ 3 other leads",
+                "   ? site lead billing     ? 1",
+                "   ● site lead support     ● 1",
+                "   ▸ 1 idle lead",
+                " ▸ 4 idle projects",
+            ]
+        );
+        // enter on one goes to it; the pane shows its agents.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(view.picked().unwrap().lead, "site.lead.billing");
+        assert_eq!(
+            key(&mut view, KeyCode::Enter),
+            Act::Go("site.lead.billing".into())
+        );
+        // → on the quiet ones' fold opens it, inside the section.
+        for _ in 0..2 {
+            key(&mut view, KeyCode::Down);
+        }
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::OthersIdle)));
+        key(&mut view, KeyCode::Right);
+        let drawn = text(&mut view, 70);
+        assert_eq!(drawn[11], "   ▾ 1 idle lead");
+        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
+        assert_eq!(drawn[13], " ▸ 4 idle projects");
+        // ← inside folds the quiet ones, ← again the section, the pick
+        // on each fold's row in turn.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
+        key(&mut view, KeyCode::Left);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::OthersIdle)));
+        assert_eq!(text(&mut view, 70)[11], "   ▸ 1 idle lead");
+        key(&mut view, KeyCode::Left);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Others)));
+        assert_eq!(text(&mut view, 70).len(), 10);
+        // enter on an open fold folds it, as on the idle projects'.
+        key(&mut view, KeyCode::Enter);
+        assert_eq!(text(&mut view, 70)[8], " ▾ 3 other leads");
+        key(&mut view, KeyCode::Enter);
+        assert_eq!(text(&mut view, 70)[8], " ▸ 3 other leads");
+        // The idle projects' fold is the last row, as before.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
+    }
+
+    #[test]
+    fn another_lead_the_window_is_on_opens_the_folds_it_is_in() {
+        let mut view = with_others("site.lead.support");
+        assert_eq!(view.picked().unwrap().lead, "site.lead.support");
+        let drawn = text(&mut view, 70);
+        assert_eq!(drawn[8], " ▾ 3 other leads");
+        assert_eq!(drawn[10], "   ● site lead support     ● 1");
+        assert_eq!(drawn[11], "   ▸ 1 idle lead");
+        let mut view = with_others("books.lead.ops");
+        assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
+        let drawn = text(&mut view, 70);
+        assert_eq!(drawn[11], "   ▾ 1 idle lead");
+        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
+        // It is bold, as the project the window is in is.
+        let lines = view.lines(70, 40, NOW);
+        let bold = lines[12].spans[2].style.add_modifier;
+        assert!(bold.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn find_finds_other_leads_under_their_fold_standing_open() {
+        let mut view = with_others("tally.lead");
+        view.key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            NOW,
+        );
+        view.paste("site", NOW);
+        assert_eq!(
+            &text(&mut view, 70)[4..],
+            [
+                " ? Site redesign        ? 1",
+                " ▾ 2 other leads",
+                "   ? site lead billing  ? 1",
+                "   ● site lead support  ● 1",
+            ]
+        );
+        assert_eq!(view.picked().unwrap().lead, "site.lead");
+        view.key(&KeyEvent::from(KeyCode::Esc), NOW);
+        // A quiet one is found too, and keys on the fold move nothing.
+        view.key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            NOW,
+        );
+        view.paste("ops", NOW);
+        let drawn = text(&mut view, 70);
+        assert_eq!(
+            &drawn[4..],
+            [" ▾ 1 other lead", "   ○ books lead ops  superlead"]
+        );
+        assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
+        view.key(&KeyEvent::from(KeyCode::Left), NOW);
+        view.key(&KeyEvent::from(KeyCode::Up), NOW);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Others)));
+        assert_eq!(view.key(&KeyEvent::from(KeyCode::Enter), NOW), Act::Stay);
+        assert_eq!(text(&mut view, 70), drawn);
+        // Dropped, the section is folded as it was.
+        view.key(&KeyEvent::from(KeyCode::Esc), NOW);
+        assert!(text(&mut view, 70).contains(&" ▸ 3 other leads".to_owned()));
+    }
+
+    #[test]
+    fn another_lead_inside_a_project_s_folder_neither_hangs_under_it_nor_keeps_it_awake() {
+        let mut view = with_others("tally.lead");
+        let mut projects = view.projects().to_vec();
+        // The ledger's project quiet; the other lead in its folder works.
+        projects[2].last = 0;
+        projects[2].counts.working = 0;
+        let ops = (projects.iter_mut())
+            .find(|p| p.lead == "books.lead.ops")
+            .unwrap();
+        ops.last = NOW;
+        view.set(projects, NOW);
+        let drawn = text(&mut view, 70);
+        assert!(!drawn.iter().any(|line| line.contains("Ledger import")));
+        assert!(drawn.contains(&" ▸ 5 idle projects".to_owned()));
+        assert!(drawn.contains(&" ▸ 3 other leads".to_owned()));
+    }
+
+    #[test]
+    fn alt_n_s_order_has_the_projects_then_the_other_leads_then_the_idle_ones() {
+        let view = with_others("tally.lead");
+        let projects = view.projects().to_vec();
+        assert_eq!(
+            order(projects, NOW),
+            [
+                "books.lead",
+                "ledger.lead",
+                "tally.lead",
+                "site.lead",
+                "site.lead.billing",
+                "site.lead.support",
+                "books.lead.ops",
+                "a.lead",
+                "b.lead",
+                "c.lead",
+                "d.lead",
+            ]
+        );
     }
 }

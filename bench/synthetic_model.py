@@ -4,7 +4,11 @@ Replies to any prompt with a short message. `hold:` prompts block until the
 server's `release` event is set, which lets a screen park many bots on one
 anchor turn. `shell:` prompts return one shell tool call and then a reply; `wait:` prompts
 return one wait tool call on the given handles and then a reply; `call:NAME`
-prompts call the tool NAME with no arguments and then reply; `delay:N`
+prompts call the tool NAME with no arguments and then reply; `ask:QUESTION`
+prompts put QUESTION with Sonny's `ask` tool (`ask:{...}`, those arguments) and
+then reply; `margin:ID WORDS` keeps a margin note; `steps:N`
+prompts call the shell N times, a round each, and then reply; `fan:N` the
+same, 200 calls a round; `delay:N`
 prompts reply after N milliseconds so many turns overlap (and a summary
 after the server's `summary_delay` seconds); `limited:` prompts
 are refused with 429 and a one-second Retry-After every time. A reviewer's
@@ -15,6 +19,7 @@ import http.server
 import json
 import threading
 import time
+import zlib
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -65,6 +70,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
         held = user.startswith('hold:')
+        stream = 0
         delay = float(user[6:]) / 1000 if user.startswith('delay:') else 0
         # A summary takes the server's `summary_delay`, as a long one on a
         # real provider takes its time; each request's arrival is noted.
@@ -76,6 +82,49 @@ class Model(http.server.BaseHTTPRequestHandler):
         if user.startswith('shell:') and last.get('type') != 'function_call_output':
             text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': 'sh-1',
                                  'arguments': json.dumps({'command': user[6:], 'timeout_ms': 5000})}]
+        elif user.startswith('steps:') and this_turn(request['input']) < int(user[6:].split()[0]):
+            # `steps:N` calls the shell N times, one round each, then
+            # replies: a turn of thousands of events. Only this turn's
+            # calls count: an earlier turn's are history.
+            n = this_turn(request['input'])
+            text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': f'st-{n}',
+                                 'arguments': json.dumps({'command': f'echo {n}', 'timeout_ms': 5000})}]
+        elif user.startswith('ask:') and last.get('type') != 'function_call_output':
+            # `ask:QUESTION` puts QUESTION to the person with Sonny's `ask`
+            # tool, two options, then replies once it is answered.
+            # A JSON object after `ask:` is the call's arguments whole.
+            arguments = {'question': user[4:], 'why': 'w', 'options': [{'label': 'Now'}, {'label': 'Later'}]}
+            if user[4:].startswith('{'):
+                arguments = json.loads(user[4:])
+            text, output = '', [{'type': 'function_call', 'name': 'ask', 'call_id': 'ask-1',
+                                 'arguments': json.dumps(arguments)}]
+        elif user.startswith('work:') and this_turn(request['input']) < int(user[5:].split(',')[0]):
+            # `work:N,MS[,BYTES]` works as a busy lead does: N rounds, each
+            # writing its words a piece at a time for MS milliseconds, then
+            # calling the shell (BYTES more of arguments); then a reply.
+            n = this_turn(request['input'])
+            given = user[5:].split()[0].split(',')
+            stream = float(given[1]) / 1000
+            # A third number: the call's arguments that long, as a patch's.
+            pad = 'x' * int(given[2]) if len(given) > 2 else ''
+            text = f'Round {n}: reading the next file and checking what it says before going on.'
+            output = [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]},
+                      {'type': 'function_call', 'name': 'shell', 'call_id': f'wk-{n}',
+                       'arguments': json.dumps({'command': f'seq 1 40 # {pad}', 'timeout_ms': 5000})}]
+        elif user.startswith('fan:') and this_turn(request['input']) < int(user[4:].split()[0]):
+            # `fan:N` calls the shell N times, 200 calls a round, then
+            # replies: a turn of tens of thousands of items in few rounds.
+            n = this_turn(request['input'])
+            text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': f'fan-{k}',
+                                 'arguments': json.dumps({'command': f'echo {k}', 'timeout_ms': 5000})}
+                                for k in range(n, min(n + 200, int(user[4:].split()[0])))]
+        elif user.startswith('margin:') and last.get('type') != 'function_call_output':
+            # `margin:ID WORDS` keeps a pinned note ID showing WORDS.
+            note, _, words = user[7:].partition(' ')
+            # Each prompt's call its own id, as a provider's are.
+            call = f'mg-{zlib.crc32(user.encode())}'
+            text, output = '', [{'type': 'function_call', 'name': 'margin', 'call_id': call,
+                                 'arguments': json.dumps({'kind': 'pinned', 'id': note, 'markdown': words})}]
         elif user.startswith('call:') and last.get('type') != 'function_call_output':
             # A client's declared tool, called with no arguments.
             text, output = '', [{'type': 'function_call', 'name': user[5:], 'call_id': 'c-1', 'arguments': '{}'}]
@@ -97,6 +146,13 @@ class Model(http.server.BaseHTTPRequestHandler):
                 {'id': id, 'risk_level': 'low', 'user_authorization': 'unknown', 'outcome': 'allow',
                  'rationale': ''} for id in json.loads(user)['assess']]})
             output = [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]}]
+        elif user.startswith('md:'):
+            # `md:N WORDS` replies as a lead writes: N sections of Markdown
+            # (a heading, prose, a list, a fenced code block, a table),
+            # ending with WORDS, so a window draws what a real one does.
+            count, _, said = user[3:].partition(' ')
+            text = markdown(int(count or 1), said)
+            output = [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]}]
         else:
             # `text:N` replies with N bytes, so histories grow from both sides.
             text = 'x' * int(user[5:].split()[0]) if user.startswith('text:') else 'done'
@@ -105,6 +161,11 @@ class Model(http.server.BaseHTTPRequestHandler):
                   *([{'type': 'response.output_text.delta', 'delta': text}] if text else []),
                   {'type': 'response.completed', 'response': {'status': 'completed', 'output': output,
                    'usage': {'input_tokens': 1, 'output_tokens': 1, 'input_tokens_details': {'cached_tokens': 0}}}}]
+        if stream and text:
+            # The words a piece at a time, as a provider streams them.
+            words = text.split(' ')
+            pieces = [w + ' ' for w in words[:-1]] + words[-1:]
+            events[1:2] = [{'type': 'response.output_text.delta', 'delta': w} for w in pieces]
         frames = [('data: ' + json.dumps(e) + '\n\n').encode() for e in events]
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -122,6 +183,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                     self.chunk(b': hold\n\n')
             frames = frames[1:]
         for frame in frames:
+            if stream and b'output_text.delta' in frame:
+                time.sleep(stream / max(len(frames) - 2, 1))
             self.chunk(frame)
         self.wfile.write(b'0\r\n\r\n')
         self.wfile.flush()
@@ -129,6 +192,51 @@ class Model(http.server.BaseHTTPRequestHandler):
     def chunk(self, data):
         self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n')
         self.wfile.flush()
+
+
+def this_turn(items):
+    """The shell outputs since the newest user message: the calls this
+    turn made so far."""
+    since = max((n for n, i in enumerate(items) if i.get('role') == 'user'), default=-1)
+    return sum(i.get('type') == 'function_call_output' for i in items[since + 1:])
+
+
+def markdown(sections, last):
+    """A reply of `sections` Markdown sections, as a lead writes one, its
+    last line `last`."""
+    out = []
+    for n in range(sections):
+        out += [
+            f'## Step {n + 1}: what changed',
+            '',
+            'The window reads the newest page of the conversation, draws it, and then reads '
+            'older pages beside the loop while the person scrolls. Each **row** is laid out '
+            'once, wrapped to the width, and kept; a `resize` lays them out again.',
+            '',
+            '- The reader keeps its place when a page comes in above it.',
+            '- A fold of calls stays one row until it is opened.',
+            '- Links are written once and kept while nothing under them moves.',
+            '',
+            '```rust',
+            'fn lay_out(rows: &[Row], width: usize) -> Vec<Line> {',
+            '    let mut out = Vec::with_capacity(rows.len());',
+            '    for row in rows {',
+            '        for line in row.wrap(width) {',
+            '            out.push(line.styled(row.style()));',
+            '        }',
+            '    }',
+            '    out',
+            '}',
+            '```',
+            '',
+            '| Size | Before | After |',
+            '| ---- | -----: | ----: |',
+            '| 50 | 31 ms | 29 ms |',
+            '| 5,000 | 41 ms | 33 ms |',
+            '',
+        ]
+    out.append(last)
+    return '\n'.join(out)
 
 
 def start():

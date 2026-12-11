@@ -8,14 +8,13 @@
 //! and fills the blanks again only once one of those changed ([`stamp`]).
 //!
 //! Every live template is one thing, wherever it is written: Markdown or
-//! a message given with `live` true, checked once as it is written by
+//! a fact saved with `live` true, checked once as it is written by
 //! [`refusal`], which refuses it as `live_template` ([`REFUSED`]). Where
 //! its fill goes ([`To`]) sets the one rule that differs: one the person
 //! sees in a window (a margin note) is filled again whenever what it
 //! read changes, and may read the tasks; one that goes into a prompt (a
-//! memory fact, an automation's message) is filled once as it goes and
-//! never again, so a prompt never changes under the model, and reads no
-//! tasks, which it outlives. How much of a fill is kept:
+//! memory fact) is filled once as it goes and never again, so a prompt
+//! never changes under the model, and reads no tasks, which it outlives. How much of a fill is kept:
 //!
 //! | where it goes | most kept |
 //! |---|---|
@@ -323,27 +322,6 @@ pub fn refusal(template: &str, data: &Data, to: To) -> Result<(), String> {
         Err(why) if to == To::Window && !reads.tasks => Err(why),
         _ => Ok(()),
     }
-}
-
-/// An automation's live message filled from `folder`, sources read
-/// where `store`'s lookout keeps them (this Sonny's store when none): the
-/// blanks a live fact has.
-pub fn fill_message(message: &str, folder: &Path, store: Option<&Path>) -> Result<String, String> {
-    live(message, &message_data(folder, store))
-}
-
-/// Why an automation's `message` could never fill as a live one, or
-/// nothing: [`refusal`]'s, as a prompt's.
-pub fn check_message(message: &str, folder: &Path, store: Option<&Path>) -> Result<(), String> {
-    refusal(message, &message_data(folder, store), To::Prompt)
-}
-
-fn message_data(folder: &Path, store: Option<&Path>) -> Data {
-    let mut data = Live::data(folder);
-    if let Some(store) = store {
-        data.store = Some(store.to_owned());
-    }
-    data
 }
 
 impl agent_client::memory::Fill for Live {

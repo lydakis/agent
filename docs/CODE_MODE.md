@@ -528,7 +528,8 @@ What ends a step from outside:
 | The session that asked closes, or its host cancels the step | Dropped from the line, or stopped. Replay changes this later |
 | The daemon restarts | Closed at open as `tool_outcome_unknown`, as a direct call cut off is |
 
-A command's stop is known: its process group is killed. A file tool's is
+A command's stop is known: its process group is sent SIGTERM, then
+SIGKILL once its leader exits or 50 ms pass. A file tool's is
 not. A write under way can finish after its task is dropped, which the
 store already allows for when it closes an interrupted call
 (src/store/db.rs:11155). That is one reason file tools come after
@@ -552,7 +553,7 @@ call's end, a pause, its asker leaving).
 **The decision is the direct call's.** A step is validated, ruled, gated
 and confined exactly as the same call from the model would be: the bot's
 rules, the gates that name the step's own tool, `approval_policy`, its
-sandbox and the way out of it, its workspace and environment, redaction.
+sandbox and the way out of it, its workspace and environment.
 
 - **One decision, every caller.** Today that logic is written three
   times in the turn's code: for a call alone, for calls together, and for
@@ -596,13 +597,25 @@ things are specified for them: their place under the coordinator's bound
 itself; src/tools.rs:3290, src/tools.rs:3351), and what stopping one
 means. A step's `read` also needs a rule for paging, which a turn takes
 from its context budget (src/tools.rs:3313). Not planned: a tool that
-takes steps (no script inside a script), `wait`, `history` and the
-tools about other bots. Never: `web_search`, which the provider runs.
+takes steps (no script inside a script). Never: `web_search`, which the
+provider runs. The tools about other bots run as steps since protocol 108
+(item 9), and `wait` and `history` since protocol 112, when the person
+asked that scripts reach every tool: a `history` step reads whole pages,
+since its script reads them and not the model's context, and a `wait`
+step parks as a terminal poll's step does. Since protocol 112 too, each
+step allowed to run is kept in its bot's history beside its call (the
+`step_calls` table, outside the node chain the model reads), so a client
+draws a script's steps as it draws direct calls.
 Background `shell` runs as a step since 2026-11-16, and detached and
 terminal `shell` and `write_stdin` since protocol 86, each command the
 bot's as a turn's is, not the call's.
 
-**The reply** is what the model would have read. Output past the preview
+**The reply** is what the model would have read, but for a foreground
+command's streams, which a script reads as data: each whole, the copy the
+outcome keeps, as Codex's code mode hands a command's raw output to its
+script; one past what a reply carries is `null` and named by
+`STREAM_file` or `STREAM_artifact`, with `STREAM_dropped` for bytes no
+copy holds (protocol 107). Output past the preview
 is an artifact under `CALL/STEP`, read in pages with `artifact`, or by a
 later step's `read`, in lines, as the model's own read pages it. A
 command's output is bounded or spilled to a file as it runs, as a direct
@@ -630,9 +643,11 @@ machine at fleet size, and every client would write its own `edit` and
   names. Such a tool is left out of the model's tool definitions and
   callable only as a step. A direct call of it is `tool_not_available`.
 - **Some tools or all of them.** A list of names hides those and keeps
-  the rest direct. The entry `"*"` stands for every one of the daemon's
-  tools that can run as a step, so `["*"]` is code mode only for the
-  daemon's tools, and it follows the daemon as more tools become steps.
+  the rest direct. The entry `"*"` stands for the daemon's shell and file
+  tools (src/tools.rs, `STAR_TOOLS`), so `["*"]` is code mode only for
+  them. The agent tools are steps too (item 9) and stay shown under it, as
+  Codex's multi-agent tools stay direct when its code mode reaches them;
+  a list that names one hides it.
   A client's own tools go by name beside it, since only the client knows
   which of them its scripts can reach.
 - **`"*"` never leaves a model with nothing to call.** It hides nothing
@@ -796,7 +811,7 @@ client when it lands:
    tool runs as a step but those Codex keeps out of its scripts, each
    refused with its class: `wait`, the script tool's second half;
    `history`, a history reader; `web_search`, hosted; and the agent
-   tools. One exhaustive match names each tool's class
+   tools, which became steps in protocol 108 (item 9). One exhaustive match names each tool's class
    (src/tools.rs, `Tool::direct_only`), and the `tools` op's `step`
    follows it. `shell` with `detach` or `tty`, and `write_stdin`, run as
    their direct calls: the command is the bot's, on a handle that
@@ -807,6 +822,25 @@ client when it lands:
    background command's handle refused as a terminal and killed; a
    detached command listed and stopped past its call; the `tools` op's
    marks.
+9. **The agent tools as steps, built in protocol 108.** `send_message`,
+   `list_agents`, `pause_agents`, `spawn_agent` and `close_agent` run as
+   steps, as Codex's run in its scripts with `multi_agent_tools_in_code_mode`
+   (openai/codex #61854, 2026-11-16; its default still keeps them direct).
+   Agents in code mode wanted to message other agents from a script and
+   reached for `agent run` through `tools.shell` instead (George,
+   2026-12-01). Each step is its direct call's request, made as the calling
+   bot from its turn by the code both share (src/server/turn.rs,
+   `AgentCall`): a message's sender is `{bot, turn}`, an agent it makes is
+   its own, and a step that names no `request_id` is keyed by its id
+   `CALL/STEP`, so the same step asked again makes and sends nothing new. A
+   folder read a spawn waits on ends with the step's stop, where a turn's
+   steer ends it on a direct call. `"*"` keeps standing for the shell and
+   file tools alone, so the agent tools stay shown as direct calls too
+   (item 3). Tested with a plain socket client (tests/test_steps.py): a
+   message, a listing, a spawn and a close as steps, each made as the
+   calling bot and turn; one held on its gate and denied; `pause_agents`
+   pulling the cord and stopping its own script's step; `"*"` leaving them
+   shown.
 
 Each is a hot-path change and carries the matched screens against main
 that [AGENTS.md](../AGENTS.md) names. Not on the list, on purpose: an

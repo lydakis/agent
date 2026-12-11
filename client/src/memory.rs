@@ -12,13 +12,13 @@
 //! `~/.agent/memory`, a script Sonny writes, shows the indexes, reads,
 //! saves, removes, indexes and checks facts; the `memory` skill Sonny
 //! installs says what to save. A read is recorded beside the facts, so the
-//! cleanup can find facts no agent has opened in a while. `schedule`, which Sonny
-//! runs when it first opens a lead, adds a nightly automation, through
-//! `~/.agent/automation`, whose agent follows the `memory-cleanup` skill
-//! between `cleanup start` and `cleanup finish`, which commit to a local
-//! git repository in `~/.agents/memory` and revert a cleanup that removed too
-//! many facts, keeping what other agents saved while it ran; `changed` gates
-//! the automation so a quiet night costs no turn.
+//! cleanup can find facts no agent has opened in a while. Sonny's nightly
+//! cleanup, a job of its scheduler, starts an agent that follows the
+//! `memory-cleanup` skill between `cleanup start` and `cleanup finish`,
+//! which commit to a local git repository in `~/.agents/memory` and revert a
+//! cleanup that removed too many facts, keeping what other agents saved
+//! while it ran; `changed` says whether a night has work, so a quiet night
+//! costs no turn.
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -30,8 +30,9 @@ const LIMIT: usize = 16 * 1024;
 /// How much of an index a new agent's instructions take, and `show` gives:
 /// its head ([`head`]), every fact in the index's order with descriptions
 /// shortened to fit, or past that names alone and a line saying how many
-/// facts it leaves out, which `search` finds. Both indexes' heads fit an
-/// agent's instructions (60 KiB) beside its AGENTS.md files and role.
+/// facts it leaves out, which `search` finds. In an agent's instructions
+/// (60 KiB) a head takes less when AGENTS.md files and the role leave less
+/// ([`head_within`]).
 pub const HEAD: usize = 16 * 1024;
 /// Days a `work` fact may go unsaved before the cleanup is asked to retire
 /// it: work under way is saved again as it moves.
@@ -53,7 +54,7 @@ const READS: &str = ".reads";
 /// asked to check that it still holds: Codex drops a memory unused for 30,
 /// Copilot one unused for 28.
 const UNREAD_DAYS: i64 = 30;
-const USAGE: &str = "usage: memory show [SCOPE]\n       memory read NAME [SCOPE]\n       memory search WORDS... [SCOPE]\n       memory save NAME --type user|feedback|project|reference|work --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- TEXT|-\n       memory rm NAME [SCOPE]\n       memory index [SCOPE]\n       memory check [SCOPE]\n       memory said [SINCE_MS]   (Sonny: what the person wrote to any agent since then)\n       memory changed | cleanup start | cleanup finish\n       memory schedule [--model PROVIDER/MODEL [--effort LEVEL]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']\n         each run starts an agent on --model; without it, the model scheduled before\n         SCOPE: --user | --project NAME; none: the project of this folder";
+const USAGE: &str = "usage: memory show [SCOPE]\n       memory read NAME [SCOPE]\n       memory search WORDS... [SCOPE]\n       memory save NAME --type user|feedback|project|reference|work --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [--verified YYYY-MM-DD] [SCOPE] -- TEXT|-\n       memory rm NAME [SCOPE]\n       memory index [SCOPE]\n       memory check [SCOPE]\n       memory said [SINCE_MS]   (Sonny: what the person wrote to any agent since then)\n       memory changed | cleanup start | cleanup finish\n       memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule   (Sonny)\n         each night starts an agent on --model; without it, the model scheduled before\n         SCOPE: --user | --project NAME; none: the project of this folder";
 
 /// What fills a live fact's blanks: Sonny's templates, which the daemon
 /// links none of. Unset, as in `agent`, a live fact reads as it is written.
@@ -80,15 +81,12 @@ const LIVE_LINE: usize = 300;
 /// a tool's answer.
 const FILLED: usize = 32 * 1024;
 
-/// `memory show|read|search|save|rm|index|check|changed|cleanup|schedule`,
+/// `memory show|read|search|save|rm|index|check|changed|cleanup`,
 /// as `~/.agent/memory` runs it.
 pub fn cli(args: &[String]) -> i32 {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
     let done = match (home, cwd) {
-        (Some(home), _) if args.first().is_some_and(|verb| verb == "schedule") => {
-            schedule(&home, &args[1..])
-        }
         (Some(home), Some(cwd)) => run(&home.join(".agents/memory"), &cwd, args, &stdin),
         _ => Err("memory_failed: no HOME or working folder".into()),
     };
@@ -105,9 +103,9 @@ pub fn cli(args: &[String]) -> i32 {
 }
 
 /// A `memory` call of an agent working in `cwd`, as a client's tool takes
-/// it: the script's commands but `schedule`, which is the person's, with
-/// the fact's text in the call. `read` NAME, `search` WORDS, `save {name,
-/// type, description, source, text, external}`, `remove` NAME, `index`,
+/// it: the script's commands but `schedule` and `unschedule`, which are the
+/// person's, with the fact's text in the call. `read` NAME, `search` WORDS, `save {name,
+/// type, description, source, text, external, verified}`, `remove` NAME, `index`,
 /// `check`, `changed` or `cleanup` (`start` or `finish`); with none,
 /// `show`. `user` or `project` picks the scope.
 pub fn call(home: &Path, cwd: &Path, arguments: &Value) -> Result<Value, String> {
@@ -147,6 +145,9 @@ pub fn call_in_as(
         }
         if let Some(live) = save["live"].as_bool() {
             args.extend(["--live".to_owned(), live.to_string()]);
+        }
+        if let Some(day) = save["verified"].as_str() {
+            args.extend(["--verified".to_owned(), day.to_owned()]);
         }
         for (key, flag) in [
             ("confirmed", "--confirmed"),
@@ -305,6 +306,7 @@ fn run_as_in(
     let mut external = false;
     let mut live = None;
     let mut counts = [None, None];
+    let mut verified = None;
     let mut it = flags.iter();
     while let Some(arg) = it.next() {
         let slot = match arg.as_str() {
@@ -318,6 +320,10 @@ fn run_as_in(
                     Some("false") => Some(false),
                     _ => return Err(usage()),
                 };
+                continue;
+            }
+            "--verified" if verb == "save" && verified.is_none() => {
+                verified = Some(it.next().ok_or_else(usage)?.clone());
                 continue;
             }
             count @ ("--confirmed" | "--pushed-back") if verb == "save" => {
@@ -413,7 +419,7 @@ fn run_as_in(
                 kind,
                 description,
                 source,
-                verified: today(),
+                verified: verified_day(verified)?,
                 external,
                 live: live.unwrap_or_default(),
                 confirmed: counts[0].unwrap_or_default(),
@@ -512,6 +518,61 @@ fn today() -> String {
         day.tm_mon + 1,
         day.tm_mday
     )
+}
+
+/// A save's `verified`: today, or the earlier day it gives, as a fold
+/// keeps the oldest among the facts it folds (git keeps the oldest author
+/// date on a squash). A later day is refused: a save only dates a fact back.
+fn verified_day(given: Option<String>) -> Result<String, String> {
+    let today = today();
+    let Some(day) = given else {
+        return Ok(today);
+    };
+    if !valid_day(&day) {
+        return Err(format!(
+            "invalid_verified: {day:?} is not a day as YYYY-MM-DD"
+        ));
+    }
+    if day > today {
+        return Err(format!(
+            "invalid_verified: {day} is later than today, {today}; a save can only date a fact back"
+        ));
+    }
+    Ok(day)
+}
+
+/// Whether `date` is a real day written `YYYY-MM-DD`.
+fn valid_day(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(at, b)| match at {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    if !shaped {
+        return false;
+    }
+    let (year, month, day) = (
+        date[..4].parse::<i64>().unwrap_or(0),
+        date[5..7].parse::<usize>().unwrap_or(0),
+        date[8..].parse::<i64>().unwrap_or(0),
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    (1..=12).contains(&month) && (1..=days[month - 1]).contains(&day)
 }
 
 /// Days from 1970-01-01 to a `YYYY-MM-DD` date, for how long ago a fact
@@ -957,26 +1018,39 @@ fn render_index(dir: &Path, facts: &[Fact]) -> String {
 /// ending in `…`, down to names alone; else names alone from the top, as
 /// many as fit, then how many facts it leaves out and how to find them.
 pub fn head(index: &str, folder: &Path) -> String {
-    if index.len() <= HEAD {
-        let filled = filled_lines(index, folder);
-        if filled.len() <= HEAD {
-            return filled;
-        }
-    }
-    head_of(index, Some(folder))
+    head_within(index, folder, HEAD).unwrap_or_default()
 }
 
-/// [`head`], each live fact filled from `folder` when there is one, and
-/// only the lines it may show: one pass reads lines until names alone, the
-/// shortest step, pass [`HEAD`], and the rest are only counted.
-fn head_of(index: &str, folder: Option<&Path>) -> String {
-    if index.len() <= HEAD && folder.is_none() {
+/// [`head`] in at most `room` bytes, or [`HEAD`] when that is less: the
+/// room an agent's instructions still have, so a head shortens by the
+/// same steps rather than being left out. `None` when not even the line
+/// saying how many facts it leaves out fits.
+pub fn head_within(index: &str, folder: &Path, room: usize) -> Option<String> {
+    let room = room.min(HEAD);
+    if index.len() <= room {
+        let filled = filled_lines(index, folder);
+        if filled.len() <= room {
+            return Some(filled);
+        }
+    }
+    let head = head_of(index, Some(folder), room);
+    // A head is what fits, never nothing: an index with any text that
+    // shows none of it is left out, as one past the room is.
+    (head.len() <= room && (!head.trim().is_empty() || index.trim().is_empty())).then_some(head)
+}
+
+/// [`head`] in at most `room` bytes, each live fact filled from `folder`
+/// when there is one, and only the lines it may show: one pass reads lines
+/// until names alone, the shortest step, pass `room`, and the rest are
+/// only counted.
+fn head_of(index: &str, folder: Option<&Path>, room: usize) -> String {
+    if index.len() <= room && folder.is_none() {
         return index.to_owned();
     }
     let steps = crate::policy::SUMMARY_STEPS;
     let mut sizes = [0; STEPS];
     // Each line read, and where it ends in the index.
-    let mut lines = Vec::with_capacity(index.len().min(HEAD) / 32);
+    let mut lines = Vec::with_capacity(index.len().min(room) / 32);
     let mut read = 0;
     let mut most = MOST;
     // Where live facts fill from, when anything fills them.
@@ -989,21 +1063,21 @@ fn head_of(index: &str, folder: Option<&Path>) -> String {
         if let Some(filled) = fill.and_then(|folder| filled(&line, folder)) {
             line = Line::keeping(filled, most);
         }
-        line.size(&mut sizes);
+        line.size(&mut sizes, room);
         // A step past the head cannot fit: only those still sized count
         // characters.
         most = (steps.iter().zip(sizes))
-            .filter_map(|(&chars, size)| (size <= HEAD).then_some(chars))
+            .filter_map(|(&chars, size)| (size <= room).then_some(chars))
             .max()
             .unwrap_or_default();
         lines.push((line, read));
-        if sizes[STEPS - 1] > HEAD {
+        if sizes[STEPS - 1] > room {
             break;
         }
     }
     let step = |chars| steps.iter().position(|&at| at == chars).unwrap_or_default();
-    if let Some(chars) = crate::policy::summary_step(HEAD, |chars| sizes[step(chars)]) {
-        let mut kept = String::with_capacity(HEAD);
+    if let Some(chars) = crate::policy::summary_step(room, |chars| sizes[step(chars)]) {
+        let mut kept = String::with_capacity(room);
         for (line, _) in &lines {
             line.push(&mut kept, chars);
         }
@@ -1011,11 +1085,11 @@ fn head_of(index: &str, folder: Option<&Path>) -> String {
     }
     // Names from the top while they fit beside the closing line, the
     // lines read being more than that; the rest only counted.
-    let room = HEAD - 256;
-    let mut kept = String::with_capacity(HEAD);
+    let names = room.saturating_sub(CLOSING);
+    let mut kept = String::with_capacity(room);
     let mut shown = 0;
     for (line, end) in &lines {
-        if kept.len() + line.len(0) > room {
+        if kept.len() + line.len(0) > names {
             break;
         }
         line.push(&mut kept, 0);
@@ -1035,6 +1109,10 @@ fn head_of(index: &str, folder: Option<&Path>) -> String {
     }
     kept
 }
+
+/// What a head keeps for its closing line, how many facts it leaves out:
+/// more than the line takes with any count.
+const CLOSING: usize = 256;
 
 /// How many bytes an index's head takes with names alone, every fact
 /// listed: past [`HEAD`], the nightly cleanup folds facts by subject.
@@ -1252,8 +1330,8 @@ impl<'a> Line<'a> {
     }
 
     /// Add to each step's size in `sizes` the bytes [`Line::push`] writes
-    /// at it, for each step not yet past [`HEAD`].
-    fn size(&self, sizes: &mut [usize; STEPS]) {
+    /// at it, for each step not yet past `room`.
+    fn size(&self, sizes: &mut [usize; STEPS], room: usize) {
         let Some((fact, description)) = self.fact() else {
             for size in sizes {
                 *size += self.whole.len();
@@ -1262,7 +1340,7 @@ impl<'a> Line<'a> {
         };
         let steps = crate::policy::SUMMARY_STEPS;
         for (size, chars) in sizes.iter_mut().zip(steps) {
-            if *size > HEAD {
+            if *size > room {
                 continue;
             }
             *size += match (chars, self.cut(description, chars)) {
@@ -1424,7 +1502,7 @@ fn in_head(index: &str, name: &str) -> bool {
     if index.len() <= HEAD {
         return true;
     }
-    let head = head_of(index, None);
+    let head = head_of(index, None, HEAD);
     let line = format!("- {name} (");
     head.lines().any(|shown| shown.starts_with(&line))
 }
@@ -1597,35 +1675,36 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     ] {
         command.env_remove(key);
     }
-    let out = command
-        .arg("-C")
-        .arg(root)
-        // The person's own git settings must not sign, run hooks, change
-        // line endings or fail for want of a name here.
-        .args([
-            "-c",
-            "user.name=Agent memory",
-            "-c",
-            "user.email=memory@localhost",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.eol=lf",
-            // Nor their ignore or attribute rules: every fact is kept, byte
-            // for byte.
-            "-c",
-            "core.excludesFile=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-        ])
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("memory_failed: git: {e}"))?;
+    let out = crate::process::output(
+        command
+            .arg("-C")
+            .arg(root)
+            // The person's own git settings must not sign, run hooks, change
+            // line endings or fail for want of a name here.
+            .args([
+                "-c",
+                "user.name=Agent memory",
+                "-c",
+                "user.email=memory@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                // Nor their ignore or attribute rules: every fact is kept, byte
+                // for byte.
+                "-c",
+                "core.excludesFile=/dev/null",
+                "-c",
+                "core.attributesFile=/dev/null",
+            ])
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("memory_failed: git: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "memory_failed: git {}: {}",
@@ -1634,6 +1713,12 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The memory folder as a git repository, made one if it is not yet, as
+/// scheduling the nightly cleanup makes it.
+pub fn made_repository(root: &Path) -> Result<(), String> {
+    repo(root)
 }
 
 /// The memory folder as a git repository, made one if it is not yet.
@@ -2175,134 +2260,17 @@ fn refuse(root: &Path, state: &Path, open: &Value, start: &str) -> Result<Value,
     ))
 }
 
-/// The automation that runs the cleanup each night: each run in an agent
-/// of its own in the memory folder, woken only when `changed` says so, and
-/// each turn capped. `kept` is the automation already there, as `show`
-/// gives it: scheduling again, say at another time, keeps its model.
-fn schedule_args(script: &Path, args: &[String], kept: &Value) -> Result<Vec<String>, String> {
-    let usage = || format!("usage: {USAGE}");
-    let (mut model, mut effort, mut cron) = (None, None, None);
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        let slot = match flag.as_str() {
-            "--model" => &mut model,
-            "--effort" => &mut effort,
-            "--cron" => &mut cron,
-            _ => return Err(usage()),
-        };
-        if slot.is_some() {
-            return Err(usage());
-        }
-        *slot = Some(it.next().ok_or_else(usage)?.clone());
-    }
-    if model.is_none() && effort.is_some() {
-        return Err(usage());
-    }
-    let quote = format!("'{}'", script.to_string_lossy().replace('\'', r"'\''"));
-    let mut add = vec![
-        "--name".into(),
-        AGENT.into(),
-        "--cron".into(),
-        // Scheduled again, it keeps its time unless given one.
-        cron.or_else(|| {
-            kept["when"]
-                .as_str()?
-                .strip_prefix("cron ")
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "30 3 * * *".into()),
-    ];
-    let text = |value: &Value| value.as_str().map(str::to_owned);
-    match (model, kept) {
-        (Some(model), _) => {
-            add.extend(["--start".into(), AGENT.into(), "--model".into(), model]);
-            if let Some(effort) = effort {
-                add.extend(["--effort".into(), effort]);
-            }
-        }
-        (None, kept) if kept["start"].is_object() => {
-            let model = text(&kept["start"]["model"]).ok_or_else(usage)?;
-            add.extend(["--start".into(), AGENT.into(), "--model".into(), model]);
-            if let Some(effort) = text(&kept["start"]["effort"]) {
-                add.extend(["--effort".into(), effort]);
-            }
-        }
-        (None, _) => {
-            return Err(format!(
-                "model_needed: there is no {AGENT} automation to keep the model of; schedule with --model PROVIDER/MODEL"
-            ));
-        }
-    }
-    // A conversation of its own each night: the cleanup reads memory, not
-    // earlier nights.
-    add.push("--fresh".into());
-    add.extend([
-        "--if".into(),
-        format!("{quote} changed"),
-        "--turn-budget-tokens".into(),
-        "1000000".into(),
-        "--budget-counts".into(),
-        "work".into(),
-        "--replace".into(),
-        "--".into(),
-        CLEANUP_ASK.into(),
-    ]);
-    Ok(add)
-}
-
+/// What Sonny's nightly cleanup names its agents, before each night's
+/// number.
 pub const AGENT: &str = "memory-cleanup";
 /// What each run of the nightly cleanup is sent.
 pub const CLEANUP_ASK: &str = "Clean up memory as the memory-cleanup skill says.";
 
-fn schedule(home: &Path, args: &[String]) -> Result<Value, String> {
-    let script = home.join(".agent/automation");
-    let kept = automation(&script, &["show".into(), AGENT.into()])?;
-    let add = schedule_args(&home.join(".agent/memory"), args, &kept)?;
-    // Each run's agent works in the memory folder, made a repository once
-    // the automation is there.
-    let root = home.join(".agents/memory");
-    std::fs::create_dir_all(&root)
-        .map_err(|e| format!("memory_failed: {}: {e}", root.display()))?;
-    std::env::set_current_dir(&root)
-        .map_err(|e| format!("memory_failed: {}: {e}", root.display()))?;
-    let added = automation(&script, &[&["add".to_owned()][..], &add].concat())?;
-    repo(&root)?;
-    Ok(added)
-}
-
 /// Whether the nightly cleanup was ever scheduled here, by the person or
 /// by Sonny: the memory folder is a repository from then on, also after
-/// the person removes the automation, which then stays removed.
+/// the person unschedules it, which then stays off.
 pub fn scheduled_once(home: &Path) -> bool {
     crate::policy::git_entry(&home.join(".agents/memory"))
-}
-
-/// `~/.agent/automation ARGS`, run in this folder with this shell's daemon
-/// and agent: its JSON line, or its error as `CODE: detail`.
-fn automation(script: &Path, args: &[String]) -> Result<Value, String> {
-    if !script.is_file() {
-        return Err(format!(
-            "automations_unsupported: {} is not there to add the nightly cleanup",
-            script.display()
-        ));
-    }
-    let out = std::process::Command::new(script)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("memory_failed: {}: {e}", script.display()))?;
-    if out.status.success() {
-        return serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("memory_failed: {}: {e}", script.display()));
-    }
-    let error: Value = serde_json::from_slice(&out.stderr).unwrap_or_default();
-    Err(match (error["error"].as_str(), error["detail"].as_str()) {
-        (Some(code), Some(detail)) => format!("{code}: {detail}"),
-        _ => format!(
-            "automation_failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-    })
 }
 
 /// Project folders [`view`] lists at most; the rest are counted.
@@ -2625,7 +2593,7 @@ mod tests {
         );
         let index = std::fs::read_to_string(root.join(INDEX)).unwrap();
         assert!(index.len() > HEAD && index.contains(&format!("fact-{:03}", n - 1)));
-        let top = head_of(&index, None);
+        let top = head_of(&index, None, HEAD);
         assert!(top.len() <= HEAD, "{}", top.len());
         let shown = top.lines().filter(|line| line.starts_with("- ")).count();
         assert!(
@@ -2725,12 +2693,13 @@ mod tests {
         let root = temp("scope-root");
         let repo = temp("scope-repo");
         let git = |dir: &Path, line: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(line)
-                .output()
-                .unwrap();
+            let out = crate::process::output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(line),
+            )
+            .unwrap();
             assert!(
                 out.status.success(),
                 "{line:?}: {}",
@@ -3205,6 +3174,94 @@ mod tests {
                 .starts_with("the fact needs a name: "),
             "{error}"
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_save_may_date_a_fact_back_but_never_ahead() {
+        let home = temp("verified");
+        let root = home.join(".agents/memory");
+        let detail = |r: Result<Value, String>| error_json(&r.unwrap_err());
+        let save = |verified: Option<&str>| {
+            let mut save = json!({"save": {"name": "build-slots", "type": "project",
+                "description": "Build slots and who holds them", "source": "shop.lead/4",
+                "text": "Three slots."}, "user": true});
+            if let Some(day) = verified {
+                save["save"]["verified"] = json!(day);
+            }
+            call(&home, &home, &save)
+        };
+        let verified = || {
+            let file = std::fs::read_to_string(root.join("build-slots.md")).unwrap();
+            let index = std::fs::read_to_string(root.join(INDEX)).unwrap();
+            let day = file
+                .lines()
+                .find_map(|line| line.strip_prefix("verified: "))
+                .unwrap()
+                .to_owned();
+            assert!(
+                index.contains(&format!("- build-slots (project, verified {day}): ")),
+                "{index}"
+            );
+            day
+        };
+        // A fold saves the oldest day among its facts, and the index lists it.
+        save(Some("2026-11-17")).unwrap();
+        assert_eq!(verified(), "2026-11-17");
+        // Left out, today, as every save before.
+        save(None).unwrap();
+        assert_eq!(verified(), today());
+        save(Some(&today())).unwrap();
+        assert_eq!(verified(), today());
+        // A later day is refused and changes nothing.
+        save(Some("2026-11-17")).unwrap();
+        let error = detail(save(Some("9999-01-01")));
+        assert_eq!(error["error"], "invalid_verified");
+        assert_eq!(
+            error["detail"],
+            format!(
+                "9999-01-01 is later than today, {}; a save can only date a fact back",
+                today()
+            )
+        );
+        assert_eq!(verified(), "2026-11-17");
+        for wrong in [
+            "2026-11-31",
+            "2026-02-29",
+            "2026-13-01",
+            "2026-1-17",
+            "17-11-2026",
+            "yesterday",
+            "",
+        ] {
+            let error = detail(save(Some(wrong)));
+            assert_eq!(error["error"], "invalid_verified", "{wrong}");
+        }
+        save(Some("2024-02-29")).unwrap();
+        assert_eq!(verified(), "2024-02-29");
+        // The script takes it as a flag, once.
+        let flag = |more: &[&str]| {
+            let mut line = vec![
+                "save",
+                "x",
+                "--user",
+                "--type",
+                "project",
+                "--description",
+                "d",
+                "--source",
+                "s",
+            ];
+            line.extend(more);
+            line.extend(["--", "t"]);
+            run(&root, &root, &args(&line), &no_stdin)
+        };
+        flag(&["--verified", "2026-10-01"]).unwrap();
+        let file = std::fs::read_to_string(root.join("x.md")).unwrap();
+        assert!(file.contains("\nverified: 2026-10-01\n"), "{file}");
+        assert!(flag(&["--verified"]).unwrap_err().starts_with("usage: "));
+        let twice = flag(&["--verified", "2026-10-01", "--verified", "2026-10-02"]);
+        assert!(twice.unwrap_err().starts_with("usage: "));
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -4036,7 +4093,7 @@ mod tests {
         let facts = facts_of(148, 0, 441);
         let index = render_index(dir, &facts);
         assert!(index.len() > HEAD * 3, "{}", index.len());
-        let top = head_of(&index, None);
+        let top = head_of(&index, None, HEAD);
         assert!(top.len() <= HEAD, "{}", top.len());
         // Every fact, in the index's order, a reference fact among them,
         // which sorts last.
@@ -4061,14 +4118,14 @@ mod tests {
             at_step(&index, chars);
             at_step(&wide, chars);
         }
-        let wide_top = head_of(&wide, None);
+        let wide_top = head_of(&wide, None, HEAD);
         assert!(wide_top.len() <= HEAD && named(&wide_top) == named(&index));
         // An index that fits is given whole, and a head changes only when
         // the index does, so a new agent's instructions stay cached.
         let small = render_index(dir, &facts[..20]);
         assert!(small.len() <= HEAD);
-        assert_eq!(head_of(&small, None), small);
-        assert_eq!(head_of(&index, None), top);
+        assert_eq!(head_of(&small, None, HEAD), small);
+        assert_eq!(head_of(&index, None, HEAD), top);
     }
 
     #[test]
@@ -4080,7 +4137,7 @@ mod tests {
         let index = render_index(dir, &facts);
         assert!(names_only(&index) > HEAD);
         assert_eq!(names_only(&index), at_step(&index, 0));
-        let top = head_of(&index, None);
+        let top = head_of(&index, None, HEAD);
         assert!(top.len() <= HEAD, "{}", top.len());
         // The index's first facts, work first, by names alone.
         let all = named(&index);
@@ -4256,82 +4313,43 @@ mod tests {
     }
 
     #[test]
-    fn the_schedule_is_a_gated_capped_automation_whose_runs_keep_its_model() {
-        let script = Path::new("/Users/g/.agent/memory");
-        let none = Value::Null;
-        let line = |rest: &[&str], kept: &Value| schedule_args(script, &args(rest), kept);
-        let add = line(&["--model", "openai/mini"], &none).unwrap();
-        assert_eq!(
-            add,
-            args(&[
-                "--name",
-                "memory-cleanup",
-                "--cron",
-                "30 3 * * *",
-                "--start",
-                "memory-cleanup",
-                "--model",
-                "openai/mini",
-                "--fresh",
-                "--if",
-                "'/Users/g/.agent/memory' changed",
-                "--turn-budget-tokens",
-                "1000000",
-                "--budget-counts",
-                "work",
-                "--replace",
-                "--",
-                "Clean up memory as the memory-cleanup skill says.",
-            ])
-        );
-        let add = line(
-            &["--model", "m", "--effort", "low", "--cron", "0 4 * * *"],
-            &none,
-        )
-        .unwrap();
-        assert_eq!(add[3], "0 4 * * *");
-        assert_eq!(add[8..10], args(&["--effort", "low"]));
-        // Without a model, the one the automation there runs on: a new
-        // time is the same runs at another hour.
-        let kept = json!({"name": "memory-cleanup", "bot": "memory-cleanup",
-            "start": {"model": "anthropic/opus", "effort": "high"}});
-        let again = line(&["--cron", "0 5 * * *"], &kept).unwrap();
-        assert_eq!(
-            again[3..10],
-            args(&[
-                "0 5 * * *",
-                "--start",
-                "memory-cleanup",
-                "--model",
-                "anthropic/opus",
-                "--effort",
-                "high"
-            ])
-        );
-        // Scheduled again with nothing, it keeps its time too, as an
-        // upgrade schedules one from before runs were fresh.
-        let timed = json!({"name": "memory-cleanup", "when": "cron 15 2 * * *",
-            "start": {"model": "anthropic/opus"}});
-        let same = line(&[], &timed).unwrap();
-        assert_eq!(same[3], "15 2 * * *");
-        assert!(same.contains(&"--fresh".to_owned()));
-        // One scheduled to message the agent it started (`--bot`), as
-        // scheduling again without a model did before, has no model to
-        // keep: it is given one.
-        let old = json!({"name": "memory-cleanup", "bot": "memory-cleanup", "start": null});
-        assert!(line(&[], &old).unwrap_err().starts_with("model_needed: "));
-        let nothing = line(&["--cron", "0 5 * * *"], &none).unwrap_err();
-        assert!(nothing.starts_with("model_needed: "), "{nothing}");
-        for bad in [
-            &["--effort", "low"][..],
-            &["--model"],
-            &["--model", "m", "--model", "n"],
-            &["--every", "1d"],
-        ] {
-            assert!(
-                line(bad, &kept).unwrap_err().starts_with("usage: "),
-                "{bad:?}"
+    fn a_head_fits_the_room_it_is_given_down_to_its_closing_line() {
+        let folder = Path::new("/nowhere");
+        let mut index = "# Memory in /u\n\n".to_owned();
+        for n in 0..33 {
+            index += &format!(
+                "- fact-{n:02} (project, verified 2026-11-05): {}\n",
+                "a description of some length ".repeat(9)
             );
         }
+        // At HEAD and past it, the head is the one a new agent gets.
+        assert_eq!(
+            head_within(&index, folder, HEAD).unwrap(),
+            head(&index, folder)
+        );
+        assert_eq!(head_within(&index, folder, usize::MAX).unwrap(), index);
+        // Less room: descriptions cut alike, then names alone, then names
+        // from the top and how many it leaves out.
+        let mut last = index.len();
+        for room in [8000, 4000, 1000, 400] {
+            let head = head_within(&index, folder, room).unwrap();
+            assert!(head.len() <= room && head.len() <= last, "{room}: {head}");
+            assert!(head.contains("- fact-00 ("), "{room}: {head}");
+            last = head.len();
+        }
+        assert!(head_within(&index, folder, 4000).unwrap().contains("…\n"));
+        let names = head_within(&index, folder, 1000).unwrap();
+        assert!(names.contains("- fact-00 (project, verified 2026-11-05)\n"));
+        assert!(names.contains("more facts are in this folder's MEMORY.md"));
+        // Room for the closing line alone, then not even that.
+        let closing = head_within(&index, folder, 200).unwrap();
+        assert!(closing.len() <= 200);
+        assert!(
+            closing.trim().starts_with("33 more facts are in"),
+            "{closing}"
+        );
+        assert_eq!(head_within(&index, folder, 60), None);
+        // An empty index is an empty head, whatever the room.
+        assert_eq!(head_within("", folder, 0).as_deref(), Some(""));
     }
 }

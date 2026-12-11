@@ -31,9 +31,30 @@ mod schema;
 mod terminal;
 pub use patch::Patch;
 /// The daemon's tools a script may run as daemon steps (`run_step`): every
-/// one but those [`Tool::direct_only`] keeps for the model's own calls. A
-/// bot's `steps_only` entry `"*"` stands for these.
-pub const STEP_TOOLS: [&str; 8] = [
+/// one but those [`Tool::direct_only`] keeps for the model's own calls.
+pub const STEP_TOOLS: [&str; 15] = [
+    "shell",
+    "echo",
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "web_fetch",
+    "write_stdin",
+    "send_message",
+    "list_agents",
+    "pause_agents",
+    "spawn_agent",
+    "close_agent",
+    "history",
+    "wait",
+];
+/// The step tools a bot's `steps_only` entry `"*"` stands for: its shell
+/// and file tools, which code mode keeps for scripts. Its agent tools,
+/// steps too, stay shown as direct calls, as Codex's multi-agent tools
+/// stay direct when its code mode reaches them
+/// (`multi_agent_tools_in_code_mode`).
+pub const STAR_TOOLS: [&str; 8] = [
     "shell",
     "echo",
     "read",
@@ -120,22 +141,22 @@ enum Tool {
     CloseAgent,
 }
 impl Tool {
-    /// Why the tool is a direct call only and never a step of a script: the
-    /// class Codex keeps out of its scripts (`ToolExposure`,
-    /// codex-rs/tools/src/tool_executor.rs). Every other tool is a step.
+    /// Why the tool is a direct call only and never a step of a script:
+    /// only one its provider runs inside the model call, which no script
+    /// can reach. Every other tool is a step, the agent tools, `history`
+    /// and `wait` too (protocol 112): a script reaches all a direct call
+    /// does.
     fn direct_only(self) -> Option<&'static str> {
         match self {
-            Tool::Wait => {
-                Some("the script tool's second half: it collects what a script hands back")
-            }
-            Tool::History => Some("a history reader, as Codex keeps its own out of scripts"),
             Tool::WebSearch => Some("hosted: its provider runs it inside the model call"),
             Tool::SendMessage
             | Tool::ListAgents
             | Tool::PauseAgents
             | Tool::SpawnAgent
-            | Tool::CloseAgent => Some("an agent tool, as Codex's agents namespace"),
-            Tool::Echo
+            | Tool::CloseAgent
+            | Tool::History
+            | Tool::Wait
+            | Tool::Echo
             | Tool::Shell
             | Tool::Read
             | Tool::Write
@@ -258,11 +279,10 @@ impl Tool {
             // ([`Agents`]): what its shell's `agent` would send, held to
             // what the bot's own socket allows.
             Tool::SendMessage => (
-                "Send a message to another bot, by its whole name, as this turn: the daemon records this bot and turn as its sender. The message joins the bot's running turn at its next step, or starts a turn when none runs. interrupt=true, for a bot this one made, stops its running turn once the message is in line, and the message starts the next turn; for any other bot it is refused. quote lists the messages, one or several, whose words the daemon copies after the message in that order, each with who wrote them: BOT/N for the message turn N took in, BOT/N:reply for the reply that turn ended with, such as [\"shop.lead/12\",\"shop.lead/15\"]. replaces, the handle BOT/N of a message this bot sent to the same bot, withdraws that message if it still waits in line and sends this one in its place (the result says replaced: BOT/N), or, once that message was taken in, sends this one after it (the result says taken: BOT/N, with taken_turn, the turn that took it in). A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of the turn the message starts JSON that follows it, as the provider's structured output; such a message starts a turn of its own after any running one, rather than joining it. Returns the message's handle, BOT/N, which wait and history take, its status (running: it started a turn; queued: it waits or joins one), and interrupted_turn when it stopped one.",
+                "Send a message to another bot, by its whole name, as this turn: the daemon records this bot and turn as its sender. The message joins the bot's running turn at its next step, or starts a turn when none runs. quote lists the messages, one or several, whose words the daemon copies after the message in that order, each with who wrote them: BOT/N for the message turn N took in, BOT/N:reply for the reply that turn ended with, such as [\"shop.lead/12\",\"shop.lead/15\"]. replaces, the handle BOT/N of a message this bot sent to the same bot, withdraws that message if it still waits in line and sends this one in its place (the result says replaced: BOT/N), or, once that message was taken in, sends this one after it (the result says taken: BOT/N, with taken_turn, the turn that took it in). A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of the turn the message starts JSON that follows it, as the provider's structured output; such a message starts a turn of its own after any running one, rather than joining it. Returns the message's handle, BOT/N, which wait and history take, its status (running: it started a turn; queued: it waits or joins one).",
                 json!({"type":"object","properties":{
                 "to":{"type":"string","minLength":1,"maxLength":128},
                 "message":{"type":"string","minLength":1},
-                "interrupt":{"type":"boolean"},
                 "schema":{"type":"object","description":"JSON Schema the reply of the turn this message starts follows"},
                 "quote":{"type":"array","items":{"type":"string","minLength":3,"maxLength":256},"maxItems":16},
                 "replaces":{"type":"string","minLength":3,"maxLength":256},
@@ -270,12 +290,16 @@ impl Tool {
                 "required":["to","message"],"additionalProperties":false}),
             ),
             Tool::ListAgents => (
-                "List bots by name: each one's status, running turn, what it waits on, workspace, model, the bot that made it (created_by), the profile it was made in (profile), and how its last turn ended. name is a pattern where * is any run of characters and ? any one, such as *.lead or shop.*; without one, the bots in this one's namespace, the group its client puts it in (shop.* for an agent in namespace shop), or every bot when it has none. running=true lists only those with a turn running. approvals=true lists instead the calls of those bots waiting on a gate, each with its bot, turn, tool, the start of its arguments, the tags it waits on, and the handle of one that waits on in the background. Pages hold up to limit (default 50, at most 256); pass next_after as after for the next. Agents closed with close_agent are left out unless closed=true, which lists them too, each with closed_ms.",
+                "List bots by name: each one's status, running turn, what it waits on, workspace, model, the bot that made it (created_by), the profile it was made in (profile), and how its last turn ended. name is a pattern where * is any run of characters and ? any one, such as *.lead or shop.*; without one, the bots in this one's namespace, the group its client puts it in (shop.* for an agent in namespace shop), or every bot when it has none. running=true lists only those with a turn running. approvals=true lists instead the calls of those bots waiting on a gate, each with its bot, turn, tool, the start of its arguments, the tags it waits on, and the handle of one that waits on in the background. Pages hold up to limit (default 50, at most 256); pass next_after as after for the next. Agents closed with close_agent are left out unless closed=true, which lists them too, each with closed_ms. record=true lists each one with its record too: its tools, those its client declared by name, its approval gates, budget and tokens spent, fallback, summarizer model and settings, with the variables of its env by name alone; not its instructions. usage=true sums instead the tokens spent by the turns of those bots that started at or after since_ms (Unix ms), and before until_ms when given: in all, by bot (the limit that spent most, the rest summed as other_bots), and by model and speed, with what each wrote to the provider's cache.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":256},
                 "running":{"type":"boolean"},
                 "closed":{"type":"boolean"},
                 "approvals":{"type":"boolean"},
+                "record":{"type":"boolean"},
+                "usage":{"type":"boolean"},
+                "since_ms":{"type":"integer","minimum":0},
+                "until_ms":{"type":"integer","minimum":0},
                 "after":{"type":["string","integer"]},
                 "limit":{"type":"integer","minimum":1,"maximum":256}},
                 "additionalProperties":false}),
@@ -300,7 +324,7 @@ impl Tool {
                 "checkpoint":{"type":"integer","minimum":1,"description":"With fork: copy the conversation up to this node, not all of it"},
                 "expire_ms":{"type":"integer","minimum":1000,"maximum":crate::store::HOLD_MAX_MS,"description":"With fork: delete the copy once idle this long"},
                 "workspace":{"type":"string","minLength":1,"description":"Its folder, within what this agent may reach; default this turn's folder"},
-                "settings":{"type":"object","description":"Its settings over this agent's own, never looser: sandbox, writable, network, unix_sockets, domains, approval_policy, speed, cache_ttl, context_bytes, context_items, note_turns, compact_at, compact_keep, compact_tokens, post_turn_compact_percent, keep_turns, max_rounds, max_drops, max_output_tokens, approval_hold_ms, hold_ms, outputs, trailer, quiet_background, rules, env"},
+                "settings":{"type":"object","description":"Its settings over this agent's own, never looser: sandbox, writable, network, unix_sockets, domains, approval_policy, speed, cache_ttl, context_bytes, context_items, note_turns, compact_at, compact_keep, compact_tokens, post_turn_compact_percent, usable_window_percent, keep_turns, max_rounds, max_drops, max_output_tokens, approval_hold_ms, hold_ms, outputs, trailer, quiet_background, rules, env"},
                 "budget_tokens":{"type":"integer","minimum":1,"description":"Its lifetime token budget"},
                 "budget_counts":{"type":"string","enum":["tokens","work"]},
                 "turn_budget_tokens":{"type":"integer","minimum":1,"description":"The first message's turn's token cap"},
@@ -316,7 +340,7 @@ impl Tool {
                 "required":["name","message"],"additionalProperties":false}),
             ),
             Tool::CloseAgent => (
-                "Close an agent this one made by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names that this one made, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. Close this agent itself by its own name alone: the turn closing it runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
+                "Close an agent this one made by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names that this one made, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. Close this agent itself by its own name alone: as the round's only call, that ends the turn; beside others, the turn runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":256},
                 "names":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":256},
@@ -352,6 +376,10 @@ impl Tool {
 pub struct Declared {
     pub name: String,
     pub description: String,
+    /// Shown in place of `description` to a bot whose commands run in a
+    /// sandbox, as the daemon's own `shell` reads differently there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_sandboxed: Option<String>,
     /// A JSON Schema object for the call's arguments.
     pub parameters: serde_json::Value,
     /// A Lark grammar the call's input follows, for a tool whose input is
@@ -401,6 +429,11 @@ pub struct Declared {
     /// calls' rows there name; none when its client says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Whether its `result` carries the end mark ([`Outcome::ends_turn`]):
+    /// a round whose every result carries it ends the turn, as Pi's
+    /// `terminate` does. Only for a tool the daemon answers with `result`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_turn: bool,
 }
 /// A command that asks to leave its sandbox with no gate to let it.
 pub fn escalation_refused() -> Error {
@@ -560,6 +593,20 @@ impl ToolList {
         map.insert(listed.digest.clone(), Arc::downgrade(&listed));
         Ok(Self(Some(listed)))
     }
+    /// What a bot made by the bot holding it as its own list takes of
+    /// it: each tool that passes on, one generation fewer.
+    pub fn passed_on(&self) -> Result<Self> {
+        // Tools every generation takes pass on as they are: the same list.
+        if self.iter().all(|tool| tool.inherit == Inherit::All) {
+            return Ok(self.clone());
+        }
+        let mut passed = self.to_vec();
+        passed.retain(|tool| tool.inherit.passes());
+        for tool in &mut passed {
+            tool.inherit = tool.inherit.passed();
+        }
+        Self::new(passed)
+    }
     /// The digest that names the list; `None` for the empty one.
     pub fn digest(&self) -> Option<&str> {
         self.0.as_ref().map(|listed| &*listed.digest)
@@ -640,6 +687,253 @@ pub fn is_digest(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A tool set: a list of tool definitions a client declares once under a
+/// name (`declare_set`), which every bot that names it follows. Stored by
+/// the list's digest, as a bot's own list is, and whether a bot made by
+/// one that follows it follows it too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSet {
+    pub tools: ToolList,
+    pub inherit: bool,
+}
+/// Every tool set the daemon holds, by name.
+#[derive(Debug, Clone, Default)]
+pub struct Sets(pub HashMap<Box<str>, ToolSet>);
+impl Sets {
+    pub fn get(&self, name: &str) -> Option<&ToolSet> {
+        self.0.get(name)
+    }
+    /// The bytes of every set's tools and name, as a record shows them:
+    /// at most what a bot that follows them all shows of them.
+    pub fn bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(name, set)| name.len() + 3 + set.tools.json().map_or(0, str::len))
+            .sum()
+    }
+}
+/// Which of the client tools it could have a bot takes: every one, as
+/// when it names none; all but those named (`{"remove": [...]}`); or
+/// exactly those named (`[...]`), so tools added later do not reach it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Select {
+    Only(Vec<String>),
+    Remove(Removed),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removed {
+    pub remove: Vec<String>,
+}
+impl Select {
+    /// Whether it lets the bot have the tool named `name`.
+    pub fn takes(&self, name: &str) -> bool {
+        match self {
+            Select::Only(names) => names.iter().any(|n| n == name),
+            Select::Remove(Removed { remove }) => !remove.iter().any(|n| n == name),
+        }
+    }
+}
+/// What a bot's client chose of the client tools: the sets it follows, by
+/// name and in order, and which of what those and its own list give it
+/// it takes. Kept on the bot by name, resolved against the sets each time
+/// the bot is read, so a set's change reaches it with no write to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<Select>,
+}
+impl Choice {
+    /// It names no set and selects nothing: the bot has its own list.
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty() && self.select.is_none()
+    }
+    /// What a bot made by the bot that chose it takes of it: the sets it
+    /// follows but those whose followers do not pass them on, and its
+    /// selection.
+    pub fn passed_on(mut self, sets: &Sets) -> Self {
+        self.sets
+            .retain(|name| sets.get(name).is_none_or(|set| set.inherit));
+        self
+    }
+    /// The client tools a bot made by the bot that chose it, with `own`
+    /// as its own list, may have before its own selection, by name, in
+    /// the order [`Choice::resolve`] gives them: those of the sets it
+    /// passes on, then its own that pass on.
+    pub fn passed_names(&self, sets: &Sets, own: &ToolList) -> Vec<String> {
+        let from_sets = (self.sets.iter())
+            .filter_map(|name| sets.get(name))
+            .filter(|set| set.inherit)
+            .flat_map(|set| set.tools.iter());
+        let mut names: Vec<String> = Vec::new();
+        for tool in from_sets.chain(own.iter().filter(|tool| tool.inherit.passes())) {
+            if !names.contains(&tool.name) {
+                names.push(tool.name.clone());
+            }
+        }
+        names
+    }
+    /// As the store keeps it: nothing for none.
+    pub fn stored(&self) -> Result<Option<String>> {
+        Ok((!self.is_empty())
+            .then(|| serde_json::to_string(self))
+            .transpose()?)
+    }
+    pub fn from_stored(stored: Option<&str>) -> Result<Self> {
+        match stored {
+            None => Ok(Self::default()),
+            Some(text) => serde_json::from_str(text).map_err(|_| Error::new("store_corrupt")),
+        }
+    }
+    /// The names it gives are names: a set's as `declare_set` takes it and
+    /// a tool's as `declare` takes it. Whether any exists is not asked: a
+    /// name is kept, and gives nothing until it does. Together they take
+    /// at most `DECLARED_BYTES`, as a declared list does, so the bot's
+    /// record and events stay small.
+    pub fn validate(&self) -> Result<()> {
+        if serde_json::to_vec(self)?.len() > DECLARED_BYTES {
+            return fail_with(
+                "invalid_choice",
+                format!("a choice's sets and selection may take up to {DECLARED_BYTES} bytes"),
+            );
+        }
+        for set in &self.sets {
+            set_name(set)?;
+        }
+        if self
+            .sets
+            .iter()
+            .enumerate()
+            .any(|(i, set)| self.sets[..i].contains(set))
+        {
+            return fail_with("invalid_choice", "a set is named twice");
+        }
+        let names = match &self.select {
+            None => return Ok(()),
+            Some(Select::Only(names)) => names,
+            Some(Select::Remove(Removed { remove })) => remove,
+        };
+        for name in names {
+            if !tool_name(name) {
+                return fail_with(
+                    "invalid_choice",
+                    format!("{name:?}: a name is 1 to 64 letters, digits, _ or -"),
+                );
+            }
+        }
+        Ok(())
+    }
+    /// The digests its resolution depends on, with its own list's and its
+    /// selection: equal keys resolve to the same tools, whenever read.
+    fn key(&self, sets: &Sets, own: &ToolList) -> String {
+        let mut key = String::new();
+        for name in &self.sets {
+            key.push_str(
+                sets.get(name)
+                    .and_then(|set| set.tools.digest())
+                    .unwrap_or("-"),
+            );
+            key.push(',');
+        }
+        key.push_str(own.digest().unwrap_or("-"));
+        if let Some(select) = &self.select {
+            key.push_str(&serde_json::to_string(select).unwrap_or_default());
+        }
+        key
+    }
+    /// The sets it names that the daemon holds none of now.
+    pub fn missing(&self, sets: &Sets) -> Vec<String> {
+        (self.sets.iter())
+            .filter(|name| sets.get(name).is_none())
+            .cloned()
+            .collect()
+    }
+    /// The client tools a bot with this choice and `own`, its own list,
+    /// has: each named set's tools in order, then its own, a later tool
+    /// of the same name replacing an earlier one where it stood, then its
+    /// selection. A set it names that is not held gives nothing. `memo`
+    /// keeps what each key resolved to.
+    pub fn resolve(
+        &self,
+        sets: &Sets,
+        own: &ToolList,
+        memo: &std::sync::Mutex<HashMap<Box<str>, ToolList>>,
+    ) -> Result<ToolList> {
+        if self.is_empty() {
+            return Ok(own.clone());
+        }
+        let key = self.key(sets, own);
+        if let Some(found) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&*key) {
+            return Ok(found.clone());
+        }
+        let mut tools: Vec<Declared> = Vec::new();
+        let named = (self.sets.iter())
+            .filter_map(|name| sets.get(name))
+            .flat_map(|set| set.tools.iter());
+        for tool in named.chain(own.iter()) {
+            match tools.iter_mut().find(|held| held.name == tool.name) {
+                Some(held) => *held = tool.clone(),
+                None => tools.push(tool.clone()),
+            }
+        }
+        if let Some(select) = &self.select {
+            tools.retain(|tool| select.takes(&tool.name));
+        }
+        let list = ToolList::new(tools)?;
+        let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.len() >= RESOLVED {
+            memo.clear();
+        }
+        memo.insert(key.into(), list.clone());
+        Ok(list)
+    }
+}
+/// The most resolved lists kept: each is a pointer to a list in use, so a
+/// fleet of a few choices resolves each once.
+const RESOLVED: usize = 4096;
+/// Whether `name` is a tool's name: 1 to 64 letters, digits, `_` or `-`.
+pub fn tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+/// A set's name: 1 to 64 letters, digits, `_`, `-` or `.`.
+pub fn set_name(name: &str) -> Result<()> {
+    let named = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if !named {
+        return fail_with(
+            "invalid_choice",
+            format!("{name:?}: a set's name is 1 to 64 letters, digits, _, - or ."),
+        );
+    }
+    Ok(())
+}
+
+/// A set's tools pass on as the set does, by its `inherit`: none carries
+/// a count of its own, which a set followed by every generation could not
+/// keep.
+pub fn set_tools(tools: &ToolList) -> Result<()> {
+    if let Some(tool) = tools.iter().find(|tool| !tool.inherit.is_all()) {
+        return fail_with(
+            "invalid_declare",
+            format!(
+                "{}: a set's tools pass on as the set does (its inherit), not each by its own",
+                tool.name
+            ),
+        );
+    }
+    Ok(())
+}
 /// The most tools a bot may have declared, and the most bytes they take.
 pub const MAX_DECLARED: usize = 32;
 pub const DECLARED_BYTES: usize = 64 * 1024;
@@ -754,6 +1048,12 @@ pub fn validate_declared(declared: &[Declared]) -> Result<()> {
             }
             None => {}
         }
+        if tool.ends_turn && tool.answered_by.is_some() {
+            return fail_with(
+                "invalid_declare",
+                format!("{name}: ends_turn marks the result the daemon gives, not an answer"),
+            );
+        }
     }
     Ok(())
 }
@@ -848,6 +1148,9 @@ pub struct Registry {
     /// Set once as the daemon stops: background commands still running
     /// end then rather than outlive it.
     stopping: Arc<watch::Sender<bool>>,
+    /// The ends of background commands being recorded, which the daemon's
+    /// stop waits for: see [`Registry::recording`].
+    recording: Arc<Recording>,
     /// Background commands running, by proc handle, each with what stops
     /// it when its agent kills it, and whose it is once it counts toward
     /// its bot's share.
@@ -861,8 +1164,8 @@ pub struct Registry {
     daemon: Arc<Daemon>,
     /// Request encodings per (family, selection); see `encoded`.
     encodings: Encodings,
-    /// Bytes of tool output being redacted off the runtime at once; see
-    /// `off_runtime`.
+    /// Bytes of tool output being made into results off the runtime at
+    /// once; see `off_runtime`.
     heavy: Arc<Semaphore>,
     /// How a bot's own tools reach the daemon, as that bot ([`Agents`]).
     requests: Option<Requests>,
@@ -969,28 +1272,13 @@ impl Drop for Queued {
         }
     }
 }
-#[derive(Clone)]
-struct Credential {
-    name: String,
-    value: String,
-}
-
-/// Values that never appear in tool output and never reach a shell's
-/// environment. Shared, so a login re-read while the daemon runs is
-/// redacted from then on; earlier values stay listed. Readers take the
-/// current set and let the lock go, so a scan of a large output on a
-/// blocking thread never holds up a refresh on the runtime's; a change
-/// copies the set if a scan still reads it.
+/// Variables that never reach a shell's environment: the daemon's own
+/// keys and configuration, and what `[shell_environment_policy]` excludes.
+/// Shared, so a provider bound while the daemon runs withholds its key's
+/// variable from then on. What a command prints is shown as it printed it,
+/// as Codex shows a command's output.
 #[derive(Clone, Default)]
-pub struct Credentials(Arc<std::sync::RwLock<Arc<CredentialSet>>>);
-
-#[derive(Clone, Default)]
-struct CredentialSet {
-    /// Longer values first, so a shorter old token cannot mask only a prefix
-    /// of a new token. Refreshes pay for insertion; tool output stays sorted.
-    values: Vec<Credential>,
-    names: Vec<String>,
-}
+pub struct Credentials(Arc<std::sync::RwLock<Vec<String>>>);
 
 /// Whether a variable's `name` matches `pattern`: `*` any run of
 /// characters and `?` any one, in any ASCII case, as Codex matches its
@@ -1024,166 +1312,59 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
-/// The most held back for whole credentials across a stream's cut.
-const CREDENTIAL_HOLD: usize = 64 * 1024;
-
 impl Credentials {
-    pub fn set(&self, name: &str, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-        let set = Arc::make_mut(&mut guard);
-        if set
-            .values
-            .iter()
-            .any(|c| c.name == name && c.value == value)
-        {
-            return;
-        }
-        if !set.names.iter().any(|existing| existing == name) {
-            set.names.push(name.to_owned());
-        }
-        let index = set.values.partition_point(|c| c.value.len() > value.len());
-        set.values.insert(
-            index,
-            Credential {
-                name: name.to_owned(),
-                value: value.to_owned(),
-            },
-        );
-    }
-    /// Keep a variable out of shell environments without a value to
-    /// redact: configuration the daemon read for itself.
+    /// Keep the variable `name` out of shell environments.
     pub fn withhold(&self, name: &str) {
-        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-        let set = Arc::make_mut(&mut guard);
-        if !set.names.iter().any(|existing| existing == name) {
-            set.names.push(name.to_owned());
+        let mut names = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_owned());
         }
     }
     pub fn names(&self) -> Vec<String> {
-        self.current().names.clone()
-    }
-    /// The set as it is now, the lock held only to take it.
-    fn current(&self) -> Arc<CredentialSet> {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    /// `text` with each of the daemon's own credentials' values replaced.
-    /// Only those: what a program prints of its own secrets is shown as it
-    /// printed it, as Codex shows a command's output.
-    pub fn redact(&self, text: String) -> String {
-        replace_values(&self.current(), text)
-    }
-    /// How many of `text`'s last bytes could begin a credential that more
-    /// output would finish: what a stream holds back until it can redact.
-    /// A whole credential across the cut is held with them.
-    fn unfinished(set: &CredentialSet, text: &[u8]) -> usize {
-        let values = || {
-            set.values
-                .iter()
-                .map(|credential| credential.value.as_bytes())
-        };
-        let started = values()
-            .filter_map(|value| {
-                (1..value.len().min(text.len() + 1))
-                    .rev()
-                    .find(|&n| text.ends_with(&value[..n]))
-            })
-            .max()
-            .unwrap_or(0);
-        // A whole credential across the cut is held with what follows it:
-        // the start held may finish a longer one, which whole-text
-        // redaction replaces first. Past `CREDENTIAL_HOLD` of such, as in a
-        // run of one that ends with its own start, it is shown whole.
-        let start = text.len() - started;
-        let mut cut = start;
-        while let Some(first) = values()
-            .filter_map(|value| {
-                let from = (cut + 1).saturating_sub(value.len());
-                let to = (cut + value.len() - 1).min(text.len());
-                let window = text.get(from..to)?;
-                let at = window.windows(value.len()).position(|w| w == value)?;
-                Some(from + at)
-            })
-            .min()
-        {
-            cut = first;
-            if start - cut > CREDENTIAL_HOLD {
-                break;
-            }
-        }
-        if start - cut <= CREDENTIAL_HOLD {
-            return text.len() - cut;
-        }
-        let mut cut = start;
-        while let Some(end) = values()
-            .filter_map(|value| {
-                let from = (cut + 1).saturating_sub(value.len());
-                let to = (cut + value.len() - 1).min(text.len());
-                let window = text.get(from..to)?;
-                let start = window.windows(value.len()).position(|w| w == value)?;
-                Some(from + start + value.len())
-            })
-            .max()
-        {
-            cut = end;
-        }
-        text.len() - cut
-    }
 }
 
-/// Each credential's value in `text` replaced, longer values first.
-fn replace_values(set: &CredentialSet, mut text: String) -> String {
-    for credential in &set.values {
-        if text.contains(&credential.value) {
-            text = text.replace(&credential.value, REDACTED);
-        }
-    }
-    text
-}
-
-/// A stream redacted piece by piece exactly as [`Credentials::redact`]
-/// would redact it whole: what was read is held back only while its end
-/// may begin a credential, so how the stream is cut never changes what is
-/// found.
-pub struct Redacting {
-    credentials: Credentials,
-    /// Read and not yet redacted.
+/// A stream decoded piece by piece exactly as it would be decoded whole: a
+/// character cut at a piece's end waits for the rest of it, so how the
+/// stream is cut never changes what is read.
+#[derive(Default)]
+pub struct Decoding {
+    /// Read and not yet decoded.
     held: Vec<u8>,
 }
 
-impl Redacting {
-    pub fn new(credentials: Credentials) -> Self {
-        Redacting {
-            credentials,
-            held: Vec::new(),
-        }
-    }
-
+impl Decoding {
     /// `bytes`, the stream's next, and what before them was held: as much
-    /// as can be told now, redacted.
+    /// as can be told now, as text.
     pub fn feed(&mut self, bytes: &[u8]) -> String {
         self.held.extend_from_slice(bytes);
-        let set = self.credentials.current();
-        // A character cut at the piece's end waits for the rest of it,
-        // whatever came before.
         let whole = self.held.len() - unfinished_char(&self.held);
-        let kept = Credentials::unfinished(&set, &self.held[..whole]).min(whole);
-        let rest = self.held.split_off(whole - kept);
-        let read = std::mem::replace(&mut self.held, rest);
-        replace_values(&set, text_of(read))
+        let rest = self.held.split_off(whole);
+        text_of(std::mem::replace(&mut self.held, rest))
     }
 
-    /// Begin again after a gap in the stream: what was held, and what was
-    /// read before, no longer bear on what comes next.
+    /// As `feed`, taking `bytes` to tell in place when nothing was held
+    /// before them, as is usual: no copy of them is made.
+    pub fn feed_owned(&mut self, mut bytes: Vec<u8>) -> String {
+        if !self.held.is_empty() {
+            return self.feed(&bytes);
+        }
+        let whole = bytes.len() - unfinished_char(&bytes);
+        self.held.extend_from_slice(&bytes[whole..]);
+        bytes.truncate(whole);
+        text_of(bytes)
+    }
+
+    /// Begin again after a gap in the stream: what was held no longer
+    /// bears on what comes next.
     pub fn restart(&mut self) {
-        *self = Redacting::new(self.credentials.clone());
+        self.held.clear();
     }
 
-    /// What is still held, at the stream's end, redacted.
+    /// What is still held, at the stream's end, as text.
     pub fn finish(self) -> String {
-        replace_values(&self.credentials.current(), text_of(self.held))
+        text_of(self.held)
     }
 }
 
@@ -1215,8 +1396,9 @@ fn unfinished_char(bytes: &[u8]) -> usize {
     0
 }
 
-/// What the daemon writes in place of a credential's value: named as its
-/// own, so no one reads it as a program masking what it printed.
+/// What the daemon writes in place of a provider's key in an error's
+/// detail it reports: named as its own, so no one reads it as the
+/// provider masking what it sent.
 pub const REDACTED: &str = "[redacted by agent]";
 
 /// What an agent asks of the daemon with its own tools: what its shell's
@@ -1224,11 +1406,10 @@ pub const REDACTED: &str = "[redacted by agent]";
 /// socket allows it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Agents {
-    /// A message to `to`, after stopping its running turn when `interrupt`.
+    /// A message to `to`.
     Send {
         to: String,
         message: String,
-        interrupt: bool,
         /// `{"bot","message","reply"?}`, as `submit` takes them.
         quotes: Vec<serde_json::Value>,
         /// The number of a message this bot sent `to` that this one
@@ -1238,13 +1419,18 @@ pub enum Agents {
         schema: Option<serde_json::Value>,
         request_id: Option<String>,
     },
-    /// Agents by name, or the calls waiting on an approval.
+    /// Agents by name, their records, the tokens their turns spent, or
+    /// the calls waiting on an approval.
     List {
         name: Option<String>,
         running: bool,
         /// Closed agents too.
         closed: bool,
         approvals: bool,
+        /// Each agent's record.
+        record: bool,
+        /// The tokens spent by turns started in this window, in Unix ms.
+        usage: Option<(i64, Option<i64>)>,
         after: serde_json::Value,
         limit: usize,
     },
@@ -1546,6 +1732,14 @@ pub struct Outcome {
     /// The call failed: an error, or a command that did not succeed. Set by
     /// whoever ran it, never read back from the output's text.
     pub failed: bool,
+    /// Retained streams that no copy holds whole: each one's name and how
+    /// many of its bytes none holds. Not recorded: what it says is for the
+    /// call's own reply.
+    pub dropped: Vec<(&'static str, u64)>,
+    /// The result carries the end mark, as Pi's `terminate`: a round whose
+    /// every result carries it ends the turn with no further model call.
+    /// Only a result that did not fail carries it.
+    pub ends_turn: bool,
 }
 impl Outcome {
     /// The pictures among its parts.
@@ -1573,6 +1767,8 @@ impl Outcome {
             files: Files::default(),
             parts: Vec::new(),
             failed: false,
+            dropped: Vec::new(),
+            ends_turn: false,
         }
     }
 }
@@ -1628,6 +1824,7 @@ impl Registry {
             #[cfg(unix)]
             terminals: Arc::default(),
             stopping: Arc::new(watch::Sender::new(false)),
+            recording: Arc::default(),
             stops: Arc::default(),
             pulls: Arc::new(watch::Sender::new(0)),
             credentials: Credentials::default(),
@@ -1701,7 +1898,10 @@ impl Registry {
                     .filter(|tool| !hidden.contains(&tool.name))
                     .map(|tool| ToolSchema {
                         name: tool.name.clone().into(),
-                        description: tool.description.clone().into(),
+                        description: match &tool.description_sandboxed {
+                            Some(text) if sandboxed => text.clone().into(),
+                            _ => tool.description.clone().into(),
+                        },
                         parameters: tool.parameters.clone(),
                         grammar: tool.grammar.clone().map(Into::into),
                     }),
@@ -1980,10 +2180,9 @@ impl Registry {
         self.environment = Arc::new(environment);
         self
     }
-    /// Share a credential set that others may add to later, such as a login
-    /// that is re-read while the daemon runs.
-    /// Exact occurrences of these values are redacted from tool results and the
-    /// named variables are removed from shell environments.
+    /// Share a set of withheld variables that others may add to later, such
+    /// as a provider bound while the daemon runs: the named variables are
+    /// removed from shell environments.
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = credentials;
         self
@@ -2041,10 +2240,6 @@ impl Registry {
     pub fn schemas(&self) -> Vec<ToolSchema> {
         self.tools.iter().map(|t| self.schema_of(*t)).collect()
     }
-    fn redact(&self, text: String) -> String {
-        self.credentials.redact(text)
-    }
-
     // Full access to this configured registry, within caller host permissions.
     // Validate arguments before recording intent so invalid calls never dispatch.
     pub fn prepare(&self, name: &str, args: &str) -> Result<Prepared> {
@@ -2417,8 +2612,6 @@ impl Registry {
                     to: String,
                     message: String,
                     #[serde(default)]
-                    interrupt: bool,
-                    #[serde(default)]
                     quote: Vec<String>,
                     replaces: Option<String>,
                     schema: Option<serde_json::Value>,
@@ -2461,7 +2654,6 @@ impl Registry {
                 Prepared::Agents(Agents::Send {
                     to: args.to,
                     message: args.message,
-                    interrupt: args.interrupt,
                     quotes: args.quote.iter().map(|q| quote(q)).collect::<Result<_>>()?,
                     replaces,
                     schema: args.schema,
@@ -2480,6 +2672,12 @@ impl Registry {
                     #[serde(default)]
                     approvals: bool,
                     #[serde(default)]
+                    record: bool,
+                    #[serde(default)]
+                    usage: bool,
+                    since_ms: Option<i64>,
+                    until_ms: Option<i64>,
+                    #[serde(default)]
                     after: serde_json::Value,
                     limit: Option<usize>,
                 }
@@ -2491,17 +2689,41 @@ impl Registry {
                         .as_ref()
                         .is_some_and(|n| n.is_empty() || n.len() > 256)
                     || (args.running && args.approvals)
+                    || [args.approvals, args.record, args.usage]
+                        .iter()
+                        .filter(|mode| **mode)
+                        .count()
+                        > 1
                 {
                     return fail_with(
                         "invalid_tool_arguments",
-                        "limit is 1 to 256, name 1 to 256 bytes, and running and approvals don't mix",
+                        "limit is 1 to 256, name 1 to 256 bytes, running and approvals don't mix, and approvals, record and usage are one at a time",
                     );
                 }
+                let usage = match (args.usage, args.since_ms) {
+                    (false, None) if args.until_ms.is_none() => None,
+                    (true, Some(since))
+                        if !args.running
+                            && !args.closed
+                            && args.after.is_null()
+                            && args.until_ms.is_none_or(|until| until >= since) =>
+                    {
+                        Some((since, args.until_ms))
+                    }
+                    _ => {
+                        return fail_with(
+                            "invalid_tool_arguments",
+                            "usage takes a since_ms, and until_ms no earlier, which nothing else takes; it takes no running, closed or after",
+                        );
+                    }
+                };
                 Prepared::Agents(Agents::List {
                     name: args.name,
                     running: args.running,
                     closed: args.closed,
                     approvals: args.approvals,
+                    record: args.record,
+                    usage,
                     after: args.after,
                     limit,
                 })
@@ -2749,7 +2971,7 @@ impl Registry {
         mut slot: Option<Slot>,
     ) -> Result<Outcome> {
         match tool {
-            Prepared::Echo(text) => Ok(Outcome::text(self.redact(text))),
+            Prepared::Echo(text) => Ok(Outcome::text(text)),
             Prepared::Shell {
                 background: true, ..
             } => fail("background_requires_runtime"),
@@ -2829,7 +3051,7 @@ impl Registry {
                     .await
                     .map_err(|_| Error::new("io_error"))??;
                 let (kind, size, picture) = match paged {
-                    Paged::Text(page) => return Ok(Outcome::text(self.redact(page))),
+                    Paged::Text(page) => return Ok(Outcome::text(page)),
                     Paged::Binary {
                         kind,
                         size,
@@ -2939,7 +3161,7 @@ impl Registry {
     /// it kept as the `text` artifact past that.
     fn fetched(&self, page: fetch::Page) -> Outcome {
         let mut artifacts = Vec::new();
-        let mut text = self.redact(page.text);
+        let mut text = page.text;
         // Kept as a shell stream is: at most its first and last `KEPT_END`.
         let mut dropped = 0;
         if text.len() > ARTIFACT_BYTES {
@@ -2963,7 +3185,7 @@ impl Registry {
         let mut output = json!({"url":page.url,"status":page.status,
             "content_type":page.content_type,"text":shown});
         if let Some(title) = page.title {
-            output["title"] = json!(self.redact(title));
+            output["title"] = json!(title);
         }
         if page.cut {
             output["cut"] = json!("the page ends past 4 MiB; only its start was read");
@@ -2974,21 +3196,9 @@ impl Registry {
             files: Files::default(),
             parts: Vec::new(),
             failed: !success,
+            dropped: Vec::new(),
+            ends_turn: false,
         }
-    }
-
-    /// A client's answer to a call, as the model reads it: each text (the
-    /// output, an error's detail, or a later text part) redacted, and whole:
-    /// what it keeps is the client's to decide, within the request line
-    /// that carries it. Off the runtime's thread when large.
-    pub async fn answered(&self, texts: Vec<String>) -> Result<Vec<String>> {
-        let bytes = texts.iter().map(String::len).sum();
-        self.off_runtime(bytes, move |registry| {
-            (texts.into_iter())
-                .map(|text| registry.redact(text))
-                .collect()
-        })
-        .await
     }
 
     fn shell_outcome(
@@ -3000,15 +3210,23 @@ impl Registry {
     ) -> Outcome {
         let mut artifacts = Vec::new();
         let mut files = Files::default();
+        let mut lost = Vec::new();
         let mut preview = |name: &'static str, mut captured: Captured| {
             let spilled = captured.spilled.take();
             let total = captured.len() as u64 + captured.dropped;
             let (bytes, dropped) = captured.finish(spilled.is_some());
+            let unkept = match &spilled {
+                Some(spilled) => total.saturating_sub(spilled.saved),
+                None => dropped,
+            };
+            if unkept > 0 {
+                lost.push((name, unkept));
+            }
             // Reuse the pipe buffer for ordinary UTF-8 output. Invalid
             // bytes still get the same lossy decoding as before.
             let text = String::from_utf8(bytes)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-            let mut text = self.redact(text);
+            let mut text = text;
             // Written whole to a file as it ran: the file is the stream's
             // retained copy, and the bytes here only what the model sees.
             if let Some(spilled) = spilled {
@@ -3047,6 +3265,17 @@ impl Registry {
                     "exit_code":null,"success":false,"timed_out":true,"wall_time_ms":elapsed_ms}),
                 false,
             ),
+            // So is a command the daemon's stop ended: what it wrote, and
+            // why it ended, as a call the stop cut off says.
+            Exit::Stopped => {
+                let stopped = stopped_by_shutdown();
+                (
+                    json!({"stdout":stdout,"stderr":stderr,
+                        "exit_code":null,"success":false,"error":stopped.code,
+                        "detail":stopped.detail,"wall_time_ms":elapsed_ms}),
+                    false,
+                )
+            }
         };
         Outcome {
             output: output.to_string(),
@@ -3054,6 +3283,8 @@ impl Registry {
             files,
             parts: Vec::new(),
             failed: !success,
+            dropped: lost,
+            ends_turn: false,
         }
     }
 
@@ -3129,10 +3360,8 @@ impl Registry {
             let (mut stdout, mut stderr, exit, elapsed) = {
                 // Held until the command and the sandbox around it are
                 // gone, and taken before the slot, so no slot waits on it.
-                // Both go before the output is redacted, so a result
-                // waiting for that holds no process budget.
                 let mut hold = crate::sandbox::hold_for(sandbox.as_deref()).await;
-                let _slot = match held {
+                let slot = match held {
                     Some(slot) => slot,
                     None => registry
                         .slots
@@ -3153,6 +3382,7 @@ impl Registry {
                     hold.as_mut(),
                     spill.as_ref(),
                     Some(&place.peek),
+                    slot,
                 )
                 .await?
             };
@@ -3201,15 +3431,22 @@ impl Registry {
         tokio::spawn(async move {
             let _listed = listed;
             let result = async {
+                // The daemon's stop before a slot came: it never starts.
                 let slot = match queued.permit.take() {
                     Some(permit) => Ok(permit),
-                    None => registry.admitted_slot().await,
+                    None => tokio::select! {
+                        biased;
+                        true = said(&mut stopping) => {
+                            return Err(not_started_by_shutdown());
+                        }
+                        slot = registry.admitted_slot() => slot,
+                    },
                 };
                 drop(queued);
                 // The slot and the sandbox's hold go once the command is
-                // done, before its output is redacted.
+                // done.
                 let (mut stdout, mut stderr, exit, elapsed) = {
-                    let _slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
+                    let slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
                     let mut held = crate::sandbox::hold_for(sandbox.as_deref()).await;
                     shell(
                         &command,
@@ -3221,6 +3458,7 @@ impl Registry {
                         held.as_mut(),
                         spill.as_ref(),
                         Some(&peek),
+                        slot,
                     )
                     .await?
                 };
@@ -3245,10 +3483,8 @@ impl Registry {
                 Ok(()) = pulls.changed() => {
                     let _ = done.send(Err(stopped_by_pause()));
                 }
-                // A command still running as the daemon stops is dropped
-                // the same way; its handle then reports the process lost,
-                // as the next start would.
-                _ = stopping.wait_for(|stopping| *stopping) => {}
+                // A command still running as the daemon stops ends with
+                // what it wrote, its handle saying the stop ended it.
                 result = result => {
                     let _ = done.send(result);
                 }
@@ -3308,7 +3544,7 @@ impl Registry {
     }
 
     /// Where command or terminal `id` runs and the last `count` lines it
-    /// wrote, redacted, while it runs, with no lines for one whose output
+    /// wrote, while it runs, with no lines for one whose output
     /// goes nowhere (a detached one); None once it has ended, or for one
     /// an earlier daemon started, whose folder is not known here.
     pub fn output(&self, id: i64, count: usize) -> Option<(Option<PathBuf>, Option<Vec<String>>)> {
@@ -3316,7 +3552,7 @@ impl Registry {
             .and_then(|stop| stop.peek.clone())
             .or_else(|| terminal::peek(&self.terminals, id))?;
         let discarded = peek.0.lock().unwrap_or_else(|e| e.into_inner()).discarded;
-        let lines = (!discarded).then(|| peek.lines(count, &self.credentials));
+        let lines = (!discarded).then(|| peek.lines(count));
         Some((peek.folder(), lines))
     }
 
@@ -3423,7 +3659,8 @@ impl Registry {
     /// Watch again detached command `detached`, which an earlier daemon
     /// started, by its `stopper`, as `detached` watches one it starts: its
     /// lasting slot is taken again when one is free, as it runs either way.
-    /// False, sending nothing, when it no longer runs.
+    /// One that no longer runs has its end sent to `done` now, with the
+    /// exit status its shell recorded, if it did.
     #[cfg(unix)]
     pub async fn adopt(
         &self,
@@ -3432,31 +3669,29 @@ impl Registry {
         sandboxed: bool,
         elapsed: Duration,
         done: tokio::sync::oneshot::Sender<Result<Outcome>>,
-    ) -> bool {
+    ) {
+        let exit = self.exit_file(stopper.listed.id);
         let runs = tokio::task::spawn_blocking(move || still_runs(detached))
             .await
             .unwrap_or(false);
-        if !runs {
-            return false;
-        }
+        // Adopted only with its start known, which identifies its leader.
+        let (true, Some(since)) = (runs, detached.since) else {
+            let _ = done.send(Ok(ended_unwatched(recorded_exit(exit).await)));
+            return;
+        };
         let permit = self.lasting_found();
         let started = std::time::Instant::now()
             .checked_sub(elapsed)
             .unwrap_or_else(std::time::Instant::now);
-        // Adopted only with its start known, which identifies its leader.
-        let Some(since) = detached.since else {
-            return false;
-        };
         tokio::spawn(watch_detached(
             self.pulls.subscribe(),
-            Leader::Found(since),
+            Leader::Found { since, exit },
             detached.pid,
             sandboxed,
             started,
             Some(Tracked { stopper, done }),
             permit,
         ));
-        true
     }
     #[cfg(not(unix))]
     pub async fn adopt(
@@ -3465,9 +3700,16 @@ impl Registry {
         _: Detached,
         _: bool,
         _: Duration,
-        _: tokio::sync::oneshot::Sender<Result<Outcome>>,
-    ) -> bool {
-        false
+        done: tokio::sync::oneshot::Sender<Result<Outcome>>,
+    ) {
+        let _ = done.send(Ok(ended_unwatched(None)));
+    }
+
+    /// Where detached command `id`'s shell records how it exited, beside
+    /// the store that records the command; none without a store.
+    pub fn exit_file(&self, id: i64) -> Option<PathBuf> {
+        let store = self.daemon.store.as_deref()?;
+        Some(crate::sandbox::exits(store).join(id.to_string()))
     }
 
     /// `run`, a command that yielded to the background, ended as the pull
@@ -3510,6 +3752,54 @@ impl Registry {
     /// End every background command still running, as the daemon stops.
     pub fn end_background(&self) {
         self.stopping.send_replace(true);
+    }
+
+    /// Held while a background command's end is on its way to the store:
+    /// from before it can end until its end is recorded.
+    pub fn recording(&self) -> Recorded {
+        self.recording
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Recorded(self.recording.clone())
+    }
+
+    /// Wait, up to `within`, until every background command's end is
+    /// recorded: as the daemon stops, once each was told to end.
+    pub async fn recorded(&self, within: Duration) {
+        let recording = &self.recording;
+        let _ = tokio::time::timeout(within, async {
+            loop {
+                let idle = recording.idle.notified();
+                if recording.count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        })
+        .await;
+    }
+}
+
+/// Background commands whose ends are on their way to the store.
+#[derive(Default)]
+struct Recording {
+    count: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+/// One background command's end on its way to the store, until dropped.
+pub struct Recorded(Arc<Recording>);
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        if self
+            .0
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+            == 1
+        {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 
@@ -3607,30 +3897,9 @@ impl Peek {
         ring.folder.clone()
     }
 
-    /// Keep `bytes`, the next output of the stream `redacting` reads,
-    /// redacted as that stream goes before any of it is kept: a credential
-    /// cut across reads is held until it is whole, so letting older output
-    /// go can never show part of one. Only the newest [`PEEK_BYTES`] are
-    /// kept.
-    pub fn feed(&self, redacting: &mut Redacting, bytes: &[u8]) {
-        let text = redacting.feed(bytes);
-        if !text.is_empty() {
-            self.push(text.as_bytes());
-        }
-    }
-
-    /// The stream `redacting` reads ended: keep what it still held,
-    /// redacted.
-    pub fn end(&self, redacting: &mut Redacting) {
-        let fresh = Redacting::new(redacting.credentials.clone());
-        let text = std::mem::replace(redacting, fresh).finish();
-        if !text.is_empty() {
-            self.push(text.as_bytes());
-        }
-    }
-
-    /// Keep `bytes`, already redacted: only the newest [`PEEK_BYTES`].
-    fn push(&self, bytes: &[u8]) {
+    /// Keep `bytes`, the command's next output: only the newest
+    /// [`PEEK_BYTES`].
+    pub fn feed(&self, bytes: &[u8]) {
         let bytes = &bytes[bytes.len().saturating_sub(PEEK_BYTES)..];
         let mut ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let over = (ring.bytes.len() + bytes.len()).saturating_sub(PEEK_BYTES);
@@ -3644,15 +3913,14 @@ impl Peek {
 
     /// Its last `count` lines that hold anything, oldest first, as text:
     /// escape sequences and control characters left out, a line a
-    /// carriage return rewrote as it ended. What [`Self::feed`] kept is
-    /// redacted already; `credentials` redacts it again for any added
-    /// since. A line cut where older output was let go is left out.
-    pub fn lines(&self, count: usize, credentials: &Credentials) -> Vec<String> {
+    /// carriage return rewrote as it ended. A line cut where older output
+    /// was let go is left out.
+    pub fn lines(&self, count: usize) -> Vec<String> {
         let (bytes, cut) = {
             let ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
             (ring.bytes.iter().copied().collect::<Vec<u8>>(), ring.cut)
         };
-        let text = credentials.redact(plain_output(&bytes));
+        let text = plain_output(&bytes);
         let mut lines: Vec<&str> = text.split('\n').collect();
         if cut && !lines.is_empty() {
             lines.remove(0);
@@ -4045,13 +4313,6 @@ fn page<'a>(
     Ok(output)
 }
 
-/// Redaction for runtime-produced text, such as artifact pages.
-impl Registry {
-    pub fn redact_text(&self, text: String) -> String {
-        self.redact(text)
-    }
-}
-
 fn resolve(workspace: &Path, path: &str) -> PathBuf {
     workspace.join(path)
 }
@@ -4114,7 +4375,7 @@ fn truncate(text: &str, dropped: u64) -> String {
 }
 
 /// Head and tail of an oversized output, saying what is `retained`. One
-/// that redaction left within a preview is shown whole, with the same word.
+/// within a preview is shown whole, with the same word.
 fn truncated(text: &str, retained: &str) -> String {
     if text.len() <= PREVIEW_BYTES {
         return format!(
@@ -4139,13 +4400,12 @@ fn load_average() -> Option<f64> {
     (read == 1).then_some(load[0])
 }
 
-/// Output up to this many bytes is redacted on the runtime's thread: about
-/// half a millisecond with the default fields and blocks and a few
-/// credentials. Past it the scans take milliseconds (8 ms a MiB), so they
-/// run on a blocking thread.
+/// Output up to this many bytes becomes a result on the runtime's thread.
+/// Past it, decoding and copying the streams runs on a blocking thread: a
+/// MiB of invalid UTF-8 takes most of a millisecond to decode.
 const INLINE_BYTES: usize = 64 * 1024;
 
-/// Bytes of output redacted on blocking threads at once: a few of the
+/// Bytes of output worked on by blocking threads at once: a few of the
 /// largest results for each logical CPU, so a burst of large outputs waits
 /// its turn rather than taking every blocking thread.
 fn heavy_bytes() -> usize {
@@ -4178,22 +4438,33 @@ impl Registry {
             work(&registry)
         })
         .await
-        .map_err(|_| Error::new("tool_redaction_failed"))
+        .map_err(|_| Error::new("tool_outcome_failed"))
     }
 }
 
 /// What a stream wrote, bounded: all of it up to `ARTIFACT_BYTES`, past
 /// that its first and last `KEPT_END` bytes and a count of the rest. With
-/// a [`Spill`], a stream that passes the bound is written whole to a file
-/// as it is read, and these bytes are only what the model is shown.
+/// a [`Spill`], a stream is written whole to a file as it is read once it
+/// passes the bound, or once its command has run `STREAM_AFTER` still
+/// writing, and these bytes are only what the model is shown.
 #[derive(Default)]
 struct Captured {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     dropped: u64,
-    /// Where the whole stream goes once it passes the bound, the stream's
-    /// name, and what redacts it there.
-    spill: Option<(Spill, &'static str, Credentials)>,
+    /// Where the whole stream goes once it passes the bound, and the
+    /// stream's name.
+    spill: Option<(Spill, &'static str)>,
+    /// When its command has run `STREAM_AFTER`, for a stream with a
+    /// spill: from then it goes to its file as it is read, so a daemon
+    /// that stops or dies leaves what the command wrote. One that ends
+    /// sooner never touches the disk.
+    mark: Option<tokio::time::Instant>,
+    /// Within the bound, how much of what was read its writer was handed:
+    /// the rest waits here, and goes by `due` or once a batch waits.
+    sent: usize,
+    /// When what waits here goes to the writer, within the bound.
+    due: Option<tokio::time::Instant>,
     /// What writes it there, once it has passed.
     writer: Option<Writer>,
     /// How many of a command's streams are waiting for their writer to
@@ -4201,32 +4472,46 @@ struct Captured {
     waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// The file that holds it, once its writer is done.
     spilled: Option<Spilled>,
-    /// Where its newest output is kept for a client to look at, and what
-    /// redacts this stream on its way there.
-    peek: Option<(Peek, Redacting)>,
+    /// Where its newest output is kept for a client to look at.
+    peek: Option<Peek>,
 }
 
 /// The most a retained stream's file holds: `SPILL_BYTES` of output, each
 /// invalid byte made at most three, as a stored copy's are.
 pub const FILE_RETAINED_BYTES: u64 = 3 * SPILL_BYTES;
 
+/// How long a command runs before its streams go to their files as they
+/// are read, as Pi persists a running call's output within a second.
+const STREAM_AFTER: Duration = Duration::from_secs(1);
+
+/// The longest a stream's output waits in memory, once it goes to its
+/// file, before it is written there: what a daemon killed outright can
+/// lose of it. A stream that writes slowly costs one write a second.
+const FLUSH_WITHIN: Duration = Duration::from_secs(1);
+
+/// A write's worth of a stream's output: once this much waits, it is
+/// written without waiting out `FLUSH_WITHIN`.
+const BATCH_BYTES: usize = 256 * 1024;
+
 /// Where a command's streams go whole as it runs, once one passes
-/// `ARTIFACT_BYTES`: a file each, `FOLDER/NAME-STREAM`, in the bot's
-/// outputs folder. What a stream within the bound writes never reaches it.
+/// `ARTIFACT_BYTES` or the command has run `STREAM_AFTER`: a file each,
+/// `FOLDER/NAME-STREAM`, in the bot's outputs folder. What a command that
+/// ends within that time writes within the bound never reaches it.
 #[derive(Clone)]
 pub struct Spill {
     pub folder: PathBuf,
     pub name: String,
     /// Whether the folder may hold them, asked on a blocking worker as a
-    /// stream first passes the bound: not while the bot's commands may
-    /// write there, since one could put a link there for the daemon.
+    /// stream first goes there: not while the bot's commands may write
+    /// there, since one could put a link there for the daemon.
     pub usable: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// A stream's writer: what was read goes to it in pieces, written in
 /// batches on blocking workers, so the runtime's thread never waits on the
-/// disk. A full line of pieces makes the reader wait, and the command with
-/// it.
+/// disk. Past the bound, a full line of pieces makes the reader wait, and
+/// the command with it; within it, what was read waits with the rest of
+/// the stream's kept bytes instead, and goes once there is room.
 struct Writer {
     /// Closed once the writer stops taking more: at its bound, or failed.
     pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
@@ -4280,54 +4565,172 @@ impl Captured {
     fn spilling(
         spill: Option<&Spill>,
         stream: &'static str,
-        registry: &Registry,
         waiting: &Arc<std::sync::atomic::AtomicUsize>,
         peek: Option<&Peek>,
+        started: tokio::time::Instant,
     ) -> Self {
         Captured {
-            spill: spill.map(|spill| (spill.clone(), stream, registry.credentials.clone())),
+            spill: spill.map(|spill| (spill.clone(), stream)),
+            mark: spill.map(|_| started + STREAM_AFTER),
             waiting: waiting.clone(),
-            peek: peek.map(|peek| (peek.clone(), Redacting::new(registry.credentials.clone()))),
+            peek: peek.cloned(),
             ..Captured::default()
         }
     }
 
     /// Hand `bytes`, just read, to the writer, starting it with all read
-    /// before when they take the stream past the bound.
+    /// before when they take the stream past the bound or come past its
+    /// mark. Within the bound they are only kept, and go with the rest at
+    /// `flush`: the reader never waits for the disk, and nothing is copied
+    /// for each read.
     async fn spill(&mut self, bytes: &[u8]) {
+        let within = self.dropped == 0 && self.len() + bytes.len() <= ARTIFACT_BYTES;
         if self.writer.is_none() {
-            if self.len() + bytes.len() <= ARTIFACT_BYTES {
+            let marked = self
+                .mark
+                .is_some_and(|mark| tokio::time::Instant::now() >= mark);
+            if within && !marked {
                 return;
             }
-            let Some((spill, stream, credentials)) = self.spill.take() else {
-                return;
-            };
-            // Past the bound nothing was dropped yet: the head and tail are
-            // all of it so far.
-            let mut first = Vec::with_capacity(self.len());
-            first.extend_from_slice(&self.head);
-            first.extend(self.tail.iter());
-            let (pieces, received) = tokio::sync::mpsc::channel(SPILL_PIECES);
-            let done = tokio::spawn(spill_stream(spill, stream, credentials, first, received));
-            self.writer = Some(Writer {
-                pieces: Some(pieces),
-                pending: None,
-                done,
-            });
+            self.stream(within);
         }
+        if within {
+            if self.due.is_none() {
+                self.due = Some(tokio::time::Instant::now() + FLUSH_WITHIN);
+            }
+            return;
+        }
+        // Past the bound what was not handed yet goes first, before the
+        // tail drops any of it, and the reader waits for room.
+        let unsent = self.unsent();
+        self.sent = self.len();
         let Some(writer) = &mut self.writer else {
             return;
         };
-        if writer.pieces.is_some() {
-            writer.pending = Some(bytes.to_vec());
-            writer.hand(&self.waiting).await;
+        if writer.pieces.is_none() {
+            return;
         }
+        let pending = writer.pending.get_or_insert_with(Vec::new);
+        if let Some(unsent) = unsent {
+            pending.extend_from_slice(&unsent);
+        }
+        pending.extend_from_slice(bytes);
+        writer.hand(&self.waiting).await;
+    }
+
+    /// What was read within the bound and not handed to the writer yet.
+    fn unsent(&self) -> Option<Vec<u8>> {
+        if self.dropped > 0 || self.sent >= self.len() {
+            return None;
+        }
+        let mut unsent = Vec::with_capacity(self.len() - self.sent);
+        match self.head.len().checked_sub(self.sent) {
+            Some(_) => {
+                unsent.extend_from_slice(&self.head[self.sent..]);
+                unsent.extend(self.tail.iter());
+            }
+            None => unsent.extend(self.tail.range(self.sent - self.head.len()..)),
+        }
+        Some(unsent)
+    }
+
+    /// Hand the writer what waits within the bound, once it is `due`, a
+    /// batch of it waits, or `now`: when it has room, else a second later.
+    fn flush(&mut self, now: bool) {
+        use tokio::sync::mpsc::error::TrySendError;
+        let waits = self.len().saturating_sub(self.sent);
+        if self.dropped > 0 || waits == 0 {
+            return;
+        }
+        let at = tokio::time::Instant::now();
+        if !now && waits < BATCH_BYTES && self.due.is_some_and(|due| at < due) {
+            return;
+        }
+        let Some(pieces) = self
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.pieces.as_ref())
+        else {
+            return;
+        };
+        let handed = match pieces.try_reserve() {
+            Ok(room) => {
+                room.send(self.unsent().unwrap_or_default());
+                Ok(())
+            }
+            Err(TrySendError::Full(())) => Err(false),
+            Err(TrySendError::Closed(())) => Err(true),
+        };
+        match handed {
+            Ok(()) => {
+                self.sent = self.len();
+                self.due = None;
+            }
+            Err(false) => self.due = Some(at + FLUSH_WITHIN),
+            Err(true) => {
+                if let Some(writer) = &mut self.writer {
+                    writer.pieces = None;
+                }
+            }
+        }
+    }
+
+    /// When the stream next has something to do without a read: go to
+    /// its file at its mark, or hand its writer what waits.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        if self.awaits_mark() {
+            return self.mark;
+        }
+        let writing = self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.pieces.is_some());
+        (writing && self.dropped == 0 && self.sent < self.len())
+            .then_some(self.due)
+            .flatten()
+    }
+
+    /// Start the stream's writer with all read so far: `marked` when its
+    /// command's time, not the bound, sent it there.
+    fn stream(&mut self, marked: bool) {
+        let Some((spill, stream)) = self.spill.take() else {
+            return;
+        };
+        self.mark = None;
+        // Short of the bound nothing was dropped yet: the head and tail
+        // are all of it so far.
+        let mut first = Vec::with_capacity(self.len());
+        first.extend_from_slice(&self.head);
+        first.extend(self.tail.iter());
+        self.sent = self.len();
+        self.due = None;
+        let (pieces, received) = tokio::sync::mpsc::channel(SPILL_PIECES);
+        let done = tokio::spawn(spill_stream(spill, stream, first, received, marked));
+        self.writer = Some(Writer {
+            pieces: Some(pieces),
+            pending: None,
+            done,
+        });
+    }
+
+    /// Whether it waits for its mark: it has a file to go to, and output
+    /// that is not there yet.
+    fn awaits_mark(&self) -> bool {
+        self.writer.is_none() && self.spill.is_some() && self.len() > 0
     }
 
     /// Wait for the writer, when the stream had one, to take what it was
     /// still to be handed and finish its file.
     async fn settle(&mut self) {
+        let unsent = self.unsent();
+        self.sent = self.len();
         if let Some(mut writer) = self.writer.take() {
+            if let (Some(unsent), Some(_)) = (unsent, &writer.pieces) {
+                writer
+                    .pending
+                    .get_or_insert_with(Vec::new)
+                    .extend_from_slice(&unsent);
+            }
             writer.hand(&self.waiting).await;
             drop(writer.pieces);
             self.spilled = writer.done.await.ok().flatten();
@@ -4336,6 +4739,18 @@ impl Captured {
 
     fn len(&self) -> usize {
         self.head.len() + self.tail.len()
+    }
+    /// `bytes`, just read: the head takes them up to `KEPT_END`, the tail
+    /// the rest.
+    fn store(&mut self, bytes: &[u8]) {
+        let room = match self.tail.is_empty() {
+            true => KEPT_END.saturating_sub(self.head.len()).min(bytes.len()),
+            false => 0,
+        };
+        self.head.extend_from_slice(&bytes[..room]);
+        if room < bytes.len() {
+            self.keep(&bytes[room..]);
+        }
     }
     /// Output past the head. Once the whole would pass the bound, the tail
     /// keeps only its last `KEPT_END` bytes.
@@ -4380,49 +4795,83 @@ impl Captured {
     }
 }
 
-/// Write a stream whole to its file in `spill`'s folder, redacted as it
+/// Write a stream whole to its file in `spill`'s folder, as text as it
 /// goes: `first`, then each piece as it comes, up to `SPILL_BYTES`. None
 /// when the folder may not hold it or a write fails, the file removed, and
 /// the stream's bounded copy is kept as before. The disk is used only on
-/// blocking workers, a batch of pieces at a time: none is held while the
-/// command writes nothing, so idle streams never fill the blocking pool.
+/// blocking workers, a batch of pieces at a time, each batch written
+/// through to the system so a daemon that dies leaves it: none is held
+/// while the command writes nothing, so idle streams never fill the
+/// blocking pool. A stream its command's time sent there, `marked`, that
+/// ends within a preview's worth has its file removed: its answer shows it
+/// whole, as one that ended sooner.
 async fn spill_stream(
     spill: Spill,
     stream: &'static str,
-    credentials: Credentials,
     first: Vec<u8>,
     mut pieces: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    marked: bool,
 ) -> Option<Spilled> {
     let folder = spill.folder.clone();
-    let mut file =
-        tokio::task::spawn_blocking(move || SpillFile::open(&spill, stream, credentials))
-            .await
-            .ok()??;
-    let mut batch = vec![first];
-    loop {
-        let (back, full) = tokio::task::spawn_blocking(move || {
-            let full = file.write(&batch)?;
+    // Made and given what was read so far in one trip to a worker.
+    let (mut file, mut full) = tokio::task::spawn_blocking(move || {
+        let mut file = SpillFile::open(&spill, stream)?;
+        let full = file.write(vec![first])?;
+        Some((file, full))
+    })
+    .await
+    .ok()??;
+    // What came after the last write as the stream ended, written as
+    // the file is finished, in the same trip.
+    let mut last = Vec::new();
+    while !full {
+        let written = tokio::time::Instant::now();
+        let Some(piece) = pieces.recv().await else {
+            break;
+        };
+        // What comes within `FLUSH_WITHIN` of the last write joins this
+        // piece, up to a batch, so a stream past the bound is written a
+        // batch at a time; one that comes later goes at once.
+        let mut bytes = piece.len();
+        let mut batch = vec![piece];
+        let due = written + FLUSH_WITHIN;
+        let mut closed = false;
+        while bytes < BATCH_BYTES {
+            match tokio::time::timeout_at(due, pieces.recv()).await {
+                Ok(Some(piece)) => {
+                    bytes += piece.len();
+                    batch.push(piece);
+                }
+                Ok(None) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // And what is already waiting, as a disk slower than the stream
+        // leaves it: the next write takes all of it.
+        while !closed && batch.len() < SPILL_PIECES {
+            match pieces.try_recv() {
+                Ok(piece) => batch.push(piece),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => closed = true,
+            }
+        }
+        if closed {
+            last = batch;
+            break;
+        }
+        (file, full) = tokio::task::spawn_blocking(move || {
+            let full = file.write(batch)?;
             Some((file, full))
         })
         .await
         .ok()??;
-        file = back;
-        if full {
-            break;
-        }
-        let Some(piece) = pieces.recv().await else {
-            break;
-        };
-        batch = vec![piece];
-        while batch.len() < SPILL_PIECES
-            && let Ok(piece) = pieces.try_recv()
-        {
-            batch.push(piece);
-        }
     }
     // Past the bound the reader stops sending once this end closes.
     pieces.close();
-    let (path, saved) = tokio::task::spawn_blocking(move || file.close(&folder))
+    let (path, saved) = tokio::task::spawn_blocking(move || file.close(&folder, marked, last))
         .await
         .ok()??;
     Some(Spilled {
@@ -4431,16 +4880,38 @@ async fn spill_stream(
     })
 }
 
+/// Write each of `texts`, in order, in as few writes as the system takes.
+fn write_all_of(out: &mut std::fs::File, texts: &[String]) -> std::io::Result<()> {
+    use std::io::{IoSlice, Write};
+    let mut slices: Vec<IoSlice> = texts
+        .iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| IoSlice::new(text.as_bytes()))
+        .collect();
+    let mut slices = &mut slices[..];
+    while !slices.is_empty() {
+        match out.write_vectored(slices) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut slices, written),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// A stream's file while it is written, used on blocking workers only.
 struct SpillFile {
     path: PathBuf,
-    out: std::io::BufWriter<std::fs::File>,
-    redacting: Redacting,
+    out: std::fs::File,
+    decoding: Decoding,
     saved: u64,
+    /// Bytes of text written for it.
+    told: usize,
 }
 
 impl SpillFile {
-    fn open(spill: &Spill, stream: &'static str, credentials: Credentials) -> Option<Self> {
+    fn open(spill: &Spill, stream: &'static str) -> Option<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         if !(spill.usable)() {
             return None;
@@ -4455,45 +4926,71 @@ impl SpillFile {
             .ok()?;
         Some(SpillFile {
             path,
-            out: std::io::BufWriter::with_capacity(256 << 10, file),
-            redacting: Redacting::new(credentials),
+            out: file,
+            decoding: Decoding::default(),
             saved: 0,
+            told: 0,
         })
     }
 
-    /// Write `batch`, redacted, up to `SPILL_BYTES`: whether that bound
-    /// was reached, or None, the file removed, when a write failed.
-    fn write(&mut self, batch: &[Vec<u8>]) -> Option<bool> {
-        use std::io::Write;
-        for bytes in batch {
+    /// Write `batch`, as text, up to `SPILL_BYTES`, through to the system:
+    /// whether that bound was reached, or None, the file removed, when a
+    /// write failed.
+    fn write(&mut self, batch: Vec<Vec<u8>>) -> Option<bool> {
+        let (texts, full) = self.tell(batch);
+        if write_all_of(&mut self.out, &texts).is_err() {
+            let _ = std::fs::remove_file(&self.path);
+            return None;
+        }
+        Some(full)
+    }
+
+    /// `batch` as text, up to `SPILL_BYTES`, counted as written: whether
+    /// that bound was reached.
+    fn tell(&mut self, batch: Vec<Vec<u8>>) -> (Vec<String>, bool) {
+        let mut full = false;
+        // Each piece told as text in place, mostly, and the batch written
+        // at once: no buffer is kept or made for it.
+        let mut texts = Vec::with_capacity(batch.len());
+        for mut bytes in batch {
             let fits = (bytes.len() as u64).min(SPILL_BYTES - self.saved) as usize;
-            let told = self.redacting.feed(&bytes[..fits]);
-            if self.out.write_all(told.as_bytes()).is_err() {
-                let _ = std::fs::remove_file(&self.path);
-                return None;
-            }
+            full = fits < bytes.len();
+            bytes.truncate(fits);
             self.saved += fits as u64;
-            if fits < bytes.len() {
-                return Some(true);
+            let told = self.decoding.feed_owned(bytes);
+            self.told += told.len();
+            texts.push(told);
+            if full {
+                break;
             }
         }
-        Some(false)
+        (texts, full)
     }
 
     /// Finish the file, on disk with its name in `folder` before the store
     /// records it: its path and how many bytes of the stream it holds.
-    fn close(self, folder: &Path) -> Option<(PathBuf, u64)> {
-        use std::io::Write;
+    /// `last` is written first. One `marked` that holds no more than a
+    /// preview is removed instead.
+    fn close(mut self, folder: &Path, marked: bool, last: Vec<Vec<u8>>) -> Option<(PathBuf, u64)> {
+        let (mut texts, _) = self.tell(last);
         let SpillFile {
             path,
             mut out,
-            redacting,
+            decoding,
             saved,
+            told,
         } = self;
+        texts.push(decoding.finish());
+        let length = texts.last().map_or(0, String::len);
+        // Its answer shows it whole: what was not written yet never is.
+        if marked && told + length <= PREVIEW_BYTES {
+            drop(out);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
         let written = (|| {
-            out.write_all(redacting.finish().as_bytes())?;
-            out.flush()?;
-            out.get_ref().sync_all()?;
+            write_all_of(&mut out, &texts)?;
+            out.sync_all()?;
             std::fs::File::open(folder)?.sync_all()
         })();
         if written.is_err() {
@@ -4504,53 +5001,115 @@ impl SpillFile {
     }
 }
 
-/// Append a pipe's output to `captured` until it closes. What arrived stays
-/// there if the read is cancelled, as it is at a shell timeout.
-async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -> Result<()> {
-    let room = KEPT_END.saturating_sub(captured.head.len());
-    if room > 0 {
-        match &mut captured.peek {
-            // Read as it comes, so a client looking sees it at once.
-            Some((peek, redacting)) => {
-                let mut chunk = vec![0; room.min(64 * 1024)];
-                while captured.head.len() < KEPT_END {
-                    let room = (KEPT_END - captured.head.len()).min(chunk.len());
-                    let read = pipe.read(&mut chunk[..room]).await?;
-                    if read == 0 {
-                        peek.end(redacting);
-                        return Ok(());
-                    }
-                    captured.head.extend_from_slice(&chunk[..read]);
-                    peek.feed(redacting, &chunk[..read]);
-                }
-            }
-            None => {
-                (&mut *pipe)
-                    .take(room as u64)
-                    .read_to_end(&mut captured.head)
-                    .await?;
-                if captured.head.len() < KEPT_END {
-                    return Ok(());
-                }
-            }
-        }
+/// What a stream of a command the daemon lost while it ran left in its
+/// file, `FOLDER/NAME-STREAM` as [`Spill`] names it: the text a result
+/// shows of it, its first and last halves of a preview past one, and the
+/// file's path. None where there is no such file the daemon wrote. Read
+/// on a blocking worker, never through a link, a page at most.
+pub fn retained_stream(
+    folder: &Path,
+    name: &str,
+    stream: &str,
+) -> Option<(String, Option<String>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = folder.join(format!("{name}-{stream}"));
+    // Never waiting on what is not a file: a pipe put there opens at once.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    // SAFETY: geteuid takes nothing and cannot fail.
+    let daemon = unsafe { libc::geteuid() };
+    // As the daemon made it: a file of its own with no other name.
+    if !found.is_file() || found.nlink() != 1 || found.uid() != daemon {
+        return None;
     }
+    let length = found.len();
+    let text = |bytes: Vec<u8>| text_of(bytes);
+    // Within a preview the text is all of it, as a stream within one is
+    // shown whole, and names no file.
+    if length <= PREVIEW_BYTES as u64 {
+        let mut whole = Vec::with_capacity(length as usize);
+        file.take(PREVIEW_BYTES as u64)
+            .read_to_end(&mut whole)
+            .ok()?;
+        return Some((text(whole), None));
+    }
+    let half = PREVIEW_BYTES / 2;
+    let mut head = vec![0; half];
+    file.read_exact(&mut head).ok()?;
+    let mut tail = vec![0; half];
+    file.seek(SeekFrom::End(-(half as i64))).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    // Cut on characters: a head's last unfinished one goes, as does what
+    // the tail begins inside one.
+    head.truncate(half - unfinished_char(&head));
+    let inside = tail
+        .iter()
+        .take(3)
+        .take_while(|&&b| b & 0xC0 == 0x80)
+        .count();
+    tail.drain(..inside);
+    let omitted = length - head.len() as u64 - tail.len() as u64;
+    let shown = format!(
+        "{}\n[... {omitted} bytes omitted; {LOST_RETAINED}: see this result's artifacts and read them with the read tool ...]\n{}",
+        text(head),
+        text(tail)
+    );
+    Some((shown, Some(path.to_str()?.to_owned())))
+}
+
+/// What a lost command's file holds, as its result says.
+const LOST_RETAINED: &str = "what the daemon read of it before it ended is retained";
+
+/// Append a pipe's output to `captured` until it closes. What arrived stays
+/// there if the read is cancelled, as it is at a shell timeout. Output
+/// read before the stream's mark goes to its file at the mark, should the
+/// command write nothing more by then.
+async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -> Result<()> {
     let mut chunk = vec![0; 64 * 1024];
+    // Armed only while the stream has a mark or output waiting to go to
+    // its file: none for a stream with no file to go to.
+    let mut timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let mut armed = None;
     loop {
-        let read = pipe.read(&mut chunk).await?;
-        if read == 0 {
-            if let Some((peek, redacting)) = &mut captured.peek {
-                peek.end(redacting);
+        let deadline = captured.deadline();
+        if deadline != armed {
+            if let Some(deadline) = deadline {
+                timer.as_mut().reset(deadline);
             }
+            armed = deadline;
+        }
+        let read = tokio::select! {
+            biased;
+            read = pipe.read(&mut chunk) => read?,
+            () = &mut timer, if armed.is_some() => {
+                armed = None;
+                match captured.awaits_mark() {
+                    true => captured.stream(true),
+                    false => captured.flush(true),
+                }
+                continue;
+            }
+        };
+        if read == 0 {
             return Ok(());
         }
-        if let Some((peek, redacting)) = &mut captured.peek {
-            peek.feed(redacting, &chunk[..read]);
+        let bytes = &chunk[..read];
+        // Read as it comes, so a client looking sees it at once.
+        if let Some(peek) = &captured.peek {
+            peek.feed(bytes);
         }
         if captured.spill.is_some() || captured.writer.is_some() {
-            captured.spill(&chunk[..read]).await;
+            captured.spill(bytes).await;
         }
-        captured.keep(&chunk[..read]);
+        captured.store(bytes);
+        if captured.writer.is_some() {
+            captured.flush(false);
+        }
         // Past the bound nothing more is shown, so a runaway writer is
         // drained slowly: the daemon's one thread serves every bot, and the
         // writer waits on the full pipe instead of spending it.
@@ -4564,10 +5123,26 @@ async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -
 /// which bounds its drain to about 64 MiB/s.
 const DRAIN_PAUSE: Duration = Duration::from_millis(1);
 
-/// How a shell command ended: on its own, or killed at its timeout.
+/// Resolves true once the daemon's stop is said on `stopping`; never, should
+/// no stop be said.
+async fn said(stopping: &mut watch::Receiver<bool>) -> bool {
+    stopping.wait_for(|stopping| *stopping).await.is_ok()
+}
+
+/// How a shell command ended: on its own, killed at its timeout, or
+/// ended by the daemon's stop.
 pub enum Exit {
     Status(std::process::ExitStatus),
     TimedOut,
+    Stopped,
+}
+
+/// What ended a running command's wait on it.
+#[cfg(unix)]
+enum Ended {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Stopped,
 }
 
 /// bash, as other harnesses run commands, where it is installed; else sh.
@@ -4591,8 +5166,16 @@ pub fn shell_environment<'a>(
     let mut removed = registry.credentials.names();
     // A set AGENT_PARENT names this bot's creator and nothing else; a root
     // bot must not pass on one the daemon itself was started with. Likewise
-    // a set AGENT_EFFORT is this bot's own level.
-    removed.extend(["AGENT_PARENT", "AGENT_PARENT_ID", "AGENT_EFFORT"].map(String::from));
+    // a set AGENT_EFFORT or AGENT_SPEED is this bot's own.
+    removed.extend(
+        [
+            "AGENT_PARENT",
+            "AGENT_PARENT_ID",
+            "AGENT_EFFORT",
+            "AGENT_SPEED",
+        ]
+        .map(String::from),
+    );
     // No command has a terminal: plain output and no pager, as other
     // harnesses run commands. AI_AGENT tells tools an agent runs them, as
     // fx sets it. What the caller or bot sets still wins.
@@ -4650,12 +5233,12 @@ pub(crate) fn not_started(error: std::io::Error, folder: &Path) -> Error {
     error.into()
 }
 
-/// `shell_path() -c command` in the workspace, with the registry's
+/// `shell_path() args...` in the workspace, with the registry's
 /// environment and none of the credentials the daemon holds, and when its
 /// sandbox is gone, for the sandbox's hold to wait for.
 #[cfg(unix)]
 fn sh(
-    command: &str,
+    args: &[&str],
     workspace: &Path,
     registry: &Registry,
     environment: &[(String, String)],
@@ -4663,10 +5246,10 @@ fn sh(
     detached: bool,
 ) -> Result<(tokio::process::Command, crate::sandbox::Ended)> {
     let (mut process, ended) = match sandbox {
-        Some(policy) => crate::sandbox::command(policy, shell_path(), &["-c", command], detached)?,
+        Some(policy) => crate::sandbox::command(policy, shell_path(), args, detached)?,
         None => {
             let mut process = tokio::process::Command::new(shell_path());
-            process.arg("-c").arg(command);
+            process.args(args);
             (process, crate::sandbox::Ended::none())
         }
     };
@@ -4708,8 +5291,8 @@ pub struct Tracked {
 }
 
 /// Start a command in a new session for a service that must outlive the
-/// turn and the daemon. Its output is discarded: a log the daemon wrote would
-/// bypass credential redaction, so a command that wants one redirects itself.
+/// turn and the daemon. Its output is discarded: a command that wants a log
+/// redirects itself.
 /// No process slot applies to it; a lasting one does. Tracked, it is a proc
 /// handle its agent or a person stops, and its end goes to `done` once
 /// nothing it left in its group runs; the pull cord kills it either way. An
@@ -4793,8 +5376,25 @@ async fn spawn_detached(
     stopper: Option<&mut Stopper>,
 ) -> Result<Spawned> {
     use std::process::Stdio;
+    // Tracked, it runs under a shell that records how it exited in a file
+    // beside the store, as podman's conmon does: a daemon that finds it
+    // again is not its parent, so it learns that only from the file.
+    let exit = match stopper
+        .as_deref()
+        .and_then(|stopper| registry.exit_file(stopper.listed.id))
+    {
+        Some(file) => (tokio::task::spawn_blocking(move || exit_writer(&file).ok()).await)
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let shell = shell_path();
+    let args: &[&str] = match exit {
+        Some(_) => &["-c", RECORDS_EXIT, shell, command],
+        None => &["-c", command],
+    };
     let (mut process, ended) = sh(
-        command,
+        args,
         workspace,
         registry,
         environment,
@@ -4803,7 +5403,7 @@ async fn spawn_detached(
     )?;
     process
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(exit.map_or_else(Stdio::null, Stdio::from))
         .stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe and touches no parent state.
     unsafe {
@@ -4845,14 +5445,99 @@ async fn spawn_detached(
     ))
 }
 
+/// The shell a tracked detached command runs under, given the shell as
+/// `$0` and the command as `$1`: it runs the command as a shell started
+/// for it alone would, writing nowhere, then writes the exit status on
+/// its own output, a file beside the store, and exits with it. The status
+/// is taken in an and-or list, so an errexit the environment sets
+/// (`SHELLOPTS`) ends neither shell before it is written. A SIGTERM that
+/// stops the command is caught, not ignored, so the command still gets it
+/// and this shell waits for the command to end within its grace.
+const RECORDS_EXIT: &str =
+    r#"trap : TERM; "$0" -c "$1" >/dev/null && s=0 || s=$?; echo "$s"; exit "$s""#;
+
+/// The file a detached command's shell records how it exited in, made
+/// empty, in a folder only the person reads. A link in its place is
+/// refused, never followed.
+#[cfg(unix)]
+fn exit_writer(file: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(folder) = file.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(file)
+}
+
+/// The most bytes an exit record holds: a status and its newline.
+#[cfg(unix)]
+const RECORD_BOUND: u64 = 16;
+
+/// The exit status a detached command's shell recorded in `file`; none
+/// where it recorded none, as for a command an earlier version started or
+/// one whose shell was killed first, or where the file holds more than a
+/// status would.
+#[cfg(unix)]
+async fn recorded_exit(file: Option<PathBuf>) -> Option<i32> {
+    use std::io::Read;
+    let file = file?;
+    tokio::task::spawn_blocking(move || {
+        let mut text = String::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(RECORD_BOUND + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        if text.len() as u64 > RECORD_BOUND {
+            return None;
+        }
+        text.trim().parse().ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A command's end with exit status `code`, as `success` says it went.
+fn exit_result(code: Option<i32>, success: bool, wall_time_ms: u64) -> Outcome {
+    Outcome {
+        failed: !success,
+        ..Outcome::text(
+            json!({"exit_code":code,"success":success,"wall_time_ms":wall_time_ms}).to_string(),
+        )
+    }
+}
+
+/// The end of a detached command found ended, or with its leader ended,
+/// as a daemon starts: with the exit status its shell recorded, if any.
+fn ended_unwatched(code: Option<i32>) -> Outcome {
+    let mut value = json!({"exit_code":code,"detail":"it ended, or its first process did, while no daemon watched it; what it left running is no longer tracked"});
+    if let Some(code) = code {
+        value["success"] = (code == 0).into();
+    }
+    Outcome {
+        failed: code.is_some_and(|code| code != 0),
+        ..Outcome::text(value.to_string())
+    }
+}
+
 /// The leader of a detached command's group, as its watcher knows it.
 #[cfg(unix)]
 enum Leader {
     /// This daemon started it: its child, whose exit it waits on.
     Child(tokio::process::Child),
     /// An earlier daemon did: its start time, read once a second while it
-    /// runs, one file, never a walk of every process.
-    Found(u64),
+    /// runs, one file, never a walk of every process, and the file its
+    /// shell records how it exited in.
+    Found { since: u64, exit: Option<PathBuf> },
 }
 
 /// Watch detached command `pid` until nothing it left in its group runs:
@@ -4879,18 +5564,12 @@ async fn watch_detached(
         }
         None => (None, None, None),
     };
-    let end = async || {
-        if sandboxed {
-            end_namespace(pid).await;
-        }
-        // SAFETY: kill with a negative pid signals the process group setsid
-        // made this command lead; it touches no memory.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    };
     // How it ended, once it did: the leader's own status, when this daemon
     // is its parent, and what ended it otherwise.
     let mut ended: Option<Result<Option<std::process::ExitStatus>>> = None;
-    if let Leader::Found(since) = leader {
+    let mut exit = None;
+    if let Leader::Found { since, exit: file } = leader {
+        exit = file;
         let runs = move || async move {
             tokio::task::spawn_blocking(move || leader_runs(pid, since))
                 .await
@@ -4899,11 +5578,11 @@ async fn watch_detached(
         while ended.is_none() && runs().await {
             tokio::select! {
                 Ok(()) = pulls.changed() => {
-                    end().await;
+                    end_detached(pid, sandboxed, None).await;
                     ended = Some(Err(stopped_by_pause()));
                 }
                 kill = stop_sent(&mut stop) => {
-                    end().await;
+                    end_detached(pid, sandboxed, None).await;
                     ended = Some(Err(stopped(kill)));
                 }
                 () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -4915,12 +5594,12 @@ async fn watch_detached(
             // it says of how it went.
             status = child.wait() => Some(Ok(status.ok())),
             Ok(()) = pulls.changed() => {
-                end().await;
+                end_detached(pid, sandboxed, Some(&mut child)).await;
                 let _ = child.wait().await;
                 Some(Err(stopped_by_pause()))
             }
             kill = stop_sent(&mut stop) => {
-                end().await;
+                end_detached(pid, sandboxed, Some(&mut child)).await;
                 let _ = child.wait().await;
                 Some(Err(stopped(kill)))
             }
@@ -4952,11 +5631,11 @@ async fn watch_detached(
         }
         tokio::select! {
             Ok(()) = pulls.changed() => {
-                end().await;
+                end_detached(pid, sandboxed, None).await;
                 ended = Some(Err(stopped_by_pause()));
             }
             kill = stop_sent(&mut stop) => {
-                end().await;
+                end_detached(pid, sandboxed, None).await;
                 ended = Some(Err(stopped(kill)));
             }
             () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -4967,20 +5646,42 @@ async fn watch_detached(
     let wall_time_ms = started.elapsed().as_millis() as u64;
     let _ = done.send(match ended {
         Some(Err(error)) => Err(error),
-        Some(Ok(Some(status))) => Ok(Outcome {
-            failed: !status.success(),
-            ..Outcome::text(
-                json!({"exit_code":status.code(),"success":status.success(),
-                    "wall_time_ms":wall_time_ms})
+        Some(Ok(Some(status))) => Ok(exit_result(status.code(), status.success(), wall_time_ms)),
+        // An earlier daemon was its parent: how its leader exited is what
+        // its shell recorded.
+        _ => Ok(match recorded_exit(exit).await {
+            Some(code) => exit_result(Some(code), code == 0, wall_time_ms),
+            None => Outcome::text(
+                json!({"exit_code":null,"wall_time_ms":wall_time_ms,
+                    "detail":"its exit status was not recorded"})
                 .to_string(),
-            )
+            ),
         }),
-        // An earlier daemon was its parent: how its leader exited went
-        // with it.
-        _ => Ok(Outcome::text(
-            json!({"exit_code":null,"wall_time_ms":wall_time_ms}).to_string(),
-        )),
     });
+}
+
+/// Stop detached command `pid`: SIGTERM, then SIGKILL to what is left of
+/// its group and, `sandboxed`, its namespace, once its leader has exited,
+/// when this daemon started it, its `child`, or `STOP_GRACE` has passed.
+#[cfg(unix)]
+async fn end_detached(pid: u32, sandboxed: bool, child: Option<&mut tokio::process::Child>) {
+    let group = pid as i32;
+    terminate(group, sandboxed).await;
+    let reaped = match child {
+        Some(child) => tokio::time::timeout(STOP_GRACE, child.wait()).await.is_ok(),
+        None => {
+            tokio::time::sleep(STOP_GRACE).await;
+            false
+        }
+    };
+    // bubblewrap exits once its namespace's init has: a leader reaped
+    // left no namespace, and its pid's children are no longer its own.
+    if sandboxed && !reaped {
+        end_namespace(pid).await;
+    }
+    // SAFETY: kill with a negative pid signals the process group setsid
+    // made this command lead; it touches no memory.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
 }
 
 /// Until a stop comes on a detached command's handle; never without one,
@@ -5148,11 +5849,7 @@ fn group_members(group: i32) -> Members {
 /// dies; killing that init ends every process in the namespace.
 #[cfg(target_os = "linux")]
 async fn end_namespace(pid: u32) {
-    // Read off the runtime thread, as every file is.
-    let children = tokio::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).await;
-    for init in
-        (children.unwrap_or_default().split_whitespace()).filter_map(|c| c.parse::<i32>().ok())
-    {
+    for init in namespace_inits(pid).await {
         // SAFETY: kill only signals the process; it touches no memory.
         unsafe { libc::kill(init, libc::SIGKILL) };
     }
@@ -5160,6 +5857,44 @@ async fn end_namespace(pid: u32) {
 /// sandbox-exec runs the command in its own place: its group is the command's.
 #[cfg(all(unix, not(target_os = "linux")))]
 async fn end_namespace(_: u32) {}
+
+/// The init of each pid namespace bubblewrap, the process `pid`, started:
+/// its children.
+#[cfg(target_os = "linux")]
+async fn namespace_inits(pid: u32) -> Vec<i32> {
+    // Read off the runtime thread, as every file is.
+    let children = tokio::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).await;
+    (children.unwrap_or_default().split_whitespace())
+        .filter_map(|c| c.parse::<i32>().ok())
+        .collect()
+}
+
+/// How long a stopped command has to end after SIGTERM before SIGKILL ends
+/// what is left of its group: Codex's grace for a cancelled command. A
+/// command that reaches its timeout gets none, as in Codex.
+#[cfg(unix)]
+const STOP_GRACE: Duration = Duration::from_millis(50);
+
+/// Ask the command whose process group `group` leads to stop: SIGTERM to
+/// its group. Sandboxed on Linux, the group is bubblewrap's, which SIGTERM
+/// would end at once and the namespace with it, before the command could
+/// act on it; the command runs in the group its namespace's init leads, in
+/// a session of its own, and that group is sent it instead. The init,
+/// which has no handler for it, ignores it; SIGKILL after still ends it.
+#[cfg(unix)]
+async fn terminate(group: i32, sandboxed: bool) {
+    #[cfg(target_os = "linux")]
+    if sandboxed {
+        for init in namespace_inits(group as u32).await {
+            // SAFETY: kill only signals the group; it touches no memory.
+            unsafe { libc::kill(-init, libc::SIGTERM) };
+        }
+        return;
+    }
+    let _ = sandboxed;
+    // SAFETY: kill only signals the group; it touches no memory.
+    unsafe { libc::kill(-group, libc::SIGTERM) };
+}
 
 #[cfg(not(unix))]
 async fn detach(
@@ -5172,6 +5907,91 @@ async fn detach(
     _: Option<Tracked>,
 ) -> Result<Detached> {
     fail("shell_platform_unsupported")
+}
+
+/// A running command's process group, which a stop ends as Codex ends a
+/// cancelled command: dropped with the future that runs it, it is sent
+/// SIGTERM, given `STOP_GRACE` to end, and then SIGKILL, by a task of its
+/// own, since a drop cannot wait. Its pipes stay open through the grace,
+/// read and discarded, so what the command writes as it cleans up neither
+/// blocks it nor ends it with SIGPIPE. With no runtime to run that task,
+/// or once the task itself is dropped, as the daemon ends, SIGKILL goes at
+/// once. Only the group created for this command is signalled; escaped
+/// sessions require external isolation.
+#[cfg(unix)]
+struct ProcessGroup {
+    child: Option<tokio::process::Child>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    /// 0 once the command has ended and its group was killed.
+    group: i32,
+    sandboxed: bool,
+    /// Whether a drop gives it the grace, or kills it at once.
+    grace: bool,
+    /// Its process slot, given back once its group is killed, after a
+    /// stop's grace too: a command that outlives its call still counts.
+    slot: Option<Slot>,
+}
+
+#[cfg(unix)]
+impl ProcessGroup {
+    async fn stop(mut self) {
+        terminate(self.group, self.sandboxed).await;
+        let drained = async {
+            tokio::join!(discard(self.stdout.as_mut()), discard(self.stderr.as_mut()));
+            std::future::pending::<()>().await
+        };
+        if let Some(child) = &mut self.child {
+            tokio::select! {
+                _ = tokio::time::timeout(STOP_GRACE, child.wait()) => {}
+                () = drained => {}
+            }
+        }
+        // What is left of the group, its leader's end within the grace or
+        // not, as Codex escalates. Nothing is awaited between the leader's
+        // reaping and this.
+        // SAFETY: kill takes no pointers; the group is this command's own.
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+        self.group = 0;
+    }
+}
+
+/// Read `pipe` to its end, keeping nothing.
+#[cfg(unix)]
+async fn discard(pipe: Option<&mut (impl AsyncRead + Unpin)>) {
+    let Some(pipe) = pipe else { return };
+    let mut buffer = [0u8; 8192];
+    while matches!(pipe.read(&mut buffer).await, Ok(1..)) {}
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if self.group <= 1 {
+            return;
+        }
+        if self.grace
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let stopping = ProcessGroup {
+                child: self.child.take(),
+                stdout: self.stdout.take(),
+                stderr: self.stderr.take(),
+                group: std::mem::take(&mut self.group),
+                sandboxed: self.sandboxed,
+                grace: false,
+                slot: self.slot.take(),
+            };
+            drop(runtime.spawn(stopping.stop()));
+            return;
+        }
+        // SAFETY: kill takes no pointers; the group is this command's own.
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+    }
 }
 
 /// How long a command's pipes are read on for their end once its group is
@@ -5192,29 +6012,26 @@ async fn shell(
     held: Option<&mut crate::sandbox::Hold>,
     spill: Option<&Spill>,
     peek: Option<&Peek>,
+    slot: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     use std::process::Stdio;
-    use tokio::process::Child;
-    struct ProcessGroup {
-        child: Child,
-        group: i32,
-    }
-    impl Drop for ProcessGroup {
-        fn drop(&mut self) {
-            // Only the group created for this command. Also runs if the turn's
-            // future is cancelled. Escaped sessions require external isolation.
-            if self.group > 1 {
-                // SAFETY: kill takes no pointers; the group is this command's own.
-                unsafe {
-                    libc::kill(-self.group, libc::SIGKILL);
-                }
-            }
-        }
-    }
     if let Some(peek) = peek {
         peek.runs_in(workspace);
     }
-    let (mut process, ended) = sh(command, workspace, registry, environment, sandbox, false)?;
+    // The daemon's stop ends it, its output kept, as its timeout would; a
+    // command the stop came before never starts.
+    let mut stopping = registry.stopping.subscribe();
+    if *stopping.borrow_and_update() {
+        return Err(not_started_by_shutdown());
+    }
+    let (mut process, ended) = sh(
+        &["-c", command],
+        workspace,
+        registry,
+        environment,
+        sandbox,
+        false,
+    )?;
     let child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -5230,29 +6047,31 @@ async fn shell(
     }
     let started = tokio::time::Instant::now();
     let group = child.id().ok_or(Error::new("shell_spawn_failed"))? as i32;
-    let mut owned = ProcessGroup { child, group };
-    let mut stdout = owned
+    let mut child = child;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let mut owned = ProcessGroup {
+        child: Some(child),
+        stdout,
+        stderr,
+        group,
+        sandboxed: sandbox.is_some(),
+        grace: true,
+        slot: Some(slot),
+    };
+    let stdout = (owned.stdout.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
+    let stderr = (owned.stderr.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
+    let child = owned
         .child
-        .stdout
-        .take()
-        .ok_or(Error::new("shell_pipe_failed"))?;
-    let mut stderr = owned
-        .child
-        .stderr
-        .take()
-        .ok_or(Error::new("shell_pipe_failed"))?;
+        .as_mut()
+        .ok_or(Error::new("shell_spawn_failed"))?;
     let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (mut out, mut err) = (
-        Captured::spilling(spill, "stdout", registry, &waiting, peek),
-        Captured::spilling(spill, "stderr", registry, &waiting, peek),
+        Captured::spilling(spill, "stdout", &waiting, peek, started),
+        Captured::spilling(spill, "stderr", &waiting, peek, started),
     );
     let status = {
-        let reads = async {
-            tokio::try_join!(
-                capture(&mut stdout, &mut out),
-                capture(&mut stderr, &mut err)
-            )
-        };
+        let reads =
+            async { tokio::try_join!(capture(stdout, &mut out), capture(stderr, &mut err)) };
         tokio::pin!(reads);
         // No timeout arms no timer: the command's own end is all it waits on.
         let deadline = async {
@@ -5272,17 +6091,36 @@ async fn shell(
                     done?;
                     read = true;
                 }
-                status = owned.child.wait() => break Some(status?),
-                () = &mut deadline => break None,
+                status = child.wait() => break Ended::Exited(status?),
+                () = &mut deadline => break Ended::TimedOut,
+                true = said(&mut stopping) => {
+                    // Asked to end, as a stop by its handle asks, what it
+                    // writes meanwhile still read; the rest goes below.
+                    terminate(group, sandbox.is_some()).await;
+                    let grace = tokio::time::sleep(STOP_GRACE);
+                    tokio::pin!(grace);
+                    loop {
+                        tokio::select! {
+                            done = &mut reads, if !read => {
+                                done?;
+                                read = true;
+                            }
+                            _ = child.wait() => break,
+                            () = &mut grace => break,
+                        }
+                    }
+                    break Ended::Stopped;
+                }
             }
         };
-        // Finish cleanup before returning. Drop also covers cancellation,
-        // with Tokio responsible for reaping its killed child.
+        // Finish cleanup before returning: what the command left in its
+        // group, or all of it at its timeout, with no grace, as Codex ends
+        // a command at its timeout. Drop covers cancellation, a stop.
         // SAFETY: kill takes no pointers; the group is this command's own.
         unsafe {
             libc::kill(-group, libc::SIGKILL);
         }
-        let _ = owned.child.wait().await;
+        let _ = child.wait().await;
         owned.group = 0;
         // What the group wrote before it ended is still in the pipes, and
         // is read whatever the wait: the bound is on their end alone, which
@@ -5301,7 +6139,11 @@ async fn shell(
         }
         status
     };
-    let exit = status.map_or(Exit::TimedOut, Exit::Status);
+    let exit = match status {
+        Ended::Exited(status) => Exit::Status(status),
+        Ended::TimedOut => Exit::TimedOut,
+        Ended::Stopped => Exit::Stopped,
+    };
     let elapsed = started.elapsed();
     // A stream's file is finished by its caller, once the command's slot
     // is given back: see `Captured::settle`.
@@ -5319,12 +6161,108 @@ async fn shell(
     _: Option<&mut crate::sandbox::Hold>,
     _: Option<&Spill>,
     _: Option<&Peek>,
+    _: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     fail("shell_platform_unsupported")
 }
 
 #[cfg(test)]
 mod tests {
+    fn defined(name: &str, description: &str) -> Declared {
+        serde_json::from_value(json!({"name":name,"description":description,
+            "parameters":{"type":"object"}}))
+        .unwrap()
+    }
+    fn held(tools: &[(&str, &str)]) -> ToolList {
+        ToolList::new(tools.iter().map(|(n, d)| defined(n, d)).collect()).unwrap()
+    }
+    fn names(list: &ToolList) -> Vec<(&str, &str)> {
+        list.iter()
+            .map(|tool| (tool.name.as_str(), tool.description.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_choice_resolves_its_sets_in_order_then_its_own_then_its_selection() {
+        let memo = std::sync::Mutex::new(HashMap::new());
+        let mut sets = Sets::default();
+        for (name, tools) in [
+            ("a", &[("x", "a"), ("y", "a")][..]),
+            ("b", &[("x", "b"), ("z", "b")]),
+        ] {
+            sets.0.insert(
+                name.into(),
+                ToolSet {
+                    tools: held(tools),
+                    inherit: true,
+                },
+            );
+        }
+        let own = held(&[("y", "own"), ("w", "own")]);
+        // None chosen: its own list, the same list.
+        let none = Choice::default();
+        assert_eq!(none.resolve(&sets, &own, &memo).unwrap(), own);
+        let choice: Choice = serde_json::from_value(json!({"sets":["a","b","gone"]})).unwrap();
+        let all = choice.resolve(&sets, &own, &memo).unwrap();
+        assert_eq!(
+            names(&all),
+            [("x", "b"), ("y", "own"), ("z", "b"), ("w", "own")]
+        );
+        assert_eq!(choice.missing(&sets), ["gone"]);
+        // Kept once per key: the same pointer again.
+        assert!(std::ptr::eq(
+            &*choice.resolve(&sets, &own, &memo).unwrap(),
+            &*all
+        ));
+        let removed: Choice =
+            serde_json::from_value(json!({"sets":["a"],"select":{"remove":["y"]}})).unwrap();
+        assert_eq!(
+            names(&removed.resolve(&sets, &own, &memo).unwrap()),
+            [("x", "a"), ("w", "own")]
+        );
+        let exact: Choice =
+            serde_json::from_value(json!({"sets":["b"],"select":["w","nothing"]})).unwrap();
+        assert_eq!(
+            names(&exact.resolve(&sets, &own, &memo).unwrap()),
+            [("w", "own")]
+        );
+        // A set's change is a new key, never the old answer.
+        sets.0.get_mut("b").unwrap().tools = held(&[("z", "b2")]);
+        assert_eq!(
+            names(&exact.resolve(&sets, &own, &memo).unwrap()),
+            [("w", "own")]
+        );
+        assert_eq!(
+            names(&choice.resolve(&sets, &own, &memo).unwrap()),
+            [("x", "a"), ("y", "own"), ("z", "b2"), ("w", "own")]
+        );
+        // Names are names; whether one is held is not asked.
+        for bad in [
+            json!({"sets":["a b"]}),
+            json!({"sets":["a","a"]}),
+            json!({"select":["a b"]}),
+        ] {
+            let bad: Choice = serde_json::from_value(bad).unwrap();
+            assert_eq!(bad.validate().unwrap_err().code, "invalid_choice");
+        }
+        assert!(serde_json::from_value::<Choice>(json!({"select":{"only":["a"]}})).is_err());
+        // Its names together take at most what a declared list may.
+        let only = |names: &[String]| Choice {
+            sets: Vec::new(),
+            select: Some(Select::Only(names.to_vec())),
+        };
+        let size = |names: &[String]| serde_json::to_vec(&only(names)).unwrap().len();
+        let mut names: Vec<String> = Vec::new();
+        while size(&names) + 3 + 64 < DECLARED_BYTES {
+            names.push(format!("t{:049}", names.len()));
+        }
+        names.push("x".repeat(DECLARED_BYTES - size(&names) - 3));
+        assert_eq!(size(&names), DECLARED_BYTES);
+        assert!(only(&names).validate().is_ok());
+        names.last_mut().unwrap().push('x');
+        assert_eq!(only(&names).validate().unwrap_err().code, "invalid_choice");
+    }
+
     #[test]
     fn every_tool_is_a_step_unless_kept_direct_for_its_class() {
         // Every tool the daemon has: a tool new to it is a step or kept
@@ -5339,6 +6277,18 @@ mod tests {
             );
         }
         assert!(STEP_TOOLS.iter().all(|name| Tool::parse(name).is_some()));
+        // `"*"` stands for steps only, and never the agent tools.
+        assert!(STAR_TOOLS.iter().all(|name| STEP_TOOLS.contains(name)));
+        for agents in [
+            Tool::SendMessage,
+            Tool::ListAgents,
+            Tool::PauseAgents,
+            Tool::SpawnAgent,
+            Tool::CloseAgent,
+        ] {
+            assert!(STEP_TOOLS.contains(&agents.name()));
+            assert!(!STAR_TOOLS.contains(&agents.name()));
+        }
     }
 
     #[test]
@@ -5357,43 +6307,30 @@ mod tests {
     }
 
     #[test]
-    fn a_commands_peek_keeps_its_newest_lines_plain_and_redacted() {
-        let credentials = Credentials::default();
-        credentials.set("TOKEN", "sk-fake9fake9fake9fake9");
+    fn a_commands_peek_keeps_its_newest_lines_plain() {
         let feed = |pieces: &[&[u8]]| {
             let peek = Peek::default();
-            let mut redacting = Redacting::new(credentials.clone());
             for piece in pieces {
-                peek.feed(&mut redacting, piece);
+                peek.feed(piece);
             }
-            (peek, redacting)
+            peek
         };
-        let (peek, _) = feed(&[
+        let peek = feed(&[
             b"\x1b[1mbuilding\x1b[0m\n\x1b]0;title\x07step 1\rstep 2\r\n",
             b"\n\tkey: sk-fake9fake9fake9fake9\n",
         ]);
         assert_eq!(
-            peek.lines(10, &credentials),
-            ["building", "step 2", " key: [redacted by agent]"]
+            peek.lines(10),
+            ["building", "step 2", " key: sk-fake9fake9fake9fake9"]
         );
-        assert_eq!(peek.lines(1, &credentials), [" key: [redacted by agent]"]);
+        assert_eq!(peek.lines(1), [" key: sk-fake9fake9fake9fake9"]);
         // Past the bound, only the newest are kept, and the first line,
         // cut where the older went, is left out.
-        let (peek, _) = feed(&[&[b'x'; PEEK_BYTES], b"key: sk-fake9fake9fake9fake9\nlast\n"]);
-        assert_eq!(peek.lines(10, &credentials), ["last"]);
-        // A secret cut across reads is held until it is whole, never
-        // kept in part, and what is held at the end is kept redacted.
-        let (peek, mut redacting) =
-            feed(&[b"token sk-fake9fa", b"ke9fake9fake9 ok\nnext sk-fake9"]);
-        assert_eq!(
-            peek.lines(10, &credentials),
-            ["token [redacted by agent] ok", "next"]
-        );
-        peek.end(&mut redacting);
-        assert_eq!(
-            peek.lines(10, &credentials),
-            ["token [redacted by agent] ok", "next sk-fake9"]
-        );
+        let peek = feed(&[&[b'x'; PEEK_BYTES], b"key: sk-fake9fake9fake9fake9\nlast\n"]);
+        assert_eq!(peek.lines(10), ["last"]);
+        // A character cut across reads reads whole.
+        let peek = feed(&[b"caf\xc3", b"\xa9 ok\nnext"]);
+        assert_eq!(peek.lines(10), ["café ok", "next"]);
     }
 
     #[tokio::test]
@@ -5590,8 +6527,8 @@ mod tests {
             ));
             (run, running)
         };
-        // Output past what is redacted inline keeps the result in hand
-        // after the process ends.
+        // Output past the preview keeps the result in hand after the
+        // process ends.
         let lifted = registry.place();
         let (first, running) = start(
             "sleep 0.5; head -c 200000 /dev/zero | tr '\\0' a",
@@ -5729,26 +6666,14 @@ mod tests {
         assert!(Registry::new("mcp").is_err());
         assert_eq!(Registry::new("read").unwrap().names(), ["read"]);
     }
+    /// Only names are withheld, each once, in the order they came.
     #[test]
-    fn only_the_daemons_own_credentials_are_redacted() {
+    fn withheld_names_are_kept_once_in_order() {
         let credentials = Credentials::default();
-        credentials.set("OPENAI_API_KEY", "sk-fake1fake1fake1fake1");
-        let redact = |text: &str| credentials.redact(text.to_owned());
-        assert_eq!(
-            redact("export OPENAI_API_KEY=sk-fake1fake1fake1fake1; echo ok"),
-            "export OPENAI_API_KEY=[redacted by agent]; echo ok"
-        );
-        // What a program prints of its own secrets is shown as it printed
-        // it, as Codex shows a command's output: no name or block is
-        // guessed at, so a masked value is always the program's own.
-        for printed in [
-            r#"{"AccessKeyId": "example1example1", "SecretAccessKey": "fake2fake2fake2"}"#,
-            "aws_secret_access_key = fake4fake4fake4\n",
-            "'secret_access_key': '[REDACTED]'\n",
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n",
-        ] {
-            assert_eq!(redact(printed), printed);
+        for name in ["OPENAI_API_KEY", "AWS_PROFILE", "OPENAI_API_KEY"] {
+            credentials.withhold(name);
         }
+        assert_eq!(credentials.names(), ["OPENAI_API_KEY", "AWS_PROFILE"]);
     }
     /// No agent has a share of its own: once the daemon's background
     /// commands are past its process bound, the agent holding the most
@@ -6085,126 +7010,26 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A stream redacted piece by piece reads as the whole redacted at
-    /// once, however it is cut: a credential that spans pieces is still
-    /// redacted.
-    #[test]
-    fn a_stream_redacted_in_pieces_reads_as_the_whole_redacted() {
-        let credentials = Credentials::default();
-        credentials.set("TOKEN", "tok3n-fake-fake-fake9");
-        credentials.set("KEY", "abc123def456ghi");
-        let text = "start tok3n-fake-fake-fake9 é\npassword: fake8fake8fake8\n\
-            export AWS_SESSION_TOKEN=abc123def456ghi\n\
-            -----BEGIN RSA PRIVATE KEY-----\nMIIEsecret\n-----END RSA PRIVATE KEY-----\n\
-            end tok3n-fake-fake-fake9";
-        let whole = credentials.redact(text.to_owned());
-        assert!(!whole.contains("fake9") && !whole.contains("abc123"));
-        assert!(whole.contains("fake8fake8fake8") && whole.contains("MIIEsecret"));
-        for size in 1..=text.len() {
-            let mut redacting = Redacting::new(credentials.clone());
-            let mut out = String::new();
-            for piece in text.as_bytes().chunks(size) {
-                out.push_str(&redacting.feed(piece));
-            }
-            out.push_str(&redacting.finish());
-            assert_eq!(out, whole, "in pieces of {size}");
-        }
-    }
     /// Text cut anywhere reads as the whole: a character cut at a piece's
-    /// end is finished by the next, whatever invalid bytes came before.
+    /// end is finished by the next, whatever invalid bytes came before,
+    /// each piece told in place or copied.
     #[test]
     fn a_stream_cut_inside_a_character_reads_as_the_whole() {
-        let credentials = Credentials::default();
         let text = b"before\xff after\xc3\xa9 end \xf0\x9f\x98\x80 \xe2\x82";
         let whole = String::from_utf8_lossy(text).into_owned();
         for size in 1..=text.len() {
-            let mut redacting = Redacting::new(credentials.clone());
-            let mut out = String::new();
-            for piece in text.chunks(size) {
-                out.push_str(&redacting.feed(piece));
-            }
-            out.push_str(&redacting.finish());
-            assert_eq!(out, whole, "in pieces of {size}");
-        }
-    }
-    /// Texts built from the pieces of credentials, quotes, escapes, line
-    /// ends and long runs read the same redacted piece by piece as whole,
-    /// however they are cut.
-    #[test]
-    fn mixed_texts_redact_in_pieces_as_whole() {
-        let credentials = Credentials::default();
-        credentials.set("TOKEN", "tok3n-fake-fake-fake9");
-        credentials.set("LONG", "abc123def456");
-        credentials.set("SHORT", "Xabc123");
-        let parts: [&str; 18] = [
-            "\"",
-            "'",
-            "\\",
-            "\n",
-            " ",
-            ",",
-            "k7k7k7k7",
-            "é",
-            "word ",
-            "=",
-            "x",
-            "tok3n-fake-",
-            "fake-fake9",
-            "Xabc",
-            "123",
-            "def456",
-            "\r",
-            "\t",
-        ];
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for _ in 0..100 {
-            let mut text = String::new();
-            for _ in 0..(next() % 40) {
-                match next() % 10 {
-                    0 => text.push_str(&"k7".repeat(1 + (next() % 4000) as usize)),
-                    1 => text.push_str(&"y".repeat((next() % 6000) as usize)),
-                    _ => text.push_str(parts[(next() % parts.len() as u64) as usize]),
-                }
-            }
-            let whole = credentials.redact(text.clone());
-            for size in [
-                1 + (next() % 7) as usize,
-                64 + (next() % 4096) as usize,
-                9000,
-            ] {
-                let mut redacting = Redacting::new(credentials.clone());
+            // Told in place or copied, alternately or not at all.
+            for owned in [0, 1, 2] {
+                let mut decoding = Decoding::default();
                 let mut out = String::new();
-                for piece in text.as_bytes().chunks(size) {
-                    out.push_str(&redacting.feed(piece));
+                for (n, piece) in text.chunks(size).enumerate() {
+                    out.push_str(&match (n + owned) % 2 == 1 || owned == 2 {
+                        true => decoding.feed_owned(piece.to_vec()),
+                        false => decoding.feed(piece),
+                    });
                 }
-                out.push_str(&redacting.finish());
-                assert!(out == whole, "in pieces of {size}: {text:?}");
-            }
-        }
-    }
-    /// A credential that begins a longer one cut across pieces waits for
-    /// it: the longer is redacted first, as in the whole text.
-    #[test]
-    fn a_credential_inside_a_longer_one_cut_across_pieces_waits_for_it() {
-        let credentials = Credentials::default();
-        credentials.set("LONG", "abc123def456");
-        credentials.set("SHORT", "Xabc123");
-        for text in ["Xabc123def456", "Xabc123 then Xabc123def456 end"] {
-            let whole = credentials.redact(text.to_owned());
-            for size in 1..=text.len() {
-                let mut redacting = Redacting::new(credentials.clone());
-                let mut out = String::new();
-                for piece in text.as_bytes().chunks(size) {
-                    out.push_str(&redacting.feed(piece));
-                }
-                out.push_str(&redacting.finish());
-                assert_eq!(out, whole, "in pieces of {size}");
+                out.push_str(&decoding.finish());
+                assert_eq!(out, whole, "in pieces of {size}, {owned}");
             }
         }
     }
@@ -6320,8 +7145,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// A stream past the bound goes whole to its file in the bot's outputs
-    /// folder as the command runs, redacted, every byte of its middle with
-    /// it; the result names the file and keeps no cut copy. A folder its
+    /// folder as the command runs, as it was printed, every byte of its
+    /// middle with it; the result names the file and keeps no cut copy. A folder its
     /// commands may write gets nothing, the cut copy kept as before.
     #[cfg(unix)]
     #[tokio::test]
@@ -6330,8 +7155,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("outputs")).unwrap();
         let registry = Registry::new("shell").unwrap();
-        registry.credentials.set("TOKEN", "tok3n-fake-fake-fake9");
-        // 3 MiB of numbered lines, a credential among them.
+        // 3 MiB of numbered lines, a withheld credential's value among
+        // them, which is kept as printed, as Codex keeps a command's output.
+        registry.credentials.withhold("TOKEN");
         let command = "for i in $(seq 1 30000); do printf 'line %06d %0100d\\n' $i 0; \
             [ $i = 15000 ] && echo tok3n-fake-fake-fake9; done; echo err >&2";
         let spill = |usable: bool| Spill {
@@ -6365,14 +7191,13 @@ mod tests {
         let whole = std::fs::read_to_string(file).unwrap();
         let lines: Vec<&str> = whole.lines().collect();
         assert_eq!(lines.len(), 30001);
-        assert_eq!(lines[15000], REDACTED);
+        assert_eq!(lines[15000], "tok3n-fake-fake-fake9");
         assert!(
             lines[..15000]
                 .iter()
                 .enumerate()
                 .all(|(n, line)| line.starts_with(&format!("line {:06} ", n + 1)))
         );
-        assert!(!whole.contains("tok3n"));
         let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
         let shown = value["stdout"].as_str().unwrap();
         assert!(
@@ -6398,55 +7223,136 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!Path::new(&file).exists());
-        // Redaction that leaves less than a preview shows it whole, the
-        // file still named.
-        registry
-            .credentials
-            .set("SESAME", &format!("a{}", "0".repeat(1000)));
-        let secrets =
-            "v=$(printf 'a%01000d' 0); for i in $(seq 1 1200); do printf 'sesame=%s\\n' $v; done";
-        let outcome = registry
-            .foreground(
-                secrets.into(),
-                dir.clone(),
-                Some(60_000),
-                Vec::new(),
-                None,
-                registry.place(),
-                tokio::sync::oneshot::channel().0,
-                Some(spill(true)),
-            )
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
-        let shown = value["stdout"].as_str().unwrap();
-        assert!(shown.len() < PREVIEW_BYTES, "{}", shown.len());
-        assert!(
-            shown.starts_with("sesame=[redacted by agent]\n"),
-            "{}",
-            &shown[..60]
-        );
-        assert!(shown.contains("bytes not shown here: they are in this stream's file"));
-        assert!(shown.ends_with("the full output is retained: see this result's artifacts and read them with the read tool ...]"));
-        let [(_, file)] = &outcome.files[..] else {
-            panic!("{:?}", &outcome.files[..]);
-        };
-        let whole = std::fs::read_to_string(file).unwrap();
-        assert_eq!(whole, "sesame=[redacted by agent]\n".repeat(1200));
-        let file = file.clone();
-        drop(outcome);
-        for _ in 0..100 {
-            if !Path::new(&file).exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         // A folder the bot's commands may write holds nothing.
         let outcome = run(spill(false)).await.unwrap();
         assert!(outcome.files.is_empty());
         assert_eq!(outcome.artifacts.len(), 1);
         assert!(outcome.output.contains("more past 1 MiB were not kept"));
         assert_eq!(std::fs::read_dir(dir.join("outputs")).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A command past its first second goes to its file as it runs, what
+    /// it wrote before then first, so a daemon that dies leaves it; one
+    /// that ends within a preview's worth answers as before, its file gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_command_goes_to_its_file_after_its_first_second() {
+        let dir = std::env::temp_dir().join(format!("agent-marked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("outputs")).unwrap();
+        let registry = Registry::new("shell").unwrap();
+        let spill = Spill {
+            folder: dir.join("outputs"),
+            name: "8-call".into(),
+            usable: Arc::new(|| true),
+        };
+        let run = tokio::spawn(registry.foreground(
+            "echo first; sleep 1.6; echo second".into(),
+            dir.clone(),
+            Some(60_000),
+            Vec::new(),
+            None,
+            registry.place(),
+            tokio::sync::oneshot::channel().0,
+            Some(spill),
+        ));
+        let file = dir.join("outputs/8-call-stdout");
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first\n");
+        // Nothing was written to stderr: it has no file.
+        assert!(!dir.join("outputs/8-call-stderr").exists());
+        let outcome = run.await.unwrap().unwrap();
+        assert!(outcome.files.is_empty());
+        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(value["stdout"], "first\nsecond\n");
+        assert!(!file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The daemon's stop ends a running command with what it wrote, and
+    /// says the stop ended it; one the stop came before never starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_daemons_stop_ends_a_command_with_its_output() {
+        let registry = Registry::new("shell").unwrap();
+        let run = tokio::spawn(registry.foreground(
+            "echo before; sleep 30; echo after".into(),
+            std::env::temp_dir(),
+            Some(60_000),
+            Vec::new(),
+            None,
+            registry.place(),
+            tokio::sync::oneshot::channel().0,
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let began = std::time::Instant::now();
+        registry.end_background();
+        let outcome = run.await.unwrap().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(
+            (&value["stdout"], &value["error"], &value["exit_code"]),
+            (&json!("before\n"), &json!("daemon_shutdown"), &json!(null))
+        );
+        assert!(outcome.failed);
+        let refused = registry
+            .foreground(
+                "echo never".into(),
+                std::env::temp_dir(),
+                Some(60_000),
+                Vec::new(),
+                None,
+                registry.place(),
+                tokio::sync::oneshot::channel().0,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "daemon_shutdown");
+    }
+
+    /// A lost command's file is read as the daemon wrote it: its ends past
+    /// a preview, cut on characters; a file with another name, a link or a
+    /// pipe is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_commands_file_shows_its_ends() {
+        let dir = std::env::temp_dir().join(format!("agent-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("9-call-stdout"), "short\n").unwrap();
+        assert_eq!(
+            retained_stream(&dir, "9-call", "stdout"),
+            Some(("short\n".to_owned(), None))
+        );
+        assert_eq!(retained_stream(&dir, "9-call", "stderr"), None);
+        // Three-byte characters, so each half's edge falls inside one.
+        let long = "€".repeat(40_000);
+        std::fs::write(dir.join("10-call-stdout"), &long).unwrap();
+        let (shown, file) = retained_stream(&dir, "10-call", "stdout").unwrap();
+        assert_eq!(file.as_deref(), dir.join("10-call-stdout").to_str());
+        let (head, rest) = shown.split_once("\n[... ").unwrap();
+        let (marker, tail) = rest.split_once(" ...]\n").unwrap();
+        assert!(head.chars().all(|c| c == '€') && tail.chars().all(|c| c == '€'));
+        assert_eq!((head.len(), tail.len()), (32_766, 32_766));
+        let omitted = 120_000 - head.len() - tail.len();
+        assert_eq!(
+            marker,
+            format!(
+                "{omitted} bytes omitted; {LOST_RETAINED}: see this result's artifacts and read them with the read tool"
+            )
+        );
+        // A second name, or a link to it, is no file the daemon wrote.
+        std::fs::hard_link(dir.join("9-call-stdout"), dir.join("11-call-stdout")).unwrap();
+        assert_eq!(retained_stream(&dir, "11-call", "stdout"), None);
+        std::os::unix::fs::symlink(dir.join("10-call-stdout"), dir.join("12-call-stdout")).unwrap();
+        assert_eq!(retained_stream(&dir, "12-call", "stdout"), None);
+        // Nor is a pipe, which is not waited on for a writer.
+        let fifo = std::ffi::CString::new(dir.join("13-call-stdout").to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string names the pipe to make.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(retained_stream(&dir, "13-call", "stdout"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

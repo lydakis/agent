@@ -14,10 +14,10 @@
 //!
 //! It reads what `/status` reads, the way the sky and `/switch` do, on a
 //! connection of its own: the calls held for the person ([`needs::listing`])
-//! and each idle agent's question as of its last turn, taken from what any
-//! window kept beside the store ([`crate::kept_seen`]) and read only where
-//! none did. From then on the daemon's events keep it ([`needs::Needs`]),
-//! and nothing is read again on a timer.
+//! and every agent's questions at once, as the relations on their calls
+//! say ([`needs::scan_all`]), a running agent's read again once its turn
+//! ends. From then on the daemon's events keep it ([`needs::Needs`]), and
+//! nothing is read again on a timer.
 //!
 //! Every agent is followed only for the events that can start a wait on
 //! the person ([`WIDE`]): a call held for a verdict, a call starting (a
@@ -25,13 +25,21 @@
 //! is set aside, while a call it holds for the person still waits), a fork
 //! made (it keeps its source's history, and any question open in it), and
 //! an agent made (the event names who made it, so who is above whom is
-//! known with nothing read). The
+//! known with nothing read). A copy made to expire, such as a side chat
+//! or the copy that writes the sky's haiku or the composer's guess, is no
+//! agent of a project, as `/status` leaves it out ([`copy`]): the question
+//! open in the history it keeps is its source's, which shows already, and
+//! a card for the copy would put it to the person again. The
 //! rest of an agent's events, its calls ending and its turn's end, are
 //! followed only while it waits or runs a turn begun before the follow
 //! ([`NARROW`]), from that event on, so nothing is missed
 //! between. The daemon has no unfollow: once none of those does any more,
 //! a new connection follows every agent on from the last event, with
 //! nothing read again.
+//!
+//! An agent's problem report ([`crate::problems`]) reaches every window the
+//! same way: the tool host that kept it says so on the socket, once, and
+//! the window that follows tells each window, which reads no file for it.
 //!
 //! The daemon replays each follow on a task of its own, so while one still
 //! replays (every one at the start, and the wide one on a new connection),
@@ -50,15 +58,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast, watch};
 
-use crate::needs::{self, Seen};
+use crate::needs;
 use crate::standing;
 
 /// The kinds of event every agent is followed for: those that can start
 /// a wait on the person, a call lifted out of its turn and its end (a
 /// step of it held for the person waits past the turn), a fork made (it
 /// keeps any question open in its source's history), an agent made (who
-/// made it), and an agent's closing or deletion.
-pub const WIDE: [&str; 9] = [
+/// made it), an agent's closing or deletion, and an answer or close the
+/// ask backfill relates apart from any message (goes with
+/// `asks::RELATED`).
+pub const WIDE: [&str; 10] = [
     "approval_requested",
     "approval_asked",
     "tool_started",
@@ -68,17 +78,20 @@ pub const WIDE: [&str; 9] = [
     "created",
     "closed",
     "deleted",
+    "related",
 ];
 
 /// The kinds of event an agent that waits on the person is followed for as
 /// well, which [`needs::Needs::event`] reads: its calls ending or decided,
 /// which let a held call go or take a question's answer, the person's
-/// words, and its turn's end.
-pub const NARROW: [&str; 5] = [
+/// words, an answer waiting in its line or taken back, and its turn's end.
+pub const NARROW: [&str; 7] = [
     "tool_completed",
     "step_decided",
     "accepted",
     "steered",
+    "queued",
+    "message_ended",
     "turn_finished",
 ];
 
@@ -93,6 +106,8 @@ pub struct Elsewhere {
     /// Every agent's row, while the window asks for them and once the
     /// first are in.
     rows: Arc<std::sync::Mutex<Option<Rows>>>,
+    /// The problems reported since the window last took them.
+    reported: Arc<std::sync::Mutex<Vec<Reported>>>,
     want: watch::Sender<Wish>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -157,6 +172,16 @@ impl Rows {
 enum Line {
     Waiting(Shared),
     Rows(Moved),
+    Reported(Reported),
+}
+
+/// A problem an agent reported, as the tool host that kept it tells the
+/// window that follows, and that window every window: `fresh` when no
+/// report was new before it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Reported {
+    pub agent: String,
+    pub fresh: bool,
 }
 
 /// One line a window asks the one that follows: every agent's row, or no
@@ -177,9 +202,10 @@ pub struct Shared {
     pub agents: Vec<(usize, String, String)>,
     /// Each agent of `agents`, with the agents above it ([`above`]).
     pub above: BTreeMap<String, Vec<String>>,
-    /// Each agent of `agents` with a question open, and the question
-    /// whole, as the window that answers it shows it.
-    pub asks: BTreeMap<String, crate::asks::Ask>,
+    /// Each agent of `agents` with a question open, and every question
+    /// it has open, oldest first, whole, as the window that answers it
+    /// shows it.
+    pub asks: BTreeMap<String, Vec<crate::asks::Ask>>,
     /// The calls held for the person: each agent's, its turn and the call.
     pub calls: BTreeSet<(String, i64, String)>,
 }
@@ -194,7 +220,36 @@ pub struct Waiting {
     pub agents: Vec<(usize, String)>,
 }
 
+/// The agents waiting on the person, each with the questions it has open,
+/// oldest first (none while only a call of its is held for them).
+pub type Questions = HashMap<String, Vec<crate::asks::Ask>>;
+
 impl Shared {
+    /// Every agent waiting on the person, as [`Questions`] says it.
+    pub fn questions(&self) -> Questions {
+        (self.agents.iter())
+            .map(|(_, _, bot)| (bot.clone(), self.asks.get(bot).cloned().unwrap_or_default()))
+            .collect()
+    }
+
+    /// How many questions `bot` has open, as this follow has it.
+    pub fn open(&self, bot: &str) -> usize {
+        self.asks.get(bot).map_or(0, Vec::len)
+    }
+
+    /// The calls held for the person, as the daemon lists them.
+    pub fn held(&self) -> Vec<needs::Held> {
+        (self.calls.iter())
+            .map(|(bot, turn, call)| needs::Held::new(bot, *turn, call))
+            .collect()
+    }
+
+    /// Whether this follow told anything yet: until it has, it knows of
+    /// nothing waiting, which says nothing.
+    pub fn told(&self) -> bool {
+        !self.order.is_empty()
+    }
+
     /// The place of `bot`'s project in **Projects**, if it is listed.
     pub fn place(&self, bot: &str) -> Option<usize> {
         self.order.get(project_in(bot, &self.order)).copied()
@@ -221,7 +276,7 @@ impl Shared {
     ) -> impl Iterator<Item = (&'a str, &'a crate::asks::Ask)> {
         (self.asks.iter())
             .filter(move |(bot, _)| self.is_below(bot, window, follows))
-            .map(|(bot, ask)| (bot.as_str(), ask))
+            .flat_map(|(bot, asks)| asks.iter().map(move |ask| (bot.as_str(), ask)))
     }
 
     /// Whether `bot`, one of `agents`, is below `window`: `window` is
@@ -262,9 +317,11 @@ impl Elsewhere {
         let mut seen = waiting.clone();
         let outside = project.clone();
         let rows = Arc::new(std::sync::Mutex::new(None));
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (want, wanted) = watch::channel(Wish::default());
         let here = Here {
             rows: rows.clone(),
+            reported: reported.clone(),
             wanted,
             woken: woken.clone(),
         };
@@ -300,9 +357,17 @@ impl Elsewhere {
             waiting,
             project,
             rows,
+            reported,
             want,
             task,
         }
+    }
+
+    /// The problems reported since this was last asked, taken.
+    pub fn reported(&self) -> Vec<Reported> {
+        (self.reported.lock())
+            .map(|mut reported| std::mem::take(&mut *reported))
+            .unwrap_or_default()
     }
 
     /// Ask for every agent's row, or no more of them (what was held is let
@@ -337,6 +402,16 @@ impl Elsewhere {
         self.task.is_finished()
     }
 
+    /// A problem reported, as the one that follows tells it, for tests.
+    #[cfg(test)]
+    pub fn hear_reported(&self, agent: &str, fresh: bool) {
+        let agent = agent.to_owned();
+        self.reported
+            .lock()
+            .unwrap()
+            .push(Reported { agent, fresh });
+    }
+
     /// One that tells what `told` sends, for tests.
     #[cfg(test)]
     pub fn told(project: &str) -> (Self, watch::Sender<Shared>) {
@@ -345,6 +420,7 @@ impl Elsewhere {
             waiting,
             project: project.to_owned(),
             rows: Default::default(),
+            reported: Default::default(),
             want: watch::channel(Wish::default()).0,
             task: tokio::spawn(std::future::pending()),
         };
@@ -365,9 +441,9 @@ fn beside(store: &Path) -> (PathBuf, PathBuf) {
         path.push(end);
         PathBuf::from(path)
     };
-    let lock = at(".asks.lock");
-    let told =
-        agent_client::socket::default_socket(&at(".asks")).unwrap_or_else(|_| at(".asks.sock"));
+    let lock = at(".open-asks.lock");
+    let told = agent_client::socket::default_socket(&at(".open-asks"))
+        .unwrap_or_else(|_| at(".open-asks.sock"));
     (lock, told)
 }
 
@@ -381,11 +457,20 @@ struct Wish {
 
 struct Here {
     rows: Arc<std::sync::Mutex<Option<Rows>>>,
+    reported: Arc<std::sync::Mutex<Vec<Reported>>>,
     wanted: watch::Receiver<Wish>,
     woken: Arc<Notify>,
 }
 
 impl Here {
+    /// A problem reported, for the window to take.
+    fn reported(&self, reported: Reported) {
+        if let Ok(mut kept) = self.reported.lock() {
+            kept.push(reported);
+        }
+        self.woken.notify_one();
+    }
+
     /// A change of every agent's row, kept where the window asks for them.
     fn take(&self, moved: &Moved) {
         if !self.wanted.borrow().yes {
@@ -449,6 +534,8 @@ struct Book {
     moved: broadcast::Sender<Arc<Moved>>,
     /// How many windows ask for them.
     asking: watch::Sender<usize>,
+    /// Each problem reported, as a tool host told it, for every window.
+    reported: broadcast::Sender<Arc<Reported>>,
 }
 
 impl Book {
@@ -464,6 +551,7 @@ impl Book {
             }),
             moved: broadcast::channel(64).0,
             asking: watch::channel(0).0,
+            reported: broadcast::channel(64).0,
         }
     }
 
@@ -525,6 +613,8 @@ async fn lead(socket: &Path, store: &Path, told: &Path, tell: &watch::Sender<Sha
     tokio::pin!(rows);
     let mine = rows_here(&book, here);
     tokio::pin!(mine);
+    let reported = reported_here(&book, here);
+    tokio::pin!(reported);
     // What needs the person, written out once each time it changes and
     // that line sent to every window, not written out again for each.
     let mut shared = tell.subscribe();
@@ -541,6 +631,7 @@ async fn lead(socket: &Path, store: &Path, told: &Path, tell: &watch::Sender<Sha
             () = &mut following => return,
             () = &mut rows => return,
             () = &mut mine => return,
+            () = &mut reported => return,
             () = &mut writing => return,
             Ok((stream, _)) = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                 hearing.spawn(tell_on(stream, lines.subscribe(), book.clone()));
@@ -593,8 +684,9 @@ async fn follow_rows(socket: &Path, book: &Book) {
                     let Ok(set) = standing::rows(&client, &names).await else {
                         return;
                     };
+                    let listed: HashSet<&str> = set.iter().map(|row| row.name.as_str()).collect();
                     let gone = (names.into_iter())
-                        .filter(|name| !set.iter().any(|row| row.name == *name))
+                        .filter(|name| !listed.contains(name.as_str()))
                         .collect();
                     book.tell(Moved {
                         set: set.into_iter().map(Arc::new).collect(),
@@ -657,6 +749,46 @@ async fn rows_here(book: &Book, here: &Here) {
     }
 }
 
+/// The problems reported, to the window that follows itself.
+async fn reported_here(book: &Book, here: &Here) {
+    let mut reported = book.reported.subscribe();
+    loop {
+        match reported.recv().await {
+            Ok(said) => here.reported((*said).clone()),
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
+/// A problem `agent` reported, told to every window of `store` through
+/// the one that follows: none, when no window is open. Waits on nothing
+/// long: a window that does not answer at once is let go.
+pub fn report(store: &Path, agent: &str, fresh: bool) {
+    use std::io::{BufRead, Write};
+    let (_, told) = beside(store);
+    let Ok(stream) = std::os::unix::net::UnixStream::connect(&told) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    // What needs the person comes first: once it has, the window reads
+    // what this says before writing to it again.
+    let mut first = String::new();
+    if std::io::BufReader::new(&stream)
+        .read_line(&mut first)
+        .is_err()
+    {
+        return;
+    }
+    let line = Line::Reported(Reported {
+        agent: agent.to_owned(),
+        fresh,
+    });
+    let line = serde_json::to_string(&line).unwrap_or_default();
+    let _ = (&stream).write_all(format!("{line}\n").as_bytes());
+}
+
 /// A line to a window that connected.
 async fn write_line(write: &mut tokio::net::unix::OwnedWriteHalf, line: &Line) -> bool {
     let line = serde_json::to_string(line).unwrap_or_default();
@@ -679,6 +811,7 @@ async fn tell_on(stream: UnixStream, mut shared: watch::Receiver<Arc<str>>, book
     let (read, mut write) = stream.into_split();
     let mut asks = BufReader::new(read).lines();
     let mut rows: Option<(Asking<'_>, broadcast::Receiver<Arc<Moved>>, u64)> = None;
+    let mut reported = book.reported.subscribe();
     let mut told = false;
     loop {
         if !told {
@@ -696,6 +829,11 @@ async fn tell_on(stream: UnixStream, mut shared: watch::Receiver<Arc<str>>, book
             asked = asks.next_line() => {
                 // The window closed.
                 let Ok(Some(asked)) = asked else { return };
+                // A tool host that kept a problem report: for every window.
+                if let Ok(Line::Reported(said)) = serde_json::from_str(&asked) {
+                    let _ = book.reported.send(Arc::new(said));
+                    continue;
+                }
                 let Ok(Asked { rows: yes }) = serde_json::from_str(&asked) else { continue };
                 match (yes, rows.is_some()) {
                     (true, false) => {
@@ -712,6 +850,15 @@ async fn tell_on(stream: UnixStream, mut shared: watch::Receiver<Arc<str>>, book
                     _ => {}
                 }
             }
+            said = reported.recv() => match said {
+                Ok(said) => {
+                    if !write_line(&mut write, &Line::Reported((*said).clone())).await {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
             got = async { rows.as_mut().unwrap().1.recv().await }, if rows.is_some() => {
                 let Some((_, _, at)) = &mut rows else { continue };
                 let line = match got {
@@ -756,6 +903,7 @@ async fn hear(stream: UnixStream, tell: &watch::Sender<Shared>, here: &Here) {
                         });
                     }
                     Ok(Line::Rows(moved)) => here.take(&moved),
+                    Ok(Line::Reported(said)) => here.reported(said),
                     Err(_) => {}
                 }
             }
@@ -789,6 +937,14 @@ pub fn other(bot: &str, named_as_sides: &HashSet<String>) -> bool {
         && (crate::side_source(bot).is_none() || named_as_sides.contains(bot))
 }
 
+/// Whether `event` makes a copy that expires once idle, as a side chat
+/// and the copies that write the sky's haiku and the composer's guess
+/// are made: no agent of a project, as `/status` and the fleet count none.
+fn copy(event: &Value) -> bool {
+    matches!(event["event"].as_str(), Some("created" | "forked"))
+        && !event["data"]["expire_ms"].is_null()
+}
+
 /// The project `bot` is an agent of: the longest start of its name that
 /// names one of `projects`, as a window finds its own, so `shop.web.page`
 /// is `shop.web`'s where both projects are; else up to its first dot.
@@ -820,16 +976,21 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         mut needs,
         mut order,
         named_as_sides,
-        mut seen_of,
+        mut copies,
         running,
         mut closed,
         mut made_by,
     } = seeded;
-    let theirs = |bot: &str| other(bot, &named_as_sides);
+    let theirs =
+        |bot: &str, copies: &HashSet<String>| other(bot, &named_as_sides) && !copies.contains(bot);
     // The agents followed narrowly, and whether each has waited since:
     // those that wait now, and those whose turn runs, to its end.
     let mut narrow: HashMap<String, bool> = HashMap::new();
-    let waiting: Vec<String> = needs.waiting().map(str::to_owned).collect();
+    // Those whose questions are answered in line wait on their line.
+    let waiting: Vec<String> = (needs.waiting())
+        .chain(needs.answered_in_line())
+        .map(str::to_owned)
+        .collect();
     for (bot, waited) in (waiting.into_iter().map(|bot| (bot, true)))
         .chain(running.into_iter().map(|bot| (bot, false)))
     {
@@ -865,7 +1026,11 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             continue;
         };
         let bot = bot.to_owned();
-        let ours = theirs(&bot);
+        // A copy made to expire is no project's from its making on.
+        if copy(&event) {
+            copies.insert(bot.clone());
+        }
+        let ours = theirs(&bot, &copies);
         match event["event"].as_str() {
             // Who made it, as it was made: a name made again is another's.
             Some("created") => {
@@ -878,6 +1043,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             Some("deleted") => {
                 closed.remove(&bot);
                 made_by.gone(&bot);
+                copies.remove(&bot);
             }
             // A wait from an agent closed waits all the same: the daemon
             // holds the call for the person, and their answer runs it, as
@@ -912,15 +1078,13 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             let by = event["data"]["created_by"].as_str().unwrap_or_default();
             made_by.made(&bot, by, &order);
             let stirred = needs.stirred(&bot);
-            if let Some(seen) = needs::scan(&client, &bot, None).await
+            if let Some(seen) = needs::scan(&client, &bot).await
                 && needs.stirred(&bot) == stirred
             {
-                let open = seen.clone().open(closed.contains(&bot), false);
-                forked = open.is_some();
-                if forked {
-                    seen_of.insert(bot.clone(), seen);
-                }
-                needs.asked(&bot, open);
+                // One whose inherited question is answered in line is
+                // followed too: the answer may yet be taken back.
+                forked =
+                    needs.read(&bot, &seen, closed.contains(&bot), false) || needs.answering(&bot);
                 read = forked;
             }
         }
@@ -953,21 +1117,29 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         // files it under Done. A call it holds still waits on the person.
         if ours && event["event"] == "closed" {
             changed |= needs.done(&bot);
-            seen_of.remove(&bot);
         }
-        // A turn that may have asked or answered, read once it ends.
+        // A turn that may have asked or answered, read once it ends, or an
+        // answer or close related apart from one.
         for (due, turn) in needs.due() {
             let stirred = needs.stirred(&due);
-            if let Some(seen) = needs::scan(&client, &due, turn).await
-                && needs.stirred(&due) == stirred
-            {
-                let open = seen.clone().open(closed.contains(&due), false);
-                match open.is_some() {
-                    true => seen_of.insert(due.clone(), seen),
-                    false => seen_of.remove(&due),
-                };
-                needs.asked(&due, open);
-                read = true;
+            let Some(seen) = needs::scan(&client, &due).await else {
+                continue;
+            };
+            // An event since changed its question: read again.
+            if needs.stirred(&due) != stirred {
+                needs.again(&due, turn);
+                continue;
+            }
+            needs.read(&due, &seen, closed.contains(&due), false);
+            read = true;
+            // A question found by reading, as one a backfill put: its line
+            // from here on, to see it answered.
+            if needs.waits(&due) && !narrow.contains_key(&due) {
+                let asked = json!({"bot": due, "after": cursor, "kinds": NARROW});
+                if !lanes.follow(&client, asked).await {
+                    return;
+                }
+                narrow.insert(due.clone(), true);
             }
         }
         if changed || read {
@@ -997,7 +1169,9 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
 /// when its turn ends (the person's words went past its question).
 fn done_with(narrow: &HashMap<String, bool>, needs: &needs::Needs) -> bool {
     !narrow.is_empty()
-        && (narrow.iter()).all(|(bot, waited)| *waited && !needs.waits(bot) && !needs.unsure(bot))
+        && (narrow.iter()).all(|(bot, waited)| {
+            *waited && !needs.waits(bot) && !needs.answering(bot) && !needs.unsure(bot)
+        })
 }
 
 /// A connection of its own following every agent for [`WIDE`], from
@@ -1109,10 +1283,9 @@ struct Seeded {
     order: HashMap<String, usize>,
     /// The tasks listed with a side chat's name that are not side chats.
     named_as_sides: HashSet<String>,
-    /// What the history of each agent with a question open said, kept to
-    /// read again when a lead marks it done.
-    seen_of: HashMap<String, Seen>,
-    /// The agents whose turn ran, read once it ends.
+    /// The copies listed that expire ([`copy`]): no project's agents.
+    copies: HashSet<String>,
+    /// The agents whose turn ran, read again once it ends.
     running: Vec<String>,
     /// The agents closed that hold a call for the person, or whose turn
     /// runs: done once it ends, so a question of theirs is set aside.
@@ -1123,7 +1296,7 @@ struct Seeded {
 
 /// The calls held for the person, and each idle agent's question as of
 /// its last turn, as `/status` reads it: what a window kept, else read
-/// now. The listing of every agent goes once this is read.
+/// now; a running agent's as its history holds it now. The listing of every agent goes once this is read.
 async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut needs = needs::Needs::default();
     let held = needs::listing(client, None).await.ok()?;
@@ -1136,7 +1309,11 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         })
         .map(|bot| bot.name.clone())
         .collect();
-    let theirs = |bot: &str| other(bot, &named_as_sides);
+    let copies: HashSet<String> = (listed.iter())
+        .filter(|bot| bot.expire_ms.is_some())
+        .map(|bot| bot.name.clone())
+        .collect();
+    let theirs = |bot: &str| other(bot, &named_as_sides) && !copies.contains(bot);
     // A call held for the person waits on them whether its agent is
     // closed or not: the daemon holds it, and their answer runs it, as the
     // agent's own window and the sky show it. The listing is in the order
@@ -1152,57 +1329,28 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     // Those closed while their turn runs, which can still ask.
     closed.extend(closed_running(client).await?);
     needs.held(held, theirs);
-    let mut seen_of: HashMap<String, Seen> = HashMap::new();
+    // Every agent's questions at once, from what the relations on its
+    // calls say, however far back each was asked.
+    let wanted = |bot: &standing::Agent| theirs(&bot.name) && bot.head.is_some() && !bot.closed;
+    let read = |name: &str| {
+        (listed.binary_search_by(|row| row.name.as_str().cmp(name)))
+            .is_ok_and(|at| wanted(&listed[at]))
+    };
+    let mut reads = match listed.iter().any(wanted) {
+        true => needs::scan_all(client, "*.*", read).await?,
+        false => HashMap::new(),
+    };
     let mut running = Vec::new();
-    let identity = client.identity().map(str::to_owned);
-    let kept = crate::kept_seen(store, identity.as_deref());
-    let mut read: HashMap<String, (i64, Seen)> = HashMap::new();
-    for bot in &listed {
-        if !theirs(&bot.name) || bot.head.is_none() || bot.closed {
-            continue;
+    for bot in listed.iter().filter(|bot| wanted(bot)) {
+        let runs = bot.running_turn.is_some();
+        if let Some(read) = reads.remove(&bot.name).flatten() {
+            needs.seen(&bot.name, read, false, runs);
         }
-        // Its turn runs: what it asked, read once the turn ends.
-        if bot.running_turn.is_some() {
+        // Its turn runs: read again once the turn ends.
+        if runs {
             needs.read_at_end(&bot.name);
             running.push(bot.name.clone());
-            continue;
         }
-        // A fork that has run no turn of its own yet keeps its source's
-        // history, and any question open in it: read it whole.
-        let Some(turn) = bot.last.as_ref().map(|last| last.turn) else {
-            let Some(seen) = needs::scan(client, &bot.name, None).await else {
-                continue;
-            };
-            let open = seen.clone().open(false, false);
-            if open.is_some() {
-                seen_of.insert(bot.name.clone(), seen);
-            }
-            needs.asked(&bot.name, open);
-            continue;
-        };
-        let was = kept.get(&bot.name);
-        let seen = match was.filter(|(at, _)| *at == turn) {
-            Some((_, seen)) => seen.clone(),
-            None => {
-                let seen = match was {
-                    Some((_, was)) => needs::scan_since(client, &bot.name, Some(turn), was).await,
-                    None => needs::scan(client, &bot.name, Some(turn)).await,
-                };
-                let Some(seen) = seen else {
-                    continue;
-                };
-                read.insert(bot.name.clone(), (turn, seen.clone()));
-                seen
-            }
-        };
-        let open = seen.clone().open(false, false);
-        if open.is_some() {
-            seen_of.insert(bot.name.clone(), seen);
-        }
-        needs.asked(&bot.name, open);
-    }
-    if !read.is_empty() {
-        crate::keep_seen(store, ".elsewhere", identity.as_deref(), &read);
     }
     let mut made_by = Makers::default();
     for bot in &listed {
@@ -1226,7 +1374,7 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         needs,
         order,
         named_as_sides,
-        seen_of,
+        copies,
         running,
         closed,
         made_by,
@@ -1265,7 +1413,10 @@ fn waits_from(event: &Value) -> bool {
         Some("approval_requested") => {
             (event["data"]["calls"].as_array().into_iter().flatten()).any(needs::person_call)
         }
-        Some("tool_started") => event["data"]["name"] == crate::asks::TOOL,
+        Some("tool_started") => {
+            event["data"]["name"] == crate::asks::TOOL
+                && !crate::asks::lists_started(&event["data"])
+        }
         _ => false,
     }
 }
@@ -1323,9 +1474,10 @@ fn tell_waiting(
     let above = (agents.iter())
         .map(|(_, _, bot)| (bot.clone(), above(bot, made_by, order)))
         .collect();
-    let asks = (needs.asks())
-        .map(|(bot, ask)| (bot.to_owned(), ask.clone()))
-        .collect();
+    let mut asks: BTreeMap<String, Vec<crate::asks::Ask>> = BTreeMap::new();
+    for (bot, ask) in needs.asks() {
+        asks.entry(bot.to_owned()).or_default().push(ask.clone());
+    }
     let calls = (needs.calls())
         .map(|(bot, turn, call)| (bot.to_owned(), turn, call.to_owned()))
         .collect();
@@ -1576,6 +1728,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
+            node: None,
         };
         let chain = |bots: &[&str]| bots.iter().map(|bot| (*bot).to_owned()).collect();
         let shared = Shared {
@@ -1591,11 +1744,14 @@ mod tests {
             ]
             .into(),
             asks: [
-                ("shop.fix.tests".to_owned(), ask("Which suite?")),
-                ("shop.fix".to_owned(), ask("Which fix?")),
-                ("calc.add".to_owned(), ask("Round?")),
-                ("calc.lead".to_owned(), ask("Which release?")),
-                ("top.lead".to_owned(), ask("Own?")),
+                ("shop.fix.tests".to_owned(), vec![ask("Which suite?")]),
+                ("shop.fix".to_owned(), vec![ask("Which fix?")]),
+                ("calc.add".to_owned(), vec![ask("Round?")]),
+                (
+                    "calc.lead".to_owned(),
+                    vec![ask("Which release?"), ask("Tag it?")],
+                ),
+                ("top.lead".to_owned(), vec![ask("Own?")]),
             ]
             .into(),
             ..Default::default()
@@ -1609,14 +1765,33 @@ mod tests {
         assert_eq!(below("shop.lead", &[]), ["shop.fix", "shop.fix.tests"]);
         assert_eq!(below("shop.fix", &[]), ["shop.fix.tests"]);
         assert!(below("shop.fix.tests", &[]).is_empty());
-        // A lead followed: its own question too, and its tasks'.
+        // A lead followed: its own questions too, every one, and its
+        // tasks'.
+        let calc = ["calc.lead".to_owned()];
+        let questions: Vec<&str> = (shared.below("top.lead", &calc))
+            .map(|(_, ask)| ask.question.as_str())
+            .collect();
         assert_eq!(
-            below("top.lead", &["calc.lead".to_owned()]),
-            ["calc.add", "calc.lead", "shop.fix", "shop.fix.tests"]
+            questions,
+            [
+                "Round?",
+                "Which release?",
+                "Tag it?",
+                "Which fix?",
+                "Which suite?"
+            ]
         );
         assert_eq!(below("calc.lead", &[]), ["calc.add"]);
         assert!(shared.is_below("calc.add", "top.lead", &["calc.lead".to_owned()]));
         assert!(!shared.is_below("top.lead", "top.lead", &[]));
+        // The follow tells every question an agent has open, oldest first.
+        let mut needs = needs::Needs::default();
+        needs.asked("calc.lead", vec![ask("Which release?"), ask("Tag it?")]);
+        let (tell, told) = watch::channel(Shared::default());
+        tell_waiting(&needs, &HashMap::new(), &Makers::default(), &tell);
+        let told = told.borrow();
+        assert_eq!(told.asks.len(), 1);
+        assert_eq!(told.asks["calc.lead"], shared.asks["calc.lead"]);
     }
 
     /// The socket the others hear on fits a Unix socket's address, however
@@ -1625,13 +1800,22 @@ mod tests {
     fn the_shared_socket_fits_beside_a_long_store() {
         let short = std::env::temp_dir().join("s/state.sqlite");
         let (lock, told) = beside(&short);
-        assert!(lock.to_string_lossy().ends_with("state.sqlite.asks.lock"));
-        assert!(told.to_string_lossy().ends_with("state.sqlite.asks.sock"));
+        assert!(
+            lock.to_string_lossy()
+                .ends_with("state.sqlite.open-asks.lock")
+        );
+        assert!(
+            told.to_string_lossy()
+                .ends_with("state.sqlite.open-asks.sock")
+        );
         let long = std::env::temp_dir()
             .join("a".repeat(120))
             .join("state.sqlite");
         let (lock, told) = beside(&long);
-        assert!(lock.to_string_lossy().ends_with("state.sqlite.asks.lock"));
+        assert!(
+            lock.to_string_lossy()
+                .ends_with("state.sqlite.open-asks.lock")
+        );
         assert!(
             std::os::unix::net::SocketAddr::from_pathname(&told).is_ok(),
             "{told:?}"
@@ -2324,6 +2508,339 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A copy made to expire, as the sky's haiku and the composer's guess
+    /// are written by, keeps its source's history and the question open in
+    /// it, but is no agent of a project: the question shows once, as its
+    /// source's, never again as the copy's, whether the copy was there
+    /// when the follow began or made after. A fork an agent made to keep
+    /// is an agent like any other, and its question shows.
+    #[tokio::test]
+    async fn a_copy_made_to_expire_puts_no_question_of_its_sources_again() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("elsewhere-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (go, gone) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let gone = Arc::new(tokio::sync::Mutex::new(gone));
+        // Every agent's history: the task's open question, which a copy or
+        // a fork keeps.
+        let ask = json!({"type": "function_call", "name": crate::asks::TOOL, "call_id": "q1",
+            "arguments": json!({"question": "Ship 2.4.0 today?", "why": "The build is green.",
+                "options": [{"label": "Now", "explanation": "Out within the hour."},
+                    {"label": "Later", "explanation": "It waits until Monday."}],
+                "recommended": 1, "one_way": true}).to_string()});
+        let taken = json!({"type": "function_call_output", "call_id": "q1",
+            "output": json!({"id": "ask:7/q1", "if_unanswered": "wait"}).to_string()});
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let gone = gone.clone();
+                let (ask, taken) = (ask.clone(), taken.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                    let ready = format!("{ready}\n");
+                    write.write_all(ready.as_bytes()).await.unwrap();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut gone = gone.lock().await;
+                    loop {
+                        tokio::select! {
+                            line = lines.next_line() => {
+                                let Ok(Some(line)) = line else { return };
+                                let request: Value = serde_json::from_str(&line).unwrap();
+                                let reply = |request: &Value| match request["op"].as_str() {
+                                    Some("bots") if request["active"] == true => {
+                                        json!({"bots": []})
+                                    }
+                                    // The task, and a copy of it the sky's
+                                    // haiku is being written by.
+                                    Some("bots") => json!({"bots": [
+                                        {"name": "site.fix", "bot_id": 3, "head": 2,
+                                            "created_by": "site.lead"},
+                                        {"name": "site.fix.haiku-0abc12", "bot_id": 4,
+                                            "head": 2, "expire_ms": 120_000},
+                                        {"name": "site.lead", "bot_id": 2}], "cursor": 1}),
+                                    Some("approvals") => json!({"approvals": []}),
+                                    // Its question, which every copy and
+                                    // fork holds.
+                                    Some("relations") => {
+                                        let holders = match request["bot"].as_str() {
+                                            Some("*.*") => vec!["site.fix", "site.fix.haiku-0abc12"],
+                                            bot => Vec::from_iter(bot),
+                                        };
+                                        let related: Vec<Value> = (holders.iter().enumerate())
+                                            .map(|(id, bot)| json!({"id": id + 1, "bot": bot,
+                                                "kind": "opened", "node": 1, "call_id": "q1",
+                                                "at": 1, "by": {"from": {"bot": "site.fix", "turn": 7}}}))
+                                            .collect();
+                                        json!({"relations": related, "next_before": null})
+                                    }
+                                    Some("history_nodes") if request["bot"] != "site.lead" => {
+                                        json!({"nodes": [{"node": 2, "turn": 7},
+                                            {"node": 1, "turn": 7}]})
+                                    }
+                                    Some("history_items") => json!({"items": [
+                                        {"node": 2, "item": taken},
+                                        {"node": 1, "item": ask}]}),
+                                    _ => json!({}),
+                                };
+                                let result = crate::needs::flags_of_relations(&request, &reply);
+                                let out = json!({"id": request["id"], "result": result});
+                                write.write_all(format!("{out}\n").as_bytes()).await.unwrap();
+                                if request["op"] == "follow" {
+                                    let live = json!({"event": "follow_live",
+                                        "bot": request["bot"], "cursor": 0});
+                                    write.write_all(format!("{live}\n").as_bytes()).await.unwrap();
+                                }
+                            }
+                            Some(mut event) = gone.recv() => {
+                                if (event["event"].as_str()).is_some_and(|kind| WIDE.contains(&kind)) {
+                                    event["following"] = json!("*.*");
+                                }
+                                write.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let store = dir.join("state.sqlite");
+        let open = Elsewhere::start(socket, store, "home".into(), Arc::new(Notify::new()));
+        let mut waiting = open.waiting.clone();
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, waiting.wait_for(|shared| !shared.asks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        // The copy there from the start puts none.
+        let asking = |shared: &Shared| shared.asks.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(asking(&waiting.borrow()), ["site.fix"]);
+        // A copy made after, for the composer's guess, puts none either;
+        // the task's own fork, made to keep, does.
+        let forked = |cursor: i64, bot: &str, data: Value| json!({"cursor": cursor, "bot": bot, "event": "forked", "data": data});
+        go.send(forked(
+            5,
+            "site.fix.suggest-1f",
+            json!({"source": "site.fix", "expire_ms": 120_000}),
+        ))
+        .unwrap();
+        go.send(forked(
+            6,
+            "site.fix.try",
+            json!({"source": "site.fix", "created_by": "site.fix"}),
+        ))
+        .unwrap();
+        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.asks.len() > 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asking(&waiting.borrow()), ["site.fix", "site.fix.try"]);
+        drop(open);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A question an idle agent's relations hold open, whose answer waits
+    /// in its line ready for a turn, is told answered from the start: its
+    /// line is read with it.
+    #[tokio::test]
+    async fn a_question_whose_answer_waits_in_line_is_not_told_from_the_start() {
+        for waits in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("elsewhere-line-{waits}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = dir.join("state.sqlite");
+            std::fs::write(&store, b"").unwrap();
+            let asked = json!({"type": "function_call", "name": crate::asks::TOOL,
+                "call_id": "q1", "arguments": json!({"question": "Ship it?"}).to_string()});
+            let client = crate::tests::daemon_answering(move |request| {
+                match request["op"].as_str().unwrap_or_default() {
+                    "bots" => json!({"bots": [
+                        {"name": "site.fix", "bot_id": 3, "head": 9, "created_by": "site.lead",
+                            "last": {"turn": 7, "status": "completed"}},
+                        {"name": "site.lead", "bot_id": 2}], "next_after": null}),
+                    "approvals" => json!({"approvals": []}),
+                    "relations" => json!({"relations": [{"id": 1, "bot": "site.fix",
+                        "kind": "opened", "node": 8, "call_id": "q1", "at": 8,
+                        "by": {"from": {"bot": "site.fix", "turn": 7}}}], "next_before": null}),
+                    "history_items" => json!({"items": [{"node": 8, "item": asked}]}),
+                    "history_nodes" => json!({"nodes": [], "next_from": null}),
+                    "messages" if waits => json!({"messages": [{"message": 30,
+                        "bot": "site.fix", "status": "ready", "relates_to": {"kind": "answer",
+                        "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
+                        "next_after": null}),
+                    "messages" => json!({"messages": [], "next_after": null}),
+                    _ => json!({}),
+                }
+            })
+            .await;
+            let seeded = seed(&client, &store).await.unwrap();
+            assert_eq!(seeded.needs.waits("site.fix"), !waits);
+            assert_eq!(seeded.needs.answering("site.fix"), waits);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A follow that starts while an agent's turn runs tells the question
+    /// it has open at once, as a window taking over from one that closed,
+    /// or opened again, had it: none goes away until that turn ends, to
+    /// come back as new. The read is never kept, and the turn's end reads
+    /// it again.
+    #[tokio::test]
+    async fn a_question_open_while_its_agent_runs_is_told_from_the_start() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("elsewhere-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (go, gone) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let gone = Arc::new(tokio::sync::Mutex::new(gone));
+        // The task's question, asked in the turn that still runs; the
+        // person's pick, steered into it, once `answered`.
+        let ask = json!({"type": "function_call", "name": crate::asks::TOOL, "call_id": "q1",
+            "arguments": json!({"question": "Ship 2.4.0 today?", "why": "The build is green.",
+                "options": [{"label": "Now", "explanation": "Out within the hour."},
+                    {"label": "Later", "explanation": "It waits until Monday."}],
+                "recommended": 1, "one_way": true}).to_string()});
+        let taken = json!({"type": "function_call_output", "call_id": "q1",
+            "output": json!({"id": "ask:8/q1", "if_unanswered": "wait"}).to_string()});
+        let pick = json!({"role": "user", "content": [{"type": "input_text",
+            "text": "You asked (ask:8/q1): Ship 2.4.0 today?\n\nNow"}]});
+        let answered = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (answered_there, reads_there) = (answered.clone(), reads.clone());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let gone = gone.clone();
+                let (ask, taken, pick) = (ask.clone(), taken.clone(), pick.clone());
+                let (answered, reads) = (answered_there.clone(), reads_there.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                    let ready = format!("{ready}\n");
+                    write.write_all(ready.as_bytes()).await.unwrap();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut gone = gone.lock().await;
+                    loop {
+                        tokio::select! {
+                            line = lines.next_line() => {
+                                let Ok(Some(line)) = line else { return };
+                                let request: Value = serde_json::from_str(&line).unwrap();
+                                let picked = answered.load(Ordering::SeqCst);
+                                let reply = |request: &Value| match request["op"].as_str() {
+                                    Some("bots") if request["active"] == true => {
+                                        json!({"bots": []})
+                                    }
+                                    // The task runs turn 8; its last ended
+                                    // turn is 7.
+                                    Some("bots") => json!({"bots": [
+                                        {"name": "site.fix", "bot_id": 3, "head": 2,
+                                            "created_by": "site.lead", "running_turn": 8,
+                                            "last": {"turn": 7, "status": "completed"}},
+                                        {"name": "site.lead", "bot_id": 2}], "cursor": 1}),
+                                    Some("approvals") => json!({"approvals": []}),
+                                    // The ask's, and once picked, the
+                                    // pick's.
+                                    Some("relations") => {
+                                        reads.fetch_add(1, Ordering::SeqCst);
+                                        let mut related = vec![json!({"id": 1, "bot": "site.fix",
+                                            "kind": "opened", "node": 1, "call_id": "q1", "at": 1,
+                                            "by": {"from": {"bot": "site.fix", "turn": 8}}})];
+                                        if picked {
+                                            let mut answer =
+                                                crate::asks::answer_relation("q1", 3, "Now");
+                                            answer["id"] = json!(2);
+                                            answer["bot"] = json!("site.fix");
+                                            related.insert(0, answer);
+                                        }
+                                        json!({"relations": related, "next_before": null})
+                                    }
+                                    Some("history_nodes") if request["bot"] == "site.fix" => {
+                                        match picked {
+                                            true => json!({"nodes": [{"node": 3, "turn": 8},
+                                                {"node": 2, "turn": 8}, {"node": 1, "turn": 8}]}),
+                                            false => json!({"nodes": [{"node": 2, "turn": 8},
+                                                {"node": 1, "turn": 8}]}),
+                                        }
+                                    }
+                                    Some("history_items") => {
+                                        let mut items = vec![json!({"node": 2, "item": taken}),
+                                            json!({"node": 1, "item": ask})];
+                                        if picked {
+                                            items.insert(0, json!({"node": 3, "item": pick}));
+                                            // The pick's relation, on the ask.
+                                            items[2]["relations"] = json!([
+                                                crate::asks::answer_relation("q1", 3, "Now")]);
+                                        }
+                                        let asked: Vec<i64> = (request["nodes"].as_array())
+                                            .into_iter().flatten()
+                                            .filter_map(Value::as_i64).collect();
+                                        items.retain(|item| {
+                                            asked.contains(&item["node"].as_i64().unwrap())
+                                        });
+                                        json!({"items": items})
+                                    }
+                                    _ => json!({}),
+                                };
+                                let result = crate::needs::flags_of_relations(&request, &reply);
+                                let out = json!({"id": request["id"], "result": result});
+                                write.write_all(format!("{out}\n").as_bytes()).await.unwrap();
+                                if request["op"] == "follow" {
+                                    let live = json!({"event": "follow_live",
+                                        "bot": request["bot"], "cursor": 0});
+                                    write.write_all(format!("{live}\n").as_bytes()).await.unwrap();
+                                }
+                            }
+                            Some(event) = gone.recv() => {
+                                write.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let store = dir.join("state.sqlite");
+        let open = Elsewhere::start(
+            socket,
+            store.clone(),
+            "home".into(),
+            Arc::new(Notify::new()),
+        );
+        let mut waiting = open.waiting.clone();
+        let wait = std::time::Duration::from_secs(5);
+        // Told while the turn still runs.
+        tokio::time::timeout(wait, waiting.wait_for(|shared| !shared.asks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        let told = waiting
+            .borrow()
+            .asks
+            .get("site.fix")
+            .map(|asks| asks[0].id.clone());
+        assert_eq!(told.as_deref(), Some("ask:8/q1"));
+        // The pick steered into the turn; its end reads it again.
+        answered.store(true, Ordering::SeqCst);
+        let before = reads.load(Ordering::SeqCst);
+        go.send(
+            json!({"cursor": 5, "bot": "site.fix", "following": "site.fix", "turn": 8,
+            "event": "turn_finished", "data": {"status": "completed"}}),
+        )
+        .unwrap();
+        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.asks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reads.load(Ordering::SeqCst) > before);
+        drop(open);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Events from follows that replay at once come out in the order of
     /// their cursors, none before every follow still replaying passed it;
     /// a follow's `follow_live` lets the rest go.
@@ -2376,7 +2893,7 @@ mod tests {
         assert!(needs.waits("site.fix"));
         assert!(!done_with(&narrow, &needs));
         assert_eq!(needs.due().len(), 1);
-        needs.asked("site.fix", None);
+        needs.asked("site.fix", Vec::new());
         assert!(done_with(&narrow, &needs));
     }
 
@@ -2421,5 +2938,81 @@ mod tests {
             went.push(at.clone());
         }
         assert_eq!(went, ["b.lead", "b.ask", "c.fix", "a.lead"]);
+    }
+
+    /// A problem a tool host kept reaches every window of the store once,
+    /// the one that follows included, through that one's socket: no window
+    /// reads the reports' file for it, and with no window open nothing
+    /// waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_problem_reported_reaches_every_window_once_through_the_one_that_follows() {
+        let dir = std::env::temp_dir().join(crate::unique("reported"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        // No window open: told to none, at once.
+        report(&store, "shop.fix", true);
+        let (_, told) = beside(&store);
+        let listener = UnixListener::bind(&told).unwrap();
+        let book = Arc::new(Book::new());
+        let (lines, _) = watch::channel(waiting_line(&Shared::default()));
+        // Each window's wish kept, as a window keeps it while it is open.
+        let (wish, wanted) = watch::channel(Wish::default());
+        let here = || Here {
+            rows: Default::default(),
+            reported: Default::default(),
+            wanted: wanted.clone(),
+            woken: Arc::new(Notify::new()),
+        };
+        let windows = [here(), here(), here()];
+        let kept: Vec<_> = windows.iter().map(|w| w.reported.clone()).collect();
+        let [lead, one, two] = windows;
+        tokio::spawn({
+            let book = book.clone();
+            async move { reported_here(&book, &lead).await }
+        });
+        tokio::spawn({
+            let (book, lines) = (book.clone(), lines.clone());
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    tokio::spawn(tell_on(stream, lines.subscribe(), book.clone()));
+                }
+            }
+        });
+        for window in [one, two] {
+            let stream = UnixStream::connect(&told).await.unwrap();
+            tokio::spawn(async move {
+                let tell = watch::channel(Shared::default()).0;
+                hear(stream, &tell, &window).await
+            });
+        }
+        // The window that follows and both that hear it listen.
+        let at = std::time::Instant::now();
+        while book.reported.receiver_count() < 3 {
+            assert!(at.elapsed().as_secs() < 5, "windows connected");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let at_store = store.clone();
+        tokio::task::spawn_blocking(move || report(&at_store, "shop.fix", true))
+            .await
+            .unwrap();
+        let said = Reported {
+            agent: "shop.fix".into(),
+            fresh: true,
+        };
+        let at = std::time::Instant::now();
+        loop {
+            let got: Vec<Vec<Reported>> = (kept.iter())
+                .map(|kept| kept.lock().unwrap().clone())
+                .collect();
+            if got.iter().all(|got| !got.is_empty()) {
+                assert_eq!(got, vec![vec![said.clone()]; 3]);
+                break;
+            }
+            assert!(at.elapsed().as_secs() < 5, "told: {got:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(wish);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -470,8 +470,8 @@ mod tests {
         // A command started on another thread, held between its fork and
         // its exec, where it has a copy of every descriptor: it says so,
         // and waits to be let on.
-        let (mut forked, forked_in) = std::io::pipe().unwrap();
-        let (go_out, mut go) = std::io::pipe().unwrap();
+        let (mut forked, forked_in) = agent_client::process::pipe().unwrap();
+        let (go_out, mut go) = agent_client::process::pipe().unwrap();
         let (told, waits) = (forked_in.as_raw_fd(), go_out.as_raw_fd());
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "exit 0"]);
@@ -484,7 +484,7 @@ mod tests {
                 Ok(())
             });
         }
-        let started = std::thread::spawn(move || command.status());
+        let started = std::thread::spawn(move || agent_client::process::status(&mut command));
         forked.read_exact(&mut [0]).unwrap();
         drop(journal);
         let taken = matches!(Journal::claim(&at), Claim::Taken(_));

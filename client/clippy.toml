@@ -1,0 +1,11 @@
+# Every program starts through agent_client::process, one start at a time:
+# on macOS a pipe made as another program starts can be kept by it.
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "use agent_client::process::spawn" },
+    { path = "std::process::Command::output", reason = "use agent_client::process::output" },
+    { path = "std::process::Command::status", reason = "use agent_client::process::status" },
+    { path = "tokio::process::Command::spawn", reason = "use agent_client::process::spawn_tokio" },
+    { path = "tokio::process::Command::output", reason = "use agent_client::process::output_tokio" },
+    { path = "tokio::process::Command::status", reason = "use agent_client::process::status_tokio" },
+    { path = "std::io::pipe", reason = "use agent_client::process::pipe" },
+]

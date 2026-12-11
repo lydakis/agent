@@ -17,16 +17,69 @@ use unicode_width::UnicodeWidthStr;
 /// last.
 type Part = (usize, usize, usize);
 
+/// How a drawn row goes on from the row above it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Goes {
+    /// The columns of the row's lead (an indent, a card's or a quote's
+    /// bar) when the line above was wrapped onto it.
+    pub lead: Option<usize>,
+    /// A word cut at the end of the row above goes on in it.
+    pub cut: bool,
+    /// The table cells a word cut in the row above goes on in, each its
+    /// first column and how wide its column is.
+    pub cells: Vec<(usize, usize)>,
+}
+
+impl Goes {
+    /// How `line` goes on from the line above it, as wrapping marked it.
+    pub fn of(line: &Line) -> Self {
+        Goes {
+            lead: crate::transcript::lead(line),
+            cut: line.alignment == Some(crate::transcript::CUT),
+            cells: cell_cuts(line),
+        }
+    }
+}
+
+/// The mark a table's row carries where a word cut at the end of its cell
+/// in the row above goes on, `width` columns wide: an empty span, which
+/// draws nothing, hidden and blinking fast, never drawn either, its width
+/// its underline's color. None for a column wider than that says.
+pub fn cell_cut(width: usize) -> Option<Span<'static>> {
+    let style = ratatui::style::Style::new()
+        .underline_color(Color::Indexed(u8::try_from(width).ok()?))
+        .add_modifier(Modifier::HIDDEN | Modifier::RAPID_BLINK);
+    Some(Span::styled("", style))
+}
+
+/// The cells of `line` that [`cell_cut`] marks: each one's first column
+/// and its width.
+fn cell_cuts(line: &Line) -> Vec<(usize, usize)> {
+    let mut cuts = Vec::new();
+    let mut column = 0;
+    for span in &line.spans {
+        let marks = Modifier::HIDDEN | Modifier::RAPID_BLINK;
+        if span.content.is_empty()
+            && span.style.add_modifier.contains(marks)
+            && let Some(Color::Indexed(width)) = span.style.underline_color
+        {
+            cuts.push((column, width as usize));
+        }
+        column += span.content.width();
+    }
+    cuts
+}
+
 /// The cells of `buf` that show a link, each part's first cell opening its
 /// hyperlink and its last closing it, by column and row. An address or
-/// path that runs to a row's end goes on past the indent of each row `cut`
-/// marks as going on with it, and every part opens the whole address. One
-/// with a character an address does not hold as such, like `é`, is left
-/// unlinked rather than linked short. `file` is where a word that may be a
-/// path opens, if it is one.
+/// path that runs to a row's end goes on past the lead and the indent of
+/// each row `goes` says a word was cut onto, and every part opens the
+/// whole address. One with a character an address does not hold as such,
+/// like `é`, is left unlinked rather than linked short. `file` is where a
+/// word that may be a path opens, if it is one.
 pub fn cells(
     buf: &Buffer,
-    cut: &[bool],
+    goes: &[Goes],
     file: impl Fn(&str) -> Option<String>,
 ) -> Vec<(u16, u16, Cell)> {
     let area = buf.area;
@@ -38,32 +91,70 @@ pub fn cells(
                 .collect()
         })
         .collect();
+    // Where each row's text starts: past its lead, when it has one.
+    let lead = |y: usize| {
+        let lead = goes.get(y).and_then(|goes| goes.lead).unwrap_or(0);
+        lead.min(rows[y].len())
+    };
+    // Where in row `y` a word cut at `(from, to)` of the row above goes
+    // on: past the lead of a row it was cut onto, or in a table's cell it
+    // fills.
+    let goes_on = |y: usize, from: usize, to: usize| -> Option<usize> {
+        let goes = goes.get(y)?;
+        let row = &rows[y - 1];
+        if goes.cut && row[to..].iter().all(|s| *s == " ") {
+            let lead = lead(y);
+            return Some(lead + rows[y][lead..].iter().take_while(|s| **s == " ").count());
+        }
+        (goes.cells.iter())
+            .find(|(column, width)| {
+                let end = (column + width).min(row.len());
+                *column <= from && to <= end && row[to..end].iter().all(|s| *s == " ")
+            })
+            .map(|(column, width)| {
+                let end = (column + width).min(rows[y].len());
+                column
+                    + rows[y][*column..end]
+                        .iter()
+                        .take_while(|s| **s == " ")
+                        .count()
+            })
+    };
     let mut links: Vec<(Vec<Part>, String)> = Vec::new();
-    // Where each row's search starts: past the part of an address above.
-    let mut from_x = vec![0; rows.len()];
+    // The columns of each row read already as the rest of a word above:
+    // the row's search passes over them, and over them alone, as a
+    // table's row has words of other cells either side.
+    let mut taken: Vec<Vec<(usize, usize)>> = vec![Vec::new(); rows.len()];
     for y in 0..rows.len() {
         let row = &rows[y];
-        let mut x = from_x[y];
+        let mut x = 0;
         while let Some(start) = (x..row.len()).find(|&at| run(row, at) > at) {
+            if let Some(&(_, to)) = taken[y]
+                .iter()
+                .find(|(from, to)| (*from..*to).contains(&start))
+            {
+                x = to;
+                continue;
+            }
             let end = run(row, start);
             x = end;
             let mut parts = vec![(y, start, end)];
             let mut word: String = row[start..end].concat();
-            // Cut at a row's end: the rest goes on after the next's indent.
-            let (mut last_row, mut last_end) = (y, end);
-            while rows[last_row][last_end..].iter().all(|s| *s == " ")
-                && cut.get(last_row + 1) == Some(&true)
+            // Cut at a row's end, or a cell's: the rest goes on after the
+            // next row's lead and indent, or in the cell under it.
+            let (mut last_row, mut last_start, mut last_end) = (y, start, end);
+            while last_row + 1 < rows.len()
+                && let Some(from) = goes_on(last_row + 1, last_start, last_end)
             {
                 let next = &rows[last_row + 1];
-                let from = next.iter().take_while(|s| **s == " ").count();
                 let to = run(next, from);
                 if to == from {
                     break;
                 }
                 word.push_str(&next[from..to].concat());
                 parts.push((last_row + 1, from, to));
-                (last_row, last_end) = (last_row + 1, to);
-                from_x[last_row] = to;
+                (last_row, last_start, last_end) = (last_row + 1, from, to);
+                taken[last_row].push((from, to));
             }
             if !ends(&rows[last_row], last_end) {
                 continue;
@@ -114,7 +205,7 @@ pub fn cells(
         if start == 0 || rows[y][start - 1] != "(" || rows[last_y].get(last_end) != Some(&")") {
             continue;
         }
-        parts.splice(0..0, label(&rows, start - 1, y, &underlined));
+        parts.splice(0..0, label(&rows, &lead, start - 1, y, &underlined));
     }
     let mut out = Vec::new();
     for (parts, target) in links {
@@ -139,14 +230,18 @@ pub fn cells(
 /// The underlined text that ends just before the `(` at `open` of row `y`,
 /// a space apart, or at the end of the row above when the bracket starts
 /// its row: each row of it, the first first. A text wrapped over rows goes
-/// on at the end of the row above where it starts a row.
+/// on at the end of the row above where it starts a row, past its `lead`.
 fn label(
     rows: &[Vec<&str>],
+    lead: &dyn Fn(usize) -> usize,
     open: usize,
     y: usize,
     underlined: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<Part> {
-    let starts_row = |y: usize, x: usize| rows[y][..x].iter().all(|s| *s == " ");
+    let starts_row = |y: usize, x: usize| {
+        let lead = lead(y).min(x);
+        rows[y][lead..x].iter().all(|s| *s == " ")
+    };
     let last_drawn = |y: usize| rows[y].iter().rposition(|s| *s != " ");
     let mut end = if open >= 2 && rows[y][open - 1] == " " && underlined(open - 2, y) {
         Some((y, open - 1))
@@ -270,10 +365,11 @@ pub fn name_agents(
     let mut lengths: Vec<usize> = set.iter().map(|name| name.len()).collect();
     lengths.sort_unstable_by(|a, b| b.cmp(a));
     lengths.dedup();
-    let mut before = String::new();
+    // What was said before, on this row and those before it: a card of
+    // thousands of rows adds to it, not copies it again for each row.
+    let mut said = String::new();
     let mut out = Vec::new();
     for row in rows {
-        let mut said = before.clone();
         let mut spans = Vec::new();
         let (style, alignment) = (row.style, row.alignment);
         for span in row.spans {
@@ -319,7 +415,8 @@ pub fn name_agents(
             said.push_str(&text);
         }
         // A row's last words may lead to a name the next row starts with.
-        before = format!("{} ", said.trim_end());
+        said.truncate(said.trim_end().len());
+        said.push(' ');
         let mut line = Line::from(spans).style(style);
         line.alignment = alignment;
         out.push(line);
@@ -331,6 +428,10 @@ pub fn name_agents(
 /// on `rows`.
 pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
     let mut links = Agents::new();
+    // Each name's bot, the first listed of a name taking it.
+    let bots: std::collections::HashMap<&str, &str> = (names.iter().rev())
+        .map(|(name, bot)| (name.as_str(), bot.as_str()))
+        .collect();
     for (y, row) in rows.iter().enumerate() {
         let mut column = 0;
         for span in &row.spans {
@@ -341,9 +442,9 @@ pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
             if span.style.fg == Some(Color::Blue)
                 && (!span.style.add_modifier.contains(Modifier::BOLD)
                     || span.style.sub_modifier.contains(Modifier::DIM))
-                && let Some((_, bot)) = names.iter().find(|(name, _)| *name == span.content)
+                && let Some(bot) = bots.get(span.content.as_ref())
             {
-                links.push((y, column as u16, (column + wide) as u16, bot.clone()));
+                links.push((y, column as u16, (column + wide) as u16, (*bot).to_owned()));
             }
             column += wide;
         }
@@ -570,11 +671,21 @@ mod tests {
         buf
     }
 
-    /// Each link as its row, columns and address, with the rows after the
-    /// first marked as cut where `cut` says.
-    fn links(buf: &Buffer, cut: &[bool]) -> Vec<(u16, u16, u16, String)> {
+    /// How each of `rows` goes on from the row above, as wrapping laid it.
+    fn goes(rows: &[Line<'static>]) -> Vec<Goes> {
+        rows.iter().map(Goes::of).collect()
+    }
+
+    /// Rows that go on from none above.
+    fn apart(rows: usize) -> Vec<Goes> {
+        vec![Goes::default(); rows]
+    }
+
+    /// Each link as its row, columns and address, the rows going on from
+    /// the row above as `goes` says.
+    fn links(buf: &Buffer, goes: &[Goes]) -> Vec<(u16, u16, u16, String)> {
         let mut out = Vec::new();
-        for (x, y, cell) in cells(buf, cut, |_| None) {
+        for (x, y, cell) in cells(buf, goes, |_| None) {
             if let Some(rest) = cell.symbol().strip_prefix("\x1b]8;;") {
                 let url = rest.split('\x1b').next().unwrap().to_owned();
                 out.push((y, x, x, url));
@@ -593,7 +704,7 @@ mod tests {
             80,
         );
         assert_eq!(
-            links(&buf, &[false]),
+            links(&buf, &apart(1)),
             [
                 (
                     0,
@@ -611,12 +722,10 @@ mod tests {
         let url = "https://example.com/a/very/long/path/that/takes/three/rows?x=1";
         let line = Line::from(format!("  see {url} then"));
         let rows = crate::transcript::wrap(line, 24, "".into(), "    ".into());
-        let cut: Vec<bool> = rows
-            .iter()
-            .map(|row| row.alignment == Some(crate::transcript::CUT))
-            .collect();
+        let goes = goes(&rows);
+        let cut: Vec<bool> = goes.iter().map(|goes| goes.cut).collect();
         assert_eq!(cut, [false, false, true, true, true]);
-        let found = links(&draw(rows, 24), &cut);
+        let found = links(&draw(rows, 24), &goes);
         assert_eq!(
             found.iter().map(|(y, ..)| *y).collect::<Vec<_>>(),
             [1, 2, 3, 4]
@@ -625,10 +734,119 @@ mod tests {
     }
 
     #[test]
+    fn an_address_cut_over_rows_under_a_bar_links_every_part_whole() {
+        // As a decision's card draws its why: a bar down its side, and an
+        // address cut onto the row under it.
+        let url = "https://example.com/a/very/long/path/that/takes/two/rows";
+        let bar = || Span::raw("┃ ");
+        let line = Line::from(format!("The diff is at {url} and it is long"));
+        let rows = crate::transcript::wrap(line, 40, bar(), bar());
+        let drawn: Vec<String> = rows.iter().map(|row| row.to_string()).collect();
+        assert_eq!(
+            drawn,
+            [
+                "┃ The diff is at ",
+                "┃ https://example.com/a/very/long/path/t",
+                "┃ hat/takes/two/rows and it is long",
+            ]
+        );
+        let found = links(&draw(rows.clone(), 40), &goes(&rows));
+        assert_eq!(
+            found,
+            [(1, 2, 39, url.to_owned()), (2, 2, 19, url.to_owned())],
+            "both parts open the whole address, the bar no part of it"
+        );
+        // Under an indent past the bar too, as an option's explanation.
+        let under = || Line::from(vec![bar(), Span::raw("   ")]);
+        let line = Line::from(format!("Look at {url} then"));
+        let rows = crate::transcript::wrap_lines(line, 40, under(), under());
+        let found = links(&draw(rows.clone(), 40), &goes(&rows));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found.iter().all(|link| link.3 == url && link.1 == 5),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_markdown_links_text_wrapped_under_a_bar_opens_its_address() {
+        let line = Line::from(crate::transcript::inline(
+            "See [the long pull request](https://example.com/p) now",
+            Default::default(),
+        ));
+        let rows = crate::transcript::wrap(line, 22, "┃ ".into(), "┃ ".into());
+        let drawn: Vec<String> = rows.iter().map(|row| row.to_string()).collect();
+        assert_eq!(
+            drawn,
+            [
+                "┃ See the long pull ",
+                "┃ request ",
+                "┃ (https://example.com",
+                "┃ /p) now"
+            ]
+        );
+        let found = links(&draw(rows.clone(), 22), &goes(&rows));
+        let rows: Vec<u16> = found.iter().map(|link| link.0).collect();
+        assert_eq!(rows, [0, 1, 2, 3]);
+        assert_eq!((found[0].1, found[0].2), (6, 18), "from `the` to `pull`");
+        assert!(found.iter().all(|link| link.3 == "https://example.com/p"));
+    }
+
+    /// `text` as a reply draws it, `width` wide.
+    fn reply(text: &str, width: usize) -> (Buffer, Vec<Goes>) {
+        let mut markdown = crate::transcript::Markdown::default();
+        let rows =
+            crate::transcript::markdown(&mut markdown, text, width, ("• ".into(), "  ".into()));
+        (draw(rows.clone(), width as u16), goes(&rows))
+    }
+
+    #[test]
+    fn an_address_cut_in_a_tables_cell_links_every_part_whole() {
+        let url = "https://example.com/lydakis/agent/pull/1489/files#diff-0123456789abcdef";
+        let (buf, goes) = reply(&format!("| PR | where |\n|---|---|\n| 1489 | {url} |"), 50);
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..50)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            rows[3..5],
+            [
+                "  │ 1489 │ https://example.com/lydakis/agent/pul │",
+                "  │      │ l/1489/files#diff-0123456789abcdef    │",
+            ]
+        );
+        // Each part, from its first column to its last, opens the whole.
+        assert_eq!(
+            links(&buf, &goes),
+            [(3, 11, 47, url.to_owned()), (4, 11, 44, url.to_owned())]
+        );
+        // A word cut in a later cell leaves an address in an earlier one
+        // on the row it goes on in.
+        let (buf, goes) = reply(
+            "| a | b |\n|---|---|\n| some explanation https://a.io | abcdefghijklmnopqrstuvwxyz0123 |",
+            49,
+        );
+        let found = links(&buf, &goes);
+        let urls: Vec<&str> = found.iter().map(|link| link.3.as_str()).collect();
+        assert_eq!(urls, ["https://a.io"], "{found:?}");
+        // A word that fits its cell, the next row's another: two links,
+        // each its own.
+        let (buf, goes) = reply("| a |\n|---|\n| https://a.io/xyz https://b.io |", 21);
+        let found = links(&buf, &goes);
+        let urls: Vec<&str> = found.iter().map(|link| link.3.as_str()).collect();
+        assert_eq!(urls, ["https://a.io/xyz", "https://b.io"], "{found:?}");
+    }
+
+    #[test]
     fn an_address_at_a_row_end_takes_no_next_line_it_was_not_cut_into() {
         let buf = drawn(&["  https://example.com/123456789", "  Next step"], 31);
         assert_eq!(
-            links(&buf, &[false, false]),
+            links(&buf, &apart(2)),
             [(0, 2, 30, "https://example.com/123456789".to_owned())]
         );
     }
@@ -637,11 +855,11 @@ mod tests {
     fn an_address_with_a_character_beyond_ascii_is_not_linked_short() {
         let buf = drawn(&["https://example.com/café and https://ok.io"], 50);
         assert_eq!(
-            links(&buf, &[false]),
+            links(&buf, &apart(1)),
             [(0, 29, 41, "https://ok.io".to_owned())]
         );
         assert!(
-            cells(&drawn(&["https://münchen.de/path"], 40), &[false], |_| {
+            cells(&drawn(&["https://münchen.de/path"], 40), &apart(1), |_| {
                 None
             })
             .is_empty()
@@ -649,14 +867,11 @@ mod tests {
     }
 
     /// A markdown link's line as a reply draws it, wrapped to `width`.
-    fn markdown(text: &str, width: usize) -> (Buffer, Vec<bool>) {
+    fn markdown(text: &str, width: usize) -> (Buffer, Vec<Goes>) {
         let line = Line::from(crate::transcript::inline(text, Default::default()));
         let rows = crate::transcript::wrap(line, width, "• ".into(), "  ".into());
-        let cut = rows
-            .iter()
-            .map(|row| row.alignment == Some(crate::transcript::CUT))
-            .collect();
-        (draw(rows, width as u16), cut)
+        let goes = goes(&rows);
+        (draw(rows, width as u16), goes)
     }
 
     #[test]
@@ -776,7 +991,7 @@ mod tests {
         assert!(
             cells(
                 &drawn(&["http is a protocol; xhttps://no"], 40),
-                &[false],
+                &apart(1),
                 |_| None
             )
             .is_empty()

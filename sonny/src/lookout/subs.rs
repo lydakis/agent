@@ -4,7 +4,7 @@
 //! seconds. The lookout watches for whoever has a file and knows no leads:
 //! Sonny writes a lead's `tasks` subscription when it opens the lead's
 //! project (`lead`, `ensure`), and it lasts while the lead is closed.
-use agent_client::config::{COMMONS_SOURCE, LINKS_SOURCE, MEMORY_SOURCE};
+use agent_client::config::COMMONS_SOURCE;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -333,148 +333,6 @@ impl Sub {
         .into_iter()
         .find_map(|(field, differs)| differs.then_some(field))
     }
-}
-
-/// A follow's agents, named `bots` before 0.10.0, as the Rulebook's words
-/// name them.
-pub const AGENTS: &str = "lookout-agents";
-
-/// Each subscription file of `store` with `bots` named `agents`, once for
-/// the store, before the lookout reads them.
-pub fn agents_files(store: &Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    crate::upgrade::once(Path::new(&record), AGENTS, || {
-        files_renamed(store, "bots", "agents")
-    });
-}
-
-/// What posting in a commons thread subscribed outlives a close (0.10.2):
-/// one written before is marked so.
-pub const COMMONS_OUTLIVE_CLOSE: &str = "lookout-commons-outlive-close";
-
-/// Each subscription posting in a commons thread wrote, as
-/// [`Sub::commons`] writes it, marked `outlives_close`, once for the store.
-pub fn commons_outlive_close(store: &Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    crate::upgrade::once(Path::new(&record), COMMONS_OUTLIVE_CLOSE, || {
-        files_changed(store, |sub| {
-            let (Some(name), Some(sources)) = (sub["name"].as_str(), sub["sources"].as_array())
-            else {
-                return false;
-            };
-            let Some(thread) = name.strip_prefix(&format!("{COMMONS_SOURCE}.")) else {
-                return false;
-            };
-            let posted = sources.len() == 1
-                && sources[0] == json!(format!("{COMMONS_SOURCE}:{thread}"))
-                && sub.get("agents").is_none()
-                && sub.get("tasks_of").is_none();
-            if posted && sub["outlives_close"] != true {
-                sub["outlives_close"] = json!(true);
-                return true;
-            }
-            false
-        })
-    });
-}
-
-/// A lead's `tasks` follow outlives a close (after 0.10.6): one written
-/// before is marked so.
-pub const LEAD_TASKS_OUTLIVE_CLOSE: &str = "lookout-lead-tasks-outlive-close";
-
-/// Each lead's `tasks` follow, as [`Sub::lead`] writes it for the lead
-/// whose file holds it, marked `outlives_close`, once for the store. Going
-/// back, an older Sonny reads the mark as written and keeps the follow
-/// through a close, as this one does.
-pub fn lead_tasks_outlive_close(store: &Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    crate::upgrade::once(Path::new(&record), LEAD_TASKS_OUTLIVE_CLOSE, || {
-        files_changed_of(store, |subscriber, sub| {
-            let tasks = sub["name"] == "tasks" && sub["tasks_of"] == json!([subscriber]);
-            if tasks && sub["outlives_close"] != true {
-                sub["outlives_close"] = json!(true);
-                return true;
-            }
-            false
-        })
-    });
-}
-
-/// Goals are gone (0.9.0): what the lookout kept of them goes with them.
-pub const GOALS_GONE: &str = "lookout-goals-gone";
-
-/// `STORE.lookout/goals`, the goals and how each ended, removed once for
-/// the store.
-pub fn goals_gone(store: &Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    crate::upgrade::once(
-        Path::new(&record),
-        GOALS_GONE,
-        || match std::fs::remove_dir_all(dir(store).join("goals")) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        },
-    );
-}
-
-/// Every subscription file beside `store` with each subscription's `from`
-/// named `to`: whether each that had one was written.
-fn files_renamed(store: &Path, from: &str, to: &str) -> bool {
-    files_changed(store, |sub| match sub.as_object_mut() {
-        Some(object) => match object.remove(from) {
-            Some(value) => {
-                object.insert(to.into(), value);
-                true
-            }
-            None => false,
-        },
-        None => false,
-    })
-}
-
-/// Every subscription file beside `store` with `change` made to each of
-/// its subscriptions, written when it changed one: whether each was.
-pub(crate) fn files_changed(store: &Path, change: impl Fn(&mut Value) -> bool) -> bool {
-    files_changed_of(store, |_, sub| change(sub))
-}
-
-/// [`files_changed`], with `change` told whose file each subscription is
-/// in, by the subscriber's name.
-fn files_changed_of(store: &Path, change: impl Fn(&str, &mut Value) -> bool) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir(store)) else {
-        return true;
-    };
-    let _held = match locked(store) {
-        Ok(held) => held,
-        Err(_) => return false,
-    };
-    let mut all = true;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let subscriber = (path.file_stem()).map_or(String::new(), |s| s.to_string_lossy().into());
-        let mut moved = false;
-        for sub in (value["subscriptions"].as_array_mut().into_iter()).flatten() {
-            moved |= change(&subscriber, sub);
-        }
-        if moved {
-            let partial = path.with_extension(format!("json.{}.partial", std::process::id()));
-            all &= super::write_moved(&partial, &path, &format!("{value:#}\n")).is_ok();
-        }
-    }
-    all
 }
 
 /// Whether `glob` (`*` for any run of characters) matches all of `name`.
@@ -1131,16 +989,8 @@ fn plain(name: &str, max: usize) -> bool {
         && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// The lock every edit holds while it reads and writes, taken once the
-/// files are renamed: an edit reads a file as [`Sub`], which drops a key
-/// not yet renamed.
+/// The lock every edit holds while it reads and writes.
 fn held(store: &Path) -> Result<std::fs::File, String> {
-    agents_files(store);
-    locked(store)
-}
-
-/// The lock alone, for the renames themselves.
-fn locked(store: &Path) -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     super::make_dir(&dir(store)).map_err(|e| e.to_string())?;
@@ -1339,7 +1189,7 @@ pub fn change(
         }
     }
     if let Some(sub) = add {
-        if !sub.sources.is_empty() {
+        if !sub.sources.is_empty() || !sub.tasks_of.is_empty() || !sub.agents.is_empty() {
             let tried = preview(store, subscriber, &sub);
             said["test"] = tried["test"].clone();
             if !tried["examples"].is_null() {
@@ -1692,7 +1542,8 @@ fn as_read(event: &super::sources::Event, cut: bool) -> Value {
 /// A `follows` call's `test`: what the subscription `add` names
 /// would have heard of its sources' last 24 hours, as the lookout keeps
 /// them, and adding nothing. How many events it would hear, how many
-/// would steer, about how many notes they would be, with its digest or
+/// would steer, how many bytes they would add to its notes, measured as a
+/// note measures them, about how many notes they would be, with its digest or
 /// its sources', and the newest few as examples; for a source whose
 /// history kept whole starts later than the day, when. What `subscriber`
 /// said itself it does not hear, as live.
@@ -1732,12 +1583,51 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
         }
         events.extend(recent.events);
     }
+    // What the lookout heard of agents lately, as this follow would
+    // have heard it: each event once, though several lookouts heard it.
+    if !sub.tasks_of.is_empty() || !sub.agents.is_empty() {
+        let source = super::activity::SOURCE;
+        let names = |names: &Value| -> Vec<String> {
+            (names.as_array().into_iter().flatten())
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut makers: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let recent = super::sources::recent_and(store, source, since, |kept| {
+            makers.push((names(&kept["makers"]), names(&kept["sides"])));
+        });
+        if let Some((from, held)) = recent.whole_from {
+            let held = crate::background::thousands(held as u64);
+            let plural = if held == "1" { "" } else { "s" };
+            let from = super::sources::clock(from);
+            kept_from.insert(
+                source.to_owned(),
+                json!(format!("{from} ({held} event{plural})")),
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        for ((event, cut), (makers, sides)) in recent.events.into_iter().zip(&makers) {
+            if !seen.insert(super::activity::kept_key(&event)) {
+                continue;
+            }
+            if let Some(heard) = super::activity::as_heard(sub, subscriber, &event, makers, sides) {
+                events.push((heard, cut));
+            }
+        }
+    }
     events.sort_by_key(|(event, _)| event.at_ms);
-    let (mut heard, mut steers, mut cut) = (0, 0, 0);
+    let (mut heard, mut steers, mut cut, mut note_bytes) = (0, 0, 0, 0);
     let mut times = Vec::new();
     let mut newest = Vec::new();
     for (event, was_cut) in &events {
-        if event.from.as_deref() == Some(subscriber) || !sub.hears(event) {
+        // An agent's event was kept only where the follow watches its
+        // agent: its filter is all that is left to hear it by.
+        let hears = match event.source == super::activity::SOURCE && !event.lookout {
+            true => (sub.filter.as_ref())
+                .is_none_or(|filter| super::pattern::matches(filter, &event.fields)),
+            false => sub.hears(event),
+        };
+        if event.from.as_deref() == Some(subscriber) || !hears {
             continue;
         }
         heard += 1;
@@ -1758,6 +1648,7 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
             due: false,
         };
         let bytes = super::sources::bytes(&heard);
+        note_bytes += bytes;
         let window = digest.map_or(0, |d| d.as_millis());
         times.push(Timed {
             at: event.at_ms,
@@ -1776,7 +1667,7 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
         })
         .collect();
     let mut tried = json!({"since": super::sources::clock(since), "events": events.len(),
-        "heard": heard, "steers": steers,
+        "heard": heard, "steers": steers, "bytes": note_bytes,
         // One that lasts so many notes ends after them.
         "notes": notes(&times).min(sub.runs.map_or(usize::MAX, |runs| runs as usize))});
     if !kept_from.is_empty() {
@@ -1787,23 +1678,14 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
             "{cut} of the events it heard were kept cut, which a filter may misjudge"
         ));
     }
-    // Sonny's own sources keep no recent log, as no bot does.
-    let untested: Vec<&str> = [
-        (!sub.tasks_of.is_empty() || !sub.agents.is_empty()).then_some("its agents"),
-        named.contains(&COMMONS_SOURCE).then_some("the commons"),
-        named.contains(&MEMORY_SOURCE).then_some("memory"),
-        named
-            .contains(&LINKS_SOURCE)
-            .then_some("the linked machines"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !untested.is_empty() {
-        tried["untested"] = json!(format!(
-            "{}: only what sources printed is kept to test on",
-            untested.join(" and ")
-        ));
+    // Each field what it heard had, with an example, newest first.
+    let fields = super::sources::heard_fields(newest.iter().rev().copied());
+    if !fields.is_empty() {
+        tried["fields"] = Value::Object(fields);
+    }
+    // The commons keeps no recent log: its threads are their members'.
+    if named.contains(&COMMONS_SOURCE) {
+        tried["untested"] = json!("the commons: only what sources printed is kept to test on");
     }
     let mut said = json!({"test": tried});
     if !examples.is_empty() {
@@ -2082,155 +1964,6 @@ mod tests {
         assert!(one.len() <= NAME_MAX && two.len() <= NAME_MAX);
         assert_ne!(one, two);
         assert!(named_plainly(&one));
-    }
-
-    #[test]
-    fn the_goals_folder_goes_once_and_subscriptions_stay() {
-        let store = std::env::temp_dir().join(format!("sonny-goals-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir(&store));
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(&record);
-        std::fs::create_dir_all(dir(&store).join("goals/ended")).unwrap();
-        std::fs::write(dir(&store).join("goals/ended/a.x.json"), "{}").unwrap();
-        std::fs::write(dir(&store).join("a.x.json"), "{\"subscriptions\": []}").unwrap();
-        goals_gone(&store);
-        assert!(!dir(&store).join("goals").exists());
-        assert!(dir(&store).join("a.x.json").exists());
-        // Done, it never runs again; and a store with none is done too.
-        assert_eq!(crate::upgrade::lines(Path::new(&record)), [GOALS_GONE]);
-        goals_gone(&store);
-        assert_eq!(crate::upgrade::lines(Path::new(&record)), [GOALS_GONE]);
-        let _ = std::fs::remove_dir_all(dir(&store));
-        let _ = std::fs::remove_file(&record);
-    }
-
-    #[test]
-    fn a_follow_s_bots_are_named_its_agents_once() {
-        let store = std::env::temp_dir().join(format!("sonny-agents-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir(&store));
-        std::fs::create_dir_all(dir(&store)).unwrap();
-        let path = file(&store, "shop.lead");
-        let old = json!({"subscriptions": [
-            {"name": "tasks", "tasks_of": ["shop.lead"], "bots": ["shop.*"]},
-            {"name": "ci", "sources": ["ci"]}]});
-        std::fs::write(&path, old.to_string()).unwrap();
-        agents_files(&store);
-        let now = read(&store, "shop.lead");
-        assert_eq!(now[0].agents, ["shop.*"]);
-        assert_eq!(now[1].sources, ["ci"]);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("bots"), "{text}");
-        let _ = std::fs::remove_dir_all(dir(&store));
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(record);
-    }
-
-    #[test]
-    fn a_lead_s_tasks_follow_outlives_a_close_once_marked() {
-        let store = std::env::temp_dir().join(format!("sonny-lead-close-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir(&store));
-        std::fs::create_dir_all(dir(&store)).unwrap();
-        // As an older Sonny wrote them, one the person changed among them.
-        let lead = json!({"subscriptions": [
-            {"name": "tasks", "tasks_of": ["shop.lead"], "agents": ["shop.*"]},
-            {"name": "ci", "sources": ["ci"]}]});
-        let other = json!({"subscriptions": [
-            {"name": "tasks", "tasks_of": ["shop.lead.billing"], "digest": "5m"}]});
-        // A follow by that name of another's tasks is not a lead's own.
-        let task = json!({"subscriptions": [
-            {"name": "tasks", "tasks_of": ["shop.lead"], "bot_id": 4}]});
-        std::fs::write(file(&store, "shop.lead"), lead.to_string()).unwrap();
-        std::fs::write(file(&store, "shop.lead.billing"), other.to_string()).unwrap();
-        std::fs::write(file(&store, "shop.fix"), task.to_string()).unwrap();
-        lead_tasks_outlive_close(&store);
-        let kept = |bot: &str| -> Vec<String> {
-            (read(&store, bot).into_iter())
-                .filter(|sub| sub.outlives_close)
-                .map(|sub| sub.name)
-                .collect()
-        };
-        assert_eq!(kept("shop.lead"), ["tasks"]);
-        assert_eq!(kept("shop.lead.billing"), ["tasks"]);
-        assert!(kept("shop.fix").is_empty());
-        // What the person set stays as it was.
-        assert_eq!(
-            read(&store, "shop.lead.billing")[0].digest.as_deref(),
-            Some("5m")
-        );
-        // As Sonny writes it now, for every lead of the folder.
-        for (lead, project) in [("shop.lead", "shop"), ("shop.lead.billing", "shop")] {
-            assert!(
-                Sub::from_json(&Sub::lead(lead, project).to_json())
-                    .unwrap()
-                    .outlives_close
-            );
-        }
-        // Closed, the lead keeps its tasks and loses the rest.
-        assert_eq!(closed(&store, "shop.lead", Some(1)), Ok(1));
-        let names: Vec<String> = (read(&store, "shop.lead").into_iter())
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(names, ["tasks"]);
-        let _ = std::fs::remove_dir_all(dir(&store));
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(record);
-    }
-
-    #[test]
-    fn what_posting_in_the_commons_subscribed_outlives_a_close_once_marked() {
-        let store = std::env::temp_dir().join(format!("sonny-outlive-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir(&store));
-        std::fs::create_dir_all(dir(&store)).unwrap();
-        let path = file(&store, "shop.fix");
-        let old = json!({"subscriptions": [
-            {"name": "commons.t1", "sources": ["commons:t1"], "bot_id": 2},
-            {"name": "commons.t2", "sources": ["commons:t2", "ci"], "bot_id": 2},
-            {"name": "threads", "sources": ["commons"], "bot_id": 2},
-            {"name": "ci", "sources": ["ci"], "bot_id": 2}]});
-        std::fs::write(&path, old.to_string()).unwrap();
-        commons_outlive_close(&store);
-        let kept: Vec<String> = (read(&store, "shop.fix").into_iter())
-            .filter(|sub| sub.outlives_close)
-            .map(|sub| sub.name)
-            .collect();
-        assert_eq!(kept, ["commons.t1"]);
-        // As posting writes it now.
-        assert!(
-            Sub::from_json(&Sub::commons("t3", Some(2)).to_json())
-                .unwrap()
-                .outlives_close
-        );
-        assert_eq!(closed(&store, "shop.fix", Some(2)), Ok(3));
-        assert_eq!(read(&store, "shop.fix").len(), 1);
-        let _ = std::fs::remove_dir_all(dir(&store));
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(record);
-    }
-
-    #[test]
-    fn an_edit_before_the_lookout_starts_keeps_a_follow_s_bots() {
-        let store = std::env::temp_dir().join(format!("sonny-agents-edit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir(&store));
-        std::fs::create_dir_all(dir(&store)).unwrap();
-        let path = file(&store, "shop.lead");
-        let old = json!({"subscriptions": [{"name": "web", "bots": ["web.lead"]}]});
-        std::fs::write(&path, old.to_string()).unwrap();
-        // Sonny subscribes the lead it opens before the lookout renames.
-        assert_eq!(
-            ensure(&store, "shop.lead", Sub::lead("shop.lead", "shop")),
-            Ok(true)
-        );
-        let now = read(&store, "shop.lead");
-        assert_eq!(now.len(), 2);
-        assert_eq!(now[1].agents, ["web.lead"]);
-        let _ = std::fs::remove_dir_all(dir(&store));
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(record);
     }
 
     #[test]
@@ -2625,7 +2358,15 @@ mod tests {
         assert_eq!(test["notes"], 3, "{said}");
         assert_eq!(test["examples"][0]["text"], "build failed");
         assert_eq!(test["examples"].as_array().unwrap().len(), 3);
-        assert!(test["untested"].as_str().unwrap().contains("its agents"));
+        // Its agents kept nothing lately: they are tested on nothing, and
+        // untested is said only of what keeps nothing.
+        assert!(test.get("untested").is_none(), "{said}");
+        // Each field it heard, with an example from the newest.
+        assert_eq!(test["fields"]["status"], "string, as \"failed\"", "{said}");
+        assert_eq!(
+            test["fields"]["text"], "string, as \"build failed\"",
+            "{said}"
+        );
         assert!(said["examples"].as_str().is_some());
         assert!(read(&store, "shop.lead").is_empty());
         // A digest gathers what does not steer.
@@ -2664,9 +2405,11 @@ mod tests {
         assert_eq!(added["test"]["heard"], 3, "{added}");
         assert!(added["examples"].as_str().is_some());
         assert!(added.get("sources").is_none(), "{added}");
+        // One of agents alone is tested on what was kept of them: nothing.
         let quiet = json!({"name": "quiet", "agents": ["ci.*"]});
         let added = change(&store, "shop.lead", None, Some(&quiet), None, &sources).unwrap();
-        assert!(added.get("test").is_none(), "{added}");
+        assert_eq!(added["test"]["heard"], 0, "{added}");
+        assert!(added.get("examples").is_none(), "{added}");
         let listed = change(&store, "shop.lead", None, None, None, &sources).unwrap();
         assert_eq!(listed["follows"].as_array().unwrap().len(), 2);
         assert_eq!(listed["sources"][0]["name"], "ci");
@@ -2674,6 +2417,154 @@ mod tests {
         assert_eq!(gone["removed"], true);
         assert!(gone.get("follows").is_none(), "{gone}");
         assert!(gone.get("sources").is_none(), "{gone}");
+        let _ = std::fs::remove_dir_all(dir(&store));
+        let _ = std::fs::remove_dir_all(&sources_dir);
+    }
+
+    #[test]
+    fn a_test_of_agents_hears_what_the_lookout_kept_of_them() {
+        let store = std::env::temp_dir().join(format!("subs-test-agents-{}", std::process::id()));
+        let sources_dir = super::super::beside(&store, ".sources");
+        let _ = std::fs::remove_dir_all(&sources_dir);
+        let _ = std::fs::remove_dir_all(dir(&store));
+        let file = super::super::sources::recent_file(&sources_dir, super::super::activity::SOURCE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let now = super::super::epoch_ms() as u64;
+        // As the lookout keeps them: the event, and who made its task (of
+        // its asker, for an answer), nearest first.
+        let kept = |at: u64, id: &str, topic: &str, fields: Value, makers: &[&str]| {
+            json!({"source": "tasks", "id": id, "topic": topic, "text": fields["text"],
+                "from": format!("{topic} replied"), "at_ms": at, "seq": 0, "fields": fields,
+                "makers": makers})
+            .to_string()
+        };
+        let ended = |bot: &str, status: &str, asked_by: &str| {
+            json!({"type": "turn.ended", "bot": bot, "maker": "shop.lead", "from": bot, "turn": 3,
+                "text": format!("{bot} {status}"), "status": status, "done": false,
+                "asked_by": asked_by})
+        };
+        let lines = [
+            // Older than the day: gone.
+            kept(
+                now - 25 * 60 * 60 * 1000,
+                "shop.fix/1/ended",
+                "shop.fix",
+                ended("shop.fix", "failed", "shop.lead"),
+                &["shop.lead"],
+            ),
+            kept(
+                now - 50_000,
+                "shop.fix/3/ended",
+                "shop.fix",
+                ended("shop.fix", "failed", "shop.lead"),
+                &["shop.lead"],
+            ),
+            // Kept twice, as a restart may: heard once.
+            kept(
+                now - 50_000,
+                "shop.fix/3/ended",
+                "shop.fix",
+                ended("shop.fix", "failed", "shop.lead"),
+                &["shop.lead"],
+            ),
+            // A task of a task of the lead's.
+            kept(
+                now - 40_000,
+                "shop.fix.probe/2/ended",
+                "shop.fix.probe",
+                ended("shop.fix.probe", "completed", "shop.fix"),
+                &["shop.fix", "shop.lead"],
+            ),
+            // Another project's agent.
+            kept(
+                now - 30_000,
+                "web.ui/1/ended",
+                "web.ui",
+                ended("web.ui", "failed", "web.lead"),
+                &["web.lead"],
+            ),
+            // An answer to the probe's question: news on the nearest
+            // agent above it that a follow watches.
+            kept(
+                now - 20_000,
+                "web.lead/answered/shop.fix.probe/4",
+                "web.lead",
+                json!({"type": "answered", "bot": "web.lead", "from": "the person",
+                    "turn": 4, "text": "yes", "asker": "shop.fix.probe"}),
+                &["shop.fix", "shop.lead"],
+            ),
+        ];
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let test = |subscriber: &str, add: Value| tried(&store, subscriber, &add, &[]).unwrap();
+        // The lead's tasks and theirs, every one once; the answer to the
+        // probe it heard as written in the probe, not again.
+        let said = test("shop.lead", json!({"name": "t", "tasks_of": ["shop.lead"]}));
+        let tried_it = &said["test"];
+        assert_eq!(
+            (&tried_it["events"], &tried_it["heard"]),
+            (&json!(2), &json!(2)),
+            "{said}"
+        );
+        assert!(tried_it.get("untested").is_none(), "{said}");
+        assert!(said["examples"].as_str().is_some());
+        assert_eq!(tried_it["examples"][0]["topic"], "shop.fix.probe", "{said}");
+        assert_eq!(
+            tried_it["fields"]["asked_by"], "string, as \"shop.fix\"",
+            "{said}"
+        );
+        assert_eq!(tried_it["fields"]["done"], "boolean, as false", "{said}");
+        let fix = test("shop.fix", json!({"name": "t", "tasks_of": ["shop.lead"]}));
+        // Its own doings are no news to it.
+        assert_eq!(fix["test"]["heard"], 1, "{fix}");
+        // By name, an agent is watched alone, not its tasks: the answer to
+        // the probe is news on its maker, the nearest it watches.
+        let named = test("shop.lead", json!({"name": "t", "agents": ["shop.fix"]}));
+        assert_eq!(named["test"]["heard"], 2, "{named}");
+        assert_eq!(named["test"]["examples"][0]["topic"], "shop.fix", "{named}");
+        assert_eq!(
+            named["test"]["fields"]["asker"], "string, as \"shop.fix.probe\"",
+            "{named}"
+        );
+        // Who asked for a turn is `you` to the one who did.
+        let mine = test(
+            "shop.lead",
+            json!({"name": "t", "agents": ["shop.fix"],
+            "filter": {"asked_by": ["you"]}}),
+        );
+        assert_eq!(mine["test"]["heard"], 1, "{mine}");
+        // Who watches the asker heard the answer as it was written.
+        let probe = test(
+            "web.lead",
+            json!({"name": "t", "agents": ["shop.fix.probe"]}),
+        );
+        assert_eq!(probe["test"]["heard"], 1, "{probe}");
+        assert_eq!(
+            probe["test"]["fields"]["type"], "string, as \"turn.ended\"",
+            "{probe}"
+        );
+        // A filter hears what it matches, of every agent it watches.
+        let failed = test(
+            "ops.lead",
+            json!({"name": "t", "agents": ["*"],
+            "filter": {"type": ["turn.ended"], "status": ["failed"]}}),
+        );
+        assert_eq!(failed["test"]["heard"], 2, "{failed}");
+        assert_eq!(failed["test"]["events"], 3, "{failed}");
+        // An agent not kept is heard in nothing.
+        let none = test("shop.lead", json!({"name": "t", "agents": ["ops.*"]}));
+        assert_eq!(none["test"]["heard"], 0, "{none}");
+        assert!(none["test"].get("fields").is_none(), "{none}");
+        // Adding a follow of agents answers with the same test.
+        let added = change(
+            &store,
+            "shop.lead",
+            None,
+            Some(&json!({"name": "t", "tasks_of": ["shop.lead"]})),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(added["test"]["heard"], 2, "{added}");
         let _ = std::fs::remove_dir_all(dir(&store));
         let _ = std::fs::remove_dir_all(&sources_dir);
     }
@@ -2732,6 +2623,54 @@ mod tests {
             json!({"ci": format!("{kept_from} (2,000 events)")})
         );
         assert_eq!(both["events"], 2_003);
+        let _ = std::fs::remove_dir_all(&sources_dir);
+    }
+
+    /// A test says how many bytes what it heard would add to notes, as a
+    /// note measures each event: an event without text, printed whole as
+    /// its JSON, weighs what that JSON does.
+    #[test]
+    fn a_test_says_the_bytes_its_events_would_add_to_notes() {
+        let store = std::env::temp_dir().join(format!("subs-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(dir(&store));
+        let sources_dir = super::super::beside(&store, ".sources");
+        let now = super::super::epoch_ms() as u64;
+        let data = "x".repeat(4000);
+        for (source, text) in [
+            ("ci", "build failed".to_owned()),
+            ("mcp", json!({"event": "changed", "data": data}).to_string()),
+        ] {
+            let file = super::super::sources::recent_file(&sources_dir, source);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let lines: Vec<String> = [now - 2_000, now - 1_000]
+                .iter()
+                .map(|at| {
+                    json!({"source": source, "text": text, "at_ms": at, "seq": 0,
+                        "fields": {"text": text}})
+                    .to_string()
+                })
+                .collect();
+            std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+            let since = now as u128 - super::super::sources::RECENT_SPAN.as_millis();
+            let lines: usize = (super::super::sources::recent(&store, source, since).events)
+                .into_iter()
+                .map(|(event, _)| {
+                    let heard = super::super::sources::Heard {
+                        event,
+                        subs: vec!["t".into()],
+                        order: 0,
+                        due: false,
+                    };
+                    super::super::sources::line(&heard).len() + 1
+                })
+                .sum();
+            let add = json!({"name": "t", "sources": [source]});
+            let names = [source.to_owned()];
+            let said = tried(&store, "shop.lead", &add, &names).unwrap();
+            assert_eq!(said["test"]["bytes"], lines, "{said}");
+            assert!(lines > 2 * text.len(), "{lines}");
+        }
+        let _ = std::fs::remove_dir_all(dir(&store));
         let _ = std::fs::remove_dir_all(&sources_dir);
     }
 
@@ -3259,7 +3198,7 @@ mod tests {
                         "author": [{"anything-but": "bot"}]},
                     "digest": "15m", "steer": {"status": ["failed"]}}),
                 _ => json!({"name": format!("mail-{n}"), "sources": ["mail", "slack:deploys"],
-                    "until": "2026-12-01 09:00", "runs": 5}),
+                    "until": "2099-12-01 09:00", "runs": 5}),
             };
             change(&store, "shop.lead", Some(1), Some(&sub), None, &sources).unwrap();
         }
@@ -3294,7 +3233,7 @@ mod tests {
             &json!({"name": "ci-red-1", "sources": ["ci", "prs:1"]}),
             "{line}"
         );
-        assert_eq!(listed["follows"][2]["until"], "2026-12-01 09:00");
+        assert_eq!(listed["follows"][2]["until"], "2099-12-01 09:00");
         assert_eq!(listed["follows"][2]["runs"], 5);
         // A source no longer there is the follow's problem.
         let fewer: Vec<String> = sources.iter().filter(|s| *s != "mail").cloned().collect();

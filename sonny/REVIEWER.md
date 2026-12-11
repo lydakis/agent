@@ -15,7 +15,7 @@ When an agent runs in **Auto** mode (`/permissions`), commands and edits inside 
   - **Trusted:** Your own messages (`request`, `earlier_prompts`, `persons_words`, including words from delegating turns), your answered `ask` decisions (strictly scoped to `covers`), unmodified `AGENTS.md` standing instructions, and any optional `--note` file.
   - **Untrusted evidence:** The agent's recent transcript (messages, tool calls, tool outputs) and its escalation justification. Memory is never shown to the reviewer (since agents write memory).
   - **Read-only inspection:** When sandboxing is available, the reviewer runs as a forked read-only bot (`.reviewer.TAG`) with `read` and read-only `shell` (no writes, no network) so it can inspect targets before deciding.
-  - **Secret redaction:** Known API keys, tokens, headers, PEM blocks, and high-entropy secrets are replaced with typed placeholders (`[secret: bearer token]`) before leaving the machine.
+  - **Shown as it is:** The reviewer sees calls, words and outputs exactly as the agent did, as Codex's guardian does; nothing is masked (until 2026-11-29 a detector replaced secrets with `[secret: KIND]` placeholders).
 - **Failures, timeouts, and circuit breaker:**
   - Review rounds retry up to 3 times within `timeout_ms` (default 90s). Unassessed or timed-out calls fail closed and are returned to the agent labeled `unreviewed` (not counted toward the breaker) rather than hanging overnight. Only calls too large to fit the reviewer's input budget fall back to asking you directly.
   - **Circuit breaker:** **3 denials in a row** or **10 among the last 50** decided calls in a turn interrupt the turn so a looping agent stops and reports back.
@@ -33,7 +33,7 @@ timeout_ms = 90000                    # 90s default; 0 = unlimited
 
 - `timeout_ms` covers a round's every attempt, as Codex's `auto_review.timeout_ms`. A check that gives up on a turn still running logs where that turn was (`review_failed` with `hung`: its status, rounds, retries, time held back, and how long since it last wrote) before its fork is removed.
 - Pass `--model`, `--effort`, or `--note FILE` (or `AGENT_REVIEWER_NOTE`, a file it always sees) to `sonny reviewer` to override.
-- Each round asks a fork of one base bot, `.reviewer.TAG`, whose leading dot marks it as one of Sonny's own: no folder's agents share the name, and the sky and the agent picker leave it out. Before 0.9.1 these were `[judge]`, `sonny approver --judge`, `AGENT_APPROVER_NOTE`, the companion `approver-auto`, and the base `approver.TAG`; the upgrade renames each.
+- Each round asks a fork of one base bot, `.reviewer.TAG`, whose leading dot marks it as one of Sonny's own: no folder's agents share the name, and the sky and the agent picker leave it out.
 - Put standing permissions or boundaries (e.g., "never push to main") in `~/.agents/AGENTS.md` or your project's `AGENTS.md`—the reviewer trusts unmodified `AGENTS.md` files as your standing instructions.
 - To allow a denied call once in Sonny, run `/retry` and confirm; your reply authorizes that exact retry.
 
@@ -121,7 +121,7 @@ this replaced:
   hours on a person who was asleep, each holding its agent's turn. Since
   2026-11-17 nobody holds a call the reviewer could not assess: the agent
   retries, takes another way, or asks its caller in words. A reviewer
-  reply that could not be read is logged, its first 2 KB redacted, with
+  reply that could not be read is logged, its first 2 KB, with
   the failure. A call too long to show the reviewer is the one call
   still handed to the person, where one can answer, as Codex asks the
   person when its own estimate says a review's input is over its budget.
@@ -153,8 +153,7 @@ this replaced:
   each call tied to its output, and `transcript_cut` when some were left
   out. The person's words stay in `request` and `earlier_prompts`, with
   who wrote them. The policy marks the whole transcript untrusted. A call's
-  arguments, and JSON outputs such as a shell's result, are redacted as
-  values, as planned calls are, and the whole state stays within 240 KiB
+  arguments and outputs are shown as the agent saw them, and the whole state stays within 240 KiB
   so it fits one reviewer prompt: past that the oldest transcript entries go
   first, then the standing instructions.
 - **AGENTS.md is the person's standing instructions**, as Codex treats it.
@@ -165,9 +164,6 @@ this replaced:
   itself permission or drop a restriction. Where the bot's memory index
   is all that follows the files in what it was given, none is shown
   either: agents write memory, so it can't mark where a file ended.
-  Transcript entries are redacted
-  whole before they are cut to size, so a cut never keeps an
-  unrecognizable piece of a secret.
 - **The reviewer reads the asks put to the person, and what a yes covers**
   (2026-11-06). Sonny's `ask` names what a yes covers (`covers`: an
   action, its target, and the revision where there is one), and the
@@ -508,20 +504,14 @@ descended from its own tools, but a process that double-forks escapes that,
 and macOS has no equivalent. Consent, like the gate, is advisory without
 isolation.
 
-**Secrets are redacted before the reviewer sees them.** A planned call can
-carry a secret the model learned from an earlier result, such as a token
-in a `curl -H 'Authorization: …'`, and sending it to the reviewer would
-disclose it to one more service, or once more to the bot's own, before
-the call is reviewed. So the reviewer runs a
-local detector over everything it sends: the values of credential
-variables in its own environment and the daemon's provider keys, known
-key formats (provider prefixes, PEM blocks, JWTs, cloud access keys),
-`Authorization` and cookie headers, URLs with a password, and long
-high-entropy strings assigned to a name like `token`, `secret`, `key`,
-or `password`. Each match is replaced with a typed placeholder such as
-`[secret: bearer token]`, so Jev still sees that a secret is sent and
-where, and weighs the destination. A secret the detector does not
-recognize is sent as is; like the `read` list, this is a list.
+**The reviewer sees what the agent saw.** A planned call, the transcript
+and the agent's words go to the reviewer as they are, secrets included,
+as Codex's guardian is shown the planned action and its transcript. The
+reviewer's provider is usually the agent's own, which already saw them.
+Until 2026-11-29 a local detector replaced what looked like a secret with
+a typed placeholder (`[secret: bearer token]`); it guessed, so a hash or
+data could reach the reviewer as a label instead of what would run, and
+Codex has none (George, 11-29: drop it, as Codex).
 
 **The intent view is bounded.** Jev takes at most 32k tokens of state,
 and a long-lived bot's prompts outgrow that; every reviewer gets the same
@@ -532,9 +522,7 @@ model's words, the calls being reviewed, the calls already allowed, and
 then earlier prompts newest first until a 16k-token budget is spent. The
 calls being reviewed are sent whole, read with `history_items` when their preview
 was cut, except that a planned `write` or `edit` past 64 KiB of text shows
-each field's start and end with its whole size, redacted before it is cut
-so a cut cannot leave a secret's value without the name that marks it; so
-is any file written this turn that one of them runs, up to 48 KiB, and
+each field's start and end with its whole size; so is any file written this turn that one of them runs, up to 48 KiB, and
 past that only its size. A call with part of what it writes or runs left
 out is not allowed on the reviewer's word, since the part left out may do
 anything (a script padded past the limit with its payload in the middle,
@@ -555,8 +543,7 @@ it; the newest are the ones kept). Since protocol 62 the daemon's
 as Codex keeps the newest (it kept the earliest, so a long turn's latest
 steers were the ones left out, and consent was not counted); what it left
 out is marked the same way. Text the daemon cut at the read's budget ends
-at its last whole word, so the redactor never sees a secret without what
-marks it (a URL's password cut before its `@host`). `prompts` gives the calls their own budget, so
+at its last whole word. `prompts` gives the calls their own budget, so
 words that fill the read still leave the calls that name the files the
 turn wrote. Long-running delegated tasks hit this routinely, and
 refusing every call in them, which the reviewer did until 2026-10-26,
@@ -581,8 +568,8 @@ chain is where consent is easiest to fake.
 
 **Where the keys live.** The reviewer runs in the daemon, with its
 providers' keys; the reviewer holds none. Every key a daemon provider
-uses is stripped from tool environments and redacted from tool output.
-A tool running as the same OS user can still read them, from the
+uses is stripped from tool environments; tool output is shown as
+printed, as in Codex. A tool running as the same OS user can still read them, from the
 daemon's environment or wherever they are stored. Protecting them from
 tools needs a separate OS user or a credential broker, which this design
 does not provide.
@@ -694,7 +681,7 @@ measured models rather than the daemon, numbered as there.
    | Storage worker time per turn, ms | 8.9 | 9.7 | 17.7 |
 
    - With Jev the reviewer adds 2.7 ms a round and no commit: the
-     `prompts` read (0.8 ms of storage time), building and redacting the
+     `prompts` read (0.8 ms of storage time), building the
      state, and the HTTP round trip.
    - A general model through the daemon adds 11.5 ms, 8.6 ms of daemon
      CPU, and 11 commits a round: the fork, the reviewer's turn (its accept,
@@ -761,7 +748,7 @@ Built on 2026-09-27, the reviewer:
   `inspect` (the bot's instructions), follows delegations up to
   8 turns to the person's words (past a deeper chain, more than 64
   delegating turns, or more prompt text across them than one 128 KiB read
-  holds, the words are cut and the reviewer is told), redacts, and asks one reviewer request per
+  holds, the words are cut and the reviewer is told), and asks one reviewer request per
   round to a model through the daemon ([Which model
   reviews](#which-model-reviews)). Rounds are not capped (a round
   waiting on its reviewer holds nothing); the reviewer keeps at most 64

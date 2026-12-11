@@ -25,6 +25,12 @@ updates:
       # one. parking_lot moves when crossterm does.
       - dependency-name: parking_lot
         versions: [">= 0.13"]
+      # Sonny names sse-stream's event type only to sign rmcp's HTTP client
+      # (sonny/src/sigv4.rs), so it must be the version rmcp uses: a newer
+      # one is a different type and Sonny does not compile. sse-stream moves
+      # when rmcp does.
+      - dependency-name: sse-stream
+        versions: [">= 0.3"]
     commit-message:
       prefix: "deps"
   - package-ecosystem: github-actions

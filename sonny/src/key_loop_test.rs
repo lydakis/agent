@@ -142,6 +142,23 @@ async fn held_daemon(
     Arc<Mutex<Vec<(Instant, Value)>>>,
     PathBuf,
 ) {
+    held_daemon_for(held, items, nodes, |_| true).await
+}
+
+/// [`held_daemon`], holding back only the answers to the requests whose
+/// op `holds` says: the rest are answered at once.
+async fn held_daemon_for(
+    held: Duration,
+    items: Value,
+    nodes: Value,
+    holds: fn(&str) -> bool,
+) -> (
+    Arc<Client>,
+    Events,
+    tokio::sync::mpsc::UnboundedSender<Value>,
+    Arc<Mutex<Vec<(Instant, Value)>>>,
+    PathBuf,
+) {
     static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "sonny-held-{}-{}",
@@ -201,6 +218,10 @@ async fn held_daemon(
                     let answer = json!({"id": asked["id"], "result": result});
                     let follow = (asked["op"] == "follow").then(|| asked["bot"].clone());
                     let write = write.clone();
+                    let held = match holds(asked["op"].as_str().unwrap_or_default()) {
+                        true => held,
+                        false => Duration::ZERO,
+                    };
                     tokio::spawn(async move {
                         tokio::time::sleep(held).await;
                         let mut write = write.lock().await;
@@ -236,7 +257,12 @@ fn window(client: Arc<Client>, socket: PathBuf) -> App {
         send: None,
         draft: None,
         reopened: false,
+        updated_from: None,
         land: false,
+        land_ask: None,
+        turn: None,
+        before: None,
+        by_setting: false,
     };
     App::new(client, "b", &json!({"name": "b"}), options)
 }
@@ -845,12 +871,30 @@ async fn commands_that_read_the_daemon_never_hold_the_window() {
             app.key(key(KeyCode::Char(c))).await;
         }
         app.key(key(KeyCode::Enter)).await;
-        // A card's first read is one look round away.
-        if app.pane.as_ref().is_some_and(pane::Pane::is_card) {
+        // A card's first read is one look round away, as the loop reads a
+        // card that has a view to read.
+        if app.pane.as_ref().is_some_and(pane::Pane::is_card) && app.watch.is_some() {
             app.reread().await;
         }
         at_once(at.elapsed(), HELD);
         assert!(app.input.is_empty(), "{command}");
+        // `/switch` alone opens its list at once, reading: the person
+        // closes it and goes on.
+        if command == "/switch" {
+            assert!(
+                app.agents
+                    .as_ref()
+                    .is_some_and(|agents| agents.reading.is_some())
+            );
+            app.key(key(KeyCode::Esc)).await;
+            assert!(app.agents.is_none());
+        }
+        // The window showing the agent named while it reads which one, or
+        // a view opened at once with the keys, is left with Esc, as the
+        // person would.
+        if app.switching_to.is_some() || app.pane_keys {
+            app.key(key(KeyCode::Esc)).await;
+        }
     }
     let at = Instant::now();
     app.press_row("react/2").await;
@@ -876,7 +920,7 @@ async fn commands_that_read_the_daemon_never_hold_the_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_list_read_beside_the_window_opens_only_if_the_person_waits_for_it() {
+async fn the_switch_list_opens_at_once_and_fills_in_as_it_is_read() {
     async fn type_in(app: &mut App, line: &str) {
         for c in line.chars() {
             app.key(key(KeyCode::Char(c))).await;
@@ -884,20 +928,281 @@ async fn a_list_read_beside_the_window_opens_only_if_the_person_waits_for_it() {
     }
     let (client, _events, _tell, _asked, socket) =
         held_daemon(Duration::from_millis(300), kept("A reply"), json!([])).await;
-    // Waited for: the list opens.
+    // Every agent: the list opens at once, reading from the key, and
+    // typing narrows it while it fills in; once read, it reads no more.
     let mut app = window(client.clone(), socket.clone());
     type_in(&mut app, "/switch").await;
+    let at = Instant::now();
     app.key(key(KeyCode::Enter)).await;
+    let since = (app.agents.as_ref()).and_then(|agents| agents.reading);
+    assert!(since.is_some_and(|since| since >= at));
+    type_in(&mut app, "zz").await;
+    assert!(app.input.is_empty());
     app.beside_done().await;
-    assert!(app.agents.is_some());
-    // Typed on meanwhile: what was typed stays where it was typed.
+    let agents = app.agents.as_ref().expect("the list stays open");
+    assert!(agents.reading.is_none() && agents.failed.is_none());
+    assert_eq!(agents.filter(), "zz");
+    // Closed before it was read: it opens no more.
     let mut app = window(client, socket);
     type_in(&mut app, "/switch").await;
     app.key(key(KeyCode::Enter)).await;
-    type_in(&mut app, "hi").await;
+    app.key(key(KeyCode::Esc)).await;
     app.beside_done().await;
     assert!(app.agents.is_none());
-    assert_eq!(app.input.trim(), "hi");
+}
+
+/// The `/switch` list read in parts (the Rulebook's Reading): `/switch
+/// NAME` found in none opens the list it narrows to, reading from the
+/// key; the sign stands under the rows once half a second is out, and a
+/// read that fails says why in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_switch_list_reads_from_the_key_and_a_failure_shows_in_its_place() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let bots = [
+        json!({"name": "calc.lead", "workspace": "/w"}),
+        json!({"name": "calc.fix", "workspace": "/w"}),
+    ];
+    let me = app.bot.clone();
+    let part = |whole| {
+        let (agents, pick) =
+            switch::listed(&bots, |_| false, |_| None, &me, Some("calc"), "/w", None);
+        Switching::List {
+            typed: "fix".into(),
+            agents,
+            pick,
+            closed: Default::default(),
+            picks: None,
+            whole,
+        }
+    };
+    let (first, second) = (part(false), part(false));
+    // Named, found in none: the list opens narrowed, reading since the key.
+    let key = Instant::now() - reading::SHOW_AFTER * 2;
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("fix".into(), key));
+    tell.send(first).unwrap();
+    app.switch_came();
+    assert!(app.switching_to.is_none());
+    let agents = app.agents.as_ref().expect("the list opens");
+    assert_eq!(agents.reading, Some(key));
+    assert_eq!(agents.chosen().as_deref(), Some("calc.fix"));
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    let fix = shown.find("calc.fix").expect("the row drawn");
+    let sign = shown.find(reading::WORD).expect("the sign drawn");
+    assert!(sign > fix, "under the rows:\n{shown}");
+    // Another part fills in; then the read fails: why, where the sign was.
+    tell.send(second).unwrap();
+    tell.send(Switching::Failed("the daemon went away".into()))
+        .unwrap();
+    app.switch_came();
+    assert!(app.switch_reading.is_none() && app.notice.is_none());
+    let agents = app.agents.as_ref().expect("the list stays");
+    assert_eq!(
+        (agents.reading, agents.failed.as_deref()),
+        (None, Some("the daemon went away"))
+    );
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    assert!(
+        shown.contains("could not read the agents: the daemon went away"),
+        "{shown}"
+    );
+    assert!(!shown.contains(reading::WORD), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_while_going_to_another_agent_is_not_an_act_on_this_window() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    let acted = app.acted;
+    app.key(key(KeyCode::Char('x'))).await;
+    // Kept for where the window goes, not typed here, and the list
+    // `/switch NAME` may read still shows.
+    assert_eq!(app.acted, acted);
+    assert!(app.input.is_empty());
+    assert_eq!(app.typed_ahead.len(), 1);
+    assert!(app.switching_to.is_some());
+    // Esc stays here, and what was typed for the other agent goes.
+    app.key(key(KeyCode::Esc)).await;
+    assert!(app.switching_to.is_none() && app.typed_ahead.is_empty());
+}
+
+/// What is typed while `/switch NAME` reads which agent is the next
+/// window's first keys once it goes (A chat that loads: "what is typed
+/// meanwhile is kept").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_typed_while_going_to_another_agent_go_with_the_window() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    for c in "ⓚⓔⓟⓣ".chars() {
+        app.key(key(KeyCode::Char(c))).await;
+    }
+    tell.send(Switching::To("calc.fix".into())).unwrap();
+    app.switch_came();
+    assert_eq!(app.switch_to.as_deref(), Some("calc.fix"));
+    assert!(app.quit && app.typed_ahead.is_empty());
+    // Other tests share the hand-over: only these keys are taken.
+    let mut left = KEYS_LEFT.lock().unwrap();
+    let ours: String = (left.iter())
+        .filter_map(|event| match event {
+            Event::Key(pressed) => match pressed.code {
+                KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    left.retain(|event| !matches!(event, Event::Key(pressed) if matches!(pressed.code, KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c))));
+    assert_eq!(ours, "ⓚⓔⓟⓣ");
+}
+
+/// In a pane, the agent `/switch NAME` finds opens in another program's
+/// window: what was typed meanwhile is not typed here, on the agent left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.options.embedded = true;
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    for c in "hi".chars() {
+        app.key(key(KeyCode::Char(c))).await;
+    }
+    app.key(key(KeyCode::Enter)).await;
+    tell.send(Switching::To("calc.fix".into())).unwrap();
+    app.switch_came();
+    assert!(app.switching_to.is_none() && app.switch_to.is_none());
+    assert!(
+        app.typed_ahead.is_empty(),
+        "nothing left to type on the agent left"
+    );
+    embed::OPENED_HERE
+        .lock()
+        .unwrap()
+        .retain(|asked| asked != "calc.fix");
+}
+
+/// `/switch NAME` that finds no such agent leaves the window where it was,
+/// and what was typed meanwhile is typed here, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_typed_while_a_switch_fails_are_typed_here() {
+    let (client, mut events, _tell, asked, socket) =
+        held_daemon(Duration::from_millis(50), kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let mut terminal = Terminal::new(Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: Arc::new(Mutex::new(Vec::new())),
+    })
+    .unwrap();
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("calc.gone".into(), Instant::now()));
+    for c in "ok".chars() {
+        app.key(key(KeyCode::Char(c))).await;
+    }
+    app.key(key(KeyCode::Enter)).await;
+    tell.send(Switching::Failed("calc.gone is not there".into()))
+        .unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let drive = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+    };
+    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let submitted = (asked.lock().unwrap().iter())
+        .find(|(_, asked)| asked["op"] == "submit")
+        .map(|(_, asked)| asked["prompt"].clone());
+    assert_eq!(submitted, Some(json!("ok")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_pages_wait_for_the_conversation_read_again() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.older = Some(1);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Attach));
+    // Nothing older is read, or drawn, while the conversation is.
+    app.older();
+    assert!(app.older_read.is_none());
+    drop(send);
+    app.repaint_came().await;
+    app.older();
+    assert!(app.older_read.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_taken_before_the_conversation_is_read_again_lands_after_it() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Attach));
+    app.unheard = Some(json!({"event": "accepted", "bot": "b", "turn": 1, "data": {"node": 1}}));
+    app.hear();
+    assert!(app.unheard.is_some() && app.hearing.is_none());
+    drop(send);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_way_up_and_a_jump_wait_for_the_conversation_read_again() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Attach));
+    // Home's way up to the first turn goes on once it lands.
+    assert!(app.rereading());
+    app.jump = Some((screen::Tag::End(7), 3));
+    app.jumped();
+    assert!(app.jump == Some((screen::Tag::End(7), 3)));
+    drop(send);
+    app.repaint_came().await;
+    assert!(!app.rereading());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asked_again_while_read_again_the_first_read_draws_it() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(80, 24),
+        frames: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Pages(Vec::new(), Vec::new())));
+    app.repaint(&mut terminal).unwrap();
+    assert!(matches!(app.repaint_read, Some((_, Repainted::Pages(..)))));
+    drop(send);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -931,4 +1236,458 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
             && (asked["prompt"].as_str()).is_some_and(|prompt| prompt.contains("what is left?"))
     });
     assert!(submitted, "{:?}", asked.lock().unwrap());
+}
+
+/// The places the Rulebook's Reading has not reached yet (28 Nov): each
+/// is taken off as its change lands, and the walk below then holds it.
+/// A side chat's pane, open at once while the chat is made, waits for a
+/// design of its own (29 Nov: a stand-in pane before the chat drew three
+/// findings on going back and Esc).
+const READING_NOT_BUILT: &[&str] = &["/side"];
+
+/// Writes are not in the rule (the Rulebook's Reading): a pause, a stop or
+/// a resume says what it did when the daemon answers.
+const WRITES: &[&str] = &["/resume"];
+
+/// Read from this machine's files, not asked of the daemon, so no reply
+/// holds the read back: it can land before the first frame, and the
+/// empty sentence it draws then says what was read (memory, in a test
+/// home that keeps no facts, and the problems beside a test store that
+/// has none).
+const READ_HERE: &[&str] = &["/memory", "/problems"];
+
+/// What the probe shows now, every row.
+fn screen_now(frames: &Mutex<Vec<(Instant, String, String)>>) -> String {
+    (frames.lock().unwrap().last())
+        .map(|(_, _, whole)| whole.clone())
+        .unwrap_or_default()
+}
+
+/// The keys that take the window to another agent: the window stays cell
+/// for cell as it was until the next one replaces it (the Rulebook's
+/// Reading, A chat that loads). A click on an agent's name opens it in the
+/// pane or its tab, never in this window, so it is not one of them.
+const GOES: &[&str] = &[
+    "/switch other",
+    "alt+→",
+    "alt+←",
+    "alt+n",
+    "ctrl+g",
+    "ctrl+6",
+    "← enter",
+];
+
+/// The command typed in the composer that goes to another agent: its row
+/// clears as the command is taken, and is the only row that may change.
+const TYPED: &str = "/switch other";
+
+/// Whether every cell of `was`, style and all, is in `now`, but on a row
+/// that held the command typed.
+fn kept_whole(was: &ratatui::buffer::Buffer, now: &ratatui::buffer::Buffer) -> bool {
+    let area = was.area;
+    was.area == now.area
+        && (0..area.height).all(|y| {
+            let row = |buffer: &ratatui::buffer::Buffer| -> Vec<ratatui::buffer::Cell> {
+                (0..area.width).map(|x| buffer[(x, y)].clone()).collect()
+            };
+            let typed: String = row(was).iter().map(|cell| cell.symbol()).collect();
+            typed.contains(TYPED) || row(was) == row(now)
+        })
+}
+
+/// Every command in the commands' table and every key that takes the
+/// window to another agent, with every reply the daemon gives held back
+/// (the Rulebook's Reading): the key is taken at once, a command's view
+/// draws a new frame at once, a key that goes to another agent leaves the
+/// window as it was, and no empty sentence is drawn before a read lands.
+/// A command added to the table is walked here with nothing added to
+/// this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
+    let mut keys: Vec<(String, Vec<Event>)> = (COMMANDS.iter())
+        .map(|(name, _)| {
+            let mut typed: Vec<Event> = name.chars().map(|c| key(KeyCode::Char(c))).collect();
+            typed.push(key(KeyCode::Enter));
+            (name.to_string(), typed)
+        })
+        .collect();
+    let alt = |code: KeyCode| Event::Key(event::KeyEvent::new(code, KeyModifiers::ALT));
+    let ctrl = |c: char| {
+        Event::Key(event::KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::CONTROL,
+        ))
+    };
+    let named = "/switch other".chars().map(|c| key(KeyCode::Char(c)));
+    keys.push((
+        "/switch other".into(),
+        named.chain([key(KeyCode::Enter)]).collect(),
+    ));
+    keys.push(("alt+→".into(), vec![alt(KeyCode::Right)]));
+    keys.push(("alt+←".into(), vec![alt(KeyCode::Left)]));
+    keys.push(("alt+n".into(), vec![alt(KeyCode::Char('n'))]));
+    keys.push(("ctrl+g".into(), vec![ctrl('g')]));
+    keys.push(("ctrl+6".into(), vec![ctrl('6')]));
+    keys.push((
+        "← enter".into(),
+        vec![key(KeyCode::Left), key(KeyCode::Enter)],
+    ));
+    let mut failed = Vec::new();
+    for (name, pressed) in keys {
+        if READING_NOT_BUILT.contains(&name.as_str()) || WRITES.contains(&name.as_str()) {
+            continue;
+        }
+        let (client, _events, _tell, _asked, socket) =
+            held_daemon(HELD, kept("A reply"), json!([])).await;
+        let mut app = window(client, socket);
+        // Another agent to go to, for the keys that go to one: the
+        // project's lead and a task in the pane's list, or one open beside.
+        let row = |name: &str, group: status::Group| status::Row {
+            name: name.into(),
+            bot: format!("calc.{name}"),
+            state: "idle".into(),
+            group,
+            maker: "calc.lead".into(),
+            ..status::Row::default()
+        };
+        let rows = [
+            row("lead", status::Group::Idle),
+            // alt+n goes to the agent that needs the person.
+            row(
+                "fix",
+                match name.as_str() {
+                    "alt+n" => status::Group::NeedsYou,
+                    _ => status::Group::Working,
+                },
+            ),
+        ];
+        if name.starts_with("alt+") {
+            app.margin
+                .set_agents(status::agents("calc", &rows), &app.bot);
+        }
+        if name == "ctrl+6" {
+            app.options.before = Some("calc.fix".into());
+        }
+        if name == "ctrl+g" {
+            let mut pane = pane::Pane::card("calc.fix", STATUS_KEYS);
+            pane.as_agent("calc.fix", false);
+            app.open_pane(pane);
+        }
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let probe = Probe {
+            screen: ratatui::backend::TestBackend::new(120, 36),
+            frames: frames.clone(),
+        };
+        let mut terminal = Terminal::new(probe).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let before = screen_now(&frames);
+        let empties = reading::empties();
+        let at = Instant::now();
+        // The screen as the key that goes finds it, every cell and its
+        // style, and the frames since.
+        let goes = GOES.contains(&name.as_str());
+        let (mut found, mut since) = (before.clone(), 0);
+        let mut cells = terminal.backend().screen.buffer().clone();
+        let mut restyled = false;
+        let last = pressed.len() - 1;
+        for (n, event) in pressed.into_iter().enumerate() {
+            // Projects, open on its key and reading: another project's
+            // row read in, for enter to go to its lead.
+            if n == last && name == "← enter" {
+                let open = app.projects.as_mut().expect("Projects open");
+                let calc = projects::Project {
+                    lead: "calc.lead".into(),
+                    name: "calc".into(),
+                    counts: status::Counts {
+                        working: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut view = projects::View::new("calc.lead").showing(&app.bot);
+                view.set(vec![calc], now_ms());
+                open.view = view;
+                open.whole = true;
+                app.draw(&mut terminal).unwrap();
+            }
+            if n == last {
+                found = screen_now(&frames);
+                since = frames.lock().unwrap().len();
+                cells = terminal.backend().screen.buffer().clone();
+            }
+            app.key(event).await;
+            // A card's first read is one look round away, as the loop
+            // reads a card that has a view to read.
+            if app.pane.as_ref().is_some_and(pane::Pane::is_card) && app.watch.is_some() {
+                app.reread().await;
+            }
+            app.draw(&mut terminal).unwrap();
+            restyled |=
+                goes && n == last && !kept_whole(&cells, terminal.backend().screen.buffer());
+        }
+        let took = at.elapsed();
+        // Past the half second a sign waits for, the window it left still
+        // stands as it was.
+        if goes {
+            tokio::time::sleep(reading::SHOW_AFTER + Duration::from_millis(100)).await;
+            app.draw(&mut terminal).unwrap();
+            restyled |= !kept_whole(&cells, terminal.backend().screen.buffer());
+        }
+        let after = screen_now(&frames);
+        let went = app.quit;
+        let mut wrong = Vec::new();
+        if took >= HELD / 2 {
+            wrong.push(format!("waited {took:?}"));
+        }
+        if goes {
+            // Taken: gone, or asking where to.
+            if !went && app.switching_to.is_none() && app.switch_reading.is_none() {
+                wrong.push("did not go".to_owned());
+            }
+            // Every frame since the key is the window it found, whole, but
+            // for the command typed, which is taken.
+            let drawn = frames.lock().unwrap()[since..].to_vec();
+            let same = |whole: &str| {
+                let (was, now): (Vec<&str>, Vec<&str>) =
+                    (found.lines().collect(), whole.lines().collect());
+                was.len() == now.len()
+                    && was
+                        .iter()
+                        .zip(&now)
+                        .all(|(was, now)| was == now || was.contains(TYPED))
+            };
+            if let Some((_, _, whole)) = drawn.iter().find(|(_, _, whole)| !same(whole)) {
+                wrong.push(format!("changed the window it left:\n{whole}"));
+            } else if restyled {
+                wrong.push("changed a cell's style in the window it left".to_owned());
+            }
+        } else if !went && after == before {
+            wrong.push("drew nothing new".to_owned());
+        }
+        if reading::empties() != empties && !READ_HERE.contains(&name.as_str()) {
+            wrong.push("said none before its read".to_owned());
+        }
+        // A read that lands inside half a second shows no sign: none is
+        // drawn before then (the Rulebook's Reading, v86).
+        let early = (frames.lock().unwrap().iter())
+            .filter(|(drawn, ..)| *drawn >= at && *drawn < at + reading::SHOW_AFTER)
+            .any(|(_, _, whole)| whole.contains(reading::WORD));
+        if early {
+            wrong.push("drew the sign inside half a second".to_owned());
+        }
+        if !wrong.is_empty() {
+            failed.push(format!(
+                "{name}: {}\n{before}\n----\n{after}",
+                wrong.join(", ")
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+/// A busy lead's tab: 12,000 rows, and a row under a reply near the top
+/// changed again and again (the person's reactions, as the daemon tells
+/// of them) while the person types. Only the rows that changed are
+/// laid out again, so no key waits on the 12,000 under them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
+    let (client, mut events, tell, _asked, socket) =
+        held_daemon(Duration::from_millis(10), kept("Done"), json!([])).await;
+    let mut app = window(client, socket);
+    // The rows, long ones wrapping, and a reply near the top.
+    const NODE: i64 = 1_000_000;
+    // The person's reactions, as the daemon tells of them.
+    let related = |id: i64, key: &str, off: bool| {
+        json!({"event": "related", "bot": "b", "data": {"id": id, "kind": "reaction",
+            "node": NODE, "at": NODE, "body": {"key": key, "off": off}}})
+    };
+    let lines: Vec<Line<'static>> = (0..12_000)
+        .map(|i| match i % 3 {
+            0 => Line::from(format!("• Row {i} of the lead's long day, ").repeat(3)),
+            1 => Line::from(format!("  row {i}")),
+            _ => Line::default(),
+        })
+        .collect();
+    // How long laying the whole tab out once takes on this machine now:
+    // what a key waited each time a row changed, when every row under a
+    // change was laid out again.
+    let mut whole = screen::Screen::default();
+    whole.push(lines.clone());
+    let began = Instant::now();
+    whole.height(100);
+    let whole = began.elapsed();
+    app.screen
+        .push_marked(lines, vec![(4, screen::Mark::Tag(screen::Tag::End(NODE)))]);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let drive = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut sent: Vec<(Instant, String)> = Vec::new();
+        let mut typed = String::new();
+        let mut written = 0;
+        let began = Instant::now();
+        let mut wrote = began;
+        let word = "the tallies look right ";
+        // Six seconds of typing; the reaction put on and taken off every
+        // 300 ms.
+        while began.elapsed() < Duration::from_secs(6) {
+            for c in word.chars() {
+                typed.push(c);
+                sent.push((press(&keys, key(KeyCode::Char(c))), typed.clone()));
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if wrote.elapsed() >= Duration::from_millis(300) {
+                    written += 1;
+                    tell.send(related(written, "👍", written % 2 == 0)).unwrap();
+                    wrote = Instant::now();
+                }
+            }
+            for _ in word.chars() {
+                typed.pop();
+                sent.push((press(&keys, key(KeyCode::Backspace)), typed.clone()));
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        // Last put on, and drawn before the window quits.
+        tell.send(related(written + 1, "👍", true)).unwrap();
+        tell.send(related(written + 2, "🎉", false)).unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+        (sent, written)
+    };
+    let (ran, (sent, written)) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let frames = frames.lock().unwrap().clone();
+    let mut waited = latencies(&sent, &frames);
+    waited.sort();
+    let worst = *waited.last().unwrap();
+    eprintln!(
+        "rows {}, laid out whole in {whole:?}; reactions written {written} times; \
+         keys {} p50 {:?} p99 {:?} worst {:?}",
+        app.screen.rows(),
+        waited.len(),
+        percentile(&waited, 0.5),
+        percentile(&waited, 0.99),
+        worst,
+    );
+    // The rows are all there, the last reaction under the reply.
+    let texts = app.screen.texts();
+    assert!(texts.len() > 12_000, "{}", texts.len());
+    assert!(texts[5].contains('🎉'), "{:?}", &texts[..8]);
+    // A key waiting on the whole tab's layout waits after each reaction
+    // written, a dozen keys or more; so the keys bar the 1% slowest stay
+    // under half of it. One key the machine held (a CI host stopping the
+    // process for a few hundred ms) is not that, and is no layout to fix.
+    let p99 = percentile(&waited, 0.99);
+    assert!(
+        p99 < whole / 2,
+        "p99 {p99:?} (worst {worst:?}) of {} keys, reactions written {written} times, \
+         the whole tab laid out in {whole:?}",
+        waited.len()
+    );
+}
+
+/// Going to another agent, the window's first frame waits only on the
+/// agent and its newest page (the Rulebook's Reading, A chat that loads):
+/// with what waits in its line, the calls that wait on the person and
+/// its last turn held back, the conversation draws at once. The daemon's
+/// events wait until those are in, so one that came meanwhile is drawn
+/// once, after them, and is never lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_draws_its_conversation_before_what_it_reads_beside_and_an_event_meanwhile_once() {
+    const BESIDE: Duration = Duration::from_secs(2);
+    let nodes = json!([{"node": 0, "turn": 0}, {"node": 1, "turn": 1}, {"node": 2, "turn": 1}]);
+    let holds = |op: &str| matches!(op, "messages" | "approvals" | "inspect" | "turns");
+    let mut items = kept("The tallies are counted");
+    items
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"node": 3, "item": {"type": "message",
+        "role": "assistant", "content": [{"type": "output_text", "text": "One more tally"}]}}));
+    let (client, mut events, tell, asked, socket) =
+        held_daemon_for(BESIDE, items, nodes, holds).await;
+    let mut app = window(client.clone(), socket);
+    app.page = Some(read_conversation(&client, "b", 0, false).await);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let began = Instant::now();
+    let drive = async {
+        // An item the agent wrote after the page was read, while what the
+        // window opened without is still being read.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tell.send(json!({"event": "message", "bot": "b", "turn": 1, "data": {"node": 3}}))
+            .unwrap();
+        tokio::time::sleep(BESIDE * 2).await;
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+    };
+    let opened = async {
+        match app.page.take() {
+            Some(Some(history)) => app.draw_since(history).await,
+            _ => panic!("the page was read"),
+        }
+        app.open_beside();
+        app.run(&mut terminal, &mut events, taken).await
+    };
+    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(opened, drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let frames = frames.lock().unwrap().clone();
+    let first = frames.first().expect("a frame");
+    assert!(
+        first.0 - began < BESIDE / 2 && first.2.contains("The tallies are counted"),
+        "the first frame, after {:?}, drew:\n{}",
+        first.0 - began,
+        first.2
+    );
+    // The event that came meanwhile waited for what was read beside: its
+    // item was read only once those were in, and only once.
+    let asked = asked.lock().unwrap().clone();
+    let beside = (asked.iter())
+        .filter(|(_, asked)| holds(asked["op"].as_str().unwrap_or_default()))
+        .map(|(at, _)| *at)
+        .max()
+        .expect("read beside");
+    let item_reads: Vec<Instant> = (asked.iter())
+        .filter(|(_, asked)| {
+            asked["op"] == "history_items"
+                && asked["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.contains(&json!(3)))
+        })
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(
+        item_reads.len(),
+        1,
+        "node 3 read {} times",
+        item_reads.len()
+    );
+    assert!(
+        item_reads[0] >= beside + BESIDE,
+        "the event was heard before the reads beside it were in"
+    );
+    let whole = &frames.last().unwrap().2;
+    assert_eq!(whole.matches("One more tally").count(), 1, "{whole}");
 }

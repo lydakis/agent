@@ -9,13 +9,20 @@
 // does while the disk's journal is held by another's sync: opening a file
 // to write or create it, a rename, an unlink, a mkdir. Linux only.
 //
-//   cc -O2 -shared -fPIC -o slow_sync.so slow_sync.c -ldl
+// With SLOW_FILE_WRITES=1, every write(2) or writev(2) to a regular file
+// waits too, as a disk whose queue is full holds a writer; writes to pipes
+// and sockets do not, nor SQLite's, which uses pwrite(2).
+//
+//   Linux: cc -O2 -shared -fPIC -o slow_sync.so slow_sync.c -ldl
+//   macOS: cc -O2 -dynamiclib -o slow_sync.dylib slow_sync.c (fsync only)
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -47,6 +54,19 @@ static void wait_out(void) {
     }
 }
 
+#ifdef __APPLE__
+// SQLite syncs each WAL commit with fsync on macOS. Calls from the
+// interposing library itself still go to the original implementation.
+static int slow_fsync(int fd) {
+    wait_out();
+    return fsync(fd);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { int (*replacement)(int); int (*original)(int); } sync_hook = {
+    slow_fsync, fsync
+};
+#else
 static int writes(void) {
     static int on = -1;
     if (on < 0) {
@@ -78,7 +98,7 @@ int fdatasync(int fd) {
     static int (*real)(__VA_ARGS__);                                           \
     if (!real) real = (int (*)(__VA_ARGS__))dlsym(RTLD_NEXT, name);           \
     mode_t mode = 0;                                                           \
-    if (flags & (O_CREAT | O_TMPFILE)) {                                       \
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {               \
         va_list given;                                                         \
         va_start(given, flags);                                                \
         mode = va_arg(given, mode_t);                                          \
@@ -126,3 +146,29 @@ int mkdir(const char *path, mode_t mode) {
     if (writes()) wait_out();
     return real(path, mode);
 }
+
+static int file_writes(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *set = getenv("SLOW_FILE_WRITES");
+        on = set && atoi(set) == 1;
+    }
+    return on;
+}
+
+ssize_t write(int fd, const void *buffer, size_t count) {
+    static ssize_t (*real)(int, const void *, size_t);
+    if (!real) real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    struct stat found;
+    if (file_writes() && fstat(fd, &found) == 0 && S_ISREG(found.st_mode)) wait_out();
+    return real(fd, buffer, count);
+}
+
+ssize_t writev(int fd, const struct iovec *slices, int count) {
+    static ssize_t (*real)(int, const struct iovec *, int);
+    if (!real) real = (ssize_t (*)(int, const struct iovec *, int))dlsym(RTLD_NEXT, "writev");
+    struct stat found;
+    if (file_writes() && fstat(fd, &found) == 0 && S_ISREG(found.st_mode)) wait_out();
+    return real(fd, slices, count);
+}
+#endif

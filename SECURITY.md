@@ -194,8 +194,8 @@ vulnerability, whether or not the code's own documentation agrees.
   [sonny/REVIEWER.md](sonny/REVIEWER.md)) sends every gated call to a
   reviewer model with Codex's guardian policy and denies what the model
   calls dangerous or unclear, what it could not assess, and a round it
-  never answered. Known secrets in what the
-  reviewer is shown are redacted before they leave the machine. Three
+  never answered. As Codex's guardian, the reviewer is shown calls and
+  words as the agent saw them, nothing masked. Three
   denials in a row, or ten among the last fifty, trip a breaker that
   interrupts the turn. The reviewer reads `AGENTS.md` files as the person's
   standing instructions, so a checkout's `AGENTS.md` is as trusted as the
@@ -209,24 +209,31 @@ vulnerability, whether or not the code's own documentation agrees.
 - Provider keys come from the environment or `~/.agent/keys/env`, which Sonny
   writes `0600` and refuses to read when group or others can. Nothing
   writes a key into a shell profile or into `config.toml`.
-- The ChatGPT sign-in keeps its tokens in `~/.agent/chatgpt.json`,
-  written `0600` through an exclusive temporary file, and refreshes them
-  itself. Codex's `~/.codex/auth.json` is read only to see that a sign-in
+- The ChatGPT sign-in keeps its tokens in `~/.agent/keys/chatgpt.json`
+  (and another account's in `~/.agent/keys/chatgpt@ACCOUNT.json`), with the
+  keys no sandboxed bot reads, written `0600` through an exclusive
+  temporary file, and refreshes them itself. Codex's `~/.codex/auth.json` is read only to see that a sign-in
   exists; its tokens are never read out. Bedrock uses static `AWS_*`
   variables or `aws configure export-credentials`. No keychain is read.
-- A bot's shell gets the daemon's environment without the keys its
-  providers use, and the provider keys and ChatGPT tokens are replaced
-  with `[redacted by agent]` in what tools return. Redaction matches the
-  exact value in tool output only; an encoded copy, or a secret in model
-  text, is not caught. Nothing else is redacted from tool output, as in
-  Codex: a password or private key a command prints reaches the model as
-  printed (the reviewer still redacts what it shows its judge).
+- Secrets are kept from tools upstream, as Codex keeps them: a bot's
+  shell gets the daemon's environment without the keys its providers use
+  (Codex's `shell_environment_policy`), and a sandboxed bot cannot read
+  the folders the daemon keeps unreadable (Codex's `deny_read`). Tool
+  output is not masked: what a command, a file or a page holds reaches
+  the model as it was printed, a key it prints included, as Codex sends a
+  command's output to its model. Like Codex, the daemon masks only its
+  own messages: a provider's key in that provider's error detail, and
+  tokens in the sign-in's debug output (Codex's `redact_secrets` is used
+  for login errors, the UI's command lines and memories, never for
+  command output or for its guardian reviewer).
 - Other secrets in the daemon's environment reach a bot's shell unless
   `[shell_environment_policy]` in `config.toml` leaves them out: as in
   Codex, `*KEY*`, `*SECRET*` and `*TOKEN*` are withheld only with
   `ignore_default_excludes = false`, and `exclude` names more. The
   daemon's companions (Sonny's reviewer, lookout and tool host) inherit
-  its environment whole, provider keys included.
+  its environment whole, provider keys included. A companion added with
+  `env_vars` (`agent companion add --env-var NAME`) gets only those and
+  Codex's defaults for an MCP server (`PATH`, `HOME` and the like).
 - A secret found while importing an MCP server goes to `~/.agent/keys/env`,
   never to `config.toml`. Sonny's home backup leaves `~/.agent/keys/env`,
   logins, the store and any `config.toml` that holds a secret off the
@@ -379,7 +386,11 @@ approval gate as a call that leaves the sandbox would; `memory` and
   draft afterwards publish nothing. `install.sh` checks the download's
   sha256 and, when `gh` is signed in, the attestation; it may run the
   system's package manager through `sudo` to install bubblewrap and
-  ripgrep.
+  ripgrep. `sonny upgrade` and Sonny's auto update take a release only
+  once its build attestation verifies inside Sonny, with no GitHub CLI
+  (Sigstore's verifier against its public root built in, signed by
+  `release.yml` on `main` on a GitHub-hosted runner, naming the tarball
+  and its digest); the bundle is published beside each tarball.
 - The Homebrew formulas build from source on the person's machine. The
   Linux tarballs are static builds and are not code-signed.
 - The repository has secret scanning, Dependabot alerts and Dependabot
@@ -398,6 +409,10 @@ is built.
 - The sandbox confines commands, writes and edits, not reads: a confined
   bot can read any file the person can but those kept from agents, and
   send it to its model provider.
+- `install.sh`, a shell script, checks the build attestation only when
+  the GitHub CLI is signed in; without it, a first install trusts the
+  sha256 published beside the tarball. Every upgrade after it, by hand or
+  automatic, is checked against the attestation inside Sonny.
 - A ```` ```html ```` fence in a reply is drawn by headless Chrome with its
   scripts and the network on, as the person, so a page an agent wrote
   can reach the network whatever the agent's own setting.

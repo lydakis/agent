@@ -19,15 +19,13 @@ Automations wake an agent with a message on a schedule, file change, git commit,
 Sonny's agents manage their own automations via the `automations` tool (`add`, `remove`, `run`, `read NAME`, or `{}` to list). People, scripts, and other harnesses use `~/.agent/automation` (written by Sonny as a wrapper around `sonny automation`):
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] \
-  [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--fresh]] \
-  [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] \
-  [--turn-budget-tokens N [--budget-counts work]] [--live] -- MESSAGE
+~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] \
+  [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
 
-~/.agent/automation ls [--after NAME]
+~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
 ~/.agent/automation run NAME
-~/.agent/automation rm NAME
+~/.agent/automation remove NAME
 ```
 
 Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "detail": ...}` on stderr with exit `1`. View, run (`r`), or remove (`x`) automations interactively in Sonny with `/background`.
@@ -45,16 +43,16 @@ Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "de
 
 ### Target agents and execution options
 
-- **Existing agent (`--agent NAME`):** Defaults to the calling shell's `AGENT_BOT`. Pinned by bot ID so a deleted/recreated bot is never messaged accidentally (`bot_not_found`).
-- **Start on demand (`--start NAME --model PROVIDER/MODEL [--effort LEVEL]`):** Creates the agent on first run using Sonny's standard workspace policy, `auto` sandbox/reviewer, and tools (`memory`, `exec`). Add `--fresh` to create a fresh `NAME-N` agent per run (keeping at most the running, latest finished, and latest failed agents, and noting prior failures on line 1).
+- **One job: wake an existing agent (`--agent NAME`):** An automation puts its message into the conversation of an agent that is there already, as cron runs a command or a scheduled message lands in a chat. Defaults to the calling shell's `AGENT_BOT`. Pinned by bot ID so a deleted/recreated bot is never messaged accidentally (`bot_not_found`). An agent for the job is made first with `start_task`, then named with `--agent`. A message to a closed agent reopens it, as any message does.
+- **Who added it:** Each automation records the agent whose shell added it (name and ID). An agent's `automations` tool lists, reads and removes the ones it added and the ones that wake it.
+- **Upgrading:** An automation an earlier Sonny wrote with `--start` is written again to message the agent it started, by ID (one with `--fresh`, its latest run's agent), keeping its name, time and what its fires kept; `--live` and the turn cap go from every automation. One whose agent never started stays a problem row naming `--start`, sending nothing until it is added again with `--agent`. What the upgrade writes, earlier Sonnys read too.
 - **Pre-flight gate (`--if CMD`):** Runs `sh -c CMD` (60s timeout) before waking any agent. Exit `0` runs, exit `1` skips silently (zero model calls), any other exit or timeout fails the run and alerts the owner once on state change. Commands added by an agent run inside that agent's own sandbox (`agent sandbox --bot`); commands added by you run as your user.
-- **Stop conditions & budgets:** `--runs N` stops after `N` deliveries; `--until 'YYYY-MM-DD HH:MM'` ends at local time; `--turn-budget-tokens N` (optionally with `--budget-counts work` to ignore re-sent history) caps spend per run.
+- **Stop conditions:** `--runs N` ends it once its time or event came `N` times, whatever each did (sent, its `--if` said no, or its agent was busy), as iCalendar's `COUNT`; `--until 'YYYY-MM-DD HH:MM'` ends it at that local time, as `UNTIL`. No token budget caps a run's turn.
 - **Hearing how a run went:** An automation starts work; how that work went is news. An agent that wants a run's answer follows the run's agent in the Lookout (`follows`), which tells it each run that replied words, failed or was stopped, with the follow's filter and digest. Sonny passes on no answer and sends no failure note of its own.
-- **Live message templates (`--live`):** Evaluates Jinja blanks (`source('NAME')`, `file('PATH')`, `modified('PATH')`, `now()`, `| ago`, `| time`; up to 32 KiB) right as each run starts so the prompt arrives with fresh data already filled in.
 
 ### Permissions, delivery, and state
 
-- **Stepwise approvals:** In the `automations` tool, reads need no approval. Adding, removing another's, or running an automation is approved per capability (`if` as `shell`, waking another bot as `send_message`, `start` as `start_task`).
+- **Stepwise approvals:** In the `automations` tool, reads need no approval. Adding, removing another's, or running an automation is approved per capability (`if` as `shell`, waking another bot as `send_message`).
 - **Queued delivery & coalescing:** Runs submit with `delivery: queue` and `origin: "automation"` (never human consent for the reviewer). Repeating automations skip (`bot_busy`) if a prior run is already queued behind active work. Missed calendar runs during sleep coalesce to one run on wake. Turn failures appear in `/background`, and reach an agent that follows the run's agent.
 - **Idempotency & files:** Re-adding an identical definition returns `duplicate: true`; a differing one fails with `automation_exists` naming the differing field. Definitions live in `~/.agent/automations/jobs/NAME.json`, state in `~/.agent/automations/NAME.json`, on-demand asks in `NAME.asks`, locked via `~/.agent/automations/.lock`. Pinned to the daemon's store lineage (`store_mismatch` if another store reuses the socket).
 
@@ -80,17 +78,16 @@ automations.
 
 Sonny's agents add and change automations with the `automations` tool, which
 Sonny's tool host answers outside the agent's sandbox, since an automation runs
-as the person outside it: `add` (the fields below, as `every`, `cron`, `start {name,
-model, effort}`, `if`, `runs`, `turn_budget_tokens`, `replace`
-and `message`), `remove`, `run` or `read` NAME, or nothing to list them.
+as the person outside it: `add` (the fields below, as `every`, `cron`,
+`agent`, `if`, `runs`, `replace` and `message`), `remove`, `run` or `read` NAME, or nothing to list them.
 Nothing lists them as the other tools that list do (follows, memory, the
 commons): one line each, its name, when it runs (`when`), the agent it
 messages (`agent`), when its last run was and how it went (`last`, with how
 the turn it sent ended once known), and any `problem`, `missed` or `ended`;
 a long list comes in pages, `next` in the answer saying where the rest
 start, as `from`. `read` NAME shows one whole, its message and last result
-too. An agent lists and reads only its own: those that wake it or start an
-agent it added; `sonny automation list` lists
+too. An agent lists and reads only its own: those that wake it and those it
+added; `sonny automation list` lists
 every one.
 A look acts on nothing and runs as any read does, also for an agent whose
 sandbox no one reviews. An add, a removal or a run is judged by its parts,
@@ -99,8 +96,7 @@ agent is a step of the call (`approve_step`) under the tool it amounts to,
 which the daemon decides as that tool's call from the model would be, by its
 rules, its gate and its sandbox. An `if` is a `shell` command in the agent's
 sandbox, where it runs at each fire (one it did not write runs outside it, and
-is asked so); another agent it wakes is `send_message`; an agent it starts is `start_task`, refused as a start is to a
-confined agent no one reviews. An add that only wakes the agent asks nothing,
+is asked so); another agent it wakes is `send_message`. An add that only wakes the agent asks nothing,
 nor does a removal of one of its own; a removal of another's asks that one's
 parts, and a run the parts of the one it runs. Whose automation it is goes by
 the agent's id in its store, never its name, which an agent of another store
@@ -121,34 +117,25 @@ sandbox. For people, scripts and other harnesses, Sonny writes
 `sonny automation`:
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL]] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--turn-budget-tokens N [--budget-counts work]] [--live] -- MESSAGE
+~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
   WHEN: --every 30m | --in 45m | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO
-~/.agent/automation ls [--after NAME]
+~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
 ~/.agent/automation run NAME
-~/.agent/automation rm NAME
+~/.agent/automation remove NAME
 ```
 
 Every reply is one JSON value on stdout; a failure is one
 `{"error": CODE, "detail": ...}` on stderr with exit 1.
 
-**Live messages.** With `--live`, the message is a template, as a live
-memory fact's text is, filled as each run starts: `source('NAME')` (what
-one of your sources printed, its `.latest`, `.events` and each topic's
-newest in `.topics`; `source('NAME:TOPIC')` for one topic alone),
-`file('PATH')` and `modified('PATH')` from the folder the automation was
-added in, `now()`, and `| ago` and `| time`. So a run starts with the data
-in its prompt instead of spending its first calls fetching it. `add` refuses
-(`live_template`, as every live template is) a message that does not read as a template, names a
-source you have not set up, or calls `tasks()`, which a run outlives; a file
-not written yet fills on a later run. A run whose blanks do not fill gets
-the message as written and a line saying why, so the run still comes. What
-it filled to is at most 32 KiB.
-
 **A broken `--if`.** A gate that cannot run, ends with anything but exit 0
-or 1, or runs past 60 s, fails the run, with the end of what it wrote to
-stderr. The agent that hears of the automation (the agent that added a
-`--start` automation, else the agent it messages) is told once
+or 1, or runs past its time, fails the run, with the end of what it wrote to
+stderr. Its time is 60 s unless the automation sets its own with
+`--if-timeout` (the tool's `if_timeout`), a span as `90s`, `5m` or `1h`,
+which only an automation with an `--if` takes; its row shows it as
+`if_timeout` in seconds. `run` waits for the gate's whole time and 30 s
+more for the send before it says `pending`; an agent's `automations` call
+waits no longer than the call may take (3 minutes) less those 30 s. The agent it messages is told once
 when it breaks, and once when it works again, as alerts go off on a change
 of state rather than on every check; the row's `checked.told` keeps
 whether the break was told. While the daemon is paused (`/pause`), a gate
@@ -192,53 +179,14 @@ run once it is done.
 **Whom.** `add` defaults to the agent whose shell runs it (`AGENT_BOT`,
 which must still match `AGENT_BOT_ID`); `--agent` names another. Either is
 pinned by its id: an agent deleted since, or a new agent under its name, is not
-reached (`bot_not_found`), and the automation ends. `--start NAME --model
-PROVIDER/MODEL [--effort LEVEL]` names an agent that does not exist yet:
-the first run makes it as Sonny makes an agent (the daemon's `create`,
-in the folder `add` ran in, with that folder's composed policy, the
-default tools and Sonny's own a task has: the memory tool, and `exec` while
-an MCP server is on, so an agent no one opens reaches the person's servers
-as one they open does; one an automation made before it had them takes them at
-its next run, gated as its mode gates the rest), gated by the reviewer
-and sandboxed to its folder as `sonny --new` makes one (`auto`), with the
-person's fallback for its model: one way to make an agent, so an agent no
-one opens never runs with more reach than one they do. A call the reviewer
-doubts waits in `/approvals`, as any agent's does. One an automation made
-before then, with no sandbox and no gate, is confined so at its next
-run; one the person put in `full` stays there. It is made by the agent that added the automation when one did, so
-it shows under that agent, and gives it the run's message. Its id is kept with the automation's
-state when the run settles, and later runs message it. A name an agent already has is refused at
-`add` (`bot_exists`), and an agent of that name made before the first run
-makes that run fail, naming it. The agent that added it is pinned by its
-id too: once it is deleted, `create` fails with `creator_not_found`, and the
-automation ends, keeping its row. The `create` carries the automation's own
-request id, so a run cut short after the daemon made the agent asks again
-and gets that same agent, and no other.
-
-`--fresh` (with `--start`) makes a new agent for each run instead, `NAME-N`
-for run N, so no run reads another's conversation: what lasts between runs
-lives in files and memory, as a cron job's does. Sonny's own nightly memory
-cleanup runs so; an automation an agent sets up keeps one agent unless asked.
-Each is made as the one agent above is. A run is numbered when its time
-passes its `--if`, and the number is on the automation's row (`run`) before
-its agent is made: a run cut short and taken again is another attempt at
-the same run, whose `create` (request id `trigger-GENERATION-N`) and
-message (`…ID.run`) the daemon takes once. Runs go one at a time: a run's
-run waits for the run before to end (the daemon's `wait`, up to a day; a
-run still working then is skipped), reads how it ended, and says so on its
-first line when it did not finish (`[automation NAME · run N · TIME · WHY]`,
-then `Run N-1 did not finish: failed: provider_failed. Its conversation is
-NAME-(N-1).`). The row keeps three agents at most: the run under way, the
-latest that finished and the latest that did not; an agent a later run
-replaces there is deleted. An agent of a run deleted by hand ends that run,
-not the automation. A run passes over a `NAME-N` an agent already has, so
-NAME may be an agent's, and it is at most 117 bytes, so `NAME-N` fits the
-daemon's 128. A run's message is kept on the row before it goes, so an
-attempt cut short sends it again as it was. A memory tool call in a run's
-turn, and a change from a run's shell through `~/.agent/memory`, is the
-automation's, so an open memory cleanup belongs to the automation, and a run
-that carries on one cut short changes it as its own. An automation
-replaced with or without `--fresh` starts its agents over.
+reached (`bot_not_found`), and the automation ends. An automation has one
+job, as a cron line or a scheduled message does: it puts its message into
+the conversation of an agent that is there already. An agent for a job is
+made first, with `start_task`, and named with `--agent`. A message to a
+closed agent reopens it, as any message does. Each automation records the
+agent whose shell added it, by name and id (`--by`, `--by-id`): an agent's
+`automations` tool lists, reads and removes the ones it added and the ones
+that wake it, and no other.
 
 **What else.** `--if CMD` runs `sh -c CMD` in the folder
 `add` ran in, with the `PATH` `add` ran with and `AGENT_SOCKET` and
@@ -248,32 +196,27 @@ to 60 s, in its own process group, which ends with it. One an agent added
 through `agent sandbox --bot` (protocol 54): in its sandbox, with its
 variables (`$SONNY_STATE` too), reaching the daemon through its own socket,
 since an agent can rewrite what its gate runs; that agent gone, the check
-could not run (exit 125). One the person added, or Sonny (an ask's deadline,
-the memory cleanup), runs as the person. The definition says which
+could not run (exit 125). One the person added, or Sonny (an ask's
+deadline), runs as the person. The definition says which
 (`--if-by NAME --if-by-id ID`, or `--if-by-person`); one from before 0.9.0
 says neither and could be an agent's, so it does not run: each check fails,
-told once, until the automation is added again, but for Sonny's own two,
-known by their whole text. It answers as `test`
+told once, until the automation is added again, but for Sonny's own, known
+by its whole text. It answers as `test`
 and `grep -q` do: exit 0 sends, and exit 1 skips that run and records
 nothing but, for `--commit`, that its commit was seen; any other exit, a
 signal or a command that is not there could not check, and fails the run
 (below). So a heartbeat whose check finds
 nothing to do costs one process and no model call. A one-off whose check
 says no ends, listed as not sent.
-`--runs N` ends the automation once N messages went out; a run after that
-(its end could not unload it) only tries to end it again.
+`--runs N` ends the automation once its time or event came N times,
+whatever came of each: a message sent, its `--if` saying no, or its agent
+busy, as iCalendar's `COUNT` counts occurrences; a run asked for with `run`
+is not one of them. Its row keeps both counts, `ticks` and `sent`.
 `--until 'YYYY-MM-DD HH:MM'`, local time, ends it at that time: its first run
 from then sends nothing and ends it, its row saying `last ended: its until
 came`. A follow's `until` and `runs` end it the same way (LOOKOUT.md).
-`--turn-budget-tokens N` submits each message with that turn cap, so one
-runaway run ends at it, on a reply, instead of spending the agent's whole
-lifetime budget. The cap counts every request's input, the agent's history
-included, so the tool and the skill tell agents to set one only when the
-person asks for a spending limit: in the 11-01 eval every agent that capped
-its own job (4k to 12k tokens) saw its first run spend it on 29k to 42k of
-history. `--budget-counts work` with it counts the run's work instead, what
-it adds and writes, not the history it re-reads, as the memory cleanup's
-cap does. Each message the
+No token budget caps a run's turn: the daemon offers turn budgets, and
+Sonny's automations use none. Each message the
 agent gets starts with one line, `[automation NAME · YYYY-MM-DD HH:MM · why]`,
 the local run time and what started it (its time, `file PATH`, `commit REPO
 at SHA`, or `run now`), so a
@@ -285,15 +228,14 @@ Submissions carry `origin: "automation"`; the lookout's notes carry `origin:
 otherwise. `add` with a name in use and the same definition changes nothing
 and returns that automation with `"duplicate": true`, so a retried `add` is
 safe; with another definition it is refused as `automation_exists`, whose
-`field` names the first that differs (`when`, `bot`, `start`, `message`,
-`if`, `runs`, `turn_budget_tokens`, `commit`, `dir`, `daemon`,
-`store_id`): `rm` it
+`field` names the first that differs (`when`, `bot`, `message`, `if`,
+`runs`, `until`, `by`, `commit`, `dir`, `daemon`, `store_id`): `remove` it
 first. A name differing from another only in case is refused
-(`name_taken`), since macOS folders would give both one file, and `rm` finds
-an automation only by the name as stored; `rm` of a name not there is
-`automation_not_found`. `ls` returns 64 automations per page, with `next_after`
+(`name_taken`), since macOS folders would give both one file, and `remove` finds
+an automation only by the name as stored; `remove` of a name not there is
+`automation_not_found`. `list` returns 64 automations per page, with `next_after`
 for `--after NAME`; only the current page's messages are retained. `run NAME` asks for a run and returns
-`{"name", "ran": true}`; what the run did shows in `ls`. An ask is a file
+`{"name", "ran": true}`; what the run did shows in `list`. An ask is a file
 in the automation's queue folder, `~/.agent/automations/NAME.asks`, and a ring
 of the scheduler's doorbell: the scheduler runs the automation's run while an
 ask is there, one at a time, and runs it again when a run ends with one
@@ -312,7 +254,7 @@ Each is one file, `~/.agent/automations/jobs/NAME.json`, its definition: what
 the scheduler runs for it (`program`), with what environment besides the
 scheduler's own, its calendar entries and the path it watches. Its program
 arguments carry the agent and
-its id (or the agent to start, its model and effort, and who added it), the
+its id, the agent that added it and its id, the
 store and the socket of the shell it was made from (an agent's shell has
 both), the store lineage its daemon announced, the one-off's time, the
 repository, the folder, the reply agent and its id, the gate, the run limit,
@@ -336,9 +278,9 @@ does nothing (the slack keeps a one-off whose Mac changed time zone since,
 since the scheduler follows the new zone's clock), and one more than half a year
 after it is that entry's next year: it sends nothing and ends as `missed`.
 What the run did (`sent` with the turn and any `reply`, `skipped`, `gone`,
-`missed` or `failed` with why), with the messages sent so far, the agent it
-started and the commit it saw, is kept in `~/.agent/automations/NAME.json`,
-which `ls` and `show` return. Automations are local to this machine. Only
+`missed` or `failed` with why), with the times its schedule came and the
+messages sent so far, and the commit it saw, is kept in `~/.agent/automations/NAME.json`,
+which `list` and `show` return. Automations are local to this machine. Only
 the scheduler starts a run, so no two of one automation ever run at once.
 
 An automation's state is two things: its definition and its state file. Every
@@ -348,12 +290,12 @@ can leave is listed and removable:
 - **Adding** writes the definition and rings the scheduler. When no
   scheduler can run (no user manager on Linux), the definition goes again
   and `add` refuses with `automations_unsupported`. A definition there
-  already, readable or not, is never replaced: `rm` first. Each
+  already, readable or not, is never replaced: `remove` first. Each
   installation has a generation ID, and listing and runs only use a state
   file of the current generation, so an automation made again under an ended
   one's name starts afresh.
 - **Running** records its result and ends an automation that is over (a one-off,
-  one whose agent or, for `--start`, adding agent is
+  one whose agent is
   gone, one that reached `--runs` or its `--until`), both under the lock
   and only while the definition is still the one it ran for: an automation
   removed while its message went out is left as it now is. A one-off that
@@ -364,7 +306,7 @@ can leave is listed and removable:
   `last.turn_error` until it is removed, as systemd keeps a failed unit
   until `reset-failed`. One that ends without delivering (its agent
   gone, the daemon unreachable, `missed`) loses its definition but keeps
-  its last result, so `ls` lists it as not delivered, and why,
+  its last result, so `list` lists it as not delivered, and why,
   until it is removed. When that result cannot be written, the definition
   stays, listed, rather than ending with no trace. A one-off its `--if`
   says no to at its time leaves nothing, its result included: nothing came
@@ -376,11 +318,11 @@ can leave is listed and removable:
 - **Listing** shows a one-off still there two days after its time as
   `missed: true` (the scheduler did not run it, as when the machine was
   off, or its end was cut short), and a
-  definition that cannot be read as a row with its `problem`, which `rm`
+  definition that cannot be read as a row with its `problem`, which `remove`
   removes.
 
 The files are written, synced, renamed and their folder synced; deletions
-sync their folder too. `add`, `rm`, `run`, a run's result and end, and
+sync their folder too. `add`, `remove`, `run`, a run's result and end, and
 Sonny's refresh take a lock (`~/.agent/automations/.lock`) around their
 changes, and the refresh reads each definition again under it. Sonny's
 start removes the temporary of a write that died before its rename: every
@@ -404,7 +346,7 @@ Rather than creating one OS background item per automation, Sonny installs **one
 - Runs at most one concurrent run per automation (per-file lock in `~/.agent/automations/.scheduler`) and up to `max(8, 4 × CPUs)` runs in parallel in fair wait order.
 - Tracks missed schedules in `looked` / `looked.log`, watches `--file` paths every 2s, wakes immediately on the `~/.agent/automations/.ring` FIFO, and re-execs itself on Sonny upgrades or system timezone changes.
 - Starts daemons on Linux in an independent scope (`systemd-run --user --scope`) so the daemon outlives the job.
-- `/background` and automation listings check unit health passively and report `scheduler_not_running` if the service failed.
+- `/background` and automation listings check unit health passively and report `scheduler_not_running` if the service failed; a listing where the service manager could not be asked (an agent's sandbox with no way to the user's bus) reports `scheduler_state_unknown` instead.
 
 ![/background when the scheduler's systemd unit failed: one line under Automations, in systemd's words](sonny/scheduler-not-running.png)
 
@@ -438,8 +380,16 @@ show` of the unit's `LoadState`, `ActiveState`, `SubState`, `Result` and
 and when the job does not run the automations' heading has one line under
 it in the service manager's own words, `✗ scheduler not running · failed
 (Result: resources) · restart counter is at 5`. A listing of automations
-(the `automations` tool, `sonny automation ls`) that lists any adds
-`scheduler_not_running` with the same words. Nothing is started, restarted
+(the `automations` tool, `sonny automation list`) that lists any adds
+`scheduler_not_running` with the same words. Only a read the service
+manager answered says the job does not run: when `systemctl --user show`
+exits with an error or fails to start, or there is no systemd user manager
+to ask, or `launchctl print` fails for the job and for its domain too (a
+domain that prints without the job is a job not loaded, which does not
+run), the system could not be asked from here, as in an agent's sandbox
+with no way to the user's bus. A listing then says `scheduler_state_unknown`
+with the system's own words, and `/background` draws no line. This is
+decided by exit status, never by the words. Nothing is started, restarted
 or alerted, and the person's own drop-ins are not read.
 
 The job runs `sonny scheduler`. It reads the definitions in
@@ -487,11 +437,6 @@ LaunchAgents do; for automations to run while you are logged out,
 `systemd/private` in `XDG_RUNTIME_DIR`, or in `/run/user/UID` when that is
 unset), `add` refuses with `automations_unsupported`.
 
-The scheduler's own job was `me.lydakis.agent.scheduler.TAG` before
-0.9.0; Sonny's start lets that go and makes the job again as
-`sonny.scheduler.TAG`, once (an `upgrade::once` migration, retired at
-0.11.0), so the label names no one.
-
 Automations were triggers before 0.8.0. Prompts sent then still carry
 `origin: "trigger"`, which Sonny reads as an automation's.
 
@@ -537,7 +482,7 @@ Agents use the `memory` tool (answered by the tool host outside the sandbox, no 
 ~/.agent/memory save NAME --type TYPE --description TEXT --source TEXT [--external] [SCOPE] -- TEXT|-
 ~/.agent/memory rm NAME [SCOPE]
 ~/.agent/memory index | check | said [SINCE_MS] | changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
+~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
   # SCOPE: --user | --project NAME (default: current folder's project)
 ```
 
@@ -547,9 +492,9 @@ Agents use the `memory` tool (answered by the tool host outside the sandbox, no 
 
 ### Nightly cleanup
 
-Memory stays compact and accurate through a scheduled `memory-cleanup` automation (enabled automatically when you first open a lead, default `03:30` via `--fresh`, 1M token cap):
+Memory stays compact and accurate through a nightly cleanup, memory's own job on Sonny's scheduler (enabled automatically when you first open a lead, default `03:30`, a new agent each night, no token budget):
 
-- **Skips quiet nights:** Gated by `--if` running `memory changed`, which checks for saved/removed facts, stale `work` facts (> 3 days old), or new human messages since the last run.
+- **Skips quiet nights:** Runs only when `memory changed` says so, which checks for saved/removed facts, stale `work` facts (> 3 days old), or new human messages since the last run.
 - **Extracts & reflects:** Reads what you wrote and reacted to since the last cleanup (`memory said`), mines recurring habits/preferences/confirmations (`confirmed` / `pushed_back`), removes facts pushed back on more than confirmed, retires stale `work` facts, and folds related facts when indexes exceed the 16 KiB head (`over_head`).
 - **Safety rollback (`loss_guard`):** `~/.agents/memory` is a local git repo (never pushed). `cleanup start` snapshots the folder; if `cleanup finish` removes > 25% of lasting facts (and > 2, excluding folded text), it rolls back automatically while preserving concurrent saves from other agents.
 
@@ -564,7 +509,7 @@ Markdown file of at most 16 KiB with front matter (`name`, `description`,
 `verified`, `external` when it is so, and `confirmed` and `pushed_back`,
 how many times the person confirmed or pushed back on it, when not zero, as
 ExpeL's insights and ACE's playbook bullets keep helpful and harmful
-counts; a save that leaves a count out keeps it), and `live` when it is so (below). The person's facts are in `~/.agents/memory`, a project's in
+counts; a save that leaves a count out keeps it, and one may give `verified` an earlier day, never a later one, as a fold keeps the oldest among its facts'), and `live` when it is so (below). The person's facts are in `~/.agents/memory`, a project's in
 `~/.agents/memory/projects/NAME`, outside the checkout, so its lead and every
 task's worktree share one copy whatever is committed (a task's worktree
 starts at the last commit, so an uncommitted AGENTS.md line never reaches
@@ -637,7 +582,7 @@ each time it starts, a script that runs it as
 ~/.agent/memory check [SCOPE]
 ~/.agent/memory said [SINCE_MS]
 ~/.agent/memory changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
+~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
   SCOPE: --user | --project NAME; none: the project of this folder
 ```
 
@@ -779,31 +724,41 @@ AGENTS.md line, which it keeps for rules every agent and collaborator must
 follow.
 
 Memory grows by saves, so a nightly cleanup keeps it small and true. It is
-a skill and an automation, not part of the daemon. `schedule` adds
-the automation `memory-cleanup`: at 03:30 by default (`--cron` moves it)
-each run starts an agent of its own (`--fresh`), `memory-cleanup-N`, in
-`~/.agents/memory` on the model given, and sends it "Clean up memory as the
-memory-cleanup skill says." The automation's `--if` runs `changed`, which Sonny answers true also
-when the person wrote to any agent since the last finished cleanup
-started (starting a stopped daemon to read it, as a run would), so a night after nothing was saved or removed and nothing said
-costs no turn. Each turn is capped at 1,000,000 tokens, and each night
-starts a conversation of its own, so a call carries only that night's work.
+a skill and a job of Sonny's scheduler, not part of the daemon and not one
+of the person's automations, as Codex runs its memory consolidation itself.
+`schedule` writes its definition, `~/.agent/automations/jobs/@memory-cleanup.json`
+(a name no automation can take), whose program is `sonny memory cleanup
+run`: at 03:30 by default (`--cron` moves it), when `changed` says there is
+work (which Sonny answers true also when the person wrote to any agent since
+the last finished cleanup started), it starts a new agent,
+`memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
+makes one, sends it "Clean up memory as the memory-cleanup skill says.",
+waits for its turn to end, and deletes the night before's agent. So a night
+after nothing was saved or removed and nothing said costs no turn, and no
+night reads another's conversation; one night's is there to read until the
+next ends. No token budget caps its turn. What its nights did, and the agent
+under way, is `~/.agent/sonny/memory-cleanup.json`, written before each step,
+so a night cut short is carried on by the next, under the same request ids,
+which the daemon takes once. A memory tool call in a night's turn, and a
+change from its shell through `~/.agent/memory`, is the cleanup's, so an
+open cleanup belongs to it whichever night started it. `/background` shows
+it as `memory-cleanup` in a window when its last night failed.
 It is on by default: the first Sonny to open a lead schedules it on that
 lead's model (`schedule --model`), in the background, and tries again at
 its next start if it could not (no scheduler). Until it is, `/background`
 shows `memory-cleanup` as not scheduled, in every window, with the error
 the scheduling gave (kept in `~/.agent/sonny/cleanup-not-scheduled.json`).
-Once scheduled it is the
-person's: removed with `~/.agent/automation rm memory-cleanup`, it stays
-removed, since `~/.agents/memory` being a repository says it was scheduled
-once, and `schedule` turns it on again. `schedule` again replaces the automation:
-without `--model` it keeps the model (and effort) it runs on, and without
-`--cron` its time, so moving the time is one call. A cleanup Sonny
-scheduled before 0.9.0 kept one agent across runs; the first Sonny of
-0.9.0 to open a lead schedules it again, fresh, keeping its model, effort
-and time (upgrade migration `cleanup-fresh`, retired at 0.11.0); one that
-messaged its agent and so names no model runs on the lead's. One the person
-renamed, sent other words, or removed is left as it is. The `memory-cleanup` skill
+Once scheduled it is the person's: turned off with `~/.agent/memory
+unschedule` (or `x` in `/background`), it stays off, since
+`~/.agents/memory` being a repository says it was scheduled once, and
+`schedule` turns it on again. `schedule` again replaces it: without
+`--model` it keeps the model (and effort and speed) it runs on, and without `--cron`
+its time, so moving the time is one call. The cleanup an earlier Sonny
+scheduled as the automation `memory-cleanup` moves to the job the first time
+a Sonny after 0.10.9 opens a lead, keeping its time, model, effort, speed and daemon
+(upgrade migration `cleanup-job`, retired at 0.13.0); one that messaged its
+agent and so names no model runs on the lead's. One the person renamed or
+sent other words is left as it is. The `memory-cleanup` skill
 ([SKILL.md](../sonny/skills/memory-cleanup/SKILL.md)) merges duplicates,
 drops superseded facts and dates relative ones, with `save` and `rm` only,
 and never removes a lasting fact for its age alone.
@@ -908,11 +863,7 @@ Sonny knows, never fields an agent sets (George, 11-15). Each post also
 names the project its author is named in (`project`), as the tool host
 names its tasks: by the lead its line runs from, so a dotted project such
 as `shop.web` is told from `shop`. A thread is the project its first post
-is, and the listing says it. The first window after an upgrade names it
-on every post written before, once, from a whole listing of the agents:
-an author still there by its lead, one gone by the longest start of its
-name a lead is named for, else its name up to the first dot (migration
-`commons-projects`). The listing and `search` take a `filter`, an event
+is, and the listing says it. The listing and `search` take a `filter`, an event
 pattern as follows take one (docs/LOOKOUT.md), on what Sonny wrote of a
 post: `by`, `by_id`, `at`, `model`, `project`, `sonny`, `external` and
 `title`; the listing keeps the threads whose first post it matches, and
@@ -1039,12 +990,12 @@ stay, and `/commons` still shows them.
 Boards are places in the commons (e.g. `shop` or `shop/typed-errors`) where a task's agents **take work** rather than wait to be given it. A board is a field on a post and a step is a field on a reply, so there is one commons tool and no second system.
 
 - **Commons tool:** `post` with `board` starts a thread there, and with `work: true` it is work (`needs`, `labels`, `for` agents or `profile:NAME`). `reply` with `do` moves it: `take`, `drop`, `done`, `fail`, `open`. A reply that only changes fields is stored as `set`.
-- **Event-sourced, no lease:** State (`open`, `waiting`, `taken`, `done`, `failed`, `canceled`) is read from the thread's posts. Finishing what work needs opens it. A closed holder's work can be taken over. A turn that ends holding work the agent wrote nothing about is told once, as a `holding` event; no timer asks again.
+- **Event-sourced, no lease:** State (`open`, `waiting`, `taken`, `done`, `canceled`) is read from the thread's posts. Finishing what work needs opens it. A closed holder's work can be taken over. A turn that ends holding work the agent wrote nothing about is told once, as a `holding` event; no timer asks again.
 - **Follows that steer:** posts in work's threads reach the holder and posters at once, with why; a plain thread on a board is followed as one on no board, and a follow the agent changed stays as it set it. Opening or taking work follows its board (`board.NAME`); a task's agents follow it for work opening or dropped alone, and change that with their follows tool.
 - **News addressed to an agent:** `@NAME`, being asked to take work, and still holding work at a turn's end are commons events (`mentioned`, `asked`, `holding`) with `to` naming the agent, heard through one ordinary follow, `to-me`, that it can digest, filter or remove.
 - **Invites and `for`:** a plain thread on a board draws invites as one off a board does. Work draws none of its own: a turn that opens work on a board sends one round of invites for that board at its end, listing the work it opened and asking for a draft, a fix or a finding that bears on it, said in that work's thread, under the day's budget, three agents and the golden ticket when drawn. `for` asks the agents it names as soon as the work opens, outside the day's budget, and an agent started later as that profile is asked at start.
-- **Tasks hold agents:** `start_task` takes `agents`, a mix of `{model, profile, effort, count}`, and `board`. Started with a task's name on a board, they join it as its next numbers.
-- **UI & toggle:** `/commons` shows a **Boards** section above threads; a board that holds no work, only plain threads, has no mark and no counts, and a plain thread on a board names its board in the list. `m` lists work among the threads (`m work`, then `m no work`). A board's page lists work by state, then its plain threads, each writer a link as a holder is, and shows when each holder last wrote and work kept for agents nobody listed (`nobody eligible`). Disable with `[sonny] boards = false`.
+- **Tasks hold agents:** `start_task` takes `agents`, a mix of `{model, profile, effort, speed, count}`, and `board`. Started with a task's name on a board, they join it as its next numbers.
+- **UI & toggle:** `/commons` shows a **Boards** section above threads; a board that holds no work, only plain threads, has no mark and no counts, and a plain thread on a board names its board in the list. `m` lists work among the threads (`m work`, then `m no work`). A board's page lists work by state, then its plain threads, each writer a link as a holder is, and shows when each holder last wrote, who paused paused work, since when and what it waits on (its pause post's words), and work kept for agents nobody listed (`nobody eligible`). Disable with `[sonny] boards = false`.
 
 ![/commons with boards, at 150, 120, 60 and 44 columns](sonny/commons-boards.png)
 
@@ -1062,8 +1013,11 @@ given, as on Vercel Board, whose channel is our board (George, 11-20). It
 is a path whose first part is a project, as `shop` or `shop/typed-errors`,
 made by its first thread and never moved. A board holds plain threads
 beside work. Work is a commons thread on a board with where it stands:
-open, waiting on the work it `needs`, taken by one agent, done, failed or
-canceled. The commons tool carries it all (George, 11-21: one tool, five
+open, waiting on the work it `needs`, taken by one agent, done or
+canceled (with why, as GitHub's closed as not planned; George, 12-01).
+`fail` cancels it: its holder's, or its maker's or the project's lead's,
+held or not, and its post names under `needed_by` the work on the board
+that needs it and waits on it still. The commons tool carries it all (George, 11-21: one tool, five
 verbs). `post` with `board` starts a thread there, and with `work: true`
 it is work, with its `needs`, its `labels` and `for`, a list of agents'
 names and `profile:NAME` entries that alone may take it. Its title is one
@@ -1097,7 +1051,11 @@ settles its work; its maker or the project's lead may drop it from a live
 holder too, with why, which the old holder hears at once. The maker's
 `fail` on work nobody holds cancels it. The commons listing and search
 show each thread's board and state and filter on `board`, `state`,
-`holder`, `labels`, `for`, `needs` and `do`. An upgrade renames earlier
+`holder`, `labels`, `for`, `needs` and `do`, and on `takeable`, true for
+work the caller can take now: open on its project's board, kept for
+nobody or for it, as `take` checks it (`board::takeable`). A thread name
+already taken is refused naming the board that holds it and its title
+there, or saying it is a thread outside any board. An upgrade renames earlier
 boards' steps once (`board-steps-renamed`), turns a `for` string into a
 list, and removes the board skill.
 
@@ -1187,7 +1145,7 @@ a matching profile is asked when it starts.
 
 `start_task` takes `board`, one of the starting agent's project, and
 `agents`, a mix of entries each with its own `model`, `profile`,
-`effort` and `count`. Several agents are named the task's name and their
+`effort`, `speed` and `count`. Several agents are named the task's name and their
 number (`shop.errors.1` on), each in a folder of its own with the same
 brief; started with the name of a task already on the board, they join it
 as its next numbers. Each agent follows the board, and its brief ends
@@ -1206,7 +1164,9 @@ included.
 
 `/commons` draws boards from the same summaries, with no model call and no
 daemon call (Sonny Rulebook, Commons): a **Boards** section over Threads,
-a row a board, this window's project's first, then by name; finished
+a row a board, this window's project's first, then by name, its mark
+its most pressing work's and a red `✗` only when all its work was
+canceled (George, 12-01: one canceled item blocks nothing); finished
 boards (all work done or canceled, no post in seven days) fold into one
 last row. A board that holds no work, only plain threads, has no mark and
 no counts: its name, in the column the other names are in, and its age.
@@ -1223,8 +1183,7 @@ whom it is kept for down to `nobody eligible`, and only then cuts its
 title at a word; its mark, its holder and `nobody eligible` stay. A
 board with nothing on it says `No work is on this board now.` Work opens
 as its thread, with a row for where it stands and a muted row per step;
-its maker's `fail` on work nobody held reads `canceled it`, any other
-`failed it`. `ctrl+f` finds in the list and on a board's page. A holder is
+a `fail` reads `canceled it`, whoever wrote it. `ctrl+f` finds in the list and on a board's page. A holder is
 `closed` when the window's last count of agents no longer lists it. In
 `/status` and the pane's list of agents a task with several agents is one
 row, its agents under it (**StatusView**, **Pane**). With boards off,
@@ -1300,7 +1259,7 @@ reply, as a task is. A task that will change files still starts with
 `sonny upgrade` updates Sonny and its matching daemon cleanly with zero lost work:
 
 - **Homebrew (`sonny` / `sonny-nightly`):** Runs `brew update` and upgrades both formulas (or reinstalls nightly when `main` advances).
-- **Static Linux tarball (`install.sh`):** Downloads the latest release, verifies SHA-256 (and GitHub build attestation if `gh` is signed in), unpacks to `PREFIX/opt/sonny-VERSION-linux-ARCH`, and atomically updates `PREFIX/opt/sonny` and `PREFIX/bin/sonny`. (`--download` stages without switching.)
+- **Release tarball (`install.sh`, Linux or macOS):** Downloads the latest release, verifies SHA-256 (and GitHub build attestation if `gh` is signed in), unpacks to `PREFIX/opt/sonny-VERSION-OS-ARCH`, and atomically updates `PREFIX/opt/sonny` and `PREFIX/bin/sonny`. (`--download` stages without switching; the next window switches when auto update is on.)
 - **Source / Cargo builds:** Skips download and runs the handover steps below for the installed binary.
 
 **What happens during handover:**
@@ -1334,11 +1293,12 @@ where its program is, as Codex does:
   latest release's tarball is downloaded, checked against its published
   sha256 and, when the GitHub CLI is signed in, against the release
   workflow's build attestation, unpacked to
-  `PREFIX/opt/sonny-VERSION-linux-ARCH`, and `PREFIX/opt/sonny` and
+  `PREFIX/opt/sonny-VERSION-OS-ARCH` (`linux` or `darwin`), and `PREFIX/opt/sonny` and
   `PREFIX/bin/sonny` are linked to it, each link made beside the old one
   and moved over it. Earlier versions stay, as install.sh leaves them.
   `--download` stops once it is unpacked and checked, switching nothing;
-  the next `sonny upgrade` finds it there and links it.
+  the next `sonny upgrade` finds it there and links it, as does the next
+  window opened while auto update is on.
 - Anything else (a checkout's build, `cargo install`) is left to how it was
   built, and the rest below still runs for this build.
 
@@ -1349,8 +1309,7 @@ Code's updater does; and none runs from an agent's shell, since replacing
 the daemon waits on that agent's own turn.
 
 The old Sonny then runs the new one (`sonny upgrade --installed VERSION`,
-which every later release keeps; 0.10 also takes an older Sonny's
-`sonny update --installed VERSION`, for that release only), which does the rest, since only it knows
+which every later release keeps), which does the rest, since only it knows
 how: `agent start --replace` replaces the daemon running now with the
 new one's, whether or not the protocol changed (an upgrade that kept the
 protocol would otherwise leave the old daemon running), and even when it
@@ -1403,6 +1362,18 @@ a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
 
 </details>
+
+### Auto update
+
+A release tarball install keeps itself current the way Claude Code's native install does ([auto_update.rs](../sonny/src/auto_update.rs)): checked at a window's start and every 30 minutes, downloaded in the background, taken at the next launch.
+
+- **Check:** once per machine, whatever the windows: a window looks at `~/.agent/sonny/auto-update.checked` once a minute and, when the last check is 30 minutes old, touches it and runs `sonny upgrade --auto` in a process of its own (output in `~/.agent/sonny/auto-update.log`). It takes `sonny upgrade`'s lock without waiting, so it never runs beside an upgrade (an upgrade started while it runs, as a linked machine's upgrade starts whenever the link connects, waits for it), and asks GitHub for the latest release with one `curl -I`, as `sonny upgrade` does. Nothing of it runs on the window's drawing path or in the daemon.
+- **Download:** a newer release is downloaded, checked and unpacked beside the running one, exactly as `sonny upgrade --download` does, and nothing is linked. The check is the release workflow's GitHub build attestation, verified inside Sonny as `gh attestation verify` verifies it, with no GitHub CLI: Sigstore's certificate chain, transparency log entry and signature against Sigstore's public root built into Sonny, signed by `release.yml` on `main` on a GitHub-hosted runner, for a statement naming this tarball by name (so its version) and digest. The bundle is published beside each tarball (`NAME.tar.gz.sigstore.json`); for a release from before that, GitHub's attestations API (no sign-in) lists it. A release that fails the check is never taken; one that cannot be reached is tried again at the next check. Open windows' footers say `0.12.3 ready · next window opens on it`.
+- **Switch:** the next Sonny window you open (not a side chat or a task in the pane) checks that the new release runs here, links it, and opens as it, in the same terminal with the same arguments. That window replaces the daemon as `sonny upgrade` does (running turns park and continue; shell commands still running end, as with any upgrade), puts the companions on the new build, brings agent-browser and agent-desktop to its versions, and says `Updated to 0.12.3 from 0.12.2`. Every other window reopens on it as it reconnects, with its draft (`Sonny was upgraded; this window reopened on 0.12.3`). The two newest releases and the running one are kept in `PREFIX/opt`; older ones are removed.
+- **Not switched before:** the release is staged rather than linked because any newer client that meets an older daemon replaces it at once, so a newer Sonny linked early would switch the daemon at whatever moment an automation or script ran.
+- **Failure:** a download that fails its checks, or a release that does not run here, is shown in red, `Auto-update failed · sonny upgrade`, and that version is never tried again on its own; `sonny upgrade` tries it and says why. A check that cannot reach GitHub is only logged.
+- **Homebrew:** formulas build from source and cannot stage, so a Homebrew install is not updated in the background (as Claude Code leaves package managers manual); its footer says `0.12.3 is out · sonny upgrade`. Moving to the release install once (`brew uninstall sonny agent`, then `install.sh`) gives a Mac auto update. A nightly or a build from source is never checked.
+- **Off:** `[sonny] auto_update = false` (or `/config`, This machine) stops the check, the download and the switch; `sonny upgrade` works either way.
 
 ## Skills
 
@@ -1477,11 +1448,9 @@ each is offered once, then noted in
 A change that leaves the person's state to be moved brings the move with it
 ([upgrade.rs](../sonny/src/upgrade.rs)). A rewrite a script does the same
 everywhere is a migration, code that `upgrade::once` runs once and records.
-Migrations run where Sonny starts: before its config is read, and at a
-window's start and `sonny upgrade`'s, before the daemon and its companions
-start on the new build; those that need a whole listing of the agents run
-right after the window connects, off its way. Never in the lookout, whose
-one job is passing events on.
+Migrations run where Sonny starts: at a window's start and `sonny
+upgrade`'s, before the daemon and its companions start on the new build.
+Never in the lookout, whose one job is passing events on.
 What needs judgment or reaches the person's own things is an upgrade step:
 words in `sonny/upgrades/ID.md` (a first line `Feature: ROW` naming its
 register row) and a check in code that says when it is done. The note asks
@@ -1505,7 +1474,7 @@ keep the index they were created with.
 
 ## Tool host
 
-Sonny's agent tools (`start_task`, `remove_task`, `memory`, `automations`, `follows`, `commons`, `exec`, `workflow`, `browser`, `desktop`, `margin`, `live`, `show_agent`, `new_project`, `react`, `ask`) are answered by the daemon companion `sonny-tool-host` (`sonny tool-host --store STORE --socket SOCKET`).
+Sonny's agent tools (`start_task`, `remove_task`, `memory`, `automations`, `follows`, `commons`, `exec`, `workflow`, `browser`, `desktop`, `margin`, `live`, `show_agent`, `new_project`, `react`, `ask`, `report_problem`) are answered by the daemon companion `sonny-tool-host` (`sonny tool-host --store STORE --socket SOCKET`).
 
 - Runs independently of `sonny-lookout` so slow MCP calls, workflows, or browser sessions never delay event delivery.
 - Stays alive when all Sonny windows close (`STORE.tool-host.lock`, `STORE.tool-host.sonny`, `STORE.tool-host.cursor`), exiting 30s after the daemon stops.
@@ -1665,7 +1634,7 @@ approval_mode = "approve"
 ### Managing and importing servers
 
 - `sonny mcp add NAME -- COMMAND ARGS` (or `--url URL`), `sonny mcp remove NAME`, `sonny mcp list`, `sonny mcp tool`, or `/mcp` in Sonny.
-- A server behind AWS IAM: `sonny mcp add NAME --url URL --sigv4 SERVICE --region REGION` (`sigv4` and `region` in its entry). Every request to it, tools and events alike, is signed with AWS Signature Version 4 over its body, with keys from the AWS chain; Sonny stores none.
+- A server behind AWS IAM: `sonny mcp add NAME --url URL --sigv4 SERVICE --region REGION [--profile PROFILE]` (`sigv4`, `region` and `profile` in its entry). Every request to it, tools and events alike, is signed with AWS Signature Version 4 over its body, with keys from the AWS chain, or from the one profile it names and never the environment's; Sonny stores none.
 - `sonny mcp import` discovers servers from Codex (`~/.codex/config.toml`), Claude Code (`~/.claude.json`, `.mcp.json`), OpenCode (`opencode.json`), and Kiro (`.kiro/settings/mcp.json`). Project-local servers start unticked for safety; literal secrets are extracted into `~/.agent/keys/env` rather than `config.toml`. (Legacy SSE servers are skipped.)
 
 ![sonny mcp import](sonny/mcp-import.png)
@@ -1675,10 +1644,10 @@ approval_mode = "approve"
 Instead of dumping dozens of individual MCP tool schemas into every model prompt, Sonny gives agents **one `exec` tool** running JavaScript in sandboxed QuickJS (no filesystem, network, or timers):
 
 - Call MCP tools via `await tools.mcp__SERVER__TOOL(args)`, filter/transform in JS, and return only what matters via `text(...)` and `image(...)` (up to 20 images / 5 MiB; PNG/JPEG/GIF/WebP auto-scaled to 1568px).
-- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`.
+- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and the agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`), which stay direct calls too.
 - **Tool discovery & limits:** `ALL_TOOLS` and `tools.tool_search(query)` find tools beyond the 3,000-token TypeScript header; `store`/`load` persist small values between scripts. Limits: 256 MiB heap, 10m timeout (overridable with `// @exec: {"max_output_tokens": 1000, "timeout_ms": 60000}`), 10k-token return (full output saved to disk up to 1 GiB for 7 days), 8 concurrent in-script calls, 16 MiB per call result.
-- **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.agent/sonny/mcp`.
-- **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)).
+- **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.agent/sonny/mcp`. A script's tools come from those listings: a server is started to list it only when it has none, and one whose last start on its config failed is known by that failure, so scripts do not wait on it again; a call of one of its tools, `sonny mcp list` or `sonny mcp add`, or a changed config starts it again. A stdio server stopped gets 2 s after its stdin closes, then is killed.
+- **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)). Its servers run in the command's process group, so whatever stops the command stops them, and the command, ending, stops every one it started, all at once.
 
 ![The every-tool-call view: a lead's script ran shell once as a step of its exec call, its result under the row](sonny/code-mode-script.png)
 
@@ -1732,6 +1701,7 @@ Gateway), and `region`, in place of `bearer_token_env_var`:
 url = "https://abc123.execute-api.us-east-1.amazonaws.com/mcp"
 sigv4 = "execute-api"
 region = "us-east-1"
+profile = "ledger-account"   # optional: this AWS profile's keys alone
 ```
 
 Every request to it is signed with AWS Signature Version 4 over its body's
@@ -1742,14 +1712,17 @@ same signer: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and
 `AWS_SESSION_TOKEN`) in Sonny's environment, else what
 `aws configure export-credentials` gives for the profile `AWS_PROFILE`
 names (SSO, assumed roles, instance roles and the rest, AWS CLI 2.9 or
-later). Temporary keys are asked for again shortly before they expire,
+later). A server whose entry names a `profile`, as one that admits only its
+own account's callers, signs with what
+`aws configure export-credentials --profile PROFILE` gives and never with
+keys in the environment. Temporary keys are asked for again shortly before they expire,
 and keys are held in memory only: Sonny writes none anywhere. A signed
 server follows no redirects, so its signature and session token go to the
 URL configured and nowhere else.
 
 `sonny mcp add NAME -- COMMAND ARGS`
 (or `--url URL`, with `--bearer-token-env-var VAR` or
-`--sigv4 SERVICE --region REGION`) writes one and lists its tools, `sonny mcp remove NAME`
+`--sigv4 SERVICE --region REGION [--profile PROFILE]`) writes one and lists its tools, `sonny mcp remove NAME`
 drops it, and `sonny mcp list` starts each and says what it offers or why
 it did not start. `/mcp` in Sonny shows the same from the last listings,
 and `sonny mcp tool` prints the `exec` tool agents are given, as JSON.
@@ -1825,10 +1798,32 @@ script the agent's own tools too: `tools.shell`, `tools.read`,
 `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as
 far as the agent has them, and its model is shown `exec` in their place
 (the daemon's `steps_only` setting, `"*"`, on every agent Sonny makes or
-opens). The daemon runs each such call as a step of the `exec` call, decided
+opens). Its agent tools are on `tools` as well, `tools.send_message`,
+`tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent` and
+`tools.close_agent`, and stay direct calls too. The daemon runs each such call as a step of the `exec` call, decided
 as the same call from the model would be: the agent's rules, sandbox and
 approvals, its audit row and its stop. A command runs in the foreground,
-and one of them runs at a time. The script's result names its calls by
+and one of them runs at a time. The tools Sonny answers for the agent are
+on `tools` too, those it declared ([served.rs](../sonny/src/served.rs)):
+`tools.start_task`, `tools.memory`, `tools.follows`, `tools.automations`
+and the rest, whatever its role has. Each is a step of the `exec` call its
+daemon decides and records as the same call from the model, a gate that
+names the tool waiting for its verdict, then Sonny runs it as it runs that
+call, for the agent, its result a `CallToolResult` (an error is the
+`{"error", "detail"}` a direct call's model reads, with `isError`). Only
+`exec` stays out of scripts (a script runs no script inside it): calling
+it says it runs only as a direct call. The daemon's `wait` and `history`
+are steps too. The daemon keeps each step in the agent's history beside
+its `exec` call, so the window draws what a script did with the tools it
+draws from a direct call (`ask`, `close_ask`, `plan`, `margin`, `live`,
+`react`, `start_task`, `remove_task`, `workflow`, `send_message`,
+`spawn_agent`, `close_agent`) as it would those calls, under the script's
+row, live and when the history is read again; a script's commands and
+reads stay inside its row. A task's question or margin note from a script
+reaches its lead's lookout as one from a direct call does. A tool that
+takes steps of its own
+(`browser`, `desktop`, `follows`, `automations`) under a gate that does not
+judge `exec` too runs only as a direct call, since its steps from a script meet `exec`'s gates. The script's result names its calls by
 server or tool (`Calls: shell 2, github 1`), and so does its line in the
 window. Off, every agent's model is shown its tools again from its next
 turn, and `exec` stays only while a server is on.
@@ -1925,6 +1920,7 @@ sonny link forget laptop       # run on the host to forget a linked machine
 - **Shell and files (`tools.shell`, `read`, `write`, `edit`, `apply_patch` with `machine: "laptop"`):** In code mode, a script's call of the agent's own shell or file tool that names a machine is decided on the host as the same call would be (its rules and approvals), then runs on the laptop with `agent tool`, in the laptop's sandbox: read-only unless the link lists `writable` folders, the network off unless `network = true` with them, in the foreground, never leaving the sandbox. A call stopped on the host stops its commands on the laptop too; output past what the model sees is kept whole in a file there, named in the result for a `read` on the laptop; and commands get none of the laptop's `[shell_environment_policy] exclude` variables, `~/.agent/keys/env` keys or provider keys.
 - **Opening links & files:** On headless hosts, clicking an `http(s)` URL or large image/PDF in Sonny opens it directly on your connected laptop.
 - **Dropped files & clipboard:** Drop a file from your laptop on a Sonny window you reached over SSH and the host's Sonny fetches it over the link: a picture attaches as `[Image #n]` (HEIC and other Mac formats converted there), any other file is copied to `~/.agent/sonny/dropped` and the composer names the copy. Ctrl+V over SSH takes the picture on the laptop's clipboard. With several machines linked, the one your SSH session comes from is asked first, and alone for its clipboard; a link that is busy is asked again for up to a minute.
+- **Voice:** `/voice` in a Sonny window you reached over SSH hears you through the mic of the machine you type from, and speaks through its speaker: the host's voice helper runs `sonny link voice MACHINE` as its audio half, which carries the audio (16 kHz up, 24 kHz down, about 80 KB/s together) over the link to `sonny-voice audio` there, with its echo cancellation there too. The machine whose link comes from your SSH session lends it, as a dropped file is asked of it first; when none comes from there (a link through a proxy or a VPN arrives from another address than your terminal), another connected machine that lends voice does; with none linked, `/voice` says `✗ no microphone here: run sonny link HOST on the machine you type from`. On a Mac the helper starts responsible for itself, so macOS asks for the mic in `sonny-voice`'s name, whatever started Sonny's tool host; until that prompt is answered, on the Mac's own screen, the window's footer reads `voice waiting for mic permission`. Mac grants of this kind follow the program, so a release upgrade asks again.
 
 Configuration in `~/.agent/config.toml`:
 
@@ -1941,11 +1937,11 @@ writable = ["~/code/shop"]     # folders the host's agents' shell and file tools
 network = false                # whether their commands here reach the network, with writable folders (default: false)
 ```
 
-Error codes: `not_connected` (asleep/offline), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap). Both ends must speak link protocol 1.
+Error codes: `not_connected` (asleep/offline), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak link protocol 1.
 
 ### Upgrading linked machines
 
-Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.agent/sonny/links/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried within the hour. Builds made by hand are left alone. `upgrade = false` turns it off.
+Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. This is the same whether or not auto update is on: an end that [auto updates](#auto-update) upgrades at once too, as on any other install, and its `sonny upgrade` waits for an auto update check already running rather than failing beside it. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.agent/sonny/links/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried five minutes later until they match. Builds made by hand are left alone. `upgrade = false` turns it off.
 
 <details>
 <summary><strong>Full details: links</strong></summary>
@@ -2022,7 +2018,11 @@ The host's agents see each linked machine by name:
     `Cookies` over the kept profile's own, so signing in again in their
     own Chrome reaches the shared browser at its next start, even after a
     sign-in page there left a newer signed-out cookie, and a sign-in made
-    only in it stays. This turns off a protection Chrome
+    only in it stays. Once the person's Chrome adds or changes cookies
+    after that Chrome started for the site an agent last opened in it
+    (read by site and time, never a cookie's value), that agent's next call
+    names the site, once a site, and says the change arrives when every
+    agent's tab in it has closed. This turns off a protection Chrome
     added against copying a person's cookies; once Chrome drops that
     switch, it reads like `"own"`, and the person signs in there once more.
 
@@ -2041,8 +2041,13 @@ The host's agents see each linked machine by name:
   path comes back as a picture. A path is the agent's own, on the host:
   checked against what the agent may write before anything runs, the file
   (a screenshot, a PDF, a HAR, `diff -o`, a recording at its `stop`, up to
-  30 MB a call) comes back over the link and is written there. The linked
-  machine keeps none of it, and reads no file of its own for the agent.
+  30 MB a call) comes back over the link and is written there. A file to
+  `upload` goes the other way: checked and read on the host as the agent
+  may read it, it is sent with the call (up to 30 MB a call), and the
+  linked machine hands the browser a copy under the file's own name, kept
+  until the agent's browser session there has gone 30 minutes without a
+  call, since a page reads it when it sends the form. The linked machine reads no file
+  of its own for the agent.
 - `desktop` takes `machine` while that machine's agents could use its
   desktop (agent-desktop is installed there and it shows a desktop). The
   commands run on its desktop, checked there as its own agents' are, and
@@ -2114,10 +2119,12 @@ order beside the loop, and a message shows under the conversation at once. Older
 pages, an open card's refresh and the reads Sonny repeats every few seconds
 (tasks, the calls of agents below, their questions, margin notes) run beside it
 too, as Codex's TUI sends its ops and hears back as events. A reconnect's
-catching up (what came since the last item drawn, the turn still running, its
+read (what came since the last item drawn, the turn still running, its
 approvals and companions) is read beside the loop too, and drawn when it has
-all come. Opening a card (its first read) and `/switch` still read before they
-show.
+all come. Going to another agent, a window's start and drawing the conversation
+again (`/verbose`, a theme) show at once and say `reading…` until their read
+comes ([below](#what-a-read-shows)); `/commons` and `/status` read beside the
+loop too.
 
 The window holds only the event it is showing, as Codex's TUI takes one at a
 time. The rest wait in the connection's own queue (4,096 events or 8 MiB), so a fast
@@ -2134,6 +2141,75 @@ and the person types on while the reply streams:
 ![Before: with the daemon's answers held, Enter freezes the window, the steer still in the composer](sonny/keys-held-daemon-main.png)
 
 </details>
+
+### What a read shows
+
+Whatever waits on a read says so where its answer will appear, once the read
+has been out half a second and until the answer lands: one muted word,
+`reading…`, and after two seconds its time, `reading… 3s`, counted by the
+second as the running row counts a turn. A read that answers sooner shows
+nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One function, `reading.rs`, draws it, and the empty sentence and
+the failure (`✗ could not read usage: why`) that can take its place.
+
+- Going to another agent (`/switch NAME`, Projects, alt+arrows, alt+n,
+  ctrl+g, ctrl+6) leaves the screen as it is, cell for cell, until
+  the new one draws whole over it in one update (the Rulebook's Reading, A
+  chat that loads). While `/switch NAME` asks which agent it names, the
+  window stays on and live, drawing what comes as it would, and Esc there
+  stays on this one. What is typed meanwhile is typed in the
+  new window, in order; after Esc it is dropped, and where `/switch NAME`
+  finds no such agent it is typed here. In a pane the agent opens in the
+  window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
+  second says nothing yet: the new window drawn early, with a sign above
+  its composer, is still to be built.
+- The new window reads only what its first frame draws before drawing it:
+  it follows the agent, then reads the agent and its newest page of
+  conversation together (the page's items and the prompts of its turns
+  together too), and draws. The rest is read beside the loop once it has
+  drawn: messages sent and still waiting, a running turn's start and the
+  calls it waits on, the last turn's end, the project's companions, the
+  window's marker, the reviewer, upgrade and folder notes. The agent's
+  events wait until those reads are in, so none is lost or drawn twice, and
+  the person is told they are back beside the new window, not before the
+  old one goes. `bench/lead_switch.py` times it from Enter in Projects to
+  the conversation drawn: 28 ms at 50 agents, 35 at 5,000 and 36 at 10,000
+  (main: 36, 38, 44), and 133 ms (main: 344) behind a daemon that answers
+  every read 25 ms late.
+- A window's start draws at once: its composer, and `reading…` where the
+  conversation will be.
+- `/verbose` and a theme draw the cleared window with `reading…` on its first
+  row, and read the conversation beside the loop.
+- Read back to the first row while older rows are read, a blank row above
+  it says `reading…` until they come; it never covers a written row. Older
+  pages are read ahead, so Page Up held at 30 a second to the top of 400
+  messages never shows it.
+- A view opens at once and, half a second in, says `reading…` on the row
+  under its head until its first read lands: `/status`, `/context`,
+  `/background` (and a command's output on its page), `/usage`, `/audit`,
+  `/memory`, Projects, and a live
+  note in the margin. A key that
+  changes what a view shows (`a`, a period) keeps its rows and adds
+  ` · reading…` to its head. `/model` opens on the model in use with
+  `reading…` under it; a message `/reply` quotes says it in its quote's row,
+  and a reply `/react` picks in the composer's hint.
+
+Reads the person did not ask for (a card's refresh, the reads repeated every
+few seconds) show nothing. A test walks every command and every key that goes
+to another agent with the daemon's every reply held, and fails on a command
+that draws nothing new, a key that goes to another agent and changes a cell
+of the window it leaves, or anything that says none before its read.
+
+![Before and after, dark: /switch p1.lead with every reply held 1.5 s, at 0.3 s, at 0.8 s and once p1.lead draws](sonny/reading-switch.png)
+
+![Before and after, light: the same](sonny/reading-switch-light.png)
+
+![Before and after, NO_COLOR: the same](sonny/reading-switch-nocolor.png)
+
+![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, past two seconds](sonny/reading-start-3s.png)
+
+![Before and after: Page Up to the first row read while the older page is out](sonny/reading-scroll.png)
+
+![Before and after: /usage opened with every reply held 4 s, past two seconds](sonny/reading-view-usage-3s.png)
 
 ## Checks
 

@@ -157,9 +157,9 @@ class TriggerFireTests(ModelFixture):
             self.assertEqual(item['origin'], 'automation')
         finally:
             connection.close()
-        # A working bot is not interrupted: the fire waits behind its work,
-        # as anacron runs a missed job once, and one fire of the trigger at
-        # a time waits there.
+        # A working bot is not interrupted: the fire waits for its turn's
+        # next step, as a note does, and one fire of the trigger at a time
+        # waits there, as anacron runs a missed job once.
         self.model.release_headers = threading.Event()
         self.model.all_streaming = self.model.release_headers
         self.addCleanup(self.model.release_headers.set)
@@ -173,16 +173,26 @@ class TriggerFireTests(ModelFixture):
         self.assertEqual(again['last']['outcome'], 'skipped', again)
         self.model.release_headers.set()
         busy = next(t['turn'] for t in self.turns('p.task') if t['prompt_preview'] == 'gate')
-        self.agent('wait', '--store', str(self.store), f"p.task/{late['last']['turn']}")
+        self.agent('wait', '--store', str(self.store), f"p.task/{busy}")
+        # The turn at work took it in: a turn that never ends, taking notes,
+        # would never let a fire queued behind it start.
+        self.assertEqual(self.taken_by('p.task', late['last']['turn']), busy)
         turns = self.turns('p.task')
-        waited = next(t for t in turns if t['turn'] == late['last']['turn'])
-        self.assertGreater(waited['turn'], busy)
-        self.assertEqual(waited['status'], 'completed')
         # The skipped fires start no turn and leave no note: the waiting
-        # turn already carries what they were for, and a "not sent" note
+        # fire already carries what they were for, and a "not sent" note
         # read as the fire never waking the bot (H18).
-        self.assertEqual(len(turns), 4)
+        self.assertEqual(len(turns), 3)
         self.assertFalse(any('not sent' in t['prompt_preview'] for t in turns), turns)
+
+    def taken_by(self, bot, message):
+        """The turn that took `message` in, as the daemon lists it."""
+        connection = Connection(str(self.store) + '.sock')
+        try:
+            sent = connection.request('messages', bot=bot, after=message - 1, limit=1)['result']['messages'][0]
+        finally:
+            connection.close()
+        self.assertEqual((sent['message'], sent['status']), (message, 'taken'), sent)
+        return sent['turn']
 
     def test_a_recurring_fire_waits_for_its_first_interval(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
@@ -217,8 +227,9 @@ class TriggerFireTests(ModelFixture):
         self.model.release_headers.set()
         self.settle('p.task')
         previews = [t['prompt_preview'] for t in self.turns('p.task')][1:]
-        self.assertEqual(previews[0], 'gate')
-        self.assertTrue(previews[1].endswith(']\nLook again.'), previews)
+        self.assertEqual(previews, ['gate'])
+        # The turn at work read it at its next step.
+        self.assertEqual(self.taken_by('p.task', fired['last']['turn']), self.turns('p.task')[-1]['turn'])
 
     def test_a_fire_starts_its_stopped_daemon_on_the_socket_it_was_made_with(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
@@ -347,7 +358,7 @@ class TriggerFireTests(ModelFixture):
         # went under, which the daemon takes once; not the new message under
         # the new generation.
         submit = {'bot': 'p.task', 'bot_id': self.bot_id('p.task'), 'request_id': turn['request_id'],
-                  'prompt': prompt, 'delivery': 'queue', 'origin': 'automation', 'budget_tokens': None}
+                  'prompt': prompt, 'delivery': 'steer', 'origin': 'automation'}
         kept = {'store_id': self.store_identity(), 'generation': 'g1', 'submit': submit}
         (taking / '100.1.1').write_text(json.dumps(kept))
         # Cut short before it settled: the row has no result of it.
@@ -371,213 +382,29 @@ class TriggerFireTests(ModelFixture):
         self.assertEqual(len(self.turns('p.task')), 3)
         self.assertRegex(self.turns('p.task')[-1]['prompt_preview'], LINE.format('p.task', 'run now') + 'third$')
 
-    def test_a_start_trigger_makes_its_agent_once_and_messages_it_after(self):
-        self.agent('run', *self.common, '--new', '--bot', 'p.lead', 'hello')
-        lead = self.bot_id('p.lead')
-        work = self.path / 'work'
-        work.mkdir()
-        (work / 'AGENTS.md').write_text('Synthetic project rule.\n')
-        target = ['--start', 'p.review', '--model', 'openai/synthetic-model', '--by', 'p.lead', '--by-id', str(lead)]
-        extra = ['--dir', str(work)]
-        env = {'AGENT_PROVIDER': f'openai=responses,{self.url}'}
-        first = self.fire('p.review', 'Review the newest commit.', target=target, extra=extra, app=self.bundle(),
-                          env=env, generation='g1')
-        self.assertEqual(first['last']['outcome'], 'sent', first)
-        self.assertTrue(first['last']['started'])
-        review = self.bot_id('p.review')
-        self.assertEqual((first['started_id'], first['bot_id']), (review, review))
-        record = next(b for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout) if b['name'] == 'p.review')
-        # Made in the folder `add` ran in, under the agent that added it.
-        self.assertEqual((record['workspace'], record['created_by']), (str(work), 'p.lead'))
-        # With Sonny's tools, as an agent Sonny opens has them.
-        connection = Connection(str(self.store) + '.sock')
-        declared = lambda: [t['name'] for t in connection.request('inspect', bot='p.review')['result'].get('declared', [])]
-        try:
-            self.assertIn('memory', declared())
-            # Gated and sandboxed as `sonny --new` makes one (#404).
-            made = connection.request('inspect', bot='p.review')['result']
-            self.assertEqual(made['settings']['sandbox'], 'workspace-write', made['settings'])
-            self.assertEqual([g['tag'] for g in made['gates']], ['auto'], made['gates'])
-            self.settle('p.review')
-            # One a trigger made before it had them takes them at its next fire.
-            connection.request('configure', bot='p.review', bot_id=review, declare=[])
-            self.assertEqual(declared(), [])
-            again = self.fire('p.review', 'Review the newest commit.', target=target, extra=extra,
-                              app=self.bundle(), env=env, generation='g1')
-            self.assertIn('memory', declared())
-        finally:
-            connection.close()
-        self.assertEqual((again['last']['outcome'], again['sent']), ('sent', 2), again)
-        self.assertNotIn('started', again['last'])
-        self.settle('p.review')
-        self.assertEqual(len(self.turns('p.review')), 2)
-        # A fire cut short after the daemon made the agent, before its id was
-        # kept, asks again under the trigger's request id and gets that agent.
-        last = self.home / '.agent/automations/p.review.json'
-        kept = json.loads(last.read_text())
-        del kept['started_id']
-        last.write_text(json.dumps(kept))
-        made = self.fire('p.review', 'Review the newest commit.', target=target, extra=extra, app=self.bundle(),
-                         env=env, generation='g1')
-        self.assertEqual((made['last']['outcome'], made['started_id']), ('sent', review), made)
-        self.settle('p.review')
-        self.assertEqual(len(self.turns('p.review')), 3)
-        # A fire of a new trigger for that name finds an agent it did not start.
-        taken = self.fire('p.review', 'x', target=target, extra=extra, app=self.bundle(), env=env, generation='g2')
-        self.assertEqual(taken['last']['outcome'], 'failed', taken)
-        self.assertIn('bot_exists', taken['last']['detail'])
-        self.assertEqual(len(self.turns('p.review')), 3)
-
-    def test_a_fresh_trigger_sends_each_run_to_a_new_agent(self):
-        self.agent('run', *self.common, '--new', '--bot', 'p.lead', 'hello')
-        lead = self.bot_id('p.lead')
-        work = self.path / 'work'
-        work.mkdir()
-        (work / 'AGENTS.md').write_text('Synthetic project rule.\n')
-        target = ['--start', 'p.review', '--model', 'openai/synthetic-model', '--by', 'p.lead', '--by-id', str(lead),
-                  '--fresh', '1']
-        extra = ['--dir', str(work)]
-        env = {'AGENT_PROVIDER': f'openai=responses,{self.url}'}
-        fire = lambda generation='g1': self.fire('p.review', 'Review the newest commit.', target=target,
-                                                 extra=extra, app=self.bundle(), env=env, generation=generation)
-        first = fire()
-        self.assertEqual(first['last']['outcome'], 'sent', first)
-        self.assertTrue(first['last']['started'])
-        one = self.bot_id('p.review-1')
-        self.assertEqual((first['run']['running']['bot'], first['run']['running']['id'], first['bot_id']),
-                         ('p.review-1', one, one))
-        record = next(b for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)
-                      if b['name'] == 'p.review-1')
-        # Made in the folder `add` ran in, under the agent that added it.
-        self.assertEqual((record['workspace'], record['created_by']), (str(work), 'p.lead'))
-        # With Sonny's tools, as an agent Sonny opens has them.
-        connection = Connection(str(self.store) + '.sock')
-        try:
-            made = connection.request('inspect', bot='p.review-1')['result']
-            self.assertIn('memory', [t['name'] for t in made.get('declared', [])])
-            # Gated and sandboxed as `sonny --new` makes one (#404).
-            self.assertEqual(made['settings']['sandbox'], 'workspace-write', made['settings'])
-            self.assertEqual([g['tag'] for g in made['gates']], ['auto'], made['gates'])
-        finally:
-            connection.close()
-        self.assertRegex(self.turns('p.review-1')[-1]['prompt_preview'],
-                         r'^\[automation p\.review · run 1 · ')
-        # Memory changed from a run's shell is the automation's, as through
-        # the memory tool; nobody's shell can claim it by its environment.
-        def cleanup_by(bot, bot_id):
-            shell = {**clean_env(), 'HOME': str(self.home), 'AGENT_STORE': str(self.store),
-                     'AGENT_BOT': bot, 'AGENT_BOT_ID': str(bot_id), 'AGENT_AUTOMATION': 'claimed'}
-            for verb in ('start', 'finish'):
-                done = subprocess.run([str(self.bundle()), 'memory', 'cleanup', verb], env=shell, cwd=work,
-                                      capture_output=True, text=True, timeout=60)
-                self.assertEqual(done.returncode, 0, done.stderr)
-                if verb == 'start':
-                    # The open cleanup's owners: this one start's caller alone.
-                    [by] = json.loads((self.home / '.agents/memory/.cleanup').read_text())['by']
-            return by
-        by = cleanup_by('p.review-1', one)
-        self.assertTrue(by.endswith('#automation:p.review'), by)
-        self.assertTrue(cleanup_by('p.lead', lead).endswith(f'#{lead}'))
-        self.settle('p.review-1')
-        # The next run is a new agent whose conversation holds its own message
-        # alone; the first, which finished, is kept as the latest that did.
-        again = fire()
-        self.assertEqual((again['last']['outcome'], again['sent']), ('sent', 2), again)
-        self.assertEqual(again['run']['running']['bot'], 'p.review-2')
-        self.assertEqual(again['run']['finished']['bot'], 'p.review-1')
-        self.assertEqual(again['run']['finished']['ended']['status'], 'completed')
-        self.settle('p.review-2')
-        self.assertEqual(len(self.turns('p.review-2')), 1)
-        self.assertEqual(len(self.turns('p.review-1')), 1)
-        # A run cut short after the daemon made its agent and took its message,
-        # before either was kept, is taken again: the same agent, and the
-        # message the daemon took once.
-        third = fire()
-        self.settle('p.review-3')
-        last = self.home / '.agent/automations/p.review.json'
-        kept = json.loads(last.read_text())
-        kept['run']['running'].update(id=None, handle=None)
-        last.write_text(json.dumps(kept))
-        retaken = fire()
-        self.assertEqual(retaken['run']['running']['id'], third['run']['running']['id'], retaken)
-        self.assertEqual(len(self.turns('p.review-3')), 1)
-        # Run 3 finished too: run 2's agent, which it replaced, is gone.
-        fourth = fire()
-        self.assertEqual(fourth['run']['finished']['bot'], 'p.review-3', fourth)
-        self.settle('p.review-4')
-        names = [b['name'] for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)]
-        self.assertNotIn('p.review-2', names)
-        self.assertIn('p.review-3', names)
-        # A trigger added again under the name numbers its runs from 1, and
-        # passes over the names its earlier runs' agents still hold.
-        for n in (1, 2):
-            fire('g2')
-            self.settle(f'p.review-{n}')
-        taken = fire('g2')
-        self.assertEqual(taken['last']['outcome'], 'sent', taken)
-        self.assertEqual(taken['run']['running']['bot'], 'p.review-5', taken)
-        self.assertEqual(len(self.turns('p.review-4')), 1, 'an agent it did not make is not messaged')
-        # A run kept by a handle the daemon no longer reads is over, as
-        # gone: the fire goes on to the next run, not failing every time.
-        self.settle('p.review-5')
-        kept = json.loads(last.read_text())
-        kept['run']['running']['handle'] = 'turn:p.review-5/1'
-        last.write_text(json.dumps(kept))
-        moved = fire('g2')
-        self.assertEqual(moved['last']['outcome'], 'sent', moved)
-        self.assertEqual(moved['run']['running']['bot'], 'p.review-6', moved)
-        self.assertEqual(moved['run']['failed']['ended']['status'], 'gone', moved)
-
-    def test_an_agent_made_in_full_access_starts_ungated(self):
-        # `[sonny] default_permissions = "full"`: no sandbox and no one
-        # approving, so the agent is made with no gate, which `create`
-        # takes as no approval fields (it refuses an empty `approve`).
-        (self.home / '.agent').mkdir(exist_ok=True)
-        (self.home / '.agent/config.toml').write_text('[sonny]\ndefault_permissions = "full"\n')
-        self.agent('run', *self.common, '--new', '--bot', 'p.lead', 'hello')
-        lead = self.bot_id('p.lead')
-        work = self.path / 'work'
-        work.mkdir()
-        target = ['--start', 'p.free', '--model', 'openai/synthetic-model', '--by', 'p.lead', '--by-id', str(lead)]
-        env = {'AGENT_PROVIDER': f'openai=responses,{self.url}'}
-        fired = self.fire('p.free', 'Look around.', target=target, extra=['--dir', str(work)], app=self.bundle(),
-                          env=env, generation='g1')
-        self.assertEqual(fired['last']['outcome'], 'sent', fired)
-        connection = Connection(str(self.store) + '.sock')
-        try:
-            made = connection.request('inspect', bot='p.free')['result']
-        finally:
-            connection.close()
-        self.assertEqual(made['settings']['sandbox'], 'danger-full-access', made['settings'])
-        self.assertEqual(made['gates'], [])
-        self.settle('p.free')
-
-    def test_a_trigger_at_its_run_limit_sends_nothing_more(self):
+    def test_a_trigger_ends_once_its_time_came_its_runs_whatever_each_did(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
-        first = self.fire('p.task', 'once', extra=['--runs', '1'], generation='g1')
+        # Its first time its `--if` says no: a run all the same, nothing sent.
+        gate = ['--runs', '2', '--if', 'test -e go', '--dir', str(self.path)]
+        first = self.fire('p.task', 'twice', extra=gate, generation='g1')
+        self.assertEqual((first['ticks'], first['sent']), (1, 0), first)
+        self.assertTrue(job(self.home, 'p.task').exists())
+        # Its second sends, and it ends, its row kept until its turn is
+        # known to have ended well.
+        (self.path / 'go').write_text('')
+        second = self.fire('p.task', 'twice', extra=gate, generation='g1')
         self.settle('p.task')
         self.assertEqual(len(self.turns('p.task')), 2)
-        # Delivered to its limit, it ends, its row kept until its turn is
-        # known to have ended well.
-        self.assertEqual(first['last']['outcome'], 'sent', first)
+        self.assertEqual((second['last']['outcome'], second['ticks'], second['sent']), ('sent', 2, 1), second)
         self.assertFalse(job(self.home, 'p.task').exists())
 
-    def test_a_live_fire_sends_its_message_filled_as_it_fires(self):
+    def test_a_definition_with_a_flag_automations_no_longer_take_never_fires(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
-        work = Path(self.home) / 'work'
-        work.mkdir()
-        (work / 'pr.json').write_text('{"state": "open", "checks": 3}')
-        message = "{% set pr = file('pr.json') | fromjson %}PR is {{ pr.state }} with {{ pr.checks }} checks."
-        self.fire('p.task', message, extra=['--dir', str(work), '--live', '1'])
-        self.settle('p.task')
-        self.assertRegex(self.turns('p.task')[-1]['prompt_preview'],
-                         '^' + LINE.format('p.task', 'every 30m') + 'PR is open with 3 checks.$')
-
-    def test_a_fire_caps_the_turn_it_starts(self):
-        self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
-        self.fire('p.task', 'check', extra=['--turn-budget-tokens', '500'])
-        self.settle('p.task')
-        self.assertEqual([t['budget_tokens'] for t in self.turns('p.task')], [None, 500])
+        args, env = self.write_trigger('p.task', 'check', extra=['--turn-budget-tokens', '500'])
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stderr), {'error': 'invalid_automation', 'detail': '--turn-budget-tokens'})
+        self.assertEqual(len(self.turns('p.task')), 1)
 
     def test_a_one_off_whose_gate_says_no_ends_leaving_nothing(self):
         # As an ask's deadline once the ask was answered: nothing went, so
@@ -693,7 +520,7 @@ class TriggerFireTests(ModelFixture):
         automation('add', '--agent', 'p.task', '--name', 'gated', '--every', '30m', '--if', 'true', '--', 'look')
         written = json.loads(job(self.home, 'gated').read_text())
         self.assertEqual(written['environment']['AGENT_BIN'], str(self.binary))
-        (row,) = automation('ls')['automations']
+        (row,) = automation('list')['automations']
         self.assertNotIn('if_cannot_run', row)
         # Made an agent's, its Agent gone: its row says so before any fire finds it.
         args = program(job(self.home, 'gated').read_text())
@@ -702,10 +529,10 @@ class TriggerFireTests(ModelFixture):
         gone = self.path / 'gone/agent'
         written.update(program=args, environment={**written['environment'], 'AGENT_BIN': str(gone)})
         job(self.home, 'gated').write_text(json.dumps(written))
-        (row,) = automation('ls')['automations']
+        (row,) = automation('list')['automations']
         # Each place it looked: the definition's, then beside the Sonny it runs.
         self.assertTrue(row['if_cannot_run'].startswith(f"--if: Agent's binary was not found at {gone}, "), row)
-        automation('rm', 'gated')
+        automation('remove', 'gated')
 
     def test_a_gate_that_says_no_costs_no_turn(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
@@ -860,7 +687,7 @@ class TriggerFireTests(ModelFixture):
         self.assertTrue(job(self.home, name).exists())
         self.assertTrue(self.until(lambda: len(self.turns('p.task')) == 2, 150), 'the scheduler did not fire it')
         self.assertTrue(self.until(lambda: not job(self.home, name).exists(), 30), 'it did not end itself')
-        ended = json.loads(trigger('ls').stdout)['automations']
+        ended = json.loads(trigger('list').stdout)['automations']
         self.assertEqual([(r['name'], r['ended'], r['last']['outcome']) for r in ended], [(name, True, 'sent')])
         # A file trigger: a write to the file fires it; the same add again is that trigger.
         watched = self.path / 'notes.md'
@@ -883,10 +710,10 @@ class TriggerFireTests(ModelFixture):
         trigger('add', '--agent', 'p.task', '--name', 'p.next', '--every', '30m', '--', 'look')
         trigger('add', '--agent', 'p.task', '--name', 'p.next', '--every', '30m', '--replace', '--', 'look again')
         self.assertIn('look again', job(self.home, 'p.next').read_text())
-        trigger('rm', name)
-        trigger('rm', 'p.next')
+        trigger('remove', name)
+        trigger('remove', 'p.next')
         self.assertEqual(jobs(self.home), [])
-        self.assertEqual(json.loads(trigger('rm', name, ok=False).stderr)['error'], 'automation_not_found')
+        self.assertEqual(json.loads(trigger('remove', name, ok=False).stderr)['error'], 'automation_not_found')
         self.assertIsNone(running.poll())
 
     def test_a_scheduler_whose_home_is_gone_lets_its_job_go(self):
@@ -979,7 +806,7 @@ class TriggerFireTests(ModelFixture):
             trigger('add', '--agent', 'p.task', '--name', 'p.next', '--every', '30m', '--replace', '--', message)
         self.assertEqual(job_file.stat().st_mtime_ns, written)
         self.assertTrue(self.until(lambda: len(self.turns('p.task')) == 2, 150), 'the scheduler did not fire it')
-        trigger('rm', 'p.next')
+        trigger('remove', 'p.next')
         self.assertEqual(job_file.stat().st_mtime_ns, written)
 
 if __name__ == '__main__':

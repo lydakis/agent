@@ -304,6 +304,10 @@ pub struct Screen {
     /// were brought into view, as the footer's `?` does: the tag, the
     /// mark and its pulse.
     beat: Option<(Tag, &'static str, crate::look::Pulse)>,
+    /// The row right under the drawn rows, outside them, is blank and the
+    /// conversation's to mark ([`Screen::spare_row`]): the newest
+    /// message's react mark goes there.
+    spare: bool,
 }
 
 /// What the mark over a message says: its handle, `BOT/N`, the number the
@@ -338,6 +342,59 @@ struct Hovered {
     end: usize,
     /// It is the person's own, which the person does not react to.
     mine: bool,
+}
+
+/// A row hung right under a message, with no blank row apart: the
+/// person's reactions or other agents', or a reply's `└` rows. The
+/// message's react mark goes under them.
+fn hangs(row: &Row) -> bool {
+    matches!(
+        row.tag,
+        Some(Tag::Reactions(_) | Tag::Picked(_) | Tag::SetGoing(_) | Tag::Ran(_))
+    )
+}
+
+/// The rows `row` is drawn on at `width`, put after those in `shown`.
+fn lay(row: &Row, width: usize, shown: &mut Vec<Shown>) {
+    let line = row.line.clone();
+    // A picture's row is cut at the edge, not wrapped into pieces:
+    // Kitty's placeholders, or one drawn in half blocks. So is a
+    // rule, a last span of nothing but "─" after its words: its
+    // line just ends sooner. Text that only ends in "──" still wraps.
+    let picture = (line.spans.iter()).any(|span| {
+        span.content.starts_with(crate::image::PLACEHOLDER) || span.content.contains(['▀', '▄'])
+    }) || (line.spans.last())
+        .is_some_and(|span| !span.content.is_empty() && span.content.chars().all(|c| c == '─'));
+    let link = row.link.clone();
+    let bar = row.bar;
+    let (rows, buttons) = match line.width() <= width || picture {
+        true => (vec![line], vec![row.buttons.clone()]),
+        false => {
+            let rest = row.rest.clone().unwrap_or(Line::from("    "));
+            let lead = rest.width();
+            let rows: Vec<Arc<Line<'static>>> =
+                (crate::transcript::wrap_lines((*line).clone(), width, Line::default(), rest))
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect();
+            let buttons = spread(&line, &rows, lead, &row.buttons);
+            (rows, buttons)
+        }
+    };
+    for (at, (line, buttons)) in rows.into_iter().zip(buttons).enumerate() {
+        let joins = crate::transcript::lead(&line);
+        let opens = crate::transcript::opens(&line).unwrap_or(0);
+        let first = at == 0;
+        shown.push(Shown {
+            line,
+            link: link.clone(),
+            joins,
+            opens,
+            first,
+            buttons,
+            bar,
+        });
+    }
 }
 
 /// The place found is to be picked again, the rows having been drawn anew.
@@ -692,7 +749,7 @@ impl Screen {
         let shown = self.shown_at(from);
         self.grow_page(from, -((to - from) as isize));
         self.rows.drain(from..to);
-        self.relay(from, shown);
+        self.relay(from, to - from, 0, shown);
         true
     }
 
@@ -709,7 +766,7 @@ impl Screen {
         self.pages[at].rows = 1;
         self.pages[at].drawn = false;
         self.placed = None;
-        self.relay(span.start, shown);
+        self.relay(span.start, span.len(), 1, shown);
     }
 
     /// The rows of the page the row `row` is in, or the newest rows'.
@@ -766,6 +823,18 @@ impl Screen {
         self.tagged(tag).is_some()
     }
 
+    /// The first row of the first message drawn among the nodes `nodes`:
+    /// up from the row tagged its last to the one it opens on.
+    pub fn first_message_in(&self, nodes: std::ops::Range<i64>) -> Option<usize> {
+        let last = (self.rows.iter())
+            .position(|row| matches!(row.tag, Some(Tag::End(node)) if nodes.contains(&node)))?;
+        let mut row = last;
+        while !self.rows[row].opens && row > 0 && self.rows[row - 1].tag.is_none() {
+            row -= 1;
+        }
+        Some(if self.rows[row].opens { row } else { last })
+    }
+
     /// The row tagged `tag` (`line`, or none) put right under the row
     /// tagged `under`, in place of the one there: reactions under their
     /// message. Whether `under` was found.
@@ -786,10 +855,11 @@ impl Screen {
         };
         let shown = self.shown_at(at);
         let there = (self.rows.get(at)).is_some_and(|row| row.tag == Some(tag));
-        match (line, there) {
+        let (gone, put) = match (line, there) {
             (Some(line), true) => {
                 self.rows[at].line = Arc::new(line);
                 self.rows[at].buttons = buttons;
+                (1, 1)
             }
             (Some(line), false) => {
                 let mut row = Row::new(line);
@@ -799,14 +869,16 @@ impl Screen {
                 row.bar = self.rows[at - 1].bar;
                 self.rows.insert(at, row);
                 self.grow_page(at - 1, 1);
+                (0, 1)
             }
             (None, true) => {
                 self.rows.remove(at);
                 self.grow_page(at - 1, -1);
+                (1, 0)
             }
             (None, false) => return true,
-        }
-        self.relay(at, shown);
+        };
+        self.relay(at, gone, put, shown);
         true
     }
 
@@ -839,10 +911,11 @@ impl Screen {
             row.tag = Some(tag);
             row.bar = row.bar.or(bar);
         }
-        let grown = fresh.rows.len() as isize - (end - first) as isize;
+        let put = fresh.rows.len();
+        let grown = put as isize - (end - first) as isize;
         self.rows.splice(first..end, fresh.rows);
         self.grow_page(first, grown);
-        self.relay(first, shown);
+        self.relay(first, end - first, put, shown);
         true
     }
 
@@ -898,10 +971,10 @@ impl Screen {
                 }
                 _ => fresh.iter_mut().for_each(|row| row.tag = tag),
             }
-            let grown = fresh.len() as isize - 1;
+            let put = fresh.len();
             self.rows.splice(at..at + 1, fresh);
-            self.grow_page(at, grown);
-            self.relay(at, shown);
+            self.grow_page(at, put as isize - 1);
+            self.relay(at, 1, put, shown);
         }
         any
     }
@@ -965,11 +1038,13 @@ impl Screen {
         })
     }
 
-    /// The rows from `row` on laid out again, as they changed: those
-    /// drawn from `shown` on taken off first. The view stays on the rows
-    /// above a change in it or under it, and on the newest rows when it
-    /// was there.
-    fn relay(&mut self, row: usize, shown: Option<usize>) {
+    /// The `gone` rows at `row` replaced by the `put` rows there now,
+    /// laid out again: those drawn from `shown` on for the rows that went
+    /// taken off, and the rows put laid out in their place, so the rows
+    /// under them keep how they were drawn and only move. The view stays
+    /// on the rows above a change in it or under it, and on the newest
+    /// rows when it was there.
+    fn relay(&mut self, row: usize, gone: usize, put: usize, shown: Option<usize>) {
         // A selection above the rows laid out again stays, as one above a
         // streamed line does (`unlay`): only one reaching them is let go.
         if (self.selection.as_ref())
@@ -986,12 +1061,40 @@ impl Screen {
         };
         let before = self.shown.len();
         let hold = self.back > 0 && at >= self.top;
-        self.shown.truncate(at);
-        self.wrapped = row;
         if self.width == 0 {
+            self.shown.truncate(at);
+            self.wrapped = row;
             return;
         }
         let back = std::mem::take(&mut self.back);
+        match row + gone <= self.wrapped {
+            // The rows that went were all laid out: theirs swapped for
+            // the rows put, laid out alone.
+            true => {
+                let mut firsts = 0;
+                let end = match gone {
+                    0 => at,
+                    _ => (self.shown[at + 1..].iter())
+                        .position(|shown| {
+                            firsts += usize::from(shown.first);
+                            firsts == gone
+                        })
+                        .map_or(self.shown.len(), |n| at + 1 + n),
+                };
+                let mut laid = Vec::new();
+                for new in &self.rows[row..row + put] {
+                    lay(new, self.width, &mut laid);
+                }
+                self.shown.splice(at..end, laid);
+                self.wrapped = self.wrapped + put - gone;
+            }
+            // Some were not laid out yet: from them on, all is laid out.
+            false => {
+                self.shown.truncate(at);
+                self.wrapped = row;
+            }
+        }
+        // And the newest rows not laid out yet, as before.
         self.wrap(self.width);
         self.back = match hold {
             true => (back + self.shown.len()).saturating_sub(before),
@@ -1522,6 +1625,11 @@ impl Screen {
         self.back = self.back.saturating_add_signed(rows).min(most);
     }
 
+    /// The view shows the first row drawn: as far back as it goes.
+    pub fn at_first_row(&self) -> bool {
+        self.back >= self.most(self.area.height as usize)
+    }
+
     /// How far back the view can go with `height` rows: to the first row.
     fn most(&self, height: usize) -> usize {
         self.shown.len().saturating_sub(height)
@@ -1582,51 +1690,7 @@ impl Screen {
         let before = self.shown.len();
         self.laid += usize::from(self.wrapped < self.rows.len());
         for row in &self.rows[self.wrapped..] {
-            let line = row.line.clone();
-            // A picture's row is cut at the edge, not wrapped into pieces:
-            // Kitty's placeholders, or one drawn in half blocks. So is a
-            // rule, a last span of nothing but "─" after its words: its
-            // line just ends sooner. Text that only ends in "──" still wraps.
-            let picture = (line.spans.iter()).any(|span| {
-                span.content.starts_with(crate::image::PLACEHOLDER)
-                    || span.content.contains(['▀', '▄'])
-            }) || (line.spans.last()).is_some_and(|span| {
-                !span.content.is_empty() && span.content.chars().all(|c| c == '─')
-            });
-            let link = row.link.clone();
-            let bar = row.bar;
-            let (rows, buttons) = match line.width() <= width || picture {
-                true => (vec![line], vec![row.buttons.clone()]),
-                false => {
-                    let rest = row.rest.clone().unwrap_or(Line::from("    "));
-                    let lead = rest.width();
-                    let rows: Vec<Arc<Line<'static>>> = (crate::transcript::wrap_lines(
-                        (*line).clone(),
-                        width,
-                        Line::default(),
-                        rest,
-                    ))
-                    .into_iter()
-                    .map(Arc::new)
-                    .collect();
-                    let buttons = spread(&line, &rows, lead, &row.buttons);
-                    (rows, buttons)
-                }
-            };
-            for (at, (line, buttons)) in rows.into_iter().zip(buttons).enumerate() {
-                let joins = crate::transcript::lead(&line);
-                let opens = crate::transcript::opens(&line).unwrap_or(0);
-                let first = at == 0;
-                self.shown.push(Shown {
-                    line,
-                    link: link.clone(),
-                    joins,
-                    opens,
-                    first,
-                    buttons,
-                    bar,
-                });
-            }
+            lay(row, width, &mut self.shown);
         }
         self.wrapped = self.rows.len();
         let relaid = std::mem::take(&mut self.relaid);
@@ -2206,10 +2270,17 @@ impl Screen {
         }
         // An agent's message under the mouse shows the react mark where
         // its reactions go, after any there, muted as the reply mark is.
+        // The row under the last drawn is the screen's while there is
+        // room for it in the area, or it is the spare row under the area.
+        let under = bottom - top < height || self.spare;
         if let Some(hovered) = hovered.filter(|hovered| !hovered.mine)
             && let Some((at, x)) = self.react_spot(&hovered)
-            && (top..bottom).contains(&at)
+            && at >= top
+            && (at < bottom || (at == self.shown.len() && at == bottom && under))
             && x < area.width as usize
+            && buf
+                .area
+                .contains((area.x + x as u16, area.y + (at - top) as u16).into())
         {
             let (y, x) = (area.y + (at - top) as u16, area.x + x as u16);
             buf[(x, y)]
@@ -2246,8 +2317,9 @@ impl Screen {
     /// with the agent's `• ` or the person's `› ` and ends on the row
     /// tagged [`Tag::End`]; a row between another opening and that end (a
     /// call, a note) belongs to no message. The rows right under its end,
-    /// its reactions or the blank row after it, are its too, so the mouse
-    /// reaches the react mark drawn there.
+    /// the rows hung right under it ([`hangs`]) and the blank row after
+    /// them, are its too, as is the spare row under the conversation for
+    /// its newest message, so the mouse reaches the react mark drawn there.
     /// The margin note under the mouse: the first shown line of its
     /// first row, and when it was last put up or changed. Its rows run
     /// from that first row to the empty row over the next note.
@@ -2277,7 +2349,7 @@ impl Screen {
 
     fn hovered(&self) -> Option<Hovered> {
         let (column, row) = self.hover?;
-        if !self.area.contains((column, row).into()) || self.selection.is_some() {
+        if !self.reaches(column, row) || self.selection.is_some() {
             return None;
         }
         let (at, _) = self.spot(column, row)?;
@@ -2289,13 +2361,12 @@ impl Screen {
         let mut row = firsts
             .partition_point(|&first| first <= at)
             .checked_sub(1)?;
-        let under = |row: &Row| matches!(row.tag, Some(Tag::Reactions(_) | Tag::Picked(_)));
         let blank = |row: &Row| row.tag.is_none() && row.line.width() == 0;
-        let ends = |row: &Row| under(row) || matches!(row.tag, Some(Tag::End(_)));
+        let ends = |row: &Row| hangs(row) || matches!(row.tag, Some(Tag::End(_)));
         if row > 0 && blank(&self.rows[row]) && ends(&self.rows[row - 1]) {
             row -= 1;
         }
-        while row > 0 && under(&self.rows[row]) {
+        while row > 0 && hangs(&self.rows[row]) {
             row -= 1;
         }
         let lead = |row: &Row| -> String {
@@ -2336,10 +2407,13 @@ impl Screen {
     }
 
     /// Where the react mark of the agent's message `hovered` goes, as a
-    /// row in `shown` and a column: a space past the pill of its reactions
-    /// when it has some; else on the blank row under it, in the column a
-    /// first reaction's emoji takes inside its pill; else, with no such row
-    /// in the conversation yet, after its last words.
+    /// row in `shown` and a column: always under the message, never
+    /// beside its words. A space past the pill of its reactions when it
+    /// has some; else on the blank row under it and the rows hung right
+    /// under it (its `└` rows), in the column a first reaction's emoji
+    /// takes inside its pill; else, with no row under it in the
+    /// conversation yet, on the row under the conversation's last
+    /// (`shown.len()`), which is drawn only where there is room for it.
     fn react_spot(&self, hovered: &Hovered) -> Option<(usize, usize)> {
         let first = |row: usize| {
             (self.shown.iter().enumerate())
@@ -2353,20 +2427,24 @@ impl Screen {
             let next = first(row + 1).unwrap_or(self.shown.len());
             next.checked_sub(1)
         };
-        match self.rows.get(hovered.end + 1) {
-            Some(row) if row.tag == Some(Tag::Reactions(hovered.node)) => {
-                let at = last(hovered.end + 1)?;
-                Some((at, self.shown[at].line.width() + 1))
+        let mut row = hovered.end + 1;
+        let mut pill = None;
+        while let Some(next) = self.rows.get(row)
+            && hangs(next)
+        {
+            if next.tag == Some(Tag::Reactions(hovered.node)) {
+                pill = Some(row);
             }
-            Some(row) if row.tag.is_none() && row.line.width() == 0 => {
-                Some((first(hovered.end + 1)?, 3))
-            }
+            row += 1;
+        }
+        if let Some(pill) = pill {
+            let at = last(pill)?;
+            return Some((at, self.shown[at].line.width() + 1));
+        }
+        match self.rows.get(row) {
+            Some(next) if next.tag.is_none() && next.line.width() == 0 => Some((first(row)?, 3)),
             Some(_) => None,
-            // The last row: its last shown line, past its words.
-            None => {
-                let at = last(hovered.end)?;
-                Some((at, self.shown[at].line.width() + 2))
-            }
+            None => Some((self.shown.len(), 3)),
         }
     }
 
@@ -2435,7 +2513,14 @@ impl Screen {
         if drawn.height == 0 {
             return Vec::new();
         }
-        let cut = |row: usize| self.cut(row);
+        // A row a word goes on in from the row above: in a table's cell
+        // too.
+        let cut = |row: usize| {
+            self.cut(row)
+                || !crate::links::Goes::of(&self.shown[row].line)
+                    .cells
+                    .is_empty()
+        };
         let (top, bottom) = (self.top, self.top + drawn.height as usize);
         let mut from = top;
         while from > 0 && top - from < LINK_ROWS && cut(from) {
@@ -2449,9 +2534,11 @@ impl Screen {
         for (y, shown) in self.shown[from..to].iter().enumerate() {
             rows.set_line(0, y as u16, &shown.line, drawn.width);
         }
-        let cuts: Vec<bool> = (from..to).map(cut).collect();
+        let goes: Vec<crate::links::Goes> = (self.shown[from..to].iter())
+            .map(|shown| crate::links::Goes::of(&shown.line))
+            .collect();
         let mut links: Vec<(u16, u16, u16, String)> = Vec::new();
-        for (x, y, cell) in crate::links::cells(&rows, &cuts, file) {
+        for (x, y, cell) in crate::links::cells(&rows, &goes, file) {
             let row = from + y as usize;
             if !(top..bottom).contains(&row) {
                 continue;
@@ -2480,9 +2567,17 @@ impl Screen {
                 .collect();
             let from = text.width() - text.trim_start().width();
             let to = text.trim_end().width().min(drawn.width as usize);
-            links.retain(|link| link.0 != y || link.3.starts_with(crate::links::AGENT));
+            let (words, others): (Vec<_>, Vec<_>) = (links.drain(..))
+                .partition(|link| link.0 == y && !link.3.starts_with(crate::links::AGENT));
+            links = others;
             if from < to {
                 links.push((y, drawn.x + from as u16, drawn.x + to as u16, url.clone()));
+            }
+            // A button's row keeps the addresses in its words, after it: a
+            // click does what the button does, and the terminal's own link
+            // click opens the address, whole however it was cut.
+            if url.starts_with(BUTTON) {
+                links.extend(words);
             }
         }
         // A picture opens what it was drawn from, bigger, in the pane.
@@ -2530,6 +2625,22 @@ impl Screen {
         links
     }
 
+    /// Whether a cell is the conversation's to hover: in its area, or on
+    /// the spare row under it.
+    fn reaches(&self, column: u16, row: u16) -> bool {
+        let area = self.area;
+        area.contains((column, row).into())
+            || (self.spare && row == area.bottom() && (area.x..area.right()).contains(&column))
+    }
+
+    /// Whether the row right under the area drawn next is blank and the
+    /// conversation's to mark: the window's open row, while nothing is
+    /// written there or it is the gap over words streaming. The newest message's react mark goes there when the
+    /// rows fill the area, so it is under the message, never beside it.
+    pub fn spare_row(&mut self, spare: bool) {
+        self.spare = spare;
+    }
+
     /// Where on the screen's rows `(column, row)` falls, the column kept
     /// within the row's text.
     fn spot(&self, column: u16, row: u16) -> Option<Spot> {
@@ -2567,6 +2678,14 @@ impl Screen {
             MouseEventKind::ScrollUp => self.scroll(WHEEL as isize),
             MouseEventKind::ScrollDown => self.scroll(-(WHEEL as isize)),
             MouseEventKind::Moved => self.hover = Some((event.column, event.row)),
+            // The react mark, on the spare row under the rows too: the
+            // message picked for the emoji sent next.
+            MouseEventKind::Down(MouseButton::Left)
+                if let Some(node) = self.react_at(event.column, event.row) =>
+            {
+                self.selection = None;
+                return Some(Action::Open(format!("{BUTTON}react/{node}")));
+            }
             MouseEventKind::Down(MouseButton::Left) if !inside => {
                 self.selection = None;
             }
@@ -2576,13 +2695,6 @@ impl Screen {
             {
                 self.selection = None;
                 return Some(Action::Open(format!("{BUTTON}reply/{node}")));
-            }
-            // The react mark: the message picked for the emoji sent next.
-            MouseEventKind::Down(MouseButton::Left)
-                if let Some(node) = self.react_at(event.column, event.row) =>
-            {
-                self.selection = None;
-                return Some(Action::Open(format!("{BUTTON}react/{node}")));
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let spot = self.spot(event.column, event.row)?;
@@ -3432,12 +3544,15 @@ mod tests {
         let buf = draw(&mut screen);
         assert!(row(&buf, 3).starts_with(REPLY));
         assert!((0..8).all(|y| !row(&buf, y).contains(REACT)));
-        // The newest, with no row under it yet: after its words.
+        // The newest, with no row under it yet: on the row under it all
+        // the same, never beside its words.
         screen.mouse(mouse(MouseEventKind::Moved, 4, 5));
         let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 5).trim_end(), format!("{REPLY} Tagged it."));
+        assert_eq!(row(&buf, 6).trim_end(), format!("   {REACT}"));
         assert_eq!(
-            row(&buf, 5).trim_end(),
-            format!("{REPLY} Tagged it.  {REACT}")
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 6)),
+            Some(Action::Open(format!("{BUTTON}react/7")))
         );
         // With reactions under it, the mark goes after them.
         let pill = Line::from(vec![Span::raw("  "), Span::raw(" 👍 ")]);
@@ -3455,6 +3570,103 @@ mod tests {
         screen.mouse(mouse(MouseEventKind::Moved, 1, 2));
         let buf = draw(&mut screen);
         assert!(row(&buf, 0).starts_with(REPLY));
+    }
+
+    #[test]
+    fn the_react_mark_goes_under_a_reply_s_hung_rows() {
+        let mut screen = Screen::default();
+        screen.push(vec![Line::from("• Sent it to neg.")]);
+        screen.mark_last(Mark::Tag(Tag::End(5)));
+        // The `└` row its turn hangs right under it, then the next reply.
+        screen.push(vec![Line::from("└ sent to ● neg")]);
+        screen.mark_last(Mark::Tag(Tag::SetGoing(1)));
+        screen.push(vec![Line::default(), Line::from("• Tagged it.")]);
+        screen.mark_last(Mark::Tag(Tag::End(7)));
+        let area = Rect::new(0, 0, 30, 6);
+        let draw = |screen: &mut Screen| {
+            let mut buf = Buffer::empty(area);
+            screen.render(area, &mut buf, |_| None);
+            buf
+        };
+        draw(&mut screen);
+        // On the blank row under the `└` row, not hidden by it.
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 1).trim_end(), "└ sent to ● neg");
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        // The mouse on its way down over the `└` row keeps it.
+        screen.mouse(mouse(MouseEventKind::Moved, 3, 1));
+        let buf = draw(&mut screen);
+        assert!(row(&buf, 0).starts_with(REPLY));
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        screen.mouse(mouse(MouseEventKind::Moved, 3, 2));
+        draw(&mut screen);
+        assert_eq!(
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 2)),
+            Some(Action::Open(format!("{BUTTON}react/5")))
+        );
+        // With reactions, put right under the message, it goes after them.
+        let pill = Line::from(vec![Span::raw("  "), Span::raw(" 👍 ")]);
+        assert!(screen.put_under(Tag::End(5), Tag::Reactions(5), Some(pill)));
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let buf = draw(&mut screen);
+        assert_eq!(buf[(7, 1)].symbol(), REACT);
+        assert!((2..6).all(|y| !row(&buf, y).contains(REACT)));
+        // The newest reply's `└` row the last: the mark under that.
+        let mut screen = Screen::default();
+        screen.push(vec![Line::from("• Sent it to neg.")]);
+        screen.mark_last(Mark::Tag(Tag::End(5)));
+        screen.push(vec![Line::from("└ sent to ● neg")]);
+        screen.mark_last(Mark::Tag(Tag::SetGoing(1)));
+        let area = Rect::new(0, 0, 30, 3);
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        assert_eq!(row(&buf, 0).trim_end(), format!("{REPLY} Sent it to neg."));
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+    }
+
+    #[test]
+    fn the_newest_message_filling_the_area_marks_the_spare_row_under_it() {
+        let mut screen = Screen::default();
+        screen.push(vec![
+            Line::from("• The tests pass."),
+            Line::from("  Merged it."),
+        ]);
+        screen.mark_last(Mark::Tag(Tag::End(5)));
+        // The rows take the whole area; the window's open row under it.
+        let area = Rect::new(0, 0, 30, 2);
+        let whole = Rect::new(0, 0, 30, 3);
+        let draw = |screen: &mut Screen| {
+            let mut buf = Buffer::empty(whole);
+            screen.render(area, &mut buf, |_| None);
+            buf
+        };
+        draw(&mut screen);
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        // With no row for it, none: never beside the words.
+        let buf = draw(&mut screen);
+        assert!((0..3).all(|y| !row(&buf, y).contains(REACT)));
+        // The open row blank, the mark is on it, under the message.
+        screen.spare_row(true);
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 1).trim_end(), "  Merged it.");
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        // The mouse on its way down to it keeps it, and a click picks it.
+        screen.mouse(mouse(MouseEventKind::Moved, 3, 2));
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        assert_eq!(
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 2)),
+            Some(Action::Open(format!("{BUTTON}react/5")))
+        );
+        // Words written on the open row again: no mark there.
+        screen.spare_row(false);
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let buf = draw(&mut screen);
+        assert!((0..3).all(|y| !row(&buf, y).contains(REACT)));
     }
 
     #[test]
@@ -3598,6 +3810,30 @@ mod tests {
             (0..5).map(|y| row(&buf, y)).collect::<Vec<_>>()
         );
         assert!(row(&buf, 2).contains('🙏'));
+    }
+
+    #[test]
+    fn the_first_message_among_nodes_is_found_by_its_first_row() {
+        let mut screen = Screen::default();
+        screen.push_marked(
+            vec![Line::from("› Earlier"), Line::default()],
+            vec![(0, Mark::Opens), (0, Mark::Tag(Tag::End(3)))],
+        );
+        screen.push_marked(
+            vec![
+                Line::from("› Fix"),
+                Line::from("  the rounding"),
+                Line::from("  and test it"),
+            ],
+            vec![(0, Mark::Opens), (2, Mark::Tag(Tag::End(5)))],
+        );
+        screen.push_marked(
+            vec![Line::from("• Done.")],
+            vec![(0, Mark::Opens), (0, Mark::Tag(Tag::End(6)))],
+        );
+        assert_eq!(screen.first_message_in(4..10), Some(2));
+        assert_eq!(screen.first_message_in(6..10), Some(5));
+        assert_eq!(screen.first_message_in(7..10), None);
     }
 
     #[test]
@@ -4662,6 +4898,134 @@ mod tests {
         assert!(!screen.put_under(Tag::End(99), Tag::Reactions(99), pill()));
     }
 
+    /// What each row drawn is, to compare two layouts of the same rows.
+    fn laid_out(screen: &Screen) -> Vec<String> {
+        (screen.shown.iter())
+            .map(|shown| {
+                let text = crate::transcript::seen(&shown.line);
+                format!(
+                    "{text}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+                    shown.link, shown.joins, shown.opens, shown.first, shown.buttons, shown.bar
+                )
+            })
+            .collect()
+    }
+
+    /// The same rows laid out from nothing at `width`.
+    fn laid_afresh(screen: &Screen, width: usize) -> Vec<String> {
+        let mut fresh = Screen {
+            rows: (screen.rows.iter())
+                .map(|row| Row {
+                    line: row.line.clone(),
+                    rest: row.rest.clone(),
+                    link: row.link.clone(),
+                    tag: row.tag,
+                    buttons: row.buttons.clone(),
+                    opens: row.opens,
+                    over: row.over,
+                    bar: row.bar,
+                    written: row.written,
+                })
+                .collect(),
+            ..Screen::default()
+        };
+        fresh.wrap(width);
+        laid_out(&fresh)
+    }
+
+    #[test]
+    fn rows_changed_far_up_are_laid_out_alone_and_the_rest_only_move() {
+        // Long rows wrap: what is laid out again must wrap as afresh.
+        let long = |i: usize| Line::from(format!("row {i} {}", "words that wrap ".repeat(i % 4)));
+        let mut lines: Vec<Line<'static>> = (0..400).map(long).collect();
+        lines[3] = Line::from("• Started a ▸");
+        let mut screen = Screen::default();
+        screen.push_marked(
+            lines,
+            vec![
+                (3, Mark::Tag(Tag::Tasks(1))),
+                (7, Mark::Tag(Tag::End(7))),
+                (9, Mark::Tag(Tag::Group(2))),
+            ],
+        );
+        let (width, height) = (24, 10);
+        let area = Rect::new(0, 0, width, height);
+        screen.render(area, &mut Buffer::empty(area), |_| None);
+        let width = usize::from(width);
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        // The rows under a change are the very rows drawn before, moved:
+        // none of them laid out again.
+        let under = |screen: &Screen, from: usize| -> Vec<*const Line<'static>> {
+            let at = screen.shown_at(from).unwrap();
+            screen.shown[at..]
+                .iter()
+                .map(|s| Arc::as_ptr(&s.line))
+                .collect()
+        };
+        let before = under(&screen, 20);
+        let open = vec![
+            Line::from("• Started a ▾"),
+            Line::from("  a: working, a long line of its state that wraps"),
+            Line::from("  b: done"),
+        ];
+        assert!(screen.replace_tagged(Tag::Tasks(1), open, Vec::new()));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(under(&screen, 22), before, "grown by two");
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["• Started a ▸".into()], Vec::new()));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(under(&screen, 20), before, "back as it was");
+        // Put under, changed in place and taken off.
+        let pill = |s: &str| Some(Line::from(format!("  {s}")));
+        for put in [
+            pill("👍"),
+            pill("👍 a much longer row of reactions that wraps"),
+            None,
+        ] {
+            assert!(screen.put_under(Tag::End(7), Tag::Reactions(7), put));
+            assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        }
+        assert_eq!(under(&screen, 20), before);
+        // Cut out, with the blank rows over it.
+        assert!(screen.cut_tagged(Tag::Group(2)));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(under(&screen, 19), before);
+        // The newest rows written meanwhile are laid out too.
+        screen.push(vec![long(3), long(2)]);
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["• Started a ▾".into()], Vec::new()));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(screen.wrapped, screen.rows.len());
+    }
+
+    #[test]
+    fn a_change_far_up_keeps_the_view_scrolled_on_the_same_rows() {
+        let (mut screen, _) = screen(rows(0..200), 20, 5);
+        screen.push_marked(vec![Line::from("x")], vec![(0, Mark::Tag(Tag::Tasks(1)))]);
+        screen.push(rows(201..400));
+        let area = Rect::new(0, 0, 20, 5);
+        let draw = |screen: &mut Screen| {
+            let mut buf = Buffer::empty(area);
+            screen.render(area, &mut buf, |_| None);
+            row(&buf, 0).trim_end().to_owned()
+        };
+        draw(&mut screen);
+        // Scrolled up under the change: the view stays on its rows.
+        screen.hold(50);
+        let top = draw(&mut screen);
+        let three = vec!["a".into(), "b".into(), "c".into()];
+        assert!(screen.replace_tagged(Tag::Tasks(1), three, Vec::new()));
+        assert_eq!(draw(&mut screen), top);
+        // Scrolled up over it, to rows the change is under: the same.
+        screen.hold(screen.back() + 300);
+        let top = draw(&mut screen);
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["x".into()], Vec::new()));
+        assert_eq!(draw(&mut screen), top);
+        // At the newest rows: still there.
+        screen.latest();
+        let newest = draw(&mut screen);
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["y".into(), "z".into()], Vec::new()));
+        assert_eq!(draw(&mut screen), newest);
+    }
+
     #[test]
     fn a_page_drawn_above_grows_and_shrinks_with_its_tagged_rows() {
         let (mut screen, _) = screen(rows(100..160), 20, 5);
@@ -4854,5 +5218,70 @@ mod tests {
         assert_eq!(screen.links()[1].as_deref(), Some("sonny:fold/1"));
         assert!(screen.put_under(Tag::End(1), Tag::Reactions(1), Some(Line::from("  👍"))));
         assert_eq!(screen.texts()[1], "  👍");
+    }
+
+    #[test]
+    fn an_address_cut_over_a_cards_rows_opens_whole_from_every_part() {
+        // A decision's card, as a lead's window draws it: the question a
+        // button that brings it to the composer, a bar down every row.
+        let url = "https://example.com/lydakis/agent/pull/1489/files#diff-0123456789abcdef";
+        let ask = crate::asks::call(
+            "1/c1",
+            &serde_json::json!({
+                "question": format!("Merge it? See {url} first"),
+                "why": format!("The diff is at {url} and it is long"),
+                "options": [{"label": "Merge", "explanation": format!("Look at {url} then go")}],
+            }),
+        )
+        .unwrap();
+        let card = crate::asks::card(&ask, &crate::asks::State::Open, false, 60);
+        let mut marks: Vec<(usize, Mark)> = (card.question.clone())
+            .map(|row| (row, Mark::Link(format!("{BUTTON}card/1"))))
+            .collect();
+        marks.extend(
+            (card.hangs.into_iter().enumerate()).map(|(row, hang)| (row, Mark::Hangs(hang))),
+        );
+        let mut screen = Screen::default();
+        screen.push_marked(card.rows, marks);
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        let row = |y: u16| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(
+            row(1).trim_end(),
+            "┃ https://example.com/lydakis/agent/pull/1489/files#diff-012"
+        );
+        assert_eq!(row(2).trim_end(), "┃ 3456789abcdef first");
+        // Each part of each address, the question's, the why's and the
+        // option's, opens the whole of it; the bar is no part of it.
+        let cells = screen.link_cells(&buf);
+        let mut opened: Vec<(u16, u16, &str)> = (cells.iter())
+            .filter_map(|(x, y, cell)| {
+                let rest = cell.symbol().strip_prefix("\x1b]8;;")?;
+                Some((*x, *y, rest.split('\x1b').next().unwrap()))
+            })
+            .collect();
+        opened.sort_by_key(|(x, y, _)| (*y, *x));
+        assert_eq!(
+            opened.iter().map(|(x, y, _)| (*x, *y)).collect::<Vec<_>>(),
+            [(2, 1), (2, 2), (2, 4), (2, 5), (5, 9), (5, 10)],
+            "{opened:?}"
+        );
+        assert!(opened.iter().all(|(.., opens)| *opens == url), "{opened:?}");
+        // A click on the question still brings it to the composer, on its
+        // address too.
+        for (x, y) in [(5, 0), (10, 2)] {
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+            assert_eq!(
+                screen.mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y)),
+                Some(Action::Open(format!("{BUTTON}card/1")))
+            );
+        }
+        // A click on the why's address opens it, whole.
+        screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, 5));
+        assert_eq!(
+            screen.mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, 5)),
+            Some(Action::Open(url.into()))
+        );
     }
 }

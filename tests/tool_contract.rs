@@ -228,24 +228,27 @@ async fn shell_timeout_and_output_overflow_are_bounded() {
     assert!(String::from_utf8_lossy(kept.whole().unwrap()).contains("bytes dropped: past 1 MiB"));
 }
 
+/// What a command prints reaches its result as printed, as Codex shows a
+/// command's output: a value the daemon holds as a credential included,
+/// on both streams, small or past the preview, and in the kept copy.
 #[tokio::test]
-async fn known_credential_text_is_redacted_before_tool_result_serialization() {
+async fn output_reaches_the_result_as_printed() {
     let sentinel = "synthetic-\"test-value";
     let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", sentinel);
+    credentials.withhold("AGENT_TEST_FAKE_KEY");
     let tools = Registry::new("echo,shell")
         .unwrap()
         .with_credentials(credentials);
     let echo = tools
         .prepare("echo", &json!({"text":sentinel}).to_string())
         .unwrap();
-    assert!(
+    assert_eq!(
         tools
             .execute(echo, &std::env::temp_dir(), &[], None)
             .await
             .unwrap()
-            .output
-            == "[redacted by agent]"
+            .output,
+        sentinel
     );
     let shell = tools.prepare("shell", &json!({"command": "printf '%s' 'synthetic-\"test-value'; printf '%s' 'synthetic-\"test-value' >&2"}).to_string()).unwrap();
     let output = tools
@@ -254,8 +257,8 @@ async fn known_credential_text_is_redacted_before_tool_result_serialization() {
         .unwrap()
         .output;
     let result: Value = serde_json::from_str(&output).unwrap();
-    assert!(result["stdout"] == "[redacted by agent]");
-    assert!(result["stderr"] == "[redacted by agent]");
+    assert_eq!(result["stdout"], sentinel);
+    assert_eq!(result["stderr"], sentinel);
     let binary = tools
         .prepare(
             "shell",
@@ -267,18 +270,8 @@ async fn known_credential_text_is_redacted_before_tool_result_serialization() {
         .await
         .unwrap();
     let result: Value = serde_json::from_str(&outcome.output).unwrap();
-    assert_eq!(result["stdout"], "\u{fffd}[redacted by agent]");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn large_output_is_redacted_off_the_runtime_whole() {
-    let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-large-value");
-    let tools = Registry::new("shell")
-        .unwrap()
-        .with_credentials(credentials);
-    // Past the inline bound on both streams: each is redacted on a
-    // blocking thread, its preview and its artifact alike.
+    assert_eq!(result["stdout"], format!("\u{fffd}{sentinel}"));
+    // Past the preview on both streams: the kept copies hold it too.
     let command = "head -c 300000 /dev/zero | tr '\\0' a; printf ' synthetic-large-value'; \
                    printf 'synthetic-large-value ' >&2; head -c 300000 /dev/zero | tr '\\0' b >&2";
     let shell = tools
@@ -300,39 +293,13 @@ async fn large_output_is_redacted_off_the_runtime_whole() {
             )
         })
         .collect();
-    assert!(streams["stdout"].ends_with(" [redacted by agent]"));
-    assert!(streams["stderr"].starts_with("[redacted by agent] "));
-    for text in streams.values().chain([&outcome.output]) {
-        assert!(!text.contains("synthetic-large-value"));
-    }
-}
-
-#[tokio::test]
-async fn rotated_overlapping_credentials_are_fully_redacted() {
-    let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-prefix");
-    credentials.set("AGENT_OTHER_FAKE_KEY", "other-secret");
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-prefix-rotated");
-    let tools = Registry::new("echo")
-        .unwrap()
-        .with_credentials(credentials.clone());
-    let echo = tools
-        .prepare(
-            "echo",
-            &json!({"text":"synthetic-prefix-rotated"}).to_string(),
-        )
-        .unwrap();
-    assert_eq!(
-        tools
-            .execute(echo, &std::env::temp_dir(), &[], None)
-            .await
+    assert!(streams["stdout"].ends_with("a synthetic-large-value"));
+    assert!(streams["stderr"].starts_with("synthetic-large-value b"));
+    assert!(
+        result["stdout"]
+            .as_str()
             .unwrap()
-            .output,
-        "[redacted by agent]"
-    );
-    assert_eq!(
-        credentials.names(),
-        ["AGENT_TEST_FAKE_KEY", "AGENT_OTHER_FAKE_KEY"]
+            .ends_with(" synthetic-large-value")
     );
 }
 
@@ -661,12 +628,13 @@ async fn detached_commands_are_bounded_and_reaped() {
         libc::kill(pids[0], libc::SIGKILL);
     }
     for _ in 0..100 {
-        if unsafe { libc::kill(pids[0], 0) } != 0 {
+        if unsafe { libc::kill(pids[0], 0) } != 0 && tools.lasting_running() == 1 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_ne!(unsafe { libc::kill(pids[0], 0) }, 0);
+    assert_eq!(tools.lasting_running(), 1, "the reaper released the slot");
     let mut status = 0;
     assert_eq!(
         unsafe { libc::waitpid(pids[0], &mut status, libc::WNOHANG) },
@@ -1795,6 +1763,7 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         socket: None,
         capability: None,
         listening: None,
+        launched: None,
         helper: None,
         sockets: Vec::new(),
         walled: Vec::new(),
@@ -1826,7 +1795,8 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         .unwrap();
     let killed = tools.write_stdin(1, 4, "", None, true, None).await.unwrap();
     let killed: Value = serde_json::from_str(&killed.output).unwrap();
-    assert_eq!(killed["signal"], libc::SIGKILL);
+    // Asked to stop first, as Codex stops a cancelled command.
+    assert_eq!(killed["signal"], libc::SIGTERM);
 }
 
 /// The daemon as the CLI starts it, protecting what its client names.
@@ -1952,7 +1922,8 @@ async fn terminals_hold_a_lasting_permit_and_end_their_whole_session() {
     }
     let first: Value =
         serde_json::from_str(&ends.remove(0).await.unwrap().unwrap().output).unwrap();
-    assert_eq!(first["signal"], libc::SIGKILL);
+    // Pruned is stopped: SIGTERM first, which sleep does not survive.
+    assert_eq!(first["signal"], libc::SIGTERM);
     tools.forget_terminal(1);
     let error = tools
         .write_stdin(1, 1, "", None, false, None)
@@ -2090,24 +2061,30 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
         .unwrap();
     let later = Registry::new("shell").unwrap();
     // A process given its pid that started at another time is not it.
-    let (done, _) = oneshot::channel();
+    // One not found is told ended at once.
+    let unwatched =
+        async |ended: oneshot::Receiver<agent_runtime::Result<agent_runtime::tools::Outcome>>| {
+            let outcome = ended.await.unwrap().unwrap();
+            let output: Value = serde_json::from_str(&outcome.output).unwrap();
+            output["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("while no daemon watched it"))
+        };
     let other = Detached {
         pid: first.pid,
         since: first.since.map(|since| since + 1),
     };
     if first.since.is_some() {
-        assert!(
-            !later
-                .adopt(later.stopper(4), other, false, Duration::ZERO, done)
-                .await
-        );
+        let (done, ended) = oneshot::channel();
+        later
+            .adopt(later.stopper(4), other, false, Duration::ZERO, done)
+            .await;
+        assert!(unwatched(ended).await);
     }
     let (done, ended) = oneshot::channel();
-    assert!(
-        later
-            .adopt(later.stopper(4), first, false, Duration::from_secs(5), done)
-            .await
-    );
+    later
+        .adopt(later.stopper(4), first, false, Duration::from_secs(5), done)
+        .await;
     assert_eq!(later.lasting_running(), 1);
     assert!(later.stop(4));
     assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
@@ -2116,12 +2093,11 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
     let output: Value = serde_json::from_str(&first_end.await.unwrap().unwrap().output).unwrap();
     assert_eq!(output["exit_code"], Value::Null);
     // One that has ended is not found again.
-    let (done, _) = oneshot::channel();
-    assert!(
-        !later
-            .adopt(later.stopper(5), first, false, Duration::ZERO, done)
-            .await
-    );
+    let (done, ended) = oneshot::channel();
+    later
+        .adopt(later.stopper(5), first, false, Duration::ZERO, done)
+        .await;
+    assert!(unwatched(ended).await);
     assert_eq!(later.lasting_running(), 0);
     // A group whose leader has gone is not taken for the command: its id
     // may have gone to another group while no daemon watched.
@@ -2139,12 +2115,11 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
         .await
         .unwrap();
     assert!(gone(led.pid as i32).await, "the leader still runs");
-    let (done, _) = oneshot::channel();
-    assert!(
-        !later
-            .adopt(later.stopper(6), led, false, Duration::ZERO, done)
-            .await
-    );
+    let (done, ended) = oneshot::channel();
+    later
+        .adopt(later.stopper(6), led, false, Duration::ZERO, done)
+        .await;
+    assert!(unwatched(ended).await);
     assert!(tools.stop(6));
     // Commands found again past a bound lowered meanwhile keep their
     // places: no new one starts until enough of them end.
@@ -2165,11 +2140,9 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
             .await
             .unwrap();
         let (done, ended) = oneshot::channel();
-        assert!(
-            lower
-                .adopt(lower.stopper(id), started, false, Duration::ZERO, done)
-                .await
-        );
+        lower
+            .adopt(lower.stopper(id), started, false, Duration::ZERO, done)
+            .await;
         found.push((id, started, ended));
     }
     assert_eq!(lower.lasting_running(), 2);
@@ -2211,4 +2184,445 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
     assert!(settles(0).await);
     assert!(full().await.is_ok());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A detached command's shell records how it exited beside the store, as
+/// podman's conmon does, so a later registry, as a daemon started again
+/// is, which is not its parent, still reports its exit code: sandboxed or
+/// not. With nothing recorded, it says the status was lost.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_detached_command_found_again_keeps_its_exit_code() {
+    use agent_runtime::sandbox::{Daemon, Mode, Policy};
+    let dir = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .join(format!("agent-detach-exit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let daemon = Daemon {
+        store: Some(dir.join("store")),
+        ..protecting()
+    };
+    detached_exit_codes(&dir, &daemon, None).await;
+    if sandboxes() {
+        let policy = Policy::new(Some(Mode::WorkspaceWrite), Some(&dir), &[], false, &daemon)
+            .unwrap()
+            .unwrap();
+        detached_exit_codes(&dir, &daemon, Some(std::sync::Arc::new(policy))).await;
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn detached_exit_codes(
+    dir: &std::path::Path,
+    daemon: &agent_runtime::sandbox::Daemon,
+    sandbox: Option<std::sync::Arc<agent_runtime::sandbox::Policy>>,
+) {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    let registry = || {
+        Registry::new("shell")
+            .unwrap()
+            .with_lasting_budget(8)
+            .with_daemon(daemon.clone())
+    };
+    let (tools, later) = (registry(), registry());
+    let start = async |id: i64, command: &str| {
+        let (done, ended) = oneshot::channel();
+        let started = tools
+            .detached(
+                tools.cord(),
+                tools.stopper(id),
+                command,
+                dir,
+                // An errexit the environment sets ends neither shell
+                // before the status is written; the command keeps it.
+                &[("SHELLOPTS".to_owned(), "errexit".to_owned())],
+                sandbox.clone(),
+                done,
+            )
+            .await
+            .unwrap();
+        (started, ended)
+    };
+    let found = async |id: i64, started, done| {
+        later
+            .adopt(
+                later.stopper(id),
+                started,
+                sandbox.is_some(),
+                Duration::ZERO,
+                done,
+            )
+            .await
+    };
+    let output =
+        async |ended: oneshot::Receiver<agent_runtime::Result<agent_runtime::tools::Outcome>>| {
+            let outcome = ended.await.unwrap().unwrap();
+            let output: Value = serde_json::from_str(&outcome.output).unwrap();
+            (output, outcome.failed)
+        };
+    let code = |output: &Value| (output["exit_code"].as_i64(), output["success"].as_bool());
+    let _ = std::fs::remove_file(dir.join("written"));
+    let mut runs = Vec::new();
+    for (id, command) in [
+        (1, "sleep 1; exit 3"),
+        (2, "sleep 1; kill -9 $$"),
+        (3, "sleep 1"),
+        (4, "sleep 1; echo out > written"),
+        (5, "sleep 1; exit 3"),
+        (7, "sleep 1; false; exit 0"),
+        (9, "sleep 1; exit 3"),
+    ] {
+        runs.push((id, start(id, command).await.0));
+    }
+    // One an earlier daemon started records nothing.
+    std::fs::remove_file(later.exit_file(5).unwrap()).unwrap();
+    // One whose record grew past a status is read as none.
+    std::fs::write(later.exit_file(9).unwrap(), vec![b' '; 1 << 20]).unwrap();
+    // All found again while they run, then each ends.
+    let mut found_again = Vec::new();
+    for (id, started) in runs {
+        let (done, ended) = oneshot::channel();
+        found(id, started, done).await;
+        found_again.push(ended);
+    }
+    let mut ended = Vec::new();
+    for receiver in found_again {
+        ended.push(output(receiver).await);
+    }
+    assert_eq!(code(&ended[0].0), (Some(3), Some(false)));
+    assert!(ended[0].1);
+    // Ended by a signal, as its shell reports one.
+    assert_eq!(code(&ended[1].0), (Some(128 + 9), Some(false)));
+    assert_eq!(code(&ended[2].0), (Some(0), Some(true)));
+    assert!(!ended[2].1);
+    assert_eq!(code(&ended[3].0), (Some(0), Some(true)));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("written")).unwrap(),
+        "out\n"
+    );
+    assert_eq!(code(&ended[4].0), (None, None));
+    assert_eq!(ended[4].0["detail"], "its exit status was not recorded");
+    assert_eq!(code(&ended[5].0), (Some(1), Some(false)));
+    assert_eq!(code(&ended[6].0), (None, None));
+    // One that ended before a later registry looked is told so, with its
+    // exit code; the registry that started it reports the same.
+    let (started, parent) = start(6, "exit 6").await;
+    assert_eq!(code(&output(parent).await.0), (Some(6), Some(false)));
+    let (done, ended) = oneshot::channel();
+    found(6, started, done).await;
+    let (unwatched, failed) = output(ended).await;
+    assert_eq!((code(&unwatched), failed), ((Some(6), Some(false)), true));
+    assert!(
+        unwatched["detail"]
+            .as_str()
+            .unwrap()
+            .contains("while no daemon watched it")
+    );
+    // A link planted in a record's place is never followed.
+    let target = dir.join("target");
+    std::fs::write(&target, "kept").unwrap();
+    let planted = later.exit_file(8).unwrap();
+    let _ = std::fs::remove_file(&planted);
+    std::os::unix::fs::symlink(&target, &planted).unwrap();
+    let (_, parent) = start(8, "exit 2").await;
+    assert_eq!(code(&output(parent).await.0), (Some(2), Some(false)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+    std::fs::remove_file(planted).unwrap();
+}
+
+/// A command stopped, in the foreground, the background, a terminal or
+/// detached, is sent SIGTERM and given its grace before SIGKILL, as Codex
+/// stops a cancelled command: one that cleans up on SIGTERM gets to. One
+/// that reaches its timeout is killed at once, as Codex and Pi kill one,
+/// and cleans up nothing; one that ignores SIGTERM still ends.
+async fn stopped_commands_get_sigterm_first(
+    dir: &std::path::Path,
+    sandbox: Option<std::sync::Arc<agent_runtime::sandbox::Policy>>,
+) {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    let tools = Registry::new("shell").unwrap().with_lasting_budget(4);
+    // Writes NAME once SIGTERM comes, after NAME.ready says it waits. It
+    // waits in `wait`, which a trapped signal ends at once: a shell runs a
+    // trap only once its foreground command ends, and a `sleep` it starts
+    // just after the signal holds the trap off until it is done, eating
+    // into the grace.
+    let trapping = |name: &str| {
+        format!(
+            "trap 'echo cleaned > {name}; exit 0' TERM; touch {name}.ready; \
+             sleep 300 & wait"
+        )
+    };
+    let until = async |path: std::path::PathBuf| {
+        for _ in 0..500 {
+            if path.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+    let ready = |name: &str| until(dir.join(format!("{name}.ready")));
+    let cleaned = |name: &str| until(dir.join(name));
+    // Each way of stopping is tried on up to three fresh commands, and
+    // passes once one's handler runs: a busy machine can leave a command no
+    // time to run in the grace, but one never sent SIGTERM fails all three.
+    let tries = |way: &'static str| (1..=3).map(move |n| format!("{way}{n}"));
+    // In the foreground, stopped by its future's drop: an interrupt.
+    let mut handled = false;
+    for name in tries("foreground") {
+        let prepared = tools
+            .prepare(
+                "shell",
+                &json!({"command":trapping(&name),"timeout_ms":60000}).to_string(),
+            )
+            .unwrap();
+        let running = tokio::spawn({
+            let (tools, dir, sandbox) = (tools.clone(), dir.to_owned(), sandbox.clone());
+            async move { tools.execute(prepared, &dir, &[], sandbox).await }
+        });
+        assert!(ready(&name).await);
+        running.abort();
+        let _ = running.await;
+        if cleaned(&name).await {
+            handled = true;
+            break;
+        }
+    }
+    assert!(handled, "no SIGTERM in the foreground");
+    // In the background, stopped by kill=true on its handle.
+    let mut handled = false;
+    for name in tries("background") {
+        let (done, ended) = oneshot::channel();
+        tools.background(
+            tools.cord(),
+            tools.stopper(1),
+            7,
+            trapping(&name),
+            dir.to_owned(),
+            None,
+            Vec::new(),
+            sandbox.clone(),
+            tools.queue().unwrap(),
+            done,
+            None,
+        );
+        assert!(ready(&name).await);
+        assert!(tools.stop(1));
+        assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+        if cleaned(&name).await {
+            handled = true;
+            break;
+        }
+    }
+    assert!(handled, "no SIGTERM in the background");
+    // In a terminal, stopped by kill=true.
+    let mut ends = Vec::new();
+    for name in tries("terminal") {
+        let (done, ended) = oneshot::channel();
+        tools
+            .terminal(
+                7,
+                2,
+                trapping(&name),
+                dir.to_owned(),
+                Some(0),
+                Vec::new(),
+                sandbox.clone(),
+                None,
+                done,
+            )
+            .await
+            .unwrap();
+        assert!(ready(&name).await);
+        tools
+            .write_stdin(7, 2, "", Some(0), true, sandbox.clone())
+            .await
+            .unwrap();
+        ends.push(ended.await.unwrap().unwrap().output);
+        if cleaned(&name).await {
+            ends.clear();
+            break;
+        }
+    }
+    assert!(ends.is_empty(), "no SIGTERM in a terminal: {ends:?}");
+    // Detached, stopped on its handle, under the shell that records its
+    // exit status: that shell outlasts the handler and records its end.
+    let tools = tools.with_daemon(agent_runtime::sandbox::Daemon {
+        store: Some(dir.join("store")),
+        ..protecting()
+    });
+    let mut handled = false;
+    for name in tries("detached") {
+        let (done, ended) = oneshot::channel();
+        tools
+            .detached(
+                tools.cord(),
+                tools.stopper(3),
+                &trapping(&name),
+                dir,
+                &[],
+                sandbox.clone(),
+                done,
+            )
+            .await
+            .unwrap();
+        assert!(ready(&name).await);
+        assert!(tools.stop(3));
+        assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+        if cleaned(&name).await {
+            let record = std::fs::read_to_string(tools.exit_file(3).unwrap()).unwrap();
+            assert_eq!(
+                record, "0\n",
+                "the stop's SIGTERM ended the recording shell"
+            );
+            handled = true;
+            break;
+        }
+    }
+    assert!(handled, "no SIGTERM when detached");
+    // At its timeout: killed at once, its handler never run.
+    let prepared = tools
+        .prepare(
+            "shell",
+            &json!({"command":trapping("timeout"),"timeout_ms":500}).to_string(),
+        )
+        .unwrap();
+    let output: Value = serde_json::from_str(
+        &tools
+            .execute(prepared, dir, &[], sandbox.clone())
+            .await
+            .unwrap()
+            .output,
+    )
+    .unwrap();
+    assert_eq!(output["timed_out"], true, "{output}");
+    assert!(dir.join("timeout.ready").exists());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dir.join("timeout").exists(), "a timeout sent SIGTERM");
+    // One that ignores SIGTERM ends at the grace's end all the same.
+    let (done, ended) = oneshot::channel();
+    tools.background(
+        tools.cord(),
+        tools.stopper(4),
+        7,
+        "trap '' TERM; touch deaf.ready; exec sleep 300".into(),
+        dir.to_owned(),
+        None,
+        Vec::new(),
+        sandbox.clone(),
+        tools.queue().unwrap(),
+        done,
+        None,
+    );
+    assert!(ready("deaf").await);
+    // Its slot of the process budget is held until it ends.
+    let started = std::time::Instant::now();
+    assert!(tools.stop(4));
+    assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+    let ran = tools
+        .prepare("shell", &json!({"command":"echo deaf-gone"}).to_string())
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tools.execute(ran, dir, &[], sandbox.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    tools.end_terminals();
+}
+
+#[tokio::test]
+async fn a_stopped_command_gets_sigterm_before_sigkill() {
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("agent-stop-term-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stopped_commands_get_sigterm_first(&dir, None).await;
+    // Outside a sandbox the one that ignores SIGTERM can be seen to go,
+    // holding its process slot until it has.
+    let tools = Registry::new("shell").unwrap().with_process_budget(1);
+    let (done, ended) = tokio::sync::oneshot::channel();
+    tools.background(
+        tools.cord(),
+        tools.stopper(1),
+        7,
+        "trap '' TERM; echo $$ > deaf.pid; exec sleep 300".into(),
+        dir.clone(),
+        None,
+        Vec::new(),
+        None,
+        tools.queue().unwrap(),
+        done,
+        None,
+    );
+    let pid_file = dir.join("deaf.pid");
+    let mut pid = None;
+    for _ in 0..500 {
+        if let Some(read) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        {
+            pid = Some(read);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid = pid.expect("it never started");
+    assert!(tools.stop(1));
+    ended.await.unwrap().unwrap_err();
+    assert!(tools.try_slot().is_none(), "its slot went before it did");
+    let mut gone = false;
+    for _ in 0..500 {
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        });
+        if unsafe { libc::kill(pid, 0) } != 0 || zombie {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gone, "a command that ignores SIGTERM outlived its stop");
+    let mut freed = false;
+    for _ in 0..500 {
+        if tools.try_slot().is_some() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(freed, "its slot was not given back once it ended");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_sandboxed_command_gets_sigterm_before_sigkill() {
+    use agent_runtime::sandbox::{Mode, Policy};
+    if !sandboxes() {
+        return;
+    }
+    let dir = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .join(format!("agent-stop-term-sandboxed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy = Policy::new(
+        Some(Mode::WorkspaceWrite),
+        Some(&dir),
+        &[],
+        false,
+        &protecting(),
+    )
+    .unwrap()
+    .unwrap();
+    stopped_commands_get_sigterm_first(&dir, Some(std::sync::Arc::new(policy))).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

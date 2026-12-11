@@ -280,15 +280,14 @@ request a safety classifier declined is answered by that model instead of
 failing the task; runs before 2026-10-29 created it with `--fallbacks`, which
 asked Anthropic for its server-side fallback. A bot the task delegates to sets
 its own. The
-adapter copies the access token, client and expiry from `~/.agent/chatgpt.json`
+adapter copies the access token, client and expiry from `~/.agent/keys/chatgpt.json`
 (or `AGENT_CHATGPT_LOGIN`) into each task container, readable only by the agent
 user, points `AGENT_CHATGPT_LOGIN` at it, and adds `--provider chatgpt`. The
 refresh and ID tokens stay on the host: a container's refresh would spend the
 host's single-use refresh token. Nothing is uploaded when a `provider` spec
 points `chatgpt` at another endpoint, since the daemon then never reads the
-login. The model's tools can still read the access token file; the daemon
-redacts the token from tool output, but a task that reads the file holds a
-login to the plan, so run only tasks you trust on your own account. The token
+login. The model's tools can still read the access token file, and a task
+that reads it holds a login to the plan, so run only tasks you trust on your own account. The token
 is not refreshed during a run, so the adapter refuses one that expires within
 45 minutes, enough for the 2,400-second agent timeout above. An access token
 lasts an hour, so sign in with `agent login chatgpt` just before a run; a

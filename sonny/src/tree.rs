@@ -214,13 +214,13 @@ fn entries_of_one(path: &Path) -> Vec<(bool, String)> {
 /// nothing outside a repository.
 fn git_marks(root: &Path) -> HashMap<PathBuf, Mark> {
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let out = agent_client::process::output(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args),
+        )
+        .ok()?;
         out.status.success().then_some(out.stdout)
     };
     let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {

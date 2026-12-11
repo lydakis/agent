@@ -68,24 +68,21 @@ pub fn is_picture(path: &Path) -> bool {
     media_type(path).is_some() || converted_to(path).is_some()
 }
 
-/// A picture as it crosses a link: `{"media_type", "data"}`, its bytes
-/// in base64.
-pub fn to_json(picture: &Picture) -> serde_json::Value {
-    use base64::Engine;
-    serde_json::json!({"media_type": picture.media_type,
-        "data": base64::engine::general_purpose::STANDARD.encode(&picture.data)})
+/// A picture as it crosses a link: `{"media_type"}`, with its raw bytes
+/// carried as the frame's binary attachment.
+pub fn to_link(picture: Picture) -> (serde_json::Value, Vec<u8>) {
+    (
+        serde_json::json!({"media_type": picture.media_type}),
+        picture.data,
+    )
 }
 
 /// A picture that came over a link, checked as one read here is.
-pub fn from_json(value: &serde_json::Value) -> Result<Picture, String> {
-    use base64::Engine;
+pub fn from_link(value: &serde_json::Value, data: Vec<u8>) -> Result<Picture, String> {
     let media_type = ["image/png", "image/jpeg", "image/gif", "image/webp"]
         .into_iter()
         .find(|known| value["media_type"].as_str() == Some(known))
         .ok_or("not a picture models take")?;
-    let data = (base64::engine::general_purpose::STANDARD)
-        .decode(value["data"].as_str().unwrap_or_default())
-        .map_err(|e| e.to_string())?;
     picture(media_type, data)
 }
 
@@ -273,15 +270,16 @@ fn converted(path: &Path) -> Result<Picture, String> {
     let dir = std::env::temp_dir().join(format!("sonny-picture-{}", nonce()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("picture.{to}"));
-    let made = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", to, "-Z", &LONGEST.to_string()])
-        .arg(path)
-        .arg("--out")
-        .arg(&out)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let made = agent_client::process::status(
+        std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", to, "-Z", &LONGEST.to_string()])
+            .arg(path)
+            .arg("--out")
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
     let data = std::fs::read(&out);
     let _ = std::fs::remove_dir_all(&dir);
     match made {
@@ -401,12 +399,12 @@ pub fn clipboard() -> Result<Option<Picture>, String> {
 /// What `program` printed, or nothing when it failed: a clipboard without
 /// a picture.
 fn run(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("{program}: {e}"))?;
+    let out = agent_client::process::output(
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("{program}: {e}"))?;
     Ok(if out.status.success() {
         out.stdout
     } else {
@@ -528,9 +526,10 @@ mod tests {
             media_type: "image/png",
             data: png,
         };
-        assert_eq!(from_json(&to_json(&picture)).unwrap(), picture);
-        let svg = serde_json::json!({"media_type": "image/svg+xml", "data": ""});
-        assert!(from_json(&svg).is_err());
+        let (meta, bin) = to_link(picture.clone());
+        assert_eq!(from_link(&meta, bin).unwrap(), picture);
+        let svg = serde_json::json!({"media_type": "image/svg+xml"});
+        assert!(from_link(&svg, Vec::new()).is_err());
     }
 
     #[test]

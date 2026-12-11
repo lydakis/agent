@@ -467,10 +467,9 @@ fn mode_in(record: &Value, modes: &[Mode]) -> Option<&'static str> {
                 unix_sockets,
             } => {
                 // Every folder the bot writes is one of the row's, as
-                // written or by its real path. A row folder that is not
-                // there yet was left out, and one made since still fits,
-                // so a row is never lost, and widened, because a cache
-                // folder appeared.
+                // written or as the daemon keeps it. A bot set when Sonny
+                // left out a row folder not there yet still fits, so a row
+                // is never lost, and widened, because a folder appeared.
                 let there = real(own);
                 let fits = sandbox == Some("workspace-write")
                     && network == *reaches
@@ -522,9 +521,11 @@ pub fn refresh(record: &Value) -> Option<&'static str> {
     mode(record).filter(|_| old)
 }
 
-/// The `create` or `configure` fields for the row `name`: every tool the
-/// bot has but those that touch only its own records or only read waits
-/// for whoever approves, unless no one does. Reads run unjudged, as
+/// The `create` or `configure` fields for the row `name`: every daemon
+/// tool the bot has (`tools`) but those that touch only its own records or
+/// only read, and every tool of Sonny's sets that act outside the sandbox
+/// (`declared::GATED`), waits for whoever approves, unless no one does: a
+/// tool that joins one of those sets later too. Reads run unjudged, as
 /// Codex's sandboxes let reads through: what leaves the sandbox is a
 /// write, a command or a call out. No gate is an empty `approve`, which
 /// `create` takes as asking for none and `configure` as taking it off.
@@ -534,14 +535,12 @@ pub fn gate(name: &str, tools: &[String]) -> Map<String, Value> {
         .iter()
         .filter(|tool| !AUTO_UNGATED.contains(&tool.as_str()))
         .collect();
+    let sets = crate::declared::GATED;
     let fields = match reviewer {
-        // Nothing left to gate, such as a bot that only reads: a gate
-        // needs a tool, so the bot is ungated.
-        _ if approve.is_empty() => json!({"approve": []}),
         // No expiry: a call the reviewer doubts, or could not review,
         // waits for the person here.
-        Reviewer::Model => json!({"approve": approve, "approver": "auto"}),
-        Reviewer::You => json!({"approve": approve, "approver": "manual"}),
+        Reviewer::Model => json!({"approve": approve, "approve_sets": sets, "approver": "auto"}),
+        Reviewer::You => json!({"approve": approve, "approve_sets": sets, "approver": "manual"}),
         // No one: a call that leaves the sandbox is refused, and the agent
         // is told to do without it, as under Codex's `never`.
         Reviewer::None => json!({"approve": []}),
@@ -561,8 +560,9 @@ pub fn gate(name: &str, tools: &[String]) -> Map<String, Value> {
 /// folder is the folder's, written as the rest of it is, as Codex gives an
 /// agent its whole workspace and keeps only the `.git` at its top
 /// read-only: a task takes the whole workspace. A row's other
-/// folders are those that are there, by their real paths. A row no longer
-/// in the config is the default's.
+/// folders are as it names them, there or not: the daemon skips one not
+/// there for each command it runs, as Codex does. A row no longer in the
+/// config is the default's.
 pub fn sandbox(name: &str, workspace: &std::path::Path, state: Option<&str>) -> Map<String, Value> {
     owned(sandbox_with(name, workspace), state)
 }
@@ -624,7 +624,10 @@ fn fields(mode: &Mode, workspace: &std::path::Path) -> Map<String, Value> {
             if *git {
                 writable.extend(repository(workspace));
             }
-            writable.extend(real(own));
+            // As the row names them, there or not, as Codex keeps its
+            // writable roots: the daemon keeps each by its real path and
+            // each command skips one not there yet.
+            writable.extend(own.iter().cloned());
             // As many as the daemon takes, the shallowest kept.
             writable.truncate(MAX_WRITABLE);
             while serde_json::to_string(&writable).map_or(0, |json| json.len()) > MAX_WRITABLE_JSON
@@ -680,12 +683,12 @@ fn list(value: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// `folders` as the daemon keeps them, by their real paths, leaving out
-/// those that aren't there.
+/// `folders` as the daemon keeps them: what exists of each by its real
+/// path and the rest as named ([`agent_client::files::real`]), those not
+/// there yet included, as the daemon keeps them.
 fn real(folders: &[String]) -> Vec<String> {
     (folders.iter())
-        .filter_map(|folder| std::fs::canonicalize(folder).ok())
-        .filter(|path| path.is_dir())
+        .filter_map(|folder| agent_client::files::real(std::path::Path::new(folder)))
         .filter_map(|path| path.to_str().map(str::to_owned))
         .collect()
 }
@@ -884,106 +887,6 @@ pub fn allow_always(prefix: &[String]) -> Result<(), String> {
     agent_client::config::allow_rule(&folder, prefix).map(drop)
 }
 
-/// The upgrade migration that takes the repositories inside an agent's
-/// folder out of its writable folders.
-pub const NESTED_GONE: &str = "nested-repositories-gone";
-
-/// Each of `bots`, as `bots` lists them, writes no repository inside its
-/// folder but its folder's own, once for the store at `store`: Sonny gave
-/// each `.git` it found below an agent's folder as a folder of its own to
-/// write until 0.9.2, and the agent kept those until its permissions were
-/// picked again, so a gone or emptied one gave a placeholder inside a
-/// placeholder, or failed every command. Run at a window's start, from a
-/// whole listing ([`crate::upgrade::from_listing`]): once done, it costs a
-/// read of the record. One that can't be read or changed now is tried
-/// again next time.
-pub async fn nested_gone(client: &agent_client::Client, bots: &[Value], store: &std::path::Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    let record = std::path::PathBuf::from(record);
-    if crate::upgrade::lines(&record)
-        .iter()
-        .any(|line| line == NESTED_GONE)
-    {
-        return;
-    }
-    // Only an agent with a folder has repositories inside it.
-    let bots = (bots.iter())
-        .filter(|bot| bot["workspace"].is_string())
-        .map(|bot| (bot["name"].clone(), bot["bot_id"].clone()));
-    let mut all = true;
-    for (name, id) in bots {
-        let Ok(inspected) = client
-            .request("inspect", json!({"bot": name, "bot_id": id}))
-            .await
-        else {
-            all = false;
-            continue;
-        };
-        let kept = tokio::task::spawn_blocking(move || without_nested(&inspected)).await;
-        let Ok(Some(mut asked)) = kept else {
-            all &= kept.is_ok();
-            continue;
-        };
-        asked.insert("bot".into(), name.clone());
-        asked.insert("bot_id".into(), id);
-        match client.request("configure", Value::Object(asked)).await {
-            Ok(_) => {}
-            Err(error) if error.code == "bot_not_found" => {}
-            // Said nowhere: a window's screen is up.
-            Err(_) => all = false,
-        }
-    }
-    if all {
-        crate::upgrade::once(&record, NESTED_GONE, || true);
-    }
-}
-
-/// The change that takes the repositories inside its folder, which are its
-/// folder's, out of the writable folders of the bot `record` describes:
-/// each `.git` below the folder but its own, in its settings or in a change
-/// the daemon keeps for its turn's end, which would give them back when
-/// taken. A kept change goes again whole, as the daemon keeps the last one
-/// sent; `None` when the bot writes none of them once it is taken.
-fn without_nested(record: &Value) -> Option<Map<String, Value>> {
-    let workspace = std::fs::canonicalize(record["workspace"].as_str()?).ok()?;
-    let nested = |folder: &String| {
-        let folder = std::path::Path::new(folder);
-        folder.file_name().is_some_and(|name| name == ".git")
-            && (folder.parent())
-                .is_some_and(|above| above != workspace && above.starts_with(&workspace))
-    };
-    let kept = record["configure_pending"].as_object();
-    let later = kept
-        .and_then(|kept| kept.get("settings"))
-        .unwrap_or(&Value::Null);
-    // The sandbox and the folders the bot has once the kept change is taken.
-    let mode = match &later["sandbox"] {
-        Value::Null => &record["settings"]["sandbox"],
-        mode => mode,
-    };
-    let writable = match &later["writable"] {
-        Value::Null => list(&record["settings"], "writable"),
-        _ => list(later, "writable"),
-    };
-    if mode != "workspace-write" || !writable.iter().any(nested) {
-        return None;
-    }
-    let own = repository(&workspace);
-    let mut fields = kept.cloned().unwrap_or_default();
-    let mut settings = later.as_object().cloned().unwrap_or_default();
-    settings.insert(
-        "writable".into(),
-        json!(
-            (writable.into_iter())
-                .filter(|folder| !nested(folder) || Some(folder) == own.as_ref())
-                .collect::<Vec<_>>()
-        ),
-    );
-    fields.insert("settings".into(), Value::Object(settings));
-    Some(fields)
-}
-
 /// The git folder of the repository `dir` is in, which its linked
 /// worktrees share, by its real path as the daemon keeps it. Only one
 /// named as the daemon knows a git folder, `.git` or `NAME.git`: in one
@@ -1033,7 +936,8 @@ pub fn repository(dir: &std::path::Path) -> Option<String> {
 const MAX_WRITABLE: usize = 64;
 const MAX_WRITABLE_JSON: usize = 32 << 10;
 /// Whether `record`'s sandbox is the one `fields` give it: its mode, its
-/// writable folders, which a moved folder leaves stale, and its network.
+/// writable folders, which a moved folder leaves stale, each as the daemon
+/// keeps it, and its network.
 /// The folders as sets: the daemon keeps them sorted and each once, and
 /// Sonny lists them in its own order, so order alone is no change.
 pub fn sandboxed_as(record: &Value, fields: &Map<String, Value>) -> bool {
@@ -1041,7 +945,7 @@ pub fn sandboxed_as(record: &Value, fields: &Map<String, Value>) -> bool {
     let settings = &record["settings"];
     settings["sandbox"] == fields["sandbox"]
         && settings["approval_policy"] == fields["approval_policy"]
-        && set(settings, "writable") == set(&fields, "writable")
+        && set(settings, "writable") == sorted(real(&list(&fields, "writable")))
         && set(settings, "unix_sockets") == set(&fields, "unix_sockets")
         && settings["network"].as_bool().unwrap_or(false)
             == fields["network"].as_bool().unwrap_or(false)
@@ -1049,7 +953,11 @@ pub fn sandboxed_as(record: &Value, fields: &Map<String, Value>) -> bool {
 
 /// [`list`], sorted and each once.
 fn set(value: &Value, key: &str) -> Vec<String> {
-    let mut items = list(value, key);
+    sorted(list(value, key))
+}
+
+/// `items` sorted and each once.
+fn sorted(mut items: Vec<String>) -> Vec<String> {
     items.sort();
     items.dedup();
     items
@@ -1076,31 +984,37 @@ impl Sandboxes {
 /// Whether the bot `record` describes may run Sonny's tool `tool`: any
 /// tool not in `served::GATED`, and one of those, which act outside the
 /// agent's sandbox, only once a gate has judged it or for an agent with
-/// no sandbox. A confined row no one reviews refuses them, as the daemon
-/// refuses its other ways out of the sandbox.
+/// no sandbox and no gate. A confined row no one reviews refuses them, as
+/// the daemon refuses its other ways out of the sandbox.
 pub fn may_run(record: &Value, tool: &str) -> bool {
     let confined = matches!(
         record["settings"]["sandbox"].as_str(),
         Some("workspace-write" | "read-only")
     );
-    let judged = (record["gates"].as_array().into_iter().flatten())
-        .any(|gate| (gate["tools"].as_array().into_iter().flatten()).any(|gated| gated == tool));
-    !crate::served::GATED.contains(&tool) || judged || !confined
+    let gates = record["gates"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    // An agent with a gate none of whose gates holds the tool, such as
+    // one another client set, has Sonny's gated tools on its list and is
+    // refused them at the call: no approver is asked of what it never
+    // asked for.
+    let judged = gates.iter().any(|gate| holds(record, gate, tool));
+    !crate::served::GATED.contains(&tool) || judged || (gates.is_empty() && !confined)
 }
 
-/// What a bot's gate may hold back: its own `tools`, and of the tools its
-/// client declared, those Sonny gates (`served::GATED`).
-pub fn gateable(tools: &[String], declared: &Value) -> Vec<String> {
-    let mut gateable = tools.to_vec();
-    for tool in declared.as_array().into_iter().flatten() {
-        if let Some(name) = tool["name"].as_str()
-            && crate::served::GATED.contains(&name)
-            && !gateable.iter().any(|have| have == name)
-        {
-            gateable.push(name.to_owned());
-        }
-    }
-    gateable
+/// Whether `gate`, one of the bot `record` describes, holds calls of
+/// `tool`: it names the tool, or one of the sets the bot follows that has
+/// a tool of that name, as the daemon judges it.
+fn holds(record: &Value, gate: &Value, tool: &str) -> bool {
+    let named = |key: &str| -> Vec<&str> {
+        (gate[key].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect()
+    };
+    let follows = |set: &str| {
+        (record["sets"].as_array().into_iter().flatten()).any(|followed| followed == set)
+    };
+    named("tools").contains(&tool)
+        || crate::declared::set_of(tool)
+            .is_some_and(|set| named("sets").contains(&set) && follows(set))
 }
 
 /// The agents `lead` made, and those they made, from a `bots` listing:
@@ -1200,8 +1114,8 @@ pub fn reach_line(name: &str, reach: Option<Reach>, width: usize) -> String {
 /// mode gives an agent in its folder, or `None` when its gate is already
 /// the one `gate` makes and its sandbox the mode's: the same approver over the same tools,
 /// with no expiry, and no change the daemon keeps for its running turn's
-/// end, which may set another. `record` is the bot as `inspect` gives it, with the
-/// tools its client declared, and `name` its name; its folder's sandbox
+/// end, which may set another. `record` is the bot as `inspect` gives it,
+/// and `name` its name; its folder's sandbox
 /// comes from `sandboxes`, with its state folder ([`crate::state::of`]).
 pub fn regate(
     record: &Value,
@@ -1216,15 +1130,11 @@ pub fn regate(
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    // The tools a change the daemon keeps for the turn's end declares are
-    // the ones the gate meets once it is taken.
-    let declared = match &record["configure_pending"]["declare"] {
-        Value::Null => &record["declared"],
-        kept => kept,
-    };
-    let fields = gate(mode, &gateable(&tools, declared));
+    let fields = gate(mode, &tools);
     let wanted = match fields.get("approver") {
-        Some(tag) => vec![json!({"tag": tag, "tools": fields["approve"]})],
+        Some(tag) => {
+            vec![json!({"tag": tag, "tools": fields["approve"], "sets": fields["approve_sets"]})]
+        }
         None => Vec::new(),
     };
     let gates = record["gates"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -1243,6 +1153,7 @@ pub fn regate(
         && gates.iter().zip(&wanted).all(|(gate, want)| {
             gate["tag"] == want["tag"]
                 && sorted(&gate["tools"]) == sorted(&want["tools"])
+                && sorted(&gate["sets"]) == sorted(&want["sets"])
                 && gate["expire_ms"].is_null()
         });
     let mut fields = fields;
@@ -1269,13 +1180,14 @@ mod tests {
         let dir = std::fs::canonicalize(&dir).unwrap();
         let repo = dir.join("repo");
         let git = |at: &std::path::Path, args: &[&str]| {
-            let done = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .current_dir(at)
-                .env("GIT_CEILING_DIRECTORIES", &dir)
-                .output()
-                .unwrap();
+            let done = agent_client::process::output(
+                std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .current_dir(at)
+                    .env("GIT_CEILING_DIRECTORIES", &dir),
+            )
+            .unwrap();
             assert!(done.status.success(), "{args:?}");
         };
         git(&repo, &["init", "-q", "-b", "main"]);
@@ -1322,7 +1234,7 @@ mod tests {
         // as the one that gave it.
         let gate = gate("auto", &["shell".to_owned()]);
         let lead = json!({"workspace": dir, "tools": ["shell"],
-            "gates": [{"tag": "auto", "tools": gate["approve"]}],
+            "gates": [{"tag": "auto", "tools": gate["approve"], "sets": gate["approve_sets"]}],
             "settings": sandbox("auto", &dir, Some(&state))});
         assert_eq!(mode(&lead), Some("auto"));
         assert_eq!(
@@ -1361,35 +1273,31 @@ mod tests {
             )
             .is_some()
         );
-        // A gate goes over the tools the kept change declares, not those
-        // it takes away: `exec` gone with the last MCP server, say.
+        // Sonny's own tools are gated by their sets, whatever the agent
+        // has of them: nothing to give again when `exec` comes or goes.
         let mut served = kept.clone();
         served["declared"] = json!([{"name": "exec", "answered_by": crate::served::TAG}]);
-        assert!(
+        assert_eq!(
             regate(
                 &served,
                 "auto",
                 "stated.fix.check",
                 &mut Sandboxes::default()
-            )
-            .unwrap()["approve"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("exec"))
+            ),
+            None
         );
-        served["configure_pending"] = json!({"declare": []});
-        let gated = regate(
-            &served,
+        let sets = gate["approve_sets"].clone();
+        assert_eq!(sets, json!(crate::declared::GATED));
+        // A gate without them is given again.
+        let mut older = kept.clone();
+        older["gates"] = json!([{"tag": "auto", "tools": gate["approve"]}]);
+        let again = regate(
+            &older,
             "auto",
             "stated.fix.check",
             &mut Sandboxes::default(),
         );
-        assert!(
-            !gated.unwrap()["approve"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("exec"))
-        );
+        assert_eq!(again.unwrap()["approve_sets"], sets);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1464,61 +1372,6 @@ mod tests {
     }
 
     #[test]
-    fn the_repositories_the_walk_gave_an_agent_leave_its_sandbox() {
-        let dir = std::env::temp_dir().join(format!("sonny-nested-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src/api")).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
-        crate::task::git(&dir, &["init", "-q"]).unwrap();
-        crate::task::git(&dir.join("src/api"), &["init", "-q"]).unwrap();
-        let git = |under: &str| dir.join(under).join(".git").display().to_string();
-        // Its folder's own repository and Sonny's own folders stay; each
-        // `.git` below its folder goes, there still or not.
-        let record = |writable: Value| json!({"workspace": dir, "settings": {"sandbox": "workspace-write", "writable": writable}});
-        let kept = |writable: Vec<String>| {
-            let mut settings = Map::new();
-            settings.insert("writable".into(), json!(writable));
-            let mut fields = Map::new();
-            fields.insert("settings".into(), Value::Object(settings));
-            Some(fields)
-        };
-        let walked = record(json!([git(""), "/zen", git("src/api"), git("src/gone")]));
-        assert_eq!(
-            without_nested(&walked),
-            kept(vec![git(""), "/zen".to_owned()])
-        );
-        assert_eq!(without_nested(&record(json!([git(""), "/zen"]))), None);
-        // A change kept for the turn's end that would give them back goes
-        // again whole, without them; one that takes them away needs none.
-        let mut waiting = record(json!([git("")]));
-        waiting["configure_pending"] = json!({"instructions": "new", "settings": {"writable": [git(""), git("src/api")], "network": true}});
-        assert_eq!(
-            without_nested(&waiting).map(Value::Object),
-            Some(
-                json!({"instructions": "new", "settings": {"writable": [git("")], "network": true}})
-            )
-        );
-        let mut leaving = walked.clone();
-        leaving["configure_pending"] = json!({"settings": {"writable": [git("")]}});
-        assert_eq!(without_nested(&leaving), None);
-        let mut reading = walked.clone();
-        reading["configure_pending"] = json!({"settings": {"sandbox": "read-only"}});
-        assert_eq!(without_nested(&reading), None);
-        // A kept change of something else goes again with the folders.
-        let mut renamed = walked.clone();
-        renamed["configure_pending"] = json!({"instructions": "new"});
-        assert_eq!(
-            without_nested(&renamed).map(Value::Object),
-            Some(json!({"instructions": "new", "settings": {"writable": [git(""), "/zen"]}}))
-        );
-        // A folder of its own outside the agent's is left as it was given.
-        assert_eq!(without_nested(&record(json!(["/elsewhere/.git"]))), None);
-        let reading = json!({"workspace": dir, "settings": {"sandbox": "read-only"}});
-        assert_eq!(without_nested(&reading), None);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn modes_are_read_back_from_the_gates_they_make() {
         let tools: Vec<String> = ["shell", "read", "wait", "history"]
             .map(String::from)
@@ -1543,9 +1396,12 @@ mod tests {
         // Made before rows had sandboxes of their own: by who approves.
         let manual = json!([{"tag": "manual", "tools": ["shell"]}]);
         assert_eq!(mode(&json!({"gates": manual})), Some("ask"));
-        // A bot with nothing left to gate is ungated, not refused.
+        // A bot with only reads keeps its gate: Sonny's gated sets.
         let reader: Vec<String> = ["read", "wait"].map(String::from).to_vec();
-        assert_eq!(Value::Object(gate("auto", &reader)), json!({"approve": []}));
+        assert_eq!(
+            Value::Object(gate("auto", &reader)),
+            json!({"approve": [], "approve_sets": crate::declared::GATED, "approver": "auto"})
+        );
         assert!(gate("auto", &tools).get("approve_expire_ms").is_none());
         // An auto gate that still lapses is set again, a made bot's too.
         let lapsing = json!({"gates": [{"tag": "auto", "tools": ["shell"], "expire_ms": 45000}]});
@@ -1625,10 +1481,14 @@ mod tests {
         let strict = record(&modes[5], &reviewing);
         assert_eq!(
             strict["settings"],
-            json!({"sandbox": "workspace-write", "writable": [], "network": false,
+            json!({"sandbox": "workspace-write", "writable": [later], "network": false,
                 "approval_policy": null})
         );
         assert_eq!(mode_in(&strict, &modes), Some("strict"));
+        // Set when Sonny left out a folder not there yet, still strict.
+        let mut older = strict.clone();
+        older["settings"]["writable"] = json!([]);
+        assert_eq!(mode_in(&older, &modes), Some("strict"));
         // As Sonny gives it, with the zen folder too, still strict.
         let mut zen = strict.clone();
         zen["settings"]["writable"] = json!([zen_root().unwrap()]);
@@ -1641,11 +1501,14 @@ mod tests {
             mode_in(&record(&modes[0], &reviewing), &modes),
             Some("auto")
         );
-        // No one approves: no gate, still confined, its folders those
-        // that are there.
+        // No one approves: no gate, still confined, its folders as the
+        // row names them, there or not.
         let night = record(&modes[4], &json!([]));
         let git = dir.join(".git").display().to_string();
-        assert_eq!(night["settings"]["writable"], json!([git, cache]));
+        assert_eq!(
+            night["settings"]["writable"],
+            json!([git, cache, "/not/there"])
+        );
         assert_eq!(mode_in(&night, &modes), Some("night"));
         // Taken out of the config, it is no row of Sonny's; one approved
         // by a reviewer is auto's again.
@@ -1917,6 +1780,40 @@ mod tests {
     }
 
     #[test]
+    fn sonny_s_gate_holds_its_tools_by_set_and_another_s_gates_are_refused_them() {
+        let run = crate::served::START;
+        // An agent with only reads still has its gate: the gated sets.
+        let gate = gate("auto", &["read".to_owned()]);
+        assert_eq!(gate["approver"], "auto");
+        assert_eq!(gate["approve_sets"], json!(crate::declared::GATED));
+        // Held by the set it names and follows, so a tool the set gains
+        // later is held with no write to the agent.
+        let follows = |gates: Value| {
+            json!({"settings": {"sandbox": "workspace-write"}, "gates": gates,
+                "sets": crate::declared::sets_of(crate::served::Role::TASK)})
+        };
+        let sonny = json!([{"tag": "auto", "tools": [], "sets": gate["approve_sets"]}]);
+        assert!(may_run(&follows(sonny.clone()), run));
+        // A set it does not follow holds nothing.
+        let mut lone = follows(sonny);
+        lone["sets"] = json!([crate::declared::BASE]);
+        assert!(!may_run(&lone, run));
+        // One gate another client set, or two of others', none holding
+        // the tool: refused at the call, whoever they are, with no
+        // approver asked; the agent's sandbox makes no difference.
+        let others = json!([{"tag": "ci", "tools": ["shell"]}]);
+        let two = json!([{"tag": "ci", "tools": ["shell"]}, {"tag": "review", "tools": ["read"]}]);
+        for gates in [others, two] {
+            assert!(!may_run(&follows(gates.clone()), run), "{gates}");
+            let mut free = follows(gates.clone());
+            free["settings"] = json!({"sandbox": "danger-full-access"});
+            assert!(!may_run(&free, run), "{gates}");
+            // Its tools that stay inside run.
+            assert!(may_run(&free, crate::served::MEMORY), "{gates}");
+        }
+    }
+
+    #[test]
     fn always_allow_offers_the_prefix_the_agent_proposed_as_codex_does() {
         use agent_client::rules::Policy;
         let call = |command: &str, proposed: Value| {
@@ -2018,7 +1915,7 @@ mod tests {
             json!({"name": name, "bot_id": id, "created_by_id": by,
                 "tools": ["shell", "read"], "gates": gates})
         };
-        let auto = json!([{"tag": "auto", "tools": ["shell"]}]);
+        let auto = json!([{"tag": "auto", "tools": ["shell"], "sets": crate::declared::GATED}]);
         let bots = [
             bot("lead", 2, None, auto.clone()),
             bot("task", 3, Some(2), auto.clone()),
@@ -2049,14 +1946,15 @@ mod tests {
             None
         );
         assert!(regate(&bots[2], "auto", "lead", &mut Sandboxes::default()).is_some());
-        // Nothing to gate: already as `full` leaves it.
+        // Only reads: it still takes the row's gate, which holds Sonny's
+        // gated sets, and keeps it once it has it.
         let reader = json!({"name": "r", "tools": ["read"], "gates": []});
+        let given = regate(&reader, "auto", "lead", &mut Sandboxes::default()).unwrap();
+        assert_eq!(given["approve_sets"], json!(crate::declared::GATED));
+        let mut held = reader.clone();
+        held["gates"] = json!([{"tag": "auto", "tools": [], "sets": crate::declared::GATED}]);
         assert_eq!(
-            regate(&reader, "auto", "lead", &mut Sandboxes::default()),
-            None
-        );
-        assert_eq!(
-            regate(&reader, "ask", "lead", &mut Sandboxes::default()),
+            regate(&held, "auto", "lead", &mut Sandboxes::default()),
             None
         );
         // The same tag over fewer tools, or one that lapses, is set again.
@@ -2066,35 +1964,16 @@ mod tests {
         let lapsing = json!({"tools": ["shell", "read"],
             "gates": [{"tag": "auto", "tools": ["shell"], "expire_ms": 45000}]});
         assert!(regate(&lapsing, "auto", "lead", &mut Sandboxes::default()).is_some());
-        // Of the tools its client declared, those that can drop work, run
-        // something outside the sandbox or send words elsewhere wait for
-        // the verdict too.
-        let leads = json!({"tools": ["shell", "read"], "declared": crate::declared::tools(crate::served::Role::LEAD),
+        // Of Sonny's tools, those that can drop work, run something outside
+        // the sandbox or send words elsewhere wait for the verdict too, by
+        // their sets: those a set gains later as well.
+        let leads = json!({"tools": ["shell", "read"],
             "gates": [{"tag": "auto", "tools": ["shell"]}]});
-        let mut waiting = json!([
-            "shell",
-            "start_task",
-            "remove_task",
-            "new_project",
-            "follows",
-            "workflow"
-        ]);
-        // `exec`, always there in code mode, is gated as the rest; the
-        // daemon judges its script's calls, not the script.
-        if crate::exec::tool(true).is_some() {
-            waiting.as_array_mut().unwrap().push(json!("exec"));
-        }
-        // The browser, there when agent-browser is, reaches outside.
-        if crate::browser::tool().is_some() {
-            waiting.as_array_mut().unwrap().push(json!("browser"));
-        }
-        // And the desktop, there when agent-desktop is and a desktop shows.
-        if crate::desktop::tool().is_some() {
-            waiting.as_array_mut().unwrap().push(json!("desktop"));
-        }
+        let given = regate(&leads, "auto", "lead", &mut Sandboxes::default()).unwrap();
+        assert_eq!(given["approve"], json!(["shell"]));
         assert_eq!(
-            regate(&leads, "auto", "lead", &mut Sandboxes::default()).unwrap()["approve"],
-            waiting
+            given["approve_sets"],
+            json!(["sonny.exec", "sonny.acts", "sonny.tasks", "sonny.lead"])
         );
     }
 

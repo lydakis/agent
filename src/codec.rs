@@ -52,12 +52,38 @@ impl Part {
 
 /// The media types an [`Image`] may have: those both families take.
 pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// The most pictures one prompt or tool result may carry.
+pub const IMAGES: usize = 20;
+/// The most bytes a prompt's pictures may have together, decoded: what
+/// Anthropic takes for one image, so one alone always fits.
+pub const IMAGES_BYTES: usize = 5 << 20;
 
 /// The longest side Anthropic's models see a picture at: larger ones are
 /// scaled down to it.
 pub const LONGEST_SIDE: u32 = 1568;
 
 impl Image {
+    /// Whether `data`, a picture's decoded bytes, starts as `media_type`
+    /// says it does. Refused as `invalid_image`, naming the picture by its
+    /// `index` among the prompt's.
+    pub fn check_signature(media_type: &str, data: &[u8], index: usize) -> Result<()> {
+        let matches = match media_type {
+            "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => data.starts_with(b"\xff\xd8\xff"),
+            "image/gif" => data.starts_with(b"GIF8"),
+            "image/webp" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
+            _ => false,
+        };
+        if !matches {
+            return Err(crate::Error::with(
+                "invalid_image",
+                format!("images[{index}] data is not {media_type}"),
+            )
+            .facts(json!({"field":"images","index":index})));
+        }
+        Ok(())
+    }
+
     /// What the picture weighs in context accounting: the bytes of text
     /// that cost as many input tokens, at four bytes a token. Its tokens are
     /// Anthropic's estimate, width × height / 750 once the longest side fits

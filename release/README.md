@@ -13,17 +13,17 @@ for a release, and `sonny upgrade` sees every release as newer than it.
 
 1. Check that nothing retires at this release: one-off upgrade work names
    the release it is deleted in, and the release build's tests fail on any
-   left. In a checkout of main:
+   left. In a clean checkout of main:
 
    ```sh
    python3 release/stamp_version.py X.Y.Z
    cargo test --locked -p sonny nothing_outlives_its_release
-   git checkout -- Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml
+   git restore -- Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml
    ```
 
 2. Tag main's commit and push the tag: `git tag vX.Y.Z COMMIT && git push
    origin vX.Y.Z`. The Release workflow makes a draft release with the
-   source archive, both formulas and the static Linux builds (about 25
+   source archive, both formulas, and the Linux and macOS builds (about 25
    minutes).
 3. Write the release notes on the draft, then publish it. Publishing runs
    Publish Homebrew, which updates the tap (about 20 minutes).
@@ -32,6 +32,21 @@ for a release, and `sonny upgrade` sees every release as newer than it.
    `tests/fixtures/store-vX.Y.Z.sql`) and add it in the next PR, keeping the
    last two releases' fixtures. `release/test_store_down.py` keeps its own
    store (`release/fixtures/store-v0.10.2.sql`), which does not move with them.
+
+## Benches
+
+Every release is measured against the last one, release builds of both
+on one machine, each side its own daemon and seed, alternating which goes
+first, with the results in a "Release X against Y" section of
+[DAEMON_MEASUREMENTS.md](../docs/DAEMON_MEASUREMENTS.md):
+
+- `bench.ends --end low`, twelve rounds a side, and `bench.ends --end high
+  --windows 32 --layout spread`, four rounds a side.
+- `bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents: Enter on
+  a lead in Projects until its conversation shows, the lead switched to
+  holding the asks of a months-old store, and again while three other
+  windows sit on `/sky`. The last release first: the seed is made by the
+  first build given, and an older daemon cannot open a newer store.
 
 A tag the workflow refused, or a draft that failed, is deleted with its tag
 and made again from main; main itself never changes for a release.

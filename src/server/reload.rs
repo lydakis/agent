@@ -1,13 +1,15 @@
 //! Providers bound again when the config file they came from changes, as
 //! nginx reloads: the new set is built and checked beside the old, then
-//! swapped in whole. Turns already running keep the providers they started
-//! with (each holds its own copy of the set) and finish on them; turns that
-//! start after the swap use the new ones. A binding whose spec is unchanged
-//! is kept as it is, with its pacing, sockets, keys and listings. An edit
-//! that does not parse or bind, or that removes a provider agents still
-//! name or binds it to another API family, is refused whole and the old
-//! set stays. Nothing runs between
-//! changes: the file is watched by the kernel (`agent_client::watch::file`).
+//! swapped in whole, with the file's `[fallbacks]`. Turns already running
+//! keep the providers and fallbacks they started with (each holds its own
+//! copy of the set) and finish on them; turns that start after the swap use
+//! the new ones. A binding whose spec is unchanged is kept as it is, with
+//! its pacing, sockets, keys and listings; so is each instance of a
+//! provider whose own spec is unchanged. An edit that does not parse or
+//! bind, or that removes a provider agents still name or binds it to another
+//! API family, or that `[fallbacks]` still send declined requests to, is
+//! refused whole and the old set stays. Nothing runs between changes: the
+//! file is watched by the kernel (`agent_client::watch::file`).
 use super::{Binder, ProviderSpec};
 use agent_runtime::{
     Error, Result,
@@ -37,8 +39,8 @@ pub struct Reload {
     pub refreshing: Option<tokio::task::AbortHandle>,
     /// The last reload's outcome, for `stats`.
     pub last: Value,
-    /// The daemon's `[fallbacks]`, fixed until it restarts: a provider
-    /// one names stays in use.
+    /// The daemon's `[fallbacks]` as they stand: a provider one names
+    /// stays in use.
     pub fallbacks: Arc<Fallbacks>,
 }
 
@@ -52,20 +54,35 @@ pub struct Built {
     pub changed: Vec<String>,
     /// What the in-use check covered, asked again just before the swap.
     pub unusable: Vec<String>,
+    /// The file's `[fallbacks]`, swapped in with the providers.
+    pub fallbacks: Arc<Fallbacks>,
+}
+
+impl Built {
+    /// Whether a provider was bound, rebound or dropped, not only the
+    /// fallbacks changed.
+    pub fn rebound(&self) -> bool {
+        !(self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty())
+    }
 }
 
 /// The specs the config file names now, as a client starting the daemon
 /// would read them: its `provider`, else the providers whose well-known
-/// key variable the daemon was started with.
-fn specs(config: &std::path::Path) -> Result<Vec<String>> {
+/// key variable the daemon was started with; and its `[fallbacks]`, as a
+/// client passes them (`serve --fallbacks`).
+fn specs(config: &std::path::Path) -> Result<(Vec<String>, Fallbacks)> {
     let read =
         agent_client::config::read(config).map_err(|error| match error.split_once(": ") {
             Some((code, detail)) => Error::with(code, detail),
             None => Error::with("config_invalid", error),
         })?;
-    crate::client::environment_providers(&|name| std::env::var(name).ok(), &|| {
+    let specs = crate::client::environment_providers(&|name| std::env::var(name).ok(), &|| {
         Ok(read.provider.clone())
-    })
+    })?;
+    let given: Vec<String> = (read.fallbacks.iter())
+        .map(|(pattern, model)| format!("{pattern}={model}"))
+        .collect();
+    Ok((specs, Fallbacks::parse(given.iter().map(String::as_str))?))
 }
 
 impl Reload {
@@ -103,8 +120,10 @@ impl Reload {
             Ok(Some(built)) => {
                 self.specs = built.specs.clone();
                 self.bindings = built.bindings.clone();
+                self.fallbacks = built.fallbacks.clone();
                 self.last = json!({"at_ms": at, "status": "applied",
-                    "added": built.added, "removed": built.removed, "changed": built.changed});
+                    "added": built.added, "removed": built.removed, "changed": built.changed,
+                    "fallbacks": built.fallbacks.json()});
             }
             Err(error) => {
                 self.last = json!({"at_ms": at, "status": "refused",
@@ -125,12 +144,13 @@ async fn build(
     fallbacks: &Fallbacks,
 ) -> Result<Option<Built>> {
     let config_for_read = config.clone();
-    let specs = tokio::task::spawn_blocking(move || specs(&config_for_read))
+    let (specs, read_fallbacks) = tokio::task::spawn_blocking(move || specs(&config_for_read))
         .await
         .map_err(|_| Error::new("provider_reload_failed"))??;
-    if specs == bound {
+    if specs == bound && read_fallbacks.json() == fallbacks.json() {
         return Ok(None);
     }
+    let fallbacks = read_fallbacks;
     if specs.is_empty() {
         return Err(Error::with(
             "no_providers",
@@ -148,65 +168,83 @@ async fn build(
         .await
         .map_err(|_| Error::new("provider_reload_failed"))??
     };
-    // A spec's name is what comes before its `=`, as `ProviderSpec` reads it.
-    let was: HashMap<String, &String> = bound
+    // A spec's instance is what comes before its `=`, and its name what
+    // comes before an `@` in that, as `ProviderSpec` reads them.
+    let was: HashMap<&str, &String> = bound
         .iter()
         .map(|spec| {
             (
-                spec.split_once('=')
-                    .map_or(spec.as_str(), |(name, _)| name)
-                    .to_owned(),
+                spec.split_once('=').map_or(spec.as_str(), |(at, _)| at),
                 spec,
             )
         })
         .collect();
-    let mut providers = HashMap::new();
-    let mut new_bindings = serde_json::Map::new();
+    let mut named: Vec<(String, super::Instances)> = Vec::new();
     let (mut added, mut changed) = (Vec::new(), Vec::new());
-    // Names kept but bound to another API family: what was stored for
-    // their agents is no longer theirs to send, as if they were removed.
-    let mut retyped = Vec::new();
     let aws_start = agent_runtime::provider::aws::Start::new();
     for spec in &parsed {
-        let kept = (was.get(&spec.name).is_some_and(|text| **text == spec.spec))
-            .then(|| current.get(&spec.name).zip(bindings.get(&spec.name)))
-            .flatten();
+        let instance = spec.instance();
+        let kept = (was
+            .get(instance.as_str())
+            .is_some_and(|text| **text == spec.spec))
+        .then(|| kept(&current, &bindings, &spec.name, &instance))
+        .flatten();
         let (provider, binding) = match kept {
-            Some((provider, binding)) => (provider.clone(), binding.clone()),
+            Some(kept) => kept,
             None => {
-                match was.contains_key(&spec.name) {
-                    true => changed.push(spec.name.clone()),
-                    false => added.push(spec.name.clone()),
+                match was.contains_key(instance.as_str()) {
+                    true => changed.push(instance.clone()),
+                    false => added.push(instance.clone()),
                 }
                 binder.bind(spec, &aws_start).await.map_err(|error| {
                     Error::with(
                         &error.code,
                         match &error.detail {
-                            Some(detail) => format!("{}: {detail}", spec.name),
-                            None => spec.name.clone(),
+                            Some(detail) => format!("{instance}: {detail}"),
+                            None => instance.clone(),
                         },
                     )
                 })?
             }
         };
+        match named.iter_mut().find(|(name, _)| *name == spec.name) {
+            Some((_, bound)) if bound.iter().any(|(was, _, _)| *was == instance) => {
+                return Err(Error::with("duplicate_provider", instance));
+            }
+            Some((_, bound)) => bound.push((instance, provider, binding)),
+            None => named.push((spec.name.clone(), vec![(instance, provider, binding)])),
+        }
+    }
+    let mut providers = HashMap::new();
+    let mut new_bindings = serde_json::Map::new();
+    // Names kept but bound to another API family: what was stored for
+    // their agents is no longer theirs to send, as if they were removed.
+    let mut retyped = Vec::new();
+    for (name, bound) in named {
+        let (provider, binding) = super::over_instances(bound)?;
         if current
-            .get(&spec.name)
+            .get(&name)
             .is_some_and(|was| was.family() != provider.family())
         {
-            retyped.push(spec.name.clone());
+            retyped.push(name.clone());
         }
-        if providers.insert(spec.name.clone(), provider).is_some() {
-            return Err(Error::with("duplicate_provider", spec.name.as_str()));
-        }
-        new_bindings.insert(spec.name.clone(), binding);
+        providers.insert(name.clone(), provider);
+        new_bindings.insert(name, binding);
     }
-    let mut removed: Vec<String> = was
-        .keys()
-        .filter(|name| !providers.contains_key(*name))
-        .cloned()
+    // Instances gone, an account of a name kept among them; and the names
+    // gone whole, which agents may still use.
+    let now: std::collections::HashSet<String> =
+        parsed.iter().map(|spec| spec.instance()).collect();
+    let mut removed: Vec<String> = (was.keys())
+        .filter(|instance| !now.contains(**instance))
+        .map(|instance| (*instance).to_owned())
         .collect();
     removed.sort();
-    let mut unusable = removed.clone();
+    let gone: std::collections::BTreeSet<&str> = (was.keys())
+        .map(|instance| instance.split_once('@').map_or(*instance, |(name, _)| name))
+        .filter(|name| !providers.contains_key(*name))
+        .collect();
+    let mut unusable: Vec<String> = gone.into_iter().map(str::to_owned).collect();
     unusable.extend(retyped);
     unusable.sort();
     let named = fallbacks.on(&unusable);
@@ -217,7 +255,7 @@ async fn build(
         return Err(Error {
             code: "provider_in_use".into(),
             detail: Some(format!(
-                "the daemon's [fallbacks] send declined requests to {}: {}; change them and restart the daemon first",
+                "[fallbacks] still send declined requests to {}: {}; change them too",
                 unusable.join(", "),
                 shown.join(", "),
             )),
@@ -236,7 +274,36 @@ async fn build(
         removed,
         changed,
         unusable,
+        fallbacks: Arc::new(fallbacks),
     }))
+}
+
+/// The instance `instance` of `name` as the set bound now holds it, with
+/// its binding: one of several, or the name's one.
+fn kept(
+    current: &HashMap<String, Provider>,
+    bindings: &serde_json::Map<String, Value>,
+    name: &str,
+    instance: &str,
+) -> Option<(Provider, Value)> {
+    let (provider, binding) = current.get(name).zip(bindings.get(name))?;
+    match binding.get("instances") {
+        Some(each) => {
+            // A named singleton is advertised under its account too, but
+            // the runtime uses the provider directly until it has a peer.
+            let provider = if each.as_object()?.len() == 1 {
+                provider
+            } else {
+                provider
+                    .bound_instances()
+                    .into_iter()
+                    .find(|(bound, _)| *bound == instance)?
+                    .1
+            };
+            Some((provider.clone(), each.get(instance)?.clone()))
+        }
+        None => Some((provider.clone(), binding.clone())),
+    }
 }
 
 /// Refuses with `provider_in_use`, naming them, while agents or unfinished

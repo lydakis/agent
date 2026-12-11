@@ -93,6 +93,12 @@ pub struct Policy {
     /// command's [`Hold`] of it, does.
     #[serde(skip)]
     pub listening: Option<Listening>,
+    /// For a command run for one call, what opens each connection it asks
+    /// the daemon for, bound to that call ([`Launch`]): handed by
+    /// descriptor on Linux and macOS alike. Without it a command on Linux
+    /// is handed connections to the bot's own socket, which name no call.
+    #[serde(skip)]
+    pub launched: Option<Opener>,
     /// The agent binary a confined write runs in ([`WRITE`]).
     pub helper: Option<PathBuf>,
     /// The folders, or sockets, whose Unix sockets its commands reach with
@@ -204,7 +210,9 @@ impl Policy {
             None | Some(Mode::DangerFullAccess) => return Ok(None),
             Some(mode) => mode,
         };
-        let mut paths = writable_paths(mode, workspace, writable);
+        let mut paths: Vec<PathBuf> = (writable_paths(mode, workspace, writable).into_iter())
+            .filter_map(mounted)
+            .collect();
         paths.sort_by_key(|path| (depth(path), path.clone()));
         paths.dedup();
         let others = match &daemon.known {
@@ -231,14 +239,6 @@ impl Policy {
             .and_then(|(file, _)| gitdir(&file));
         let mut roots = Vec::new();
         for path in paths {
-            // One gone since it was named is skipped, as Codex skips it:
-            // bubblewrap can't bind what isn't there, and would refuse
-            // every command until the bot's folders were named again.
-            if std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                continue;
-            }
             roots.push(root(&path, daemon, &others, own.as_deref())?);
         }
         Ok(Some(Policy {
@@ -247,6 +247,7 @@ impl Policy {
             socket: daemon.socket.clone(),
             capability: None,
             listening: None,
+            launched: None,
             helper: daemon.helper.clone(),
             sockets: Vec::new(),
             walled: daemon.walled.clone(),
@@ -298,6 +299,7 @@ impl Policy {
             socket: None,
             capability: None,
             listening: None,
+            launched: None,
             helper: None,
             sockets: Vec::new(),
             walled: Vec::new(),
@@ -418,6 +420,21 @@ fn writable_paths(mode: Mode, workspace: Option<&Path>, writable: &[String]) -> 
     }
 }
 
+/// The writable root `path` is for one command, as Codex's sandboxes take
+/// a writable root as each command starts. On Linux, as bubblewrap binds
+/// it in Codex (`linux-sandbox/src/bwrap.rs`): none while it isn't there,
+/// as bubblewrap can bind only what is, so it is skipped rather than every
+/// command refused, and taken once made. Elsewhere, as Codex's Seatbelt
+/// takes it (`sandboxing/src/seatbelt.rs`): as named, there or not, a rule
+/// naming one not made yet. On both, one reached through a link is refused
+/// at [`root`], as Codex's Seatbelt refuses a writable root behind a link.
+fn mounted(path: PathBuf) -> Option<PathBuf> {
+    let gone = cfg!(target_os = "linux")
+        && std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    (!gone).then_some(path)
+}
+
 /// `$TMPDIR` and `/tmp`, each as named and by its real path, read once:
 /// what decides whether a call escapes must not change while a round runs.
 fn temporary() -> &'static [(PathBuf, PathBuf)] {
@@ -464,6 +481,12 @@ pub fn temporary_room() -> Vec<Room> {
         }
     }
     rooms
+}
+
+/// The bytes free to this user on the file system of `path`
+/// (`statvfs`), or `None` when it cannot be read.
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    room(path).map(|room| room.bytes_free)
 }
 
 fn room(path: &Path) -> Option<Room> {
@@ -1088,6 +1111,146 @@ pub struct Capabilities {
     #[allow(clippy::type_complexity)]
     pub open: std::sync::Arc<dyn Fn(i64) -> Result<(PathBuf, Listening)> + Send + Sync>,
     pub close: std::sync::Arc<dyn Fn(i64) + Send + Sync>,
+    /// What binds the connections a command asks for to the call it runs
+    /// for: given the bot, its turn and that call, what opens each one
+    /// inside the daemon, and the command's hold on the foreground.
+    #[allow(clippy::type_complexity)]
+    pub launch:
+        Option<std::sync::Arc<dyn Fn(i64, i64, String) -> (Opener, Foreground) + Send + Sync>>,
+}
+
+/// The call a sandboxed command runs for: a turn's call (its id), or a
+/// daemon step of one (`CALL/STEP`). Every connection the command asks the
+/// daemon for is opened bound to it, so a request on one is known to come
+/// from that command and no other, as a portal knows its caller by the
+/// connection the sandbox gave it, never by anything the caller says.
+pub struct Launch {
+    pub bot: i64,
+    pub turn: i64,
+    pub call: String,
+    /// While the command runs in the foreground of its call: until it ends,
+    /// is stopped, or moves to the background.
+    foreground: std::sync::atomic::AtomicBool,
+    /// Whether a call it made was taken up: only then is its leaving told.
+    called: std::sync::atomic::AtomicBool,
+    /// Told once it leaves the foreground, when a call it made was taken
+    /// up.
+    left: Box<dyn Fn(&Launch) + Send + Sync>,
+}
+
+impl Launch {
+    /// A command of `bot`'s `call` of `turn`, in the foreground, `left`
+    /// told when it leaves it once a call it made was taken up.
+    pub fn new(
+        bot: i64,
+        turn: i64,
+        call: String,
+        left: impl Fn(&Launch) + Send + Sync + 'static,
+    ) -> std::sync::Arc<Launch> {
+        std::sync::Arc::new(Launch {
+            bot,
+            turn,
+            call,
+            foreground: std::sync::atomic::AtomicBool::new(true),
+            called: std::sync::atomic::AtomicBool::new(false),
+            left: Box::new(left),
+        })
+    }
+
+    /// Whether the command still runs in the foreground of its call.
+    pub fn in_foreground(&self) -> bool {
+        self.foreground.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A call it made was taken up: its leaving will be told. Whether it
+    /// is still in the foreground, read after, so a leave that came first
+    /// is seen here and one that comes later is told.
+    pub fn called(&self) -> bool {
+        self.called.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.in_foreground()
+    }
+}
+
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("bot", &self.bot)
+            .field("turn", &self.turn)
+            .field("call", &self.call)
+            .field("foreground", &self.in_foreground())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A command's hold on the foreground of its call: dropped when it ends,
+/// is stopped, or moves to the background, whichever comes first.
+pub struct Foreground(pub std::sync::Arc<Launch>);
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let launch = &self.0;
+        launch
+            .foreground
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if launch.called.load(std::sync::atomic::Ordering::SeqCst) {
+            (launch.left)(launch);
+        }
+    }
+}
+
+/// What opens a connection into the daemon for a command, bound to the
+/// call it runs for: the daemon's end a session of its own, the other end
+/// handed to the command, blocking, as one it made would be.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct Opener(
+    pub  std::sync::Arc<
+        dyn Fn() -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Option<std::os::unix::net::UnixStream>> + Send,
+                >,
+            > + Send
+            + Sync,
+    >,
+);
+
+impl PartialEq for Opener {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Opener {}
+impl std::fmt::Debug for Opener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opener")
+    }
+}
+
+impl Policy {
+    /// This policy for one command `bot` runs for `call` of `turn`, its
+    /// connections into the daemon bound to that call, and its hold on the
+    /// foreground; as it is, with none, when its commands reach no socket
+    /// of the bot's or the daemon binds none.
+    pub fn launched(
+        policy: Option<std::sync::Arc<Policy>>,
+        daemon: &Daemon,
+        bot: i64,
+        turn: i64,
+        call: &str,
+    ) -> (Option<std::sync::Arc<Policy>>, Option<Foreground>) {
+        let launch = (daemon.capabilities.as_ref()).and_then(|c| c.launch.as_ref());
+        match (policy, launch) {
+            (Some(policy), Some(launch)) if policy.capability.is_some() => {
+                let (opener, foreground) = launch(bot, turn, call.to_owned());
+                let bound = Policy {
+                    launched: Some(opener),
+                    ..Policy::clone(&policy)
+                };
+                (Some(std::sync::Arc::new(bound)), Some(foreground))
+            }
+            (policy, _) => (policy, None),
+        }
+    }
 }
 
 impl std::fmt::Debug for Capabilities {
@@ -1102,9 +1265,11 @@ impl std::fmt::Debug for Capabilities {
 /// folders at its top, a worktree's own git folder when it is inside the
 /// root, and the daemon's store and socket.
 fn root(path: &Path, daemon: &Daemon, others: &[known::Known], own: Option<&Path>) -> Result<Root> {
-    // A root is kept by its real path. One reached through a link now had
-    // a link swapped in since, perhaps by a bot that may write the folder
-    // above it, and would carry the sandbox wherever the link points.
+    // A root is kept by its real path, a link there when it was named
+    // resolved then. One reached through a link now is refused, as Codex's
+    // Seatbelt refuses one: a link swapped in since, perhaps by a bot that
+    // may write the folder above it, or that made the bot with this folder,
+    // would carry the sandbox wherever it points (#1521).
     if real(path).is_some_and(|real| real != path) {
         return fail_with(
             "sandbox_unavailable",
@@ -1371,15 +1536,31 @@ pub fn bots_folder(socket: &Path) -> PathBuf {
     Path::new(tmp).join(format!("agent-bots-{id:032x}"))
 }
 
+/// The folder beside `store` where detached commands' shells record how
+/// they exited.
+pub fn exits(store: &Path) -> PathBuf {
+    let mut folder = store.as_os_str().to_owned();
+    folder.push(".exits");
+    PathBuf::from(folder)
+}
+
 /// The store and the files SQLite and the daemon keep beside it.
 fn store_files(store: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    ["", "-wal", "-shm", "-journal", ".owner-lock", ".sock"]
-        .into_iter()
-        .map(move |suffix| {
-            let mut file = store.as_os_str().to_owned();
-            file.push(suffix);
-            PathBuf::from(file)
-        })
+    [
+        "",
+        "-wal",
+        "-shm",
+        "-journal",
+        ".owner-lock",
+        ".sock",
+        ".exits",
+    ]
+    .into_iter()
+    .map(move |suffix| {
+        let mut file = store.as_os_str().to_owned();
+        file.push(suffix);
+        PathBuf::from(file)
+    })
 }
 
 /// SQLite's journals beside `store`, made empty where they are not there,
@@ -1727,9 +1908,16 @@ mod linux {
         let mut kept = vec![filter, sync];
         if let Some(own) = &policy.capability {
             let own = own.clone();
+            // A command run for a call is handed connections bound to it,
+            // opened inside the daemon; any other, connections to its bot's
+            // own socket, which name no call.
+            let launched = policy.launched.clone();
             let connect = move || {
-                let own = own.clone();
+                let (own, launched) = (own.clone(), launched.clone());
                 async move {
+                    if let Some(open) = launched {
+                        return (open.0)().await;
+                    }
                     // Handed blocking, as a connection made in the command
                     // would be: the description is shared, and its flags
                     // with it.
@@ -1739,7 +1927,7 @@ mod linux {
                         .ok()
                 }
             };
-            if let Some(handing) = handing(connect)? {
+            if let Some(handing) = super::handing(connect)? {
                 command.env(
                     agent_client::socket::HANDED,
                     handing.as_raw_fd().to_string(),
@@ -1768,7 +1956,7 @@ mod linux {
                     Some(theirs)
                 }
             };
-            let handing = handing(proxied)?.ok_or_else(|| {
+            let handing = super::handing(proxied)?.ok_or_else(|| {
                 Error::with(
                     "sandbox_unavailable",
                     "domains need the daemon's runtime, which answers the proxy",
@@ -1908,82 +2096,109 @@ mod linux {
         std::fs::File::from(std::os::fd::OwnedFd::from(write)).write_all(program)?;
         Ok(read.into())
     }
+}
 
-    /// The descriptor a command asks the daemon for connections on, as
-    /// [`agent_client::socket::handed`] does: each request is answered
-    /// with the connection `answer` opens, to the bot's own socket or to
-    /// the proxy, for as long as any process of the command holds it.
-    /// Without a runtime to answer on, none.
-    fn handing<F, Answer>(answer: F) -> Result<Option<std::os::fd::OwnedFd>>
-    where
-        F: Fn() -> Answer + Send + 'static,
-        Answer: std::future::Future<Output = Option<std::os::unix::net::UnixStream>> + Send,
-    {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Ok(None);
-        };
-        let mut pair = [0; 2];
-        // SAFETY: socketpair writes two descriptors into `pair`.
-        if unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                0,
-                pair.as_mut_ptr(),
-            )
-        } < 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: both are new and owned here alone.
-        let (ours, theirs) =
-            unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
-        // The command's end blocks; each asker waits on it as it chooses.
-        // SAFETY: fcntl on a descriptor owned here.
-        unsafe {
-            let flags = libc::fcntl(theirs.as_raw_fd(), libc::F_GETFL);
-            libc::fcntl(theirs.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
-        }
-        // SAFETY: the OwnedFd is open, and it keeps the one descriptor
-        // until the AsyncFd that owns it drops.
-        let ours =
-            unsafe { tokio::io::unix::AsyncFd::register(ours) }.map_err(std::io::Error::from)?;
-        runtime.spawn(async move {
-            let mut byte = [0u8; 1];
-            loop {
-                let Ok(mut ready) = ours.readable().await else {
-                    return;
-                };
-                // SAFETY: the byte outlives the call.
-                let read = unsafe {
-                    libc::recv(
-                        ours.get_ref().as_raw_fd(),
-                        byte.as_mut_ptr().cast(),
-                        1,
-                        libc::MSG_DONTWAIT,
-                    )
-                };
-                match read {
-                    // Every process of the command has let it go.
-                    0 => return,
-                    n if n < 0 => {
-                        match std::io::Error::last_os_error().kind() {
-                            std::io::ErrorKind::WouldBlock => ready.clear_ready(),
-                            std::io::ErrorKind::Interrupted => {}
-                            _ => return,
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                let stream = answer().await;
-                let fd = ours.get_ref().as_raw_fd();
-                let _ = agent_client::socket::hand(fd, stream.as_ref().map(|s| s.as_raw_fd()));
-            }
-        });
-        Ok(Some(theirs))
+/// The descriptor a command asks the daemon for connections on, as
+/// [`agent_client::socket::handed`] does: each request is answered
+/// with the connection `answer` opens, to the bot's own socket or to
+/// the proxy, for as long as any process of the command holds it.
+/// Without a runtime to answer on, none. On Linux every sandboxed
+/// command has one; on macOS, where the bot's own socket is reached by
+/// its path, a command run for a call ([`Policy::launched`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn handing<F, Answer>(answer: F) -> Result<Option<std::os::fd::OwnedFd>>
+where
+    F: Fn() -> Answer + Send + 'static,
+    Answer: std::future::Future<Output = Option<std::os::unix::net::UnixStream>> + Send,
+{
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Ok(None);
+    };
+    let mut pair = [0; 2];
+    // Packets on Linux. macOS has none for a Unix socket: a stream there,
+    // whose descriptor rides with the one byte that answers each request.
+    #[cfg(target_os = "linux")]
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: socketpair writes two descriptors into `pair`.
+    if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, pair.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: both are new and owned here alone.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+    // Ours never blocks; the command's end blocks, and each asker waits on
+    // it as it chooses. Both closed on exec, until a command lets its own
+    // through; on macOS neither raises SIGPIPE, as Linux's MSG_NOSIGNAL
+    // keeps it from.
+    // SAFETY: fcntl and setsockopt on descriptors owned here.
+    unsafe {
+        let flags = libc::fcntl(ours.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(ours.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let flags = libc::fcntl(theirs.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(theirs.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        #[cfg(not(target_os = "linux"))]
+        for fd in [ours.as_raw_fd(), theirs.as_raw_fd()] {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let on: libc::c_int = 1;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    // SAFETY: the OwnedFd is open, and it keeps the one descriptor
+    // until the AsyncFd that owns it drops.
+    let ours = unsafe { tokio::io::unix::AsyncFd::register(ours) }.map_err(std::io::Error::from)?;
+    runtime.spawn(async move {
+        let mut byte = [0u8; 1];
+        // Each connection handed and not yet held, oldest first: answers
+        // are taken in the order they were given, so each `HELD` lets the
+        // oldest go. Whatever is left goes with the descriptor.
+        let mut handed = std::collections::VecDeque::new();
+        loop {
+            let Ok(mut ready) = ours.readable().await else {
+                return;
+            };
+            // SAFETY: the byte outlives the call.
+            let read = unsafe {
+                libc::recv(
+                    ours.get_ref().as_raw_fd(),
+                    byte.as_mut_ptr().cast(),
+                    1,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            match read {
+                // Every process of the command has let it go.
+                0 => return,
+                n if n < 0 => {
+                    match std::io::Error::last_os_error().kind() {
+                        std::io::ErrorKind::WouldBlock => ready.clear_ready(),
+                        std::io::ErrorKind::Interrupted => {}
+                        _ => return,
+                    }
+                    continue;
+                }
+                _ if byte[0] == agent_client::socket::HELD => {
+                    handed.pop_front();
+                    continue;
+                }
+                _ => {}
+            }
+            let stream = answer().await;
+            let fd = ours.get_ref().as_raw_fd();
+            let sent = agent_client::socket::hand(fd, stream.as_ref().map(|s| s.as_raw_fd()));
+            if let (Ok(()), Some(stream)) = (sent, stream) {
+                handed.push_back(stream);
+            }
+        }
+    });
+    Ok(Some(theirs))
 }
 
 /// The folders of `places` ([`Daemon::owned`]) that are here, each with
@@ -2652,6 +2867,31 @@ mod macos {
         command.arg("-p").arg(profile);
         for (key, value) in params {
             command.arg(format!("-D{key}={}", value.to_string_lossy()));
+        }
+        // A command run for a call is handed its connections by descriptor,
+        // bound to that call, as on Linux; Seatbelt lets an inherited one
+        // through, as it lets a pipe. Any other reaches its bot's own
+        // socket by path.
+        if let Some(open) = policy.launched.clone() {
+            let connect = move || (open.0)();
+            if let Some(handing) = super::handing(connect)? {
+                use std::os::fd::AsRawFd;
+                command.env(
+                    agent_client::socket::HANDED,
+                    handing.as_raw_fd().to_string(),
+                );
+                // SAFETY: fcntl is async-signal-safe; it only lets the
+                // descriptor through exec, into sandbox-exec and the
+                // command.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::fcntl(handing.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         command.arg("--").arg(program).args(rest);
         Ok(command)
@@ -3721,6 +3961,57 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Each command takes a writable root as it finds it, as Codex does:
+    /// on Linux one not there is skipped, on macOS it is a rule all the
+    /// same; on both one behind a link is refused.
+    #[test]
+    fn a_writable_root_is_taken_as_each_command_finds_it() {
+        let base = std::env::temp_dir().join(format!("agent-sandbox-found-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        // Under the temporary directory, which every sandbox writes: what
+        // decides is which roots each command takes.
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (work, later, link, target) = (
+            base.join("work"),
+            base.join("later"),
+            base.join("link"),
+            base.join("target"),
+        );
+        let named = [later.display().to_string(), link.display().to_string()];
+        let policy = || {
+            Policy::new(
+                Some(Mode::WorkspaceWrite),
+                Some(&work),
+                &named,
+                false,
+                &protecting(),
+            )
+        };
+        let roots = |policy: &Policy| -> Vec<PathBuf> {
+            (policy.roots.iter())
+                .map(|root| root.path.clone())
+                .filter(|path| path.starts_with(&base))
+                .collect()
+        };
+        let now = policy().unwrap().unwrap();
+        match cfg!(target_os = "linux") {
+            true => assert_eq!(roots(&now), [work.as_path()]),
+            false => assert_eq!(roots(&now), [later.clone(), link.clone(), work.clone()]),
+        }
+        std::fs::create_dir(&later).unwrap();
+        let made = policy().unwrap().unwrap();
+        match cfg!(target_os = "linux") {
+            true => assert_eq!(roots(&made), [later.clone(), work.clone()]),
+            false => assert_eq!(roots(&made), [later.clone(), link.clone(), work.clone()]),
+        }
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let refused = policy().unwrap_err();
+        assert_eq!(refused.code, "sandbox_unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn the_deepest_root_decides_and_seatbelt_keeps_what_it_keeps() {
         let base = std::env::temp_dir().join(format!("agent-sandbox-unit-{}", std::process::id()));
@@ -4091,6 +4382,7 @@ mod tests {
             socket: Some(path.join("agent.sock")),
             capability: None,
             listening: None,
+            launched: None,
             helper: None,
             sockets: Vec::new(),
             walled: Vec::new(),
@@ -4146,7 +4438,16 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(policy.roots.iter().all(|root| root.path != gone));
+        // Skipped on Linux, as bubblewrap binds only what is; Seatbelt names
+        // it all the same, as Codex's does, a git folder with no config
+        // read-only whole.
+        match cfg!(target_os = "linux") {
+            true => assert!(policy.roots.iter().all(|root| root.path != gone)),
+            false => assert!(
+                (policy.roots.iter())
+                    .any(|root| root.path == gone && root.read_only == [gone.clone()])
+            ),
+        }
         let root = policy.roots.iter().find(|root| root.path == base).unwrap();
         assert!(root.missing.contains(&base.join(".agents")));
         assert!(!root.read_only.contains(&base.join(".agents")));
@@ -4328,6 +4629,176 @@ mod tests {
                 std::fs::read_to_string(worktrees.join("mine/commondir")).unwrap(),
                 "../..\n"
             );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two commands run for two calls: each asks its descriptor for a
+    /// connection and gets one bound to its own call, never the other's,
+    /// on Linux and macOS alike. The opener stands in for the daemon's: its
+    /// end says which call it was opened for. Needs python3 for its
+    /// `recv_fds`.
+    #[tokio::test]
+    async fn each_command_run_for_a_call_is_handed_connections_bound_to_it() {
+        use std::io::Write;
+        let python = [
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/homebrew/bin/python3",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).exists());
+        let (Ok(()), Some(python)) = (available(), python) else {
+            return;
+        };
+        let base =
+            std::env::temp_dir().join(format!("agent-sandbox-launched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        // The bot's own socket, which a command run for no call reaches.
+        let own = base.join("own.sock");
+        let _listening = std::os::unix::net::UnixListener::bind(&own).unwrap();
+        let policy = Policy {
+            capability: Some(own),
+            ..Policy::new(
+                Some(Mode::WorkspaceWrite),
+                Some(&base),
+                &[],
+                false,
+                &protecting(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let asks = "import os, socket\n\
+                    asked = socket.socket(fileno=int(os.environ['AGENT_SOCKET_FD']))\n\
+                    asked.send(b'?')\n\
+                    _, fds, _, _ = socket.recv_fds(asked, 1, 1)\n\
+                    asked.send(b'\\x01')\n\
+                    print(socket.socket(fileno=fds[0]).makefile().readline().strip())\n";
+        for call in ["script-0", "script-0.1"] {
+            let opened = call.to_owned();
+            let launched = Policy {
+                launched: Some(Opener(std::sync::Arc::new(move || {
+                    let opened = opened.clone();
+                    Box::pin(async move {
+                        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
+                        ours.write_all(format!("{opened}\n").as_bytes()).ok()?;
+                        Some(theirs)
+                    })
+                }))),
+                ..policy.clone()
+            };
+            let (mut sandboxed, _ended) =
+                command(&launched, python, &["-I", "-c", asks], false).unwrap();
+            let output = sandboxed.current_dir(&base).output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), call);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A connection handed to a command is the daemon's to keep until the
+    /// command says it holds it (`HELD`), as macOS's socket garbage
+    /// collector would otherwise flush one only a message holds; once
+    /// held, it is the command's alone, and closing it ends it while the
+    /// command still runs. One never said held is kept until the command
+    /// lets the descriptor go.
+    #[tokio::test]
+    async fn a_handed_connection_is_the_command_s_alone_once_it_says_it_holds_it() {
+        use tokio::io::AsyncReadExt;
+        let python = [
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/homebrew/bin/python3",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).exists());
+        let (Ok(()), Some(python)) = (available(), python) else {
+            return;
+        };
+        let base =
+            std::env::temp_dir().join(format!("agent-sandbox-handed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let own = base.join("own.sock");
+        let _listening = std::os::unix::net::UnixListener::bind(&own).unwrap();
+        let policy = Policy {
+            capability: Some(own),
+            ..Policy::new(
+                Some(Mode::WorkspaceWrite),
+                Some(&base),
+                &[],
+                false,
+                &protecting(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for (says, ended_while_running) in [(true, true), (false, false)] {
+            let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let keeping = kept.clone();
+            let launched = Policy {
+                launched: Some(Opener(std::sync::Arc::new(move || {
+                    let keeping = keeping.clone();
+                    Box::pin(async move {
+                        let (ours, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
+                        *keeping.lock().unwrap() = Some(ours);
+                        Some(theirs)
+                    })
+                }))),
+                ..policy.clone()
+            };
+            let held = if says { "asked.send(b'\\x01')\n" } else { "" };
+            // Where the command stands, printed if it has not asked within
+            // five seconds: CI has seen it not ask within ten (#1644, #1656).
+            let script = format!(
+                "import faulthandler\n\
+                 faulthandler.dump_traceback_later(5)\n\
+                 import os, socket, time\n\
+                 asked = socket.socket(fileno=int(os.environ['AGENT_SOCKET_FD']))\n\
+                 asked.send(b'?')\n\
+                 _, fds, _, _ = socket.recv_fds(asked, 1, 1)\n\
+                 faulthandler.cancel_dump_traceback_later()\n\
+                 {held}\
+                 os.close(fds[0])\n\
+                 time.sleep(3)\n"
+            );
+            let (mut sandboxed, _ended) =
+                command(&launched, python, &["-I", "-c", &script], false).unwrap();
+            let said = base.join("stderr");
+            let mut child = (sandboxed.current_dir(&base))
+                .stderr(std::fs::File::create(&said).unwrap())
+                .spawn()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let ours = loop {
+                if let Some(ours) = kept.lock().unwrap().take() {
+                    break ours;
+                }
+                let ended = child.try_wait().unwrap();
+                assert!(
+                    ended.is_none() && started.elapsed() < std::time::Duration::from_secs(10),
+                    "not asked after {:?}, the command {}; it said: {}",
+                    started.elapsed(),
+                    ended.map_or("still runs".into(), |status| format!("ended {status}")),
+                    std::fs::read_to_string(&said).unwrap_or_default(),
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            // Read without a socket timeout: macOS refuses to set one on a
+            // socket whose peer already closed.
+            ours.set_nonblocking(true).unwrap();
+            let mut ours = tokio::net::UnixStream::from_std(ours).unwrap();
+            let read = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                ours.read(&mut [0u8; 1]),
+            )
+            .await;
+            assert_eq!(matches!(read, Ok(Ok(0))), ended_while_running, "{read:?}");
+            assert!(child.wait().await.unwrap().success());
         }
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -571,34 +571,35 @@ fn run_git(
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         command.env_remove(key);
     }
-    let mut child = command
-        .arg("-C")
-        .arg(dir)
-        // The person's own git settings must not sign, run hooks, change
-        // line endings or leave files out here, as for memory's history:
-        // the backup holds every file byte for byte. Their credentials
-        // still push.
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.excludesFile=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-        ])
-        .args(args)
-        .stdin(match input {
-            Some(_) => std::process::Stdio::piped(),
-            None => std::process::Stdio::null(),
-        })
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("backup_git_failed: git: {e}"))?;
+    let mut child = agent_client::process::spawn(
+        command
+            .arg("-C")
+            .arg(dir)
+            // The person's own git settings must not sign, run hooks, change
+            // line endings or leave files out here, as for memory's history:
+            // the backup holds every file byte for byte. Their credentials
+            // still push.
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "-c",
+                "core.attributesFile=/dev/null",
+            ])
+            .args(args)
+            .stdin(match input {
+                Some(_) => std::process::Stdio::piped(),
+                None => std::process::Stdio::null(),
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .map_err(|e| format!("backup_git_failed: git: {e}"))?;
     // Written beside the reads: git answers as it reads, and an answer that
     // fills its pipe stops it reading.
     let writer = match (input, child.stdin.take()) {
@@ -1595,12 +1596,13 @@ mod tests {
                 "https://example.invalid/home.git",
             ],
         ] {
-            let ran = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&places.repo)
-                .args(args)
-                .status()
-                .unwrap();
+            let ran = agent_client::process::status(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&places.repo)
+                    .args(args),
+            )
+            .unwrap();
             assert!(ran.success());
         }
         assert!(!done(&places), "no first sync");

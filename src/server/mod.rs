@@ -1,6 +1,7 @@
 //! One process hosts every bot. Client sessions (stdio or Unix socket) speak
 //! the same JSONL protocol; turns run as tasks; events fan out through a hub.
 mod actives;
+mod called;
 mod companions;
 mod handles;
 mod hub;
@@ -16,18 +17,18 @@ mod writes;
 use actives::{Actives, Slot};
 use agent_runtime::{
     Error, Result,
-    codec::{Family, split_model},
+    codec::{Family, IMAGES, IMAGES_BYTES, split_model},
     fail, fail_with,
     output::{self, Output},
     provider::{Listed, Provider, STREAMS_PER_CONNECTION, Transport},
     store::{
         Answer, Binding, Bot, Decision, Delivery, ENV_JSON, FOLDERS_JSON, Fork, Gate, MAX_GATES,
         Publication, RULES_JSON, Replaced, Settings, Started, Step, Stepped, Store, TurnOptions,
-        Waiting, Wake,
+        Waiting, Wake, carry,
     },
     tools::{
-        ANSWERED_ARGUMENTS, DECLARED_BYTES, Declare, MAX_DECLARED, Outcome, Prepared, Registry,
-        ToolList, is_digest,
+        ANSWERED_ARGUMENTS, Choice, DECLARED_BYTES, Declare, MAX_DECLARED, Outcome, Prepared,
+        Registry, Select, ToolList, is_digest,
     },
 };
 use handles::{Completion, Handles, Waiter, now_ms};
@@ -53,6 +54,10 @@ use turn::Turn;
 /// idle one waits for no company. Anything else waits for those already
 /// queued, and they are answered in the order they arrived.
 const ADMISSION_WINDOW: usize = 32;
+/// The longest the daemon's stop waits for the ends of the background
+/// commands it ended to be recorded: each is asked to end, given its
+/// grace, and its pipes read, so this bounds only a stuck disk.
+const BACKGROUND_RECORDED: Duration = Duration::from_secs(5);
 /// A canonical workspace in JSON: the path limit, every byte escaped.
 const PATH_JSON: usize = 6 * 4096 + 2;
 /// A model reference in JSON, at the limits `split_model` enforces.
@@ -123,7 +128,9 @@ impl Bound {
 /// canonical workspace; a submission names its bot twice. A refusal says no
 /// more, and may name what it refused. The event names the bot, the request
 /// or creator, a workspace and a model.
-fn admission_bound(command: &Command, id: &Value, deliveries: usize) -> Bound {
+/// `held` is the bytes of every tool set held, which a bot that follows
+/// them shows with its own tools.
+fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize) -> Bound {
     let (reply, named, reply_workspace, gates) = match command {
         // A fork answers with the copy's record, which repeats its source's
         // and so is bounded only as any reply is; its event and its first
@@ -156,10 +163,14 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize) -> Bound {
             declare,
             settings,
             profile,
+            sets,
+            select,
+            approve_sets,
             ..
         } => (
             // A bot that takes its creator's declared tools shows them too,
-            // up to their bound.
+            // up to their bound, and those of the sets it follows, its
+            // own or its creator's, up to every set held.
             output::encoded_len(&(
                 id,
                 bot,
@@ -172,9 +183,19 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize) -> Bound {
                 compaction_model,
                 fallback,
                 profile,
+                sets,
+                select,
             ))
             .map(|bytes| {
                 bytes
+                    + held
+                    // The sets it names that no set holds, again; one made
+                    // by another takes its creator's choice, at most a
+                    // declared list's bytes, and those names again.
+                    + match created_by {
+                        Some(_) => 2 * DECLARED_BYTES,
+                        None => output::encoded_len(sets).unwrap_or(DECLARED_BYTES),
+                    }
                     + match declare {
                         // A digest's list is shown whole, as is the creator's.
                         Some(Declare::Digest(_)) | None => DECLARED_BYTES + 128,
@@ -207,8 +228,19 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize) -> Bound {
                 },
             // Both the bot and its event carry its gates, most of them
             // inherited from its creator, so the command does not show
-            // them. Each gate keeps only the bot's tools, which it lists.
-            output::encoded_len(tools).map(|tools| MAX_GATES * (GATE_JSON + tools)),
+            // them. Each gate keeps only the bot's tools, which it lists,
+            // and the sets it names: its own gate's, or with its
+            // creator's, at most a declared list's bytes for all its gates
+            // together.
+            output::encoded_len(tools).map(|tools| {
+                MAX_GATES * (GATE_JSON + tools)
+                    + match created_by {
+                        Some(_) => DECLARED_BYTES,
+                        None => output::encoded_len(approve_sets)
+                            .unwrap_or(DECLARED_BYTES)
+                            .min(DECLARED_BYTES),
+                    }
+            }),
         ),
         Command::Submit {
             bot,
@@ -351,6 +383,72 @@ struct ToolError {
     code: String,
     detail: Option<String>,
 }
+/// What a message or a result says of an entry of the bot's history:
+/// its `kind` and `body`, which are the client's, and the entry, its
+/// `target`. A result's relation with no target is about its own call.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Relation {
+    kind: String,
+    target: Option<Target>,
+    body: Option<Value>,
+    /// A flag it raises on its entry, or lowers.
+    raise: Option<String>,
+    lower: Option<String>,
+}
+/// An entry of a bot's history: a node, and maybe one call within it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    node: i64,
+    call_id: Option<String>,
+}
+/// The most bytes a relation's body may take as JSON.
+const RELATION_BODY_BYTES: usize = 2048;
+impl Relation {
+    /// Checked as the store keeps it.
+    fn checked(self) -> Result<agent_runtime::store::RelatesTo> {
+        let invalid = |detail: &str| fail_with("invalid_relation", detail);
+        if name("kind", &self.kind).is_err() {
+            return invalid("kind is 1 to 128 of A-Z a-z 0-9 . _ -");
+        }
+        let body = self.body.map(|body| body.to_string());
+        if body
+            .as_ref()
+            .is_some_and(|body| body.len() > RELATION_BODY_BYTES)
+        {
+            return invalid("body may be up to 2048 bytes as JSON");
+        }
+        let (node, call_id) = match self.target {
+            Some(Target { node, call_id }) => (Some(node), call_id),
+            None => (None, None),
+        };
+        if call_id.as_ref().is_some_and(|call| {
+            call.is_empty() || call.len() > 512 || call.chars().any(char::is_control)
+        }) {
+            return invalid("a target's call_id is 1 to 512 characters");
+        }
+        let flag = match (self.raise, self.lower) {
+            (Some(_), Some(_)) => return invalid("a relation raises a flag or lowers one"),
+            (Some(name), None) => Some((name, true)),
+            (None, Some(name)) => Some((name, false)),
+            (None, None) => None,
+        };
+        if flag
+            .as_ref()
+            .is_some_and(|(flag, _)| name("flag", flag).is_err())
+        {
+            return invalid("a flag is 1 to 128 of A-Z a-z 0-9 . _ -");
+        }
+        Ok(agent_runtime::store::RelatesTo {
+            kind: self.kind,
+            node,
+            call_id,
+            body,
+            flag: flag.map(|(name, raised)| agent_runtime::store::Flag { name, raised }),
+        })
+    }
+}
 /// Who wrote a submitted prompt: a bot's turn. Declared by the submitter.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -385,6 +483,9 @@ enum Command {
         /// A gate: tools whose calls wait for a verdict, the approver tag
         /// that answers them, and how long a call may wait for it.
         approve: Option<Vec<String>>,
+        /// Tool sets the gate holds: every tool the bot has from one it
+        /// follows, a tool that joins the set later too.
+        approve_sets: Option<Vec<String>>,
         approver: Option<String>,
         approve_expire_ms: Option<u64>,
         /// Its context, history and approval settings; each one left out
@@ -394,8 +495,17 @@ enum Command {
         /// Tools the client declares: shown to the model after `tools`,
         /// never run, each call recorded with the tool's fixed result.
         /// Left out, a bot takes its creator's. The digest of a list the
-        /// daemon holds (a record's `declared_digest`) declares that list.
+        /// daemon holds (a record's `own_digest`, or a set's) declares that list.
         declare: Option<Declare>,
+        /// The tool sets it follows, by name and in order (`declare_set`).
+        /// Left out, a bot takes those its creator follows, but sets whose
+        /// followers do not pass them on.
+        sets: Option<Vec<String>>,
+        /// Which of its client tools, its sets' and its own, it takes:
+        /// `{"remove": [...]}` all but those, `[...]` exactly those, `null`
+        /// every one. Left out, a bot takes its creator's selection.
+        #[serde(default, deserialize_with = "present")]
+        select: Option<Option<Select>>,
         /// An idempotency key: resending the request with it gets the bot
         /// it made, `duplicate: true`, instead of `bot_exists`.
         request_id: Option<String>,
@@ -418,7 +528,9 @@ enum Command {
         bot_id: Option<i64>,
     },
     /// A bot's whole record: what `bots` lists plus its instructions and
-    /// settings. A read; nothing about the bot changes.
+    /// settings, and `passes`, the client tools a bot it makes may have,
+    /// by name, before that bot's own `select`. A read; nothing about the
+    /// bot changes.
     Inspect {
         bot: String,
         /// The identity `bot` must hold; another is `bot_not_found`.
@@ -441,11 +553,18 @@ enum Command {
         /// A root bot's gate, replacing its gates, as `create` takes one;
         /// `approve: []` alone removes them.
         approve: Option<Vec<String>>,
+        approve_sets: Option<Vec<String>>,
         approver: Option<String>,
         approve_expire_ms: Option<u64>,
         /// The tools its client declares, replacing those it has, or the
         /// digest of a list the daemon holds; `[]` removes them.
         declare: Option<Declare>,
+        /// The tool sets it follows and its selection, as `create` takes
+        /// them, each replacing the bot's; `null` removes it.
+        #[serde(default, deserialize_with = "present")]
+        sets: Option<Option<Vec<String>>>,
+        #[serde(default, deserialize_with = "present")]
+        select: Option<Option<Select>>,
         /// `create`'s settings, by its names: each one given replaces the
         /// bot's, `null` puts it back to its default, and the rest stay.
         /// `sandbox` given puts `writable`, `network`, `unix_sockets` and
@@ -463,6 +582,21 @@ enum Command {
         #[serde(default, deserialize_with = "present")]
         profile: Option<Option<String>>,
     },
+    /// Declare a tool set: `tools`, as `declare` takes them (the list, or
+    /// the digest of one the daemon holds), under the name `set`, replacing
+    /// the set of that name; `[]` removes it. Every bot that follows the set
+    /// has its tools from its next turn, with no write to any bot; a turn
+    /// running meanwhile keeps those it was shown. The same tools again
+    /// change nothing. `inherit: false` keeps the set from the bots its
+    /// followers make.
+    DeclareSet {
+        set: String,
+        tools: Declare,
+        #[serde(default = "inherits")]
+        inherit: bool,
+    },
+    /// Every tool set the daemon holds: its name, digest and tools' names.
+    Sets,
     /// Summarize a bot's context with its compaction instructions before
     /// its next model call: a running turn's next round boundary, or an
     /// idle bot's next turn. Everything older than the newest boundary is
@@ -486,6 +620,7 @@ enum Command {
         created_by_id: Option<i64>,
         /// A gate the fork adds to those it inherits.
         approve: Option<Vec<String>>,
+        approve_sets: Option<Vec<String>>,
         approver: Option<String>,
         approve_expire_ms: Option<u64>,
         /// The tools the fork may call, within its source's. Absent keeps
@@ -562,6 +697,13 @@ enum Command {
         before: Option<i64>,
         before_ms: Option<i64>,
     },
+    /// Shrink the store, losslessly (`Store::shrink`): pack every bot due
+    /// now, then rewrite the file without the room inside its pages. With
+    /// `dry_run`, what a shrink would do and need, changing nothing.
+    StoreShrink {
+        #[serde(default)]
+        dry_run: bool,
+    },
     /// A bot's turns with status, workspace, model, tokens, and timing,
     /// oldest first; with `newest`, newest first.
     Turns {
@@ -631,6 +773,9 @@ enum Command {
         model: Option<String>,
         /// This turn's effort level; absent is the bot's own.
         effort: Option<String>,
+        /// The speed this turn's calls on its own model are served at;
+        /// absent is the bot's own.
+        speed: Option<agent_runtime::provider::Speed>,
         /// Required: `reject`, `queue`, `steer` or `attach`.
         delivery: Option<String>,
         /// With `steer`: the running turn this message is for, or `stale_turn`.
@@ -644,6 +789,10 @@ enum Command {
         /// characters); absent with no `from` or `origin` is the daemon's
         /// own person. Not verified.
         person: Option<String>,
+        /// The words came from speech, as the client transcribed them,
+        /// not typing. The model reads this on the message. Not verified.
+        #[serde(default)]
+        spoken: bool,
         /// Turns whose words the daemon copies after the prompt's, each
         /// with who wrote them: a turn's prompt, or with `reply` the reply
         /// it ended with.
@@ -665,6 +814,9 @@ enum Command {
         /// A message of this bot's, from this same sender, that this one
         /// replaces: withdrawn if still in line, else left as it is.
         replaces: Option<i64>,
+        /// What it says of an entry already in the bot's history, which
+        /// happens when a turn takes it in.
+        relates_to: Option<Relation>,
     },
     Interrupt {
         bot: String,
@@ -673,6 +825,11 @@ enum Command {
     Events {
         bot: String,
         after: i64,
+        limit: usize,
+    },
+    MessagePairs {
+        before_ms: i64,
+        before: Option<i64>,
         limit: usize,
     },
     HistoryNodes {
@@ -686,6 +843,20 @@ enum Command {
     HistoryItems {
         bot: String,
         nodes: Vec<i64>,
+    },
+    /// The steps a call's script ran, in the order they were allowed, each
+    /// its call and what came of it: the call answered at `node` of the
+    /// bot's history (a `history_items` entry's `stepped`), or one of the
+    /// bot's own `turn`, still running. A read.
+    StepCalls {
+        bot: String,
+        node: Option<i64>,
+        turn: Option<i64>,
+        call_id: String,
+        /// Only steps of these tools.
+        names: Option<Vec<String>>,
+        after: Option<i64>,
+        limit: Option<usize>,
     },
     /// Literal text in a bot's history, or with a GLOB pattern every
     /// matching bot's, newest first, as the history tool's query finds
@@ -709,6 +880,10 @@ enum Command {
         /// of `persons` when absent or 0.
         #[serde(default)]
         persons_each: usize,
+        /// The turn's calls, the files they wrote and the calls refused
+        /// after each prompt; when false, only the words are read.
+        #[serde(default = "reads_calls")]
+        calls: bool,
     },
     /// One page of a retained tool output stream, by byte offset.
     Artifact {
@@ -772,6 +947,9 @@ enum Command {
         call_id: String,
         output: Option<ToolOutput>,
         error: Option<ToolError>,
+        /// With `output`: what the call says of an entry of the bot's
+        /// history, at the call's node.
+        relates_to: Option<Relation>,
     },
     /// Hand a declared call this client answers, of a tool declared
     /// `yields`, back to the model while the client still runs it, with
@@ -823,7 +1001,8 @@ enum Command {
     /// Run one step of a declared call this client answers with the bot's
     /// own tool: a script's call of `shell`, say. The daemon decides it as
     /// the same call from the model, runs it in the bot's sandbox and
-    /// folder, records it, and answers with what the model would have read.
+    /// folder, records it, and answers with what the model would have read,
+    /// a foreground command's streams whole (`steps::scripted`).
     /// `step` is the client's id for it within the call.
     RunStep {
         bot: String,
@@ -833,6 +1012,29 @@ enum Command {
         name: String,
         arguments: Value,
     },
+    /// A sandboxed command's call of one of its bot's declared tools,
+    /// accepted only on a session the command's broker opened while the
+    /// command runs in the foreground of the call or step that launched
+    /// it: decided as the same call from the model would be, recorded in
+    /// the audit trail as a step of that call, handed to the tool's client
+    /// as any of its calls is, and answered with what the client answers
+    /// (`output`, `failed`). Lines the client sends with `call_output`
+    /// come first, as `call_output` events. Refused at once when it cannot
+    /// run, never queued; ended, as its command is told, once the command
+    /// leaves the foreground.
+    Call {
+        tool: String,
+        arguments: Value,
+    },
+    /// A line of a command's call this client answers, for the command
+    /// waiting on it: answered once the command's session took it, so a
+    /// command that reads slowly slows its call's client.
+    CallOutput {
+        bot: String,
+        turn: i64,
+        call_id: String,
+        text: String,
+    },
     /// How a step the daemon allowed ended once the client ran it.
     StepResult {
         bot: String,
@@ -841,6 +1043,44 @@ enum Command {
         step: String,
         #[serde(default)]
         failed: bool,
+        /// What came of it, as its script read it: kept with the step in
+        /// its turn's history, bounded as a step's arguments are.
+        output: Option<String>,
+        /// Unless it failed: what the step says of an entry of the bot's
+        /// history, at its call's node.
+        relates_to: Option<Relation>,
+    },
+    /// A relation at `at`, a node already in the bot's history, about
+    /// another entry of it, for a client that annotates after the fact.
+    /// `request_id` makes it once.
+    Relate {
+        bot: String,
+        at: i64,
+        request_id: String,
+        kind: String,
+        target: Target,
+        body: Option<Value>,
+        raise: Option<String>,
+        lower: Option<String>,
+    },
+    /// The relations of `kinds` the bot's history holds, newest first:
+    /// all of them, or those about the entry at `node`. With a GLOB
+    /// pattern in `bot`, as `messages` takes one, those of every bot it
+    /// names, each with its bot. A read.
+    Relations {
+        bot: String,
+        kinds: Vec<String>,
+        node: Option<i64>,
+        before: Option<i64>,
+        limit: Option<usize>,
+    },
+    /// The entries a flag is raised on, in the histories of the bots
+    /// `bot` names, a name or a GLOB pattern.
+    Flagged {
+        bot: String,
+        flag: String,
+        after: Option<(i64, i64)>,
+        limit: Option<usize>,
     },
     /// Calls still waiting for the client `tag` names, oldest first.
     ToolCalls {
@@ -985,8 +1225,8 @@ enum Command {
     },
     /// The last lines `bot`'s command `handle` (`proc:N`) wrote, while it
     /// runs: a background command's or a terminal's newest output, kept
-    /// beside what its result keeps, redacted, taking nothing from what
-    /// its agent reads.
+    /// beside what its result keeps, taking nothing from what its agent
+    /// reads.
     ProcessOutput {
         bot: String,
         handle: String,
@@ -1028,7 +1268,7 @@ struct Commands {
     /// counted under its program.
     connections: HashMap<u64, Connection>,
     /// The programs sessions named in `hello`, as first heard.
-    names: Vec<String>,
+    names: Vec<std::sync::Arc<str>>,
     /// Where a hold of a second or more is kept, by name.
     slow: Option<std::sync::Arc<agent_runtime::store::Counters>>,
 }
@@ -1101,11 +1341,11 @@ impl Commands {
     /// A program's place, given it the first time it is heard while
     /// places are left.
     fn place(&mut self, program: &str) -> usize {
-        if let Some(at) = self.names.iter().position(|name| name == program) {
+        if let Some(at) = self.names.iter().position(|name| **name == *program) {
             return at + 2;
         }
         if self.names.len() + 2 < OTHER {
-            self.names.push(program.to_owned());
+            self.names.push(program.into());
             return self.names.len() + 1;
         }
         OTHER
@@ -1115,7 +1355,18 @@ impl Commands {
         match at {
             UNNAMED => "unnamed",
             AGENT => "agent",
-            _ => self.names.get(at - 2).map_or("other", String::as_str),
+            _ => self.names.get(at - 2).map_or("other", |name| name),
+        }
+    }
+    /// The name of the program at place `at`, shared, for the store jobs
+    /// of a request from a session of it to carry.
+    fn shared_name(&self, at: usize) -> std::sync::Arc<str> {
+        static FIXED: std::sync::LazyLock<[std::sync::Arc<str>; 3]> =
+            std::sync::LazyLock::new(|| ["unnamed".into(), "agent".into(), "other".into()]);
+        match at {
+            UNNAMED => FIXED[0].clone(),
+            AGENT => FIXED[1].clone(),
+            _ => (self.names.get(at - 2)).map_or_else(|| FIXED[2].clone(), Clone::clone),
         }
     }
     /// A request dispatched at `since`, whose line was read at `read`, from
@@ -1227,14 +1478,19 @@ impl Command {
         matches!(
             self,
             Command::Inspect { .. }
+                | Command::Sets
                 | Command::Approvals { .. }
                 | Command::Bots { .. }
                 | Command::Turns { .. }
                 | Command::Messages { .. }
                 | Command::Usage { .. }
+                | Command::MessagePairs { .. }
                 | Command::Events { .. }
                 | Command::HistoryNodes { .. }
                 | Command::HistoryItems { .. }
+                | Command::StepCalls { .. }
+                | Command::Relations { .. }
+                | Command::Flagged { .. }
                 | Command::HistorySearch { .. }
                 | Command::Audit { .. }
                 | Command::Prompts { .. }
@@ -1255,6 +1511,9 @@ impl Command {
                 | Command::TakeCall { .. }
                 | Command::ApproveStep { .. }
                 | Command::StepResult { .. }
+                | Command::Relate { .. }
+                | Command::Call { .. }
+                | Command::CallOutput { .. }
         )
     }
     /// The bots whose running turns this request may look at, while
@@ -1281,6 +1540,72 @@ impl Command {
             | Command::RunStep { bot, .. }
             | Command::ProcessOutput { bot, .. } => Some(vec![bot]),
             _ => None,
+        }
+    }
+    /// The one bot the request names, if it names one, for its store jobs
+    /// to carry: a fork's source, whose history it copies.
+    fn bot(&self) -> Option<&str> {
+        match self {
+            Command::Fork { source, .. } => Some(source),
+            Command::Create { bot, .. }
+            | Command::Lend { bot, .. }
+            | Command::Inspect { bot, .. }
+            | Command::Configure { bot, .. }
+            | Command::Compact { bot, .. }
+            | Command::Delete { bot, .. }
+            | Command::Prune { bot, .. }
+            | Command::Turns { bot, .. }
+            | Command::Messages { bot, .. }
+            | Command::Submit { bot, .. }
+            | Command::Interrupt { bot, .. }
+            | Command::Events { bot, .. }
+            | Command::HistoryNodes { bot, .. }
+            | Command::HistoryItems { bot, .. }
+            | Command::HistorySearch { bot, .. }
+            | Command::StepCalls { bot, .. }
+            | Command::Prompts { bot, .. }
+            | Command::Artifact { bot, .. }
+            | Command::Follow { bot, .. }
+            | Command::Answer { bot, .. }
+            | Command::ToolResult { bot, .. }
+            | Command::YieldCall { bot, .. }
+            | Command::TakeCall { bot, .. }
+            | Command::ApproveStep { bot, .. }
+            | Command::RunStep { bot, .. }
+            | Command::CallOutput { bot, .. }
+            | Command::StepResult { bot, .. }
+            | Command::Relate { bot, .. }
+            | Command::Relations { bot, .. }
+            | Command::Flagged { bot, .. }
+            | Command::StopProcess { bot, .. }
+            | Command::ProcessOutput { bot, .. } => Some(bot),
+            Command::Close { bot, .. }
+            | Command::Audit { bot, .. }
+            | Command::Approvals { bot, .. }
+            | Command::Held { bot, .. }
+            | Command::RetryHeld { bot, .. }
+            | Command::Processes { bot, .. } => bot.as_deref(),
+            Command::MessagePairs { .. }
+            | Command::AuditTrim { .. }
+            | Command::StoreShrink { .. }
+            | Command::Usage { .. }
+            | Command::Wait { .. }
+            | Command::Call { .. }
+            | Command::ToolCalls { .. }
+            | Command::ServeApprovals { .. }
+            | Command::RenewApprovals { .. }
+            | Command::Companions { .. }
+            | Command::Stats
+            | Command::Hello { .. }
+            | Command::ProviderModels
+            | Command::Tools
+            | Command::DeclareSet { .. }
+            | Command::Sets
+            | Command::Bots { .. }
+            | Command::Shutdown { .. }
+            | Command::Pause { .. }
+            | Command::Pauses { .. }
+            | Command::Resume { .. } => None,
         }
     }
     /// It ends or holds turns, or stops a call: the clients' writes on their way land first,
@@ -1311,14 +1636,17 @@ impl Command {
             Command::Prune { .. } => "prune",
             Command::Audit { .. } => "audit",
             Command::AuditTrim { .. } => "audit_trim",
+            Command::StoreShrink { .. } => "store_shrink",
             Command::Turns { .. } => "turns",
             Command::Messages { .. } => "messages",
             Command::Usage { .. } => "usage",
             Command::Submit { .. } => "submit",
             Command::Interrupt { .. } => "interrupt",
+            Command::MessagePairs { .. } => "message_pairs",
             Command::Events { .. } => "events",
             Command::HistoryNodes { .. } => "history_nodes",
             Command::HistoryItems { .. } => "history_items",
+            Command::StepCalls { .. } => "step_calls",
             Command::HistorySearch { .. } => "history_search",
             Command::Prompts { .. } => "prompts",
             Command::Artifact { .. } => "artifact",
@@ -1330,6 +1658,11 @@ impl Command {
             Command::YieldCall { .. } => "yield_call",
             Command::ApproveStep { .. } => "approve_step",
             Command::StepResult { .. } => "step_result",
+            Command::Relate { .. } => "relate",
+            Command::Relations { .. } => "relations",
+            Command::Flagged { .. } => "flagged",
+            Command::Call { .. } => "call",
+            Command::CallOutput { .. } => "call_output",
             Command::RunStep { .. } => "run_step",
             Command::ToolCalls { .. } => "tool_calls",
             Command::Approvals { .. } => "approvals",
@@ -1340,6 +1673,8 @@ impl Command {
             Command::Hello { .. } => "hello",
             Command::ProviderModels => "provider_models",
             Command::Tools => "tools",
+            Command::DeclareSet { .. } => "declare_set",
+            Command::Sets => "sets",
             Command::Bots { .. } => "bots",
             Command::Shutdown { .. } => "shutdown",
             Command::Pause { .. } => "pause",
@@ -1365,6 +1700,10 @@ pub struct ProviderSpec {
     /// The spec as given, by which a reload tells a binding it keeps.
     pub spec: String,
     pub name: String,
+    /// The account `NAME@ACCOUNT` names, one of the provider's instances:
+    /// an AWS profile on Bedrock, a login `agent login chatgpt --as ACCOUNT`
+    /// saved on `chatgpt`, a key variable anywhere else.
+    pub account: Option<String>,
     pub family: Family,
     pub url: String,
     pub key_env: Option<String>,
@@ -1377,15 +1716,37 @@ pub struct ProviderSpec {
     /// AWS credential chain.
     pub sigv4: bool,
 }
+/// Whether `name` may name an account: letters, digits, `.`, `_` and `-`,
+/// as AWS profiles, key variables and login files are named.
+pub(crate) fn account_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl ProviderSpec {
+    /// The instance's name: `NAME@ACCOUNT`, or `NAME` with no account.
+    pub fn instance(&self) -> String {
+        match &self.account {
+            Some(account) => format!("{}@{account}", self.name),
+            None => self.name.clone(),
+        }
+    }
     /// How calls reach the provider, as `ready.providers` reports it.
     pub fn transport(&self) -> &'static str {
         if self.socket { "websocket" } else { "http" }
     }
-    /// `NAME[=FAMILY[,URL[,KEY_ENV]]]`. Known names have defaults; the key
-    /// variable is read only when named here or implied by a default endpoint.
+    /// `NAME[@ACCOUNT][=FAMILY[,URL[,KEY_ENV]]]`. Known names have
+    /// defaults; the key variable is read only when named here or implied
+    /// by a default endpoint. Specs that share a name are instances of one
+    /// provider, each with the account `@ACCOUNT` names: an AWS profile on
+    /// Bedrock, which signs with that profile's keys alone and takes its
+    /// region where nothing in the environment names one; a login saved
+    /// with `agent login chatgpt --as ACCOUNT` on `chatgpt`; the variable
+    /// its key is read from on any other. Beside a `KEY_ENV`, the account
+    /// only names the instance, as for several Bedrock API keys.
     /// `chatgpt` at its default endpoint without a key variable spends the
-    /// ChatGPT plan through `~/.agent/chatgpt.json`, as `agent login chatgpt`
+    /// ChatGPT plan through `~/.agent/keys/chatgpt.json`, as `agent login chatgpt`
     /// saved it; the login never goes to a caller-chosen URL.
     /// `bedrock` (Claude) defaults to Bedrock runtime, where cross-region
     /// inference profiles (`global.anthropic.…`) route to whichever region
@@ -1405,7 +1766,17 @@ impl ProviderSpec {
         env: &dyn Fn(&str) -> Option<String>,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self> {
-        let (name, rest) = spec.split_once('=').unwrap_or((spec, ""));
+        let (instance, rest) = spec.split_once('=').unwrap_or((spec, ""));
+        let (name, account) = match instance.split_once('@') {
+            Some((name, account)) if account_name(account) => (name, Some(account.to_owned())),
+            Some(_) => {
+                return Err(Error::with(
+                    "invalid_provider_spec",
+                    format!("{spec}: @ names an account: letters, digits, '.', '_' and '-'"),
+                ));
+            }
+            None => (instance, None),
+        };
         let mut fields = rest.split(',').filter(|s| !s.is_empty());
         let (family, url, key) = fields.next().map(|f| f.to_owned()).map_or_else(
             || (None, None, None),
@@ -1457,12 +1828,16 @@ impl ProviderSpec {
             _ => ("", "", None),
         };
         // A Bedrock API key is used when it is set, as Claude Code and
-        // Codex use it; otherwise the default endpoints sign with SigV4.
-        let default_key = default_key
-            .filter(|&key| key != BEDROCK_KEY || env(key).is_some_and(|v| !v.is_empty()));
+        // Codex use it; otherwise the default endpoints sign with SigV4, as
+        // a named profile always does.
+        let default_key = default_key.filter(|&key| {
+            key != BEDROCK_KEY || (account.is_none() && env(key).is_some_and(|v| !v.is_empty()))
+        });
         let default_url = if default_url.contains("{region}") && url.is_none() {
             use agent_runtime::provider::aws;
-            let region = aws::region(env, read).map_err(|reason| {
+            // A profile names the region when no key variable is named.
+            let profile = account.as_deref().filter(|_| key.is_none());
+            let region = aws::region(profile, env, read).map_err(|reason| {
                 Error::with("invalid_provider_spec", format!("{spec}: {reason}"))
             })?;
             let region = match (region, default_key) {
@@ -1494,6 +1869,7 @@ impl ProviderSpec {
             None if !default_url.is_empty() => default_url.to_owned(),
             None => return fail_with("invalid_provider_spec", spec),
         };
+        let named_key = key.is_some();
         let key_env = match key {
             Some(key) => Some(key),
             None if url == default_url => default_key.map(str::to_owned),
@@ -1519,10 +1895,18 @@ impl ProviderSpec {
                 format!("{spec}: Bedrock endpoints need https"),
             ));
         }
+        let chatgpt_login = name == "chatgpt" && key_env.is_none() && url == default_url;
+        // With no key variable named, the account is the profile, the login
+        // or the key variable; beside one, it only names the instance.
+        let key_env = match (&account, bedrock || chatgpt_login) {
+            (Some(account), false) if !named_key => Some(account.clone()),
+            _ => key_env,
+        };
         Ok(Self {
             spec: spec.to_owned(),
             sigv4: bedrock && key_env.is_none(),
-            chatgpt_login: name == "chatgpt" && key_env.is_none() && url == default_url,
+            chatgpt_login,
+            account,
             name: name.to_owned(),
             family,
             url,
@@ -1742,6 +2126,17 @@ struct Writing {
     credits: HashMap<u64, session::Credit>,
 }
 
+/// Why a command's own call ended before its client answered it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandEnd {
+    /// Its command left its call's foreground.
+    Left,
+    /// Its command's session closed.
+    Gone,
+    /// Its time ran out unanswered.
+    Lapsed,
+}
+
 /// Whom a client's write answers, and what the run loop does once it lands.
 struct Write {
     output: Output,
@@ -1763,6 +2158,8 @@ enum Then {
     /// A step put to its call's gates, and the pauses lifted when it left:
     /// one left waiting is answered once it is decided.
     Stepped(Box<Stepping>, u64),
+    /// A command's call made: answered once its client answers it.
+    Called(Arc<agent_runtime::sandbox::Launch>, String),
 }
 /// What a client's write returned.
 enum Written {
@@ -1784,14 +2181,9 @@ fn settle_step(handles: &Handles, bot: &str, turn: i64, stepped: Stepped) -> Opt
         Step::Pending { .. } => None,
     }
 }
-/// The most bytes a prompt's pictures may have together, decoded: what
-/// Anthropic takes for one image, so one alone always fits.
-const IMAGES_BYTES: usize = 5 << 20;
 /// The most turns one prompt may quote; their words are bounded with its
 /// own.
 const MAX_QUOTES: usize = agent_runtime::store::Database::QUOTES;
-/// The most pictures one prompt, or one tool result, may carry.
-const IMAGES: usize = 20;
 
 /// What a budget counts, which only a budget can name.
 fn counts(
@@ -1833,15 +2225,7 @@ fn check_images(images: &[&agent_runtime::codec::Image], carrier: &str) -> Resul
         let data = base64::engine::general_purpose::STANDARD
             .decode(&image.data)
             .map_err(|_| invalid("data must be standard base64"))?;
-        let signature = match image.media_type.as_str() {
-            "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
-            "image/jpeg" => data.starts_with(b"\xff\xd8\xff"),
-            "image/gif" => data.starts_with(b"GIF8"),
-            _ => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
-        };
-        if !signature {
-            return Err(invalid(&format!("data is not {}", image.media_type)));
-        }
+        agent_runtime::codec::Image::check_signature(&image.media_type, &data, at)?;
         bytes += data.len();
     }
     if bytes > IMAGES_BYTES {
@@ -1907,11 +2291,14 @@ fn confine(settings: &mut Settings, resolve: bool) -> Result<()> {
     settings.unix_sockets.dedup();
     Ok(())
 }
-/// Each of `paths` by its real path, as the sandbox sees it.
+/// Each of `paths` by its real path, as the sandbox sees it: what exists
+/// of it resolved and the rest appended, so a folder not made yet is kept
+/// as named, as Codex keeps a writable root it would skip, and each
+/// command takes it once it is there.
 fn writable_real(paths: &mut [String]) -> Result<()> {
     for path in paths {
-        let real = std::fs::canonicalize(&*path)
-            .map_err(|_| Error::with("path_not_found", path.clone()))?;
+        let real = agent_client::files::real(std::path::Path::new(&*path))
+            .ok_or_else(|| Error::with("path_not_found", path.clone()))?;
         *path = real
             .to_str()
             .ok_or(Error::with("path_not_utf8", path.clone()))?
@@ -1933,11 +2320,25 @@ struct Configure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approve: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    approve_sets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     approver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approve_expire_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declare: Option<Declare>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sets: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    select: Option<Option<Select>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<serde_json::Map<String, Value>>,
     #[serde(
@@ -1977,9 +2378,12 @@ impl Configure {
             && self.model.is_none()
             && self.effort.is_none()
             && self.approve.is_none()
+            && self.approve_sets.is_none()
             && self.approver.is_none()
             && self.approve_expire_ms.is_none()
             && self.declare.is_none()
+            && self.sets.is_none()
+            && self.select.is_none()
             && self.fallback.is_none()
             && self.compaction_instructions.is_none()
             && self.compaction_model.is_none()
@@ -1996,8 +2400,13 @@ impl Configure {
             merged.model = self.model;
             merged.effort = self.effort;
         }
-        if self.approve.is_some() || self.approver.is_some() || self.approve_expire_ms.is_some() {
+        if self.approve.is_some()
+            || self.approve_sets.is_some()
+            || self.approver.is_some()
+            || self.approve_expire_ms.is_some()
+        {
             merged.approve = self.approve;
+            merged.approve_sets = self.approve_sets;
             merged.approver = self.approver;
             merged.approve_expire_ms = self.approve_expire_ms;
         }
@@ -2021,6 +2430,8 @@ impl Configure {
         newer!(
             instructions,
             declare,
+            sets,
+            select,
             fallback,
             compaction_instructions,
             compaction_model,
@@ -2030,6 +2441,14 @@ impl Configure {
     }
 }
 
+/// A set's followers pass it on unless it says otherwise.
+fn inherits() -> bool {
+    true
+}
+/// `prompts` reads a turn's calls unless asked not to.
+fn reads_calls() -> bool {
+    true
+}
 /// A field given as `null` deserializes to `Some(None)`, apart from one
 /// left out, which `default` makes `None`.
 fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
@@ -2062,26 +2481,33 @@ where
         .map_err(D::Error::custom)
 }
 /// A client's own gate: tools whose calls wait for a verdict, the daemon's
-/// or declared ones, and the tag of the approver that answers. Both or
-/// neither; the daemon never reads the tag. A list longer than the `known`
-/// tools is refused before it is sorted, so its cost is bounded by the
-/// registry and the declared tools' cap, not the request.
+/// or declared ones, or tool sets whose tools' calls do, and the tag of the
+/// approver that answers. Both or neither; the daemon never reads the tag.
+/// A list longer than the `known` tools is refused before it is sorted, so
+/// its cost is bounded by the registry and the declared tools' cap, not the
+/// request. A set is named as `declare_set` takes it, and kept whether the
+/// daemon holds it yet or not, as a bot's choice keeps it.
 fn gate(
     approve: Option<Vec<String>>,
+    sets: Option<Vec<String>>,
     approver: Option<String>,
     expire_ms: Option<u64>,
     known: usize,
 ) -> Result<Option<Gate>> {
-    match (approve, approver) {
-        (None, None) if expire_ms.is_none() => Ok(None),
-        (Some(tools), _) if tools.len() > known => fail_with(
+    let named = sets.is_some();
+    match (approve, sets, approver) {
+        (None, None, None) if expire_ms.is_none() => Ok(None),
+        (Some(tools), _, _) if tools.len() > known => fail_with(
             "invalid_gate",
             format!(
                 "approve names {} tools; the daemon has {known}",
                 tools.len()
             ),
         ),
-        (Some(mut tools), Some(tag)) if !tools.is_empty() => {
+        (tools, sets, Some(tag))
+            if tools.as_ref().is_some_and(|tools| !tools.is_empty())
+                || sets.as_ref().is_some_and(|sets| !sets.is_empty()) =>
+        {
             name("approver", &tag).map_err(|e| Error {
                 code: "invalid_approver".into(),
                 ..e
@@ -2092,19 +2518,61 @@ fn gate(
                     "approve_expire_ms must be 1 to 86400000",
                 );
             }
+            let mut tools = tools.unwrap_or_default();
             tools.sort();
             tools.dedup();
+            let mut sets = sets.unwrap_or_default();
+            // Bounded as given, before each name is read and the list sorted
+            // on the run loop: a bot's gates' sets take at most this anyway
+            // (each name at least its bytes, two quotes and a comma).
+            if sets.iter().map(|set| set.len() + 3).sum::<usize>()
+                > agent_runtime::tools::DECLARED_BYTES
+            {
+                return fail_with(
+                    "invalid_gate",
+                    format!(
+                        "approve_sets may take up to {} bytes",
+                        agent_runtime::tools::DECLARED_BYTES
+                    ),
+                );
+            }
+            for set in &sets {
+                agent_runtime::tools::set_name(set).map_err(|e| Error {
+                    code: "invalid_gate".into(),
+                    ..e
+                })?;
+            }
+            sets.sort();
+            sets.dedup();
             Ok(Some(Gate {
                 tag,
                 tools,
+                sets,
                 expire_ms,
             }))
         }
+        _ if named => fail_with(
+            "invalid_gate",
+            "approve or approve_sets needs a nonempty list, and an approver tag",
+        ),
         _ => fail_with(
             "invalid_gate",
             "approve needs a nonempty tool list and an approver tag",
         ),
     }
+}
+/// `approve: []` (or `approve_sets: []`) alone: no gate asked for.
+fn ungated(
+    approve: &Option<Vec<String>>,
+    sets: &Option<Vec<String>>,
+    approver: &Option<String>,
+    expire_ms: Option<u64>,
+) -> bool {
+    approver.is_none()
+        && expire_ms.is_none()
+        && (approve.is_some() || sets.is_some())
+        && approve.as_ref().is_none_or(Vec::is_empty)
+        && sets.as_ref().is_none_or(Vec::is_empty)
 }
 /// A `configure` that switches a bot to the other model family, waiting
 /// while its history is translated a page at a time, each page its own
@@ -2143,6 +2611,9 @@ struct Service {
     /// run loop once the step is decided: a step goes with the client
     /// that put it.
     stepping: HashMap<i64, Stepping>,
+    /// The sessions sandboxed commands' brokers opened, and the calls of
+    /// declared tools those commands wait on.
+    called: called::Called,
     /// Clients' writes on their way to the store, answered as they land.
     writing: Writing,
     /// Parked turns' claims on their way to the store, each turn started
@@ -2342,11 +2813,77 @@ struct Settling {
     /// session's admissions (`own_admissions_only`).
     ordered: bool,
 }
-/// What the loop takes next: a request whose admissions were answered, or
-/// what came in.
+/// What the loop takes next: the oldest work set aside for claims, once
+/// they landed; a request whose admissions were answered; or what came in.
 enum Taken {
+    Landed,
     Again(Settling),
     Inbound(Option<Inbound>),
+}
+
+/// Work that may look at running turns, set aside while a parked turn's
+/// claim it would see is on its way, so it finds the claimed turn running,
+/// as when each claim was awaited in turn. The loop goes on with the rest
+/// meanwhile: a slow commit holds the writer, not the loop (as Redis parks
+/// a blocked client and serves the others). Each is taken in the order it
+/// was set aside, and whatever comes later and looks at the same turns
+/// waits behind it; no claim is made until the last is taken, so each
+/// waits only for those on their way when it came.
+enum Landing {
+    /// A request, its session parked until it is taken, and whether it was
+    /// taken again after its admissions were answered.
+    Request(Box<Settling>, bool),
+    /// The loop's timers that look at every running turn.
+    Expire,
+    Lapse,
+    Holds,
+    /// A pool's place for a turn parked on its ramp (`pool_wake`).
+    PoolWake(String, i64),
+}
+
+impl Landing {
+    /// The bots whose running turns it may look at; any, for `None`.
+    fn bots(&self) -> Option<Vec<&str>> {
+        match self {
+            Landing::Request(waiting, _) => turns_seen(&waiting.request),
+            Landing::PoolWake(bot, _) => Some(vec![bot]),
+            Landing::Expire | Landing::Lapse | Landing::Holds => None,
+        }
+    }
+}
+
+/// The bots whose running turns a request may look at (any, for `None`):
+/// one that did not parse is answered after every claim on its way, as
+/// any request naming no one bot is.
+fn turns_seen(request: &Result<Request>) -> Option<Vec<&str>> {
+    request
+        .as_ref()
+        .ok()
+        .and_then(|request| request.command.turns_seen())
+}
+
+/// Whether work looking at the running turns of `a` may look at one of
+/// `b`'s: `None` is any bot.
+fn overlaps(a: Option<&[&str]>, b: Option<&[&str]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (None, Some(bots)) | (Some(bots), None) => !bots.is_empty(),
+        (Some(a), Some(b)) => a.iter().any(|bot| b.contains(bot)),
+    }
+}
+
+/// Whether work looking at the running turns of `bots` (any, for `None`)
+/// is set aside: a claim on its way for one of them, or work already set
+/// aside that looks at one of them, which it stays behind.
+fn waits_for_claims(
+    service: &Service,
+    landing: &std::collections::VecDeque<Landing>,
+    bots: Option<&[&str]>,
+) -> bool {
+    service.claim_pending(bots)
+        || landing
+            .iter()
+            .any(|entry| overlaps(entry.bots().as_deref(), bots))
 }
 
 /// A queued admission and whom to answer.
@@ -2590,7 +3127,7 @@ struct Binder {
 impl Binder {
     /// The provider `spec` names and its binding as `ready.providers`
     /// reports it. SigV4 bindings made together share `aws_start`'s one
-    /// resolution of the AWS credential chain.
+    /// resolution of the AWS credential chain for each profile.
     async fn bind(
         &self,
         spec: &ProviderSpec,
@@ -2598,15 +3135,12 @@ impl Binder {
     ) -> Result<(Provider, Value)> {
         let (transport, credentials) = (&self.transport, &self.credentials);
         let (key, login) = if spec.chatgpt_login {
-            // No variable carries the tokens; the shared set redacts them,
-            // and every pair a refresh brings later.
             // Read off the run loop: a reload binds while bots run.
-            let redaction = credentials.clone();
+            let account = spec.account.clone();
             let login = tokio::task::spawn_blocking(move || {
-                agent_runtime::provider::login::Login::open(
-                    &agent_runtime::provider::login::default_path()?,
-                    Some(redaction),
-                )
+                agent_runtime::provider::login::Login::open(&agent_runtime::provider::login::path(
+                    account.as_deref(),
+                )?)
             })
             .await
             .map_err(|_| Error::new("provider_login_unavailable"))??;
@@ -2616,8 +3150,8 @@ impl Binder {
             let key = (spec.key_env.as_ref())
                 .and_then(|env| std::env::var(env).ok())
                 .filter(|value| !value.trim().is_empty());
-            if let (Some(env), Some(value)) = (&spec.key_env, &key) {
-                credentials.set(env, value);
+            if let (Some(env), Some(_)) = (&spec.key_env, &key) {
+                credentials.withhold(env);
             }
             (key, None)
         };
@@ -2646,12 +3180,20 @@ impl Binder {
         if spec.sigv4 {
             let url = reqwest::Url::parse(&spec.url)
                 .map_err(|_| Error::with("invalid_provider_url", "the base URL does not parse"))?;
-            let (aws, unresolved) =
-                agent_runtime::provider::aws::open(&url, Some(credentials.clone()), aws_start)
-                    .await
-                    .map_err(named)?;
+            let profile = spec.account.as_deref();
+            let (aws, unresolved) = agent_runtime::provider::aws::open(
+                &url,
+                profile,
+                Some(credentials.clone()),
+                aws_start,
+            )
+            .await
+            .map_err(named)?;
             let mut signed = json!({"auth":"sigv4","region":aws.region(),
                 "credentials":aws.source()});
+            if let Some(profile) = profile {
+                signed["profile"] = json!(profile);
+            }
             // Keys the CLI cannot resolve yet leave this binding waiting on a
             // login, not the daemon: its calls resolve again when they run.
             // Its detail is clipped: every SigV4 binding carries the same
@@ -2681,6 +3223,32 @@ impl Binder {
         }
         Ok((provider, binding))
     }
+}
+
+/// Each instance of one provider name, bound: its name, provider and
+/// binding.
+type Instances = Vec<(String, Provider, Value)>;
+
+/// The provider a name binds over its instances, each bound by itself and
+/// named as its spec names it, in the order given, and its binding as
+/// `ready.providers` reports it: the first instance's, with every
+/// instance's under `instances` when there are several or one named account.
+fn over_instances(bound: Instances) -> Result<(Provider, Value)> {
+    let (name, _, first) = bound.first().ok_or_else(|| Error::new("no_providers"))?;
+    let mut binding = first.clone();
+    if bound.len() > 1 || name.contains('@') {
+        let each: serde_json::Map<String, Value> = (bound.iter())
+            .map(|(name, _, binding)| (name.clone(), binding.clone()))
+            .collect();
+        binding["instances"] = Value::Object(each);
+    }
+    let provider = Provider::over(
+        bound
+            .into_iter()
+            .map(|(name, provider, _)| (name, provider))
+            .collect(),
+    )?;
+    Ok((provider, binding))
 }
 
 /// Why a provider's calls fail: `env`, the key variable its spec names,
@@ -2742,6 +3310,10 @@ pub async fn run(config: Configuration) -> Result<()> {
         .await
         .unwrap_or_default();
     let registry = Registry::all()?.with_spawn_models(&models);
+    // A ChatGPT sign-in saved before it was kept with the keys moves there
+    // before any binding reads it; one that can't move fails its binding,
+    // naming where it was looked for.
+    let _ = tokio::task::spawn_blocking(agent_client::env_file::move_chatgpt_login).await;
     let mut providers = HashMap::new();
     let aws_start = agent_runtime::provider::aws::Start::new();
     let credentials = agent_runtime::tools::Credentials::default();
@@ -2761,12 +3333,22 @@ pub async fn run(config: Configuration) -> Result<()> {
         stall_timeout,
     };
     let mut bindings = serde_json::Map::new();
+    let mut named: Vec<(String, Instances)> = Vec::new();
     for spec in &config.providers {
         let (provider, binding) = binder.bind(spec, &aws_start).await?;
-        if providers.insert(spec.name.clone(), provider).is_some() {
-            return fail_with("duplicate_provider", spec.name.as_str());
+        let instance = spec.instance();
+        match named.iter_mut().find(|(name, _)| *name == spec.name) {
+            Some((_, bound)) if bound.iter().any(|(was, _, _)| *was == instance) => {
+                return fail_with("duplicate_provider", instance);
+            }
+            Some((_, bound)) => bound.push((instance, provider, binding)),
+            None => named.push((spec.name.clone(), vec![(instance, provider, binding)])),
         }
-        bindings.insert(spec.name.clone(), binding);
+    }
+    for (name, bound) in named {
+        let (provider, binding) = over_instances(bound)?;
+        providers.insert(name.clone(), provider);
+        bindings.insert(name, binding);
     }
     // Bindings own their keys now; release the shared startup result.
     drop(aws_start);
@@ -2904,6 +3486,22 @@ pub async fn run(config: Configuration) -> Result<()> {
         copied_files: config.own_copy_files.clone(),
         known: agent_client::config::daemons(),
     };
+    // Made now, before any sandbox is built, so each keeps it read-only
+    // where the store is inside a writable root: a confined command may
+    // not change what its detached commands' shells recorded.
+    // A link or file in its place, as an earlier version's sandbox could
+    // have left there, goes first.
+    if let Some(store) = &daemon.store {
+        use std::os::unix::fs::DirBuilderExt;
+        let exits = agent_runtime::sandbox::exits(store);
+        if std::fs::symlink_metadata(&exits).is_ok_and(|found| !found.is_dir()) {
+            std::fs::remove_file(&exits)?;
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&exits)?;
+    }
     // Listed with the person's other daemons, so each keeps this one's
     // store and socket out of its sandboxes as this one keeps theirs. One
     // that cannot list itself, as one inside a sandbox cannot write
@@ -2920,10 +3518,14 @@ pub async fn run(config: Configuration) -> Result<()> {
             );
         }
     }
-    daemon.capabilities = daemon
-        .socket
-        .as_deref()
-        .map(|socket| socket::capabilities(socket, sender.clone(), sessions_next.clone()));
+    // A sandboxed command that made a call leaving its call's
+    // foreground: the run loop ends what it still waits on.
+    let (left_sender, mut left_foreground) = mpsc::unbounded_channel::<(i64, String)>();
+    // Kept, so the channel never closes while the loop reads it.
+    let _left_kept = left_sender.clone();
+    daemon.capabilities = daemon.socket.as_deref().map(|socket| {
+        socket::capabilities(socket, sender.clone(), sessions_next.clone(), left_sender)
+    });
     // Where the daemon is, not a bot's shell's marks: a companion is no
     // bot's command.
     let mut companions = companions::Companions::new(
@@ -2995,6 +3597,9 @@ pub async fn run(config: Configuration) -> Result<()> {
     // in that order.
     let mut settling: std::collections::VecDeque<Settling> = std::collections::VecDeque::new();
     let mut again: std::collections::VecDeque<Settling> = std::collections::VecDeque::new();
+    // Work set aside while claims it would see are on their way, in the
+    // order it came (`Landing`).
+    let mut landing: std::collections::VecDeque<Landing> = std::collections::VecDeque::new();
     let (stdout, stdout_writer) = Output::stdout();
     let stdio_owner = config.socket.is_none();
     let mut socket_owner = None;
@@ -3074,6 +3679,11 @@ pub async fn run(config: Configuration) -> Result<()> {
             handles.clone(),
         ));
     }
+    // Background commands an earlier daemon lost while they ran answer
+    // with the output their files kept, before any wait reads them: the
+    // parked waits below among them.
+    let lost = store.op("take_lost", |db| Ok(db.take_lost())).await?;
+    turn::lost_outputs(&store, &registry, lost).await?;
     // Turns parked before a restart keep waiting; their processes are gone.
     // Those parked on a closed pool wait for their time, not for handles.
     let mut wakes = Wakes::default();
@@ -3149,6 +3759,7 @@ pub async fn run(config: Configuration) -> Result<()> {
     let mut service = Service {
         store,
         stepping: HashMap::new(),
+        called: Default::default(),
         writing: Writing::default(),
         claims: writes::Ordered::default(),
         lent: HashMap::new(),
@@ -3305,7 +3916,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         // turn to run.
         let (mut pack_from, mut pack_on_quiet) = (0, false);
         loop {
-            if service.draining() && service.active.is_empty() && service.claims.is_empty() {
+            if service.draining() && service.active.is_empty() && service.claims.is_empty() && landing.is_empty() {
                 break;
             }
             if pack_on_quiet && service.active.is_empty() {
@@ -3320,6 +3931,10 @@ pub async fn run(config: Configuration) -> Result<()> {
             let holds = service.holds;
             let ramp_lapse = ramp_lapses.keys().next().copied();
             let step_retry = service.steps.retry_at;
+            // The oldest work set aside for claims goes once none it would
+            // see is on its way; until the last is taken, no claim is made.
+            let landed = landing.front().is_some_and(|entry| !service.claim_pending(entry.bots().as_deref()));
+            let claiming = landing.is_empty();
             tokio::select! {
                 _ = stdout_closed.wait_for(|closed| *closed), if stdio_owner => return fail("output_closed"),
                 Some(error) = failures.recv() => return Err(error),
@@ -3333,6 +3948,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                     let chore = std::time::Instant::now();
                     if let Some(bindings) = service.reloaded(built, &reloaded_sender, config.models.clone()).await? {
                         ready["providers"] = Value::Object(bindings);
+                        ready["fallbacks"] = service.fallbacks.json();
                     }
                     service.chores.count("reload", chore);
                 }
@@ -3399,7 +4015,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                     // the next start.
                     let running = service.store.op("running_processes", |db| db.running_processes()).await?;
                     let clients = sessions.keys().any(|id| !companion_sessions.contains(id));
-                    if !clients && service.active.is_empty() && service.claims.is_empty() && service.admissions.is_empty() && running == 0 && service.tails.running.is_empty() {
+                    if !clients && service.active.is_empty() && service.claims.is_empty() && landing.is_empty() && service.admissions.is_empty() && running == 0 && service.tails.running.is_empty() {
                         if last_activity.elapsed() >= idle_exit.unwrap() { break; }
                     } else {
                         last_activity = std::time::Instant::now();
@@ -3407,8 +4023,11 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 Some(woken) = pool_wakes.recv() => match woken {
                     agent_runtime::provider::pace::Woken::Turn(bot, turn) => {
-                        service.land_claims_of(&[&bot]).await?;
-                        service.pool_wake(bot, turn);
+                        if waits_for_claims(&service, &landing, Some(&[&bot])) {
+                            landing.push_back(Landing::PoolWake(bot, turn));
+                        } else {
+                            service.pool_wake(bot, turn);
+                        }
                     }
                     agent_runtime::provider::pace::Woken::Lapse(at, pace) => ramp_lapses.entry(at).or_default().push(pace),
                 },
@@ -3419,7 +4038,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 // A parked turn goes on: its claim goes to the store, and the
                 // turn starts once it lands.
-                Some((bot, turn)) = resumes.recv(), if service.has_capacity() => {
+                Some((bot, turn)) = resumes.recv(), if claiming && service.has_capacity() => {
                     service.claim(bot, turn, false);
                 }
                 Some(((bot, turn, due), done)) = service.claims.next(), if !service.claims.is_empty() => {
@@ -3445,45 +4064,37 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // Idle bots whose time ran out are deleted, here and not on a
                 // client's request, so a client that stopped leaves none.
                 _ = tokio::time::sleep_until(expiry.unwrap_or_else(tokio::time::Instant::now)), if expiry.is_some() && !service.draining() => {
-                    service.land_claims().await?;
-                    let chore = std::time::Instant::now();
-                    service.expire().await?;
-                    service.chores.count("expire", chore);
+                    if waits_for_claims(&service, &landing, None) {
+                        service.expiry = None;
+                        if !landing.iter().any(|entry| matches!(entry, Landing::Expire)) { landing.push_back(Landing::Expire); }
+                    } else {
+                        service.expire_now().await?;
+                    }
                 }
                 // Attached messages that waited as long as they may go as
                 // steers. A drain leaves them for the next daemon.
                 _ = tokio::time::sleep_until(lapses.unwrap_or_else(tokio::time::Instant::now)), if lapses.is_some() && !service.draining() => {
-                    // A store refusing writes leaves them attached and due,
-                    // looked at again after a backoff, as ready turns are.
-                    service.land_claims().await?;
-                    let chore = std::time::Instant::now();
-                    match service.lapse().await {
-                        Err(error) if error.code == "storage_error" => {
-                            let delay = service.storage_retry();
-                            service.lapses = Some(tokio::time::Instant::now() + delay);
-                        }
-                        lapsed => lapsed?,
+                    if waits_for_claims(&service, &landing, None) {
+                        service.lapses = None;
+                        if !landing.iter().any(|entry| matches!(entry, Landing::Lapse)) { landing.push_back(Landing::Lapse); }
+                    } else {
+                        service.lapse_now().await?;
                     }
-                    service.chores.count("lapse", chore);
                 }
                 // Turns held in line on a cause are tried again.
                 _ = tokio::time::sleep_until(holds.unwrap_or_else(tokio::time::Instant::now)), if holds.is_some() && !service.draining() => {
-                    service.land_claims().await?;
-                    let chore = std::time::Instant::now();
-                    match service.holds_due().await {
-                        Err(error) if error.code == "storage_error" => {
-                            let delay = service.storage_retry();
-                            service.holds = Some(tokio::time::Instant::now() + delay);
-                        }
-                        due => due?,
+                    if waits_for_claims(&service, &landing, None) {
+                        service.holds = None;
+                        if !landing.iter().any(|entry| matches!(entry, Landing::Holds)) { landing.push_back(Landing::Holds); }
+                    } else {
+                        service.holds_now().await?;
                     }
-                    service.chores.count("holds", chore);
                 }
                 // A parked turn's time comes due (a pool reopens, a gate lapses,
                 // a lost wake-up is retried): resume it like any parked turn,
                 // capacity permitting; a stale entry (deleted, or its name
                 // reused) is dropped.
-                _ = tokio::time::sleep(wake_delay), if wake_due && service.has_capacity() => {
+                _ = tokio::time::sleep(wake_delay), if wake_due && claiming && service.has_capacity() => {
                     if let Some((bot, turn, due)) = service.wakes.pop() {
                         service.claim(bot, turn, due);
                     }
@@ -3495,6 +4106,9 @@ pub async fn run(config: Configuration) -> Result<()> {
                     service.check_steps(due, false);
                     let lifted = service.handles.take_lifted();
                     service.check_lifted(lifted);
+                    for serial in service.handles.take_commands_due() {
+                        service.look_at_command_call(serial);
+                    }
                     service.calls_ended();
                     service.steps_polled();
                 }
@@ -3532,6 +4146,14 @@ pub async fn run(config: Configuration) -> Result<()> {
                     }
                     service.chores.count("admission", chore);
                 }
+                // A command that made a call left its call's foreground:
+                // what it still waits on ends, and it is told why.
+                Some((turn, call)) = left_foreground.recv() => {
+                    let ended = service.called.left(turn, &call);
+                    service.end_command_calls(ended, CommandEnd::Left);
+                }
+                // What a look at a command's call's time found.
+                Some((key, left)) = service.called.looked() => service.command_call_looked(key, left),
                 // A client's write landed: answer it, and take its session's
                 // next request.
                 Some((session, write, done)) = service.writing.lane.next(), if !service.writing.lane.is_empty() => {
@@ -3550,34 +4172,57 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // What came in, or a request whose admissions were answered:
                 // those go first, in the order they came.
                 taken = async {
+                    if landed {
+                        return Taken::Landed;
+                    }
                     match again.pop_front() {
                         Some(waited) => Taken::Again(waited),
                         None => Taken::Inbound(inbound.recv().await),
                     }
                 } => {
-                    let (waited, retaken) = match taken {
-                        Taken::Again(waited) => {
-                            // A request that may look at a running turn finds
-                            // it running if its claim is on its way.
+                    let (waited, retaken, set_aside) = match taken {
+                        // The claims it waited for have landed: it goes on
+                        // as it would have when it came.
+                        Taken::Landed => {
                             service.claims_landed().await?;
-                            match waited.request.as_ref().map(|r| r.command.turns_seen()) {
-                                Ok(Some(bots)) => service.land_claims_of(&bots).await?,
-                                _ => service.land_claims().await?,
+                            match landing.pop_front().expect("landed work is set aside") {
+                                Landing::Request(waited, retaken) => (*waited, retaken, true),
+                                // A drain leaves the timers for the next daemon.
+                                Landing::Expire => {
+                                    if !service.draining() { service.expire_now().await?; }
+                                    continue;
+                                }
+                                Landing::Lapse => {
+                                    if !service.draining() { service.lapse_now().await?; }
+                                    continue;
+                                }
+                                Landing::Holds => {
+                                    if !service.draining() { service.holds_now().await?; }
+                                    continue;
+                                }
+                                Landing::PoolWake(bot, turn) => {
+                                    service.pool_wake(bot, turn);
+                                    continue;
+                                }
                             }
-                            (waited, true)
+                        }
+                        Taken::Again(waited) => {
+                            service.claims_landed().await?;
+                            (waited, true, false)
                         }
                         Taken::Inbound(message) => {
                     let Some(message) = message else { break };
                     // What a companion sends is no client's activity.
                     let companion = match &message {
-                        Inbound::Open(_, _, _, peer) => peer.is_some_and(|pid| service.companions.runs_pid(pid)),
+                        Inbound::Open(_, _, _, peer, _) => peer.is_some_and(|pid| service.companions.runs_pid(pid)),
                         Inbound::Request(id, ..) | Inbound::Closed(id) => companion_sessions.contains(id),
                     };
                     if !companion {
                         last_activity = std::time::Instant::now();
                     }
                     match message {
-                        Inbound::Open(id, output, caller, _) => {
+                        Inbound::Open(id, output, caller, _, launch) => {
+                            if let Some(launch) = launch { service.called.open(id, launch); }
                             // With the pause as it holds now: one taken or
                             // lifted since start was told only to sessions then.
                             let mut ready = ready.clone();
@@ -3602,6 +4247,8 @@ pub async fn run(config: Configuration) -> Result<()> {
                             service.handles.close_session(id);
                             service.abandon_steps(id);
                             service.steps_session_closed(id);
+                            let gone = service.called.close(id);
+                            service.end_command_calls(gone, CommandEnd::Gone);
                             if id == 0 && stdio_owner { break; }
                             continue;
                         }
@@ -3609,13 +4256,8 @@ pub async fn run(config: Configuration) -> Result<()> {
                         // up, or a write's once it lands.
                         Inbound::Request(id, request, credit, read) => {
                             let Some(output) = sessions.get(&id).cloned() else { continue };
-                            // A request that may look at a running turn finds
-                            // it running if its claim is on its way.
+                            // Claims already landed start their turns first.
                             service.claims_landed().await?;
-                            match request.as_ref().map(|r| r.command.turns_seen()) {
-                                Ok(Some(bots)) => service.land_claims_of(&bots).await?,
-                                _ => service.land_claims().await?,
-                            }
                             // A bad id is refused like a malformed line, after the
                             // admissions queued before it.
                             let request = request.and_then(|request| match &request.id {
@@ -3635,11 +4277,21 @@ pub async fn run(config: Configuration) -> Result<()> {
                             };
                             let bound = request.as_ref().map_or(Bound::default(), |r| service.admission_sends(&r.command, &r.id, id));
                             let ordered = !request.as_ref().is_ok_and(|r| own_admissions_only(&r.command));
-                            (Settling { session: id, output, request, refused, bound, credit, read, ordered }, false)
+                            (Settling { session: id, output, request, refused, bound, credit, read, ordered }, false, false)
                         }
                     }
                         }
                     };
+                    // A request that may look at a running turn finds it
+                    // running: one a claim on its way would start, or that
+                    // looks at the turns of work already set aside, is set
+                    // aside too, its session parked, and the loop goes on
+                    // with the rest.
+                    if !set_aside && waits_for_claims(&service, &landing, turns_seen(&waited.request).as_deref()) {
+                        inbound.park(waited.session);
+                        landing.push_back(Landing::Request(Box::new(waited), retaken));
+                        continue;
+                    }
                     // Everything but an admission with room waits for the
                     // admissions already queued, keeping request order: its
                     // session is parked meanwhile, as a read's is, and the
@@ -3654,12 +4306,17 @@ pub async fn run(config: Configuration) -> Result<()> {
                             // Those taken again after it wait behind it.
                             while let Some(behind) = again.pop_back() { settling.push_front(behind); }
                             settling.push_front(waited);
+                        } else if service.admissions.is_empty() {
+                            // Only an answered admission takes up what
+                            // settles again: with none queued, one that
+                            // keeps its place goes behind those taken again.
+                            again.push_back(waited);
                         } else {
                             settling.push_back(waited);
                         }
                         continue;
                     }
-                    if retaken { inbound.unpark(waited.session); }
+                    if retaken || set_aside { inbound.unpark(waited.session); }
                     let Settling { session: id, output, request, refused, bound, credit, read, .. } = waited;
                     // Even with none queued, an admission waits for the events
                     // of those answered before it when they and it would not
@@ -3785,6 +4442,9 @@ pub async fn run(config: Configuration) -> Result<()> {
     // their turns are stopped below like any other.
     let landed = service.land_claims().await;
     let served = served.and(landed);
+    // Work still set aside goes unanswered, as the daemon stops: its
+    // outputs go with it, or joining stdout below would wait on them.
+    drop(landing);
     answer_queued(&mut service, &mut sessions, stdio_owner).await;
     // Stopping, however it was asked: a write landing now starts nothing.
     (service.draining).store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3838,6 +4498,10 @@ pub async fn run(config: Configuration) -> Result<()> {
     // Daemon steps still running end now that stopping is said, but for a
     // change to files already begun, which finishes; each end is recorded.
     service.steps_stopping().await;
+    // Each background command the stop ended has its end, with what it
+    // wrote, recorded before the store closes: a row left running would
+    // read as lost at the next start.
+    service.registry.recorded(BACKGROUND_RECORDED).await;
     // Every completion is committed. Allow publication to drain before
     // releasing waiters. Background result tasks may still own Store clones,
     // keeping the stream open even after the service is dropped.
@@ -4018,7 +4682,13 @@ fn own_requests(
                 .map_err(|error| Error::with("invalid_request", error.to_string()));
             let gone = || Error::new("daemon_draining");
             sender
-                .send(session::Inbound::Open(session, output, Some(bot), None))
+                .send(session::Inbound::Open(
+                    session,
+                    output,
+                    Some(bot),
+                    None,
+                    None,
+                ))
                 .await
                 .map_err(|_| gone())?;
             // Closed however the call ends, a turn cancelled while it waits
@@ -4104,6 +4774,8 @@ impl Service {
         };
         match command {
             Command::Configure { .. } => return refuse("configure a bot"),
+            // A set reaches every bot that follows it, whoever made it.
+            Command::DeclareSet { .. } => return refuse("declare a tool set"),
             Command::Answer { .. } => return refuse("answer an approval"),
             Command::ServeApprovals { .. } | Command::RenewApprovals { .. } => {
                 return refuse("serve approvals");
@@ -4114,6 +4786,7 @@ impl Service {
             Command::ApproveStep { .. } => return refuse("put a declared call's step to a gate"),
             Command::RunStep { .. } => return refuse("run a declared call's step"),
             Command::StepResult { .. } => return refuse("record a declared call's step"),
+            Command::CallOutput { .. } => return refuse("write a declared call's output"),
             // The trail is the person's record of what bots did.
             Command::AuditTrim { .. } => return refuse("trim the audit trail"),
             Command::Shutdown { .. } => return refuse("stop the daemon"),
@@ -4207,6 +4880,8 @@ impl Service {
                 created_by,
                 created_by_id,
                 declare,
+                sets,
+                select,
                 starts_line,
                 ..
             } => {
@@ -4215,6 +4890,12 @@ impl Service {
                 // sandbox, or a confined bot could make a line without end.
                 if *starts_line {
                     return refuse("start a line");
+                }
+                // It follows its creator's sets as they are: naming,
+                // dropping or ordering them could bring back a tool a later
+                // set replaced, or name a set before it exists.
+                if sets.is_some() {
+                    return refuse("name the tool sets of a bot it makes");
                 }
                 self.find_declared(declare).await?;
                 if (declare.iter())
@@ -4226,8 +4907,9 @@ impl Service {
                 // Without its own list, a bot takes the tools its creator
                 // passes on, a generation fewer: none a client answers that
                 // the caller may not call.
+                let mut passed: Vec<_> = Vec::new();
                 if declare.is_none() {
-                    let passed: Vec<_> = (me.declared.iter())
+                    passed = (me.own().iter())
                         .filter(|own| own.inherit.passes())
                         .map(|own| agent_runtime::tools::Declared {
                             inherit: own.inherit.passed(),
@@ -4235,9 +4917,55 @@ impl Service {
                         })
                         .collect();
                     if passed.iter().any(|tool| !passes(tool)) {
-                        *declare = Some(Declare::Held(ToolList::new(
-                            passed.into_iter().filter(|tool| passes(tool)).collect(),
-                        )?));
+                        passed.retain(|tool| passes(tool));
+                        *declare = Some(Declare::Held(ToolList::new(passed.clone())?));
+                    }
+                }
+                // What it will have of its creator's sets and its own list
+                // must be what the caller may pass on: a selection given
+                // only narrows. Taken as the creator's, it keeps none the
+                // caller may not call, as an exact list.
+                if !me.choice().sets.is_empty() || select.is_some() {
+                    // Its own list as it will have it: its creator's passed
+                    // on, a generation fewer, without its own.
+                    let own = match declare.as_ref().map(Declare::tools) {
+                        Some(tools) => tools.to_vec(),
+                        None => passed,
+                    };
+                    let held = self.store.sets();
+                    let mut choice = Choice {
+                        sets: (me.choice().sets.iter())
+                            .filter(|name| held.get(name).is_none_or(|set| set.inherit))
+                            .cloned()
+                            .collect(),
+                        select: me.choice().select.clone(),
+                    };
+                    if let Some(given) = select {
+                        choice.select = given.clone();
+                    }
+                    // A choice not resolved before copies and hashes every
+                    // tool it takes, up to a set's bytes for each set: done
+                    // off the runtime thread, as the store does.
+                    let store = self.store.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        store.resolve(&choice, &ToolList::new(own)?)
+                    })
+                    .await
+                    .map_err(|_| Error::new("storage_error"))??;
+                    if resolved.iter().any(|tool| !passes(tool)) {
+                        // An exact list, which names each tool it keeps, is
+                        // refused; a selection that only removes keeps, as
+                        // a bot made without one does, those the caller
+                        // may pass on.
+                        if matches!(select, Some(Some(Select::Only(_)))) {
+                            return refuse("select a tool a client answers that it can't pass on");
+                        }
+                        *select = Some(Some(Select::Only(
+                            (resolved.iter())
+                                .filter(|tool| passes(tool))
+                                .map(|tool| tool.name.clone())
+                                .collect(),
+                        )));
                     }
                 }
                 folders.extend(workspace.clone());
@@ -4410,7 +5138,11 @@ impl Service {
             } => self.hub.deliveries(bot, session),
             _ => 0,
         };
-        admission_bound(command, id, deliveries)
+        let held = match command {
+            Command::Create { .. } => self.store.sets().bytes(),
+            _ => 0,
+        };
+        admission_bound(command, id, deliveries, held)
     }
 
     /// Whether a request must wait for queued admissions to be answered
@@ -4724,8 +5456,11 @@ impl Service {
             return Ok(None);
         };
         let rebuild = reload.finished(&built);
+        let mut rebound = false;
         let applied = match built {
             Ok(Some(built)) => {
+                rebound = built.rebound();
+                self.fallbacks = built.fallbacks;
                 self.providers = Arc::new(built.providers);
                 Some(built.bindings)
             }
@@ -4734,7 +5469,9 @@ impl Service {
         if rebuild && let Some(reload) = self.reload.as_mut() {
             reload.start(self.providers.clone(), self.store.clone(), again.clone());
         }
-        if applied.is_some() {
+        // Only the fallbacks changed: no provider to try held turns on
+        // again or to list models of.
+        if rebound {
             self.retry_held(None).await?;
             if let Some(path) = models {
                 let refreshing = tokio::spawn(refresh_models(self.providers.clone(), path));
@@ -4872,9 +5609,10 @@ impl Service {
             let (store, providers) = (self.store.clone(), self.providers.clone());
             let daemon = self.registry.daemon().clone();
             self.retention.spawn(async move {
-                // A refusal (new work, a command still running) or a
+                // A refusal (new work, a command still running, a turn
+                // that ended since and started its time again) or a
                 // deletion that raced it leaves the bot to a later look.
-                let _ = delete_pieces(store, providers, daemon, bot, bot_id, true).await;
+                let _ = delete_pieces(store, providers, daemon, bot, bot_id, Some(now)).await;
             });
         }
         self.plan_expiry(overdue).await
@@ -4884,6 +5622,126 @@ impl Service {
     /// commit together and the loop goes on meanwhile: `gone` for the steps
     /// whose client's session closed, which are dropped. A step already
     /// being checked is checked again once that check is back.
+    /// A command's call landed: its command waits on it now. One whose
+    /// command left the foreground while it landed is ended at once.
+    fn command_waits(
+        &mut self,
+        session: u64,
+        output: Output,
+        id: Value,
+        launch: Arc<agent_runtime::sandbox::Launch>,
+        call_id: String,
+        expires_ms: Option<u64>,
+    ) {
+        let key = (launch.turn, call_id);
+        let waiter = called::Waiter {
+            session,
+            output,
+            id,
+            launch: launch.clone(),
+            sending: Default::default(),
+            serial: 0,
+        };
+        let serial = self.called.wait(key.clone(), waiter);
+        if !launch.called() {
+            let waiter = self.called.take(&key).into_iter();
+            self.end_command_calls(waiter.map(|w| (key.clone(), w)).collect(), CommandEnd::Left);
+            return;
+        }
+        // Its time runs out as the model's call's does, on the run loop's
+        // one schedule: once it does, unanswered, it ends.
+        self.handles.command_lapses(serial, expires_ms);
+    }
+    /// A command's call answered: the command waiting on it is given the
+    /// result, after every line its client sent before.
+    fn call_answered_to_command(&mut self, turn: i64, call_id: String, result: Result<Value>) {
+        if let Some(waiter) = self.called.take(&(turn, call_id)) {
+            self.handles.command_lapses(waiter.serial, None);
+            tokio::spawn(async move {
+                let _ = waiter.output.respond(waiter.id, result).await;
+            });
+        }
+    }
+    /// End the calls commands wait on that their commands no longer wait
+    /// for: it left the foreground (`told`, and the command is told why),
+    /// or its session closed.
+    /// Look, in the store, at how long the call a command waits on may
+    /// still wait: its time came on the schedule, or a step of it was
+    /// decided, which may have started its clock again. The run loop hears
+    /// what it found.
+    fn look_at_command_call(&mut self, serial: u64) {
+        let Some(key) = self.called.key(serial) else {
+            return;
+        };
+        let (store, looks) = (self.store.clone(), self.called.looks());
+        tokio::spawn(async move {
+            let (turn, id) = key.clone();
+            let left = store
+                .op("call_due", move |db| {
+                    db.command_call_due(turn, &id, now_ms())
+                })
+                .await;
+            // An error looks no further: the call ends with its command.
+            let _ = looks.send((key, left.unwrap_or(None)));
+        });
+    }
+    /// What a look at a command's call's time found: it ran out, it is
+    /// put back on the schedule, or a step of it stops its clock until
+    /// that step is decided.
+    fn command_call_looked(&mut self, key: called::Key, left: called::Left) {
+        let Some(serial) = self.called.serial(&key) else {
+            return;
+        };
+        match left {
+            // Answered meanwhile: its answer is on its way.
+            None => {}
+            Some(Some(0)) => {
+                let ended = self.called.take(&key).map(|waiter| (key, waiter));
+                self.end_command_calls(ended.into_iter().collect(), CommandEnd::Lapsed);
+            }
+            Some(left) => {
+                let at = left.map(|left| now_ms().saturating_add(left));
+                self.handles.command_lapses(serial, at);
+            }
+        }
+    }
+    /// A step of `turn`'s call `step` names was decided: a command waiting
+    /// on that call has its time looked at, as it may run again.
+    fn command_call_stepped(&mut self, turn: i64, step: &str) {
+        let serial = (step.rsplit_once('/'))
+            .and_then(|(call, _)| self.called.serial(&(turn, call.to_owned())));
+        if let Some(serial) = serial {
+            self.look_at_command_call(serial);
+        }
+    }
+    fn end_command_calls(&mut self, ended: Vec<(called::Key, called::Waiter)>, why: CommandEnd) {
+        let (code, reason) = match why {
+            CommandEnd::Left => ("command_left_foreground", "its command left the foreground"),
+            CommandEnd::Gone => ("caller_gone", "its command's session closed"),
+            CommandEnd::Lapsed => ("tool_unserved", "its client did not answer it in time"),
+        };
+        let told = why != CommandEnd::Gone;
+        for ((turn, call_id), waiter) in ended {
+            self.handles.command_lapses(waiter.serial, None);
+            // A session gone writes nothing more: a line on its way to it
+            // fails now, so its call's client is not held back.
+            if !told {
+                waiter.output.close();
+            }
+            let store = self.store.clone();
+            tokio::spawn(async move {
+                let ended = store
+                    .op("call_end", move |db| {
+                        db.command_call_end(turn, &call_id, code, reason, now_ms())
+                    })
+                    .await;
+                if told {
+                    let result = ended.and_then(|_| fail_with(code, reason));
+                    let _ = waiter.output.respond(waiter.id, result).await;
+                }
+            });
+        }
+    }
     fn check_steps(&mut self, approvals: Vec<i64>, gone: bool) {
         let mut asked = Vec::new();
         for approval in approvals {
@@ -4982,6 +5840,7 @@ impl Service {
             };
             self.handles.step_lapses(approval, None);
             let stepping = self.stepping.remove(&approval).expect("a waiting step");
+            self.command_call_stepped(stepping.turn, &stepping.id);
             if let Some(key) = stepping.daemon {
                 self.step_gated(key, result);
                 continue;
@@ -5001,14 +5860,11 @@ impl Service {
     /// Check the calls a message lifted, by their commands: see
     /// [`turn::Lifts::check`].
     /// A client's output for a call it answers, as the model reads it:
-    /// its pictures checked, its words redacted and, past the preview, cut
-    /// to a head and tail.
+    /// its pictures checked, its words as the client sent them.
     async fn answer_output(&self, output: ToolOutput) -> Result<Outcome> {
         use agent_runtime::codec::Part;
         Ok(match output {
-            ToolOutput::Text(output) => {
-                Outcome::text(self.registry.answered(vec![output]).await?.remove(0))
-            }
+            ToolOutput::Text(output) => Outcome::text(output),
             ToolOutput::Parts(parts) => {
                 let mut parts = images_checked(
                     parts,
@@ -5026,19 +5882,6 @@ impl Service {
                     }
                     _ => String::new(),
                 };
-                let texts = std::iter::once(output)
-                    .chain(parts.iter_mut().filter_map(|part| match part {
-                        Part::Text { text } => Some(std::mem::take(text)),
-                        Part::Image(_) => None,
-                    }))
-                    .collect();
-                let mut shown = self.registry.answered(texts).await?.into_iter();
-                let output = shown.next().unwrap_or_default();
-                for part in &mut parts {
-                    if let Part::Text { text } = part {
-                        *text = shown.next().unwrap_or_default();
-                    }
-                }
                 Outcome {
                     parts,
                     ..Outcome::text(output)
@@ -5157,24 +6000,18 @@ impl Service {
         Ok(())
     }
 
-    /// Wait for the claims on their way to land when one is for a bot in
-    /// `bots`, and start their turns.
-    async fn land_claims_of(&mut self, bots: &[&str]) -> Result<()> {
-        if self
-            .claims
-            .pending()
-            .any(|(bot, _, _)| bots.contains(&bot.as_str()))
-        {
-            self.land_claims().await?;
+    /// Whether a claim is on its way for a bot in `bots`, or for any bot
+    /// (`None`): work that may look at those bots' running turns is set
+    /// aside until it lands (`Landing`).
+    fn claim_pending(&self, bots: Option<&[&str]>) -> bool {
+        match bots {
+            None => !self.claims.is_empty(),
+            Some(bots) => (self.claims.pending()).any(|(bot, _, _)| bots.contains(&bot.as_str())),
         }
-        Ok(())
     }
 
-    /// Start every turn claimed so far, once its claim lands: what may
-    /// look at any running turn (a request that ends or holds turns or
-    /// names no one bot, the loop's timers) sees each claimed turn
-    /// running, as when each claim was awaited in turn. Its own store work
-    /// would queue behind the claims anyway.
+    /// Start every turn claimed so far, once its claim lands: as the
+    /// daemon stops, so those turns are stopped like any other.
     async fn land_claims(&mut self) -> Result<()> {
         if self.claims.is_empty() {
             return Ok(());
@@ -5192,6 +6029,45 @@ impl Service {
     async fn resume(&mut self, bot: String, turn: i64, due: bool) -> Result<()> {
         self.claim(bot, turn, due);
         self.land_claims().await
+    }
+
+    /// Delete idle bots whose time ran out (`expire`), timed as a chore.
+    async fn expire_now(&mut self) -> Result<()> {
+        let chore = std::time::Instant::now();
+        self.expire().await?;
+        self.chores.count("expire", chore);
+        Ok(())
+    }
+
+    /// Send the attached messages whose wait ran out (`lapse`). A store
+    /// refusing writes leaves them attached and due, looked at again after
+    /// a backoff, as ready turns are.
+    async fn lapse_now(&mut self) -> Result<()> {
+        let chore = std::time::Instant::now();
+        match self.lapse().await {
+            Err(error) if error.code == "storage_error" => {
+                let delay = self.storage_retry();
+                self.lapses = Some(tokio::time::Instant::now() + delay);
+            }
+            lapsed => lapsed?,
+        }
+        self.chores.count("lapse", chore);
+        Ok(())
+    }
+
+    /// Try the turns held in line again (`holds_due`), or after a backoff
+    /// while the store refuses writes.
+    async fn holds_now(&mut self) -> Result<()> {
+        let chore = std::time::Instant::now();
+        match self.holds_due().await {
+            Err(error) if error.code == "storage_error" => {
+                let delay = self.storage_retry();
+                self.holds = Some(tokio::time::Instant::now() + delay);
+            }
+            due => due?,
+        }
+        self.chores.count("holds", chore);
+        Ok(())
     }
 
     /// The wait after the store refused to start a turn: doubling from
@@ -5370,6 +6246,7 @@ impl Service {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
         };
         let task = Arc::new(task);
         let tails = self.tails.sender.clone();
@@ -5491,20 +6368,20 @@ impl Service {
     }
 
     /// The list a `declare` names, found and checked once: tools are
-    /// checked and named by their digest, and a digest is the list in use
-    /// or the store's (`tool_list_unknown` for one no bot holds now).
+    /// checked and named by their digest, and a digest is a list the store
+    /// holds, a bot's own or a set's (`tool_list_unknown` for one no bot
+    /// or set holds now), the same whether or not it is in use.
     async fn find_declared(&self, declare: &mut Option<Declare>) -> Result<()> {
         let list = match declare.take() {
             None => return Ok(()),
-            Some(Declare::Digest(digest)) => match ToolList::in_use(&digest) {
-                Some(list) => list,
-                None if !is_digest(&digest) => return fail_with("tool_list_unknown", digest),
-                None => {
-                    (self.store)
-                        .read("tool_list", move |db| db.tool_list(&digest))
-                        .await?
-                }
-            },
+            Some(Declare::Digest(digest)) if !is_digest(&digest) => {
+                return fail_with("tool_list_unknown", digest);
+            }
+            Some(Declare::Digest(digest)) => {
+                (self.store)
+                    .read("tool_list", move |db| db.stored_list(&digest))
+                    .await?
+            }
             Some(other) => other.into_list()?,
         };
         *declare = Some(Declare::Held(list));
@@ -5605,27 +6482,44 @@ impl Service {
             model,
             effort,
             approve,
+            approve_sets,
             approver,
             approve_expire_ms,
             declare,
+            sets,
+            select,
             settings,
             fallback,
             compaction_instructions,
             compaction_model,
             profile,
         } = change;
+        // Names, checked as names: a set or tool not held yet is kept, and
+        // gives the bot nothing until it is.
+        Choice {
+            sets: sets.clone().flatten().unwrap_or_default(),
+            select: select.clone().flatten(),
+        }
+        .validate()?;
         if effort.is_some() && model.is_none() {
             return fail_with("invalid_effort", "effort goes with model");
         }
-        let gate = match (&approve, &approver, approve_expire_ms) {
-            (None, None, None) => None,
-            (Some(tools), None, None) if tools.is_empty() => Some(None),
-            _ => Some(gate(
+        let gate = if approve.is_none()
+            && approve_sets.is_none()
+            && approver.is_none()
+            && approve_expire_ms.is_none()
+        {
+            None
+        } else if ungated(&approve, &approve_sets, &approver, approve_expire_ms) {
+            Some(None)
+        } else {
+            Some(gate(
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 self.registry.tool_count() + MAX_DECLARED,
-            )?),
+            )?)
         };
         if let Some(Some(profile)) = &profile {
             name("profile", profile)?;
@@ -5785,9 +6679,21 @@ impl Service {
                     let trial = running.is_some();
                     let write = move |db: &mut agent_runtime::store::Database| {
                         let mut changed: Vec<String> = Vec::new();
-                        // First: the changes that may be refused here.
+                        // What it follows first, so a gate given with it is
+                        // checked against the tools it will have.
+                        if (sets.is_some() || select.is_some())
+                            && db.set_choice(
+                                &bot_name,
+                                Some(id),
+                                sets.as_ref().map(Option::as_deref),
+                                select.as_ref().map(Option::as_ref),
+                            )?
+                        {
+                            changed.push("choice".into());
+                        }
+                        // Then the changes that may be refused here.
                         if let Some(gate) = gate
-                            && db.set_gate(&bot_name, Some(id), gate, declare.as_deref())?
+                            && db.set_gate(&bot_name, Some(id), gate, declare.as_ref())?
                         {
                             changed.push("gates".into());
                         }
@@ -6003,7 +6909,7 @@ impl Service {
     ) {
         self.switching.bots.insert(bot.clone());
         let (store, done) = (self.store.clone(), self.switching.done.clone());
-        self.retention.spawn(async move {
+        self.retention.spawn(carry(async move {
             let mut translation = translation;
             let translation = loop {
                 match store
@@ -6025,7 +6931,7 @@ impl Service {
                 asker,
                 translation,
             });
-        });
+        }));
     }
 
     /// A switch's history is all written, or its translation failed: the
@@ -6167,12 +7073,12 @@ impl Service {
 
     /// Answer `read` from the observation lane, beside the run loop; the
     /// session's next request waits for it.
-    fn observe(
+    fn observe<T: Into<output::Reply>>(
         &mut self,
         session: u64,
         output: &Output,
         id: Value,
-        read: impl Future<Output = Result<Value>> + Send + 'static,
+        read: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<Value> {
         let output = output.clone();
         self.lane.observe(
@@ -6181,7 +7087,7 @@ impl Service {
                 output,
                 id,
             },
-            read,
+            carry(read),
         );
         Err(Error::new("deferred"))
     }
@@ -6290,6 +7196,7 @@ impl Service {
             self.writing.announcing += 1;
         }
         let output = output.clone();
+        let write = carry(write);
         (self.writing.lane).write(session, Write { output, id, then }, write);
         Err(Error::new("deferred"))
     }
@@ -6313,6 +7220,9 @@ impl Service {
                         self.handles.wake(bot, turn);
                     }
                     self.check_lifted(answered.lifted.into_iter().collect());
+                    if let Some((call_id, result)) = answered.called {
+                        self.call_answered_to_command(turn, call_id, Ok(result));
+                    }
                     answered.reply
                 }))
             }
@@ -6366,6 +7276,7 @@ impl Service {
                 }
                 reply
             }
+            (Then::Called(..), Some(Written::Value(result))) => Some(result),
             (then, _) => {
                 if matches!(then, Then::Stepped(..)) {
                     self.writing.announcing -= 1;
@@ -6403,7 +7314,29 @@ impl Service {
         self.dispatch_request(request, session, output, bound).await
     }
 
+    /// Answer `request`, its store jobs carrying the bot it names and its
+    /// session's program, for their entries in `stats` if they are slow.
     async fn dispatch_request(
+        &mut self,
+        request: Request,
+        session: u64,
+        output: &Output,
+        bound: Bound,
+    ) -> Result<Value> {
+        let who = self.asked(&request.command, output);
+        let answer = self.answer_request(request, session, output, bound);
+        agent_runtime::store::asked_by(who, answer).await
+    }
+    /// Who asks for `command`'s store jobs: the bot it names and the
+    /// program of the session it came from.
+    fn asked(&self, command: &Command, output: &Output) -> agent_runtime::store::Who {
+        agent_runtime::store::Who {
+            bot: command.bot().map(Into::into),
+            program: Some(self.commands.shared_name(output.program())),
+        }
+    }
+
+    async fn answer_request(
         &mut self,
         request: Request,
         session: u64,
@@ -6432,14 +7365,22 @@ impl Service {
                 compaction_model,
                 fallback,
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 mut settings,
                 declare,
+                sets,
+                select,
                 request_id,
                 starts_line,
                 profile,
             } => {
+                Choice {
+                    sets: sets.clone().unwrap_or_default(),
+                    select: select.clone().flatten(),
+                }
+                .validate()?;
                 if budget_tokens == Some(0) {
                     return fail_with("invalid_budget", "budget_tokens must be at least 1");
                 }
@@ -6450,13 +7391,12 @@ impl Service {
                 // `approve: []` alone asks for no gate: a root bot has none,
                 // and a bot made by another, which keeps its creator's, is
                 // refused rather than given them unasked.
-                let ungated = approver.is_none()
-                    && approve_expire_ms.is_none()
-                    && approve.as_ref().is_some_and(Vec::is_empty);
+                let ungated = ungated(&approve, &approve_sets, &approver, approve_expire_ms);
                 let gate = match ungated {
                     true => None,
                     false => gate(
                         approve,
+                        approve_sets,
                         approver,
                         approve_expire_ms,
                         self.registry.tool_count() + MAX_DECLARED,
@@ -6569,6 +7509,8 @@ impl Service {
                                 gate: gate.as_ref(),
                                 settings: *settings,
                                 declared: declare.as_ref(),
+                                sets: sets.as_deref(),
+                                select: select.as_ref().map(Option::as_ref),
                                 request_id: request_id.as_deref(),
                                 starts_line,
                                 profile: profile.as_deref(),
@@ -6687,7 +7629,7 @@ impl Service {
                     )
                 };
                 if bot.is_some() == names.is_some()
-                    || (bot_id.is_some() && pattern)
+                    || (bot_id.is_some() && !one)
                     || (!pattern
                         && (no_turn_since_ms.is_some() || after.is_some() || limit.is_some()))
                 {
@@ -6807,10 +7749,10 @@ impl Service {
                 let (store, output) = (store.clone(), output.clone());
                 let providers = self.providers.clone();
                 let daemon = self.registry.daemon().clone();
-                self.retention.spawn(async move {
-                    let result = delete_pieces(store, providers, daemon, bot, bot_id, false).await;
+                self.retention.spawn(carry(async move {
+                    let result = delete_pieces(store, providers, daemon, bot, bot_id, None).await;
                     retention_reply(session, &output, id, result).await;
-                });
+                }));
                 Err(Error::new("deferred"))
             }
             Command::Prune { bot, keep_turns } => {
@@ -6821,7 +7763,7 @@ impl Service {
                     .op("identity", move |db| db.identity(&name, None))
                     .await?;
                 let (store, output) = (store.clone(), output.clone());
-                self.retention.spawn(async move {
+                self.retention.spawn(carry(async move {
                     let result = async {
                         let mut after = 0;
                         let mut events = 0;
@@ -6850,7 +7792,7 @@ impl Service {
                     }
                     .await;
                     retention_reply(session, &output, id, result).await;
-                });
+                }));
                 Err(Error::new("deferred"))
             }
             Command::Configure {
@@ -6860,9 +7802,12 @@ impl Service {
                 model,
                 effort,
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 declare,
+                sets,
+                select,
                 settings,
                 fallback,
                 compaction_instructions,
@@ -6874,9 +7819,12 @@ impl Service {
                     model,
                     effort,
                     approve,
+                    approve_sets,
                     approver,
                     approve_expire_ms,
                     declare,
+                    sets,
+                    select,
                     settings,
                     fallback,
                     compaction_instructions,
@@ -6981,9 +7929,32 @@ impl Service {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
                     (reader.read("inspect", move |db| {
-                        Ok(serde_json::to_value(db.inspect_held(&bot, bot_id)?)?)
+                        let held = db.inspect_held(&bot, bot_id)?;
+                        let mut record = serde_json::to_value(&held)?;
+                        record["passes"] = json!(held.choice.passed_names(&held.sets, &held.own));
+                        Ok(record)
                     }))
                     .await
+                })
+            }
+            Command::DeclareSet {
+                set,
+                tools,
+                inherit,
+            } => {
+                let mut declare = Some(tools);
+                self.find_declared(&mut declare).await?;
+                let list = (declare.map(Declare::into_list).transpose()?).unwrap_or_default();
+                store
+                    .op("declare_set", move |db| {
+                        db.declare_set(&set, &list, inherit)
+                    })
+                    .await
+            }
+            Command::Sets => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader.read("sets", move |db| Ok(db.tool_sets())).await
                 })
             }
             Command::Tools => {
@@ -7239,7 +8210,7 @@ impl Service {
                 Ok(json!({}))
             }
             Command::Stats => {
-                let (waiting, running, queued, paced, pending_bytes, approvals) = store
+                let (waiting, running, queued, paced, pending_bytes, approvals, held) = store
                     .op("counts", |db| {
                         let (waiting, running, queued, paced) = db.counts()?;
                         Ok((
@@ -7249,10 +8220,14 @@ impl Service {
                             paced,
                             db.pending()?.1,
                             db.approval_requests(),
+                            db.held_steps(),
                         ))
                     })
                     .await?;
                 let (waiters, retained) = self.handles.stats();
+                let mut steps = self.steps.counts();
+                // Ended steps of calls still running, held till they end.
+                steps["held"] = json!({"steps": held.0, "bytes": held.1});
                 // A folder read, the process's own record and a statvfs on
                 // each temporary folder, off the run loop.
                 let ((open_files, file_limit), process, temp) = tokio::task::spawn_blocking(|| {
@@ -7306,7 +8281,7 @@ impl Service {
                     // Daemon steps asked and not answered, those in line,
                     // the commands they run, the bytes they and their
                     // unsent replies hold, and counts since start.
-                    "steps": self.steps.counts(),
+                    "steps": steps,
                     // What the daemon holds open against its limit, so a
                     // leak (growing while idle) is told from a busy peak.
                     "files": {"open": open_files, "limit": file_limit},
@@ -7429,7 +8404,12 @@ impl Service {
                 call_id,
                 output: given,
                 error,
+                relates_to,
             } => {
+                if relates_to.is_some() && error.is_some() {
+                    return fail_with("invalid_relation", "a call refused relates nothing");
+                }
+                let relates_to = relates_to.map(Relation::checked).transpose()?;
                 let outcome = match (given, error) {
                     (Some(given), None) => self.answer_output(given).await?,
                     (None, Some(ToolError { code, detail })) => {
@@ -7444,18 +8424,14 @@ impl Service {
                                 "an error's code is 1 to 64 lowercase letters, digits or _",
                             );
                         }
-                        let detail = match detail {
-                            Some(detail) => {
-                                Some(self.registry.answered(vec![detail]).await?.remove(0))
-                            }
-                            None => None,
-                        };
                         Outcome {
                             output: json!({"error":code,"detail":detail}).to_string(),
                             artifacts: Vec::new(),
                             files: Default::default(),
                             parts: Vec::new(),
                             failed: true,
+                            dropped: Vec::new(),
+                            ends_turn: false,
                         }
                     }
                     _ => {
@@ -7475,7 +8451,15 @@ impl Service {
                     Written::Answered(
                         store
                             .op("tool_result", move |db| {
-                                db.answer_call(&name, turn, &call_id, outcome, now_ms())
+                                let placed = relates_to
+                                    .map(|to| db.place_on_call(&name, turn, &call_id, None, to))
+                                    .transpose()?;
+                                let answered =
+                                    db.answer_call(&name, turn, &call_id, outcome, now_ms())?;
+                                if let Some(placed) = placed {
+                                    db.relate_placed(placed)?;
+                                }
+                                Ok(answered)
                             })
                             .await,
                     )
@@ -7682,19 +8666,137 @@ impl Service {
                 };
                 self.run_step(session, output, id, ask, prepared)
             }
+            Command::Call { tool, arguments } => {
+                let Some(launch) = self.called.launch(session).filter(|l| l.in_foreground()) else {
+                    return fail_with(
+                        "no_call",
+                        "only a command its bot's sandbox runs in the foreground of a call may call a declared tool",
+                    );
+                };
+                if let Some(held) = self.held() {
+                    return fail_with(held, "no call starts while the daemon is held");
+                }
+                name("tool", &tool)?;
+                if !arguments.is_object() {
+                    return fail_with("invalid_arguments", "arguments must be an object");
+                }
+                let arguments = serde_json::to_string(&arguments)?;
+                if arguments.len() > ANSWERED_ARGUMENTS {
+                    return fail_with(
+                        "call_arguments_limit",
+                        format!("arguments may be up to {ANSWERED_ARGUMENTS} bytes"),
+                    );
+                }
+                let call_id = self.called.next_id(&launch);
+                let (bot, turn, parent) = (launch.bot, launch.turn, launch.call.clone());
+                let (store, made) = (store.clone(), call_id.clone());
+                self.write(
+                    session,
+                    output,
+                    id,
+                    Then::Called(launch, call_id),
+                    async move {
+                        Written::Value(
+                            store
+                                .op("call", move |db| {
+                                    db.command_call(
+                                        bot,
+                                        turn,
+                                        &parent,
+                                        &made,
+                                        &tool,
+                                        &arguments,
+                                        now_ms(),
+                                    )
+                                })
+                                .await,
+                        )
+                    },
+                )
+            }
+            Command::CallOutput {
+                bot,
+                turn,
+                call_id,
+                text,
+            } => {
+                let _ = bot;
+                let (command, sending) = match self.called.output_of(&(turn, call_id.clone())) {
+                    Some(Ok(on_its_way)) => on_its_way,
+                    Some(Err(())) => {
+                        return fail_with(
+                            "call_output_pending",
+                            "this call's line before it is still on its way to its command; \
+                             send the next once it is answered",
+                        );
+                    }
+                    None => return fail_with("no_pending_call", "no command waits on this call"),
+                };
+                let host = output.clone();
+                // Answered once the command's session took the line: a
+                // command that reads slowly holds its call's client back,
+                // by no more than its session's output room and the one
+                // line on its way.
+                tokio::spawn(async move {
+                    let line = json!({"event":"call_output","call_id":call_id,"text":text});
+                    let result = command.send(line).await.map(|()| json!({}));
+                    drop(sending);
+                    let _ = host.respond(id, result).await;
+                });
+                Err(Error::new("deferred"))
+            }
             Command::StepResult {
                 bot,
                 turn,
                 call_id,
                 step,
                 failed,
+                output: said,
+                relates_to,
             } => {
+                if relates_to.is_some() && failed {
+                    return fail_with("invalid_relation", "a failed step relates nothing");
+                }
+                let relates_to = relates_to.map(Relation::checked).transpose()?;
+                if said
+                    .as_ref()
+                    .is_some_and(|said| said.len() > ANSWERED_ARGUMENTS)
+                {
+                    return fail_with(
+                        "step_output_limit",
+                        format!("output may be up to {ANSWERED_ARGUMENTS} bytes"),
+                    );
+                }
                 let store = store.clone();
                 self.write(session, output, id, Then::Reply, async move {
                     Written::Value(
                         store
                             .op("step_result", move |db| {
-                                db.step_result(&bot, turn, &call_id, &step, failed)
+                                let placed = relates_to
+                                    .map(|to| {
+                                        db.place_on_call(&bot, turn, &call_id, Some(&step), to)
+                                    })
+                                    .transpose()?;
+                                // Told again, the first telling holds, and
+                                // relates nothing more.
+                                let placed = match placed {
+                                    Some(placed) if db.step_untold(turn, &call_id, &step)? => {
+                                        Some(placed)
+                                    }
+                                    _ => None,
+                                };
+                                let ended = db.step_result(
+                                    &bot,
+                                    turn,
+                                    &call_id,
+                                    &step,
+                                    failed,
+                                    said.as_deref(),
+                                )?;
+                                if let Some(placed) = placed {
+                                    db.relate_placed(placed)?;
+                                }
+                                Ok(ended)
                             })
                             .await,
                     )
@@ -7839,11 +8941,11 @@ impl Service {
                         .settle_deadline(waiter, generation, &handles, deadline);
                 } else {
                     let (registry, seats) = (self.handles.clone(), self.lane.seats());
-                    tokio::spawn(async move {
+                    tokio::spawn(carry(async move {
                         (registry.settle_stored(&reader, Some(&seats), waiter, generation, stored))
                             .await;
                         registry.settle_deadline(waiter, generation, &handles, deadline);
-                    });
+                    }));
                 }
                 // The response is sent by the completion, not by this dispatch.
                 Err(Error::new("deferred"))
@@ -7860,7 +8962,7 @@ impl Service {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
                     (reader.read("list", move |db| {
-                        db.list(
+                        db.list_json(
                             after.as_deref(),
                             limit.unwrap_or(64),
                             name.as_deref(),
@@ -7883,6 +8985,7 @@ impl Service {
                 created_by,
                 created_by_id,
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 allow,
@@ -7928,6 +9031,7 @@ impl Service {
                 };
                 let gate = gate(
                     approve,
+                    approve_sets,
                     approver,
                     approve_expire_ms,
                     self.registry.tool_count() + MAX_DECLARED,
@@ -7967,6 +9071,20 @@ impl Service {
                 }
                 Ok(created)
             }
+            Command::MessagePairs {
+                before_ms,
+                before,
+                limit,
+            } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("message_pairs", move |db| {
+                            db.message_pairs(before_ms, before, limit)
+                        })
+                        .await
+                })
+            }
             Command::Events { bot, after, limit } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
@@ -7988,10 +9106,95 @@ impl Service {
                     .await
                 })
             }
+            Command::Relate {
+                bot,
+                at,
+                request_id,
+                kind,
+                target,
+                body,
+                raise,
+                lower,
+            } => {
+                name("request_id", &request_id)?;
+                let to = Relation {
+                    kind,
+                    target: Some(target),
+                    body,
+                    raise,
+                    lower,
+                }
+                .checked()?;
+                let store = store.clone();
+                self.write(session, output, id, Then::Reply, async move {
+                    Written::Value(
+                        store
+                            .op("relate", move |db| {
+                                db.relate(&bot, at, to, &request_id)
+                                    .map(|relation| json!({"relation":relation}))
+                            })
+                            .await,
+                    )
+                })
+            }
+            Command::Relations {
+                bot,
+                kinds,
+                node,
+                before,
+                limit,
+            } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("relations", move |db| {
+                            db.relations(&bot, &kinds, node, before, limit.unwrap_or(64))
+                        })
+                        .await
+                })
+            }
+            Command::Flagged {
+                bot,
+                flag,
+                after,
+                limit,
+            } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("flagged", move |db| {
+                            db.flagged(&bot, &flag, after, limit.unwrap_or(256))
+                        })
+                        .await
+                })
+            }
             Command::HistoryItems { bot, nodes } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
                     (reader.read("history_items", move |db| db.history_items(&bot, &nodes))).await
+                })
+            }
+            Command::StepCalls {
+                bot,
+                node,
+                turn,
+                call_id,
+                names,
+                after,
+                limit,
+            } => {
+                let at = match (node, turn) {
+                    (Some(node), None) => agent_runtime::store::StepsOf::Node(node),
+                    (None, Some(turn)) => agent_runtime::store::StepsOf::Turn(turn),
+                    _ => return fail_with("invalid_step_calls", "name a node or a turn"),
+                };
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    (reader.read("step_calls", move |db| {
+                        let names = names.as_deref();
+                        db.step_calls(&bot, at, &call_id, names, after, limit.unwrap_or(200))
+                    }))
+                    .await
                 })
             }
             Command::Audit {
@@ -8037,7 +9240,7 @@ impl Service {
                     .op("audit_bound", move |db| db.audit_bound(before, before_ms))
                     .await?;
                 let (store, output) = (store.clone(), output.clone());
-                self.retention.spawn(async move {
+                self.retention.spawn(carry(async move {
                     let result = async {
                         let mut trimmed = 0;
                         loop {
@@ -8051,6 +9254,27 @@ impl Service {
                         }
                     }
                     .await;
+                    retention_reply(session, &output, id, result).await;
+                }));
+                Err(Error::new("deferred"))
+            }
+            Command::StoreShrink { dry_run: true } => {
+                let store = store.clone();
+                let now = handles::now_ms() as i64;
+                self.observe(session, output, id, async move {
+                    let free = agent_runtime::sandbox::free_bytes;
+                    Ok(store.shrink_plan(now, free).await?.json())
+                })
+            }
+            Command::StoreShrink { dry_run: false } => {
+                // On a task of its own, as a trim's pieces are: its batches
+                // and its `VACUUM` are jobs on the store's threads, and the
+                // answer comes when it is done.
+                let (store, output) = (store.clone(), output.clone());
+                let now = handles::now_ms() as i64;
+                self.retention.spawn(async move {
+                    let free = agent_runtime::sandbox::free_bytes;
+                    let result = store.shrink(now, free).await.map(|shrunk| shrunk.json());
                     retention_reply(session, &output, id, result).await;
                 });
                 Err(Error::new("deferred"))
@@ -8072,6 +9296,7 @@ impl Service {
                 bytes,
                 persons,
                 persons_each,
+                calls,
             } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
@@ -8082,6 +9307,7 @@ impl Service {
                             bytes.unwrap_or(64 * 1024),
                             persons,
                             persons_each,
+                            calls,
                         )
                     }))
                     .await
@@ -8156,11 +9382,11 @@ impl Service {
                 let (store, hub, replay_bot, output) =
                     (store.clone(), self.hub.clone(), bot.clone(), output.clone());
                 let replay_sub = sub.clone();
-                let task = self.replays.spawn(async move {
+                let task = self.replays.spawn(carry(async move {
                     if replay(store, hub, replay_bot, replay_sub).await.is_err() {
                         output.close();
                     }
-                });
+                }));
                 sub.lock().unwrap().set_replay(task);
                 Ok(json!({"following":bot,"after":after,"kinds":kinds}))
             }
@@ -8200,11 +9426,13 @@ impl Service {
             workspace: path,
             model,
             effort,
+            speed,
             delivery,
             expected_turn,
             from,
             origin,
             person,
+            spoken,
             quotes,
             budget_tokens,
             budget_counts,
@@ -8212,6 +9440,7 @@ impl Service {
             wait_ms,
             output_schema,
             replaces,
+            relates_to,
         } = command
         else {
             unreachable!("only a submit is submitted")
@@ -8246,6 +9475,12 @@ impl Service {
                 code: "invalid_person".into(),
                 ..e
             })?;
+        }
+        if spoken && from.is_some() {
+            return fail_with(
+                "invalid_spoken",
+                "a bot's turn writes its words, so from and spoken are mutually exclusive",
+            );
         }
         let quotes = quotes.unwrap_or_default();
         if quotes.len() > MAX_QUOTES {
@@ -8296,11 +9531,15 @@ impl Service {
         }
         // An attached message joins whatever call the bot makes next.
         if delivery == Delivery::Attach
-            && (budget_tokens.is_some() || path.is_some() || model.is_some() || effort.is_some())
+            && (budget_tokens.is_some()
+                || path.is_some()
+                || model.is_some()
+                || effort.is_some()
+                || speed.is_some())
         {
             return fail_with(
                 "invalid_delivery",
-                "attach joins the bot's next model call, so it takes no workspace, model, effort or budget_tokens",
+                "attach joins the bot's next model call, so it takes no workspace, model, effort, speed or budget_tokens",
             );
         }
         // A steer or an attached message joins a turn whose reply
@@ -8351,11 +9590,11 @@ impl Service {
             );
         }
         let budget_counts = counts(budget_tokens, budget_counts)?;
-        // A steer that may keep its model or effort for the turn's
-        // end is noted before its commit, so an end reaped before
+        // A steer that may keep its model, effort or speed for the
+        // turn's end is noted before its commit, so an end reaped before
         // its answer still looks for what it kept.
         if delivery == Delivery::Steer
-            && (model.is_some() || effort.is_some())
+            && (model.is_some() || effort.is_some() || speed.is_some())
             && self.active.contains_key(&bot)
         {
             self.kept.insert(bot.clone());
@@ -8366,11 +9605,13 @@ impl Service {
             workspace: workspace_error.map_or(Ok(path), Err)?,
             model,
             effort,
+            speed,
             delivery,
             expected_turn,
             from: from.map(|author| (author.bot, author.turn)),
             origin,
             person,
+            spoken,
             quotes,
             kept: None,
             budget_tokens,
@@ -8379,6 +9620,12 @@ impl Service {
             wait_ms,
             output_schema,
             fact: false,
+            relates_to: match relates_to.map(Relation::checked).transpose()? {
+                Some(to) if to.node.is_none() => {
+                    return fail_with("invalid_relation", "a message's relation names its target");
+                }
+                to => to,
+            },
         };
         // A slot is promised before the commit that may take it, so
         // admissions queued together cannot start more turns than
@@ -8598,6 +9845,19 @@ async fn answer_write(
     done: Option<Written>,
 ) -> Result<()> {
     let Write { output, id, then } = write;
+    if let (Then::Called(launch, call_id), Some(Written::Value(Ok(called)))) = (&then, &done) {
+        let expires_ms = called["expires_ms"].as_u64();
+        service.command_waits(
+            session,
+            output,
+            id,
+            launch.clone(),
+            call_id.clone(),
+            expires_ms,
+        );
+        service.writing.credits.remove(&session);
+        return Ok(());
+    }
     let serving = match &then {
         Then::Answered { serving, .. } => serving.clone(),
         _ => None,
@@ -8695,14 +9955,15 @@ async fn reply(
 
 /// Delete a bot one bounded piece per job, on the caller's task, so other
 /// bots' requests and commits interleave with a large deletion. Its last
-/// piece queues the notice for followers as it frees the name.
+/// piece queues the notice for followers as it frees the name. An expiry
+/// passes the time the bot was found due by, so a bot no longer due stays.
 async fn delete_pieces(
     store: Store,
     providers: Arc<HashMap<String, Provider>>,
     daemon: agent_runtime::sandbox::Daemon,
     bot: String,
     bot_id: i64,
-    expired: bool,
+    due_by: Option<i64>,
 ) -> Result<Value> {
     let mut deleted = json!({"bot":bot,"bot_id":bot_id,"duplicate":false,
             "turns":0,"events":0,"nodes":0});
@@ -8714,8 +9975,8 @@ async fn delete_pieces(
                 let piece = db.delete_bot_piece(
                     &name,
                     bot_id,
+                    due_by,
                     agent_runtime::store::Database::RETENTION_PIECE,
-                    expired,
                 )?;
                 // Connections are keyed by name. Forget them before the
                 // writer can give it to another bot, even in this group.
@@ -8778,9 +10039,9 @@ fn deliver(
     session: u64,
     output: Output,
     id: Value,
-    result: Result<Value>,
+    result: Result<output::Reply>,
 ) -> futures_util::future::BoxFuture<'static, bool> {
-    Box::pin(async move { retention_reply(session, &output, id, result).await })
+    Box::pin(async move { reply_of(session, &output, id, result).await })
 }
 
 /// Answer a request from a task of its own: the stdio owner waits a few
@@ -8830,13 +10091,18 @@ async fn pack(store: Store, from: i64, quiet: bool) -> Result<std::result::Resul
 }
 
 async fn retention_reply(session: u64, output: &Output, id: Value, result: Result<Value>) -> bool {
+    reply_of(session, output, id, result.map(output::Reply::Value)).await
+}
+
+/// [`retention_reply`] for a result that may be written already.
+async fn reply_of(session: u64, output: &Output, id: Value, result: Result<output::Reply>) -> bool {
     let sent = if session == 0 {
         matches!(
-            tokio::time::timeout(Duration::from_secs(5), output.respond(id, result)).await,
+            tokio::time::timeout(Duration::from_secs(5), output.respond_reply(id, result)).await,
             Ok(Ok(()))
         )
     } else {
-        output.try_respond(id, result).is_ok()
+        output.try_respond_reply(id, result).is_ok()
     };
     if !sent {
         output.close();
@@ -8867,10 +10133,17 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
     // Each entry names its provider's API family and effort levels, as
     // `ready.providers` does, so a client connected before a reload added
     // a provider can still tell which models its agent may switch to and
-    // at what effort; room for that is held back from the listings.
+    // at what effort; room for that is held back from the listings. A
+    // listing that answered carries its provider's speeds as it has them
+    // now, sized with it: the ones `ready` announced were the list's,
+    // before any listing answered.
     const BOUND: usize = 128;
     let limit = output::MAX_EVENT.saturating_sub(BOUND * names.len());
-    let mut answer = fit_listings(names.into_iter().zip(listed), limit)?;
+    let listed = names.into_iter().zip(listed).map(|(name, listed)| {
+        let speeds = providers[&name].speeds();
+        (name, listed, speeds)
+    });
+    let mut answer = fit_listings(listed, limit)?;
     for (name, entry) in answer.iter_mut() {
         if let (Some(provider), Some(entry)) = (providers.get(name), entry.as_object_mut()) {
             let family = provider.family();
@@ -8899,12 +10172,12 @@ async fn refresh_models(providers: Arc<HashMap<String, Provider>>, path: PathBuf
 /// first, so refusals always fit; more providers than even refusals fit
 /// for fail the request as a whole.
 fn fit_listings(
-    listed: impl ExactSizeIterator<Item = (String, Listed)>,
+    listed: impl ExactSizeIterator<Item = (String, Listed, Value)>,
     limit: usize,
 ) -> Result<serde_json::Map<String, Value>> {
     const REFUSAL: usize = 160;
     let listed: Vec<_> = listed.collect();
-    let held: usize = listed.iter().map(|(name, _)| name.len() + REFUSAL).sum();
+    let held: usize = listed.iter().map(|(name, ..)| name.len() + REFUSAL).sum();
     let Some(mut room) = limit.saturating_sub(4096).checked_sub(held) else {
         return Err(Error::with(
             "provider_models_limit",
@@ -8912,7 +10185,7 @@ fn fit_listings(
         ));
     };
     let mut answer = serde_json::Map::new();
-    for (name, result) in listed {
+    for (name, result, speeds) in listed {
         // A kept listing is its JSON text: sized as it is, parsed only once
         // it fits.
         let refused = result
@@ -8922,13 +10195,13 @@ fn fit_listings(
         let size = name.len()
             + 20
             + match (&result, &refused) {
-                (Ok(models), _) => models.len(),
+                (Ok(models), _) => models.len() + 12 + output::encoded_len(&speeds)?,
                 (_, refused) => output::encoded_len(refused)?,
             };
         let entry = match (room.checked_sub(size), result, refused) {
             (Some(left), Ok(models), _) => {
                 room = left;
-                json!({"models": serde_json::from_str::<Value>(&models)?})
+                json!({"models": serde_json::from_str::<Value>(&models)?, "speeds": speeds})
             }
             (Some(left), Err(_), refused) => {
                 room = left;
@@ -9044,16 +10317,20 @@ mod tests {
         let model = json!({"id": "m".repeat(100)});
         let limit = 256 * 1024;
         let text = |n| -> Arc<str> { json!(vec![model.clone(); n]).to_string().into() };
-        let mut listed = vec![("a-near".to_owned(), Ok(text(1700)))];
+        let speeds = json!({"m": ["fast"]});
+        let mut listed = vec![("a-near".to_owned(), Ok(text(1700)), speeds.clone())];
         for i in 0..300 {
-            listed.push((format!("b-{i:03}"), Ok(text(20))));
+            listed.push((format!("b-{i:03}"), Ok(text(20)), speeds.clone()));
         }
         let answer = fit_listings(listed.into_iter(), limit).unwrap();
         assert!(json!({"providers": answer}).to_string().len() <= limit - 4096);
         assert!(answer["a-near"]["models"].is_array());
+        // A listing's speeds go with it, sized with it, or not at all.
+        assert_eq!(answer["a-near"]["speeds"], speeds);
+        assert!(answer["b-299"].get("speeds").is_none());
         assert_eq!(answer["b-299"]["error"], "provider_models_limit");
         assert_eq!(answer.len(), 301);
-        let many = (0..2000).map(|i| (format!("p-{i}"), Ok(Arc::from("[]"))));
+        let many = (0..2000).map(|i| (format!("p-{i}"), Ok(Arc::from("[]")), Value::Null));
         assert_eq!(
             fit_listings(many, limit).unwrap_err().code,
             "provider_models_limit"
@@ -9260,6 +10537,59 @@ mod tests {
         }
     }
 
+    /// `@ACCOUNT` names an instance's credential: an AWS profile on
+    /// Bedrock, which signs with it alone even beside a Bedrock API key and
+    /// takes its region; a saved login on `chatgpt`; a key variable on
+    /// any other. Beside a named key, it only names the instance.
+    #[test]
+    fn an_account_names_each_instances_credential() {
+        let env = |name: &str| (name == "AWS_BEARER_TOKEN_BEDROCK").then(|| "key".to_owned());
+        let read = |path: &str| {
+            (path == "/h/.aws/config").then(|| "[profile b]\nregion = us-west-2\n".to_owned())
+        };
+        let home = |name: &str| match name {
+            "HOME" => Some("/h".to_owned()),
+            name => env(name),
+        };
+        let parse = |spec: &str| ProviderSpec::parse_with(spec, &home, &read).unwrap();
+        let a = parse("bedrock@a");
+        assert_eq!(
+            (a.name.as_str(), a.account.as_deref()),
+            ("bedrock", Some("a"))
+        );
+        assert!(a.sigv4 && a.key_env.is_none());
+        assert_eq!(a.instance(), "bedrock@a");
+        assert!(a.url.contains(".us-east-1."));
+        assert!(
+            parse("bedrock-openai@b")
+                .url
+                .contains("bedrock-mantle.us-west-2.")
+        );
+        let signed =
+            parse("br@b=anthropic,https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic/v1");
+        assert!(signed.sigv4 && signed.url.contains(".eu-west-1."));
+        let plan = parse("chatgpt@work");
+        assert!(plan.chatgpt_login && plan.key_env.is_none());
+        assert_eq!(plan.account.as_deref(), Some("work"));
+        let keyed = parse("openai@OPENAI_KEY_2");
+        assert_eq!(keyed.key_env.as_deref(), Some("OPENAI_KEY_2"));
+        assert_eq!(keyed.url, "https://api.openai.com/v1");
+        let local = parse("local@LOCAL_KEY=responses,http://127.0.0.1:9/v1");
+        assert_eq!(local.key_env.as_deref(), Some("LOCAL_KEY"));
+        assert_eq!(parse("openai").account, None);
+        let api_key = parse(
+            "bedrock@b=anthropic,https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1,KEY_B",
+        );
+        assert_eq!(api_key.instance(), "bedrock@b");
+        assert!(!api_key.sigv4 && api_key.key_env.as_deref() == Some("KEY_B"));
+        let labeled = parse("openai@b=responses,https://api.openai.com/v1,OPENAI_API_KEY");
+        assert_eq!(labeled.key_env.as_deref(), Some("OPENAI_API_KEY"));
+        for spec in ["openai@", "openai@a b", "openai@a/b"] {
+            let error = ProviderSpec::parse_with(spec, &home, &read).err().unwrap();
+            assert_eq!(error.code, "invalid_provider_spec", "{spec}");
+        }
+    }
+
     #[test]
     fn provider_specs_default_known_endpoints_and_keys() {
         assert_eq!(
@@ -9334,6 +10664,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -9356,6 +10688,7 @@ mod tests {
         let mut service = Service {
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),
@@ -9537,6 +10870,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -9582,6 +10917,7 @@ mod tests {
         let mut service = Service {
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),
@@ -9804,6 +11140,8 @@ mod tests {
             gate: None,
             settings: Default::default(),
             declared: None,
+            sets: None,
+            select: None,
             request_id: None,
             starts_line: false,
             profile: None,
@@ -9868,6 +11206,8 @@ mod tests {
             gate: None,
             settings: Default::default(),
             declared: None,
+            sets: None,
+            select: None,
             request_id: None,
             starts_line: false,
             profile: None,
@@ -9903,6 +11243,7 @@ mod tests {
             identity: 0,
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),
@@ -10050,15 +11391,18 @@ mod tests {
             workspace: None,
             model: None,
             effort: None,
+            speed: None,
             delivery: Some("reject".into()),
             expected_turn: None,
             from: None,
             origin: None,
             person: None,
+            spoken: false,
             quotes: None,
             budget_tokens: None,
             budget_counts: Default::default(),
             images: None,
+            relates_to: None,
             wait_ms: None,
             output_schema: None,
             replaces: None,
@@ -10141,6 +11485,8 @@ mod tests {
                                 gate: None,
                                 settings: Default::default(),
                                 declared: None,
+                                sets: None,
+                                select: None,
                                 request_id: None,
                                 starts_line: false,
                                 profile: None,
@@ -10168,6 +11514,7 @@ mod tests {
             identity: 0,
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),
@@ -10747,6 +12094,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -10837,6 +12186,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -10981,6 +12332,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn work_set_aside_for_claims_holds_back_only_what_looks_at_the_same_turns() {
+        let any: Option<&[&str]> = None;
+        // Reads, recorded writes and waits look at no running turn.
+        assert!(!overlaps(any, Some(&[])));
+        assert!(!overlaps(Some(&[]), any));
+        assert!(overlaps(any, any));
+        assert!(overlaps(any, Some(&["Bob"])));
+        assert!(overlaps(Some(&["Ann", "Bob"]), Some(&["Bob"])));
+        assert!(!overlaps(Some(&["Ann"]), Some(&["Bob"])));
+        // The loop's timers look at every turn; a pool's place at its bot's.
+        assert_eq!(Landing::Expire.bots(), None);
+        assert_eq!(Landing::Holds.bots(), None);
+        assert_eq!(Landing::Lapse.bots(), None);
+        assert_eq!(Landing::PoolWake("Bob".into(), 1).bots(), Some(vec!["Bob"]));
+        // One that did not parse is answered after every claim on its way.
+        assert_eq!(turns_seen(&fail_with("invalid_request", "x")), None);
+    }
+
     #[tokio::test]
     async fn a_parked_turn_s_claim_goes_to_the_store_beside_the_run_loop() {
         let dir = scratch("claim-beside");
@@ -11005,7 +12375,8 @@ mod tests {
                     None,
                     None,
                     None,
-                    (false, None),
+                    (false, None, None),
+                    false,
                 )
                 .map(|_| ())
             })
@@ -11034,12 +12405,12 @@ mod tests {
             .unwrap();
         assert_eq!((asker.session, sent), (1, true));
         // A request for another bot, or what the store answered before
-        // the claim, does not wait for it.
-        let other = service.land_claims_of(&["Zed"]);
-        tokio::time::timeout(Duration::from_secs(5), other)
-            .await
-            .expect("not held by Bob's claim")
-            .unwrap();
+        // the claim, does not wait for it; one for Bob, or for any bot, is
+        // set aside until it lands.
+        assert!(!service.claim_pending(Some(&["Zed"])));
+        assert!(!service.claim_pending(Some(&[])));
+        assert!(service.claim_pending(Some(&["Bob"])));
+        assert!(service.claim_pending(None));
         service.claims_landed().await.unwrap();
         assert_eq!(service.claims.len(), 1);
         // The turn starts only once its claim lands.
@@ -11048,8 +12419,9 @@ mod tests {
         assert!(service.active.is_empty());
         gate.send(()).unwrap();
         held.await.unwrap();
-        // A request for Bob waits for it, and finds the turn running.
-        service.land_claims_of(&["Bob"]).await.unwrap();
+        // Once it lands, a request for Bob finds the turn running.
+        service.land_claims().await.unwrap();
+        assert!(!service.claim_pending(Some(&["Bob"])));
         assert!(service.claims.is_empty());
         assert!(service.active.contains_key("Bob"));
         assert_eq!(service.claims.behind.count, 1);
@@ -11084,7 +12456,8 @@ mod tests {
                     None,
                     None,
                     None,
-                    (false, None),
+                    (false, None, None),
+                    false,
                 )
                 .map(|_| ())
             })
@@ -11139,7 +12512,8 @@ mod tests {
                     None,
                     None,
                     None,
-                    (false, None),
+                    (false, None, None),
+                    false,
                 )
                 .map(|_| ())
             })
@@ -11241,10 +12615,13 @@ mod tests {
             compaction_model: None,
             fallback: None,
             approve: None,
+            approve_sets: None,
             approver: None,
             approve_expire_ms: None,
             settings: Box::default(),
             declare: None,
+            sets: None,
+            select: None,
             request_id: None,
             starts_line: false,
             profile: None,
@@ -11629,6 +13006,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_store_job_names_the_bot_and_program_that_asked() {
+        let dir = scratch("asked");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        let hello = Command::Hello {
+            program: "window".into(),
+            label: None,
+        };
+        let named = service.dispatch(hello, 1, &output, json!(1), Bound::default());
+        named.await.unwrap();
+        let command = |request: Value| serde_json::from_value::<Command>(request).unwrap();
+        let search = command(json!({"op": "history_search", "bot": "X", "query": "q"}));
+        let (asked, again) = (
+            service.asked(&search, &output),
+            service.asked(&search, &output),
+        );
+        assert_eq!(asked.bot.as_deref(), Some("X"));
+        assert_eq!(asked.program.as_deref(), Some("window"));
+        // The program's name is shared from request to request, not copied.
+        assert!(std::sync::Arc::ptr_eq(
+            asked.program.as_ref().unwrap(),
+            again.program.as_ref().unwrap()
+        ));
+        // A fork names its source, whose history it copies; a listing, no bot.
+        let fork = command(json!({"op": "fork", "source": "A", "bot": "B"}));
+        assert_eq!(service.asked(&fork, &output).bot.as_deref(), Some("A"));
+        let bots = command(json!({"op": "bots"}));
+        assert_eq!(service.asked(&bots, &output).bot, None);
+        // The request's read and write, and a read in a task that answers
+        // it, each slow past a second.
+        let slow = |_: &agent_runtime::store::Database| {
+            std::thread::sleep(Duration::from_nanos(agent_runtime::store::SLOW_NS));
+            Ok(())
+        };
+        let (asking, reader) = (store.clone(), store.reader());
+        let (read, write, carried) = agent_runtime::store::asked_by(asked, async move {
+            tokio::join!(
+                asking.read("history_search", slow),
+                asking.op("record", move |db| slow(db)),
+                tokio::spawn(carry(async move { reader.read("replay", slow).await })),
+            )
+        })
+        .await;
+        read.unwrap();
+        write.unwrap();
+        carried.unwrap().unwrap();
+        // A job no request asked for names no one.
+        store.read("pack", slow).await.unwrap();
+        let slow = store.counters().slow();
+        let row = |op: &str| {
+            let rows = slow.as_array().unwrap();
+            rows.iter().find(|row| row["op"] == op).unwrap().clone()
+        };
+        for op in ["history_search", "record", "replay"] {
+            let row = row(op);
+            assert_eq!(
+                (&row["kind"], &row["bot"], &row["program"]),
+                (&json!("store"), &json!("X"), &json!("window")),
+                "{slow}"
+            );
+            assert!(row.get("label").is_none());
+        }
+        let pack = row("pack");
+        assert!(pack.get("bot").is_none() && pack.get("program").is_none());
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stats_name_each_programs_requests_and_keep_slow_holds() {
         let dir = scratch("programs");
         let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
@@ -11746,6 +13194,7 @@ mod tests {
         assert_eq!(slow.as_array().unwrap().len(), 2, "{slow}");
         assert_eq!(slow[0]["op"], "reap");
         assert!(slow[0].get("label").is_none());
+        assert!(slow[1].get("bot").is_none(), "a loop hold names no bot");
         assert_eq!(
             (
                 &slow[1]["op"],
@@ -11830,6 +13279,8 @@ mod tests {
             call_id: "c".into(),
             step: "1".into(),
             failed: false,
+            output: None,
+            relates_to: None,
         };
         // Each goes to the store from its own task, and its session waits
         // for it while the loop goes on.
@@ -12430,7 +13881,7 @@ mod tests {
             service.registry.daemon().clone(),
             "Bob".into(),
             old,
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -12747,13 +14198,50 @@ mod tests {
         // A creator carrying every gate a bot may, each at its limits, which
         // the command creating its child does not show.
         let tools = ["echo".to_owned()];
+        // And following three sets, each as large as a list may be,
+        // escaped in JSON, which its child takes without naming them.
+        let named: Vec<String> = (0..3).map(|i| format!("{i}{}", "s".repeat(63))).collect();
+        // Then sets no one holds, as many as a choice may name, which it
+        // shows twice: as it chose them and as missing.
+        let mut chosen = named.clone();
+        for n in 0.. {
+            chosen.push(format!("m{n:063}"));
+            if serde_json::to_vec(&json!({ "sets": chosen }))
+                .unwrap()
+                .len()
+                > DECLARED_BYTES
+            {
+                chosen.pop();
+                break;
+            }
+        }
         let parent = store
             .call(move |db| {
+                for set in &named {
+                    let mut tools = Vec::new();
+                    for n in 0.. {
+                        let tool: agent_runtime::tools::Declared = serde_json::from_value(
+                            json!({"name": format!("t{n}"), "description": "\u{1}".repeat(1000),
+                                "parameters": {"type": "object"}}),
+                        )
+                        .unwrap();
+                        tools.push(tool);
+                        if serde_json::to_vec(&tools).unwrap().len() > DECLARED_BYTES {
+                            tools.pop();
+                            break;
+                        }
+                    }
+                    let list = agent_runtime::tools::ToolList::new(tools).unwrap();
+                    db.declare_set(set, &list, true).unwrap();
+                }
                 let mut creator: Option<Bot> = None;
                 for i in 0..MAX_GATES {
+                    // Sets named by its gates, as many as they may take
+                    // together, none of them held.
                     let gate = Gate {
                         tag: format!("{i}{}", "t".repeat(127)),
                         tools: tools.to_vec(),
+                        sets: (0..120).map(|n| format!("g{i}{n:062}")).collect(),
                         expire_ms: Some(86_400_000),
                     };
                     let (bot, _) = db.create(
@@ -12776,6 +14264,8 @@ mod tests {
                             gate: Some(&gate),
                             settings: Default::default(),
                             declared: None,
+                            sets: (i == 0).then_some(chosen.as_slice()),
+                            select: None,
                             request_id: None,
                             starts_line: false,
                             profile: None,
@@ -12802,7 +14292,7 @@ mod tests {
             *created_by_id = Some(parent.bot_id);
         }
         for command in [create, submit("Bot", "r1"), child] {
-            let bound = admission_bound(&command, &id, 1);
+            let bound = admission_bound(&command, &id, 1, store.sets().bytes());
             let (Command::Create { bot, .. } | Command::Submit { bot, .. }) = &command else {
                 unreachable!()
             };
@@ -13043,6 +14533,7 @@ mod tests {
                 let gate = agent_runtime::store::Gate {
                     tag: "manual".into(),
                     tools: tools.to_vec(),
+                    sets: Vec::new(),
                     expire_ms: None,
                 };
                 db.create(
@@ -13065,6 +14556,8 @@ mod tests {
                         gate: Some(&gate),
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,

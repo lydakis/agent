@@ -40,9 +40,27 @@ pub const GROUPS: &[&str] = &[
     "Tabs",
     "Commons and sky",
     "This machine",
+    "Voice",
 ];
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// What a bare `sonny` opens: `folder`, or an agent's whole name, which
+/// `/config` steps to from the agent its window shows.
+const OPENS: &str = "sonny.opens";
+/// The voice `/voice` speaks in, whose values are its model's.
+const VOICE: &str = "sonny.voice.voice";
+const VOICE_MODEL: &str = "sonny.voice.model";
+/// Nova Sonic's voices, `matthew` its own.
+const SONIC_VOICES: &[&str] = &[
+    "matthew", "tiffany", "amy", "olivia", "lupe", "carlos", "ambre", "florian", "lennart",
+    "beatrice", "lorenzo", "tina", "carolina", "leo", "kiara", "arjun",
+];
+/// GPT-Live's voices, `marin` its own.
+const LIVE_VOICES: &[&str] = &[
+    "marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam", "meridian",
+    "bossa", "tempo", "beacon", "delta", "cinder", "nuri", "juni", "flitz", "brise", "sillage",
+    "nira", "harema", "shida", "noeul",
+];
 /// A switch, written as TOML's own true or false.
 const SWITCH: &[&str] = &["true", "false"];
 /// What `trailer` lists, each written as a TOML list of its words.
@@ -96,6 +114,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "the model's own",
     },
     Setting {
+        key: "sonny.lead_speed",
+        group: "Models",
+        name: "lead speed",
+        label: "a new lead's speed, where its model serves one",
+        about: "a new lead's speed, where its model serves it",
+        values: &agent_client::config::SPEEDS,
+        default: "standard",
+    },
+    Setting {
         key: "sonny.task_effort",
         group: "Models",
         name: "task effort",
@@ -132,6 +159,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "the model's own",
     },
     Setting {
+        key: "reviewer.speed",
+        group: "Models",
+        name: "reviewer speed",
+        label: "the reviewer's speed, where its model serves one",
+        about: "the reviewer's speed, where its model serves it",
+        values: &agent_client::config::SPEEDS,
+        default: "standard",
+    },
+    Setting {
         key: "reviewer.timeout_ms",
         group: "Models",
         name: "reviewer wait",
@@ -139,6 +175,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "how long a call in Auto waits for the reviewer's verdict, every attempt included, before it is denied as not reviewed and the agent told so; 0 waits as long as it takes",
         values: &[],
         default: "90000",
+    },
+    Setting {
+        key: OPENS,
+        group: "Agents",
+        name: "sonny opens",
+        label: "what a bare sonny opens: this folder's lead, or one agent anywhere",
+        about: "what a bare `sonny` opens: `folder`, the lead of the folder it runs in, made there the first time; or an agent by its whole name, from any folder, making nothing, and when it is not there saying so and opening nothing. `sonny .` or `sonny DIR` opens that folder's lead either way; `/config` steps between the folder and the agent its window shows",
+        values: &["folder"],
+        default: "this folder's lead",
     },
     Setting {
         key: "sonny.default_permissions",
@@ -402,6 +447,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "true",
     },
     Setting {
+        key: "sonny.auto_update",
+        group: "This machine",
+        name: "auto update",
+        label: "download new releases and open the next window on them",
+        about: "a check for a new release at a window's start and every 30 minutes; the release tarball's is downloaded and checked beside the running one and the next window opens on it, Homebrew's said in the footer for sonny upgrade. Off, sonny upgrade still updates",
+        values: SWITCH,
+        default: "true",
+    },
+    Setting {
         key: "sonny.start_at_boot",
         group: "This machine",
         name: "start at boot",
@@ -409,6 +463,42 @@ pub const SETTINGS: &[Setting] = &[
         about: "the daemon starts when this machine does (at login on a Mac), so a box's agents keep working after a restart",
         values: SWITCH,
         default: "false",
+    },
+    Setting {
+        key: VOICE,
+        group: "Voice",
+        name: "voice",
+        label: "the voice /voice speaks in",
+        about: "the voice `/voice` speaks in, one of its model's: Nova Sonic's, `matthew` unset, or GPT-Live's, `marin` unset; read as `/voice` starts",
+        values: SONIC_VOICES,
+        default: "matthew",
+    },
+    Setting {
+        key: "sonny.voice.silence",
+        group: "Voice",
+        name: "silence",
+        label: "how long a silence ends what you say to /voice",
+        about: "how long a silence ends what you say to `/voice` on Nova Sonic: short (1.5 s), medium (1.75 s) or long (about 2 s); GPT-Live hears turns itself; read as `/voice` starts",
+        values: &["short", "medium", "long"],
+        default: "medium",
+    },
+    Setting {
+        key: "sonny.voice.microphone",
+        group: "Voice",
+        name: "microphone",
+        label: "the mic /voice hears through, by name; unset, the system's",
+        about: "the microphone `/voice` hears through, by the name the system gives it, on the machine whose mic it is (the Mac you type from, over SSH); unset, the system's own; a name not there stops `/voice` with the names that are; read as `/voice` starts",
+        values: &[],
+        default: "",
+    },
+    Setting {
+        key: "sonny.voice.speaker",
+        group: "Voice",
+        name: "speaker",
+        label: "the speaker /voice speaks through, by name; unset, the system's",
+        about: "the speaker `/voice` speaks through, by the name the system gives it, as the microphone is named; unset, the system's own; read as `/voice` starts",
+        values: &[],
+        default: "",
     },
     Setting {
         key: "sonny.sky_haiku_daily",
@@ -478,9 +568,36 @@ pub const SETTINGS: &[Setting] = &[
         group: "",
         name: "lookout waiting",
         label: "",
-        about: "events from your sources that wait for one agent while it is busy: past it, newer ones are not kept, and the agent's next note says how many, from where and when; 0 for no limit",
+        about: "events from your sources that wait for each follow of one agent while it is busy: past it, that follow's newer ones are not kept, and the agent's next note says how many, from where and when; 0 for no limit",
         values: &[],
         default: "1024",
+    },
+    Setting {
+        key: "sonny.voice.model",
+        group: "",
+        name: "voice model",
+        label: "",
+        about: "the voice model `/voice` puts in front of a window's agent, as PROVIDER/MODEL: Nova Sonic on Bedrock Runtime with the AWS credentials Bedrock uses, or GPT-Live on OpenAI (`openai/gpt-live-1.1`) with `OPENAI_API_KEY`; read as `/voice` starts",
+        values: &[],
+        default: "bedrock/amazon.nova-2-5-sonic",
+    },
+    Setting {
+        key: "sonny.voice.region",
+        group: "",
+        name: "voice region",
+        label: "",
+        about: "the AWS region Nova Sonic runs in for `/voice`: us-east-1, us-west-2, eu-north-1 or ap-northeast-1; unset, the region the AWS chain gives",
+        values: &[],
+        default: "",
+    },
+    Setting {
+        key: "sonny.voice.profile",
+        group: "",
+        name: "voice profile",
+        label: "",
+        about: "the profile the voice model is told, the folder's `.agents/voice/NAME.md`, else `~/.agents/voice/NAME.md`, else Sonny's own; unset, the model's own, `voice` for Nova Sonic and `gpt-live` for GPT-Live, as their tools differ; read as `/voice` starts",
+        values: &[],
+        default: "voice",
     },
     Setting {
         key: "sonny.lookout_trailer",
@@ -493,373 +610,6 @@ pub const SETTINGS: &[Setting] = &[
     },
 ];
 
-/// The migration that moves `[sonny] task_depth` to `[daemon] depth`.
-pub const DEPTH: &str = "task-depth-daemon";
-/// The migration that renames `[judge]` to `[reviewer]`.
-pub const REVIEWER: &str = "judge-reviewer";
-/// The migration that takes quiet mode's keys, files and skill away.
-pub const QUIET_GONE: &str = "quiet-gone";
-pub const CHECKS_GONE: &str = "checks-gone";
-/// The migration that makes `[sonny] steps` and `verbose` one `view`.
-pub const VIEW_ONE: &str = "view-one";
-/// The migration that renames `[sonny] task_windows` `most_task_tabs`,
-/// and `side_chat = "fork"` `"work"`, so the file says the Rulebook's
-/// words (0.10.0).
-pub const TAB_WORDS: &str = "tab-words";
-/// The migration that takes `[sonny] hold_quiet` away, with the board's
-/// quiet timer it set (after 0.10.6).
-pub const HOLD_QUIET_GONE: &str = "hold-quiet-gone";
-
-/// At start, once each, before the config is read: a line depth the
-/// person set for Sonny moved to the daemon, which bounds it now; the
-/// reviewer's model and effort under the reviewer's name; quiet mode,
-/// gone, leaving no key the config would refuse, no file and no skill; and
-/// the reply check's and done check's keys, gone with the checks; and the
-/// two switches for what the conversation shows, one `view`; the
-/// words its keys and values say, the Rulebook's; and the board's quiet
-/// timer's key, gone with the timer.
-pub fn at_start() {
-    let (Some(home), Some(path)) = (
-        std::env::var_os("HOME").map(PathBuf::from),
-        agent_client::config::path(),
-    ) else {
-        return;
-    };
-    // No config, nothing to move: and nothing made, not even a HOME gone.
-    if !path.exists() {
-        return;
-    }
-    let migrated = home.join(".agent/sonny/migrated");
-    crate::upgrade::once(&migrated, DEPTH, || rewrite(&path, depth_moved));
-    crate::upgrade::once(&migrated, REVIEWER, || rewrite(&path, reviewer_named));
-    crate::upgrade::once(&migrated, QUIET_GONE, || {
-        for file in ["away", "present"] {
-            let _ = std::fs::remove_file(home.join(".agent/sonny").join(file));
-        }
-        crate::skills::remove("away");
-        rewrite(&path, quiet_gone)
-    });
-    crate::upgrade::once(&migrated, CHECKS_GONE, || rewrite(&path, checks_gone));
-    crate::upgrade::once(&migrated, VIEW_ONE, || rewrite(&path, view_one));
-    crate::upgrade::once(&migrated, TAB_WORDS, || rewrite(&path, tab_words));
-    crate::upgrade::once(&migrated, HOLD_QUIET_GONE, || {
-        rewrite(&path, hold_quiet_gone)
-    });
-}
-
-/// The config at `path` as `change` rewrites it, each other line as the
-/// person wrote it. Whether it is done: one it can't change cleanly is
-/// left as it is, for the config's own error to say where the key went,
-/// and tried again next time.
-fn rewrite(path: &std::path::Path, change: fn(&str) -> Result<Option<String>, ()>) -> bool {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
-    };
-    match change(&text) {
-        Err(()) => false,
-        Ok(None) => true,
-        Ok(Some(moved)) => {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
-            agent_client::files::replace_mode(path, moved.as_bytes(), mode).is_ok()
-        }
-    }
-}
-
-/// `text` as [`rewrite`] writes it for [`DEPTH`]: none when `[sonny]` sets no
-/// `task_depth`. Its line goes, and `depth` joins `[daemon]`, made at the
-/// end when there is none, unless the file sets it there already. What is
-/// written must parse to the config with only that key moved, so a key
-/// lines can't move (a dotted key, an inline table) is an error.
-fn depth_moved(text: &str) -> Result<Option<String>, ()> {
-    use toml::Value;
-    let old: toml::Table = text.parse().map_err(drop)?;
-    let depth = (old.get("sonny").and_then(Value::as_table))
-        .and_then(|sonny| sonny.get("task_depth"))
-        .and_then(Value::as_integer);
-    let Some(depth) = depth else {
-        return Ok(None);
-    };
-    let mut expected = old.clone();
-    let Some(Value::Table(sonny)) = expected.get_mut("sonny") else {
-        return Err(());
-    };
-    sonny.remove("task_depth");
-    let daemon = expected
-        .entry("daemon")
-        .or_insert_with(|| Value::Table(toml::Table::new()));
-    let Value::Table(daemon) = daemon else {
-        return Err(());
-    };
-    let add = !daemon.contains_key("depth");
-    if add {
-        daemon.insert("depth".into(), Value::Integer(depth));
-    }
-    let line = format!("depth = {depth}");
-    let (mut table, mut removed, mut added) = (String::new(), false, !add);
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        // A heading, `[sonny]`, a comment after it or not.
-        if let Some(heading) = trimmed
-            .strip_prefix('[')
-            .filter(|rest| !rest.starts_with('['))
-            && let Some((name, _)) = heading.split_once(']')
-        {
-            table = name.trim().to_owned();
-        }
-        let key = trimmed.split_once('=').map(|(key, _)| key.trim());
-        if table == "sonny" && key == Some("task_depth") && !removed {
-            removed = true;
-            continue;
-        }
-        lines.push(raw.to_owned());
-        if table == "daemon" && trimmed.starts_with('[') && !added {
-            lines.push(line.clone());
-            added = true;
-        }
-    }
-    let mut new = lines.join("\n");
-    if text.ends_with('\n') || !added {
-        new.push('\n');
-    }
-    if !added {
-        new.push_str(&format!("\n[daemon]\n{line}\n"));
-    }
-    match new.parse::<toml::Table>() {
-        Ok(parsed) if removed && parsed == expected => Ok(Some(new)),
-        _ => Err(()),
-    }
-}
-
-/// `text` as [`rewrite`] writes it for [`REVIEWER`]: none when it has no
-/// `[judge]`. Its heading becomes `[reviewer]`, its keys and comments as
-/// written. What is written must parse to the config with only the table
-/// renamed, so a `[reviewer]` the file has already, or a `judge` lines
-/// can't rename (a dotted key, an inline table), is an error.
-fn reviewer_named(text: &str) -> Result<Option<String>, ()> {
-    let old: toml::Table = text.parse().map_err(drop)?;
-    let Some(judge) = old.get("judge") else {
-        return Ok(None);
-    };
-    if old.contains_key("reviewer") {
-        return Err(());
-    }
-    let mut expected = old.clone();
-    expected.remove("judge");
-    expected.insert("reviewer".into(), judge.clone());
-    let mut renamed = 0;
-    let lines: Vec<String> = (text.split_inclusive('\n'))
-        .map(|raw| {
-            let indent = &raw[..raw.len() - raw.trim_start().len()];
-            match raw.trim_start().strip_prefix("[judge]") {
-                Some(rest) if rest.trim().is_empty() || rest.trim_start().starts_with('#') => {
-                    renamed += 1;
-                    format!("{indent}[reviewer]{rest}")
-                }
-                _ => raw.to_owned(),
-            }
-        })
-        .collect();
-    let new = lines.concat();
-    match new.parse::<toml::Table>() {
-        Ok(parsed) if renamed == 1 && parsed == expected => Ok(Some(new)),
-        _ => Err(()),
-    }
-}
-
-/// `text` as [`rewrite`] writes it for [`QUIET_GONE`]: none when `[sonny]`
-/// sets neither `hours` nor `quiet_after`.
-fn quiet_gone(text: &str) -> Result<Option<String>, ()> {
-    sonny_keys_gone(text, &["hours", "quiet_after"])
-}
-
-/// `text` as [`rewrite`] writes it for [`CHECKS_GONE`]: none when `[sonny]`
-/// sets neither `needs_check` nor `task_done_check`, which `/config` wrote.
-fn checks_gone(text: &str) -> Result<Option<String>, ()> {
-    sonny_keys_gone(text, &["needs_check", "task_done_check"])
-}
-
-/// `text` as [`rewrite`] writes it for [`HOLD_QUIET_GONE`]: none when
-/// `[sonny]` sets no `hold_quiet`.
-fn hold_quiet_gone(text: &str) -> Result<Option<String>, ()> {
-    sonny_keys_gone(text, &["hold_quiet"])
-}
-
-/// `text` as [`rewrite`] writes it for [`VIEW_ONE`]: none when `[sonny]`
-/// sets neither `steps` nor `verbose`. Their lines go, and the view they
-/// showed is written under `[sonny]`'s heading: `verbose` on is every tool
-/// call, `steps` on the steps, and neither the words, the default, so no
-/// line. A `view` the file sets already stays as set.
-fn view_one(text: &str) -> Result<Option<String>, ()> {
-    let old: toml::Table = text.parse().map_err(drop)?;
-    let Some(sonny) = old.get("sonny").and_then(toml::Value::as_table) else {
-        return Ok(None);
-    };
-    // A switch set to anything but true or false is left for the person
-    // to see: its meaning can't be carried over.
-    if ["steps", "verbose"]
-        .iter()
-        .any(|key| sonny.get(*key).is_some_and(|value| !value.is_bool()))
-    {
-        return Err(());
-    }
-    let on = |key: &str| sonny.get(key).and_then(toml::Value::as_bool) == Some(true);
-    let view = match (on("verbose"), on("steps")) {
-        _ if sonny.contains_key("view") => None,
-        (true, _) => Some("verbose"),
-        (_, true) => Some("steps"),
-        _ => None,
-    };
-    let Some(gone) = sonny_keys_gone(text, &["steps", "verbose"])? else {
-        return Ok(None);
-    };
-    let Some(view) = view else {
-        return Ok(Some(gone));
-    };
-    let mut expected: toml::Table = gone.parse().map_err(drop)?;
-    if let Some(toml::Value::Table(sonny)) = expected.get_mut("sonny") {
-        sonny.insert("view".into(), toml::Value::String(view.into()));
-    }
-    let mut new = String::new();
-    let mut added = false;
-    for raw in gone.split_inclusive('\n') {
-        new.push_str(raw);
-        let heading = raw.trim().strip_prefix("[sonny]");
-        if !added
-            && heading.is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with('#'))
-        {
-            if !raw.ends_with('\n') {
-                new.push('\n');
-            }
-            new.push_str(&format!("view = \"{view}\"\n"));
-            added = true;
-        }
-    }
-    match new.parse::<toml::Table>() {
-        Ok(parsed) if added && parsed == expected => Ok(Some(new)),
-        _ => Err(()),
-    }
-}
-
-/// `text` as [`rewrite`] writes it for [`TAB_WORDS`]: none when `[sonny]`
-/// sets neither `task_windows` nor `side_chat = "fork"`. The key is
-/// renamed and the value said again, on their own lines, each comment
-/// kept. What is written must parse to the config with only those
-/// changed, so a `most_task_tabs` set already, or a line the rewrite
-/// does not find, is an error.
-fn tab_words(text: &str) -> Result<Option<String>, ()> {
-    use toml::Value;
-    let old: toml::Table = text.parse().map_err(drop)?;
-    let Some(sonny) = old.get("sonny").and_then(Value::as_table) else {
-        return Ok(None);
-    };
-    let fork = sonny.get("side_chat").and_then(Value::as_str) == Some("fork");
-    if !fork && !sonny.contains_key("task_windows") {
-        return Ok(None);
-    }
-    let mut expected = old.clone();
-    let Some(Value::Table(sonny)) = expected.get_mut("sonny") else {
-        return Err(());
-    };
-    if let Some(most) = sonny.remove("task_windows")
-        && sonny.insert("most_task_tabs".into(), most).is_some()
-    {
-        return Err(());
-    }
-    if fork {
-        sonny.insert("side_chat".into(), Value::String("work".into()));
-    }
-    let mut table = String::new();
-    let mut new = String::new();
-    for raw in text.split_inclusive('\n') {
-        let trimmed = raw.trim_start();
-        let indent = &raw[..raw.len() - trimmed.len()];
-        // A heading, `[sonny]`, a comment after it or not.
-        if let Some(heading) = trimmed
-            .strip_prefix('[')
-            .filter(|rest| !rest.starts_with('['))
-            && let Some((name, _)) = heading.split_once(']')
-        {
-            table = name.trim().to_owned();
-        }
-        let line = match (table == "sonny", trimmed.split_once('=')) {
-            (true, Some((key, rest))) if key.trim() == "task_windows" => {
-                format!("{indent}most_task_tabs ={rest}")
-            }
-            (true, Some((key, rest))) if key.trim() == "side_chat" => {
-                let value = rest.trim_start();
-                match value
-                    .strip_prefix("\"fork\"")
-                    .or(value.strip_prefix("'fork'"))
-                {
-                    Some(after) => format!("{indent}side_chat = \"work\"{after}"),
-                    None => raw.to_owned(),
-                }
-            }
-            _ => raw.to_owned(),
-        };
-        new.push_str(&line);
-    }
-    match new.parse::<toml::Table>() {
-        Ok(parsed) if parsed == expected => Ok(Some(new)),
-        _ => Err(()),
-    }
-}
-
-/// `text` without the `[sonny]` keys `gone`: none when it sets none of
-/// them. Their lines go, a list run over several lines whole, and every
-/// other line stays as written. What is written must parse to the config
-/// with only those keys gone, so a key lines can't take away (a dotted
-/// key, an inline table) is an error.
-fn sonny_keys_gone(text: &str, gone: &[&str]) -> Result<Option<String>, ()> {
-    let old: toml::Table = text.parse().map_err(drop)?;
-    let mut expected = old.clone();
-    let Some(toml::Value::Table(sonny)) = expected.get_mut("sonny") else {
-        return Ok(None);
-    };
-    if gone
-        .iter()
-        .filter(|key| sonny.remove(**key).is_some())
-        .count()
-        == 0
-    {
-        return Ok(None);
-    }
-    let (mut table, mut list) = (String::new(), false);
-    let mut new = String::new();
-    for raw in text.split_inclusive('\n') {
-        let trimmed = raw.trim();
-        if list {
-            list = !trimmed.contains(']');
-            continue;
-        }
-        // A heading, `[sonny]`, a comment after it or not.
-        if let Some(heading) = trimmed
-            .strip_prefix('[')
-            .filter(|rest| !rest.starts_with('['))
-            && let Some((name, _)) = heading.split_once(']')
-        {
-            table = name.trim().to_owned();
-        }
-        let set = trimmed.split_once('=');
-        if let Some((key, value)) = set
-            && table == "sonny"
-            && gone.contains(&key.trim())
-        {
-            let value = value.trim();
-            list = value.starts_with('[') && !value.contains(']');
-            continue;
-        }
-        new.push_str(raw);
-    }
-    match new.parse::<toml::Table>() {
-        Ok(parsed) if parsed == expected => Ok(Some(new)),
-        _ => Err(()),
-    }
-}
-
 /// The `sonny-config` skill: where the settings live and every key of the
 /// file, from [`SETTINGS`], so it says what this Sonny reads.
 pub fn skill() -> String {
@@ -867,6 +617,12 @@ pub fn skill() -> String {
         .iter()
         .map(|setting| {
             let values = match setting.values {
+                _ if setting.key == OPENS => "`folder`, or an agent's whole name".to_owned(),
+                _ if setting.key == VOICE => format!(
+                    "Nova Sonic's {}; GPT-Live's {}",
+                    SONIC_VOICES.join(", "),
+                    LIVE_VOICES.join(", ")
+                ),
                 [] if number(setting) => "a whole number".to_owned(),
                 [] if span(setting) => "a span, as `30s`, `15m` or `1h`".to_owned(),
                 [] => "a name".to_owned(),
@@ -923,14 +679,17 @@ pub struct View {
     typing: Option<String>,
     /// What the last change came to: saved, or why not.
     said: Option<Result<String, String>>,
+    /// The agent the window shows, which `sonny opens` steps to.
+    shown: Option<String>,
 }
 
 impl View {
-    /// The file as it is; an unreadable or invalid one is refused, as
-    /// every other reader refuses it.
-    pub fn open() -> Result<Self, String> {
+    /// The file as it is, in the window of agent `shown`; an unreadable
+    /// or invalid one is refused, as every other reader refuses it.
+    pub fn open(shown: &str) -> Result<Self, String> {
         let path = agent_client::config::path().ok_or("HOME is not set")?;
         let mut view = Self::at(path);
+        view.shown = Some(shown.to_owned());
         view.values = view.read()?;
         Ok(view)
     }
@@ -948,6 +707,7 @@ impl View {
             picker: crate::list::Picker::new(rows, 0),
             typing: None,
             said: None,
+            shown: None,
         }
     }
 
@@ -1027,6 +787,23 @@ impl View {
         });
     }
 
+    /// Setting `at`'s values and default: the voice's are those of the
+    /// model the file names, GPT-Live's or Nova Sonic's.
+    fn choices(&self, at: usize) -> (&'static [&'static str], &'static str) {
+        let setting = &SETTINGS[at];
+        if setting.key != VOICE {
+            return (setting.values, setting.default);
+        }
+        let model = SETTINGS.iter().position(|s| s.key == VOICE_MODEL);
+        let live = model
+            .and_then(|model| self.values[model].as_deref())
+            .is_some_and(|model| model.starts_with("openai/"));
+        match live {
+            true => (LIVE_VOICES, LIVE_VOICES[0]),
+            false => (SONIC_VOICES, SONIC_VOICES[0]),
+        }
+    }
+
     /// The next of the picked setting's values, `by` steps on, through
     /// its default and round again.
     fn step(&mut self, by: isize) {
@@ -1038,11 +815,16 @@ impl View {
             return;
         }
         // The default first, then each value that is not the default
-        // written out.
-        let values: Vec<&str> = (setting.values.iter())
-            .copied()
-            .filter(|value| *value != setting.default)
-            .collect();
+        // written out: for what sonny opens, the folder, then the agent
+        // this window shows; for the voice, its model's.
+        let (choices, default) = self.choices(at);
+        let values: Vec<&str> = match setting.key {
+            OPENS => self.shown.as_deref().into_iter().collect(),
+            _ => (choices.iter())
+                .copied()
+                .filter(|value| *value != default)
+                .collect(),
+        };
         let now = match &self.values[at] {
             None => 0,
             Some(value) => (values.iter())
@@ -1141,12 +923,17 @@ impl View {
             .unwrap_or(0);
         let value = |at: usize| match &self.values[at] {
             Some(value) => value.clone(),
-            None => SETTINGS[at].default.to_owned(),
+            None => self.choices(at).1.to_owned(),
         };
-        // Values past this many columns are cut, so the labels line up.
+        // Values past this many columns are cut, so the labels line up; a
+        // default never is.
         const VALUE_MAX: usize = 16;
+        let most = |at: usize| VALUE_MAX.max(SETTINGS[at].default.width());
         let values_wide = (shown.iter())
-            .map(|(row, _)| value(self.listed[*row]).width().min(VALUE_MAX))
+            .map(|(row, _)| {
+                let at = self.listed[*row];
+                value(at).width().min(most(at))
+            })
             .max()
             .unwrap_or(0);
         let mut lines = Vec::new();
@@ -1164,7 +951,7 @@ impl View {
             let typed = (i == pick).then_some(self.typing.as_ref()).flatten();
             let shown = match typed {
                 Some(typed) => typed.clone(),
-                None => crate::transcript::cut(&value(at), VALUE_MAX),
+                None => crate::transcript::cut(&value(at), most(at)),
             };
             let pad = " ".repeat(wide.saturating_sub(setting.name.width()));
             let gap = " ".repeat(values_wide.saturating_sub(shown.width()) + 2);
@@ -1284,116 +1071,6 @@ mod tests {
         view.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
     }
 
-    #[test]
-    fn a_line_depth_set_for_sonny_moves_to_the_daemon() {
-        // Into the daemon's table where there is one, the rest as written.
-        let text = "# mine\n[sonny]\nchime = true\ntask_depth = 3\n\n[daemon]\nload = 0\n";
-        assert_eq!(
-            depth_moved(text),
-            Ok(Some(
-                "# mine\n[sonny]\nchime = true\n\n[daemon]\ndepth = 3\nload = 0\n".into()
-            ))
-        );
-        // Into one of its own where there is none.
-        assert_eq!(
-            depth_moved("[sonny]\ntask_depth = 0\n"),
-            Ok(Some("[sonny]\n\n[daemon]\ndepth = 0\n".into()))
-        );
-        // One the daemon's table sets already stays as set.
-        assert_eq!(
-            depth_moved("[daemon]\ndepth = 4\n[sonny]\ntask_depth = 3\n"),
-            Ok(Some("[daemon]\ndepth = 4\n[sonny]\n".into()))
-        );
-        // A heading with a comment after it is its table all the same.
-        assert_eq!(
-            depth_moved("[sonny] # mine\ntask_depth = 3\n[daemon] # its\nload = 0\n"),
-            Ok(Some(
-                "[sonny] # mine\n[daemon] # its\ndepth = 3\nload = 0\n".into()
-            ))
-        );
-        // Nothing to move.
-        assert_eq!(depth_moved("[sonny]\nchime = true\n"), Ok(None));
-        // A key lines can't move is left for the reader's error.
-        assert_eq!(depth_moved("sonny.task_depth = 3\n"), Err(()));
-    }
-
-    #[test]
-    fn the_judge_table_is_renamed_the_reviewer_s() {
-        // Its heading only: keys, comments and the rest as written.
-        let text = "# mine\nmodel = \"a/b\"\n\n[judge] # cheap\nmodel = \"c/d\"\neffort = \"low\"\n\n[sonny]\nchime = true\n";
-        assert_eq!(
-            reviewer_named(text),
-            Ok(Some(
-                "# mine\nmodel = \"a/b\"\n\n[reviewer] # cheap\nmodel = \"c/d\"\neffort = \"low\"\n\n[sonny]\nchime = true\n".into()
-            ))
-        );
-        // Nothing to rename.
-        assert_eq!(reviewer_named("[sonny]\nchime = true\n"), Ok(None));
-        // Lines can't rename these: left for the reader's error.
-        assert_eq!(reviewer_named("judge.model = \"c/d\"\n"), Err(()));
-        assert_eq!(reviewer_named("judge = { model = \"c/d\" }\n"), Err(()));
-        assert_eq!(
-            reviewer_named("[judge]\nmodel = \"c/d\"\n[reviewer]\neffort = \"low\"\n"),
-            Err(())
-        );
-    }
-
-    #[test]
-    fn quiet_mode_s_keys_go_and_the_rest_stays_as_written() {
-        let text = "[sonny]\nchime = true\nhours = [\"Mon-Fri 09:00-19:00\"]  # mine\nquiet_after = \"45m\"\nverbose = true\n\n[daemon]\ndepth = 2\n";
-        assert_eq!(
-            quiet_gone(text),
-            Ok(Some(
-                "[sonny]\nchime = true\nverbose = true\n\n[daemon]\ndepth = 2\n".into()
-            ))
-        );
-        // A list over several lines goes whole.
-        let text = "[sonny]\nhours = [\n  \"Mon-Fri 09:00-19:00\",\n  \"Sat 10:00-12:00\",\n]\nchime = true\n";
-        assert_eq!(quiet_gone(text), Ok(Some("[sonny]\nchime = true\n".into())));
-        // A heading with a comment after it is the table all the same.
-        assert_eq!(
-            quiet_gone("[sonny] # mine\nhours = [\"Mon 09:00-17:00\"]\nchime = true\n"),
-            Ok(Some("[sonny] # mine\nchime = true\n".into()))
-        );
-        // Nothing to take away, here or in another table.
-        assert_eq!(quiet_gone("[sonny]\nchime = true\n"), Ok(None));
-        assert_eq!(quiet_gone("[daemon]\ndepth = 2\n"), Ok(None));
-        // A key lines can't take away is left for the reader's error.
-        assert_eq!(quiet_gone("sonny.quiet_after = \"30m\"\n"), Err(()));
-    }
-
-    #[test]
-    fn the_removed_checks_keys_go_and_the_rest_stays_as_written() {
-        let text = "[sonny]\nchime = true\nneeds_check = false\ntask_done_check = 24  # mine\nverbose = true\n";
-        assert_eq!(
-            checks_gone(text),
-            Ok(Some("[sonny]\nchime = true\nverbose = true\n".into()))
-        );
-        assert_eq!(checks_gone("[sonny]\nchime = true\n"), Ok(None));
-        assert_eq!(checks_gone("sonny.needs_check = false\n"), Err(()));
-    }
-
-    #[test]
-    fn the_board_quiet_timer_s_key_goes_and_the_rest_stays_as_written() {
-        let text = "[sonny]\nboards = true\nhold_quiet = 30  # mine\nchime = true\n";
-        assert_eq!(
-            hold_quiet_gone(text),
-            Ok(Some("[sonny]\nboards = true\nchime = true\n".into()))
-        );
-        assert_eq!(hold_quiet_gone("[sonny]\nchime = true\n"), Ok(None));
-        assert_eq!(hold_quiet_gone("sonny.hold_quiet = 0\n"), Err(()));
-        // The config refuses the key, and reads what is left.
-        let dir = std::env::temp_dir().join(format!("hold-quiet-gone-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("config.toml");
-        std::fs::write(&file, "[sonny]\nhold_quiet = 0\n").unwrap();
-        assert!(agent_client::config::read(&file).is_err());
-        assert!(rewrite(&file, hold_quiet_gone));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[sonny]\n");
-        assert!(agent_client::config::read(&file).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// The longest a setting's label runs, as the Rulebook's `label-max`.
     const LABEL_MAX: usize = 70;
 
@@ -1414,6 +1091,7 @@ mod tests {
                 // Wide enough for a text width.
                 (true, _) => "70",
                 (_, true) => "15m",
+                _ if setting.key == VOICE_MODEL => "openai/gpt-live-1.1",
                 _ => "a/b",
             };
             let value = setting.values.last().copied().unwrap_or(named);
@@ -1449,7 +1127,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 39);
+        assert_eq!(listed().len(), 47);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
@@ -1460,6 +1138,9 @@ mod tests {
             "sonny.commons_invite_tokens",
             "sonny.tool_processes",
             "sonny.lookout_waiting",
+            "sonny.voice.model",
+            "sonny.voice.region",
+            "sonny.voice.profile",
         ] {
             let at = SETTINGS.iter().position(|s| s.key == key).unwrap();
             assert!(!listed().contains(&at), "{key}");
@@ -1513,7 +1194,7 @@ mod tests {
             text(&rows)
         );
         // Down past the eighth row scrolls, the pick in view.
-        for _ in 0..9 {
+        for _ in 0..12 {
             press(&mut view, KeyCode::Down);
         }
         let rows = view.rows(100, 40);
@@ -1528,10 +1209,7 @@ mod tests {
         // Up from the first wraps to the last.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         press(&mut view, KeyCode::Up);
-        assert_eq!(
-            view.picked().map(|at| SETTINGS[at].name),
-            Some("start at boot")
-        );
+        assert_eq!(view.picked().map(|at| SETTINGS[at].name), Some("speaker"));
         // Typing narrows, best first, without group names.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         for c in "view".chars() {
@@ -1563,91 +1241,6 @@ mod tests {
             "↑↓ pick · enter choose · esc close"
         );
         assert_eq!(view.keys(30).to_string(), "enter choose · esc close");
-    }
-
-    #[test]
-    fn steps_and_verbose_become_one_view_once() {
-        // Verbose on is every tool call, whatever steps says.
-        assert_eq!(
-            view_one("# mine\n[sonny] # me\nchime = true\nsteps = true\nverbose = true\n"),
-            Ok(Some(
-                "# mine\n[sonny] # me\nview = \"verbose\"\nchime = true\n".into()
-            ))
-        );
-        assert_eq!(
-            view_one("[sonny]\nsteps = true\nverbose = false\n[daemon]\ndepth = 2\n"),
-            Ok(Some(
-                "[sonny]\nview = \"steps\"\n[daemon]\ndepth = 2\n".into()
-            ))
-        );
-        // Neither on is the words, the default: no line.
-        assert_eq!(
-            view_one("[sonny]\nsteps = false\nchime = true\n"),
-            Ok(Some("[sonny]\nchime = true\n".into()))
-        );
-        // A view set already stays as set.
-        assert_eq!(
-            view_one("[sonny]\nview = \"words\"\nverbose = true\n"),
-            Ok(Some("[sonny]\nview = \"words\"\n".into()))
-        );
-        // Nothing to rewrite, and lines that can't be rewritten.
-        assert_eq!(view_one("[sonny]\nchime = true\n"), Ok(None));
-        assert_eq!(view_one("[daemon]\ndepth = 2\n"), Ok(None));
-        assert_eq!(view_one("sonny.verbose = true\n"), Err(()));
-        // A switch that is not true or false is left as written.
-        assert_eq!(view_one("[sonny]\nsteps = \"true\"\n"), Err(()));
-        assert_eq!(view_one("[sonny]\nsteps = true\nverbose = 1\n"), Err(()));
-        // What it writes, the reader takes.
-        let dir =
-            std::env::temp_dir().join(format!("sonny-config-view-one-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, "[sonny]\nsteps = true\n").unwrap();
-        assert!(agent_client::config::read(&path).is_err());
-        assert!(rewrite(&path, view_one));
-        assert_eq!(
-            agent_client::config::read(&path).unwrap().sonny.view,
-            agent_client::config::View::Steps
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn task_windows_and_a_fork_side_chat_take_the_rulebooks_words_once() {
-        assert_eq!(
-            tab_words(
-                "# mine\n[sonny] # me\n  task_windows = 8 # few\nside_chat = \"fork\" # all\n"
-            ),
-            Ok(Some(
-                "# mine\n[sonny] # me\n  most_task_tabs = 8 # few\nside_chat = \"work\" # all\n"
-                    .into()
-            ))
-        );
-        // Another table's keys of the same names are not Sonny's.
-        assert_eq!(
-            tab_words("[sonny]\nside_chat = \"answer\"\n[daemon]\ndepth = 2\n"),
-            Ok(None)
-        );
-        // A key set under both names, or one lines can't rename, stays.
-        assert_eq!(
-            tab_words("[sonny]\ntask_windows = 8\nmost_task_tabs = 4\n"),
-            Err(())
-        );
-        assert_eq!(tab_words("sonny.task_windows = 8\n"), Err(()));
-        // What it writes, the reader takes.
-        let dir =
-            std::env::temp_dir().join(format!("sonny-config-tab-words-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, "[sonny]\ntask_windows = 8\nside_chat = 'fork'\n").unwrap();
-        assert!(agent_client::config::read(&path).is_err());
-        assert!(rewrite(&path, tab_words));
-        let sonny = agent_client::config::read(&path).unwrap().sonny;
-        assert_eq!(sonny.most_task_tabs, 8);
-        assert_eq!(sonny.side_chat, agent_client::config::SideChat::Work);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1816,6 +1409,92 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "[sonny]\nbogus = \"x\"\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_voice_steps_through_the_voices_of_the_model_the_file_names() {
+        let dir = std::env::temp_dir().join(format!("sonny-config-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let voice = || agent_client::config::read(&path).unwrap().sonny.voice;
+        let mut view = View::at(path.clone());
+        view.values = view.read().unwrap();
+        find(&mut view, "voice");
+        let row = |view: &View| {
+            (view.rows(120, 20).iter())
+                .map(|line| line.to_string())
+                .find(|line| line.contains("the voice /voice speaks in"))
+                .unwrap()
+        };
+        // Nova Sonic's by default: matthew, then the next of its voices.
+        assert!(row(&view).contains("matthew"), "{}", row(&view));
+        press(&mut view, KeyCode::Right);
+        assert_eq!(voice().voice(), "tiffany");
+        // GPT-Live's once the file names it: marin unset, then cedar.
+        std::fs::write(&path, "[sonny.voice]\nmodel = \"openai/gpt-live-1.1\"\n").unwrap();
+        view.values = view.read().unwrap();
+        assert!(row(&view).contains("marin"), "{}", row(&view));
+        press(&mut view, KeyCode::Right);
+        assert_eq!(voice().voice(), "cedar");
+        press(&mut view, KeyCode::Left);
+        assert_eq!(voice().voice, None);
+        assert!(skill().contains("GPT-Live's marin, cedar"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_sonny_opens_steps_between_the_folder_and_the_agent_the_window_shows() {
+        let dir = std::env::temp_dir().join(format!("sonny-config-opens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut view = View::at(path.clone());
+        view.shown = Some("work.lead".into());
+        view.values = view.read().unwrap();
+        find(&mut view, "sonny opens");
+        let opens = || agent_client::config::read(&path).unwrap().sonny.opens;
+        // The default, whole and muted.
+        let row = |view: &View| {
+            (view.rows(120, 20).iter())
+                .map(|line| line.to_string())
+                .find(|line| line.contains("sonny opens"))
+                .unwrap()
+        };
+        assert!(
+            row(&view).contains("this folder's lead  "),
+            "{}",
+            row(&view)
+        );
+        press(&mut view, KeyCode::Right);
+        assert_eq!(
+            opens(),
+            agent_client::config::Opens::Agent("work.lead".into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[sonny]\nopens = \"work.lead\"\n"
+        );
+        assert!(row(&view).contains("work.lead"), "{}", row(&view));
+        // Back to the folder: the key taken out.
+        press(&mut view, KeyCode::Right);
+        assert_eq!(opens(), agent_client::config::Opens::Folder);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("opens"));
+        press(&mut view, KeyCode::Left);
+        assert_eq!(
+            opens(),
+            agent_client::config::Opens::Agent("work.lead".into())
+        );
+        // Another agent set in the file steps to this window's.
+        std::fs::write(&path, "[sonny]\nopens = \"other.lead\"\n").unwrap();
+        view.values = view.read().unwrap();
+        press(&mut view, KeyCode::Right);
+        assert_eq!(
+            opens(),
+            agent_client::config::Opens::Agent("work.lead".into())
+        );
+        assert!(skill().contains("| `sonny.opens` |"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

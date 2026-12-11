@@ -74,7 +74,8 @@ each other and the daemon through their tools (`send_message`, `wait`,
 ## Projects and leads
 
 ```sh
-sonny                              # Open this folder's last-messaged lead (creates one if needed)
+sonny                              # Open what [sonny] opens says: this folder's last-messaged lead (creates one if needed), the default, or one agent from any folder
+sonny . | sonny DIR                # Open that folder's lead, whatever [sonny] opens says
 sonny --model PROVIDER/MODEL       # Same, choosing the model on first creation
 sonny --lead NAME                  # Open a specific peer lead in this folder
 sonny --new-lead [NAME]            # Create a new peer lead (auto-numbered as lead.2 if omitted)
@@ -86,12 +87,14 @@ sonny --agent NAME                 # Open any specific agent directly
 - **Git repositories:** Sonny resolves the nearest `.agents/project.toml` in the repo (or creates one at the repo root), so running inside `src/` or a task worktree reaches the main checkout's lead. Subfolders become separate projects once they have their own `.agents/project.toml` (created by `new_project`).
 - **Outside git:** The current directory is its own project.
 - **Umbrella folders:** Setting `subfolders = "project"` in `.agents/project.toml` routes subfolders without their own project file (including nested git repos) to that parent lead.
-- Sonny refuses to create a lead inside `~/.agent` task folders.
+- Sonny refuses to create a lead inside `~/.agent` task folders, or in your home folder itself (`home_folder:`); a lead made there before still opens, and the folders below are folders like any other.
+- `[sonny] opens = "work.lead"` (or picked in `sonny setup` or `/config`) makes a bare `sonny` open that agent from any folder, making nothing; one that is not there is said in one line and nothing opens. `"folder"`, the default, is this folder's lead.
 
 <details>
 <summary><strong>Full details: projects and leads</strong></summary>
 
-    sonny                                    # this folder's lead, the one last written to
+    sonny                                    # this folder's lead, the one last written to, or what [sonny] opens names
+    sonny . | sonny DIR                      # that folder's lead, whatever [sonny] opens says
     sonny --model PROVIDER/MODEL             # the same, making the project the first time
     sonny --lead NAME                        # another of the folder's leads
     sonny --new-lead [NAME]                  # a new lead for the folder
@@ -111,7 +114,25 @@ them that has no project file of its own, a repository among them, opens
 that project's lead (the nearest project above decides; the home folder's
 file never does). A lead made below another project's folder says which
 lead holds the folder above. Sonny refuses to make a lead in a task's own
-folder under `~/.agent`.
+folder under `~/.agent`, and in the home folder itself, whose `.agents` is
+your own (skills, profiles, memory), as git makes no repository outside
+one: `home_folder: ~ is your home folder, not a project`. A lead made there
+before still opens, and the folders below it are folders like any other;
+the new_project tool refuses the home folder too.
+
+A bare `sonny` opens what `[sonny] opens` says, as a browser's "on
+startup" setting picks its first page: `"folder"`, the default, the lead of
+the folder it runs in, as above; or an agent by its whole name, such as
+`"work.lead"`, from any folder, making nothing, as `sonny --agent NAME`
+does. An agent named that is not there is said
+(`work.lead is not there; sonny . opens this folder's lead`) and nothing
+opens: it never falls back to the folder. `sonny .` or `sonny DIR` opens
+that folder's lead whatever the setting, as `code .` does; `--lead` and
+`--new-lead` are the start folder's leads either way, and a folder named as
+one of Sonny's commands is `./status`. Setup asks for it after the model
+(this folder's lead, each lead on the daemon, or a name typed), `sonny
+setup --opens folder|AGENT` sets it without asking, and `/config` steps it
+between the folder and the agent its window shows.
 
 </details>
 
@@ -169,13 +190,19 @@ chat keeps to its agent, and `/new` is for the main window only.
 Press `/projects` (or `←` on an empty composer) to browse all projects in place, with the side pane previewing the selected project's agents:
 
 - Rows stay in stable title order; nested projects indent beneath parent folders; `superlead` projects are tagged `superlead`; projects inactive for 7+ days fold into `▸ N idle projects`.
+- A project is a folder's own lead (`shop.lead`). A folder's other leads (`shop.lead.billing`), whatever made them, are listed apart under `▸ N other leads`, between the projects and the idle fold; folded by default, opened and closed like the idle fold, with those quiet for 7+ days folded inside it to `▸ N idle leads`.
 - **Keys:** `↑`/`↓` select, `Enter`/`→` open lead, `←` jump to parent project, `Ctrl+F` filter, `Esc` return.
+- **Pinned agents:** `/pin` in any agent's window (or `p` on a project's row, or on an agent picked in the pane's list) pins it at the top of Projects, numbered; `←` then its number (`1`–`9`) opens it from anywhere. The same again unpins; nine at most.
 - **Fast switching inside a project (empty composer):**
   - `Alt+←` / `Alt+→` (or `Ctrl+←` / `Ctrl+→`): step through agents in this project.
   - `→` (or `Tab`): move keyboard focus to the side pane (`←` returns from page 1).
   - `Alt+N` (or click `← ? N` in the footer): jump to the next agent needing your approval or answer across **any** project, landing on its card.
 
 ![Projects at 150, 120, 60 and 44 columns: a superlead with two projects under it, a third outside it, four idle projects folded; the pane shows the picked project's agents where there is room](../docs/sonny/projects-projects.png)
+
+![Projects with four other leads of folders opened below the projects, one of them quiet and folded inside, at 150, 120, 60 and 44 columns; the pane shows the picked lead's agents where there is room](../docs/sonny/projects-other-leads-dark.png)
+
+![Projects with three agents pinned above the projects, one of them not there any more, and none, at 150, 120, 60 and 44 columns](../docs/sonny/projects-pinned.png)
 
 <details>
 <summary><strong>Full details: projects</strong></summary>
@@ -189,13 +216,44 @@ them. The project you are in is bold. A project whose folder is inside
 another's hangs under it, and a superlead's row says a muted `superlead`.
 Rows keep the order of their titles, so none moves when an agent starts or
 ends a turn. Projects none of whose agents had a turn in seven days fold to
-`▸ N idle projects`. `↑` `↓` pick, `enter` or `→` goes to the picked
+`▸ N idle projects`. A project is a folder's own lead; the folder's other
+leads (`shop.lead.billing`), whatever made them, are not projects: they are
+listed apart, folded to `▸ N other leads` between the projects and the idle
+ones, each row the lead as it is (its title, else `shop lead billing`),
+its mark and counts, with those quiet for seven days folded inside it to
+`▸ N idle leads`. `enter` or `→` opens a fold and `←` or `enter` folds it
+again; the window's own lead opens the folds it is in, and `ctrl+f` finds
+the other leads too, under their fold standing open. `↑` `↓` pick, `enter` or `→` goes to the picked
 project's lead as `/switch` does, `←` goes to the project that holds it,
 `ctrl+f` narrows the rows by title and name, in the find field on the
 row under the page's title, and `esc` puts back the
 conversation and what the pane showed. The empty composer says
 `← projects`. Zen, a side chat and an agent shown beside keep you where you
 are: `←` there does nothing.
+
+**Pinned agents** are the few you want closer than their project: a lead
+or a task from any project. Each is a numbered row at the top of
+Projects, under a muted `Pinned`: its number, its state mark, its title
+and its name, a link. `1` to `9` go to that agent at once, wherever the
+pick is, by the name the pin holds, so `←` then a number works before
+Projects has read anything (on the agent you are on, the view closes;
+while you find, a number is typed). `↑` from the first project goes into
+Pinned and the pane follows to that agent's project; `enter` or `→` goes
+to it. `/pin` in any agent's window pins that agent (`pinned as 3 · ← 3
+opens it`), and reads "Unpin this agent" while it is pinned; `p` on a
+project's row in Projects pins its lead, `p` on a pinned row unpins it,
+and `p` on the agent picked in the pane's list of agents pins it there,
+its row unchanged. Nine at most (`9 pinned · unpin one first`). Numbers
+are the order you pinned in and move only when you unpin. Nothing pins or
+unpins for you: a done agent keeps its row and mark, and one not there any
+more keeps its row in muted words, its number answered `NAME is not
+there`, until `p` clears it. With nothing pinned the section is not drawn.
+The pins are one small file beside the store (`STORE.pinned`, a name a
+line), shared by every window and replaced whole by a rename under a
+lock beside it; a window
+reads it as it starts and as Projects opens, and writes it, beside the
+window, never while drawing or taking a key. Their marks and titles come
+from what Projects already reads.
 
 Inside a project, with nothing typed, `→` gives the keys to the pane as
 `tab` does, and `←` at the pane's first page, with nothing left to close,
@@ -205,8 +263,19 @@ its ends, as a multiplexer's previous and next tab: the window becomes that
 agent's, and from one the list does not show they go to the lead. With
 words typed, all of them move the cursor.
 
-The footer says `← ? N` for the agents that need you in every other
-project: a call held for your approval, or a question still open. The
+`ctrl+6` (or `ctrl+^`, as some terminals report it) makes the window the
+agent it showed before, as `/switch` makes it, and pressed again comes
+back, as vim's `ctrl+^` and tmux's `last-window` do. Before is whatever
+the window showed last, however it went: `/switch`, a click, `enter`,
+`alt+n`, `alt+←` and `alt+→`, or `ctrl+6` itself. Each window has its own,
+and none is kept past the window. It types nothing, so with words typed it
+goes too and takes them along, as `alt+n` does. With none before it says
+`no agent before this one`; an agent removed since is named with `is not
+there`, and the window stays. Zen, a side chat and an agent shown beside
+keep you where you are: there it does nothing.
+
+The footer says `← ? N` for what waits on you in every other project:
+an agent's call held for your approval, or each question still open. The
 muted `←` is the key that shows them, and tells this `?` from the
 project's own; it is drawn whatever is typed. It is not there at none, it
 gives way whole, and a click on it opens **Projects**. `alt+n`, typed or
@@ -585,10 +654,11 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Setting | `~/.agent/config.toml` | `.agents/project.toml` | Default / values |
 | --- | --- | --- | --- |
 | Lead effort | `[sonny] lead_effort` | `effort` | Model default (`low`, `medium`, `high`, `xhigh`, `max`) |
+| Lead speed tier | `[sonny] lead_speed` | `speed` | `standard` (`fast`, `ultrafast`) |
 | Task model | *(lead's model)* | `task_model` | Lead's model |
 | Task effort | `[sonny] task_effort` | `task_effort` | Lead's effort (same model) or model default |
 | Task speed tier | `[sonny] task_speed` | `task_speed` | `standard`, `fast`, or `ultrafast` |
-| Reviewer model & effort | `[reviewer] model`, `effort` | — | Agent's own model ([REVIEWER.md](REVIEWER.md)) |
+| Reviewer model, effort & speed | `[reviewer] model`, `effort`, `speed` | — | Agent's own model ([REVIEWER.md](REVIEWER.md)); `standard` |
 | Reviewer timeout | `[reviewer] timeout_ms` | — | `90000` ms (`0` = unlimited) |
 | Default permissions row | `[sonny] default_permissions` | — | `"auto"` (or custom `[sonny.permissions.NAME]`) |
 | Code mode | `[sonny] code_mode` | — | `true` |
@@ -600,11 +670,13 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Margin behavior & limits | `[sonny] margin_opens`, `margin_notes`, `margin_note_lines` | — | `"always"` (`unless-closed`, `never`); `6` notes; `40` rows |
 | Custom margin notes | `[sonny.notes.NAME]` | — | `markdown`, `live`, `title` |
 | Where agent links open | `[sonny] agent_opens` | — | `"tab"` or `"beside"` |
+| What a bare `sonny` opens | `[sonny] opens` | — | `"folder"` (this folder's lead) or an agent's whole name |
 | Task tab policy | `[sonny] task_tabs`, `most_task_tabs` | — | `"asked"` (`every`); `32` tabs (`0` = unlimited) |
 | Task worktree retention | `[sonny] task_worktrees` | — | `15` (min `1`; oldest idle clean worktrees pruned) |
 | Decision deadline | `[sonny] ask_wait_minutes` | — | `60` (`0` = always wait) |
 | Away, and back | `[sonny] away_minutes` | — | `20` (`0` = never): minutes without your use of any window or a message through `sonny acp` before every lead is told you are away; it raises only decisions until you are back, then gives the rest in one message. A lead hears you are back when you look at it: use its window, open it, switch to it, or write to it through `sonny acp`; the others stay away until you do. On, Sonny starts its scheduler, which tells them, with no automation; a lead the daemon did not answer for is told again each minute |
 | Start daemon at boot | `[sonny] start_at_boot` | — | `false` |
+| Auto update (release install) | `[sonny] auto_update` | — | `true` |
 | External lookout sources | `[sonny.sources.NAME]` | — | `command`, `every`, `digest`, `steer`, `watch`, `wants`, `icon` |
 | Lookout note trailer | `[sonny] lookout_trailer` | — | Default quiet-unless-urgent rule (`""` for none) |
 
@@ -621,10 +693,11 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | What | `~/.agent/config.toml` | `.agents/project.toml` |
 | --- | --- | --- |
 | A new lead's effort | `[sonny] lead_effort` | `effort` |
+| A new lead's speed (`standard`, `fast` or `ultrafast`) | `[sonny] lead_speed` | `speed` |
 | Each new task's model | (the lead's) | `task_model` |
 | Each new task's effort | `[sonny] task_effort` | `task_effort` |
 | Each new task's speed (`standard`, `fast` or `ultrafast`) | `[sonny] task_speed` | `task_speed` |
-| The reviewer's model, for agents in Auto ([REVIEWER.md](REVIEWER.md)) | `[reviewer] model`, `effort` | |
+| The reviewer's model, for agents in Auto ([REVIEWER.md](REVIEWER.md)) | `[reviewer] model`, `effort`, `speed` | |
 | How long a call in Auto waits for the reviewer's verdict before it is denied as not reviewed | `[reviewer] timeout_ms` (90000 by default, as Codex's; 0 for as long as it takes) | |
 | What `/side`'s copy may do | `[sonny] side_chat` (`work`, the default, or `answer`) | |
 | The chime, and what the conversation shows | `[sonny] chime` (true or false), `view` (`words`, the default, `steps` or `verbose`) | |
@@ -642,14 +715,15 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | Task tabs a lead keeps open | `[sonny] most_task_tabs` (32 by default, 0 for no limit) | |
 | Task folders kept in `~/.agent/worktrees` | `[sonny] task_worktrees` (15 by default, as Codex's app keeps worktrees; at least 1) | |
 | The daemon started with the machine | `[sonny] start_at_boot` (true or false, the default) | |
+| New releases downloaded in the background and opened at the next window (release install), or said in the footer (Homebrew) | `[sonny] auto_update` (true, the default, or false) | |
 | News from outside for the lookout | `[sonny.sources.NAME] command`, `every` | |
 | What ends every lookout note | `[sonny] lookout_trailer` (by default when to reply: only with what is worth interrupting the person, and otherwise with an empty reply; `""` for none, typed as `none` in `/config`) | |
 
 `start_task` applies them in code, so the lead's prompt says nothing about
-effort; the lead names a `model` or `effort` only for one the person asks
-for. A task on its lead's model with neither set takes the lead's effort,
-as before; one on another model takes that model's own. `/model` changes a
-lead's effort after it is made.
+effort; the lead names a `model`, `effort` or `speed` only for one the person asks
+for. A task on its lead's model with neither set takes the lead's effort
+and speed, as its turn runs them; one on another model takes that model's own. `/model` changes a
+lead's effort and speed after it is made, and keeps both in its project file.
 
 </details>
 
@@ -801,7 +875,7 @@ left open closes with its window.
 
 ### T3 Code
 
-`sonny acp` speaks the Agent Client Protocol on stdio so [T3 Code](https://github.com/pingdotgg/t3code) can run Sonny as a local provider:
+`sonny acp` speaks the Agent Client Protocol on stdio, version 2 only (the v2 Preview, schema `v2.0.0-beta.4`), so [T3 Code](https://github.com/pingdotgg/t3code) can run Sonny as a local provider:
 
 1. In T3 Code **Settings**, add a manual local **ACP Registry** provider.
 2. Set executable to `sonny` (or the full path from `command -v sonny`) with argument `acp`.
@@ -811,7 +885,7 @@ left open closes with its window.
 - Each new thread creates a peer lead in the folder (named after your first prompt), or binds/creates explicitly if your first message is `/switch NAME` or `/new [NAME]`.
 - Approvals appear inline (Allow / Deny); `ask` questions render as interactive forms; autonomous lookout turns appear between your turns.
 - Tasks started during your turn open as nested child threads (`delegate_task`); tasks started during autonomous lookout turns launch as top-level threads (`t3_thread_launch`) in their worktree.
-- T3 Code's model and effort pickers list models within the bot's provider family. Thread-to-bot identity mappings live in `~/.agent/sonny/t3` and refuse recycled names or mismatched stores.
+- T3 Code's model, effort and speed pickers list models within the bot's provider family, its efforts, and the tiers its model serves. Thread-to-bot identity mappings live in `~/.agent/sonny/t3` and refuse recycled names or mismatched stores.
 
 <details>
 <summary><strong>Full details: T3 Code</strong></summary>
@@ -837,13 +911,16 @@ window does, once whichever window answers first. Questions still open when
 a thread reopens come again: a question stays open until you pick or the
 lead closes it, as in the window. One you dismiss stays open. The turns the lead takes on its own, as when the lookout
 wakes it because a task finished, show in the thread between yours, as work
-the agent started (the protocol's version 2 draft, which T3 Code speaks).
+the agent started. Sonny speaks the protocol's version 2 only, as its v2
+Preview defines it (schema `v2.0.0-beta.4`): a client asking for version 1 is
+told version 2 is the one supported.
 Each task the lead starts opens as a T3 Code thread with the task's brief as
 its first message; that thread is the task's, so it shows the task's work and
 steers it. A task started while your prompt runs is the lead thread's child,
 nested under it, opened with T3 Code's `delegate_task` (T3 Code opens it in
 the lead's folder; the task still works in its own worktree), and your
-prompt's answer waits until it is open. T3 Code's message that a child ended
+prompt's work does not show as ended until it is open, since T3 Code takes
+children only while the work runs. T3 Code's message that a child ended
 starts no turn: the lead hears of its tasks from the lookout. A task started
 in a turn the lead took on its own, which T3 Code takes no child of, opens as
 a thread of its own with `t3_thread_launch`, in the task's worktree (in the
@@ -860,7 +937,9 @@ does, each by the name its provider lists (else the name Sonny gives it, as
 people say it) beside the provider, as "Global Claude Opus 5.5 · bedrock", with the full id and
 the model list's notes, and the models only that list names, after
 "Default", the model the lead or task runs; its effort picker lists the
-family's efforts after "Default" too. A pick made before the first prompt is
+family's efforts after "Default" too, and its speed picker (category
+`speed`) standard and the tiers the model serves, every tier before there is
+a lead. A pick made before the first prompt is
 for a lead Sonny makes: a lead the thread binds to with `/switch NAME` keeps its
 own, since T3 Code puts its last pick to every new thread. One made later is
 the lead's from its next turn. A thread offers only its bot's provider family,
@@ -873,9 +952,10 @@ its lead gave the task.
 
 `sonny acp` works with any ACP client or chat bridge:
 
-- **Session discovery & switching:** Offers an `Agent` picker (`Default` or any folder lead). `session/list` returns leads (and tasks with `_meta.lead` when given a folder) keyed by lineage ID (`calc.lead.billing#7@…`); `session/resume` opens leads or tasks (`start_task` attaches `_meta.task`).
+- **Session discovery & switching:** Offers an `Agent` picker (`Default` or any folder lead). `session/list` returns leads keyed by lineage ID (`calc.lead.billing#7@…`); `session/resume` reopens one, replaying its history first when asked to with `replayFrom: {"type": "start"}`.
+- **Work as v2 shows it:** A prompt is answered with its `messageId` once it is in; the work's state comes as `state_update` (`running`, `requires_action`, `idle` with its `stopReason`), with calls a message lifted and working tasks as its `background`. Tasks the lead starts are its session's subagents. A command's output comes as a terminal once it ended; an edit comes as a diff.
 - **Multi-user attribution:** Pass `_meta.person` (`[A-Za-z0-9._-]`, 1–128 chars) on prompts and approval answers. The lead sees `[Written by ana.lopez.]`, and the Auto reviewer never treats another person's words as your consent.
-- **Questions & reactions:** Clients advertising `elicitation.form` receive structured forms for the lead and its tasks. Bidirectional emoji reactions use Sonny's `_sonny/react` extension (`{"sessionId", "emoji", "remove"?}` notifications and `{"sessionId", "messageId", "emoji", "remove"?}` requests).
+- **Questions & reactions:** Clients advertising `elicitation.form` receive structured forms for the lead, and for each task in that task's subagent session. Bidirectional emoji reactions use Sonny's `_sonny/react` extension (`{"sessionId", "emoji", "remove"?}` notifications and `{"sessionId", "messageId", "emoji", "remove"?}` requests).
 
 <details>
 <summary><strong>Full details: other ACP clients</strong></summary>
@@ -895,14 +975,39 @@ by an id that names the lead, its identity and its store's lineage
 made again under its name, or a lead of another store, is not the one
 listed, and is refused.
 
-A task the lead starts is a session too. The `start_task` call that started
-it is updated with the task's id, title and folder in its
-`_meta.task` (`{"sessionId": "calc.fix#9@…", "title": "calc.fix", "cwd": …}`),
-and `session/resume` with that id opens the task, where prompts go to it,
-not to the lead. `session/list` with a folder lists each of its leads
-followed by the tasks it started, each task naming its lead's id in
-`_meta.lead`; listed without one, it names leads only. No other bot opens
-by an id: one no lead started is refused.
+A session's prompt is answered with the `messageId` of the message it made
+as soon as the lead has it, as version 2 answers: whether it started a turn,
+joined the one running as a steer, or waits in line, the lead takes it as
+Sonny's window sends it. The work shows as the session's `state_update`:
+`running`, `requires_action` while a call of it waits for the person, then
+`idle` with its `stopReason` (`end_turn`, `cancelled`, `refusal`,
+`max_turn_requests`, or `error` with what failed). A turn that ends
+while a prompt of the session's waits in line for the next is not the
+end: the session stays `running` until that prompt's turn ends. A prompt's
+`idempotencyKey` makes a second send of it the same message. A call a
+message lifted out of its turn goes on as the session's `background` work,
+as does each task while it works. Messages the lead takes from others, as
+the lookout's notes, show as `user_message` with their own `messageId`. A
+`shell` call's output comes as a terminal (`terminal_update`) once the
+command ended, with its exit status; Sonny does not stream it while it
+runs. An `edit` or `apply_patch` call comes as a diff: the files it changed
+and, live, a `git_patch` of the lines. `session/close` stops following the
+lead and withdraws what it asked there; the lead works on, as when Sonny's
+window closes, since the protocol's close would stop it. `session/resume`
+with `replayFrom: {"type": "start"}` replays the lead's history first: its
+messages, its replies, and its calls as they ended, then
+`replay_complete`, then where it stands now. If an item exceeds the socket
+limit, the terminal shows its history node number in place. ACP sends the
+same text as a warning notice at that point and continues the replay.
+
+A task the lead starts is the lead session's subagent: a `subagent_update`
+names its session (`calc.fix#9@…`), title and folder, the `start_task` call
+links to it, and the task's own session opens with its brief as the lead's
+message to it, then shows its work and states. It takes only
+`session/cancel`, which stops its turn; prompts go to the lead. Tasks that
+still matter when a lead's session comes (running, or with a question
+open, from tasks that ran in the last week) show the same way. `session/list`
+names leads only, and a task's id is not resumed on its own.
 
 A client several people write through names who wrote each prompt in its
 `_meta.person`, a name as the daemon takes one (1 to 128 of
@@ -916,12 +1021,20 @@ questions that names someone goes to the lead as their words: it reads
 them, but only your own pick answers the question in Sonny's windows.
 Questions come as forms only to a client that says it fills them in
 (`elicitation.form`); one without forms still shows each as the `ask` call.
-A lead's thread also gets its tasks' questions, as Sonny's lead window pins
-them: each form starts `From calc.fix`, and a pick answers in that task,
-the same answer its own window sends, so it takes it once. Those open when
-the thread comes (from tasks that ran in the last week) come first, then
-each as it is asked, from tasks the lead starts later too. T3 Code shows
-a task's questions in that task's own thread instead.
+A thread that comes, new or resumed, is put every question the lead put in
+the last week and still has open, the oldest first, each once, though the
+lead went on to other turns since; one asked longer ago stays open in
+Sonny's windows, where a pick still answers it, but is not put to each new
+thread.
+A question's form is taken back once the agent that asked closes it
+(`close_ask`), or once your answer reaches the lead from elsewhere (a pick
+in a window or in another client), as its card in a window settles. Words
+you send in the thread are your words to the lead, never an answer by
+themselves: when they answer a question, the lead closes it with the option
+you named.
+A task's questions come in its subagent session, and a pick answers in that
+task, the same answer its own window sends, so it takes it once. T3 Code
+shows a task's questions in that task's own thread.
 
 Reactions go both ways, through Sonny's `_sonny/react` extension. When the
 lead reacts to the person's newest message with `react`, the client gets a
@@ -1218,7 +1331,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t`/`p`/`w` filters, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1229,9 +1342,38 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 
 ![A side chat forked with every tool writes a file beside the lead](../docs/sonny/side-fork.png)
 
+### `/voice` — Talk out loud
+
+`/voice` in any window (a superlead's, a lead's, a worker's, a task's or a side chat's) puts a voice model in front of that window's agent: you talk, it passes your words to the agent, and when the agent replies it tells you the gist. The composer keeps working, so you can mix typing and talking. `/voice` again stops it (the menu reads `Stop voice` while it is on). `F9`, `/voice mute` or a click on the footer's `voice` shuts the microphone and opens it again; `F9` works whatever is typed and wherever the keys are, only while voice is on.
+
+- **Your own words reach the agent.** When you ask for something, the voice model calls `send`, which gives the agent what you said since its last call, exactly as heard, the same as typing it and pressing Enter (a steer of the running turn, or a new turn). The agent is also told the message was spoken, so it reads it as a transcript that may be unpunctuated or contain recognition errors. A message you spoke is drawn as your own, its last row ending in a muted `spoken`, in every window and after a reopen.
+- **Replies, questions and approvals come back as text.** Each turn's reply goes to the voice model, which says the key point; the whole reply stays on screen, and what the voice says is not drawn. It reads out the agent's open questions with their choices and answers the one you pick, through the same path a click takes. It tells you when an approval waits; approvals are still answered on screen, and `Esc` still stops a turn. It starts silent: what is on screen when you turn it on (the last reply, questions and approvals already waiting) isn't read out, and it waits for you to speak.
+- **The footer** leads with `voice` and, while the microphone is open, a level meter: six bars, the newest on the right, one a tenth of a second, in your prompt's color for what the microphone heard and in the agents' color for the voice's speech. A flat `▁` is silence; where you talk over the voice, the bar is yours. With the microphone shut it says `voice muted`, `voice starting` or `voice waiting for mic permission`. With `NO_COLOR` the bars keep their heights and lose their colors.
+- **Voice goes where typing goes:** it stays on when the window goes to another agent and talks to whoever the composer names (`Message NAME`).
+- **One microphone per machine:** the newest `/voice` takes it, and the window that had it says `voice moved to NAME`.
+- **What the voice model is told** is its model's profile, `voice` for Nova Sonic and `gpt-live` for GPT-Live (their tools differ), in `~/.agents/voice/NAME.md`, which Sonny writes for you to edit and never overwrites once you have; a project's `.agents/voice/NAME.md` wins over it, and `[sonny.voice] profile` names another file there. They are kept out of `.agents/agents`, so no agent is offered one as a role.
+- **Where it runs:** the `sonny-voice` helper, beside `sonny` or on `PATH`, holds the microphone, speaker, echo cancellation and the model's stream; the window trades only small messages with it. Nothing runs while voice is off.
+- **Which mic and speaker:** the system's own, unless `[sonny.voice] microphone` or `speaker` names one, as the system names it (/config's Voice group takes either typed). Over SSH they are the names on the machine you type from. A name that isn't there stops `/voice` with the names that are: `✗ voice stopped: no microphone named "USB Mic" here; found "MacBook Pro Microphone", "AirPods"`.
+- **When it fails** the window says why in a red line, one kind of failure to each: the voice model refused what it was sent, in its own words (`✗ voice stopped: Nova Sonic refused: ...`), or failed on its side (`✗ voice stopped: Nova Sonic failed: ...`); its answer couldn't be read; the link lending the mic failed, by the machine's name; `sonny-voice` and `sonny` from different releases, only when the helper's checks at the start find it. A message passed over while voice goes on says so without `voice stopped` (`✗ voice passed over ...`).
+- **A log for each `/voice`** in `~/.agent/sonny/voice/`, readable by you alone: what it was asked to start (model, region, audio, the sizes of what the voice model is told, never the words), each connection and how long it held or why not, every failure the window was told with its detail, how it ended, and what the audio half wrote. A lending machine keeps one there for its audio half.
+- **Riding out a dropped link:** while the mic sends nothing, silence goes in its place, so Nova Sonic doesn't end the talk for want of audio (it does after 55 seconds); and a link lending the mic that drops after it carried it is opened again, five times over about a minute, before voice stops naming the link.
+- **The model:** Amazon Nova Sonic on Bedrock Runtime by default, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
+- **Or GPT-Live** (experimental): `model = "openai/gpt-live-1.1"` puts OpenAI's GPT-Live in front instead, over OpenAI's WebSocket with `OPENAI_API_KEY` from `~/.agent/keys/env`. It is on OpenAI only, not on Bedrock. As in Codex, it takes no tools: it decides itself when to hand what you said to the agent, which is `send`. It has no `answer`, so you answer an open question in your own words, which reach the agent as a message, or on screen; and no `stay_silent`, as it only hands off what is meant for the agent. `silence` and `region` are Nova Sonic's only. OpenAI bills it by the minute while voice is on.
+
+```toml
+[sonny.voice]
+voice = "matthew"                 # unset, the model's own (matthew, marin); /config's Voice group steps through its model's voices
+silence = "medium"                # Nova Sonic: how long a silence ends what you say: short 1.5 s, medium 1.75 s, long about 2 s
+microphone = "USB Mic"            # the mic it hears through, by the name the system gives it; unset, the system's own
+speaker = "Desk Speakers"         # the speaker it speaks through, by name; unset, the system's own
+model = "bedrock/amazon.nova-2-5-sonic"   # the default; "openai/gpt-live-1.1" for GPT-Live; file only
+region = "us-east-1"              # Nova Sonic: unset, the AWS chain's region; file only
+profile = "voice"                 # ~/.agents/voice/NAME.md; unset, the model's own (voice, gpt-live); file only
+```
+
 ### `/config` — Interactive settings
 
-Lists settings in seven groups (**Models**, **Agents**, **View**, **Margin**, **Tabs**, **Commons and sky**, **This machine**), highlighting non-default values. Type to filter, `←`/`→` to cycle options, `Enter` to edit values, `Backspace`/`Delete` to reset to default.
+Lists settings in eight groups (**Models**, **Agents**, **View**, **Margin**, **Tabs**, **Commons and sky**, **This machine**, **Voice**), highlighting non-default values. Type to filter, `←`/`→` to cycle options, `Enter` to edit values, `Backspace`/`Delete` to reset to default.
 
 Changes write immediately to `~/.agent/config.toml` preserving comments. Updates to `trailer`, `hold`, `[speeds]`, and `[context_windows]` reach existing Sonny agents within seconds (once idle) without restarting the daemon.
 
@@ -1326,7 +1468,7 @@ Lists everything running without active typing: **Automations**, **Follows**, an
 
 ### `/sky` — Live fleet constellation and replay
 
-Renders every agent on the daemon as a live constellation (you at the center, leads on the inner ring, tasks fanned outward; folds cleanly at 10,000+ agents and drops to a firefly list on narrow panes). Also available standalone via `sonny sky [--center NAME] [--replay [WHEN]]`.
+Renders every open agent on the daemon as a live constellation (you at the center, leads on the inner ring, tasks fanned outward; a done agent leaves, its star setting for a second, and the footer counts the done; folds cleanly at 10,000+ agents and drops to a firefly list on narrow panes). Also available standalone via `sonny sky [--center NAME] [--replay [WHEN]]`.
 
 - **Live animations:** Blue/magenta sparks for messages, cyan twinkles for tool calls, ripples for commons posts, red/yellow streaks for reviewer denials/handoffs, rim ticks for schedules, yellow cord + rings for `/pause`, and occasional haikus from the busiest agent (`[sonny] sky_haikus = false` disables).
 - **Keys:** `↑↓←→` + `Enter` (or click) center on any agent, `m` color by model, `z` zen sky, `?` legend + stats, `r` replay past hour (`Space` pause, `←`/`→` step, `[`/`]` speed up to 512×), `Esc` unfocus/exit.
@@ -1336,7 +1478,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
 ### Tasks, decisions (`ask`), and action steps
 
 - **Worktree tasks (`start_task` / `remove_task`):** Each task gets its own git worktree (`agent/NAME`), runs `.agents/setup` if present, rewrites lead-folder paths to its worktree, and stays under `[sonny] task_worktrees` (15 by default; oldest idle clean folders prune automatically). Tasks can spawn helpers up to `[daemon] depth` generations (default `2`).
-- **Decision cards (`ask`):** Presents 2–4 Markdown options with what each means, a recommendation, and whether it is a one-way door (`one_way`). One that can be undone goes on with the recommendation once `[sonny] ask_wait_minutes` passes (60 by default; 0 goes on at once); a one-way door waits, with a reminder at that time. Type a number, click an option, or type your own words; press `Esc` to set open questions aside and write freely. Agents check recent answers with `sonny ask list` and settle superseded cards with `close_ask`.
+- **Decision cards (`ask`):** Presents 2–4 Markdown options with what each means, a recommendation, and whether it is a one-way door (`one_way`). One that can be undone goes on with the recommendation once `[sonny] ask_wait_minutes` passes (60 by default; 0 goes on at once); a one-way door waits, with a reminder at that time. Type a number, click an option, or type your own words; press `Esc` to set open questions aside and write freely. Agents check recent answers by calling `ask` with no question (`sonny ask list` from a shell) and settle superseded cards with `close_ask`.
 - **Human-only steps (`ask` with no options):** The line to run (e.g., an interactive login) is in the card's why as a code block. Run it inside Sonny with `!COMMAND` while the card is focused to share output and answer the card in one step, or say in words how it went.
 
 ![Three decisions: one the lead goes ahead with meanwhile, one that goes ahead at 21:17 unless you pick, and one that waits for you with a reminder](../docs/sonny/ask-meanwhile.png)
@@ -1365,8 +1507,8 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   agents, in `/status`, or to the lookout.
 
 - `/config` is a list over the composer like any other: at most eight
-  rows, the settings a person changes under seven groups (Models, Agents,
-  View, Margin, Tabs, Commons and sky, This machine), each by a plain
+  rows, the settings a person changes under eight groups (Models, Agents,
+  View, Margin, Tabs, Commons and sky, This machine, Voice), each by a plain
   name with its value and a one-line label. A value set in the file is in
   ink and a default muted. Typing narrows it to the settings it finds, by
   name or label, best first. ↑/↓ picks one; ←/→ steps a setting with a
@@ -1384,7 +1526,9 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   agent when it is made, `trailer`, `hold`, `[speeds]` and
   `[context_windows]`, every agent Sonny made takes within seconds of the
   file changing, or, at work, once its turn ends: no restart. `[fallbacks]`
-  is the daemon's: every agent takes it once the daemon starts again.
+  is the daemon's, read again with its providers when they come from the
+  file and it changes: every agent takes it from its next turn, no restart
+  either.
 
   `trailer` (senders, in `/config`) is what an agent's model reads in the daemon's line after
   each message: `sender, time` by default for Sonny's agents (`[Message
@@ -1395,7 +1539,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
 - `/model` picks the lead's model, from every model its provider family
   lists, each by its name and provider (`Opus 5.5 · bedrock`) with its id
   muted after them, found by either, its effort and its speed, and writes
-  the model and effort to the project's `.agents/project.toml` when the
+  the model, effort and speed to the project's `.agents/project.toml` when the
   folder has one. It always opens with ←/→ on the effort; Tab moves them
   to the speed and back: standard, then each faster tier the picked model
   serves, `fast` (Claude's fast mode, OpenAI's priority tier) and
@@ -1406,8 +1550,9 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   `speed` moves ←/→ there, and a click on `‹` or `›` steps it. The footer
   names the speed after the effort. A pick made while a turn runs shows in the footer and applies
   when the lead is idle; one that another client overtakes is dropped.
-  The tasks an agent starts on its own model run at its speed, as its
-  helpers do at theirs, unless the project file's `task_speed` or
+  The tasks an agent starts on its own model run at the speed of the turn
+  that starts them, as its helpers and workflow agents do, unless
+  `start_task`'s `speed`, the project file's `task_speed` or
   `[sonny] task_speed` names one; a task whose provider does not serve that speed starts at
   standard, and the start says so.
 
@@ -1613,8 +1758,11 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   parked says `paused`), **Idle** (its turn ended with nothing open,
   `idle`; ended without words, `no reply`; or you ended it,
   `interrupted`; a pull request its last reply linked shows on its row),
-  and **Done** (closed). One table gives every state its mark, for
-  the footer, `/status`, the tasks a lead started and `/switch` alike:
+  and **Done** (closed). One function gives every state its word, group
+  and mark, for the footer, `/status`, the tasks a lead started,
+  `/switch`, the sky, the window's title and `sonny status --json` alike,
+  so each says the same of an agent; a turn ended in a way it has no word
+  for reads `idle`, never the daemon's own word:
   `?` needs you or held, `✗` failed, `●` working, `◌` waiting, queued,
   rate limited, parked, paused or starting, `○` idle or no reply, `■`
   interrupted, `✓` done; all but the first three muted.
@@ -1654,8 +1802,9 @@ Renders every agent on the daemon as a live constellation (you at the center, le
  Done is closed: one tool, `close_agent`, for
   every agent. A task closes itself, naming its own name alone, once
   nothing is left for it to do now, such as when its work is handed on
-  or you dropped it; the turn that closes it runs on to its end, so its
-  reply still goes out. Its lead, or whoever made it, can close it the
+  or you dropped it; as the turn's only call, closing ends the turn there
+  with no reply, as Codex's worker stopping itself does, and beside other
+  calls the turn runs on to its end, so its reply still goes out. Its lead, or whoever made it, can close it the
   same way, and you can. The lead hears when a task closed itself, and
   the task's window closes once its turn ends. One you used since its
   newest turn began stays, says `✓ done` under its last reply, and closes
@@ -1723,15 +1872,13 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   its command, read from the daemon's `processes` every two seconds while
   it is open. `↑`/`↓` picks one, and Enter, `→` or a click opens it as a
   page, as a fact opens in `/memory`: an automation's page says, under its
-  name, whom it is for, who added it where Sonny knows, and who gets the
-  answers (one that starts its agent each run says `starts pushcheck each
-  run` and its model; an agent its first run starts is plain words until
-  it is there), then `when` as set and when it runs next (`cron 0 3 * * * ·
+  name, whom it is for and who added it, then `when` as set and when it
+  runs next (`cron 0 3 * * * ·
   next 03:00, in 15h`, `a commit lands in ~/tally`), `if` with its check
   whole and what that last said, `last` with when it last ran and the
   agent it ran in, a link, saying how it ended only when not well
   (`working` while its turn runs), `left` (`3 of 5 runs`, `until Tue 1 Dec
-  09:00`), `budget`, and then its whole message; folders are written from
+  09:00`), and then its whole message; folders are written from
   `~` and break at a `/`, and its next run is read from its schedule only
   while the page is open; a next time at or past its end reads `no run
   before it ends`, and a check that could not run is no run: `last` keeps
@@ -1770,8 +1917,8 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   left the command running) is the page's first link, picked: Enter
   there, or a click on its name, goes to it, and `←` or the title's `‹`
   goes back to the list. On the list and on a page `r` runs an
-  automation now, and `x` removes an automation or follow, or stops a
-  command with all it started (`stop_process`, beside the window), once
+  automation now, and `x` removes an automation or follow, turns the
+  nightly memory cleanup off, or stops a command with all it started (`stop_process`, beside the window), once
   Enter confirms; any other key keeps it. The follow Sonny keeps for a lead's tasks stays. What runs
   there while healthy asks nothing of you, so the footer leaves it out.
   What failed is listed first, with a red `✗` and the error: an automation
@@ -1781,14 +1928,17 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   sources is down (`mail is down since 11:28: exit status 3`, until the
   source works again), and a server the
   nightly memory cleanup could not read. Your own agents' failures, such as
-  the memory cleanup's, show in every window. The footer's red `✗`
+  the nightly memory cleanup's (`memory-cleanup`, a job of Sonny's
+  scheduler, with what its last night found and how its agent's turn
+  ended; its page says when it runs next, on what model, and links last
+  night's agent), show in every window. The footer's red `✗`
   counts them with the failed agents until you look here, and
   `/status` says how many under its heading, a click there opening
   `/background`. An agent sees the same in its `automations` tool, whose lines
   say how the turn their last run sent ended. Automations and follows are
   what the agents' `automations` and `follows` tools make.
 
-  ![/background listing a nightly run whose turn failed offline and a server the cleanup could not read](../docs/sonny/background-failed.png)
+  ![/background listing the nightly memory cleanup whose agent failed offline, a server the cleanup could not read, and two automations](../docs/sonny/background-failed.png)
 
   ![/background in the pane](../docs/sonny/pane-background.png)
 
@@ -1798,7 +1948,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
 
   ![A source's page, opened from a follow's: mail down with why and its last lines, and ci's newest word on each topic and who follows it](../docs/sonny/source-page-60.png)
 
-  ![An automation's page after a run: when it runs next, its check and what it said, its last run, what is left; and one whose agent its first run starts](../docs/sonny/automation-page-60.png)
+  ![An automation's page after a run: when it runs next, its check and what it said, its last run, what is left; one the lead added for another agent; and the nightly memory cleanup's page](../docs/sonny/automation-page-60.png)
 - `/usage` shows, in the pane beside the conversation,
   the tokens the project's agents spent in the last 24 hours, as their
   retained history records them: in all, as
@@ -1836,7 +1986,8 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   no provider, region or vendor prefix. Esc goes back, then closes. Your
   reading there is not counted as an agent's.
   Boards, work in the commons that agents take, sit over the threads in a
-  **Boards** section: a row a board, its most pressing state's mark, its
+  **Boards** section: a row a board, its most pressing state's mark (a
+  red `✗` only when all its work was canceled), its
   name whole, a count for each state it has any of (`2 taken · 1 open ·
   2 waiting · 1 done`), and the age of its last post. This window's
   project's boards come first, then the rest by name; a row never moves
@@ -1853,7 +2004,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   `→` on a board opens its page: a head that counts its work in words,
   one section a state (Done and Canceled folded), each its mark, title,
   labels, holder (a link) and age, and a `└` row under it for the work it
-  waits on, a failure's reason or a done one's result, then a **Threads**
+  waits on, why canceled work won't be done or a done one's result, then a **Threads**
   section for the board's plain threads, each with who wrote last, a
   link as a holder is, and when. Short of room, a row of work gives up
   its labels, then its age, then whom it is kept for down to `nobody
@@ -1863,8 +2014,8 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   Work kept for agents or profiles the window's last count doesn't list
   says so: `for profile:reviewer, nobody eligible`. Work opens as its
   thread, with a row under its name that says where it stands and one
-  muted row for each take, drop, done, label and the rest; its maker
-  taking back work nobody held reads `canceled it`, not `failed it`. `←` goes back a page, the pick on what you left. `ctrl+f`
+  muted row for each take, drop, done, label and the rest; a `fail`
+  reads `canceled it`. `←` goes back a page, the pick on what you left. `ctrl+f`
   finds by typing: in the list it reads boards, work and threads; on a
   board's page, titles, holders and labels. A holder whose agent the
   window's last count no longer lists reads `closed`, from what Sonny
@@ -1913,7 +2064,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   unread check.
 
   ![/memory in the pane](../docs/sonny/memory.png)
-- `/sky` draws every agent the daemon keeps, in the pane: leads on the inner
+- `/sky` draws every open agent the daemon keeps, in the pane: leads on the inner
   ring, the agents each one made fanned out behind it, you in the middle,
   on a circle as 0.7.0 drew it, stretched to fill a wide pane (up to twice
   as wide as high). It opens whole: "Catching up with who is here…" until
@@ -1924,10 +2075,18 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   `?` appears as its read lands; what was read is kept as it comes, so a
   sky closed halfway leaves the next one less. Projects keep their places in
   the order they started,
-  each arm as wide as the square root of its size, and the agents that made
-  none sit on the outer edge, as a tree's leaves do, so the sky fills to
-  its rim. Throwaway copies, such as a side chat or a
-  suggestion's writer, get no star: what they are told and do lights the
+  each arm as wide as the square root of every agent its project ever
+  made, done ones included, and the agents that made none sit on the
+  outer edge, as a tree's leaves do, so the sky fills to
+  its rim. A done agent (closed, with no turn of its running) has no
+  star, no dot, no name and no curve, failed or not, so an old project's
+  arm is dark; the footer counts them after the other counts, muted,
+  `✓ 1,200 done`. One that becomes done while you watch sets: its star is
+  a single dot for a second, plain, then muted, then faint, sinking toward
+  the rim, and then it is gone and the leaves of its cloud close the gap.
+  A turn of its own brings it back in its place. An open agent whose maker
+  is done hangs its line from the nearest open agent above it. Throwaway
+  copies, such as a side chat or a suggestion's writer, get no star: what they are told and do lights the
   agent that made them. Sonny's own bots, whose names start with a dot
   (the reviewer's `.reviewer.auto` and its copies), are not drawn at all;
   the reviewer's verdicts streak from the edge onto the agent. A
@@ -1948,8 +2107,16 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   its thread reaches (everyone who read it or posted in it; a post to an
   empty board stays small), and a tool call twinkles in cyan in a shape for
   its kind (a shell's streak across, a file's up and down, the web's
-  corners, any other tool's star). An agent at rest is a single dot; a
-  working one is a block that breathes, slowly, from muted to bright. A name
+  corners, any other tool's star). An agent at rest is a single dot,
+  plain for the hour after it last did anything (its last turn's end, or
+  its making if it never ran), muted for the rest of that day and faint
+  after, as a dot folded into a cloud is, so what worked this hour stands
+  out; it never leaves the sky, and a lead, a star a message just lit and
+  what needs you or failed keep their look. A replay goes by the tape's
+  time. A working one is a block that breathes, slowly, from muted to bright,
+  four dots, two by two; once its turn has run an hour, counted from its
+  start, waits included, it is sixteen, four by four, two whole cells side
+  by side, breathing the same way. A name
   that needs you carries a yellow `?`, one that failed a red `✗`; the footer
   counts them the same way. A `?` just raised, here and in the footer, beats
   reversed three times and then holds still. Beside the sky,
@@ -1974,10 +2141,11 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   working and the lit first, then the leads of the biggest projects; names
   keep a row apart and two cells from a neighbour on their row, a cell of
   clear sky either side. Under 60
-  columns or 24 rows the sky becomes a list, a firefly per agent and the
+  columns or 24 rows the sky becomes a list, a firefly per open agent and the
   last it said or was told. `r` replays the last hour: the sky starts from
-  who was here then, all idle, with the curve of every pair that had
-  talked before, as live, and what they said and did plays over it,
+  who was here then, all idle, those already done left out and each one
+  closed on the way there until its close plays, with the curve of every
+  pair that had talked before, as live, and what they said and did plays over it,
   eight times as fast, the chat log saying when each line happened. Space
   pauses, the left and right arrows step back and on, `[` and `]` halve
   and double the speed (up to 512 times), and Esc goes back to live; the
@@ -2028,6 +2196,12 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   ![/sky with each agent in its model's colour](../docs/sonny/sky-models.png)
 
   ![/sky folded at 10,000 agents](../docs/sonny/sky-10000.png)
+
+  ![/sky at rest: the agents that worked this hour plain, today's muted, the rest faint](../docs/sonny/sky-rest.png)
+
+  ![/sky at about 2,000 agents with six in ten done: only the open ones have stars, the footer counts the done](../docs/sonny/sky-done.png)
+
+  ![/sky: an agent closes and its star sets, one dot sinking toward the rim as it dims, then the leaves of its cloud close the gap](../docs/sonny/sky-done-setting.gif)
 
   ![/sky replaying, the web of who had talked there from the start and the haiku up then](../docs/sonny/sky-replay.gif)
 
@@ -2165,12 +2339,17 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   answered (`✓` and the answer) or withdrawn (a muted `–` and why), and a
   settled card folds to its question and that row until a click on the
   question opens it. A pick of yours on a withdrawn card, or on one the
-  agent closed for you, still answers it. Before it asks, an agent runs
-  `sonny ask list`: the newest 20 questions its lead's agents asked in the
-  last week, each with who asked it, when, what a yes covers, and where it stands (`--before NODE` for older
-  ones, `--all` for every agent, `--json`), so it goes with an answer you
-  already gave instead of asking again; the agent reads and decides, and
-  nothing matches wording. The lead does not wait on you blindly: each
+  agent closed for you, still answers it. Before it asks, an agent calls
+  `ask` with no question: every question its lead's agents asked in the
+  last week, a line each, newest first, with who asked it, when and where
+  it stands (`open` for those still open, `read ID` for one whole, with
+  what a yes covers; `from` pages, as other tools' lists do), so it goes
+  with an answer you already gave instead of asking again; the agent
+  reads and decides, and nothing matches wording. Such a call draws no
+  card, only a `Listed the questions` row in the verbose view. From a
+  shell, `sonny ask list` gives the newest 20 (`--before NODE` for older
+  ones, `--open` for every one still open, `--all` for every agent,
+  `--json`). The lead does not wait on you blindly: each
   ask says whether it is a one-way door (`one_way`), and the card's last
   row says what that means. One that can be undone goes on with the
   option it recommends once your wait passes (`Goes with 2 at 21:30
@@ -2228,7 +2407,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
 
   ![Typing an answer: the composer's band names the question over the words, as the sent answer will show it](../docs/sonny/ask-answering.png)
 
-  ![Two decisions still open after a message of the person's own about CI: both cards keep their yellow ? and Waits for your pick, the footer counts ? 1, and the composer stays theirs](../docs/sonny/cards-stay-open.png)
+  ![Two decisions still open after a message of the person's own about CI: both cards keep their yellow ? and Waits for your pick, and the composer stays theirs](../docs/sonny/cards-stay-open.png)
 
   ![A task's question: the lead's lookout note says shop.wire asks you, and wire, opened from the margin's ↗, shows the decision in the pane](../docs/sonny/ask-from-task.png)
 - `/copy` puts the last reply on the clipboard; `/verbose`
@@ -2261,13 +2440,13 @@ Renders every agent on the daemon as a live constellation (you at the center, le
 
 Sonny declares tools answered by `sonny-tool-host` ([docs/SONNY.md#tool-host](../docs/SONNY.md#tool-host)):
 
-- **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`.
-- **Knowledge & automation:** `memory`, `automations`, `commons`, `board`.
+- **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`, `end_turn` (ends the turn with nothing more to say: the daemon answers it at once, and a round of it alone takes no further model call).
+- **Knowledge & automation:** `memory`, `automations`, `commons`, `board`, `report_problem` (every agent, a workflow's worker too: a task or setup that looks broken, kept as one JSON line in `STORE.problems`, the same agent's same words counted on their line).
 - **Execution & external reach:** `exec` (code-mode JS + MCP), `workflow` (multi-agent JS scripts), `browser`, `desktop`.
 
 ### Browser and desktop tools
 
-Sonny installs and runs its own integrity-verified copies of `agent-browser` (`0.41.1`) and `agent-desktop` (`1.0.2`) under `~/.agent/sonny/programs/` (hidden from every sandbox), with sockets isolated in walled `~/.agent/run/sonny/`.
+Sonny installs and runs its own integrity-verified copies of `agent-browser` (`0.45.0`) and `agent-desktop` (`1.4.0`) under `~/.agent/sonny/programs/` (hidden from every sandbox), with sockets isolated in walled `~/.agent/run/sonny/`.
 
 - **`browser`:** Runs each agent in its own session, wraps page text in untrusted-content markers, returns inline screenshots (up to 20/call), blocks extension/plugin/clipboard/DevTools escapes and writes outside the workspace, and routes `[sonny] browser_confirm` actions (`eval`, `download`, `upload`, `state`), vault logins, and offline-agent calls through the agent's approval gate.
 - **`desktop`:** Runs `agent-desktop` serialized across agents (read-only snapshots/screenshots run immediately; clicks, typing, app launches, and clipboard actions wait for approval once). On macOS, grant Accessibility and Screen Recording directly to Sonny's `agent-desktop` copy (`permissions --guide` opens Settings; re-grant after upgrades since it is unsigned).
@@ -2342,7 +2521,10 @@ a skill of the same name it has no note of writing (yours, or one an
 earlier Sonny wrote) is left alone too. Remove its folder to get Sonny's.
 With agent-browser installed, Sonny also writes its `agent-browser` skill
 the same way, as `agent-browser skills get agent-browser` prints it for
-the version installed, and removes it when agent-browser is gone. Agents
+the version installed, and removes it when agent-browser is gone. That
+skill points to the guide the program serves, `skills get core`, and its
+references, which the `browser` tool runs too (`skills get` and `skills
+list` only), from the skills Sonny installs beside its copy. Agents
 drive it through the `browser` tool, which the tool host answers outside
 their sandbox: it runs the skill's commands in each agent's own browser
 session, its answers read from agent-browser's JSON, and a screenshot
@@ -2379,8 +2561,10 @@ is not signed by a developer, so macOS forgets the grant when it is
 upgraded, and asks again.
 Neither tool runs an agent-browser or agent-desktop on your `PATH`.
 Sonny installs its own, at the versions its tools list the commands of
-(agent-browser 0.41.1, agent-desktop 1.0.2), from their npm releases
-checked against the integrity it pins, into
+(agent-browser 0.45.0, agent-desktop 1.4.0), from their npm releases
+checked against the integrities it pins (agent-browser's program from the
+package it publishes for each platform, `@agent-browser/cli-PLATFORM`, and
+its skills from its own), into
 `~/.agent/sonny/programs/NAME/`: `sonny setup` installs them, and `sonny
 upgrade` brings them to the versions the new Sonny pins (agent-desktop only
 where there is a desktop). The daemon keeps that folder from every
@@ -2551,8 +2735,9 @@ Task starts render a live status roster (`title`, `name`, state). Clicking an ag
 
 The tasks the lead starts show where it started them, as one roster for
 the tasks started together, each row leading with the task's title, then
-its name and what it is doing now (starting, working, needs you, done, no
-reply, failed), read
+its name and what it is doing now, in the words `/status` uses (starting,
+working, waiting on halves, rate limited, needs you, done, no reply,
+failed), read
 again every few seconds. A task whose model ended its turn with nothing to
 say did not fail, but did not reply either, so it reads `no reply`, not
 `done`, in the roster and in `/status`. A click
@@ -2904,7 +3089,8 @@ markdown = """
 The pane's place, when nothing else is open there, is the margin, titled
 `margin` as every view there is titled by name. The footer keeps every
 count whatever the pane shows, so nothing moves as the pane changes. Under
-the composer, the footer counts the agents that need you
+the composer, the footer counts the agents that need you, each open
+question of theirs once (an agent with three open is `? 3`),
 and the other agents at work by their marks and numbers alone (`? 1  ● 2`),
 marked as the roster and `/status` mark them, each mark its own shape so
 the counts read without color, and a click on the count

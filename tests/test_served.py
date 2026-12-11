@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+import psutil
+
 from bench.runtime_client import node_item
 from bench.socket_client import SocketClient
 from bench.targets import clean_env
@@ -29,7 +31,7 @@ def platform():
 def sonny_program(home, name, origin=None):
     """Where Sonny runs its own `name` from in `home`, with `origin`'s
     native program linked there when given."""
-    path = home / '.agent/sonny/programs' / name / f'{name}-{platform()}'
+    path = home / '.agent/sonny/programs' / name / 'bin' / f'{name}-{platform()}'
     if origin:
         path.parent.mkdir(parents=True, exist_ok=True)
         launcher = Path(origin).resolve()
@@ -44,16 +46,17 @@ def declared(name, inherit=True):
             'parameters': {'type': 'object'}}
     if not inherit:
         tool['inherit'] = False
+    # Sonny's follows is told to the daemon as a step it records.
+    if name == 'follows':
+        tool['steps'] = True
     return tool
 
 
 def running(pid):
-    """Whether `pid` runs: not gone and not a zombie. It can go between any
-    two looks at /proc, so a stat that vanishes means gone: before it opens
-    (no such file) or between its open and its read (no such process)."""
+    """Whether the process is still running, including during teardown."""
     try:
-        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
-    except (FileNotFoundError, ProcessLookupError):
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
         return False
 
 
@@ -86,14 +89,13 @@ class ServedFixture(ModelFixture):
         return self.companion('tool-host', 'serving', **extra)
 
     def keeps_its_tools(self, host, bot, **made):
-        """`bot` given back what it was `made` with once `host` has brought
-        it up to this build's tools, as a host's first look does to every
-        agent of Sonny's, at once or, one at work, as its turn ends: so a
-        test's agent keeps the few tools it names."""
-        while not ((line := json.loads(host.stdout.readline()))['event'] == 'tools_refreshed'
-                   and line['bot'] == bot):
+        """`bot` given back what it was `made` with once `host` has moved
+        it onto Sonny's tool sets, as a host's first start on a store does
+        to every agent of Sonny's, at once or, one at work, as its turn
+        ends: so a test's agent keeps the few tools it names."""
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
             pass
-        self.daemon.request('configure', bot=bot, **made)
+        self.daemon.request('configure', bot=bot, sets=None, select=None, **made)
 
     def output(self, bot, turn):
         events, after = [], 0
@@ -103,11 +105,14 @@ class ServedFixture(ModelFixture):
         self.assertTrue(done, [e['event'] for e in events if e['turn'] == turn])
         return node_item(self.daemon, bot, done[-1]['data']['node'])['result']['output']
 
-    def linked(self, approval_mode='auto', link='', rate=0, **extra):
+    def linked(self, approval_mode='auto', link='', rate=0, wait=True, start_ms=0, prepare=None, **extra):
         """A laptop, its own daemon and tool host in a home of its own,
         linked to this machine, the box, by a stand-in for ssh that runs
-        the command it is given here, in the box's home. Its MCP server
-        `test` is there for the box's agents."""
+        the command it is given here, in the box's home, and refuses as an
+        expired sign-in does while the file `refuse` is there. Its MCP
+        server `test` is there for the box's agents, and takes `start_ms`
+        to start. `prepare` is given the laptop's daemon and home before
+        its tool host starts. Returned once linked, unless not to `wait`."""
         laptop = self.path / 'laptop'
         (laptop / '.agent').mkdir(parents=True, exist_ok=True)
         server = Path(__file__).with_name('mcp_server.py')
@@ -115,7 +120,8 @@ class ServedFixture(ModelFixture):
             f'[sonny.links.box]\nhost = "box"\nmachine = "laptop"\ncommand = {json.dumps(str(self.sonny))}\n{link}\n'
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'default_tools_approval_mode = "{approval_mode}"\n'
-            f'env = {{ MCP_STARTS = {json.dumps(str(laptop / "starts"))} }}\n')
+            f'startup_timeout_sec = {start_ms / 1000 + 30}\n'
+            f'env = {{ MCP_STARTS = {json.dumps(str(laptop / "starts"))}, MCP_START_MS = "{start_ms}" }}\n')
         ssh = self.path / 'ssh'
         # At `rate` bytes a second, what the laptop sends the box comes as
         # down a slow link.
@@ -124,6 +130,9 @@ import os, subprocess, sys, time
 args = sys.argv[1:]
 host, command = args[args.index('--') + 1], args[-1]
 assert host == 'box', host
+if os.path.exists({json.dumps(str(self.path / 'refuse'))}):
+    sys.stderr.write('me@box: Permission denied (publickey).\\n')
+    sys.exit(255)
 env = {{**os.environ, 'HOME': {json.dumps(str(self.path))}}}
 rate = {rate}
 if not rate:
@@ -139,12 +148,16 @@ there.wait()
         ssh.chmod(0o755)
         lender = SocketClient(self.binary, laptop / 'state.sqlite', self.url, 'echo')
         self.addCleanup(lender.close)
+        if prepare:
+            prepare(lender, laptop)
         env = {**clean_env(), 'HOME': str(laptop), 'AGENT_BIN': str(self.binary), 'SONNY_LINK_SSH': str(ssh), **extra}
         host = subprocess.Popen([str(self.sonny), 'tool-host', '--store', str(laptop / 'state.sqlite'),
                                  '--socket', str(lender.socket_path)], env=env, stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (host.kill(), host.wait(timeout=5), host.stdout.close()))
         self.assertEqual(json.loads(host.stdout.readline())['event'], 'serving')
         lent = self.path / '.agent/links/laptop.json'
+        if not wait:
+            return laptop, host
         deadline = time.monotonic() + 20
         while not lent.exists():
             self.assertLess(time.monotonic(), deadline, 'the laptop never linked')
@@ -167,6 +180,23 @@ class ServedToolTests(ServedFixture):
         turn = self.daemon.request('submit', bot=bot, request_id=f'{name}-{time.monotonic()}',
                                    prompt='script', **submit)['result']['message']
         self.assertEqual(self.daemon.finished(turn, wait)['data']['status'], 'completed')
+        return self.output(bot, turn)
+
+    def allowed(self, bot, name, arguments):
+        """`bot` calls `name` once, the call its gate holds allowed: the
+        call's output."""
+        self.script.append((name, arguments))
+        self.model.call_script = self.script
+        turn = self.daemon.request('submit', bot=bot, request_id=f'{name}-{time.monotonic()}',
+                                   prompt='script')['result']['message']
+        deadline = time.monotonic() + 20
+        while not (asked := self.daemon.request('approvals', bot=bot)['result']['approvals']):
+            self.assertLess(time.monotonic(), deadline, 'no approval was asked')
+            time.sleep(.05)
+        [call] = asked
+        self.daemon.request('answer', bot=bot, turn=turn, call_id=call['call_id'], request=call['request'],
+                            decision='allow', by='test')
+        self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
         return self.output(bot, turn)
 
     def invited(self, thread, wait=10):
@@ -240,13 +270,14 @@ class ServedToolTests(ServedFixture):
         (repo / 'calc.py').write_text('one\n')
         self.git(repo, 'add', '.')
         self.git(repo, 'commit', '-qm', 'one')
-        # A lead in `auto`.
+        # A lead in `auto`, whose gate holds start_task, as Sonny's does:
+        # each start is allowed here.
         made = dict(declare=[declared('start_task', inherit=False), declared('show_agent')],
-                    approve=['show_agent'], approver='auto')
+                    approve=['show_agent', 'start_task'], approver='auto')
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
                             instructions='Lead.', **made)
         self.keeps_its_tools(self.host(), 'calc.lead', **made)
-        output = self.call('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': f'Fix {repo}/calc.py.'})
+        output = self.allowed('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': f'Fix {repo}/calc.py.'})
         self.assertTrue(output.startswith('Started calc.fix: '), output)
         worktree = self.path / '.agent/worktrees/calc.fix'
         [task] = self.daemon.request('bots', name='calc.fix')['result']['bots']
@@ -272,14 +303,14 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(prompts[0]['text'], f'Fix {worktree}/calc.py.')
         # With a task still there, another start says why it is separate
         # work, or is refused with the tasks it could go to.
-        refused = json.loads(self.call('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'docs', 'brief': 'Docs.'}))
+        refused = json.loads(self.allowed('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'docs', 'brief': 'Docs.'}))
         self.assertEqual(refused['error'], 'tasks_exist')
         self.assertIn('calc.fix (', refused['detail'])
         self.assertEqual(self.daemon.request('bots', name='calc.docs')['result']['bots'], [])
         # Its name is taken now, so a second start is refused, and nothing
         # is left behind.
-        refused = json.loads(self.call('calc.lead', 'start_task',
-                                       {'title': 'Fix the sums again', 'name': 'fix', 'brief': 'Again.', 'reason': 'Another fix.'}))
+        refused = json.loads(self.allowed('calc.lead', 'start_task',
+                                          {'title': 'Fix the sums again', 'name': 'fix', 'brief': 'Again.', 'reason': 'Another fix.'}))
         self.assertEqual(refused['error'], 'task_not_started')
         self.assertTrue(worktree.is_dir())
         # In `full`, with no gate to ask, a task runs unconfined, as its
@@ -436,16 +467,108 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(refused['error'], 'exec_refused')
         self.assertIn('`wait`', refused['detail'])
 
-    def events_server(self, tools=True):
-        """The test server, offering events, and its tools unless not
-        `tools`, as the person's server `test`."""
+    def test_an_agent_s_script_calls_the_tools_sonny_answers_for_it_as_steps(self):
         server = Path(__file__).with_name('mcp_server.py')
         (self.path / '.agent').mkdir(exist_ok=True)
-        alone = '' if tools else ', MCP_NO_TOOLS = "1"'
+        (self.path / '.agent/config.toml').write_text(
+            f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n')
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', tools=['wait'],
+                            declare=[script, {**declared('memory'), 'kind': 'file'}, declared('follows'),
+                                     declared('ask')])
+        self.host()
+        fact = {'name': 'builds-with-make', 'type': 'project', 'description': 'make builds it.',
+                'source': 'the person, 2026-12-03', 'text': '-'}
+        code = (f'const saved = await tools.memory({{save: {json.dumps(fact)}, user: true}});\n'
+                'text(saved.isError ? saved.content[0].text : false);\n'
+                'const followed = JSON.parse((await tools.follows({})).content[0].text);\n'
+                'text(JSON.stringify(followed.follows));\n'
+                'try { await tools.exec({}); } catch (e) { text(e.message); }\n'
+                'const waited = await tools.wait({handles: ["calc.lead/999"], timeout_ms: 0});\n'
+                'text(waited.isError ? waited.content[0].text : "waited");')
+        said = self.call('calc.lead', 'exec', code, wait=30)
+        self.assertTrue(said.startswith('Script completed\n'), said)
+        out = said.split('Output:\n', 1)[1].splitlines()
+        self.assertEqual(out[:2], ['false', '[]'], said)
+        # Only a script inside a script stays out; the daemon's wait is a
+        # step as every one of its tools but web_search.
+        self.assertTrue(out[2].startswith('tools.exec runs only as a direct call: '), said)
+        self.assertEqual(out[3], 'waited', said)
+        self.assertIn('make builds it.', (self.path / '.agents/memory/MEMORY.md').read_text())
+        # Each a step of the script's call in the audit trail, as the
+        # agent's own call of it would be a row.
+        rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
+        [made] = [r for r in rows if r['tool'] == 'exec']
+        steps = [r for r in rows if r['call_id'] == made['call_id'] and r['step'] is not None]
+        self.assertEqual(sorted(r['tool'] for r in steps), ['follows', 'follows', 'memory', 'wait'], steps)
+        [memory] = [r for r in steps if r['tool'] == 'memory']
+        self.assertEqual(memory['kind'], 'file')
+
+    @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
+    def test_sonny_mcp_exec_in_an_agent_s_sandbox_runs_as_its_own_exec(self):
+        server = Path(__file__).with_name('mcp_server.py')
+        (self.path / '.agent').mkdir(exist_ok=True)
+        (self.path / '.agent/config.toml').write_text(
+            f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
+            f'env = {{ MCP_STARTS = {json.dumps(str(self.path / "starts"))} }}\n')
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', declare=[script], tools=['shell'],
+                            settings={'sandbox': 'workspace-write'}, approve=['shell', 'exec'], approver='manual')
+        self.host()
+        # Its MCP tools only: the agent's own are not on `tools`, which a
+        # script made outside any agent never has either.
+        code = ('text("first");\n'
+                'text((await tools.mcp__test__echo({text: "hi"})).content[0].text);\n'
+                'try { await tools.shell({command: "echo no"}); text("ran"); }'
+                ' catch (e) { text("refused: " + e.message); }\n'
+                'text(ALL_TOOLS.map(t => t.name).join(","));')
+        (self.path / 'probe.js').write_text(code)
+        # A line past what one event holds fails the call, never dropped.
+        (self.path / 'big.js').write_text('text("x".repeat(1 << 20));\ntext("after");')
+        command = (f'{self.sonny} mcp exec - < probe.js > out.txt 2> err.txt; echo "exit=$?" >> err.txt; '
+                   f'{self.sonny} mcp exec --read-only - < probe.js > read.txt 2>> err.txt; '
+                   f'{self.sonny} mcp exec - < big.js > big.txt 2> big.err; echo "exit=$?" >> big.err')
+        said = json.loads(self.call('calc.lead', 'shell', {'command': command}, wait=30))
+        self.assertEqual(said['exit_code'], 0, said)
+        out = (self.path / 'out.txt').read_text().splitlines()
+        self.assertEqual(out[:2], ['first', 'hi'], out)
+        self.assertTrue(out[2].startswith('refused: '), out)
+        self.assertIn('mcp__test__add', out[3])
+        self.assertIn('exit=0', (self.path / 'err.txt').read_text())
+        self.assertEqual((self.path / 'big.txt').read_text(), '')
+        big = (self.path / 'big.err').read_text()
+        self.assertIn('a line did not reach the command', big)
+        self.assertIn('exit=1', big)
+        # Read-only, only what a server marks so.
+        self.assertEqual((self.path / 'read.txt').read_text().splitlines()[-1], 'mcp__test__echo')
+        # Through the warm server the host keeps, not one of the command's.
+        self.assertEqual(len((self.path / 'starts').read_text().splitlines()), 1)
+        rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
+        made = [r for r in rows if r['tool'] == 'exec']
+        self.assertEqual(len(made), 3)
+        parent = made[0]['call_id']
+        self.assertEqual(sorted(r['outcome'] for r in made), ['completed', 'completed', 'failed'])
+        self.assertEqual({r['call_id'] for r in made}, {parent})
+        echoed = [r for r in rows if r['tool'] == 'mcp__test__echo']
+        self.assertEqual(len(echoed), 2)
+        self.assertTrue(all(r['call_id'].startswith(parent + '/c') for r in echoed), echoed)
+
+    def events_server(self, tools=True, **env):
+        """The test server, offering events, and its tools unless not
+        `tools`, as the person's server `test`, with `env` beside."""
+        server = Path(__file__).with_name('mcp_server.py')
+        (self.path / '.agent').mkdir(exist_ok=True)
+        if not tools:
+            env['MCP_NO_TOOLS'] = '1'
+        more = ''.join(f', {name} = {json.dumps(value)}' for name, value in env.items())
         (self.path / '.agent/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'env = {{ MCP_EVENTS = {json.dumps(str(self.path / "events"))}, '
-            f'MCP_POLLS = {json.dumps(str(self.path / "polls"))}{alone} }}\n')
+            f'MCP_POLLS = {json.dumps(str(self.path / "polls"))}{more} }}\n')
 
     def events_command(self, follows):
         """`sonny mcp events test` as the lookout runs it for the source
@@ -568,6 +691,76 @@ class ServedToolTests(ServedFixture):
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=env,
                                            check=True, capture_output=True, text=True).stdout)
         self.assertIn(': ci.failed, comment.created.', script['description'])
+
+    def polled_event(self, lines):
+        """Once the server was polled, an event written for it, as the line
+        the source prints."""
+        deadline = time.monotonic() + 10
+        while not (self.path / 'polls').exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        with open(self.path / 'events', 'a') as f:
+            f.write(json.dumps({'eventId': 'e1', 'data': {'run': 7}}) + '\n')
+        return lines.get(timeout=10)
+
+    def listed(self, **env):
+        """`sonny mcp list` on the events server with `env`, and what it was
+        asked, method by method: its tool's description, and those."""
+        said = self.path / 'said'
+        said.unlink(missing_ok=True)
+        self.events_server(MCP_SAID=str(said), **env)
+        home = {**clean_env(), 'HOME': str(self.path)}
+        listing = subprocess.run([str(self.sonny), 'mcp', 'list'], env=home, capture_output=True, text=True)
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=home,
+                                           check=True, capture_output=True, text=True).stdout)
+        return listing, script['description'], said.read_text().split()
+
+    def test_a_server_of_protocol_2026_07_28_is_opened_with_discover_and_asked_in_that_protocol(self):
+        # It refuses any request not of that protocol: tools/list, the
+        # events extension's, all.
+        listing, description, said = self.listed(MCP_ERA='newer')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(': ci.failed, comment.created.', description)
+        self.assertEqual(said[0], 'server/discover')
+        self.assertNotIn('initialize', said)
+        run, lines, stop = self.events_command([{'topics': ['ci.failed'], 'filter': None}])
+        self.assertEqual(self.polled_event(lines)['id'], 'e1 ci.failed')
+
+    def test_a_server_of_the_older_protocols_is_opened_with_initialize_after_discover(self):
+        # One that answers discover with an empty result, as with any
+        # method it does not know; one with an error; one with the error
+        # that refuses the version, naming only older ones; and one not at
+        # all, waited on 10 seconds.
+        for era in ['', 'erring', 'older', 'silent']:
+            with self.subTest(era=era):
+                listing, description, said = self.listed(MCP_ERA=era)
+                self.assertEqual(listing.returncode, 0, listing.stderr)
+                self.assertIn(': ci.failed, comment.created.', description)
+                self.assertEqual(said[:2], ['server/discover', 'initialize'])
+
+    def test_a_server_that_speaks_no_protocol_sonny_does_is_not_asked_to_initialize(self):
+        listing, description, said = self.listed(MCP_ERA='later')
+        self.assertIn('2099-01-01', listing.stdout + listing.stderr)
+        self.assertEqual(said, ['server/discover'])
+
+    def test_a_poll_that_fails_by_a_code_no_refusal_has_is_polled_again_on_the_next_run(self):
+        # As the Python MCP library answers a server's own failure: code 0.
+        self.events_server(MCP_POLL_ERROR='0')
+        follows = [{'topics': ['ci.failed'], 'filter': None}]
+        run, lines, stop = self.events_command(follows)
+        self.assertNotEqual(run.wait(timeout=10), 0)
+        self.assertIn('events/poll', run.stderr.read())
+        self.assertTrue(lines.empty(), 'no refusal line')
+        run, lines, stop = self.events_command(follows)
+        self.assertEqual(self.polled_event(lines)['id'], 'e1 ci.failed')
+
+    def test_a_poll_refused_by_the_extension_s_own_code_ends_that_subscription_alone(self):
+        # Not found (-32023), as the extension refuses an event it has not.
+        self.events_server(MCP_POLL_ERROR='-32023')
+        run, lines, stop = self.events_command([{'topics': ['ci.failed'], 'filter': None}])
+        self.assertIn('refused to subscribe to ci.failed: it failed', lines.get(timeout=10)['text'])
+        time.sleep(.5)
+        self.assertIsNone(run.poll())
 
     def test_in_code_mode_an_agent_s_script_runs_its_shell_as_steps_of_the_call(self):
         # The tool as Sonny gives it in code mode, its default: no servers
@@ -1085,6 +1278,21 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         self.assertEqual(refused['error'], 'invalid_arguments')
         self.assertTrue(refused['detail'].startswith('memory: save.type: must be one of "user"'), refused)
 
+    def test_an_agent_reports_a_problem_through_the_host_once_a_line_however_often(self):
+        self.daemon.request('create', bot='calc.fix', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Task.', declare=[declared('report_problem')])
+        self.host()
+        for _ in range(2):
+            said = self.call('calc.fix', 'report_problem', {'problem': 'The gh sign-in is refused.'})
+            self.assertEqual(said, 'Recorded. Nobody will answer during this run.')
+        [last] = self.daemon.request('turns', bot='calc.fix', newest=True, limit=1)['result']['turns']
+        [line] = Path(f'{self.store.resolve()}.problems').read_text().splitlines()
+        report = json.loads(line)
+        self.assertEqual(report['count'], 2)
+        self.assertEqual((report['agent'], report['turn']), ('calc.fix', f"calc.fix/{last['message']}"))
+        self.assertEqual(report['model'], 'openai/synthetic-model')
+        self.assertEqual(report['problem'], 'The gh sign-in is refused.')
+
     def test_a_workflow_runs_its_agents_and_tells_its_caller_once_when_it_ends(self):
         made = dict(declare=[declared('workflow')])
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
@@ -1346,7 +1554,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             time.sleep(.05)
         return path.read_text().splitlines()
 
-    def test_a_sandboxed_agent_no_one_reviews_sees_its_automations_and_adds_none(self):
+    def test_a_sandboxed_agent_no_one_reviews_sees_its_automations_and_adds_one_that_wakes_it(self):
         tools = [{**declared('automations'), 'steps': True}]
         made = self.daemon.request('create', bot='calc.lead', workspace=str(self.path),
                                    model='openai/synthetic-model', instructions='Lead.',
@@ -1358,34 +1566,28 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
                          {'automations': []})
         missing = json.loads(self.call('calc.lead', 'automations', {'read': 'watch'}))
         self.assertIn('automation_not_found', missing['detail'])
-        # One that starts an agent is a start, which leaves its sandbox, and
-        # no one reviews it.
-        starts = {'add': {'in': '5m', 'start': {'name': 'watch', 'model': 'openai/synthetic-model'},
-                          'message': 'Check.'}}
-        refused = json.loads(self.call('calc.lead', 'automations', starts))
-        self.assertEqual(refused['error'], 'escalation_refused')
-        self.assertFalse((self.path / '.agent/automations/jobs').exists())
         # One that only wakes the agent is its own state: nothing to review.
         wakes = self.call('calc.lead', 'automations', {'add': {'every': '30m', 'message': 'Check.'}})
         self.assertNotIn('escalation_refused', wakes)
         self.assertEqual(self.daemon.request('approvals', bot='calc.lead')['result']['approvals'], [])
 
     def test_an_agent_s_automation_is_judged_by_its_parts(self):
-        start = {**declared('start_task'), 'expire_ms': 2000}
+        self.daemon.request('create', bot='watch', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Watch.')
+        gate = dict(approve=['send_message'], approver='manual',
+                    declare=[{**declared('automations'), 'steps': True}])
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
-                            instructions='Lead.', approve=['start_task'], approver='manual',
-                            declare=[{**declared('automations'), 'steps': True}, start])
-        self.host()
+                            instructions='Lead.', tools=['send_message'], **gate)
+        self.keeps_its_tools(self.host(), 'calc.lead', **gate)
         # A look goes by without the gate, and so does a run of one that is
         # not there, which has no parts.
         self.assertEqual(json.loads(self.call('calc.lead', 'automations', {}))['automations'], [])
         self.assertIn('automation_not_found', self.call('calc.lead', 'automations', {'run': 'watch'}))
         self.assertEqual(self.daemon.request('approvals', bot='calc.lead')['result']['approvals'], [])
-        # An agent it starts is put to the gate as the start it is, and
-        # refused there.
-        starts = {'add': {'in': '5m', 'start': {'name': 'watch', 'model': 'openai/synthetic-model'},
-                          'message': 'Check.'}}
-        self.script.append(('automations', starts))
+        # Another agent it wakes is put to the gate as the message it is,
+        # and refused there.
+        wakes = {'add': {'in': '5m', 'agent': 'watch', 'message': 'Check.'}}
+        self.script.append(('automations', wakes))
         self.model.call_script = self.script
         turn = self.daemon.request('submit', bot='calc.lead', request_id='start', prompt='script')['result']['message']
         deadline = time.monotonic() + 30
@@ -1393,22 +1595,23 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             self.assertLess(time.monotonic(), deadline, 'no approval was asked')
             time.sleep(.05)
         self.assertEqual((asked[0]['name'], asked[0]['arguments']),
-                         ('start_task', {'name': 'watch', 'title': 'watch', 'brief': 'Check.', 'model': 'openai/synthetic-model'}))
+                         ('send_message', {'to': 'watch', 'message': 'Check.'}))
         self.daemon.request('answer', bot='calc.lead', turn=turn, call_id=asked[0]['call_id'],
                             request=asked[0]['request'], decision='deny', by='test')
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
-        self.assertIn('the agent it starts (start_task) was not approved', self.output('calc.lead', turn))
+        self.assertIn('the agent it wakes (send_message) was not approved', self.output('calc.lead', turn))
         self.assertFalse((self.path / '.agent/automations/jobs').exists())
 
     def test_an_automation_s_time_stands_still_while_its_gate_weighs_it(self):
         # Its answer is due two seconds after the call; the gate takes longer.
+        self.daemon.request('create', bot='watch', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Watch.')
+        gate = dict(approve=['send_message'], approver='manual',
+                    declare=[{**declared('automations'), 'steps': True, 'expire_ms': 2000}])
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
-                            instructions='Lead.', approve=['start_task'], approver='manual',
-                            declare=[{**declared('automations'), 'steps': True, 'expire_ms': 2000},
-                                     declared('start_task')])
-        self.host()
-        self.script.append(('automations', {'add': {'in': '5m', 'message': 'Check.', 'start': {
-            'name': 'watch', 'model': 'openai/synthetic-model'}}}))
+                            instructions='Lead.', tools=['send_message'], **gate)
+        self.keeps_its_tools(self.host(), 'calc.lead', **gate)
+        self.script.append(('automations', {'add': {'in': '5m', 'message': 'Check.', 'agent': 'watch'}}))
         self.model.call_script = self.script
         turn = self.daemon.request('submit', bot='calc.lead', request_id='remove', prompt='script')['result']['message']
         deadline = time.monotonic() + 30
@@ -1445,53 +1648,105 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertIsNone(new.poll())
         self.assertNotEqual((self.path / 'state.sqlite.lookout.sonny').read_text(), '0.0.1 1')
 
-    def test_a_tool_host_reads_each_agent_once_at_its_start(self):
-        """Its start brings every agent of Sonny's to this build's tools and
-        to the config on one read of each: at 10,000 agents, 10,000 reads
-        where it made 20,000."""
+    def ops(self, *names):
+        """How many of each op the daemon has answered."""
+        ops = self.daemon.request('stats')['result']['commands']['ops']
+        return [ops.get(op, {}).get('count', 0) for op in names]
+
+    def test_a_tool_host_declares_six_sets_and_reads_one_agent_of_each_list_to_move_them(self):
+        """Its start declares Sonny's six tool sets, six requests whatever
+        the fleet's size, and moves the agents Sonny declared on onto them,
+        once a store, reading one agent of each tool list they hold; the
+        config pass reads each agent once, as before (finding G)."""
         bots = [f'calc{n}.lead' for n in range(4)]
         for bot in bots:
             self.daemon.request('create', bot=bot, workspace=str(self.path), instructions='Lead.',
                                 declare=[declared('memory')])
-
-        def inspected():
-            ops = self.daemon.request('stats')['result']['commands']['ops']
-            return ops.get('inspect', {}).get('count', 0)
-
-        before = inspected()
+        before = self.ops('declare_set', 'inspect', 'configure')
         host = self.host()
-        refreshed = set()
-        while refreshed != set(bots):
-            line = json.loads(host.stdout.readline())
-            if line['event'] == 'tools_refreshed':
-                refreshed.add(line['bot'])
+        seen = []
+        while 'pass' not in seen:
+            seen.append(json.loads(host.stdout.readline())['event'])
+        self.assertIn('moved_onto_sets', seen)
         # Long enough for a second pass, which once came apart from the first.
         time.sleep(2)
-        self.assertEqual(inspected() - before, len(bots))
+        declared_sets, inspected, configured = (
+            after - had for after, had in zip(self.ops('declare_set', 'inspect', 'configure'), before))
+        self.assertEqual((declared_sets, inspected), (6, 1 + len(bots)))
+        self.assertGreaterEqual(configured, len(bots))
+        held = {s['set'] for s in self.daemon.request('sets')['result']['sets']}
+        self.assertTrue({'sonny', 'sonny.agent', 'sonny.tasks', 'sonny.lead'} <= held, held)
+        for bot in bots:
+            record = self.daemon.request('inspect', bot=bot)['result']
+            # A task's sets, its own list empty: memory was its one tool of
+            # Sonny's, and no other agent has any it lacks.
+            self.assertEqual(record['sets'], ['sonny', 'sonny.exec', 'sonny.acts', 'sonny.agent', 'sonny.tasks'])
+            self.assertIsNone(record.get('select'))
+            names = {tool['name'] for tool in record['declared']}
+            self.assertTrue({'memory', 'start_task', 'follows'} <= names, names)
+            self.assertNotIn('new_project', names)
 
-    def test_a_tool_host_declares_again_no_tools_an_agent_has(self):
-        """Tools read back as the daemon keeps them, with the result it gives
-        one that names none, are the tools declared: a second start
-        configures no agent."""
+    def test_a_tool_declared_on_one_agent_stays_that_agent_s_own(self):
+        """Moved onto Sonny's sets, an agent keeps a tool another client
+        declared on it as its own, and no other agent gains it (finding A);
+        what it lacked of Sonny's that another agent had stays away."""
+        notes = {'name': 'notes', 'description': 'Another client\'s.', 'parameters': {'type': 'object'},
+                 'answered_by': 'other'}
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
+                            declare=[declared('memory'), declared('follows'), notes])
+        self.daemon.request('create', bot='calc.fix', workspace=str(self.path), instructions='Task.',
+                            declare=[declared('memory')])
+        host = self.host()
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
+            pass
+        names = lambda bot: {t['name'] for t in self.daemon.request('inspect', bot=bot)['result']['declared']}
+        self.assertIn('notes', names('calc.lead'))
+        self.assertNotIn('notes', names('calc.fix'))
+        fix = self.daemon.request('inspect', bot='calc.fix')['result']
+        self.assertEqual(fix['select'], {'remove': ['follows']})
+        self.assertNotIn('follows', names('calc.fix'))
+
+    def test_an_agent_moved_onto_sets_goes_without_what_its_profile_takes_away(self):
+        """A tool its profile takes away stays away once it follows Sonny's
+        sets, though no other agent has that tool either."""
+        (self.path / '.agents/agents').mkdir(parents=True, exist_ok=True)
+        (self.path / '.agents/agents/reader.md').write_text('---\ndisallowedTools: memory\n---\nRead.')
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
+                            profile='reader', declare=[declared('follows')])
+        host = self.host()
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
+            pass
+        record = self.daemon.request('inspect', bot='calc.lead')['result']
+        names = {tool['name'] for tool in record['declared']}
+        self.assertNotIn('memory', names)
+        self.assertTrue({'follows', 'start_task'} <= names, names)
+        self.assertEqual(record['select'], {'remove': ['memory']})
+
+    def test_a_tool_host_s_next_start_writes_no_agent(self):
+        """A second start declares the same sets, which change nothing, and
+        neither moves nor configures any agent: no agent's tools are
+        written to ship a tool."""
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
                             declare=[declared('memory')])
         first = self.host()
         seen = set()
-        while seen != {'tools_refreshed', 'config_applied'}:
+        while not {'moved_onto_sets', 'pass'} <= seen:
             seen.add(json.loads(first.stdout.readline())['event'])
+        time.sleep(1)
         first.kill()
         first.wait(timeout=10)
-
-        def counts():
-            ops = self.daemon.request('stats')['result']['commands']['ops']
-            return [ops.get(op, {}).get('count', 0) for op in ('inspect', 'configure')]
-
-        inspected, configured = counts()
-        self.host()
-        while counts()[0] == inspected:
+        record = self.daemon.request('inspect', bot='calc.lead')['result']
+        inspected, configured = self.ops('inspect', 'configure')
+        second = self.host()
+        while (line := json.loads(second.stdout.readline()))['event'] != 'sets_declared':
+            pass
+        self.assertEqual(line['changed'], [], line)
+        while self.ops('inspect')[0] == inspected:
             time.sleep(.05)
         time.sleep(1)
-        self.assertEqual(counts(), [inspected + 1, configured])
+        self.assertEqual(self.ops('inspect', 'configure'), [inspected + 1, configured])
+        after = self.daemon.request('inspect', bot='calc.lead')['result']
+        self.assertEqual((after['declared_digest'], after['sets']), (record['declared_digest'], record['sets']))
 
     def test_one_tool_host_a_store_and_the_next_starts_where_it_stopped(self):
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
@@ -1718,6 +1973,85 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             self.assertLess(time.monotonic(), deadline, said)
             time.sleep(.5)
 
+    def links_say(self, home, *words, wait=30):
+        """What `sonny link` says in `home` once it says all of `words`."""
+        deadline = time.monotonic() + wait
+        while True:
+            said = subprocess.run([str(self.sonny), 'link'], env={**clean_env(), 'HOME': str(home)},
+                                  check=True, capture_output=True, text=True, timeout=30).stdout
+            if all(word in said for word in words):
+                return said
+            self.assertLess(time.monotonic(), deadline, said)
+            time.sleep(.5)
+
+    def test_a_link_that_went_says_why_on_both_machines(self):
+        refuse = self.path / 'refuse'
+        refuse.touch()
+        laptop, host = self.linked(wait=False)
+        # The laptop's dials refused, as when its ssh sign-in has expired:
+        # it says why, and for how long.
+        self.links_say(laptop, 'box  this machine, linked to box as laptop · not connected for ',
+                       ': me@box: Permission denied (publickey).')
+        refuse.unlink()
+        # Back, it tells the box how long it was away and what its dials said.
+        said = self.links_say(self.path, 'laptop  linked here · connected', '\n    back just now after ')
+        self.assertIn("away; its last dial said: me@box: Permission denied (publickey).", said)
+        # Its tool host gone, its SSH session ends, and the box says so.
+        host.kill()
+        host.wait(timeout=5)
+        self.links_say(self.path, 'laptop  linked here · last connected just now: its SSH session ended')
+
+    def test_a_machine_dialing_again_while_its_server_starts_keeps_saying_it_is_there(self):
+        # The laptop's own agent, whose script uses its server.
+        def prepare(lender, laptop):
+            tool = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(laptop)},
+                                             check=True, capture_output=True, text=True).stdout)
+            lender.request('create', bot='lap.lead', workspace=str(laptop), model='openai/synthetic-model',
+                           instructions='Lead.', declare=[tool])
+            self.lender = lender
+        laptop, _ = self.linked(start_ms=60_000, prepare=prepare)
+        # It starts the server, which takes a minute.
+        self.model.call_script = [('exec', 'const r = await tools.mcp__test__echo({text: "hi"});\n'
+                                           'text(r.content[0].text);')]
+        self.lender.request('submit', bot='lap.lead', request_id='slow', prompt='script')
+        deadline = time.monotonic() + 20
+        while not (laptop / 'starts').exists():
+            self.assertLess(time.monotonic(), deadline, 'the server never started')
+            time.sleep(.05)
+        # Meanwhile the session ends and the laptop dials again: what it
+        # lends waits on that server's listing, and it pings on all along.
+        subprocess.run(['pkill', '-f', 'link serve laptop'], check=True)
+        time.sleep(1)
+        self.links_say(self.path, 'laptop  linked here · connected')
+        time.sleep(50)
+        ended = self.path / '.agent/links/laptop.ended'
+        self.assertNotIn('nothing came', ended.read_text() if ended.exists() else '')
+        self.links_say(self.path, 'laptop  linked here · connected')
+
+    def test_a_machine_linked_again_keeps_the_name_its_agents_know(self):
+        laptop = self.path / 'laptop'
+        (laptop / '.agent').mkdir(parents=True)
+        config = laptop / '.agent/config.toml'
+        config.write_text('[sonny]\nstart_at_boot = true\n\n'
+                          '[sonny.links.box]\nhost = "box"\nmachine = "laptop"\n')
+        (self.path / '.local/bin').mkdir(parents=True, exist_ok=True)
+        (self.path / '.local/bin/sonny').symlink_to(self.sonny)
+        tools = self.path / 'bin'
+        tools.mkdir()
+        (tools / 'ssh').write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+env = {{**os.environ, 'HOME': {json.dumps(str(self.path))}}}
+os.execvpe('sh', ['sh', '-c', args[-1]], env)
+""")
+        (tools / 'ssh').chmod(0o755)
+        env = {**clean_env(), 'HOME': str(laptop), 'PATH': f"{tools}:{os.environ['PATH']}"}
+        # Whatever this machine's hostname says now.
+        said = subprocess.run([str(self.sonny), 'link', 'box'], env=env, check=True,
+                              capture_output=True, text=True, timeout=60).stdout
+        self.assertIn('as the machine `laptop`', said)
+        self.assertIn('machine = "laptop"', config.read_text())
+
     @unittest.skipUnless(shutil.which('agent-browser') and os.environ.get('AGENT_BROWSER_EXECUTABLE_PATH'),
                          'agent-browser, or a Chrome named in AGENT_BROWSER_EXECUTABLE_PATH, is missing')
     def test_a_link_s_agents_share_one_chrome_on_a_kept_profile_each_in_its_own_tab(self):
@@ -1754,10 +2088,10 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertTrue((kept / 'Local State').exists())
         pid = int(os.readlink(kept / 'SingletonLock').rsplit('-', 1)[1])
         self.addCleanup(lambda: subprocess.run(['kill', str(pid)], capture_output=True))
-        started = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-        self.assertIn(f'--user-data-dir={kept}'.encode(), started)
-        self.assertNotIn(b'--use-mock-keychain', started)
-        self.assertNotIn(b'--password-store=basic', started)
+        started = psutil.Process(pid).cmdline()
+        self.assertIn(f'--user-data-dir={kept}', started)
+        self.assertNotIn('--use-mock-keychain', started)
+        self.assertNotIn('--password-store=basic', started)
         tabs = browse('one.lead', ['tab list'])
         self.assertIn('one', tabs)
         self.assertIn('two', tabs)
@@ -1781,27 +2115,29 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         programs make it: proved, then sent. Its socket, and the reader of
         what comes back."""
         import socket as sockets
+        from bench import link_wire
         conn = sockets.socket(sockets.AF_UNIX)
         self.addCleanup(conn.close)
         conn.connect(str(self.path / '.agent/links/laptop.sock'))
-        reader = conn.makefile('r')
-        challenge = json.loads(reader.readline())['challenge']
+        reader = conn.makefile('rb')
+        challenge = link_wire.read_frame(reader)[0]['challenge']
         (self.path / '.agent/links/.proof' / challenge).touch()
-        conn.sendall((json.dumps({'proof': challenge}) + '\n').encode())
-        conn.sendall((json.dumps({'call': {'tool': tool, 'payload': payload}}) + '\n').encode())
+        conn.sendall(link_wire.encode_json({'proof': challenge}))
+        conn.sendall(link_wire.encode_json({'call': {'tool': tool, 'payload': payload}}))
         return conn, reader
 
     def lent_script(self, code, **more):
         return {'input': code, 'bot': 'calc.lead', 'store': str(self.store), 'timeout_ms': 60_000, **more}
 
     def test_a_machine_takes_as_many_calls_at_once_as_its_link_says_and_a_call_let_go_frees_its_place(self):
+        from bench import link_wire
         self.linked(link='calls = 1\n')
         self.assertEqual(json.loads((self.path / '.agent/links/laptop.json').read_text())['calls'], 1)
         slow = 'await tools.mcp__test__slow({ms: 20000}); text("slept");'
         first, said = self.borrow('exec', self.lent_script(slow))
-        self.assertEqual(json.loads(said.readline()), {'queued': True})
+        self.assertEqual(link_wire.read_frame(said)[0], {'queued': True})
         _, busy = self.borrow('exec', self.lent_script('text(1);'))
-        refused = json.loads(busy.readline())['done']['error']
+        refused = link_wire.read_frame(busy)[0]['done']['error']
         self.assertEqual(refused['code'], 'link_busy')
         self.assertIn('laptop is running 1 calls', refused['detail'])
         # Its caller gone, the call is let go there too, and its place with it.
@@ -1810,18 +2146,19 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         let_go = time.monotonic()
         while True:
             _, then = self.borrow('exec', self.lent_script('text(2);'))
-            answer = json.loads(then.readline())
+            answer = link_wire.read_frame(then)[0]
             if answer == {'queued': True}:
                 break
             self.assertEqual(answer['done']['error']['code'], 'link_busy')
             self.assertLess(time.monotonic() - let_go, 10, 'the call let go still held its place')
             time.sleep(.1)
-        while 'done' not in (answer := json.loads(then.readline())):
+        while 'done' not in (answer := link_wire.read_frame(then)[0]):
             pass
         self.assertIn('Output:\n2', answer['done'].get('output', {}).get('answer', ''), answer)
         print(f'\nlink: a call let go freed its place in {time.monotonic() - let_go:.2f}s', file=sys.stderr)
 
     def test_on_a_slow_link_an_ask_goes_ahead_of_long_answers(self):
+        from bench import link_wire
         rate = 2 << 20
         _, lender = self.linked(approval_mode='prompt', rate=rate)
         # The whole output a script gives is at most about 1 MB.
@@ -1829,47 +2166,51 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         longs = [self.borrow('exec', self.lent_script(f'text("x".repeat({big}));', whole=str(self.path / f'whole-{n}')))
                  for n in range(8)]
         for _, said in longs:
-            self.assertEqual(json.loads(said.readline()), {'queued': True})
+            self.assertEqual(link_wire.read_frame(said)[0], {'queued': True})
         time.sleep(.5)
         _, asking = self.borrow('exec', self.lent_script('await tools.mcp__test__echo({text: "hi"});'))
         asked_at = time.monotonic()
-        while 'ask' not in (said := json.loads(asking.readline())):
+        while 'ask' not in (said := link_wire.read_frame(asking)[0]):
             self.assertNotIn('done', said, said)
         ask_took = time.monotonic() - asked_at
         for _, said in longs:
-            while 'done' not in (answer := json.loads(line := said.readline())):
+            while 'done' not in (answer := link_wire.read_frame(said)[0]):
                 pass
             self.assertNotIn('error', answer['done'], str(answer)[:300])
-            self.assertGreater(len(line), big - (64 << 10), str(answer)[:300])
+            self.assertGreater(len(json.dumps(answer)), big - (64 << 10), str(answer)[:300])
         longs_took = time.monotonic() - asked_at
         # Eight answers of about 1 MB take 4 s at 2 MB a second; the ask, at
         # most the one being written.
         self.assertGreater(longs_took, 3, longs_took)
         self.assertLess(ask_took, 1.5, (ask_took, longs_took))
-        peak = next(line for line in Path(f'/proc/{lender.pid}/status').read_text().splitlines()
-                    if line.startswith('VmHWM'))
-        print(f'\nlink: ask in {ask_took:.2f}s, eight 1 MB answers in {longs_took:.2f}s at 2 MB/s; '
-              f'tool host peak {peak.split(":")[1].strip()}', file=sys.stderr)
+        self.assertIsNone(lender.poll())
+        report = f'\nlink: ask in {ask_took:.2f}s, eight 1 MB answers in {longs_took:.2f}s at 2 MB/s'
+        if sys.platform.startswith('linux'):
+            peak = next(line for line in Path(f'/proc/{lender.pid}/status').read_text().splitlines()
+                        if line.startswith('VmHWM'))
+            report += f'; tool host peak {peak.split(":")[1].strip()}'
+        print(report, file=sys.stderr)
 
     def test_a_connection_that_cannot_prove_itself_sends_no_call(self):
+        from bench import link_wire
         self.linked()
         import socket as sockets
         with sockets.socket(sockets.AF_UNIX) as conn:
             conn.connect(str(self.path / '.agent/links/laptop.sock'))
-            reader = conn.makefile('r')
-            challenge = json.loads(reader.readline())['challenge']
+            reader = conn.makefile('rb')
+            challenge = link_wire.read_frame(reader)[0]['challenge']
             # As a sandboxed command would: it names the file but cannot write it.
-            conn.sendall((json.dumps({'proof': challenge}) + '\n').encode())
+            conn.sendall(link_wire.encode_json({'proof': challenge}))
             conn.settimeout(10)
             # Closed, unanswered. The host may close as soon as it reads the
             # proof, before the call is even written (a broken pipe), or with
             # the call still unread (a reset): either way no call is sent.
             try:
-                conn.sendall((json.dumps({'call': {'tool': 'exec', 'payload': {'input': 'text(1)'}}}) + '\n').encode())
-                said = reader.readline()
-            except (BrokenPipeError, ConnectionResetError):
-                said = ''
-            self.assertEqual(said, '')
+                conn.sendall(link_wire.encode_json({'call': {'tool': 'exec', 'payload': {'input': 'text(1)'}}}))
+                said = link_wire.read_frame(reader)
+            except (BrokenPipeError, ConnectionResetError, EOFError):
+                said = None
+            self.assertIsNone(said)
 
 
 if __name__ == '__main__':

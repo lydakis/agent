@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench.ends import connect, need, spread  # noqa: E402
 from bench.lookout_scale import cpu_seconds, rss_mib  # noqa: E402
+from bench.project_workspace import project_workspace  # noqa: E402
 from bench.sonny_screen import Screen, Tap  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 
@@ -59,10 +60,12 @@ def main():
     parser.add_argument('--seed', help='a store bench.projects_open --seed kept')
     parser.add_argument('--out', required=True)
     args = parser.parse_args()
+    with project_workspace(args.seed, args.out) as work:
+        run(args, work)
+
+
+def run(args, work):
     agent, sonny = (str(Path(p).resolve()) for p in (args.agent, args.sonny))
-    work = Path('/tmp/usage-open')
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir()
     home, store, sock, tapped = work / 'home', work / 'state.sqlite', work / 'd.sock', work / 'tap.sock'
     (home / '.agent').mkdir(parents=True)
     (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')

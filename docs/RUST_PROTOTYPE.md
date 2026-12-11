@@ -15,9 +15,9 @@ Dependencies are locked; build outputs and the optional repository-local Cargo
 cache stay under ignored `.local/`.
 
 ```sh
-CARGO_HOME=.local/cargo cargo build --release --locked
-CARGO_HOME=.local/cargo cargo test --locked
-CARGO_HOME=.local/cargo cargo clippy --locked --all-targets -- -D warnings
+CARGO_HOME=.local/cargo cargo build --release --locked --workspace --bins
+CARGO_HOME=.local/cargo cargo test --locked --workspace
+CARGO_HOME=.local/cargo cargo clippy --locked --workspace --all-targets -- -D warnings
 AGENT_TEST_RUNTIME=1 AGENT_BENCH_TEST_ENGINES=1 .local/venv/bin/python -m unittest discover -s tests -v
 AGENT_TEST_RUNTIME=1 .local/venv/bin/python -m tests.run --jobs 4   # the same modules side by side
 .local/venv/bin/python -m bench run --engine rust --out .local/bench/rust
@@ -42,7 +42,7 @@ the Python venv kept as named runner caches so a job pays for a build once
 `.env.local` for checks that spend tokens):
 
 ```sh
-errand --profile cabal -- sh -c 'test -x .local/venv/bin/python || python3 -m venv .local/venv; .local/venv/bin/pip -q install psutil; cargo build --release --locked && cargo test'
+errand --profile cabal -- sh -ec 'test -x .local/venv/bin/python || python3 -m venv .local/venv; .local/venv/bin/pip install -r bench/requirements.txt; cargo build --release --locked --workspace --bins; cargo test --locked --workspace'
 errand --profile cabal -- sh -c 'AGENT_TEST_RUNTIME=1 .local/venv/bin/python -m unittest discover -s tests'
 ```
 
@@ -293,8 +293,16 @@ Parked turns survive a daemon restart: they are re-registered at
 startup, peer handles resolve from durable state (a peer interrupted by the
 restart reports `interrupted`), and commands that were still running resolve
 to `process_lost`: their supervision ended with the daemon, whether or not the
-OS process did. A daemon that stops cleanly does not wait for them: it kills
-each one's process group and records `process_lost` itself. Interrupting a parked
+OS process did. A command that runs past its first second has its output
+written to its stream's file in the bot's outputs folder as it runs, at most a
+second behind and without a sync, as Pi keeps a running call's output; one that
+ends sooner never touches the disk, and a file that ends within a preview is
+removed as the command ends. So a lost background command answers with what
+its files kept: the text as a finished command's is shown, and the files where
+they hold more. A daemon that stops cleanly asks each running command to end,
+as a stop by its handle does, keeps reading it through the grace, and records
+its end with its output as `daemon_shutdown`, waiting up to 5 s for those ends
+to be recorded; only a row still running at the next start becomes lost. Interrupting a parked
 turn ends it as `interrupted`: the wait and any planned calls behind it get a
 `cancelled` tool result in the same transaction, so the conversation stays
 valid and the bot is not left uncertain. A bot whose turn is parked reports
@@ -328,7 +336,9 @@ in tokens on a model round's event, so a client can say how full the
 conversation is; `speed`, the tier that served the call, the provider's
 word where it gives one (Claude's `usage.speed`, OpenAI's `service_tier`,
 which can be the standard tier though a faster one was asked), else the
-tier the call asked for; and on a turn's answered calls, protocol 67 and
+tier the call asked for; `tier`, `long` on a call whose input was past its
+model's `long_context` threshold (protocol 116; left out at standard, and
+given on each of `models` for its own input where those are named); and on a turn's answered calls, protocol 67 and
 schema 95, what the call took: `model_ms` from its send to the end of the
 answer, `first_token_ms` from its send to the start of the model's first
 output item (OpenAI's `response.output_item.added`, Claude's
@@ -339,7 +349,15 @@ turn, pacing, and failed attempts with their waits; a summary's call counts
 only its own preparing), and the store keeps running
 totals: per turn (`input_tokens`, `output_tokens`, `cached_input_tokens`,
 `model_rounds`, `started_ms`, `finished_ms`) and per bot (`tokens_used`,
-`input_tokens`, `cached_input_tokens`). Both report `cache_hit`, the share of
+`input_tokens`, `cached_input_tokens`). Each bot also keeps how full its
+context is (protocol 125, schema 127): `inspect` gives `context_tokens`, what
+its next call reads before anything new (its last round's input and what that
+round wrote, the last attempt's after a fallback; a summary's call is not
+its conversation's), and `context_window`, the window of the model that
+served it when known, both left out until its first round, and a fork's
+until its own, so a client shows how full the context is without reading
+the bot's events. A store brought to 127 reads each bot's from its newest
+round still kept. Both report `cache_hit`, the share of
 input tokens the provider served from its prompt cache, to three places; it
 is the number the context window's hysteresis exists to keep high, and
 `stats` reports the same totals and ratio for every turn since the daemon
@@ -358,9 +376,9 @@ each request waited for the loop from its line's read to its dispatch.
 One map entry per op the daemon has seen, touched only by the loop, so no
 lock. `loop` reports the same holds for the loop's own work between
 requests: `reap` (a turn's task ended), `start_ready`, `claimed` (a
-parked turn's claim landed and its turn started), `resume` (the loop
-waiting for claims on their way to land before work that looks at running
-turns), `admission` (a queued admission answered), `lapse`, `holds`,
+parked turn's claim landed and its turn started), `resume` (as the
+daemon stops, the claims on their way landing before the running turns
+stop), `admission` (a queued admission answered), `lapse`, `holds`,
 `expire` and `reload`. `writes` and `claims` count the clients' writes and
 the parked turns' claims that landed (`landed`), and how long they waited
 after landing for the loop to take them up, behind an older one still on
@@ -381,10 +399,27 @@ with its `session` id, `program`, `label` when it gave one, and its own
 `count`, `held_ms`, `waited_ms` and `delivered`; a session's row goes as it
 closes, and `programs` keeps counting every session's requests, open or
 closed, so the list is as long as the sessions open. `slow` lists the last
-100 operations that took a second or more, newest first: a store job's or a
-commit's run (`kind` `store`) or the loop's hold on a request or a chore
-(`loop`, with the request's `program` and `label`), each with `at_ms` (when
-it ended), `op` and `ms`.
+100 store jobs and commits that took a second or more (`kind` `store`, a
+job with the `bot` its request named, when it named one, and the request's
+`program`; a job no request asked for, such as packing or a checkpoint,
+and a commit, name neither) and, kept apart so a stalled store's never push
+them out, the last 100 holds of the loop of a second or more on a request
+or a chore (`loop`, with the request's `program` and `label`), together,
+newest first, each with `at_ms` (when it ended), `op` and `ms`. A store
+job carries who asked from its request's dispatch, and from the tasks that
+answer the request (a read beside the loop, a recorded write, a deletion,
+prune or trim, a follow's replay, a `wait`'s stored results, a model
+switch's pages); a turn's own jobs name no one.
+
+The loop never waits for a parked turn's claim to land. Work that may look
+at running turns (a request that ends or holds turns or names no one bot,
+one for a bot whose claim is on its way, the expiry, lapse and hold timers,
+a pool's place for a parked turn) is set aside while a claim it would see
+is on its way, its session parked, and taken once those claims land, in
+the order it was set aside; whatever comes later and looks at the same
+turns waits behind it, and no claim is made until the last is taken. Reads,
+recorded writes, `wait`s and work for other bots are answered meanwhile. A
+request set aside counts the time under its op's `waited`.
 `runtime` reports the async runtime's `workers`, `busy_ms` (time
 they ran rather than parked), `parks`, `alive_tasks` and `queued_tasks`,
 kept by tokio as it runs. `hub` counts the events published (`durable`,
@@ -589,7 +624,8 @@ interrupted in line is `withdrawn`. Stored events take the same shapes,
 and the old per-steer `turn_finished` copies of `steered` are dropped.
 
 `turns` (protocol) and `agent turns --bot NAME` list a bot's turns as views
-with effective workspace, model and effort, delivery, cache hit, and a
+with effective workspace, model and effort, the `speed` the turn's message
+named (null when it ran at the bot's own), delivery, cache hit, and a
 prompt preview, oldest first and paged by `after` (`next_after`). With
 `newest: true` a page runs newest first from the end of the bot's turn index
 and is paged by `before` (`next_before`), so a bot's last few turns cost one
@@ -618,8 +654,8 @@ shown. Its pieces go through a short line to a writer that writes them in
 batches on blocking workers, so the runtime's thread never waits on the disk
 and a quiet stream holds no worker; a full line makes the command wait, and a
 command that has ended is waited for while its streams wait on the disk. The
-writer redacts as it goes, exactly as the whole would be redacted however the
-stream is cut, holding only the end that may begin a credential. A stream stops being written at
+writer writes the stream as it was printed, as text: a character cut across
+reads waits for the rest of it. A stream stops being written at
 1 GiB, and its result says how many bytes the file holds and how many it does
 not. A stream within 1 MiB never reaches the writer: its file is written once,
 after the command, as below.
@@ -700,19 +736,21 @@ when it sets either.
 | `compact_keep` (`--compact-keep`) | Target percent of either context envelope kept verbatim: as newest whole turns by compaction, as newest items by elision. Reduced when pinned context leaves less room. Must be below `compact_at`. | 25 |
 | `compact_tokens` (`--compact-tokens`) | Input tokens per request that start elision and compaction too, whichever of this and `compact_at` comes first (see [compaction](#compaction)). 0 leaves only `compact_at`; otherwise at least 1,024. | from the model's context window |
 | `post_turn_compact_percent` (`--post-turn-compact-percent`) | The soft limit: percent of the model's context window at which a turn that ends on its reply is summarized then, [after the turn](#summaries-after-the-turn), rather than mid-turn once a call reaches `compact_tokens`, the hard limit. At most the hard limit; like `compact_tokens` it needs the view's token estimate. 0 to 100; 0 leaves only the hard limit. Codex's `model_post_turn_compact_threshold_percent`. | 70 |
+| `usable_window_percent` (`--usable-window-percent`) | The share of the model's context window a request may send once the bot's last call gives its bytes a token: the input limit when it comes before `context_bytes`, the rest headroom for what the estimate misses (see [compaction](#compaction)). Codex's `effective_context_window_percent`. From 1 to 100. | 95 |
 | `max_rounds` (`--max-rounds`) | Model calls each turn may make; the last goes with no tool call allowed, and the turn fails `tool_round_limit` past it. | none |
-| `max_drops` (`--max-drops`) | Replies in a row the model's own output cap may cut short in a turn; each before the last is dropped and the model told, and the last ends the turn `provider_incomplete`. | 3 |
+| `max_drops` (`--max-drops`) | Replies in a row the model's own output cap may cut short in a turn; each is kept, marked as cut, and the model told, and the last ends the turn `provider_incomplete`. | 3 |
 | `max_restarts` (`--max-restarts`) | Times in a row the daemon's process may end unplanned while one of its turns runs, with nothing recorded for it between, before the next start ends that turn `process_interrupted` rather than continuing it ([Durable state and recovery](#durable-state-and-recovery)). 0 continues it always. | the daemon's `--restarts` (5) |
 | `keep_turns` (`--keep-turns`) | After each of its turns finishes, prune the bot to this many turns' records (see [Retention](#retention)). | none |
 | `approval_policy` (`--approval never`) | `never`: a call a gate would hold is refused with `approval_refused` and no one is asked, as Codex's `approval_policy = "never"` refuses what would need approval; the bot keeps its gates, so what they name is what it refuses, and a call its sandbox confines still runs inside it. A bot another made takes its creator's `never`, and it can't be configured away from a bot whose creator never asks (see [tool approval](#tool-approval)). | none (ask) |
 | `approval_hold_ms` (`--approval-hold`) | Milliseconds a gated call waits live for its verdict before its turn parks (see [tool approval](#tool-approval)), and a terminal read waits live for its output before its turn parks. 0 parks at once; at most 3,600,000. | 2,000 |
 | `max_output_tokens` (`--max-output-tokens`) | Generated tokens per model call, including reasoning, summaries included. Anthropic calls use the model's full output limit (read inside Bedrock ids) unless this is set; set, it is sent as `max_tokens`, at least 2,048 so a legacy thinking budget of 1,024 or more fits beside the answer. Bedrock holds input plus this bound against quota from a call's start, on both endpoints (the model's maximum when it is unset), so a bound near real output buys throughput there. | none |
 | `cache_ttl` (`--cache-ttl`) | Prompt-cache lifetime, `5m`, `1h` or `12h`. On Claude, `1h` goes on every cache marker of a request: the instructions', the request's own, and the pinned compaction summary's and note's, since the API refuses a longer lifetime after a shorter one; it bills each write at twice the input rate instead of 1.25 times. On OpenAI's API with a key, `12h` asks GPT-5.6 and later for `prompt_cache_options.ttl` `12h` (writes at 2.5 times the input rate instead of 1.25 times, OpenAI's default being thirty minutes); Bedrock caches OpenAI models for thirty minutes only and the ChatGPT plan is not documented to take it, so neither is sent it. Each value applies only where it is offered: `1h` leaves OpenAI at its default and `12h` leaves Claude at five minutes. Bedrock takes `1h` for Claude 4.5 and later and may refuse it for older Claude (its prompt-caching guide, read 2026-10-28), so calls to older Claude there keep five minutes whatever this says, also after `configure` switches a bot to one. A bot whose summarizer or fallback is such a model keeps five minutes on every call, since those calls carry the same pinned blocks. `inspect` reports a lifetime never set as `null`, so a client's own default can tell it from `5m` someone chose. | unset (`5m`) |
-| `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the daemon's list of exact model ids (never read from a name), announced in `ready`, or the bot's `speeds` (see [providers](#providers-and-models)). The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 and Opus 4.8 in research preview: twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves those two `ultrafast` alone, through their `us.` and `global.` profiles in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Codex's Bedrock catalogs, and Bedrock's model cards). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
+| `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the bot's `speeds` (see [providers](#providers-and-models)), else what the provider's model listing says of the model where its entry names `service_tiers` (as Codex reads them from its catalog; the last listing that answered, kept apart from it, so a turn asks the provider for nothing, and a failed listing keeps the last answer), else the daemon's list of exact model ids (never read from a name); `ready` announces the list as the daemon bound it, before any listing answered; `provider_models` gives each provider whose listing answered its `speeds` with the listing's tiers over the list. The ChatGPT plan's listing at `api.openai.com/v1/models` has Codex's catalog shape; an API key's has no tier field, and the daemon never asks ChatGPT's `backend-api`, which OpenAI tells other tools not to use, so a key keeps the list. The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 in research preview (not on Opus 4.8, whose fast mode Anthropic retires on 2026-11-30): twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves `ultrafast` on those two and GPT-6.2 Astra alone, and no `fast`, through their `us.` and `global.` profiles on runtime in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Bedrock's model cards, read 2026-11-30). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. A call at a faster tier that fails for capacity (a refusal for pace or overload, or `provider_response_failed`) goes again at standard at once, as Claude Code's fast mode falls back (see [pacing and retries](#pacing-and-retries)); the setting is kept. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
 | `speeds` | The tiers faster than standard each model serves, `{"PROVIDER/MODEL": ["fast", "ultrafast"]}` with `*` and `?` wildcards in the pattern, `[]` for standard only, over the daemon's list: for a model the list does not name, or to take a tier from one it does. The most specific pattern wins (an exact path over any wildcard, then the most characters that are not wildcards, then the first by name). Clients send the person's `[speeds]` from `~/.agent/config.toml` with each bot and again as they change; each turn reads them as it starts, so a change needs no restart. A bot made by another takes its creator's unless its client sends its own. At most 16 KiB as JSON. | none |
 | `context_windows` | The context window in tokens of each model, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`, at least 1024, over its provider's listing, so one can be set lower on purpose: the window its compaction thresholds count from. Clients send the person's `[context_windows]` as `speeds`; each turn reads them as it starts. At most 16 KiB as JSON. | none |
+| `long_context` | The input tokens past which each model's provider prices a whole request at its long-context rates, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`: a call whose `input_tokens` (cache reads and writes included) is past its model's is filed under the `long` tier in `usage`, as Pi's model cost tiers price one past `inputTokensAbove`. OpenAI and Bedrock price GPT-5.4 and later past 272,000 (OpenAI's pricing page and Bedrock's model cards: the long rates apply to every input and output token of the request), and Anthropic and Bedrock price Claude Haiku 5.5 past 100,000 (Claude's pricing page: all input tokens, cache reads and writes included). The daemon names none: clients send the thresholds of the person's price sheet (`long.above`) as `speeds`; a call is filed by the thresholds its bot has when its usage is kept. A bot made by another takes its creator's unless its client gives its own. At most 16 KiB as JSON. | none |
 | `sandbox` (`--sandbox`) | How the bot's commands, writes and edits are confined, by Codex's names: `read-only`, `workspace-write` or `danger-full-access` (see [sandbox](#sandbox)). | none |
-| `writable` (`--writable`, repeatable) | Absolute folders a `workspace-write` bot may write besides its own; each must exist and is stored by its real path. At most 64, 32 KiB as JSON. | none |
+| `writable` (`--writable`, repeatable) | Absolute folders a `workspace-write` bot may write besides its own; each is stored by the real path of what exists of it, the rest as named, so one not made yet is kept, as Codex keeps a writable root. At most 64, 32 KiB as JSON. | none |
 | `network` (`--network`) | A `workspace-write` bot's commands may use the network. Off, or in `read-only`, the bot is neither offered nor runs `web_fetch` or `web_search` (see [sandbox](#sandbox)). | off |
 | `hold_ms` (`--hold`) | How long a turn waits on a cause a person can fix (a sign-in, a key, a usage limit, a provider down or not set up) before it fails with it ([held turns](#held-turns)), up to 365 days; 0 fails at once. `hold = "5d"` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make. | 5 days |
 | `trailer` (`--trailer sender,time`) | What the line after each prompt's words names for its model (see [fleet controllers](#fleet-controllers)): `sender`, who wrote it, and `time`, when it was sent, in the daemon's local time; an empty list adds no line. `trailer = [...]` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make; with none there, Sonny's agents name both. Protocol 75 (`hide_senders` before it). | `["sender"]` |
@@ -742,7 +780,8 @@ model response, without an additional disk commit.
 ## Providers and models
 
 A model reference is `PROVIDER/MODEL`. A provider spec is
-`NAME[=FAMILY[,BASE_URL[,KEY_ENV]]]` with two protocol families:
+`NAME[@ACCOUNT][=FAMILY[,BASE_URL[,KEY_ENV]]]` with two protocol families
+(`@ACCOUNT` names one of [several accounts](#several-accounts-per-provider)):
 
 | Family | Protocol | Defaults |
 | --- | --- | --- |
@@ -820,9 +859,8 @@ a request signed before the machine slept, retries at once as
 `provider_signature_expired`, signed again with the time now. So does any
 other 401 or 403 whose `Date` header is more than four minutes from when
 the request was signed, the AWS SDK for Java's skew rule.
-Bedrock URLs must be https; the key id, secret and session token are
-redacted from tool output and, from the environment, kept out of shells, as
-are the `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION` and
+Bedrock URLs must be https; the environment variables that carry the key
+id, secret and session token are kept out of shells, as are the `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION` and
 `AWS_DEFAULT_REGION` that picked them: a bot's AWS commands choose their
 own. Mantle takes
 the body unsigned; runtime signs its SHA-256, so a runtime call reads its
@@ -842,8 +880,14 @@ read 2026-10-20; a preview). `agent login chatgpt` signs in, in the CLI's
 own process: it registers a client for the user and workspace on the first
 sign-in (`client_id=dynamic_agent_client`, PKCE, a `127.0.0.1` callback,
 default port 1455), checks the ID token against OpenAI's keys and the plan
-scope `chatgpt.tokens.use.direct`, and writes `~/.agent/chatgpt.json`
-(`AGENT_CHATGPT_LOGIN` names another file) with mode 0600. Later sign-ins
+scope `chatgpt.tokens.use.direct`, and writes `~/.agent/keys/chatgpt.json`,
+which no sandboxed bot reads (`AGENT_CHATGPT_LOGIN` names another file), with
+mode 0600 (a sign-in an older version saved at `~/.agent/chatgpt.json` moves
+there, with its `host-id`, when the daemon starts or `agent login chatgpt`
+runs, so signing in again is not needed); `--as ACCOUNT`
+saves another plan's login as `~/.agent/keys/chatgpt@ACCOUNT.json`, where
+no sandboxed bot reads it (beside the file `AGENT_CHATGPT_LOGIN` names, where
+it names one), for the instance `chatgpt@ACCOUNT`. Later sign-ins
 reuse the issued client and must return the same account (`sub`), else
 `login_account_changed`; a first sign-in without the plan scope is still
 saved, so the next one reuses its client. The printed address leaves out
@@ -869,8 +913,7 @@ refused refresh answers `provider_login_expired`, naming the file and
 `agent login chatgpt` (for `invalid_client`, to delete the file and register
 again); a 5xx or 429 from the token endpoint keeps the token
 set and is retried with backoff (a 429 as `provider_login_throttled`). A
-sign-in takes the same lock before writing. Every token in the file is
-redacted from tool output. Requests on the plan group the bot's tools in one namespace, `agent`, since
+sign-in takes the same lock before writing. Requests on the plan group the bot's tools in one namespace, `agent`, since
 the route takes function tools only grouped or as `additional_tools`; a call
 comes back naming it and is replayed as it came. They carry no
 `max_output_tokens`, which it refuses,
@@ -888,6 +931,72 @@ endpoint: a `chatgpt` spec naming another URL authenticates with the key
 variable it names, or with nothing, so a local or synthetic endpoint never
 receives the real token.
 
+### Several accounts per provider
+
+Specs that share a name are **instances** of one provider, each a full
+binding with its own credential, pools, cooldowns, sockets and sign-in, so
+two accounts give two rate-limit buckets. A bot's model path stays
+`NAME/MODEL`. `@ACCOUNT` says what each one signs as:
+
+- On Bedrock (`bedrock`, `bedrock-openai`, `bedrock-openai-runtime`, or a
+  Bedrock URL), an AWS profile: its keys through
+  `aws configure export-credentials --profile ACCOUNT` and its region before
+  `AWS_PROFILE`'s (`AWS_REGION` still comes first). The `AWS_*` keys and
+  `AWS_BEARER_TOKEN_BEDROCK` in the environment are ignored, so a stray key
+  never signs as another account.
+- On `chatgpt`, the login `agent login chatgpt --as ACCOUNT` saved, in
+  `~/.agent/keys/chatgpt@ACCOUNT.json`.
+- Anywhere else, the variable that holds the key, as `KEY_ENV` would.
+
+Beside a `KEY_ENV`, `@ACCOUNT` only names the instance, and the key comes
+from that variable, as for several Bedrock API keys. The same instance twice
+is refused (`duplicate_provider`), and so are instances of one name that
+speak another API family or transport (`invalid_provider_spec`). Each family:
+
+```sh
+# Claude on Bedrock runtime, three AWS accounts
+AGENT_PROVIDER="bedrock@team-a bedrock@team-b bedrock@team-c"
+# GPT on Bedrock Mantle, and on runtime's OpenAI route
+AGENT_PROVIDER="bedrock-openai@team-a bedrock-openai@team-b"
+AGENT_PROVIDER="bedrock-openai-runtime@team-a bedrock-openai-runtime@team-b"
+# Bedrock API keys instead of profiles: one variable each
+AGENT_PROVIDER="bedrock@a=anthropic,https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1,BEDROCK_KEY_A
+                bedrock@b=anthropic,https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1,BEDROCK_KEY_B"
+# OpenAI and Anthropic keys
+AGENT_PROVIDER="openai@OPENAI_KEY_A openai@OPENAI_KEY_B"
+AGENT_PROVIDER="anthropic@ANTHROPIC_KEY_A anthropic@ANTHROPIC_KEY_B"
+# Two ChatGPT plans, each signed in once
+agent login chatgpt --as work && agent login chatgpt --as home
+AGENT_PROVIDER="chatgpt@work chatgpt@home"
+```
+
+OpenAI's [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-chatgpt-terms/)
+(section 3.1, read 2026-12-09) forbid rotating accounts or pooling plan usage
+to get past usage limits.
+
+A bot calls the instance its cache key ranks first (rendezvous hashing, so
+an instance added or removed moves only the bots that rank it first) among
+those no refusal closes for its model, and stays there so its prompt cache
+stays warm. A refusal that closes a pool (a rate limit, an overload, a
+quota) sends its call again at once to the next open instance in the bot's
+order, and its later calls go there until home opens, then back. Each move
+is one live `instance_changed` event (`bot`, `turn`, `from`, `to`, and
+`error`, the refusal's code while it still closes the instance left, else
+null). On a socket, the bot's connection on the instance it left closes and
+the next call opens one on the new one. With every instance closed, the turn
+parks until the first opens. A refusal no other instance would answer
+differently (a rejected key, a failed sign-in, a model the account does not
+serve) is not a move: it fails or holds the turn, its detail starting with
+the instance's name and its facts naming it as `instance`. Weights, other
+strategies, spreading one bot's calls and moving mid-turn are left out, as is
+failing over to another provider (that is `[fallbacks]`). The model listing
+is the first instance's. `ready.providers.NAME` holds the first instance's
+binding. When there are several instances, or a single named account
+(protocol 124), `instances` lists their bindings by full name. An explicit
+`--provider NAME@ACCOUNT` must match one of them. For several instances,
+`stats.providers.NAME` gives each instance's pools under `instances` and
+the number of bots off their first instance under `away`.
+
 Responses requests explicitly include `reasoning.encrypted_content` even when
 no reasoning effort is configured, because a model can reason by default.
 [OpenAI's reasoning documentation](https://developers.openai.com/api/docs/guides/reasoning)
@@ -903,10 +1012,19 @@ A rate limit the provider reports inside the stream (a Responses `error` or
 `code` on `error` events regardless of message wording) is
 `provider_rate_limited` with the provider's message as detail, distinct from
 `provider_incomplete`, which remains a response the model could not finish; a
-rate limit refused at the HTTP layer stays `provider_http_429`. A complete
+rate limit refused at the HTTP layer stays `provider_http_429`. A failed
+response (`response.failed`, or an `error` event) whose code none of these
+names, or that names none, is the provider's own failure,
+`provider_response_failed` with its message as detail, and is retried as Codex
+retries it (`parse_failed_response`); one with a code Codex treats as terminal
+(`invalid_prompt`, a policy, a spend limit, `model_not_found`, ...) stays
+`provider_incomplete`, as does a response that ended `incomplete`. The event's
+kind and code decide it, never its words. A complete
 HTTP 429 body with `error.code` or `error.type` equal to `insufficient_quota`
-becomes `provider_quota_exhausted`, without retrying or pausing the shared pool;
-the turn is held on it ([held turns](#held-turns)).
+becomes `provider_quota_exhausted`, without retrying or pausing the shared pool
+(with [several accounts](#several-accounts-per-provider), it closes that
+account's pool as a rate limit does, so its bots move); the turn is held on
+it ([held turns](#held-turns)).
 Transport failures (`provider_connection_failed`, or `provider_connection_os_N`
 when an OS error code is known) carry the cause chain as detail: the URL and
 the HTTP, TLS, or socket layer that failed, never a header. The selected provider's credential is redacted from decoded messages (and its
@@ -927,7 +1045,11 @@ A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
 `provider_family_mismatch`. A turn may likewise run at another effort level
 (`submit` with `effort`, or `run --effort` on an existing bot); a level
-the family does not take is `invalid_effort`. Each override is recorded
+the family does not take is `invalid_effort`. It may run at another speed
+the same way (`submit` with `speed`, or `run --speed` on an existing bot),
+which reaches the turn's calls on its own model as the bot's `speed`
+setting does, and the agents it makes with `spawn_agent` and its commands'
+`AGENT_SPEED`. Each override is recorded
 on the turn and in its `accepted` event, and the bot's default is unchanged. A
 steer that names a level joins only a running turn at that level. Cross-family handoff of a
 conversation is not implemented; it would be an explicit lossy fork that
@@ -1106,10 +1228,19 @@ recommended model and a credit. Every refusal says how far the answer got:
 response keeps the provider's id for the request as `provider_request_id`
 (Anthropic's `request-id`, OpenAI's `x-request-id`, Bedrock's
 `x-amzn-requestid` header; not `request_id`, the client's key), as Codex
-keeps `upstream_request_id`: the id a support case asks for. OpenAI's
-`cyber_policy` failure, which Codex ends the turn on (`CyberPolicy`), is a
-`provider_refusal` too, detail `category cyber`, its message the
-`explanation`; a model's own `refusal` content is one with its words. The fallback's thinking blocks
+keeps `upstream_request_id`: the id a support case asks for. Every policy
+stop a Responses provider types, as Codex types each apart, is a
+`provider_refusal` too, on OpenAI's own API and on Bedrock's Mantle and
+Runtime routes, over HTTP or a socket: a failed stream or `error` event
+coded `cyber_policy`, `bio_policy`, `content_policy_violation` or
+`misalignment_policy_violation` (category `cyber`, `bio`, `content_policy`,
+`misalignment`, the code without its policy suffix, as Anthropic names its
+categories), the same code in a 400's body, and a response the content
+filter stopped (`incomplete_details.reason` `content_filter`, category
+`content_filter`). Its detail is `category NAME` and its message the
+`explanation`; a model's own `refusal` content is one with its words.
+`invalid_prompt` names no policy and stays `provider_incomplete`, as Codex
+reads it as an invalid request. The fallback's thinking blocks
 are dropped by the API when the bot's model reads them back
 (`input_transformations` reason `model_binding_mismatch`), which is not
 counted as a binding drop; only `prefix_binding_mismatch` is. A live refusal
@@ -1348,7 +1479,7 @@ operations.
 
 Reads that decide nothing run beside the service loop, not in it:
 `history_nodes`, `history_items`, `history_search`, `turns`, `bots`,
-`events`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
+`events`, `message_pairs`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
 connections (at most `--max-readers`, one per logical CPU by default; WAL
 readers do not block each other or the writer). One reader opens with the
 store; another opens when a read is queued with no reader free to take
@@ -1677,7 +1808,12 @@ does not, and each is one op:
   answers `providers.NAME.models` as `{id, name?, context_tokens?,
   output_tokens?}`, or `providers.NAME.error` for a provider that would not
   list, each with `providers.NAME.family` and `providers.NAME.efforts` as the
-  daemon binds it now (a
+  daemon binds it now, and a listing that answered with
+  `providers.NAME.speeds`: `ready`'s, with what the listing says of the
+  tiers of the models it offers over them (an entry's `service_tiers`, as
+  Codex's catalog and the ChatGPT plan's listing shape them, `priority` as
+  `fast` and `ultrafast` as `ultrafast`; taken only from a listing one reply
+  carries together with them, else the last so told stand, and sized with it) (a
   provider a config reload added after the client connected included). It runs off the dispatch path, only when asked, under the same
   connection admission as a turn, and each provider keeps its answer, a
   refusal included, five minutes, while the listings (kept as their JSON
@@ -1894,7 +2030,10 @@ it. The answer has the totals (`turns`, `input_tokens`, `cached_input_tokens`,
 default 64) that spent most input plus output first and `other_bots` summing
 the rest with how many (`null` when none), and `models`, one row for each
 model at each `speed` that served it (`standard`, `fast` or `ultrafast`;
-protocol 63, schema 90),
+protocol 63, schema 90) and each `tier` its calls' input put them in
+(`standard`, or `long` past the bot's `long_context` threshold for the
+model; protocol 116, schema 122, which files calls from before at
+`standard`),
 with its cache writes: a summary's or a fallback's tokens under the model
 that spent them, kept per turn as each call is recorded. Turns from before
 schema 90 kept no speed and count as `standard`. Each total, bot, origin and
@@ -1952,6 +2091,18 @@ symlinks, and unrelated files are never removed on startup; a refused stale
 socket can be recovered. Normal shutdown removes only the socket inode the
 service created. Do not replace ownership-lock files while a service runs.
 
+Protocol 111 adds `message_pairs`, a fleet-wide read of retained bot-to-bot
+sends strictly before `before_ms`. Pass a `limit` of 1 through 1024.
+Each page returns the newest `accepted` or `steered` event for each directed
+pair it encounters, newest cursor first, with `bot`, `turn`, `event`,
+`cursor`, `written_ms`, `data.from` and `data.message`. Events without a
+timestamp or a sending bot are skipped. To continue, pass `next_before` as
+the exclusive `before` cursor and keep the same `before_ms`. A page may be
+empty and still have a continuation. Stop at a null cursor or once enough
+distinct pairs have been seen. Across pages, keep the first event for each
+pair. Each read examines at most 2,048 eligible event rows and caps the
+encoded events at 128 KiB.
+
 `follow` takes the cursor as `after`, or as `since_ms` (a Unix ms; giving
 both is `invalid_event_page`): it then starts from the first event written at
 or after that time, so a client can replay the last hour without knowing its
@@ -1994,7 +2145,8 @@ start was refused for such a cause, held in line: see
 the running turn: `message` names it, `node` its item, `from`
 or `origin` its sender as on `accepted`, and `attached: true` when it was sent
 with `delivery: "attach"`), `message_ended` (a message ended in line,
-`withdrawn` or `failed`), and
+`withdrawn` or `failed`), `instance_changed` (a bot's calls moved to another
+[instance](#several-accounts-per-provider) of their provider), and
 `turn_finished` (with status, checkpoint, error code, and detail). A
 `submit` response includes the message's `handle`, `BOT/N`, and its
 `status`.
@@ -2075,6 +2227,17 @@ prompt with a `person` is no consent to the approver, which answers to the
 daemon's own person only. A command run from a bot's sandboxed tool cannot
 send one (it would speak as a person from inside an agent).
 
+`spoken: true` says the words came from speech, as the client transcribed
+them, not typing (refused with `from` as `invalid_spoken`: a bot's turn
+writes its words). It is kept with the message, and with the node it
+becomes, a fork's too, reported as `spoken: true` on `accepted`, `queued`,
+`steered` and `history_items`, and read by the model on the message's line
+whatever its `trailer` names, as Codex tells its agent of each spoken
+input: `[Message BOT/N, spoken: a transcript that may be unpunctuated or
+contain recognition errors.]` (`spoken by PERSON` with a `person`, `sent
+by ORIGIN, spoken` with an `origin`). The words themselves are kept as
+sent. Like `person` it is the client's word, not verified.
+
 `quotes`, a list of `{bot, message, reply?}`, copies other messages'
 words into the prompt: a message's own words, or with `reply: true` the
 last message the finished turn it opened ended with. The daemon copies them at submit, so
@@ -2098,7 +2261,7 @@ none for a person's) and, in `prompts`, its `text` within the read's
 and their prompt says `quotes_more` and `truncated`; Sonny's approver reads a quote of the person's own words as
 consent only in a prompt the person sent, and any other as asking for
 nothing.
-`{"op":"prompts","bot","turn","bytes"?,"persons"?,"persons_each"?}` reads a turn's words and calls
+`{"op":"prompts","bot","turn","bytes"?,"persons"?,"persons_each"?,"calls"?}` reads a turn's words and calls
 as an approver judges them, within `bytes` of text (default 64 KiB, at most
 256 KiB): the turn's prompt and each steer it absorbed, in order, with
 `from` or `origin`, and `prompts_more` when steers were left out; the calls it started, each with its argument preview,
@@ -2118,7 +2281,7 @@ next steer (`refused`, each `{name, arguments}`, `arguments_truncated`
 when cut; one refused after words left out is left out with them), so a reader can tell a go-ahead that followed a refusal from
 one that came before it. This turn's prompt and steers carry `reply`,
 the end of the bot's last message before them within 2 KiB
-(`{text, truncated?}`), with secrets redacted before the end is kept: its
+(`{text, truncated?}`), as it was said: its
 last of the turn before for the prompt, and one since the previous words
 for a steer; absent when there is none. It is the question a bare "yes"
 answers. Refused calls and
@@ -2138,7 +2301,11 @@ or left out whole, with `persons_more` when some were left out
 crowd the person's words out of `earlier`; a partial index
 (`messages_persons`) keeps the read to the person's messages alone, at
 most 256 of them are looked at, and one whose length alone is past
-`persons_each` is passed over unread. A fork keeps the source's binding, instructions,
+`persons_each` is passed over unread. With `"calls": false` (protocol
+125), only the words are read: `calls`, `calls_more`, `written`,
+`written_more` and each prompt's `refused` are left out, and the read no
+longer grows with the turn, as a client that shows who started a turn
+needs. A fork keeps the source's binding, instructions,
 and tools, and takes no text of its own; the source is never changed. Workspaces, wherever given, must already exist and be absolute. Use the actual returned checkpoint
 and turn IDs, not the illustrative numbers. Names are immutable bot identities
 within one store; rename/alias operations are not implemented. A fork starts
@@ -2290,15 +2457,15 @@ the message's number and handle at once, and `wait`, `messages`, and
   ordinary turn when its place in the line comes, as does a steer on an idle
   bot. Waiting on a steer's handle resolves at absorption; wait on its `turn`
   for the answer. Rounds spent on steers count toward the turn's round limit.
-  A steer joins whatever workspace, model or effort it names, as Codex
+  A steer joins whatever workspace, model, effort or speed it names, as Codex
   steers any input into its running turn: the turn goes on with its own,
   and each message records the effort it ran at. What the steer named
   becomes the bot's own for its next turn, as Codex keeps a turn's
   settings. Its workspace moves the bot at once, as any submission's does;
   its model and effort are kept as a `configure` sent while the turn runs
   is (`configure_pending`), whichever of the two it does not name staying
-  as the bot, or a `configure` kept before, has it, and the daemon takes
-  them when the turn ends. The steer's `queued` event says so with
+  as the bot, or a `configure` kept before, has it, and its speed as that
+  `configure`'s `speed` setting; the daemon takes them when the turn ends. The steer's `queued` event says so with
   `carried: true`. A steer that starts a turn of its own, on a bot
   at rest, runs with what it names as any turn does and keeps nothing. The
   snapshot is drained in batches of
@@ -2484,13 +2651,25 @@ open. The schema version lives in SQLite's `user_version`; a store created
 before versioning is refused with `store_schema_unsupported`, one written by a
 newer binary with `store_schema_newer`, and an older versioned store is
 migrated inside the opening transaction when its data can be converted without
-guessing. Before it migrates, the store is copied with `VACUUM INTO` to
-`<store>.schema-<version>.backup` beside it, with the store's permissions,
-and the copy is checked (it opens, passes `PRAGMA integrity_check`, and is at
-that version); the two newest copies are kept. A store that cannot be copied,
-for a full disk say, is not migrated: opening fails with
-`store_backup_failed`, which says why, and the store stays as it was. To go
-back a release, stop the daemon and put the copy in the store's place, or
+guessing. Before it migrates, unless every step it takes only adds
+(tables, columns with a default or none, indexes, views or triggers, named
+by whoever writes the step in `ADDS_ONLY` in `src/store/db.rs`, whose way
+back in `release/store_down.py` loses nothing the store held), the daemon
+says on its output that it is copying the store, and how big it is; the
+store is copied with `VACUUM INTO` beside
+it, with the store's permissions, and the copy is checked (it opens, passes
+`PRAGMA integrity_check`, and is at that version), then packed as one zstd
+frame (level 3, with its checksum, on every core as `zstd -T0` does) to `<store>.schema-<version>.backup.zst`
+and read back against the copy before the plain copy goes, so no full plain
+copy stays on the disk. Two copies are kept: the one just taken, and the
+most recently written copy of another schema, packed or a plain
+`<store>.schema-<version>.backup` an older release left; so a store taken back
+to an older release keeps the copy that undoes its next migration. A store that
+cannot be copied or packed, for a full disk say, is not migrated: opening
+fails with `store_backup_failed`, which says why, and the store stays as it
+was. To go back a release, stop the daemon and put the copy in the store's
+place with `release/store_down.py STORE --restore COPY` (it unpacks the copy
+beside the store, checks it, and copies the store as it is aside first), or
 keep what changed since with `release/store_down.py STORE N`: on a store no
 daemon holds, it copies the store beside itself, with the store's
 permissions as the daemon's copy has them, and takes it back to schema N
@@ -2507,7 +2686,9 @@ bots, creation records and kept `configure`s that name it follow; its way
 back changes nothing, since 0.10.2 at 108 reads `yields`. 108's way back
 removes the `namespace`, `speeds` and `context_windows` settings, which
 older releases refuse, and 107's puts each bot's instructions back in its
-row and names `yields` `lift` again, as 0.10.1 reads it. Schema 18 requires each bot's tool selection. Older stores with bots
+row and names `yields` `lift` again, as 0.10.1 reads it. 122's way back
+sums each turn's long-context rows into its model's and speed's row, as 121
+keys them, and removes the `long_context` setting, which 121 refuses. Schema 18 requires each bot's tool selection. Older stores with bots
 but no recorded selection are refused with `store_migration_tools_unknown`;
 their data and schema version remain intact. Keep those stores and use a new
 store path. Empty stores can migrate. Schema 19 rebuilds cache counters from
@@ -2716,7 +2897,27 @@ the request from the store: within 5 minutes, up to 8 attempts for capacity
 (any 5xx, as `_should_retry` in anthropic-sdk-python 4421d56 treats it,
 observed 2026-09-26), transport failures, or a stalled stream and up to 64 for refusals for pace, which the pool
 spaces and which are not the request's fault; never for a response the model
-could not finish (`provider_incomplete`) or a client error. A view past the
+could not finish (`provider_incomplete`) or a client error. A response the
+provider failed for a cause of its own (`provider_response_failed`) is
+capacity, as Codex retries it. A call at a faster
+`speed` that fails for capacity (a refusal for pace or overload, or
+`provider_response_failed`) goes again at once at standard instead of
+backing off, as Claude Code's fast mode falls back to standard speed
+(code.claude.com/docs/en/fast-mode, read 2026-11-28), within the same
+attempt and time limits. The tier then cools down for that model on the
+provider, for every bot on it: for the delay the provider named (the pool's
+closing or `retry-after-ms`), else for the backoff ladder's at the tier's
+refusals in a row since it last served a call; a refusal of a call sent
+before the cooldown began extends it but climbs no rung, and one the tier
+served starts the ladder over but leaves a running cooldown as it is. The
+call that fell back keeps standard for its later attempts, through a park
+too (OpenAI counts every tier against the model's one pool, so the standard
+retry after a 429 waits for it to open). Meanwhile the
+model's calls go at standard, billed and reported as standard, and once it
+cools they go back to the tier on their own; the bot's `speed` never
+changes. Its `retry` event says `speed: "standard"`, the tier `cooled`, and
+its `cooldown_ms`. The cooldowns are kept in memory, as the pools are. A
+refusal of the tier itself stays `provider_speed_refused`. A view past the
 model's window is sent once more after a summary instead (see below). The providers'
 reset headers are only how long a full refill takes; the pool learns the level
 and refills continuously, so it never idles waiting for a reset. Rate limits wait on
@@ -2752,28 +2953,59 @@ Unbilled failures remain bounded by the attempt and time limits above.
 
 A reply the model's own output cap cuts short (Anthropic's `max_tokens` stop,
 Responses' `response.incomplete` for `max_output_tokens`) is not retried, as
-the same request would write the same reply. It is dropped: nothing of it is
-recorded, so no partial tool call can run, and the turn goes on with every
-earlier round kept. One commit counts its round (its usage does when the
-provider reported it), records a durable `dropped` event, and queues a strict
-steer for the turn from the `limit` origin, which the next boundary takes as
-it takes any steer. Its words are the facts, and the event's data the same:
+the same request would write the same reply. It is kept, as Pi keeps a
+`length` stop, in one commit with its round and usage like any reply: what of
+it the provider takes back is its item, and its last item is marked
+(`cut_replies`), which a history read shows as `cut`:
 
 ```json
-{"dropped":{"limit":"max_tokens","output_tokens":32000,"in":"write"}}
+{"limit":"max_tokens","output_tokens":32000,"in":"write",
+ "arguments":{"toolu_1":"{\"path\":\"a.txt\",\"content\":\"par"}}
 ```
 
 `in` is what the reply was writing when cut, `text`, `reasoning`, or the tool
-it called, when the stream said. No budget refuses that steer: the turn's
-calls are what the budget bounds, and a spent one still makes the turn's last
-call, which reads it. The cap cutting `max_drops` replies of a turn in a row
-(unset, three) ends the turn on the last, `provider_incomplete` with the same
-facts on its `turn_finished`, since each can cost a whole reply's output. The
-turn keeps the count, so a park or a restart counts on; a reply it keeps sets
-it back to none. The daemon puts
+it called, when the stream said. What the item leaves out to stay sendable is
+kept there instead, so nothing is lost: Anthropic arguments that did not parse
+(`arguments`, as written; the item holds them closed as written so far) and
+thinking cut before its signature (`thinking`, never sent back). Responses
+keeps a call's arguments as written in its item, and a call or words the cut
+ended before `response.output_item.done` as far as they streamed; reasoning
+without its encrypted content is left out. A socket chains nothing on a cut
+response: the next call sends its whole input. A durable `reply_cut` event
+carries the facts, less what was kept beside the items, and the `node` marked.
+
+None of its calls runs: each is answered in the same commit with an error
+result, as Pi answers them, and a `tool_completed` event with `cut: true`:
+
+```json
+{"error":"output_limit","detail":"not run: the output limit cut this reply short, so its arguments may be incomplete"}
+```
+
+A cut reply with no calls (words or thinking) is told to the model in a strict
+steer for the turn from the `limit` origin, which the next boundary takes as
+it takes any steer, so the turn goes on:
+
+```json
+{"cut":{"limit":"max_tokens","output_tokens":32000,"in":"text"}}
+```
+
+No budget refuses that steer: the turn's calls are what the budget bounds, and
+a spent one still makes the turn's last call, which reads it. The cap cutting
+`max_drops` replies of a turn in a row (unset, three) ends the turn on the
+last, kept and its calls answered, `provider_incomplete` with the same facts
+on its `turn_finished`, since each can cost a whole reply's output. The turn
+keeps the count in a row, so a park or a restart counts on, and a whole reply
+sets it back to none; it also keeps how many replies were cut in all, which
+its record, `wait` and `turn_finished` give as `cut`. The daemon puts
 no bound of its own on a reply: events carry
 previews of calls (2 KiB of arguments), text streams live in pieces of at most
 128 KiB, and a history read answers `item_too_large` for one item past a line.
+
+Protocol version 114 keeps these replies: the `dropped` event is gone, a
+`reply_cut` event marks one, and a turn's record, `wait` and
+`turn_finished` give `cut`. Schema 120 keeps the marks (`cut_replies`) and
+each turn's count (`turns.cut`); `release/store_down.py` takes them back,
+the replies staying in history as written.
 
 ### Views past the model's window
 
@@ -2785,6 +3017,24 @@ or a socket `error` event, as Codex reads it), Anthropic's
 413, a request past the endpoint's size limit (Anthropic's
 `request_too_large`). Anthropic's and Bedrock's refusal of an input past the
 window names no code, only words, so it stays `provider_http_400`.
+
+Such a 400 is still recovered, by what the call tries, never by its words.
+A 400 on the turn's own call to the bot's model goes once more without
+replayed thinking where there is some (see thinking above); a 400 with
+nothing left to withhold, or on that resend, takes the view as one the model
+cannot take, and the turn recovers as from `provider_context_full` below:
+its `retry` event (`error: "provider_http_400"`, `compact: true`), a summary
+whose spans the estimate sizes from the refused view, and the call once
+more. A 400 on that call ends the turn on it, with no further withheld
+resend. Its estimate counts the refused view as the window for this turn
+alone: a call after it that is accepted records what the provider counted,
+as any does, and a turn that ends on the 400 keeps the estimate it had, so
+a 400 that size did not cause costs one summary and changes no later turn.
+A park before then keeps that estimate in the park record (`unproven`), not
+on the bot.
+Before this, a bot whose estimate fell short of the provider's count (content
+denser than its history, or a model with a denser tokenizer) sent the same
+refused view every turn (Dec 3 feedback).
 
 The refused view then counts as one that fills the window, as Codex marks
 the window full: the bot's token estimate takes its bytes for the model's
@@ -2811,7 +3061,10 @@ it, as email holds mail for a host that is down and a workflow engine
 retries an activity until it is fixed, since the person who would see the
 error is often not the one who sent the message. Held on its call: a login
 refused or expired (`provider_login_rejected`, `provider_login_expired`,
-`provider_login_unavailable`), a key the daemon started without
+`provider_login_unavailable`), AWS keys expired or the AWS CLI unable to
+give any (`provider_aws_credentials_expired`,
+`provider_aws_credentials_unavailable`; each try asks the CLI again, so
+`aws sso login` lets the next one through), a key the daemon started without
 (`provider_key_unavailable`), a key or account the provider refuses
 (`provider_http_401`, `provider_http_403`), a provider quota spent
 (`provider_quota_exhausted`), or a transient failure still failing past the
@@ -2869,8 +3122,7 @@ bot's still running answers `process_not_running`.
 runs and the last lines it wrote, `{handle, folder, lines}`, while it
 runs: `lines` (default 10, at most 200) of its newest 16 KiB of output,
 both streams as they came, escape sequences and control characters left
-out, a line a carriage return rewrote as it ended, redacted as its result
-is. A line cut where older output was let go is left out. Nothing is taken
+out, a line a carriage return rewrote as it ended. A line cut where older output was let go is left out. Nothing is taken
 from what its agent reads. The daemon keeps that 16 KiB beside what the
 command's result keeps, for each such command while it runs, a command
 that yielded to the background included. A detached command's output goes
@@ -2912,8 +3164,10 @@ the full input allowance of `context_bytes` and `context_items`. Completion
 headroom can advance the compaction trigger; it does not reduce the hard input
 allowance. The allowance counts the encoded summary, retained prompts,
 omission item, transcript items, and JSON separators. These are runtime
-conversation-byte/item bounds; system instructions, tool schemas, provider JSON
-framing, and model token limits are separate, not inferred from byte counts.
+conversation-byte/item bounds; system instructions, tool schemas and provider
+JSON framing are separate. Once the bot's last call gives its bytes a token,
+the model's usable window bounds input too, when it comes first
+([Compaction](#compaction)).
 A picture counts at its weight, not its size: four bytes for each token it is
 estimated to cost (width × height / 750 once its longest side fits 1,568
 pixels, at most 1,600 tokens, Anthropic's rule; OpenAI's high detail counts
@@ -3196,6 +3450,44 @@ For a long-lived bot the transcript itself still grows with every turn (about
 request carries, not what is stored, so bounding that is `prune` or
 deleting the bot.
 
+### Shrinking the store
+
+Packing runs only while no turn runs, so a daemon that always has one
+running packs almost nothing, and the room packing frees stays inside the
+store's pages: SQLite gives back only whole free pages. Protocol 110 adds
+a shrink a person or a program asks for, as `git gc` or PostgreSQL's
+`VACUUM FULL` is run by hand; packing on its own goes on as it did.
+
+`{"op":"store_shrink","dry_run":true}` reads, changing nothing,
+`{bytes, used_bytes, free_page_bytes, due_bots, due_bytes, needs, room, estimate_ms}`:
+the file's bytes and those of its pages that hold anything and that are
+free; the bots packing would pack now (no turn running, none ended in a
+week) and the bytes of their items still plain; `needs`, each file system
+the `VACUUM` writes as `{folder, bytes, free}`, with `room` whether each
+has that much free; and about how long it takes, from rates measured on
+synthetic stores ([DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md#shrinking-the-store-by-hand)).
+A `VACUUM` writes a copy of what the pages hold into SQLite's temporary
+folder (the first of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`,
+`/tmp` it may write) and as much again through the WAL beside the store,
+so it needs up to twice the used bytes on one disk, or that much on each
+of two.
+
+`{"op":"store_shrink"}` shrinks, on the retention task, and answers once
+done: `{packed_bots, packed_items, unpacked_items, batches, bytes_before,
+wal_bytes_before, bytes_after, wal_bytes_after, pack_ms, vacuum_ms}`.
+It is refused `store_shrink_no_room` before it changes anything when a
+file system it writes has less free than it needs (or its room cannot be
+read), and `store_shrink_running` while another runs. It packs every bot
+due now by packing's own rule, whether or not turns run, in packing's
+1 MiB batches on the store's threads (a woken bot met on the way is
+unpacked, as packing does); then, with room still there, runs `VACUUM`
+as one job on the writer, its temporary copy on disk, and copies the WAL
+back and empties it. The `VACUUM` is one transaction: a failure takes it
+back whole. Every write waits while it runs, a turn's included, and goes
+on after it; the pages a reader is on stay as they were until it lets go.
+`auto_vacuum` stays `INCREMENTAL`. A sandboxed bot's own socket may ask
+for it.
+
 ## Tools and validation scope
 
 The daemon registers `echo`, `shell`, `read`, `write`, `edit`, `apply_patch`,
@@ -3227,6 +3519,20 @@ new. `list_agents` lists the caller's namespace's bots by default (its
 `namespace` setting, then `.*`; every bot when it has none), and with `approvals` the calls waiting on a
 gate instead. A store from before schema 100 gives the three to every bot
 that has `wait` and `history`; the approval modes never gate them.
+
+A tool result may carry the end mark, as a result in Pi may say
+`terminate`: a round whose every result carries it ends the turn there,
+with no further model call, and a steer that joined meanwhile still gets
+its round, as one does after a reply that called nothing. A result that
+failed never carries it. `close_agent` closing the calling agent carries
+it, as Codex's worker stopping itself ends its turn; so does the fixed
+`result` of a declared tool declared `"ends_turn": true` (refused beside
+`answered_by`). The bot counts its open round's results still to carry
+the mark (`ending`, schema 123), so a turn cut off after such a round ends
+at the next start rather than calling the model again. Such a turn has no
+final message, whatever the model wrote beside the calls, as Codex drops
+the commentary around a stop: its `turn_finished` says
+`"ended_by_call": true`, and `wait` gives it no text (protocol 117).
 
 `spawn_agent` and `close_agent` make and close agents the same way, as
 Codex's `spawn_agent` and `close_agent` do, and `spawn_agent` takes what
@@ -3281,7 +3587,9 @@ name, or a GLOB pattern naming every open bot it matches (a page in name
 order, `after` and `limit` as `bots` pages, 64 by default, at most 256,
 with `next_after`), with `no_turn_since_ms` only those running no turn
 whose last turn ended before then, or that never ran one; or `names`, 1 to
-256 names. It answers `{closed, refused, next_after}`: each closed bot with
+256 names. An optional `bot_id` pins a single exact `bot` name. Using
+`bot_id` with a pattern or `names` returns `invalid_close_selector`.
+It answers `{closed, refused, next_after}`: each closed bot with
 `bot_id`, `was_open`, `closed_ms` (kept first, as before), the
 `running_turn` it was marked in, and `stopped_turn` when the daemon
 stopped that turn, as `interrupt` stops one, so every client that closes
@@ -3324,7 +3632,17 @@ it stops while a step waits on its gates. A step with `background: true`
 starts a background command as a turn's call does, under `CALL:STEP`: it is
 the bot's, not the call's, so the step answers at once with its `proc:N`
 handle, which outlives the call for the model to `wait` on, and its end is
-told as any background command's. No bot has a share of its own: once the daemon's background
+told as any background command's. A foreground command step's reply hands
+its script each stream whole, since a script reads them as data, as Codex's
+code mode hands a command's raw output to its script: past the 64 KiB start
+and end the model reads, the copy the outcome keeps (protocol 107; before,
+the model's cut, its marker inside the string). A stream past what one reply
+carries (`MAX_EVENT`, 1 MiB as sent, both streams together, `stdout` first)
+is `null`, never a shortened string, and named where it is kept:
+`STREAM_file`, a file in the bot's outputs folder, or `STREAM_artifact`, the
+store's copy, which `read`'s `artifact` pages; `STREAM_dropped` counts its
+bytes that no copy holds (past 1 MiB with no outputs folder, past 1 GiB in
+one). The step's record, and the model's own calls, are as before. No bot has a share of its own: once the daemon's background
 commands, yielded ones included, are past `--max-processes` (64 a CPU by
 default), starting one more kills a command of the bot holding the most,
 the one it started or waited on least recently, never one of its 8 most
@@ -3351,26 +3669,31 @@ retained up to 1 MiB, past that their first and last 512 KiB; beyond 64 KiB the
 model receives a head and tail with the omission stated and the retained stream
 is stored as an artifact retrievable through the `artifact` operation. A bot with
 an `outputs` folder keeps the whole stream there instead, written as the command
-runs, up to 1 GiB (see [retained outputs](#retained-outputs)). Output is redacted before it is stored or sent,
-artifacts included, as every tool's result is: each credential the daemon
-holds, wherever it appears, becomes `[redacted by agent]`. Nothing else is:
-as in Codex, no field name or key block is guessed at, so a value a program
-masked itself is the program's own masking. A command's or a fetched page's output
-over 64 KiB is redacted on a blocking thread rather than the runtime's (a
-MiB takes under 1 ms), and those threads work on at most two of the largest
-results per logical CPU at once. Results include separate output, exit code, and
+runs, up to 1 GiB (see [retained outputs](#retained-outputs)). Output is
+stored and sent as the command printed it, artifacts included, as every
+tool's result is and as Codex sends a command's output: nothing in it is
+masked (see [SECURITY.md](../SECURITY.md)). Results include separate output, exit code, and
 success status. Nonzero exit is a recorded tool result. A command's return,
 the timeout of a background command or a step, or overflow kills its owned process group, so a process it started
 with `&` does not outlive it; the tool description tells the model so. A
 timeout is a result, not an error: the output written before the kill, with
 `timed_out: true` and no exit code, since a long command's partial output is
 often what the model needs next. Background commands are killed when the
-daemon stops. `detach: true` is the way to leave a service running: the
+daemon stops. A command stopped rather than timed out (an interrupt or the
+turn's end, `kill: true` on its handle, a pause, the daemon stopping, a
+terminal ended or pruned) is ended as Codex ends a cancelled command:
+SIGTERM to its process group first, then, once its leader has exited or
+50 ms (Codex's grace) have passed, SIGKILL to what is left, so a program
+that cleans up on SIGTERM gets to. Sandboxed on Linux, SIGTERM goes to the
+group the pid namespace's init leads, where the command runs: sent to
+bubblewrap's, it would end the namespace before the command saw it. A
+timeout or a command's own return kills what is left at once, as Codex
+kills a command at its timeout; so does a daemon whose process ends before
+a stop's grace has. `detach: true` is the way to leave a service running: the
 command starts in a new session with stdin, stdout and stderr on
 `/dev/null`, and the call returns `{handle, detached: true, pid}` at once,
 a `proc:N` handle like a background command's. The daemon writes no log
-for it, since such a file would hold output that never passed credential
-redaction; a command that wants its output redirects it to a file itself. No process slot, timeout, or
+for it; a command that wants its output redirects it to a file itself. No process slot, timeout, or
 group kill at the call's end applies to it, so it outlives the turn and the daemon and is outside
 `--max-processes`. Its handle is tracked as a background command's is
 (protocol 72, schema 97), as Codex tracks every command it leaves
@@ -3416,11 +3739,9 @@ the command's process group. A read that waits longer than the bot's
 until the command ends or the read's time runs out, and the read's result is
 what the command wrote meanwhile. A steer waiting for the boundary keeps the
 read live. Output merges stdout and stderr, as a terminal
-does, keeps its last 64 KiB unread, counting what it drops, and is redacted
-as one stream across its reads, exactly as the whole would be however the
-reads cut it, as a [retained output's](#retained-outputs) file is: what may
-still be redacted (the end that may begin a credential) waits for the next
-read. A
+does, keeps its last 64 KiB unread, counting what it drops, and reads as
+it was printed however the reads cut it: a character cut at a read's end
+waits for the next read. A
 terminal takes no process slot and no timeout: it runs until
 it exits or is killed, across turns, and `wait` on its handle reports how it
 ended, with what no write read. It takes a `--max-lasting` slot before it
@@ -3521,8 +3842,14 @@ network on or off. On Linux, where the command makes no Unix socket, the
 daemon hands it connections, as a broker does: `AGENT_SOCKET_FD` names a
 descriptor the command inherits, and each byte written to it is answered
 with a connection to the bot's own socket, passed over it, or none when
-that socket is gone. Like make's jobserver descriptors, it reaches only
-the processes that keep it: a launcher that closes what it didn't open,
+that socket is gone. The byte 1 says instead that the asker now holds the
+oldest connection it was handed: the daemon keeps its own copy of each
+until then, or until the command lets the descriptor go, since macOS's
+socket garbage collector flushes a socket that only a message in flight
+holds, and one whose sender let go first can arrive empty and shut. A command run confined in the foreground of a call
+gets that descriptor on macOS too, and its connections are sessions the
+daemon opens bound to that call (`call`, under Declared tools). Like
+make's jobserver descriptors, it reaches only the processes that keep it: a launcher that closes what it didn't open,
 as Python's `subprocess` does, passes it on (`pass_fds`), or the client
 says which descriptor went missing. The bot's socket is also bound over the daemon's in
 the sandbox, and the folder of the bots' sockets is hidden. Either way the
@@ -3531,7 +3858,7 @@ command reaches another bot's. A request on it:
 
 | Request | On a bot's own socket |
 |---|---|
-| `configure`, `answer`, `tool_result`, `take_call`, `yield_call`, `approve_step`, `step_result`, `serve_approvals`, `renew_approvals`, `lend`, `resume`, `retry_held`, `companions`, `shutdown` | `not_permitted`: any of them would let a confined command undo its confinement |
+| `configure`, `answer`, `tool_result`, `take_call`, `yield_call`, `approve_step`, `step_result`, `call_output`, `serve_approvals`, `renew_approvals`, `lend`, `resume`, `retry_held`, `companions`, `shutdown` | `not_permitted`: any of them would let a confined command undo its confinement |
 | `audit_trim` | `not_permitted`: the audit trail is the person's record of what agents did |
 | `create`, `fork` | Made by the caller, whatever `created_by` names (another is `not_permitted`), so the bot inherits its sandbox; its workspace and `writable` folders, and a fork's source's, must be ones the caller may write. A fork with `allow: []`, which only answers, may be of any bot |
 | `submit` | Reads as the caller's: `from` its turn when the request names it (the CLI does, from `AGENT_TURN`), else with its name as `origin`; `from` naming another bot is `not_permitted`. A workspace for a sandboxed bot must be one the caller may write |
@@ -3560,8 +3887,9 @@ Creating a sandboxed bot checks that sandboxes run here and refuses with
 `PATH`, which could lie in a folder a bot may write) must make the user, pid
 and network namespaces; on
 macOS, `/usr/bin/sandbox-exec` must exist. A sandboxed bot never runs
-unconfined for want of one. A `writable` folder that doesn't exist is
-`path_not_found`.
+unconfined for want of one. A `writable` folder that doesn't exist yet is
+kept as named; one that can't be known without making it (a missing folder
+followed by `..`) is `path_not_found`.
 
 A confined command that touches what it may not fails as it would on a
 read-only filesystem, and the model sees that result. A confined `write` or
@@ -3623,9 +3951,17 @@ kernel lets locks go with whoever held them, so one a crash left behind is
 removed by the next sandbox that holds it; an empty folder anything else
 made there is left, as Codex leaves what it did not make. An empty folder at
 a protected name is taken as missing, as Codex takes it, mounted over afresh
-rather than bound from the disk. A writable folder that is gone is skipped,
-as Codex skips it, rather than refusing every command. A sandbox that needs
-a placeholder being removed waits until it is gone.
+rather than bound from the disk. Each command takes a writable folder as
+it finds it, as Codex's sandboxes do: on Linux one not there is skipped, as
+bubblewrap binds only what is (Codex `linux-sandbox/src/bwrap.rs`), rather
+than refusing every command, and is written once made; on macOS it is a
+rule all the same, as Codex's Seatbelt writes one. One that has turned into
+a link since it was named refuses the command with `sandbox_unavailable` on
+both, as Codex's Seatbelt refuses a symlinked writable root
+(`sandboxing/src/seatbelt.rs`), and is never bound where the link points: a
+bot that may write the folder above it, or that made the bot with this
+folder, could point it anywhere. A sandbox that needs a placeholder being
+removed waits until it is gone.
 
 bubblewrap's user namespace maps only the person, so a file root owns shows
 inside as the overflow user's, and a program that takes a file only from
@@ -3979,12 +4315,12 @@ turn's end, at most
 reads, or with `"error":{"code","detail"?}` in place of `output`, a refusal
 the model reads as `{"error":CODE,"detail":DETAIL}` (a code is 1 to 64
 lowercase letters, digits or `_`; output and detail are bounded only by
-the request line, redacted as command output is, and the model reads them
+the request line, and the model reads them as the client sent them,
 whole: what to keep is the client's to decide; anything else is
 `invalid_tool_result`). `output` may instead be a list of parts the model
 reads in that order, as providers' own tool results and MCP's take them:
 `{"type":"text","text"}` and `{"type":"image","media_type","data"}`. Each
-text is redacted the same way and taken whole, and its pictures
+text is taken whole, and its pictures
 are a prompt's: up to 20 of PNG, JPEG, GIF or WebP, 5 MiB together once
 decoded, else `invalid_image` or `image_limit`. A picture counts at its
 token cost, and a result with pictures elides to its text as a read
@@ -4198,9 +4534,14 @@ kept output by its `TURN/CALL/STREAM` reference, paged in lines as the
 model's own read pages it; not a recorded result), `write`, `edit`, `apply_patch`, `web_fetch`, and `echo`.
 Since protocol 86 every daemon tool is a step but those Codex keeps out of
 its scripts, each refused `invalid_step` with its class: `wait`, the script
-tool's second half; `history`, a history reader; `web_search`, which its
-provider runs inside the model call; and the agent tools, `send_message`,
-`list_agents`, `pause_agents`, `spawn_agent` and `close_agent`. It must be
+tool's second half; `history`, a history reader; and `web_search`, which its
+provider runs inside the model call. Since protocol 108 the agent tools,
+`send_message`, `list_agents`, `pause_agents`, `spawn_agent` and
+`close_agent`, are steps too, as Codex's are with
+`multi_agent_tools_in_code_mode`: each is the request its direct call
+makes, as the calling bot and from its turn (a message's sender is
+`{bot, turn}`), keyed by the step's id `CALL/STEP` where the call names no
+`request_id`. It must be
 one the bot may call (`tool_not_available`, as `web_fetch` is for a bot its
 sandbox keeps off the network); the call's tool must take steps, and the
 bot must have a workspace. A command, and a confined change to files
@@ -4283,8 +4624,12 @@ not ask for steps.
 Protocol version 81 lets a client keep tools for its scripts. A bot's
 setting `steps_only` lists tools left out of what its model is shown and
 callable only as steps of a script: each by name, the daemon's or one its
-client declared, and `"*"` for every one of the daemon's tools that runs as
-a daemon step. `"*"` hides nothing while the bot has no declared tool that
+client declared, and `"*"` for the daemon's shell and file tools: `shell`,
+`echo`, `read`, `write`, `edit`, `apply_patch`, `web_fetch` and
+`write_stdin` (until protocol 108, every tool that ran as a step, which
+those were). The agent tools, steps since protocol 108, stay shown under
+`"*"`, as Codex keeps its multi-agent tools direct when its code mode
+reaches them. `"*"` hides nothing while the bot has no declared tool that
 takes steps (`"steps": true`). A direct call of a hidden tool is
 `tool_not_available`, with no one asked, and a step of it runs as before.
 A bot made by another takes its creator's `steps_only` unless its client
@@ -4296,6 +4641,210 @@ tools as a model is shown them, each with `step`, whether a script can run
 it as a daemon step: `{"tools":[{"name","description","parameters",
 "grammar"?,"step"}]}`. The settings change no stored shape; no schema
 change.
+
+Protocol version 113 lets a companion name the daemon's variables it
+keeps: `companions`' `add` takes `env_vars`, a list of names, as Codex's
+`env_vars` for an MCP server. One that names any (an empty list too) is
+started with only those of the daemon's variables and Codex's
+`DEFAULT_ENV_VARS` (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `USER`,
+`__CF_USER_TEXT_ENCODING`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`),
+each the daemon has, then `AGENT_*` and its `env` over them; one without
+gets the daemon's whole environment, as before. Listings show
+`env_vars`, null when absent. Schema 119 keeps it in the companion's
+stored spec, which 118 refuses; nothing stored changes, and
+`release/store_down.py` takes it back by dropping each `env_vars`.
+
+Protocol version 112 keeps a script's steps in its bot's history, beside
+the call they are steps of, and makes `history` and `wait` steps, so a
+script reaches every daemon tool a direct call does but `web_search`,
+which its provider runs inside the model call. Each step allowed to run
+is kept: its call id `CALL/STEP`, tool and arguments as its decision read
+them, and what came of it, `output` and `failed`. A client's step
+(`approve_step`) is kept as it is decided, in the same commit, and its
+output as its client tells it with `step_result`'s optional `output` (up
+to the bytes an answered call's arguments take, else
+`step_output_limit`). A daemon step (`run_step`) is held by the store's
+writer from its start, with its output as its script read it, and
+written with its call's end, in the commit that ends the call: one write
+for all of them, where keeping each as it ended would add one to every
+step's commit. Past 32 MiB held, the ended ones are written at once, and
+a store that closes writes them first; a daemon that stops without
+closing its store loses the steps of calls still running, whose rows in
+the audit trail and events stay. `stats` reports `steps.held`, the ended
+steps held and their bytes. Kept steps are outside the node chain: the model never reads
+them, and compaction, elision, forks and token counts are as before. An
+entry of `history_items` whose item answers a call that ran kept steps
+names those calls in `stepped`, one keyed look per answer, none for an
+item that answers no call; `tool_completed` carries `stepped: true` for
+such a call, the same look in the commit that answers it, and
+`lifted_ended` for one whose script yielded, whose steps are
+linked to the node that answered its handle and named there once its wait
+ends. A switch to the other family's items copies the link with the node,
+and kept steps stay while any node names them.
+`{"op":"step_calls","bot","node"|"turn","call_id","names"?,"after"?,"limit"?}`
+reads them, in the order they were allowed, as an observer reads history:
+with `node`, one in the bot's history (else `item_not_in_bot_history`);
+with `turn`, one of the bot's turns, running or not (else
+`turn_not_found`), where a call still running has only its client steps
+and any written early; one of the two (else `invalid_step_calls`). `names`
+keeps only steps of those tools. A page holds up to `limit` (default 200,
+at most 1,000) steps and 768 KiB: `{"steps":[{"id","call_id","name",
+"arguments","output"?,"failed"?}],"next_after"}`, `next_after` passed as
+`after` reading the next. A `history` step reads as the bot reads with
+its direct call, in whole pages of 64 KiB, since its script and not its
+model's context reads them. A `wait` step checks its handles as the
+direct call does (a message's turn never the step's own, a command one
+its bot started, `terminate` only commands, each stopped first), then
+parks as a terminal poll's step does: no task or timer until its handles
+resolve, its `timeout_ms` runs out (what is left reported pending, good
+for another wait) or its call ends, which stops it. Its output is the
+direct call's `{"results","pending"}`; a background command's end a step
+collected is not told to its bot later, as one a direct wait collected is
+not. Kept
+steps go with the node that answered their call: a fork whose history
+holds it keeps them when the bot that ran them is deleted. Schema 118 adds `step_calls` and `stepped_calls`
+(which node answered a call that ran steps);
+`release/store_down.py` takes it back, dropping them.
+
+### Relations
+
+Protocol version 118 lets a client say what one entry of a bot's history
+says about another, as Matrix relates one event to another: this message
+answers that call, this reaction is on that reply. A relation is a
+`kind` (1 to 128 of `A-Z a-z 0-9 . _ -`), a `target` (`{"node","call_id"?}`,
+an entry of the bot's history and maybe one call or step within it) and a
+`body` (any JSON, up to 2,048 bytes). The daemon reads no meaning into the
+kind or the body; they are the client's. A relation happens `at` a node
+of the history, written one of three ways:
+
+- `submit` with `relates_to: {"kind","target","body"?}`: the message's
+  relation, which needs a target the bot's history holds (else
+  `item_not_in_bot_history`). It happens at the node the message becomes
+  when a turn takes it in (as its turn's prompt, a steer, or an attached
+  message), not before: a message still in line relates nothing yet.
+  Retrying the submit with a different `relates_to` is
+  `idempotency_conflict` with `field: "relates_to"`. From protocol 121 the
+  message's own `relates_to`, as `submit` was given it, comes back with it:
+  in its `queued`, `attached`, `accepted` and `steered` events and in its
+  `messages` row. So a client reading the line sees what a message in it
+  will relate once a turn takes it, such as an answer still unread.
+- `tool_result` or `step_result` with `relates_to`: what the call (or
+  step) says, at the node of the model's call it answers (a command's call
+  of a declared tool, at the call that launched the command). With no
+  `target` it is about that call itself, or the step `CALL/STEP`. A call
+  answered with `error`, or a step that `failed`, relates nothing
+  (`invalid_relation`).
+- `{"op":"relate","bot","at","request_id","kind","target","body"?}`: for a
+  client that annotates the history on its own, as a reaction to a reply
+  or a backfill, at `at`, a node already in the bot's history. `request_id` makes it once: the same again replies the
+  first, anything else under it is `idempotency_conflict` with the first's
+  `relation` id. Replies `{"relation"}`.
+
+A relation reads as `{"id","kind","node","call_id"?,"at","body"?,"by"?,
+"written_ms"}`, where `by` names who wrote the entry at `at`, as `submit`
+named the sender (`{"person"}`, `{"origin"}`, `{"from":{"bot","turn"}}`),
+or the bot's own turn for its own items and results; none for the
+daemon's own person. Each is told on the bot's stream as a `related`
+event as it happens. A bad kind, body, target or `call_id` is
+`invalid_relation`.
+
+A bot sees a relation when its history holds the relation's `at`: a fork
+sees what its source had related when it forked and nothing its source
+relates after, even at nodes the two share, and none of its sibling
+forks' relations; a switch's copies of an entry carry the
+relations of the entry they copy, both ways. Each `history_items` entry
+carries the relations it is the target of, oldest first, in `relations`,
+read for the whole page in one statement; past 64 it says
+`relations_more: true`. Each step of `step_calls` carries those about it,
+up to 64. `{"op":"relations","bot","kinds","node"?,"before"?,"limit"?}`
+lists the relations of `kinds` (1 to 16) the bot's history holds, newest
+first, up to `limit` (default 64, at most 256, else
+`invalid_relation_page`) looked at: `{"relations","next_before"}`,
+`next_before` passed as `before` reading the next. With `node` (protocol
+version 119) it lists only those about that entry, as its
+`history_items` entry would carry them, so a client reads the rest of an
+entry that says `relations_more` without reading the whole history.
+From protocol 122 `bot` may be a GLOB pattern, as `messages` takes one:
+the page then lists the relations of `kinds` every bot it names holds,
+each with the `bot` that holds it, so a relation a fork reads from its
+source comes once for each. Such a page reads the store's relations
+newest first, looks at up to `limit` of the named bots' (here at most
+1024) and holds as many as fit in half a response, at least one. It
+goes past at most 16,384 relations of bots the pattern leaves out, so a
+page may list none and still give `next_before`, which goes on.
+`node` names one bot's entry, so it takes no pattern
+(`invalid_relation_page`). Schema 124 adds `relations` and `forks` (which bots a
+fork reads relations of, and the last relation of each it reads, filled
+at migration from the `forked` events kept). `release/store_down.py` takes it back, writing both to
+`STORE.relations.jsonl` beside the store, which the next migration up reads
+again, keeping those whose entries are still there.
+
+From protocol 123 a relation may raise or lower a flag on the entry it is
+about, as an IMAP client sets and clears a message's keywords: `"raise":
+NAME` or `"lower": NAME` beside its `kind` (a name as a kind is, one of
+the two, else `invalid_relation`), on `submit`'s `relates_to`, a result's,
+or `relate`. It takes effect where the relation does: at once for a
+result's or a `relate`, and for a message's once a turn takes it in. The
+daemon keeps each bot's flags raised now, by entry (a switch's copies of
+an entry are one entry), and a relation reads with its `raise` or `lower`.
+`{"op":"flagged","bot","flag","after"?,"limit"?}` lists the entries flag
+`flag` is raised on in the histories of the bots `bot` names (a name or a
+GLOB pattern), in the order they were raised, each `{"bot","node",
+"call_id"?,"relation"}` with the relation that raised it, up to `limit`
+(default 256, at most 1024, else `invalid_flag_page`) and as many as fit
+in half a response: `{"flagged","next_after"}`, `next_after` passed as
+`after` reading the next. What it reads grows with what is flagged now,
+not with what was ever related. A fork holds the flags its source's
+history raised up to where it forks: its source's own when made at its
+head, else raised and lowered again by the relations its history holds,
+in the order they were raised and lowered (a message's relation when a
+turn takes it in). The daemon reads no meaning into a flag. Schema 126
+adds a relation's `flag`, `raised` and `applied` (that order), and `flags`;
+`release/store_down.py` takes it back, writing which flag each relation
+raised or lowered to `STORE.flags.jsonl` beside the store, which the next
+migration up puts back, raising each bot's flags again from them.
+
+Protocol version 109 lets a sandboxed command call one of its bot's
+declared tools, as `sonny mcp exec` runs a script as the agent's own
+`exec`. A command the daemon runs confined in the foreground of a call (a
+model's `shell` call, or a script's `shell` step) gets connections into
+the daemon bound to that call or step: the broker descriptor
+(`AGENT_SOCKET_FD`, on macOS too) answers each byte with a session the
+daemon opened for the command, as Flatpak's portals know a caller from
+its connection rather than from anything it says. On such a session, and
+only while the command holds the foreground,
+`{"op":"call","tool","arguments"}` makes the call `PARENT/cN` under the
+launching call or step: decided as the same call from the model would be
+(its arguments checked, its rules and its bot's `never` applied; one its
+gates would hold as a whole is refused `call_gated`, since nothing waits
+on a person for a command), recorded in the audit trail as a step `cN` of
+the launching call, announced with `tool_started` naming `parent`, listed
+by `tool_calls` with `parent`, and taken and answered by its client as any
+of its calls. Its steps are its client's own (`approve_step`, `step_result`):
+`run_step` on it, or `approve_step` of one of the bot's own tools, is
+refused `invalid_step`, so it never waits on a process slot its command
+holds; `yield_call` is `call_not_yieldable`. Before answering, the client
+may send lines, `{"op":"call_output","bot","turn","call_id","text"}`, each
+answered once the command's session took it as a `call_output` event, so a
+command that reads slowly holds its client back by no more than its
+session's output room. One line of a call is on its way at a time: one
+sent before the line ahead of it was answered is refused
+`call_output_pending`. The answer, `{"output","failed"}`, comes after every
+line; the model never reads it, and a finished call ends with
+`tool_completed` naming `parent`. Refused at once, never queued: `no_call`
+on any other session or once the command left the foreground. When the
+command leaves the foreground (it moves to the background at its
+`timeout_ms`, ends, or is stopped) or its session closes, what its call
+still waits on ends: a step waiting on a gate is denied ("its command left
+the foreground"), the call's client is told with `tool_completed` carrying
+`error` (`command_left_foreground` or `caller_gone`) to stop, the command
+is answered that error, and the call's row in the trail ends `interrupted`
+once taken, `denied` before. A call its client leaves unanswered past its
+time (the declared tool's `expire_ms`, its clock stopped while a step
+waits on a gate) ends the same way as `tool_unserved`. A step its client
+already ran keeps its own row; one whose end never comes stays `unknown`.
+A bot's own socket may not send `call_output`. Schema 117 adds `answers.parent` and `answers.audit`;
+`release/store_down.py` takes it back, dropping commands' calls.
 
 Protocol version 83 says who holds a call a turn parked on, and since when.
 A verdict park's `waiting_on` (its `turn_waiting` event, the turn's view and
@@ -4314,6 +4863,86 @@ session starts or stops serving after the park leaves it as it was: a
 reviewer that comes back decides the call or asks, and either moves the
 turn on. Schema 104 writes both for turns parked on a verdict when the
 store opens, where no session serves yet.
+
+Protocol version 115 lets a client declare its tools once for every bot
+that takes them: tool sets, after Pi Durable's registry of extensions,
+whose conversations store extension names "resolved against the registry
+at each use". `{"op":"declare_set","set","tools","inherit"}` keeps `tools`
+(a list as `declare` takes it, checked the same way and held to the same
+32 tools and 64 KiB, or the digest of a list the daemon holds; a tool in
+it carries no `inherit` of its own, since a set passes on whole by its
+`inherit`: `invalid_declare`) under the
+name `set` (1 to 64 letters, digits, `_`, `-` or `.`), replacing the set of
+that name; `[]` removes it. It answers `{"set","digest","changed"}`: the
+same tools and `inherit` again change nothing. No bot's row is written: a
+set is stored once, in `tool_sets`, its list in `tool_lists` as any list,
+so turns run right with no client attached. `{"op":"sets"}` lists every
+set, `{"set","digest","tools","inherit"}`, the tools by name. A bot's own
+socket may not declare a set (`not_permitted`).
+
+A bot keeps what it chose by name: `create` and `configure` take `sets`,
+the sets it follows in order, and `select`, which of its client tools it
+takes: left out or `null`, every one; `{"remove": [...]}`, all but those;
+`[...]`, exactly those, so a tool added later does not reach it. `select`
+covers every client tool the bot would have, from its sets and its own
+list. Neither is refused for what it names: a name no set or tool holds is
+kept and gives nothing until one does (`invalid_choice` only for a name
+that is no name, a set named twice, or `sets` and `select` together over
+64 KiB, the bound of a declared list, which keeps a bot's record and
+events small). The tools a bot has are, in
+order, each set's tools it follows, then its own list (`declare`), a later
+tool of the same name taking an earlier one's place, then `select`; that
+is `declared` and `declared_digest` in `inspect` and in `bots`, which also
+show `sets` and `select`, and `inspect` shows `own_digest` (its own list)
+and `missing_sets`, the sets it names that are not held. A bot may so have
+more than 32 tools; each set and its own list keep the limits. `create`
+without `sets` takes those its creator follows, but sets declared with
+`inherit: false`, and without `select` its creator's selection; a fork
+keeps its source's. `inspect` gives `passes` (protocol version 119): the
+client tools a bot it makes may have, by name, before that bot's own
+`select`, as `create` resolves them, so a client that names some of them
+for a new bot need not repeat these rules. `configure` of either (`null` clears it) answers
+`changed: ["choice"]` and lets go of a shared cache, as a `declare` does.
+A set's change reaches each bot that follows it at its next turn; a turn
+that is running keeps the tools it was shown for every read of its bot,
+its own and the store's (a call, a gated call's verdict, a script's step),
+until it ends, as Pi Durable fixes a request's tools when it is
+prepared. Only a change keeps them: the sets that turn was shown are
+stored with the change (`turn_sets`, with the lists only they hold) and
+let go as it ends, so a turn resumed after a restart, a call waiting on a
+person among them, is checked as it was shown; a turn no set changed
+under writes nothing.
+
+A digest `declare` names is a list the store holds, a bot's own
+(`own_digest`) or a set's, the same whether or not it is in use:
+`declared_digest` of a bot that follows sets or selects names a list the
+store does not keep, and is `tool_list_unknown` warm and after a restart.
+
+On a bot's own socket a bot it makes takes its sets as they are: `create`
+with `sets` is `not_permitted`. It may pass `select`, which only narrows:
+an exact list must name only tools the caller may pass on, as for its own
+list, or it is `not_permitted`; without `select`, or with one that only
+removes, a bot made there takes, of what it would have, exactly the tools
+the caller may pass on. A bot made by another inherits its maker's gates
+for the tools it has, and for any its maker lacks too, such as one out of
+a set for now, which a set's next change brings back held. Schema 121 adds `tool_sets` and `bots.tool_choice`;
+`release/store_down.py` takes it back, each bot keeping the tools it has
+then as its own list, and not what it followed or selected.
+
+A gate may name sets: `create`, `configure` and `fork` take
+`approve_sets` beside `approve`, and a gate holds calls of the tools it
+names and of every tool the bot has from a set it names and follows, a
+tool that joins the set later too, with no write to any bot. A gate needs
+a tool or a set (`invalid_gate`); `approve_sets: []` alone, like
+`approve: []`, removes a root bot's gates. Set names are kept as given and
+copied to the bots it makes with the gate, whether the daemon holds the
+set or the bot follows it yet: a set the bot does not follow holds
+nothing. A bot's gates' set names together take at most 64 KiB
+(`invalid_gate`). A tool's definition may give `description_sandboxed`,
+shown to a bot whose commands run in a sandbox in place of `description`,
+as the daemon's own `shell` reads differently there. Going back,
+`store_down.py` gives a gate that names sets those sets' tools the bot
+has, and a sandboxed bot the text it was shown as its description.
 
 ### Tool approval
 
@@ -4559,7 +5188,7 @@ sees and only that; nothing is guessed. A row holds:
 | `place` | `sandbox` (a shell or file call the bot's sandbox confined), `outside` (one it didn't), `external` (the web, or a remote MCP server), or `null` when the call says nothing of where it ran |
 | `approved` | `nobody` (no gate named it), `rule` (a command rule allowed it), `person` (a verdict given without a session's lease) or `reviewer` (every verdict under one) |
 | `access` | `read` or `write` only where the tool declares which (the daemon's file, web and agents tools; a client's step); `unknown` otherwise, and always for a shell command |
-| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, or `unknown` while it runs or when it never said |
+| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, `interrupted` (an interrupt, a pause, a park, a daemon stop or a crash closed it before its end, so it may have had effects; `ms` runs to the close), or `unknown` while it runs, or for a client's step its client never told |
 | `preview` | The first 256 characters of its arguments |
 
 A call's row is written in the commit that starts it (or denies it), and
@@ -4784,7 +5413,30 @@ view that sends `compact_tokens`, so `compact_keep` and elision's own
 threshold and saving scale with it. Before a bot's first call, or after one
 whose provider ran fallbacks, there is no estimate yet and only bytes apply;
 when instructions and tools alone pass the threshold, no summary can help
-and only bytes apply too. The input limit stays the byte envelope.
+and only bytes apply too.
+
+The input limit is the byte envelope or, once the estimate puts the model's
+window under it, the window: `usable_window_percent` of the model's (95 unless set, Codex's
+`effective_context_window_percent`), the rest left as headroom for what the
+estimate misses, in view bytes by the bot's last call less the instructions
+and tools sent beside the view. No reply reserve comes off it: a reply the
+model ends at its window is [refused as one](#views-past-the-models-window).
+Before a first call only bytes apply, as for the threshold. Everything that
+measures what fits a request uses it: the view sent, the spans a summary
+plans (so a summary request fits the window too, a backlog past it
+summarized oldest first in several steps, never dropped), the room for a
+page of a result, and the room a new summary must leave the active turn. A
+view still past it once every step to make room has run, elision and the
+summaries, or with no summarizer, is not sent: the turn ends with
+`provider_context_full`, as for a provider's refusal, with no call made, and
+the bot's next message summarizes before its first call. That is only when
+the window is what the view is past: one past the configured envelope too, by
+its bytes or its items, ends with `context_limit`, as it would on a model with
+no known window. Before, the limit
+was the byte envelope alone, about two million tokens at its default: a lead
+on a 1M-token model sent a burst of notes on top of 700,000 tokens, each
+summary of it went in one request past the window, and Bedrock refused every
+call since in words alone, which no typed code reads (Nov 30 item 8).
 
 A client may also ask for a summary with `compact` (protocol 17;
 `agent compact --bot NAME`,
@@ -5052,21 +5704,25 @@ first. Each round boundary summarizes the longest run from the previous cut
 whose summarizer request fits the budget, including the previous summary
 and the request marker, and without the thinking blocks such a request
 leaves out: each node sums its lineage's thinking bytes, as it sums its
-bytes (schema 32; nodes stored before count none). The cut moves to the next prompt, or to a round
-inside a turn too large for one step (see [cuts inside a
-turn](#cuts-inside-a-turn)), and the window keeps omitting what is still
+bytes (schema 32; nodes stored before count none). The cut moves to the newest prompt or
+boundary inside a turn the step reaches (see [cuts inside a
+turn](#cuts-inside-a-turn)), whichever leaves the longer step, and the window keeps omitting what is still
 behind it until the steps reach the tail. The `compacted` event says `catch_up`. Finding the oldest
 turns means walking the lineage back from the head, since nodes only point
 to their parents and forks give a node several children. That walk reads
 metadata in pieces of 1,024 nodes, so other bots' reads interleave with it,
-and only rows inside the budget leave SQLite; the newest turn's prompt is
-the running turn's, or, with none running, the first the walk passes. A
+and only rows inside the budget leave SQLite. A
 round larger than the whole budget cannot be summarized and answers `compaction_span_limit`. Catch-up
 converges while a step covers more than one round adds. The complete
 summarizer input is byte-bounded including its previous summary and request
 marker and the item count, and the final marker gives the summarizer its
-maximum summary size in UTF-8 bytes. Oversized summaries are rejected above a third of the byte budget
-or 64 KiB, whichever is smaller; a rejected one is asked for again, in a request
+maximum summary size in characters: half its limit in bytes, since a model
+can aim at characters but not bytes, and Latin, Greek, Cyrillic, Hebrew
+and Arabic letters take at most two bytes. Oversized summaries are rejected above a third of the byte budget
+or 64 KiB, whichever is smaller, and above what the summary replaces: the
+previous summary and the span, less a prompt the view keeps ahead of a cut
+inside its turn, since a larger one would make the view bigger. A span that takes nothing off the view is
+not summarized. A rejected one is asked for again, in a request
 of its own, at half the size it was asked for, for as long as each comes back
 shorter than the one before (each a billed round). At installation, verbatim prompt copies are further bounded so
 they fit alongside the encoded summary within half the byte envelope. The oldest are
@@ -5076,7 +5732,10 @@ later summary covers that turn whole. Original prompts remain available through 
 prefixes are unchanged until the next compaction. A replacement must reduce encoded bytes,
 not increase items, and leave enough room for the active turn with its pinned
 prefix; otherwise `compaction_not_smaller` or `compaction_context_limit` leaves
-the old view intact. Such completed calls are still billed. `compacted` events
+the old view intact, and its `compaction_failed` event says what was weighed:
+`before_bytes`, `before_items`, `after_bytes`, `after_items`,
+`summary_bytes`, `previous_summary_bytes`, `span_bytes`, `span_items` and
+whether the cut was `pinned` inside a turn. Such completed calls are still billed. `compacted` events
 include `context_before`, `context_after`, `input_limit`, `reclaimed_bytes`,
 `reclaimed_items`, `headroom_bytes`, and `headroom_items`. These describe the
 complete logical view since the cut; headroom can be negative during catch-up,
@@ -5164,10 +5823,9 @@ result failed. Unlike search, it is gated like any other tool, and `auto`
 judges it, since the URL it is given leaves the machine.
 
 Shell children inherit the service environment except the provider key
-variables, plus the CLI location/context variables described above. Exact occurrences of provider key
-values in tool results are replaced with `[redacted by agent]` before serialization and
-persistence. This handles known tool output text, not arbitrary encodings or
-credentials elsewhere on the host. A command that escapes its process group, or
+variables, plus the CLI location/context variables described above. Tool
+results carry output as it was printed, as in Codex (see
+[SECURITY.md](../SECURITY.md)). A command that escapes its process group, or
 a hard kill of the whole service, needs external process isolation/cleanup. A
 workspace snapshot is not a sandbox. MCP, dynamic external tool registration,
 and a richer permission policy remain unimplemented.
@@ -5204,9 +5862,17 @@ and stubs keep growing. So a turn offers more boundaries than its
 prompt: every model round after a completed tool exchange. This holds for
 every turn the walk back from the head passes, not only the newest, so a
 short turn that follows a long one whose earlier cut was inside it can
-still summarize the long one's rest at a round. The newest
-boundary whose tail reaches the keep target wins, whether a prompt or a
-round, so compaction leaves about `compact_keep` percent verbatim however
+still summarize the long one's rest at a round. A message sent to the turn
+that follows another, a steer or note after the prompt or after another
+such message, is a boundary too, so a turn of many messages and no rounds
+can be split (a lead sent a burst of notes it had not yet answered, Nov 30
+item 8). So is a message that follows the model's reply, words or reasoning
+but not a tool call, so a lead's turn of notes and the replies it answered
+them with can be split too, as Pi cuts at any message but a tool result
+(Dec 7: with no boundary in such a turn, catch-up steps stopped short
+before it, too small for their summary). The newest
+boundary whose tail reaches the keep target wins, whether a prompt, a
+round or a message, so compaction leaves about `compact_keep` percent verbatim however
 the view is split into turns; a turn smaller than that is never cut. The
 summarizer reads the span up to the cut, which ends with a whole exchange:
 every call in it has its result, and the tail begins with the model's
@@ -5262,11 +5928,10 @@ newest round that follows a result, and the round goes on. When elision
 cannot make room and the bot has no summarizer instructions, or when even
 the newest round cannot fit, the turn ends with `context_limit`. A span that big usually outgrows
 the summarizer's own budget, so the summary is a [catch-up](#compaction)
-step. Catch-up steps end at a prompt, or at a round start inside the newest
-turn, whichever leaves the longer step; a turn older than the newest that
-alone exceeds the budget, for example after the budget was lowered, is cut
-at its rounds too, keeping its prompt, rather than failing with
-`compaction_span_limit`. A step
+step. Catch-up steps end at a prompt, or at a boundary inside any turn,
+whichever leaves the longer step, keeping that turn's prompt, rather than
+stopping short before a turn too large for one step (Dec 7: such a step,
+smaller than its summary, was refused at every boundary). A step
 may leave the view over budget as long as the running turn's prompt and
 newest round still fit beside the new summary; the round then takes
 further steps at the same head until the view fits, a step is skipped, or

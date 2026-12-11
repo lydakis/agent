@@ -53,9 +53,9 @@ pub(crate) const REREAD: Duration = Duration::from_secs(15);
 /// How long the daemon may be unreachable before the lookout exits: a
 /// client starts another with the next daemon.
 const GONE_AFTER: Duration = Duration::from_secs(30);
-/// How many events wait for a subscriber unless `sonny.lookout_waiting`
-/// says: kept on disk with what it is told, past them newer ones are not
-/// kept, and its next note says so.
+/// How many events wait for each of a subscriber's follows unless
+/// `sonny.lookout_waiting` says: kept on disk with what it is told, past
+/// them that follow's newer ones are not kept, and its next note says so.
 const WAITING: usize = 1024;
 
 /// The origin every note of the lookout's goes with: the daemon says
@@ -213,7 +213,7 @@ struct Sent {
 /// Who a message that started a turn came from: a bot, the origin it
 /// went with, and whether it was a note ([`activity::note`]: a lookout
 /// note or a commons invite), whose turn's end is no event.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Asked {
     from: Option<String>,
     origin: Option<String>,
@@ -240,13 +240,21 @@ fn digest(text: &str) -> String {
 /// Tell `to` that `bot`'s turn its message started or joined ended
 /// without being carried out (`error`): a steer, read in its next model
 /// call or waking it when idle, as a trigger's failure is told. Its
-/// request id names the turn and who is told, so it is told once.
+/// request id names the turn and who is told, so it is told once. A
+/// sender the daemon lists closed right before is told nothing: a message
+/// to it would open it again.
 async fn tell_bounced(
     client: &Client,
     (to, to_id): (&str, Option<i64>),
     (bot, turn): (&str, i64),
     error: &str,
 ) -> agent_client::Result<()> {
+    // Unread for any other reason, it is told as before.
+    match closed(client, to, to_id).await {
+        Ok(true) => return Ok(()),
+        Err(error) if error.code == "daemon_disconnected" => return Err(error),
+        Ok(false) | Err(_) => {}
+    }
     let prompt = bounce_note(bot, turn, error);
     // Bounded whatever the names' lengths, as request ids are.
     let request_id = format!("bounce.{turn}.{}", digest(&format!("{bot}\n{turn}\n{to}")));
@@ -258,6 +266,20 @@ async fn tell_bounced(
     client.request("submit", submit).await.map(drop)
 }
 
+/// Whether the daemon lists `to` closed: its row alone, read by name. One
+/// listed under the name with another ID is not the sender, whom the
+/// submit then finds gone.
+async fn closed(client: &Client, to: &str, to_id: Option<i64>) -> agent_client::Result<bool> {
+    let page = (client)
+        .request("bots", json!({"names": [to], "limit": 1}))
+        .await?;
+    Ok((page["bots"].as_array().into_iter().flatten()).any(|bot| {
+        bot["name"] == to
+            && to_id.is_none_or(|id| bot["bot_id"].as_i64() == Some(id))
+            && !bot["closed_ms"].is_null()
+    }))
+}
+
 /// The words of a bounce: whose turn, and how it ended.
 fn bounce_note(bot: &str, turn: i64, error: &str) -> String {
     format!("[your message to {bot} was not carried out: turn {turn} ended {error}]")
@@ -267,9 +289,13 @@ fn bounce_note(bot: &str, turn: i64, error: &str) -> String {
 /// for.
 const REPLY_NODES: usize = 30;
 
-/// The last thing the task said in its turn `turn`, read back from where
-/// the turn left its history, its checkpoint `node`, not from wherever it
-/// has moved on to.
+/// What the task said to end its turn `turn`, read back from where the
+/// turn left its history, its checkpoint `node`, not from wherever it has
+/// moved on to. A turn that completed ended on its final message, its
+/// checkpoint: that message is its reply, and an empty one is no words,
+/// whatever the turn wrote before it. One that failed or was stopped may
+/// end anywhere: its last words before the stop are looked for among its
+/// nodes.
 async fn reply_text(
     client: &Client,
     task: &str,
@@ -287,16 +313,13 @@ async fn reply_text(
             })
             .map(|item| crate::text(&item))
     };
-    // A turn that completed ended on its reply, its checkpoint: one read,
-    // where a busy fleet's every read waits its turn.
-    if completed
-        && let Some(node) = node
-        && let Ok(read) = (client)
+    // One read, where a busy fleet's every read waits its turn.
+    if completed && let Some(node) = node {
+        let read = client
             .request("history_items", json!({"bot": task, "nodes": [node]}))
             .await
-        && let Some(text) = said(&read)
-    {
-        return Some(text);
+            .ok()?;
+        return Some(said(&read).unwrap_or_default());
     }
     let page = client
         .request(
@@ -413,29 +436,12 @@ async fn waiting_call(
     Some((name, arguments))
 }
 
-/// `event`, a `margin` call's start whose arguments were cut before the
-/// note's id, or an `ask` call's start whose arguments were cut, with the
-/// call's arguments whole, as the bot's history keeps them; any other event
-/// as it is.
-async fn whole_call(client: &Client, mut event: Value) -> Value {
-    let data = &event["data"];
-    let cut = match data["name"].as_str() {
-        Some(crate::margin::TOOL) => crate::margin::called(data).is_none(),
-        Some(crate::asks::TOOL) => true,
-        _ => false,
-    };
-    if event["event"] != "tool_started" || data["arguments_truncated"] != true || !cut {
-        return event;
+/// A task that ends with what holds it.
+struct Aborting<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
-    let (Some(bot), Some(call)) = (event["bot"].as_str(), data["call_id"].as_str()) else {
-        return event;
-    };
-    let (bot, call) = (bot.to_owned(), call.to_owned());
-    if let Some((_, arguments)) = find_call(client, &bot, &call, None).await {
-        event["data"]["arguments"] = json!(arguments);
-        event["data"]["arguments_truncated"] = json!(false);
-    }
-    event
 }
 
 /// The words one history node holds.
@@ -448,6 +454,23 @@ async fn node_text(client: &Client, bot: &str, node: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The words of `bot`'s message at its history node, or of its turn's
+/// record while it still waits in line.
+async fn words(client: &Client, bot: &str, turn: i64, node: Option<i64>) -> String {
+    match node {
+        Some(node) => node_text(client, bot, node).await,
+        None => client
+            .request(
+                "prompts",
+                json!({"bot": bot, "turn": turn, "bytes": sources::TEXT_BYTES}),
+            )
+            .await
+            .ok()
+            .and_then(|read| Some(read["prompts"][0]["text"].as_str()?.to_owned()))
+            .unwrap_or_default(),
+    }
+}
+
 /// What a pending event of the agent source needs read: the words written,
 /// the reply a turn ended with and who asked for it, or the call waiting.
 async fn read(client: &Client, pending: &activity::Pending) -> activity::Read {
@@ -455,18 +478,7 @@ async fn read(client: &Client, pending: &activity::Pending) -> activity::Read {
     let (task, turn) = (pending.task.as_str(), pending.turn);
     match &pending.kind {
         Kind::Words { from, node, brief } => {
-            let text = match node {
-                Some(node) => node_text(client, task, *node).await,
-                None => client
-                    .request(
-                        "prompts",
-                        json!({"bot": task, "turn": turn, "bytes": sources::TEXT_BYTES}),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|read| Some(read["prompts"][0]["text"].as_str()?.to_owned()))
-                    .unwrap_or_default(),
-            };
+            let text = words(client, task, turn, *node).await;
             // Words with no sender that repeat the subscriber's own brief
             // are a client's sending of it, not the person's.
             let someone = match (from == activity::PERSON, brief) {
@@ -477,14 +489,24 @@ async fn read(client: &Client, pending: &activity::Pending) -> activity::Read {
             };
             Read::Words { text, someone }
         }
+        // The answer is read where it went, in the agent that asked.
+        Kind::Answered { asker, node, .. } => Read::Words {
+            text: words(client, asker, turn, *node).await,
+            someone: false,
+        },
         Kind::Reply {
             node,
             completed,
             asked_by,
+            by_call,
             ..
         } => {
-            let text =
-                (reply_text(client, task, turn, *node, *completed).await).unwrap_or_default();
+            let text = match by_call {
+                true => String::new(),
+                false => {
+                    (reply_text(client, task, turn, *node, *completed).await).unwrap_or_default()
+                }
+            };
             let asker = match asked_by {
                 Some(_) => None,
                 None => asker(client, task, turn).await,
@@ -508,6 +530,34 @@ async fn read(client: &Client, pending: &activity::Pending) -> activity::Read {
             let text = activity::call_text(name.as_deref(), arguments);
             Read::Call { name, text }
         }
+        Kind::Steps { call } => Read::Steps(steps_told(client, task, turn, call).await),
+        Kind::Cut { call, .. } => {
+            Read::Cut((find_call(client, task, call, None).await).map(|(_, arguments)| arguments))
+        }
+    }
+}
+
+/// The margin notes and questions call `call`'s script ran as steps, as
+/// the daemon kept them, page by page.
+async fn steps_told(client: &Client, task: &str, turn: i64, call: &str) -> Vec<Value> {
+    let mut steps = Vec::new();
+    let mut after = Value::Null;
+    loop {
+        let Ok(page) = client
+            .request(
+                "step_calls",
+                json!({"bot": task, "turn": turn, "call_id": call, "after": after,
+                    "names": [crate::margin::TOOL, crate::asks::TOOL]}),
+            )
+            .await
+        else {
+            return steps;
+        };
+        steps.extend(page["steps"].as_array().into_iter().flatten().cloned());
+        after = page["next_after"].clone();
+        if after.is_null() {
+            return steps;
+        }
     }
 }
 
@@ -516,7 +566,7 @@ async fn read(client: &Client, pending: &activity::Pending) -> activity::Read {
 fn unread(pending: &activity::Pending) -> activity::Read {
     use activity::{Kind, Read};
     match &pending.kind {
-        Kind::Words { .. } => Read::Words {
+        Kind::Words { .. } | Kind::Answered { .. } => Read::Words {
             text: String::new(),
             someone: false,
         },
@@ -528,6 +578,8 @@ fn unread(pending: &activity::Pending) -> activity::Read {
             name: name.clone(),
             text: activity::call_text(name.as_deref(), None),
         },
+        Kind::Steps { .. } => Read::Steps(Vec::new()),
+        Kind::Cut { .. } => Read::Cut(None),
     }
 }
 
@@ -536,14 +588,38 @@ fn unread(pending: &activity::Pending) -> activity::Read {
 /// never answers holds no task's end (#388).
 const READ_DEADLINE: Duration = Duration::from_secs(60);
 
-/// `pending` read as `read` reads it, or by `READ_DEADLINE` without it.
-async fn read_in_time(client: &Client, pending: &activity::Pending) -> activity::Read {
-    within(READ_DEADLINE, read(client, pending), unread(pending)).await
+/// `pending` read as `read` reads it on a connection of `readers` it has
+/// room on, or by `READ_DEADLINE` without it. A read whose deadline comes
+/// while it waits for room is never sent; one already sent keeps its room
+/// till its end, so no connection carries more reads nobody waits for
+/// than its `DEPTH` allows.
+async fn read_in_time(readers: &Arc<Readers>, pending: &activity::Pending) -> activity::Read {
+    read_within(readers, pending, READ_DEADLINE).await
 }
 
-/// What `read` gives within `deadline`, else `late`.
-async fn within<T>(deadline: Duration, read: impl Future<Output = T>, late: T) -> T {
-    tokio::time::timeout(deadline, read).await.unwrap_or(late)
+/// [`read_in_time`], by `within`.
+async fn read_within(
+    readers: &Arc<Readers>,
+    pending: &activity::Pending,
+    within: Duration,
+) -> activity::Read {
+    let deadline = tokio::time::Instant::now() + within;
+    let Ok(Some(lent)) = tokio::time::timeout_at(deadline, readers.checkout()).await else {
+        return unread(pending);
+    };
+    // Sent, the read keeps its room till the daemon answers, past its
+    // deadline, but not past its watch.
+    let (owed, mut retired) = (pending.clone(), readers.retired.subscribe());
+    let reading = tokio::spawn(async move {
+        tokio::select! {
+            answer = read(&lent.client, &owed) => Some(answer),
+            _ = retired.wait_for(|retired| *retired) => None,
+        }
+    });
+    match tokio::time::timeout_at(deadline, reading).await {
+        Ok(Ok(Some(read))) => read,
+        _ => unread(pending),
+    }
 }
 
 const USAGE: &str = "usage: sonny lookout [--store PATH] [--socket PATH]";
@@ -579,7 +655,7 @@ pub fn main(settings: Settings) -> Result<(), String> {
         None => replace(&settings.store, "lookout")?,
     };
     let Some(_held) = held else {
-        println!("{}", json!({"event": "already_watching"}));
+        say(json!({"event": "already_watching"}));
         return Ok(());
     };
     // Which Sonny this is, for the next one to start to tell.
@@ -724,6 +800,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
     let mut log = settings.store.as_os_str().to_owned();
     log.push(".lookout.jsonl");
     let (sent, mut from_sources) = tokio::sync::mpsc::channel(256);
+    let (resume, replay) = marks(&settings.store);
     let mut service = Service {
         runner: sources::Runner::new(beside(&settings.store, ".sources"), sent),
         store: settings.store.clone(),
@@ -744,22 +821,24 @@ async fn serve(settings: Settings) -> Result<(), String> {
         replay_over: false,
         cursor: None,
         saved: None,
+        changed: false,
+        restored: HashMap::new(),
+        restored_bounces: None,
         senders: HashMap::new(),
         askers: HashMap::new(),
-        resume: marks(&settings.store).0,
-        replayed: None,
-        replay: marks(&settings.store).1,
+        resume,
+        read: None,
+        replay,
         kept: told_marks(&settings.store),
         in_flight: HashMap::new(),
         bouncing: HashMap::new(),
         watchers: HashMap::new(),
-        started: true,
         rewriting: HashSet::new(),
+        early: Vec::new(),
+        agents_kept: Some(activity::Kept::read(&beside(&settings.store, ".sources"))),
     };
-    println!(
-        "{}",
-        json!({"event": "watching", "pid": std::process::id()})
-    );
+    let from = service.take_up();
+    say(json!({"event": "watching", "pid": std::process::id(), "checkpoint": from}));
     // Asked to give way, as by another build's lookout: what it still
     // runs stops first, since that one runs it again.
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -776,61 +855,160 @@ async fn serve(settings: Settings) -> Result<(), String> {
     service.watch_follows();
     let mut gone: Option<Instant> = None;
     loop {
-        if let Ok((client, events)) = Client::connect(&service.socket).await {
+        if let Ok((client, events)) = Client::connect_paced(&service.socket).await {
             gone = None;
             service.watch(client, events, &mut from_sources).await;
         }
         // A daemon restarting is back within moments; one shut down is not,
         // and the client that starts the next daemon starts its lookout.
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
-            println!("{}", json!({"event": "daemon_gone"}));
+            if let Some(kept) = &mut service.agents_kept {
+                kept.flush(true);
+            }
+            say(json!({"event": "daemon_gone"}));
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-/// The connections words are read on, beside the one the stream and the
-/// notes go on. The daemon takes one read at a time from a session, in
-/// order, as a database serves one connection's queries, so a lookout
-/// reading every reply of a busy fleet on one connection would read them
-/// one by one, its notes queued behind; it keeps a pool, as a database
-/// client does, one connection for each reader the daemon keeps by
-/// default. They last as long as the stream's connection: when it drops,
-/// the next takes new ones.
+/// The connections words are read on, beside the stream's and the
+/// notes'. The daemon takes one read at a time from a session, in order,
+/// as a database serves one connection's queries, so a lookout reading
+/// every reply of a busy fleet on one connection would read them one by
+/// one; it keeps a pool, as a database client does, and each read checks
+/// a connection out for itself: a read waits here, never at the daemon
+/// behind reads nobody waits for. A connection carries at most `DEPTH`
+/// reads at once, as Kafka bounds a connection's requests in flight and
+/// gRPC a connection's streams: the one the daemon serves and the next,
+/// sent so the daemon's reader never waits for the lookout between them.
+/// They last as long as the stream's connection: when it drops, the next
+/// takes new ones.
 struct Readers {
-    pool: Vec<(Arc<Client>, agent_client::Events)>,
-    /// The stream's connection, when no other could be had.
-    main: Arc<Client>,
-    next: std::sync::atomic::AtomicUsize,
+    clients: Vec<Arc<Client>>,
+    /// How many reads each connection carries now.
+    carrying: std::sync::Mutex<Vec<usize>>,
+    /// `DEPTH` for each connection, held by the reads they carry.
+    lendable: Arc<tokio::sync::Semaphore>,
+    /// Each connection's events, kept while it lasts.
+    _events: Vec<agent_client::Events>,
+    /// Set once the watch that took the pool ends: reads it still
+    /// carries are let go, so nothing holds the pool past its watch.
+    retired: tokio::sync::watch::Sender<bool>,
+}
+
+/// Retires its watch's pool when the watch ends, however it ends.
+struct Retire(Arc<Readers>);
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
+}
+
+/// The reads a connection carries at most. With one, the daemon's reader
+/// waited from each answer till the lookout sent again, so a busy fleet's
+/// notes fell behind (10,000 agents: a note's delay p95 4.9 s, against
+/// 3.8 s with every read sent at once); with two, a read waits at the
+/// daemon behind at most one other.
+const DEPTH: usize = 2;
+
+/// How many connections the pool keeps: one for each reader the daemon
+/// keeps by default, as before; more would take the daemon's readers from
+/// the windows' reads.
+fn pool_size() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// A read's hold on a connection of the pool, given back when dropped.
+struct Lent {
+    client: Arc<Client>,
+    at: usize,
+    readers: Arc<Readers>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // Given back before its permit, which goes after this.
+        let mut carrying = self
+            .readers
+            .carrying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        carrying[self.at] -= 1;
+    }
 }
 
 impl Readers {
+    /// A pool on `socket`, or of `main`, the stream's connection, when no
+    /// other could be had.
     async fn connect(socket: &Path, main: Arc<Client>) -> Self {
-        let count = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let mut pool = Vec::with_capacity(count);
+        let count = pool_size();
+        let (mut pool, mut events) = (Vec::with_capacity(count), Vec::with_capacity(count));
         for _ in 0..count {
             match Client::connect(socket).await {
-                Ok(connected) => pool.push(connected),
+                Ok((client, its)) => {
+                    pool.push(client);
+                    events.push(its);
+                }
                 Err(_) => break,
             }
         }
+        if pool.is_empty() {
+            pool.push(main);
+        }
+        Self::of(pool, events)
+    }
+
+    fn of(pool: Vec<Arc<Client>>, events: Vec<agent_client::Events>) -> Self {
         Self {
-            pool,
-            main,
-            next: Default::default(),
+            lendable: Arc::new(tokio::sync::Semaphore::new(pool.len() * DEPTH)),
+            carrying: std::sync::Mutex::new(vec![0; pool.len()]),
+            clients: pool,
+            _events: events,
+            retired: tokio::sync::watch::channel(false).0,
         }
     }
 
-    /// The connection for the next read, in turn.
-    fn next(&self) -> Arc<Client> {
-        if self.pool.is_empty() {
-            return self.main.clone();
-        }
-        let at = (self.next).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.pool[at % self.pool.len()].0.clone()
+    /// Let go of every read the pool carries and lend no more.
+    fn retire(&self) {
+        self.lendable.close();
+        self.retired.send_replace(true);
+    }
+
+    /// Whether every connection carries `DEPTH` reads.
+    fn full(&self) -> bool {
+        self.lendable.available_permits() == 0
+    }
+
+    /// The connection carrying fewest reads, once one carries fewer than
+    /// `DEPTH`: first come, first lent. None once the pool is retired.
+    async fn checkout(self: &Arc<Self>) -> Option<Lent> {
+        let permit = self.lendable.clone().acquire_owned().await.ok()?;
+        let at = {
+            let mut carrying = self.carrying.lock().unwrap_or_else(|e| e.into_inner());
+            let at = (0..carrying.len())
+                .min_by_key(|&at| carrying[at])
+                .expect("a pool holds a connection");
+            carrying[at] += 1;
+            at
+        };
+        Some(Lent {
+            client: self.clients[at].clone(),
+            at,
+            readers: self.clone(),
+            _permit: permit,
+        })
     }
 }
+
+/// A read a lookout waits on: its subscriber, its lookout's number, when
+/// it began and what it reads.
+type Owed = (String, u64, Instant, activity::Pending);
+
+/// The code a request fails with when its connection dropped.
+const DROPPED: &str = "daemon_disconnected";
 
 /// A bounce's note under way.
 struct Telling {
@@ -889,6 +1067,15 @@ struct Service {
     cursor: Option<i64>,
     /// What was saved there last, its subscribers' own marks too.
     saved: Option<String>,
+    /// What the checkpoint holds changed since it was last saved: an event
+    /// was handled, a read ended, or the stream started again.
+    changed: bool,
+    /// What the last lookout's checkpoint held for each subscriber, until
+    /// its lookout is seated at the first listing.
+    restored: HashMap<String, Seat>,
+    /// Just before the oldest turn whose bounce the last lookout had under
+    /// way, read again from there until the stream reaches the present.
+    restored_bounces: Option<i64>,
     /// Each subscriber's own mark, as the last lookout kept it, until its
     /// lookout is seated (`mark_told`).
     kept: HashMap<String, i64>,
@@ -903,10 +1090,11 @@ struct Service {
     bouncing: HashMap<Bounce, Telling>,
     /// Where the last lookout left off: events after it are news.
     resume: Option<i64>,
-    /// How far a first replay got, with no lookout before it to leave off:
-    /// one a lag cuts short goes on from there, as a consumer goes on
-    /// from its last offset, rather than reading the whole log again.
-    replayed: Option<i64>,
+    /// The newest event this lookout handled, replayed or live: what came
+    /// up to it is in memory, so a reconnect goes on after it, as a
+    /// consumer goes on from its last offset, rather than reading again
+    /// what a lag cut short and being cut short there again.
+    read: Option<i64>,
     /// Where the last lookout's stream starts again: before the oldest turn
     /// still under way then, so what each said before it ends is known.
     replay: Option<i64>,
@@ -919,12 +1107,17 @@ struct Service {
     /// Which lookouts hear each bot's events, by bot: its own, and those
     /// that watch it.
     watchers: HashMap<String, Vec<String>>,
-    /// Not connected yet since it started: its stream starts again where
-    /// the last lookout's would.
-    started: bool,
     /// The `follows` and `commons` calls under way, by bot, turn and
     /// ID, whose end means the files the lookout reads changed.
     rewriting: HashSet<(String, i64, String)>,
+    /// What sources said while the stream replayed, in order: read off the
+    /// channel so no source waits, and handed to the lookouts once the
+    /// stream is live, when they are the subscribers there are now, not
+    /// ones the replay shows deleted and made again. At most `waiting`.
+    early: Vec<sources::Said>,
+    /// What the lookouts heard of agents lately, kept by the agent source
+    /// to test a follow on; none keeps nothing.
+    agents_kept: Option<activity::Kept>,
 }
 
 /// Who made whom among the bots the daemon lists, kept as the listing
@@ -938,6 +1131,10 @@ struct Made {
     by: HashMap<String, Vec<(String, bool)>>,
     /// The leads listed.
     leads: HashSet<String>,
+    /// Who made a task deleted while what it made is still listed: a
+    /// lineage keeps what that task made ([`Lookout::lineage_change`]),
+    /// so what is kept of those to test on names its maker too.
+    gone: HashMap<String, String>,
 }
 
 impl Made {
@@ -949,7 +1146,27 @@ impl Made {
         made
     }
 
+    /// As listed again, with the tasks deleted before that are still
+    /// above something listed, however far up.
+    fn again(records: &HashMap<String, Value>, gone: HashMap<String, String>) -> Self {
+        let mut made = Made::of(records);
+        let mut next: Vec<&String> = (gone.keys())
+            .filter(|name| !records.contains_key(*name) && made.by.contains_key(*name))
+            .collect();
+        while let Some(name) = next.pop() {
+            if made.gone.contains_key(name) || records.contains_key(name) {
+                continue;
+            }
+            if let Some(by) = gone.get(name) {
+                made.gone.insert(name.clone(), by.clone());
+                next.push(by);
+            }
+        }
+        made
+    }
+
     fn add(&mut self, name: &str, record: &Value) {
+        self.gone.remove(name);
         if let Some(by) = record["created_by"].as_str() {
             let side = !record["expire_ms"].is_null();
             self.by
@@ -963,7 +1180,8 @@ impl Made {
     }
 
     fn remove(&mut self, name: &str, record: &Value) {
-        if let Some(by) = record["created_by"].as_str()
+        let by = record["created_by"].as_str();
+        if let Some(by) = by
             && let Some(made) = self.by.get_mut(by)
         {
             made.retain(|(made, _)| made != name);
@@ -971,7 +1189,26 @@ impl Made {
                 self.by.remove(by);
             }
         }
+        if let Some(by) = by
+            && record["expire_ms"].is_null()
+            && self.below(name)
+        {
+            self.gone.insert(name.to_owned(), by.to_owned());
+        }
+        // A deleted task nothing is below any more is let go, and so on up.
+        let mut at = by.map(str::to_owned);
+        while let Some(task) = at.take()
+            && !self.below(&task)
+        {
+            at = self.gone.remove(&task);
+        }
         self.leads.remove(name);
+    }
+
+    /// Whether anything is below `name`: a bot it made that is listed, or
+    /// a deleted one kept as above something listed.
+    fn below(&self, name: &str) -> bool {
+        self.by.contains_key(name) || self.gone.values().any(|by| by == name)
     }
 
     /// Every bot that one of `made` made, and what those made; side chats
@@ -988,6 +1225,52 @@ impl Made {
     }
 }
 
+/// The agents whose tasks `bot` is among, nearest first: who made it, who
+/// made that, and on up, as a lineage grows ([`Made::grow`]): a side chat
+/// is no one's task, but what it made is its own. A task deleted while
+/// what it made runs on is among them still, as a lineage keeps it
+/// ([`Made::gone`]).
+fn tasks_above<'a>(
+    records: &'a HashMap<String, Value>,
+    made: &'a Made,
+    bot: &'a str,
+) -> Vec<String> {
+    let mut above: Vec<String> = Vec::new();
+    let mut at = bot;
+    loop {
+        let by = match records.get(at) {
+            Some(record) if record["expire_ms"].is_null() => record["created_by"].as_str(),
+            Some(_) => None,
+            None => made.gone.get(at).map(String::as_str),
+        };
+        let Some(by) = by else {
+            break;
+        };
+        if by == bot || above.iter().any(|seen| seen == by) {
+            break;
+        }
+        above.push(by.to_owned());
+        at = by;
+    }
+    above
+}
+
+/// The agents above `bot`, nearest first: who made it, who made that, and
+/// on up, as the daemon lists them, side chats too: as an answer rises
+/// ([`activity::rises`]).
+fn listed_makers(records: &HashMap<String, Value>, bot: &str) -> Vec<String> {
+    let mut above: Vec<String> = Vec::new();
+    let mut at = bot.to_owned();
+    while let Some(by) = (records.get(&at)).and_then(|record| record["created_by"].as_str()) {
+        if by == bot || above.iter().any(|seen| seen == by) {
+            break;
+        }
+        above.push(by.to_owned());
+        at = by.to_owned();
+    }
+    above
+}
+
 /// Where a lookout's answers from the daemon go: its subscriber, its own
 /// number, and whether the daemon took its note, or the code it refused
 /// it with.
@@ -999,13 +1282,12 @@ fn replaced(seated: &Value, listed: &Value) -> bool {
     id(seated).is_some() && id(listed).is_some() && id(seated) != id(listed)
 }
 
-/// Where the stream starts again: before the oldest of where the last
-/// lookout left off and the oldest turn still under way; with neither, as
-/// far as a first replay got, or the start.
-fn follow_after(resume: Option<i64>, replay: Option<i64>, replayed: Option<i64>) -> i64 {
-    ([resume, replay].into_iter().flatten().min())
-        .or(replayed)
-        .unwrap_or(0)
+/// Where the stream starts again: after `from`, where the news told ends
+/// at a restart and what this lookout read at a reconnect, or before
+/// `floor`, what must be read again (at a restart the oldest turn still
+/// under way, at a reconnect a bounce under way); with none, the start.
+fn follow_after(from: Option<i64>, floor: Option<i64>) -> i64 {
+    ([from, floor].into_iter().flatten().min()).unwrap_or(0)
 }
 
 impl Service {
@@ -1015,20 +1297,37 @@ impl Service {
         mut events: agent_client::Events,
         from_sources: &mut tokio::sync::mpsc::Receiver<sources::Said>,
     ) {
-        let readers = Readers::connect(&self.socket, client.clone()).await;
+        let readers = Arc::new(Readers::connect(&self.socket, client.clone()).await);
+        let _retire = Retire(readers.clone());
+        // Notes go on a connection of their own, as a producer's beside a
+        // consumer's: the stream's is paced and its answers come behind
+        // the events it holds, so a note's answer never waits on them.
+        // The stream's, only when no other could be had.
+        let (notes, _notes_events) = match Client::connect(&self.socket).await {
+            Ok((notes, its)) => (notes, Some(its)),
+            Err(_) => (client.clone(), None),
+        };
         // Subscriptions written after this are left as they are: a bot
         // made since, which the listing may miss, may have written them.
         let listed_at = std::time::SystemTime::now();
         let (bots, complete) = listed(&client).await;
+        // A listing cut short leaves out bots the checkpoint and the
+        // subscriptions still hold, with reads they are owed: nothing
+        // changes on it, and the next connection lists them again.
+        if !complete {
+            say(json!({"event": "listing_cut_short", "listed": bots.len()}));
+            return;
+        }
         self.records = (bots.iter())
             .filter_map(|b| Some((b["name"].as_str()?.to_owned(), b.clone())))
             .collect();
-        self.made = Made::of(&self.records);
+        let gone = std::mem::take(&mut self.made.gone);
+        self.made = Made::again(&self.records, gone);
         let revisions = subs::revisions(&self.store);
         self.subscribers = subs::all(&self.store).into_iter().collect();
         // Bots deleted while it was away: their subscriptions end now, as
-        // ones it hears deleted do. Only from a whole listing.
-        if complete && self.unheld(listed_at) {
+        // ones it hears deleted do.
+        if self.unheld(listed_at) {
             self.subscribers = subs::all(&self.store).into_iter().collect();
         }
         // And bots closed while it was away, or before it first watched.
@@ -1044,6 +1343,10 @@ impl Service {
         for bot in &bots {
             self.seat(bot);
         }
+        // What the checkpoint held for a subscriber not listed now is no
+        // one's: a bot seated later starts afresh.
+        self.restored.clear();
+        self.changed = true;
         self.resubscribe(true);
         for lookout in self.lookouts.values_mut() {
             // The replay's turns were news then; the live ones are now.
@@ -1054,37 +1357,40 @@ impl Service {
         let mut live = false;
         self.live = false;
         self.replay_over = false;
-        // News from before the oldest not told yet, as a restart would: a
-        // message whose read the dropped connection cut short is read
-        // again. What came before was told, or seen live by this lookout,
-        // so the stream starts after it, or before the oldest turn still
-        // under way, whose events are history: never the whole log again.
-        // Only a lookout with no cursor yet reads it all, once: one a lag
-        // cuts short goes on from where it got to.
+        // News from before the oldest not told yet, as a restart would:
+        // what was told, or seen live by this lookout, came before it.
         self.resume = self.floor().or(self.resume);
         self.mark_told();
+        // A restart starts before the oldest turn still under way, whose
+        // events are history it no longer holds. A reconnect holds them,
+        // and what each lookout heard up to what it read, news or not: the
+        // stream goes on after it, as a consumer goes on from its last
+        // offset, and only reads it cut short start again. A bounce under
+        // way is told again from its start.
+        if let Some(read) = self.read {
+            let resume = self.resume;
+            for lookout in self.lookouts.values_mut() {
+                lookout.read_to =
+                    Some(read).filter(|read| resume.is_none_or(|resume| *read > resume));
+            }
+        }
         self.ended_unseen(&bots);
         // The listing is in `records` now: let it go rather than hold a
         // second copy of every bot for as long as the lookout watches.
         drop(bots);
-        let replay = match self.started {
-            true => self.replay,
-            false => self.replay_floor(),
+        let after = match self.read {
+            None => follow_after(self.resume, self.replay),
+            Some(read) => follow_after(Some(read), self.all_bounces_floor()),
         };
-        self.started = false;
-        let after = follow_after(self.resume, replay, self.replayed);
-        let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
-        if let Err(error) = client.request("follow", follow).await {
-            println!(
-                "{}",
-                json!({"event": "follow_refused", "error": error.code, "after": after})
-            );
-            return;
-        }
         for lookout in self.lookouts.values_mut() {
             // Reads a dropped connection left under way answer the old
-            // channel, never this one.
-            lookout.reading.clear();
+            // channel, never this one: they start again once it is live.
+            let mut cut_short: Vec<activity::Pending> = (lookout.reading.drain(..))
+                .map(|(_, pending)| pending)
+                .collect();
+            cut_short.sort_by_key(|pending| pending.order);
+            cut_short.append(&mut lookout.cut_short);
+            lookout.cut_short = cut_short;
         }
         // Notes under way answer the old connection: the replay tells them
         // again.
@@ -1107,6 +1413,20 @@ impl Service {
             // channel: what they carried is news again.
             lookout.reconnected();
         }
+        // A read the source says pendings share, under way for one
+        // lookout: told to the others that wait on it too.
+        let mut shared: HashMap<activity::Shared, Vec<Owed>> = HashMap::new();
+        // The notes' connection dropped under a bounce: the watch ends, and
+        // the replay of the next tells it again.
+        let (notes_lost, mut lost_notes) = tokio::sync::mpsc::channel::<()>(1);
+        // Its answer is awaited beside the events too: the replay may come
+        // ahead of it.
+        let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
+        let mut following = Aborting(tokio::spawn({
+            let client = client.clone();
+            async move { client.request("follow", follow).await }
+        }));
+        let mut followed = false;
         // What waits is looked at often; subscription files less often.
         let mut tick = tokio::time::interval(TICK);
         // What waits out a group interval goes soon after it ends, not a tick
@@ -1115,6 +1435,12 @@ impl Service {
         nudge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut reread: Option<Instant> = None;
         loop {
+            // Every connection full: the loop gives way, so reads answered
+            // meanwhile make room for the next before more events come, as
+            // a replay of thousands would otherwise keep them waiting.
+            if readers.full() {
+                tokio::task::yield_now().await;
+            }
             // Readable once the kernel queued a change in the follows folder.
             let follows = self.follows.as_ref().map(watch::Folder::ready);
             // The lookouts whose news may have changed: those an event
@@ -1122,17 +1448,27 @@ impl Service {
             let mut touched: Option<Vec<String>> = None;
             let mut overdue: Vec<(String, Vec<subs::Sub>)> = Vec::new();
             tokio::select! {
+                answer = &mut following.0, if !followed => {
+                    followed = true;
+                    if let Ok(Err(error)) = answer {
+                        say(json!({"event": "follow_refused", "error": error.code, "after": after}));
+                        return;
+                    }
+                    touched = Some(Vec::new());
+                }
+                // The connection waits for the loop when the events come
+                // faster than it takes them; the loop never waits on a read.
                 event = events.recv() => {
                     let Some(event) = event else {
-                        println!("{}", json!({"event": "disconnected", "cursor": self.cursor}));
+                        say(json!({"event": "disconnected", "cursor": self.cursor}));
                         return;
                     };
+                    self.changed = true;
                     // Let go of by the daemon, or by this client, for falling
                     // behind: it connects again from its cursor.
                     if event["event"] == "follow_lagged" {
-                        println!("{}", json!({"event": "lagged", "reason": event["reason"]}));
+                        say(json!({"event": "lagged", "reason": event["reason"]}));
                     }
-                    let event = whole_call(&client, event).await;
                     // A follow written before the daemon sent this event
                     // was queued by the kernel in the write itself: taken
                     // now, it is live before the event is handled.
@@ -1161,8 +1497,8 @@ impl Service {
                     if live && cursor > self.cursor {
                         self.cursor = cursor;
                     }
-                    if !live && self.resume.is_none() && cursor > self.replayed {
-                        self.replayed = cursor;
+                    if cursor > self.read {
+                        self.read = cursor;
                     }
                     if let (Some("created" | "forked"), Some(name)) =
                         (event["event"].as_str(), event["bot"].as_str())
@@ -1224,6 +1560,7 @@ impl Service {
                     // The replay is over: no subscriber's mark is ahead.
                     if event["event"] == "follow_live" {
                         self.replay_over = true;
+                        self.restored_bounces = None;
                         for lookout in self.lookouts.values_mut() {
                             lookout.caught_up();
                         }
@@ -1238,13 +1575,14 @@ impl Service {
                     // never carried out goes back to it, as a bounce: to
                     // each sender whose lookout did not just hear it end.
                     for (to, to_id, bot, turn, error) in self.unheard(bounces) {
-                        let (client, told) = (client.clone(), bounce_told.clone());
+                        let (client, told, lost) = (notes.clone(), bounce_told.clone(), notes_lost.clone());
                         let key = (bot.clone(), turn, to.clone());
                         let note = tokio::spawn(async move {
                             let sent = tell_bounced(&client, (&to, to_id), (&bot, turn), &error).await;
                             // Taken, or refused for good: a dropped
                             // connection's replay tells it again.
-                            if sent.is_err_and(|error| error.code == "daemon_disconnected") {
+                            if sent.is_err_and(|error| error.code == DROPPED) {
+                                let _ = lost.try_send(());
                                 return;
                             }
                             let _ = told.send((bot, turn, to)).await;
@@ -1276,21 +1614,48 @@ impl Service {
                 Some(key) = bounce_taken.recv() => {
                     self.bouncing.remove(&key);
                 }
-                // What sources say is news once the stream is live; until
-                // then it waits in the channel.
-                Some(said) = from_sources.recv(), if self.live => {
-                    self.said(said);
+                // What sources say is read whether or not the stream is
+                // live yet, so no source waits on a replay to say more or
+                // to be reaped: kept in order till it is, as many as a
+                // lookout keeps waiting (`sonny.lookout_waiting`, 0 for no
+                // limit), past which sources wait on the channel again.
+                Some(said) = from_sources.recv(), if self.reads_sources() => {
+                    match self.live {
+                        true => self.said(said),
+                        false => self.early.push(said),
+                    }
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
+                    self.changed = true;
+                    // Those that share the read, first.
+                    let also = pending.shared().and_then(|key| shared.remove(&key));
+                    let mut told = vec![lead.clone()];
+                    for (lead, id, started, pending) in also.into_iter().flatten() {
+                        if let Some(lookout) = self.lookouts.get_mut(&lead)
+                            && lookout.id == id
+                        {
+                            lookout.read(started, &pending, read.clone());
+                        }
+                        told.push(lead);
+                    }
                     // From a lookout since deleted.
                     if let Some(lookout) = self.lookouts.get_mut(&lead)
                         && lookout.id == id
                     {
                         lookout.read(started, &pending, read);
                     }
-                    touched = Some(vec![lead]);
+                    touched = Some(told);
+                }
+                Some(()) = lost_notes.recv() => {
+                    say(json!({"event": "disconnected", "cursor": self.cursor, "notes": true}));
+                    return;
                 }
                 Some((lead, id, answer)) = woke.recv() => {
+                    // The notes' connection dropped: not a refusal. The
+                    // note waits again, and the lookout connects again at
+                    // once, as a client retries what failed for a reason
+                    // that passes.
+                    let dropped = matches!(&answer, Err(code) if code == DROPPED);
                     let mut ended = Vec::new();
                     if let Some(lookout) = self.lookouts.get_mut(&lead)
                         && lookout.id == id
@@ -1303,6 +1668,10 @@ impl Service {
                             self.end_sub(String::as_str(&lead), sub, "its runs were told");
                         }
                         self.reread();
+                    }
+                    if dropped {
+                        say(json!({"event": "disconnected", "cursor": self.cursor, "notes": true}));
+                        return;
                     }
                     touched = Some(vec![lead]);
                 }
@@ -1351,33 +1720,54 @@ impl Service {
                         lookout.quiet_check(now);
                         lookout.flush();
                     }
+                    if let Some(kept) = &mut self.agents_kept {
+                        kept.flush(false);
+                    }
                 }
             }
             let names = touched.unwrap_or_else(|| self.lookouts.keys().cloned().collect());
+            let mut sampled = Vec::new();
             for name in names {
                 let Some(lookout) = self.lookouts.get_mut(&name) else {
                     continue;
                 };
+                for event in lookout.sampled.drain(..) {
+                    sampled.push((lookout.lead.clone(), event));
+                }
+                // Reads a dropped connection cut short start again, before
+                // any since, once it is live.
+                if lookout.live && !lookout.cut_short.is_empty() {
+                    let mut due = std::mem::take(&mut lookout.cut_short);
+                    due.append(&mut lookout.due);
+                    lookout.due = due;
+                }
                 // Words are read beside the stream, so a slow read never
                 // stalls it.
                 for pending in std::mem::take(&mut lookout.due) {
-                    let (client, done) = (readers.next(), done.clone());
+                    let (readers, done) = (readers.clone(), done.clone());
                     let (lead, id) = (lookout.lead.clone(), lookout.id);
                     let started = Instant::now();
-                    lookout
-                        .reading
-                        .push((started, pending.task.clone(), pending.order));
+                    lookout.reading.push((started, pending.clone()));
+                    // A read another lookout's read already reads.
+                    if let Some(key) = pending.shared() {
+                        if let Some(owed) = shared.get_mut(&key) {
+                            owed.push((lead, id, started, pending));
+                            continue;
+                        }
+                        shared.insert(key, Vec::new());
+                    }
                     tokio::spawn(async move {
-                        let read = read_in_time(&client, &pending).await;
+                        let read = read_in_time(&readers, &pending).await;
                         let _ = done.send((lead, id, started, pending, read)).await;
                     });
                 }
-                lookout.wake(&client, &woken);
+                lookout.wake(&notes, &woken);
                 let over = std::mem::take(&mut lookout.over);
                 if !over.is_empty() {
                     overdue.push((name, over));
                 }
             }
+            self.keep_agents(sampled);
             // Subscriptions whose `until` came between rereads end before
             // any note tells what they heard.
             if !overdue.is_empty() {
@@ -1564,7 +1954,21 @@ impl Service {
             (Some("created" | "forked" | "deleted"), _) | (_, None) => {
                 self.lookouts.keys().cloned().collect()
             }
-            (_, Some(bot)) => self.watchers.get(bot).cloned().unwrap_or_default(),
+            (_, Some(bot)) => {
+                let mut hear = self.watchers.get(bot).cloned().unwrap_or_default();
+                // And those that watch an agent above it, for an event
+                // the agent source carries up.
+                if activity::rises(event) {
+                    for above in self.makers(bot) {
+                        for name in self.watchers.get(&above).into_iter().flatten() {
+                            if !hear.contains(name) {
+                                hear.push(name.clone());
+                            }
+                        }
+                    }
+                }
+                hear
+            }
         }
     }
 
@@ -1643,7 +2047,7 @@ impl Service {
         let watched = make_dir(&folder).and_then(|()| watch::Folder::new(&folder));
         match watched {
             Ok(watch) => {
-                println!("{}", json!({"event": "follows_watched"}));
+                say(json!({"event": "follows_watched"}));
                 self.unwatched_why = None;
                 self.follows = Some(watch);
             }
@@ -1651,11 +2055,8 @@ impl Service {
                 // Said once, not at each try on the timer.
                 let why = error.to_string();
                 if self.unwatched_why.as_ref() != Some(&why) {
-                    println!(
-                        "{}",
-                        json!({"event": "follows_unwatched", "why": why,
-                            "rereads_every_s": REREAD.as_secs()})
-                    );
+                    say(json!({"event": "follows_unwatched", "why": why,
+                            "rereads_every_s": REREAD.as_secs()}));
                     self.unwatched_why = Some(why);
                 }
                 self.follows = None;
@@ -1666,7 +2067,7 @@ impl Service {
     /// The folder's watch ended, as when the folder was removed: watched
     /// again if it can be, else read on the timer.
     fn unwatched(&mut self) {
-        println!("{}", json!({"event": "follows_watch_ended"}));
+        say(json!({"event": "follows_watch_ended"}));
         self.follows = None;
         self.watch_follows();
     }
@@ -1974,6 +2375,14 @@ impl Service {
         lookout.watch_quiet();
         lookout.roots(&self.records, &self.made);
         lookout.restore(held_file(&self.store, lead));
+        // What the last lookout held in memory for it, unless it held it
+        // for another bot of the name: reads it owed start again once live.
+        if let Some(seat) =
+            (self.restored.remove(lead)).filter(|seat| seat.bot_id == lookout.lead_id)
+        {
+            lookout.activity = seat.activity.seated(lead);
+            lookout.cut_short = seat.reads;
+        }
         lookout.counts = subs::counts(&self.store, lead);
         lookout.counts_file = Some(subs::counts_file(&self.store, lead));
         lookout.counting();
@@ -2032,13 +2441,23 @@ impl Service {
         append(&self.log, line);
     }
 
+    /// Whether what sources say is read now: always once live; while the
+    /// stream replays, till as many wait as a lookout keeps.
+    fn reads_sources(&self) -> bool {
+        self.live || self.waiting == 0 || self.early.len() < self.waiting
+    }
+
     /// The replay is over, or has reached what no lookout watched live:
     /// news from here on.
     fn go_live(&mut self) {
         self.live = true;
         for lookout in self.lookouts.values_mut() {
             // One whose own mark is ahead goes live once the stream passes it.
-            lookout.live = lookout.told_to.is_none();
+            lookout.live = lookout.told_to.is_none() && lookout.read_to.is_none();
+        }
+        // What sources said meanwhile, as they said it.
+        for said in std::mem::take(&mut self.early) {
+            self.said(said);
         }
     }
 
@@ -2050,17 +2469,22 @@ impl Service {
         let maker = (event["bot"].as_str())
             .and_then(|bot| self.records.get(bot))
             .and_then(|record| record["created_by"].as_str());
+        // And all above it, for an event the agent source carries up.
+        let above = match (event["bot"].as_str(), activity::rises(event)) {
+            (Some(bot), true) => self.makers(bot),
+            _ => Vec::new(),
+        };
         for name in hearing {
             let Some(lookout) = self.lookouts.get_mut(name) else {
                 continue;
             };
             if lookout.told_before(cursor, live) {
-                lookout.event(event, maker);
+                lookout.rising(event, maker, &above);
                 // Nothing in it is read again.
                 lookout.due.clear();
                 continue;
             }
-            lookout.event(event, maker);
+            lookout.rising(event, maker, &above);
             // The oldest event whose news is not told yet: a restart takes
             // it up again from there.
             if live
@@ -2070,6 +2494,40 @@ impl Service {
                 lookout.from.get_or_insert(at);
             }
         }
+    }
+
+    /// Hands what the lookouts heard of agents to the agent source to
+    /// keep, with who made whom as listed ([`tasks_above`]).
+    fn keep_agents(&mut self, heard: Vec<(String, sources::Event)>) {
+        let (records, made) = (&self.records, &self.made);
+        let sides = |bot: &str, above: &[String]| -> Vec<String> {
+            (std::iter::once(bot).chain(above.iter().map(String::as_str)))
+                .filter(|name| {
+                    (records.get(*name)).is_some_and(|record| !record["expire_ms"].is_null())
+                })
+                .map(str::to_owned)
+                .collect()
+        };
+        if let Some(kept) = &mut self.agents_kept {
+            kept.keep(heard, |bot, answer| {
+                let above = match answer {
+                    true => listed_makers(records, bot),
+                    false => tasks_above(records, made, bot),
+                };
+                let sides = match answer {
+                    true => sides(bot, &above),
+                    false => Vec::new(),
+                };
+                (above, sides)
+            });
+        }
+    }
+
+    /// The agents above `bot`, nearest first: who made it, who made that,
+    /// and on up, as the daemon lists them. Asked only for an event the
+    /// agent source says rises ([`activity::rises`]).
+    fn makers(&self, bot: &str) -> Vec<String> {
+        listed_makers(&self.records, bot)
     }
 
     /// Each subscriber's own mark, from what its lookout holds now or what
@@ -2094,9 +2552,7 @@ impl Service {
     /// connection cut short, is told or run again, not lost.
     fn floor(&mut self) -> Option<i64> {
         for lookout in self.lookouts.values_mut() {
-            if !lookout.untold() {
-                lookout.from = None;
-            }
+            lookout.from = lookout.oldest_untold();
         }
         let floor = (self.lookouts.values().filter_map(|l| l.from))
             .chain((self.bouncing.values()).filter_map(|telling| telling.ended))
@@ -2125,9 +2581,13 @@ impl Service {
         for (name, mark) in told {
             text.push_str(&format!("{mark} {name}\n"));
         }
-        if self.saved.as_ref() == Some(&text) {
+        if !self.changed && self.saved.as_ref() == Some(&text) {
             return;
         }
+        self.changed = false;
+        // And what the lookout holds now, with the event it holds it up
+        // to: taken on the loop as clones, encoded by the writer.
+        let checkpoint = self.read.map(|offset| self.checkpoint(offset));
         // What the lookouts hold goes to disk first, the runs a note spent
         // with it: the stream never starts again past news whose spending
         // a crash lost.
@@ -2137,11 +2597,65 @@ impl Service {
         let path = cursor_path(&self.store);
         let partial = path.with_extension(format!("cursor.{}.partial", std::process::id()));
         self.saved = Some(text.clone());
-        held::then(self.store.clone(), move |written| {
+        // Only the newest waits for a slow disk: each holds what the
+        // lookout held then, written over by the next.
+        held::then_newest(self.store.clone(), path.clone(), move |written| {
             if written {
+                let mut text = text;
+                if let Some(line) = checkpoint.and_then(|c| serde_json::to_string(&c).ok()) {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
                 let _ = write_moved(&partial, &path, &text);
             }
         });
+    }
+
+    /// What the lookout holds in memory, as it reflects the stream up to
+    /// `offset`.
+    fn checkpoint(&self, offset: i64) -> Checkpoint {
+        let lookouts = (self.lookouts.iter())
+            .map(|(name, lookout)| {
+                let mut reads: Vec<activity::Pending> = (lookout.reading.iter())
+                    .map(|(_, pending)| pending)
+                    .chain(&lookout.cut_short)
+                    .chain(&lookout.due)
+                    .cloned()
+                    .collect();
+                reads.sort_by_key(|pending| pending.order);
+                let seat = Seat {
+                    bot_id: lookout.lead_id,
+                    activity: lookout.activity.clone(),
+                    reads,
+                };
+                (name.clone(), seat)
+            })
+            .collect();
+        Checkpoint {
+            offset,
+            bounces: self.all_bounces_floor(),
+            in_flight: self.in_flight.clone(),
+            senders: self.senders.clone(),
+            askers: self.askers.clone(),
+            lookouts,
+        }
+    }
+
+    /// What the last lookout's checkpoint held, as this one's own, where
+    /// its news mark allows: what it handled up to its offset is in
+    /// memory, as after a reconnect, so the stream goes on after it.
+    /// That offset, if any.
+    fn take_up(&mut self) -> Option<i64> {
+        let resume = self.resume;
+        let checkpoint = (checkpoint(&self.store))
+            .filter(|checkpoint| resume.is_some_and(|news| checkpoint.offset >= news))?;
+        self.read = Some(checkpoint.offset);
+        self.restored_bounces = checkpoint.bounces;
+        self.in_flight = checkpoint.in_flight;
+        self.senders = checkpoint.senders;
+        self.askers = checkpoint.askers;
+        self.restored = checkpoint.lookouts;
+        self.read
     }
 
     /// Just before the oldest turn under way that a lookout hears, or
@@ -2152,6 +2666,87 @@ impl Service {
             .min()
             .map(|at| at - 1)
     }
+
+    /// Just before the oldest turn whose bounce is under way: a reconnect
+    /// drops its note, and its start says whose message it carried.
+    fn bounces_floor(&self) -> Option<i64> {
+        (self.bouncing.values().filter_map(|telling| telling.began))
+            .min()
+            .map(|at| at - 1)
+    }
+
+    /// The same, and the last lookout's, until the stream reaches the
+    /// present.
+    fn all_bounces_floor(&self) -> Option<i64> {
+        self.bounces_floor()
+            .into_iter()
+            .chain(self.restored_bounces)
+            .min()
+    }
+}
+
+/// What the lookout holds in memory and the event it holds it up to, kept
+/// as the cursor file's last line: a lookout started again takes it up and
+/// goes on after that event, as a Kafka Streams task restores its state
+/// from its checkpoint and consumes on from the offset that names, rather
+/// than replaying from the oldest turn still under way. A file with none,
+/// or one that does not read, is replayed from there as before.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    /// The newest event handled: what follows reflects the stream up to it.
+    offset: i64,
+    /// Just before the oldest turn whose bounce was under way: read again
+    /// from there, its end news, so its sender is still told.
+    bounces: Option<i64>,
+    #[serde(with = "pairs")]
+    in_flight: HashMap<(String, i64), i64>,
+    #[serde(with = "pairs")]
+    senders: HashMap<(String, i64), Vec<Sender>>,
+    #[serde(with = "pairs")]
+    askers: HashMap<(String, i64), Asked>,
+    /// By subscriber name.
+    lookouts: HashMap<String, Seat>,
+}
+
+/// What one subscriber's lookout held in memory.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Seat {
+    /// Its bot's ID: what was held for another bot of the name is no one's.
+    bot_id: Option<i64>,
+    activity: activity::Activity,
+    /// The reads it owed, under way, cut short or not begun, oldest first.
+    reads: Vec<activity::Pending>,
+}
+
+/// A map whose keys are not strings, as JSON holds one: a list of pairs.
+pub(crate) mod pairs {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+    use std::hash::Hash;
+
+    pub fn serialize<S: Serializer, K: Serialize, V: Serialize>(
+        map: &HashMap<K, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(map)
+    }
+
+    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Deserialize<'de> + Eq + Hash,
+        V: Deserialize<'de>,
+    {
+        Vec::<(K, V)>::deserialize(deserializer).map(|pairs| pairs.into_iter().collect())
+    }
+}
+
+/// The checkpoint the last lookout kept, the cursor file's last line, if
+/// it has one that reads.
+fn checkpoint(store: &Path) -> Option<Checkpoint> {
+    let text = std::fs::read_to_string(cursor_path(store)).ok()?;
+    let line = text.lines().last().filter(|line| line.starts_with('{'))?;
+    serde_json::from_str(line).ok()
 }
 
 /// What the last lookout kept: where its news ended, and where its stream
@@ -2168,6 +2763,7 @@ fn marks(store: &Path) -> (Option<i64>, Option<i64>) {
 fn told_marks(store: &Path) -> HashMap<String, i64> {
     let text = std::fs::read_to_string(cursor_path(store)).unwrap_or_default();
     (text.lines().skip(1))
+        .filter(|line| !line.starts_with('{'))
         .filter_map(|line| {
             let (mark, name) = line.split_once(' ')?;
             Some((name.to_owned(), mark.parse().ok()?))
@@ -2193,9 +2789,10 @@ pub(crate) fn number(event: &Value) -> Option<i64> {
 
 /// The events a lookout reads, of every bot: what bots there are and
 /// which are closed, how their messages go in line and are taken in or end
-/// there, how their turns end, the tools they call, and the calls that wait on the person.
+/// there, how their turns end, the tools they call (a lifted one's end
+/// too), and the calls that wait on the person.
 /// The text a model streams, most of all events, is no one's news here.
-const KINDS: [&str; 13] = [
+const KINDS: [&str; 14] = [
     "created",
     "forked",
     "deleted",
@@ -2207,6 +2804,7 @@ const KINDS: [&str; 13] = [
     "turn_finished",
     "tool_started",
     "tool_completed",
+    "lifted_ended",
     "approval_requested",
     "approval_asked",
 ];
@@ -2387,9 +2985,14 @@ struct Lookout {
     watched: HashSet<String>,
     /// Events of the agent source to read before they are built.
     due: Vec<activity::Pending>,
-    /// Reads under way: when each started, its task and its place in the
-    /// stream, which holds back the task's later events till it is done.
-    reading: Vec<(Instant, String, i64)>,
+    /// Reads under way: when each started, and what it reads, whose place
+    /// in the stream holds back its task's later events till it is done.
+    reading: Vec<(Instant, activity::Pending)>,
+    /// Reads a dropped connection cut short, to start again once it is
+    /// live: what came before them is in memory still, so the stream goes
+    /// on after what it read, as a consumer retries the records in work
+    /// rather than rewinding to them.
+    cut_short: Vec<activity::Pending>,
     /// The longest a read took since the last note, which the log says
     /// with the note.
     slowest_read: Duration,
@@ -2401,11 +3004,23 @@ struct Lookout {
     /// connection dropped, while the stream is still behind it: what
     /// comes at or before it is history to this subscriber.
     told_to: Option<i64>,
+    /// Up to where it heard before the connection dropped, while the
+    /// stream is still behind it: history to it, held in memory. Never
+    /// kept as told: reads cut short there are owed still, and a restart
+    /// reads their events again.
+    read_to: Option<i64>,
+    /// What it heard of the agent source since the service last took it,
+    /// before any filter, for the service to keep to test follows on.
+    sampled: Vec<sources::Event>,
     /// What the subscriber is to hear, oldest first.
     heard: Vec<sources::Heard>,
-    /// How many of those wait at most (`sonny.lookout_waiting`), 0 for no
-    /// limit.
+    /// How many of those wait at most for each follow
+    /// (`sonny.lookout_waiting`), 0 for no limit.
     waiting: usize,
+    /// How many of `heard` each follow hears, counted once `heard` holds
+    /// `waiting` and kept as events come; none again once `heard` changes
+    /// otherwise, till it is needed.
+    per_follow: Option<HashMap<String, usize>>,
     /// What came past them, not kept, for the next note to say.
     unkept: Unkept,
     /// What the note on its way says was not kept, until the daemon takes it.
@@ -2479,12 +3094,16 @@ impl Lookout {
             watched: HashSet::new(),
             due: Vec::new(),
             reading: Vec::new(),
+            cut_short: Vec::new(),
             slowest_read: Duration::ZERO,
             refused: None,
             from: None,
             told_to: None,
+            read_to: None,
+            sampled: Vec::new(),
             heard: Vec::new(),
             waiting: WAITING,
+            per_follow: None,
             unkept: Unkept::default(),
             unkept_sent: Unkept::default(),
             told_sources: HashMap::new(),
@@ -2692,13 +3311,13 @@ impl Lookout {
     /// The first past it makes what it hears news again, once the stream
     /// is `live`. One with no cursor is never replayed.
     fn told_before(&mut self, at: Option<i64>, live: bool) -> bool {
-        let (Some(mark), Some(at)) = (self.told_to, at) else {
+        let (Some(mark), Some(at)) = (self.told_to.max(self.read_to), at) else {
             return false;
         };
         if at <= mark {
             return true;
         }
-        self.told_to = None;
+        (self.told_to, self.read_to) = (None, None);
         self.live = live;
         false
     }
@@ -2706,7 +3325,7 @@ impl Lookout {
     /// The replay is over: nothing it hears now was told before.
     fn caught_up(&mut self) {
         self.replay_over = true;
-        if self.told_to.take().is_some() {
+        if self.told_to.take().is_some() | self.read_to.take().is_some() {
             self.live = true;
         }
     }
@@ -2783,10 +3402,17 @@ impl Lookout {
         charges
     }
 
-    /// One of the daemon's events, made by `maker` when it names a bot:
-    /// the agent source's events it makes, once the stream is news to
-    /// this subscriber.
+    /// One of the daemon's events in a bot it watches, made by `maker`.
+    #[cfg(test)]
     fn event(&mut self, event: &Value, maker: Option<&str>) {
+        self.rising(event, maker, &[]);
+    }
+
+    /// One of the daemon's events, made by `maker` when it names a bot,
+    /// with all `above` it when the agent source carries it up: the agent
+    /// source's events it makes, once the stream is news to this
+    /// subscriber.
+    fn rising(&mut self, event: &Value, maker: Option<&str>, above: &[String]) {
         if event["event"] == "follow_live" {
             self.live = true;
             return;
@@ -2801,11 +3427,15 @@ impl Lookout {
             self.activity.gone(bot);
             return;
         }
-        if !self.watched.contains(bot) {
-            return;
-        }
         let order = event["cursor"].as_i64().unwrap_or(0);
-        let made = self.activity.event(event, maker, order);
+        let made = match self.watched.contains(bot) {
+            true => self.activity.event(event, maker, order),
+            false if above.is_empty() => return,
+            false => {
+                let watched = &self.watched;
+                (self.activity).below(event, above, |bot| watched.contains(bot), order)
+            }
+        };
         if !self.live {
             return;
         }
@@ -2989,12 +3619,12 @@ impl Lookout {
     /// any, waits to be told.
     fn read(&mut self, started: Instant, pending: &activity::Pending, read: activity::Read) {
         self.slowest_read = self.slowest_read.max(started.elapsed());
-        if let Some(at) = (self.reading.iter()).position(|(at, task, order)| {
-            *at == started && *task == pending.task && *order == pending.order
+        if let Some(at) = (self.reading.iter()).position(|(at, reading)| {
+            *at == started && reading.task == pending.task && reading.order == pending.order
         }) {
             self.reading.remove(at);
         }
-        if let Some(event) = activity::built(&self.lead, pending, read) {
+        for event in activity::built_all(&self.lead, pending, read) {
             self.hear(event, pending.order);
         }
     }
@@ -3009,6 +3639,9 @@ impl Lookout {
     /// `order` in the stream for the agent source's: after what its task
     /// said before.
     fn hear(&mut self, mut event: sources::Event, order: i64) {
+        if event.source == activity::SOURCE && !event.lookout {
+            self.sampled.push(event.clone());
+        }
         self.not_quiet(&event);
         let subs = self.hearing(&event);
         if subs.is_empty() || self.holds(&event) {
@@ -3026,23 +3659,48 @@ impl Lookout {
             event.steer = true;
             event.steer_by = Some(sub.name.clone());
         }
-        // Full: a newer event is not kept, and the next note says so. One
-        // that steers takes the place of the newest that does not.
+        // Every follow that hears it full: a newer event is not kept, and
+        // the next note says so. One that steers takes the place of the
+        // newest of those follows' that does not and that no follow with
+        // room hears. Fewer waiting in all than one follow may hold leaves
+        // every follow room.
         if self.waiting > 0 && self.heard.len() >= self.waiting {
-            let newest = (self.heard.iter()).rposition(|heard| !heard.event.steer);
-            let dropped = match (event.steer, newest) {
-                (true, Some(at)) => self.heard.remove(at).event,
-                _ => event.clone(),
-            };
-            let at_ms = epoch_ms();
-            self.unkept.add(&dropped.source, at_ms as u64);
-            self.write(
-                &json!({"at_ms": at_ms, "lead": self.lead, "source": dropped.source,
-                "id": dropped.id, "skipped": "more waiting than sonny.lookout_waiting"}),
-            );
-            self.keep();
-            if !(event.steer && newest.is_some()) {
-                return;
+            let per_follow = (self.per_follow).get_or_insert_with(|| {
+                let mut counts = HashMap::new();
+                for name in self.heard.iter().flat_map(|heard| &heard.subs) {
+                    *counts.entry(name.clone()).or_default() += 1;
+                }
+                counts
+            });
+            let full = |name: &String| per_follow.get(name).is_some_and(|n| *n >= self.waiting);
+            if subs.iter().all(full) {
+                let newest = (self.heard.iter()).rposition(|heard| {
+                    !heard.event.steer
+                        && heard.subs.iter().any(|name| subs.contains(name))
+                        && heard.subs.iter().all(full)
+                });
+                let dropped = match (event.steer, newest) {
+                    (true, Some(at)) => {
+                        self.per_follow = None;
+                        self.heard.remove(at).event
+                    }
+                    _ => event.clone(),
+                };
+                let at_ms = epoch_ms();
+                self.unkept.add(&dropped.source, at_ms as u64);
+                self.write(
+                    &json!({"at_ms": at_ms, "lead": self.lead, "source": dropped.source,
+                    "id": dropped.id, "skipped": "more waiting than sonny.lookout_waiting"}),
+                );
+                self.keep();
+                if !(event.steer && newest.is_some()) {
+                    return;
+                }
+            }
+        }
+        if let Some(per_follow) = &mut self.per_follow {
+            for name in &subs {
+                *per_follow.entry(name.clone()).or_default() += 1;
             }
         }
         // A task's events in the order they happened, though their reads
@@ -3069,9 +3727,25 @@ impl Lookout {
     }
 
     /// Whether anything it heard is neither told nor kept on disk yet:
-    /// events to read or being read.
+    /// events to read, being read, or whose read was cut short.
     fn untold(&self) -> bool {
-        !self.due.is_empty() || !self.reading.is_empty()
+        !self.due.is_empty() || !self.reading.is_empty() || !self.cut_short.is_empty()
+    }
+
+    /// The oldest event whose news is not told yet: where the oldest read
+    /// still owed began, which moves on as reads end. Where none says
+    /// where it began, the mark it had.
+    fn oldest_untold(&self) -> Option<i64> {
+        if !self.untold() {
+            return None;
+        }
+        (self.due.iter())
+            .chain(self.reading.iter().map(|(_, pending)| pending))
+            .chain(&self.cut_short)
+            .map(|pending| pending.order)
+            .filter(|order| *order > 0)
+            .min()
+            .or(self.from)
     }
 
     /// Whether an event waits for a read of its task that came before it.
@@ -3081,9 +3755,12 @@ impl Lookout {
         heard.order > 0
             && heard.event.source == activity::SOURCE
             && (!self.replay_over
-                || (self.reading.iter()).any(|(_, task, order)| {
-                    *order < heard.order && heard.event.topic.as_deref() == Some(task.as_str())
-                }))
+                || (self.reading.iter().map(|(_, pending)| pending))
+                    .chain(&self.cut_short)
+                    .any(|pending| {
+                        pending.order < heard.order
+                            && heard.event.topic.as_deref() == Some(pending.task.as_str())
+                    }))
     }
 
     /// Whether an event may be told now: it steers, its digest has
@@ -3154,7 +3831,10 @@ impl Lookout {
         let sent = std::mem::take(&mut self.resend);
         if !sent.is_empty() {
             let unkept = self.unkept_sent.line(self.waiting, epoch_ms() as u64);
-            let prompt = sources::note(&sent, &self.heard, unkept.as_deref());
+            let ready: Vec<&sources::Heard> = (self.heard.iter())
+                .filter(|heard| self.ready(heard, now) && !self.blocked(heard))
+                .collect();
+            let prompt = sources::note(&sent, &ready, unkept.as_deref());
             return self.send_note(client, woken, sent, prompt);
         }
         // What is ready goes at once, unless a note went less than
@@ -3194,13 +3874,16 @@ impl Lookout {
                 (place, heard)
             })
             .collect();
+        // What was not kept is told with it, and again if it is refused;
+        // what was ready and did not fit, as waiting for the next note.
+        self.unkept_sent = std::mem::take(&mut self.unkept);
+        let unkept = self.unkept_sent.line(self.waiting, epoch_ms() as u64);
+        let left: Vec<&sources::Heard> = rest.iter().map(|(_, heard)| heard).collect();
+        let prompt = sources::note(&sent, &left, unkept.as_deref());
         rest.extend(held);
         rest.sort_unstable_by_key(|(place, _)| *place);
         self.heard = rest.into_iter().map(|(_, heard)| heard).collect();
-        // What did not fit is told with it, and again if it is refused.
-        self.unkept_sent = std::mem::take(&mut self.unkept);
-        let unkept = self.unkept_sent.line(self.waiting, epoch_ms() as u64);
-        let prompt = sources::note(&sent, &self.heard, unkept.as_deref());
+        self.per_follow = None;
         self.send_note(client, woken, sent, prompt);
     }
 
@@ -3253,6 +3936,12 @@ impl Lookout {
             return;
         };
         match submitted {
+            // Its connection dropped: nothing says the daemon refused it.
+            // It waits again, as at a reconnect, which comes at once.
+            Err(code) if code == DROPPED => {
+                self.sending = Some((sent, key));
+                self.reconnected();
+            }
             // Words it could not quote, gone with their task or too long,
             // are named by their turns instead, and the note goes again.
             Err(code) if code.starts_with("quote_") => {
@@ -3265,6 +3954,7 @@ impl Lookout {
                 }
                 back.append(&mut self.heard);
                 self.heard = back;
+                self.per_follow = None;
                 self.unkept.merge(std::mem::take(&mut self.unkept_sent));
                 self.write(&json!({"at_ms": epoch_ms(), "lead": self.lead, "unquoted": code}));
             }
@@ -3275,6 +3965,7 @@ impl Lookout {
                 let mut back = sent;
                 back.append(&mut self.heard);
                 self.heard = back;
+                self.per_follow = None;
                 self.unkept.merge(std::mem::take(&mut self.unkept_sent));
                 self.write(&json!({"at_ms": epoch_ms(), "lead": self.lead, "wake_failed": code}));
                 self.refused = Some(now);
@@ -3331,6 +4022,11 @@ impl Lookout {
             }
         }
         self.told_subs.retain(|name, _| !gone.contains(name));
+        // What it keeps names its subscriptions: written again when they
+        // changed, not when a reconnect read the same again.
+        if subs != self.subs {
+            self.keep();
+        }
         self.subs = subs;
         self.watch_quiet();
         self.counting();
@@ -3391,6 +4087,7 @@ impl Lookout {
             self.sourced(false);
             sent.append(&mut self.heard);
             self.heard = sent;
+            self.per_follow = None;
             self.unkept.merge(std::mem::take(&mut self.unkept_sent));
         }
     }
@@ -3446,19 +4143,30 @@ impl Lookout {
     /// Events still waiting, told through the subscriptions that hear
     /// them now: a source no longer heard is dropped.
     fn rehear(&mut self) {
+        let mut changed = false;
+        let mut rehear = |held: &mut Vec<sources::Heard>, lookout: &Self| {
+            held.retain_mut(|heard| {
+                let subs = lookout.hearing(&heard.event);
+                // Dropped is a change too, though it was read back from
+                // the file with no subscriptions named.
+                let kept = !subs.is_empty();
+                changed |= !kept || subs != heard.subs;
+                heard.subs = subs;
+                kept
+            });
+        };
         let mut heard = std::mem::take(&mut self.heard);
-        heard.retain_mut(|heard| {
-            heard.subs = self.hearing(&heard.event);
-            !heard.subs.is_empty()
-        });
+        rehear(&mut heard, self);
         self.heard = heard;
+        self.per_follow = None;
         let mut resend = std::mem::take(&mut self.resend);
-        resend.retain_mut(|heard| {
-            heard.subs = self.hearing(&heard.event);
-            !heard.subs.is_empty()
-        });
+        rehear(&mut resend, self);
         self.resend = resend;
-        self.keep();
+        // Written again only when what it holds changed: a reconnect reads
+        // every subscription again, and most hear just what they did.
+        if changed {
+            self.keep();
+        }
     }
 
     /// What waits to be told, or when each source was last told, has
@@ -3777,6 +4485,9 @@ mod held {
     struct Mailbox {
         writes: HashMap<PathBuf, Body>,
         done: Vec<(PathBuf, Then)>,
+        /// What to call once the writes before it are done, only the newest
+        /// for each key: by key, with its store.
+        newest: HashMap<PathBuf, (PathBuf, Then)>,
     }
 
     fn mailbox() -> &'static (Mutex<Mailbox>, Condvar) {
@@ -3788,9 +4499,16 @@ mod held {
                 // newer body for the file came since.
                 let mut failed: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
                 loop {
-                    let Mailbox { writes, done } = {
+                    let Mailbox {
+                        writes,
+                        done,
+                        newest,
+                    } = {
                         let mut waiting = mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                        while waiting.writes.is_empty() && waiting.done.is_empty() {
+                        while waiting.writes.is_empty()
+                            && waiting.done.is_empty()
+                            && waiting.newest.is_empty()
+                        {
                             waiting = wake.wait(waiting).unwrap_or_else(|e| e.into_inner());
                         }
                         std::mem::take(&mut *waiting)
@@ -3809,7 +4527,7 @@ mod held {
                     }
                     // Another store's write failing is not this one's: one
                     // process holds one store, but tests hold many at once.
-                    for (store, then) in done {
+                    for (store, then) in newest.into_values().chain(done) {
                         let store = store.as_os_str().as_encoded_bytes();
                         then(
                             !failed
@@ -3863,6 +4581,19 @@ mod held {
         wake.notify_one();
     }
 
+    /// As `then`, in place of the one under `key` still waiting, if any:
+    /// handed after it, it is called after the writes that one waited on.
+    pub fn then_newest(store: PathBuf, key: PathBuf, then: impl FnOnce(bool) + Send + 'static) {
+        let (mailbox, wake) = mailbox();
+        let replaced = {
+            let mut waiting = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            waiting.newest.insert(key, (store, Box::new(then)))
+        };
+        wake.notify_one();
+        // Let go of outside the lock.
+        drop(replaced);
+    }
+
     /// The bodies waiting for the writer, for a test to see they stay one
     /// a file.
     #[cfg(test)]
@@ -3870,6 +4601,16 @@ mod held {
         let waiting = mailbox().0.lock().unwrap_or_else(|e| e.into_inner());
         (waiting.writes.keys())
             .filter(|path| path.starts_with(store))
+            .count()
+    }
+
+    /// What waits to be called once its writes are done, of `store`.
+    #[cfg(test)]
+    pub fn calls_waiting(store: &std::path::Path) -> usize {
+        let waiting = mailbox().0.lock().unwrap_or_else(|e| e.into_inner());
+        (waiting.done.iter().map(|(of, _)| of))
+            .chain(waiting.newest.values().map(|(of, _)| of))
+            .filter(|of| *of == store)
             .count()
     }
 
@@ -3892,6 +4633,13 @@ fn gone(had: &[subs::Sub], now: &[subs::Sub]) -> Vec<String> {
         .filter(|had| !now.contains(had))
         .map(|had| had.name.clone())
         .collect()
+}
+
+/// One line of the lookout's own log on its output, with when it
+/// happened: what a lag, a disconnect or a source did is read in time.
+pub(crate) fn say(mut line: Value) {
+    line["at_ms"] = json!(epoch_ms() as u64);
+    println!("{line}");
 }
 
 fn epoch_ms() -> u128 {
@@ -3973,6 +4721,32 @@ mod tests {
         }
     }
 
+    /// A carried-out call whose cut arguments a lookout reads whole, as
+    /// its pending event of the agent source: the event it builds.
+    async fn cut_read(client: &Client, name: &str, whole: &str) -> Option<sources::Event> {
+        let mut activity = activity::Activity::new("calc.lead");
+        let started = json!({"event": "tool_started", "bot": "calc.quick", "turn": 2, "data": {
+            "name": name, "call_id": "c9",
+            "arguments": whole[..2048], "arguments_truncated": true}});
+        assert!(activity.event(&started, None, 1).is_empty());
+        let completed = json!({"event": "tool_completed", "bot": "calc.quick", "turn": 2,
+            "data": {"call_id": "c9"}});
+        let mut outs = activity.event(&completed, None, 2);
+        let Some(activity::Out::Read(pending)) = outs.pop() else {
+            panic!("a read owed")
+        };
+        assert!(outs.is_empty());
+        assert_eq!(
+            pending.kind,
+            activity::Kind::Cut {
+                call: "c9".into(),
+                name: name.into()
+            }
+        );
+        let read = read(client, &pending).await;
+        activity::built("calc.lead", &pending, read)
+    }
+
     #[tokio::test]
     async fn a_long_margin_call_is_read_whole_for_its_note_s_id() {
         // The id after a long text, as a model may write it.
@@ -3984,18 +4758,24 @@ mod tests {
                 "call_id": "c9", "name": crate::margin::TOOL, "arguments": kept}}]}),
         })
         .await;
-        let started = json!({"event": "tool_started", "bot": "calc.quick", "data": {
-            "name": crate::margin::TOOL, "call_id": "c9",
-            "arguments": whole[..2048], "arguments_truncated": true}});
-        assert_eq!(crate::margin::called(&started["data"]), None);
-        let event = whole_call(&client, started).await;
-        assert_eq!(
-            crate::margin::called(&event["data"]),
-            Some(("results".into(), false))
-        );
-        // Any other event is left as it is.
-        let other = json!({"event": "tool_started", "data": {"name": "shell"}});
-        assert_eq!(whole_call(&client, other.clone()).await, other);
+        let event = cut_read(&client, crate::margin::TOOL, &whole)
+            .await
+            .unwrap();
+        assert_eq!(event.fields["type"], "margin");
+        assert_eq!(event.fields["id"], "results");
+        assert_eq!(event.text, "calc.quick/results");
+        // Not read in time, a note it cannot name is no event.
+        let pending = activity::Pending {
+            task: "calc.quick".into(),
+            maker: None,
+            turn: 2,
+            order: 2,
+            kind: activity::Kind::Cut {
+                call: "c9".into(),
+                name: crate::margin::TOOL.into(),
+            },
+        };
+        assert!(activity::built("calc.lead", &pending, unread(&pending)).is_none());
     }
 
     #[tokio::test]
@@ -4024,6 +4804,51 @@ mod tests {
         let read = reply_text(&client, "calc.fix", 4, Some(41), false).await;
         assert_eq!(read.as_deref(), Some("Earlier."));
         assert_eq!(*asked.lock().unwrap(), ["history_nodes", "history_items"]);
+    }
+
+    /// A turn that wrote a long text, called a tool, then ended on an empty
+    /// message completed with no words: its earlier text is not its reply.
+    /// One that failed after the same text keeps it, its last words.
+    #[tokio::test]
+    async fn a_completed_turn_that_ends_on_an_empty_message_replies_nothing() {
+        let long = "x".repeat(100_000);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            kept.lock()
+                .unwrap()
+                .push(request["op"].as_str().unwrap_or_default().to_owned());
+            let item = |node: i64| match node {
+                40 => json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": long}]}),
+                41 => json!({"type": "function_call", "call_id": "c1", "name": "shell",
+                    "arguments": "{}"}),
+                42 => json!({"type": "function_call_output", "call_id": "c1", "output": "ok"}),
+                44 => json!({"type": "reasoning", "summary": []}),
+                _ => json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": ""}]}),
+            };
+            match request["op"].as_str() {
+                Some("history_nodes") => json!({"nodes": [{"node": 43, "turn": 4},
+                    {"node": 42, "turn": 4}, {"node": 41, "turn": 4}, {"node": 40, "turn": 4}]}),
+                _ => {
+                    let nodes = (request["nodes"].as_array().into_iter().flatten())
+                        .filter_map(Value::as_i64)
+                        .map(|node| json!({"node": node, "item": item(node)}));
+                    json!({"items": nodes.collect::<Vec<_>>()})
+                }
+            }
+        })
+        .await;
+        let read = reply_text(&client, "calc.fix", 4, Some(43), true).await;
+        assert_eq!(read.as_deref(), Some(""));
+        assert_eq!(*asked.lock().unwrap(), ["history_items"]);
+        // A turn whose last call wrote only reasoning reads the same.
+        let read = reply_text(&client, "calc.fix", 4, Some(44), true).await;
+        assert_eq!(read.as_deref(), Some(""));
+        // A turn that failed may end anywhere: its last words are its own.
+        let read = reply_text(&client, "calc.fix", 4, None, false).await;
+        assert_eq!(read.map(|text| text.len()), Some(100_000));
     }
 
     #[tokio::test]
@@ -4055,23 +4880,1152 @@ mod tests {
                 "call_id": "c9", "name": crate::asks::TOOL, "arguments": kept}}]}),
         })
         .await;
-        let started = json!({"event": "tool_started", "bot": "calc.quick", "data": {
-            "name": crate::asks::TOOL, "call_id": "c9",
-            "arguments": whole[..2048], "arguments_truncated": true}});
-        let event = whole_call(&client, started).await;
-        assert_eq!(event["data"]["arguments"], json!(whole));
+        let event = cut_read(&client, crate::asks::TOOL, &whole).await.unwrap();
+        assert_eq!(event.fields["type"], "question");
+        assert_eq!(event.text, "Ship?\n1 Yes (recommended) · 2 No");
+        assert!(event.steer);
+        // Not read in time, it is told without its words.
+        let pending = activity::Pending {
+            task: "calc.quick".into(),
+            maker: None,
+            turn: 2,
+            order: 2,
+            kind: activity::Kind::Cut {
+                call: "c9".into(),
+                name: crate::asks::TOOL.into(),
+            },
+        };
+        let event = activity::built("calc.lead", &pending, unread(&pending)).unwrap();
+        assert_eq!(
+            (event.fields["type"].as_str(), event.text.as_str()),
+            (Some("question"), "")
+        );
+        assert_eq!(event.id.as_deref(), Some("calc.quick/2/question/c9"));
+    }
+
+    /// A cut call a lookout hears is read as any other read, beside the
+    /// stream, once it is carried out; the events of its task after it
+    /// wait for it, and those of other tasks go on.
+    #[test]
+    fn a_cut_call_is_read_beside_the_stream_and_holds_only_its_own_task() {
+        let mut lookout = seated();
+        let cut = |bot: &str, turn: i64, cursor: i64, call: &str| {
+            let started = json!({"name": crate::asks::TOOL, "call_id": call,
+                "arguments": format!("{{\"question\": \"{}", "x".repeat(2040)),
+                "arguments_truncated": true});
+            vec![
+                at(ev(bot, turn, "tool_started", started), cursor),
+                at(
+                    ev(bot, turn, "tool_completed", json!({"call_id": call})),
+                    cursor + 1,
+                ),
+            ]
+        };
+        for event in cut("calc.fix", 1, 10, "c9") {
+            lookout.event(&event, None);
+        }
+        // A call that failed is no question, and nothing to read.
+        let failed = json!({"call_id": "c8", "failed": true});
+        for event in [
+            at(
+                ev(
+                    "calc.fix",
+                    1,
+                    "tool_started",
+                    json!({"name": crate::asks::TOOL,
+                "call_id": "c8", "arguments": "{", "arguments_truncated": true}),
+                ),
+                12,
+            ),
+            at(ev("calc.fix", 1, "tool_completed", failed), 13),
+        ] {
+            lookout.event(&event, None);
+        }
+        let kinds: Vec<_> = lookout.due.iter().map(|due| due.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [activity::Kind::Cut {
+                call: "c9".into(),
+                name: crate::asks::TOOL.into()
+            }]
+        );
+        // Being read: the task's next event waits for it.
+        let owed = std::mem::take(&mut lookout.due);
+        let started = Instant::now();
+        lookout.reading.push((started, owed[0].clone()));
+        let finished = json!({"status": "completed"});
+        lookout.event(&at(ev("calc.fix", 1, "turn_finished", finished), 14), None);
+        read_due(&mut lookout, says("done"));
+        assert_eq!(lookout.heard.len(), 1);
+        assert!(lookout.blocked(&lookout.heard[0]));
+        // The question is told before the task's end, in the order they
+        // happened.
+        let asked = json!({"question": "Ship?"}).to_string();
+        lookout.read(started, &owed[0], activity::Read::Cut(Some(asked)));
+        let ids: Vec<&str> = (lookout.heard.iter())
+            .filter_map(|heard| heard.event.id.as_deref())
+            .collect();
+        assert_eq!(ids, ["calc.fix/1/question/c9", "calc.fix/1/ended"]);
+        assert!(!lookout.heard.iter().any(|heard| lookout.blocked(heard)));
+    }
+
+    /// How a stand-in daemon answers a request.
+    enum Answer {
+        Now(Value),
+        /// The connection drops, as when the daemon lets it go.
+        Drop,
+    }
+
+    /// A stand-in daemon on `socket` taking any number of connections:
+    /// each answers its requests one at a time, in order, as the daemon
+    /// serves a session; each request goes to `seen` with its connection's
+    /// number first. One for the bot `slow` waits for a permit of `gate`.
+    fn standing(
+        socket: &Path,
+        seen: tokio::sync::mpsc::UnboundedSender<(usize, Value)>,
+        gate: Arc<tokio::sync::Semaphore>,
+        answer: impl Fn(&Value) -> Answer + Send + Sync + 'static,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            let mut connections = 0;
+            while let Ok((stream, _)) = listener.accept().await {
+                connections += 1;
+                let (number, seen, gate, answer) =
+                    (connections, seen.clone(), gate.clone(), answer.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                    let _ = write.write_all(format!("{ready}\n").as_bytes()).await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let _ = seen.send((number, request.clone()));
+                        if request["bot"] == "slow" {
+                            gate.acquire().await.unwrap().forget();
+                        }
+                        let result = match answer(&request) {
+                            Answer::Now(result) => result,
+                            Answer::Drop => return,
+                        };
+                        let answer = json!({"id": request["id"], "result": result});
+                        let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+    }
+
+    /// A folder of its own for a test's sockets and store.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lookout-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The history a stand-in keeps: one call, `c9`, an ask whose
+    /// arguments are `whole`.
+    fn history(whole: String) -> impl Fn(&Value) -> Answer + Send + Sync + 'static {
+        move |request| match request["op"].as_str() {
+            Some("history_nodes") => Answer::Now(json!({"nodes": [{"node": 5}]})),
+            Some("history_items") => Answer::Now(json!({"items": [{"node": 5,
+                "item": {"type": "function_call", "call_id": "c9",
+                    "name": crate::asks::TOOL, "arguments": whole}}]})),
+            _ => Answer::Now(json!({})),
+        }
+    }
+
+    fn cut_pending(task: &str) -> activity::Pending {
+        activity::Pending {
+            task: task.into(),
+            maker: None,
+            turn: 1,
+            order: 1,
+            kind: activity::Kind::Cut {
+                call: "c9".into(),
+                name: crate::asks::TOOL.into(),
+            },
+        }
+    }
+
+    fn spawn_read(
+        readers: &Arc<Readers>,
+        task: &str,
+        within: Duration,
+    ) -> tokio::task::JoinHandle<activity::Read> {
+        let (readers, pending) = (readers.clone(), cut_pending(task));
+        tokio::spawn(async move { read_within(&readers, &pending, within).await })
+    }
+
+    /// A connection carries `DEPTH` reads at most: the one the daemon
+    /// serves and the next. One whose deadline comes while it waits for
+    /// room is never sent, so nothing more piles up at the daemon behind
+    /// the read under way; once that read ends, the next goes at once.
+    #[tokio::test]
+    async fn a_read_waits_for_room_on_a_connection_and_one_out_of_time_is_never_sent() {
+        let dir = test_dir("checkout");
+        let socket = dir.join("agent.sock");
+        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let whole = json!({"question": "Ship?"}).to_string();
+        standing(&socket, seen, gate.clone(), history(whole.clone()));
+        let (client, events) = Client::connect(&socket).await.unwrap();
+        let readers = Arc::new(Readers::of(vec![client], vec![events]));
+        // A read the daemon is slow to answer, and the next behind it.
+        let slow = spawn_read(&readers, "slow", Duration::from_secs(30));
+        let (_, first) = asked.recv().await.unwrap();
+        assert_eq!(first["bot"], "slow");
+        let behind = spawn_read(&readers, "slow", Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(readers.lendable.available_permits(), 0);
+        // Another, out of time before there is room: never sent.
+        let late = read_within(&readers, &cut_pending("fast"), Duration::from_millis(200)).await;
+        assert!(matches!(late, activity::Read::Cut(None)));
+        // The slow ones end, and the connection takes the next.
+        gate.add_permits(4);
+        for read in [slow, behind] {
+            assert!(
+                matches!(read.await.unwrap(), activity::Read::Cut(Some(read)) if read == whole)
+            );
+        }
+        let next = read_within(&readers, &cut_pending("fast"), Duration::from_secs(30)).await;
+        assert!(matches!(next, activity::Read::Cut(Some(read)) if read == whole));
+        let bots: Vec<String> = std::iter::from_fn(|| asked.try_recv().ok())
+            .map(|(_, request)| format!("{} {}", request["bot"], request["op"]))
+            .collect();
+        assert_eq!(
+            bots,
+            [
+                // The second read, sent behind the first, is served once
+                // the first's opening request was answered.
+                r#""slow" "history_nodes""#,
+                r#""slow" "history_items""#,
+                r#""slow" "history_items""#,
+                r#""fast" "history_nodes""#,
+                r#""fast" "history_items""#
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reads out of time mid-flight are let go by the lookout, but they
+    /// keep their room on the connection till the daemon answered them:
+    /// the next waits in the lookout, not at the daemon.
+    #[tokio::test]
+    async fn a_read_out_of_time_keeps_its_room_till_it_is_answered() {
+        let dir = test_dir("lent");
+        let socket = dir.join("agent.sock");
+        let (seen, _asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&socket, seen, gate.clone(), history("{}".into()));
+        let (client, events) = Client::connect(&socket).await.unwrap();
+        let readers = Arc::new(Readers::of(vec![client], vec![events]));
+        for _ in 0..DEPTH {
+            let late =
+                read_within(&readers, &cut_pending("slow"), Duration::from_millis(200)).await;
+            assert!(matches!(late, activity::Read::Cut(None)));
+        }
+        assert_eq!(readers.lendable.available_permits(), 0);
+        let next = spawn_read(&readers, "fast", Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!next.is_finished());
+        gate.add_permits(2 * DEPTH);
+        assert!(matches!(next.await.unwrap(), activity::Read::Cut(Some(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reads the daemon never answers are let go when their watch ends:
+    /// nothing holds the old pool, so its connections close, and it lends
+    /// no more.
+    #[tokio::test]
+    async fn reads_never_answered_let_go_of_the_pool_when_their_watch_ends() {
+        let dir = test_dir("retire");
+        let socket = dir.join("agent.sock");
+        let (seen, _asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&socket, seen, gate, history("{}".into()));
+        let (client, events) = Client::connect(&socket).await.unwrap();
+        let readers = Arc::new(Readers::of(vec![client], vec![events]));
+        for _ in 0..DEPTH {
+            let late =
+                read_within(&readers, &cut_pending("slow"), Duration::from_millis(100)).await;
+            assert!(matches!(late, activity::Read::Cut(None)));
+        }
+        assert_eq!(Arc::strong_count(&readers), 1 + DEPTH);
+        drop(Retire(readers.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&readers) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reads still hold the pool after their watch ended");
+        let after = read_within(&readers, &cut_pending("fast"), Duration::from_secs(30)).await;
+        assert!(matches!(after, activity::Read::Cut(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A read goes on the connection carrying fewest: a second connection
+    /// takes the next read before the first takes its second.
+    #[tokio::test]
+    async fn a_read_goes_on_the_connection_carrying_fewest() {
+        let dir = test_dir("fewest");
+        let socket = dir.join("agent.sock");
+        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&socket, seen, gate.clone(), history("{}".into()));
+        let (one, its_events) = Client::connect(&socket).await.unwrap();
+        let (two, two_events) = Client::connect(&socket).await.unwrap();
+        let readers = Arc::new(Readers::of(vec![one, two], vec![its_events, two_events]));
+        let _first = spawn_read(&readers, "slow", Duration::from_secs(30));
+        let _second = spawn_read(&readers, "slow", Duration::from_secs(30));
+        let (a, _) = asked.recv().await.unwrap();
+        let (b, _) = asked.recv().await.unwrap();
+        assert_ne!(a, b);
+        gate.add_permits(4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stream on `socket`: the bots listed, then on `follow` the events
+    /// (cursors after where it follows from), and then the connection
+    /// stays till `close` comes. Nothing else it is asked is answered.
+    fn streaming(
+        socket: &Path,
+        bots: Value,
+        events: Vec<Value>,
+        close: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut close = Some(close);
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["op"].as_str() {
+                    Some("bots") => json!({"bots": bots, "next_after": null}),
+                    Some("follow") => json!({}),
+                    _ => continue,
+                };
+                let answer = json!({"id": request["id"], "result": result});
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if request["op"] == "follow" {
+                    let after = request["after"].as_i64().unwrap();
+                    for (at, mut event) in (after + 1..).zip(events.clone()) {
+                        event["cursor"] = json!(at);
+                        write
+                            .write_all(format!("{event}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    let _ = close.take().unwrap().await;
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The fleet of the service tests below: calc.lead hears calc.fix;
+    /// `other` is no one's to hear.
+    fn fleet(dir: &Path) -> Service {
+        let store = dir.join("state.sqlite");
+        subs::put(&store, "calc.lead", subs::Sub::lead("calc.lead", "calc")).unwrap();
+        let mut service = service(store, &[]);
+        service.socket = dir.join("agent.sock");
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = (Some(100), Some(100));
+        service
+    }
+
+    fn fleet_bots() -> Value {
+        json!([{"name": "calc.lead", "bot_id": 1},
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead"},
+            {"name": "other", "bot_id": 3}])
+    }
+
+    /// A cut call's start and end, `c9`, an ask by `bot`.
+    fn cut_ask(bot: &str) -> Vec<Value> {
+        let started = json!({"name": crate::asks::TOOL, "call_id": "c9",
+            "arguments": format!("{{\"question\": \"{}", "x".repeat(2040)),
+            "arguments_truncated": true});
+        vec![
+            json!({"event": "tool_started", "bot": bot, "turn": 1, "data": started}),
+            json!({"event": "tool_completed", "bot": bot, "turn": 1, "data": {"call_id": "c9"}}),
+        ]
+    }
+
+    /// The stream never waits on a read: a cut ask no lookout hears is
+    /// never read, and one two lookouts hear is read once beside the
+    /// stream, for both. Each note goes on a connection of its own, though
+    /// the stream's answers nothing: it lands while the stream still holds
+    /// what it brought.
+    #[tokio::test]
+    async fn the_stream_never_waits_on_a_cut_call_and_its_note_goes_on_its_own_connection() {
+        let dir = test_dir("own-notes");
+        let mut service = fleet(&dir);
+        subs::put(&service.store, "ops.lead", sub("fixes", &[], &["calc.fix"])).unwrap();
+        let mut bots = fleet_bots();
+        bots.as_array_mut()
+            .unwrap()
+            .push(json!({"name": "ops.lead", "bot_id": 4}));
+        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let whole = json!({"question": "Ship?", "why": "x".repeat(3000)}).to_string();
+        standing(&service.socket, seen, gate, history(whole));
+        let stream = dir.join("stream.sock");
+        let (close, closed) = tokio::sync::oneshot::channel();
+        let mut events = cut_ask("other");
+        events.extend(cut_ask("calc.fix"));
+        events.push(
+            json!({"event": "turn_finished", "bot": "calc.fix", "turn": 1,
+            "data": {"status": "completed", "checkpoint": 5}}),
+        );
+        events.push(json!({"event": "follow_live"}));
+        streaming(&stream, bots, events, closed);
+        let (client, events) = Client::connect_paced(&stream).await.unwrap();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        let watching = async {
+            service.watch(client, events, &mut from_sources).await;
+        };
+        let landed = async {
+            let (mut notes, mut calls_read) = (Vec::new(), 0);
+            let mut close = Some(close);
+            loop {
+                let (connection, request) = asked.recv().await.unwrap();
+                assert_ne!(request["bot"], "other", "{request}");
+                if request["op"] == "history_nodes" {
+                    calls_read += 1;
+                }
+                // Each lead's question, then each its reply.
+                if request["op"] == "submit" {
+                    notes.push((connection, request));
+                    if notes.len() == 4 {
+                        let _ = close.take().unwrap().send(());
+                        return (notes, calls_read);
+                    }
+                }
+            }
+        };
+        let (_, (notes, calls_read)) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(watching, landed)
+        })
+        .await
+        .expect("the notes land while the stream waits");
+        assert_eq!(calls_read, 1);
+        let asked = |note: &Value| {
+            let prompt = told(note["prompt"].as_str().unwrap());
+            prompt.contains("· calc.fix · calc.fix asked the person]\nShip?\n")
+        };
+        let mut questions: Vec<&str> = (notes.iter())
+            .filter(|(_, note)| asked(note))
+            .map(|(_, note)| note["bot"].as_str().unwrap())
+            .collect();
+        questions.sort();
+        assert_eq!(questions, ["calc.lead", "ops.lead"]);
+        // Not on a reader's connection either: the pool's came first.
+        assert!(
+            notes
+                .iter()
+                .all(|(connection, _)| *connection == pool_size() + 1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A call id is a turn's own: the same id cut in two turns of a task
+    /// is read twice, never once for both.
+    #[tokio::test]
+    async fn a_cut_call_id_in_two_turns_is_read_for_each() {
+        let dir = test_dir("cut-turns");
+        let mut service = fleet(&dir);
+        let mut bots = fleet_bots();
+        bots.as_array_mut()
+            .unwrap()
+            .push(json!({"name": "slow", "bot_id": 5, "created_by": "calc.lead"}));
+        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&service.socket, seen, gate.clone(), history("{}".into()));
+        let stream = dir.join("stream.sock");
+        let (close, closed) = tokio::sync::oneshot::channel();
+        let mut events = vec![json!({"event": "follow_live"})];
+        for turn in [1, 2] {
+            for mut event in cut_ask("slow") {
+                event["turn"] = json!(turn);
+                events.push(event);
+            }
+        }
+        streaming(&stream, bots, events, closed);
+        let (client, events) = Client::connect_paced(&stream).await.unwrap();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        let watching = async {
+            service.watch(client, events, &mut from_sources).await;
+        };
+        let read = async {
+            let mut turns_read = 0;
+            while turns_read < 2 {
+                let (_, request) = asked.recv().await.unwrap();
+                if request["bot"] == "slow" && request["op"] == "history_nodes" {
+                    turns_read += 1;
+                }
+            }
+            gate.add_permits(16);
+            let _ = close.send(());
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(watching, read)
+        })
+        .await
+        .expect("each turn's call is read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The notes' connection dropping is no refusal: the note waits again
+    /// with no gap, and the lookout connects again at once, though the
+    /// stream's connection still stands.
+    #[tokio::test]
+    async fn a_note_lost_with_its_connection_ends_the_watch_and_is_no_refusal() {
+        let dir = test_dir("notes-dropped");
+        let mut service = fleet(&dir);
+        let (seen, _asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&service.socket, seen, gate, |request| {
+            match request["op"].as_str() {
+                Some("submit") => Answer::Drop,
+                Some("history_items") => Answer::Now(json!({"items": [{"node": 5, "item":
+                {"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Fixed."}]}}]})),
+                _ => Answer::Now(json!({})),
+            }
+        });
+        let stream = dir.join("stream.sock");
+        let (_close, closed) = tokio::sync::oneshot::channel();
+        let events = vec![
+            json!({"event": "turn_finished", "bot": "calc.fix", "turn": 1,
+                "data": {"status": "completed", "checkpoint": 5}}),
+            json!({"event": "follow_live"}),
+        ];
+        streaming(&stream, fleet_bots(), events, closed);
+        let (client, events) = Client::connect_paced(&stream).await.unwrap();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            service.watch(client, events, &mut from_sources),
+        )
+        .await
+        .expect("the watch ends with the notes' connection");
+        let lookout = &service.lookouts["calc.lead"];
+        assert!(lookout.sending.is_none());
+        assert!(!lookout.refused(Instant::now()));
+        let ids: Vec<&str> = (lookout.heard.iter())
+            .filter_map(|heard| heard.event.id.as_deref())
+            .collect();
+        assert_eq!(ids, ["calc.fix/1/ended"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bounce whose notes' connection dropped ends the watch too, though
+    /// the stream's connection still stands: the next connection's replay
+    /// tells it again, as when the bounce rode the stream's.
+    #[tokio::test]
+    async fn a_bounce_lost_with_the_notes_connection_ends_the_watch() {
+        let dir = test_dir("bounce-dropped");
+        let mut service = fleet(&dir);
+        let (seen, _asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&service.socket, seen, gate, |request| {
+            match request["op"].as_str() {
+                Some("submit") => Answer::Drop,
+                _ => Answer::Now(json!({})),
+            }
+        });
+        let stream = dir.join("stream.sock");
+        let (_close, closed) = tokio::sync::oneshot::channel();
+        let from = json!({"from": {"bot": "other", "turn": 1, "bot_id": 3}});
+        let events = vec![
+            json!({"event": "follow_live"}),
+            json!({"event": "accepted", "bot": "calc.fix", "turn": 4, "data": from}),
+            json!({"event": "turn_finished", "bot": "calc.fix", "turn": 4,
+                "data": {"status": "failed", "error": "provider_http_400"}}),
+        ];
+        streaming(&stream, fleet_bots(), events, closed);
+        let (client, events) = Client::connect_paced(&stream).await.unwrap();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            service.watch(client, events, &mut from_sources),
+        )
+        .await
+        .expect("the watch ends with the notes' connection");
+        // Still under way, for the next connection's replay to tell again.
+        assert_eq!(service.bouncing.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A note refused for a reason the daemon gives still waits out the
+    /// gap; one whose connection dropped does not.
+    #[tokio::test]
+    async fn only_a_refusal_holds_the_next_note_back() {
+        let (client, _got) = submits().await;
+        for (code, refused) in [("bot_busy", true), (DROPPED, false)] {
+            let mut lookout = seated();
+            let finished = json!({"status": "completed"});
+            lookout.event(&at(ev("calc.fix", 1, "turn_finished", finished), 3), None);
+            read_due(&mut lookout, says("done"));
+            let (woken, _woke) = tokio::sync::mpsc::channel(4);
+            lookout.wake(&client, &woken);
+            assert!(lookout.sending.is_some());
+            lookout.answered(Err(code.to_owned()));
+            assert_eq!(lookout.refused(Instant::now()), refused, "{code}");
+            assert!(lookout.sending.is_none());
+            assert_eq!(lookout.heard.len(), 1, "{code}");
+        }
     }
 
     #[test]
-    fn a_first_replay_a_lag_cuts_short_goes_on_from_where_it_got_to() {
+    fn a_replay_a_lag_cuts_short_goes_on_from_where_it_got_to() {
         // No lookout before it and nothing under way: from the start, once.
-        assert_eq!(follow_after(None, None, None), 0);
-        assert_eq!(follow_after(None, None, Some(4_096)), 4_096);
-        // A turn under way still has its start read again.
-        assert_eq!(follow_after(None, Some(1_500), Some(4_096)), 1_500);
-        // Where the last lookout left off says, as it always did.
-        assert_eq!(follow_after(Some(9_000), None, Some(4_096)), 9_000);
-        assert_eq!(follow_after(Some(9_000), Some(8_000), None), 8_000);
+        assert_eq!(follow_after(None, None), 0);
+        // A restart: before the oldest turn under way.
+        assert_eq!(follow_after(Some(9_000), Some(8_000)), 8_000);
+        // A reconnect goes on from what it read, history or news.
+        assert_eq!(follow_after(Some(4_096), None), 4_096);
+        // A bounce under way still has its start read again.
+        assert_eq!(follow_after(Some(4_096), Some(1_500)), 1_500);
+    }
+
+    /// A stand-in daemon for one connection: it lists `bots`, answers
+    /// every other request with `{}`, sends where each follow asked to
+    /// start, and after a follow sends `events` with cursors after it, then
+    /// lets the connection go, as a lag cuts a replay short.
+    async fn replaying(
+        bots: Value,
+        events: Vec<Value>,
+        asked: tokio::sync::mpsc::UnboundedSender<i64>,
+    ) -> (Arc<Client>, agent_client::Events) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lookout-replay-{}-{}",
+            std::process::id(),
+            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["op"].as_str() {
+                    Some("bots") => json!({"bots": bots, "next_after": null}),
+                    _ => json!({}),
+                };
+                let answer = json!({"id": request["id"], "result": result});
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if request["op"] == "follow" {
+                    let after = request["after"].as_i64().unwrap();
+                    let _ = asked.send(after);
+                    for (at, mut event) in (after + 1..).zip(events) {
+                        event["cursor"] = json!(at);
+                        write
+                            .write_all(format!("{event}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    // Let go, as for a lag.
+                    return;
+                }
+            }
+        });
+        Client::connect(&socket).await.unwrap()
+    }
+
+    /// The replay loop of a lookout started again behind a turn long under
+    /// way: its stream starts before that turn, and a lag cuts the replay
+    /// short before the news. Each reconnect went back to the same turn's
+    /// start, was cut short again and never went live, its sources never
+    /// read. A reconnect goes on after what it read, and gets live.
+    #[tokio::test]
+    async fn a_replay_cut_short_behind_a_turn_long_under_way_goes_on_and_gets_live() {
+        let dir = std::env::temp_dir().join(format!("lookout-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut service = service(dir.join("state.sqlite"), &[]);
+        // The last lookout told news up to 500; calc.fix's turn 7, which
+        // calc.lead's message started at 101, is still under way.
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = (Some(500), Some(100));
+        let bots = json!([{"name": "calc.lead", "bot_id": 1},
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 7}]);
+        let started = json!({"event": "accepted", "bot": "calc.fix", "turn": 7,
+            "data": {"from": {"bot": "calc.lead", "turn": 1, "bot_id": 1}}});
+        let filler = |n: i64| {
+            json!({"event": "turn_finished", "bot": "other", "turn": n,
+            "data": {"status": "completed"}})
+        };
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        // Each connection carries 150 events before the lag lets it go.
+        let mut first = vec![started];
+        first.extend((0..149).map(filler));
+        let (client, events) = replaying(bots.clone(), first, asked.clone()).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(100));
+        assert!(service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        assert!(!service.live);
+        let mut follows = Vec::new();
+        for _ in 0..4 {
+            let (client, events) =
+                replaying(bots.clone(), (0..150).map(filler).collect(), asked.clone()).await;
+            service.watch(client, events, &mut from_sources).await;
+            follows.push(afters.recv().await.unwrap());
+        }
+        // On from where each got to, not from 100 again; past 500 the news
+        // makes it live, the turn under way still known.
+        assert_eq!(follows, [250, 400, 550, 700]);
+        assert!(service.live);
+        assert!(service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in daemon that takes every connection at `socket` and
+    /// answers nothing on it, as reads the daemon is slow to answer.
+    fn unanswered(socket: PathBuf) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                    let _ = write.write_all(format!("{ready}\n").as_bytes()).await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {}
+                });
+            }
+        });
+    }
+
+    /// The same loop past the news: a backlog of news longer than a
+    /// connection carries, whose reads the daemon is slow to answer. Each
+    /// reconnect went back to the oldest news not told yet, the first read
+    /// still under way, was cut short there again and never got further.
+    /// A reconnect goes on after what it read, and starts again only the
+    /// reads it cut short: each read once, none lost.
+    #[tokio::test]
+    async fn news_longer_than_a_connection_carries_goes_on_with_its_reads_under_way() {
+        let dir = std::env::temp_dir().join(format!("lookout-news-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        subs::put(&store, "calc.lead", subs::Sub::lead("calc.lead", "calc")).unwrap();
+        let mut service = service(store, &[]);
+        service.socket = dir.join("readers.sock");
+        unanswered(service.socket.clone());
+        // The last lookout told news up to 100: what follows is news.
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = (Some(100), Some(100));
+        let bots = json!([{"name": "calc.lead", "bot_id": 1},
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead"}]);
+        // Each a reply to read.
+        let finished = |turn: i64| {
+            json!({"event": "turn_finished", "bot": "calc.fix", "turn": turn,
+            "data": {"status": "completed"}})
+        };
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        let mut follows = Vec::new();
+        // Each connection carries 150 events before the lag lets it go.
+        for pass in 0..5 {
+            let events = (0..150).map(|n| finished(pass * 150 + n)).collect();
+            let (client, events) = replaying(bots.clone(), events, asked.clone()).await;
+            service.watch(client, events, &mut from_sources).await;
+            follows.push(afters.recv().await.unwrap());
+        }
+        assert_eq!(follows, [100, 250, 400, 550, 700]);
+        assert!(service.live);
+        // One more cut short before any event: what it heard is history to
+        // it, but no mark kept for a restart passes a read still owed.
+        let (client, events) = replaying(bots.clone(), Vec::new(), asked.clone()).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(850));
+        let floor = service.floor();
+        assert_eq!(floor, Some(100));
+        let cursor = service.cursor;
+        let lookout = &service.lookouts["calc.lead"];
+        assert_eq!(lookout.read_to, Some(850));
+        assert!(lookout.mark(cursor) <= floor);
+        // Every reply read, once, still under way or cut short.
+        let mut orders: Vec<i64> = (lookout.reading.iter())
+            .map(|(_, pending)| pending.order)
+            .chain(
+                lookout
+                    .cut_short
+                    .iter()
+                    .chain(&lookout.due)
+                    .map(|pending| pending.order),
+            )
+            .collect();
+        orders.sort_unstable();
+        assert_eq!(orders, (101..=850).collect::<Vec<i64>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a lookout restarted from: the last one's state, after it
+    /// stopped behind a turn long under way. calc.fix's turn 7, which
+    /// shop.lead's message started at 101, is still under way; news was
+    /// told up to 500. calc.lead hears calc.fix, and a read it owed for
+    /// event 480 had not ended.
+    fn stopped_behind_a_turn_under_way(store: &Path) {
+        subs::put(store, "calc.lead", subs::Sub::lead("calc.lead", "calc")).unwrap();
+        let mut first = service(store.to_owned(), &[]);
+        let mut calc = seated();
+        calc.lead_id = Some(1);
+        let started = ev(
+            "calc.fix",
+            7,
+            "accepted",
+            json!({"from": {"bot": "shop.lead", "turn": 1, "bot_id": 3}, "node": 4}),
+        );
+        calc.event(&at(started.clone(), 101), Some("calc.lead"));
+        calc.due.clear();
+        let owed = activity::Pending {
+            task: "calc.fix".into(),
+            maker: Some("calc.lead".into()),
+            turn: 6,
+            order: 480,
+            kind: activity::Kind::Words {
+                from: activity::PERSON.into(),
+                node: Some(2),
+                brief: None,
+            },
+        };
+        calc.reading.push((Instant::now(), owed));
+        first.lookouts.insert("calc.lead".into(), calc);
+        first.track(&at(started.clone(), 101), true, Some(101));
+        first.sent(&at(started, 101), true);
+        (first.cursor, first.read) = (Some(500), Some(500));
+        first.save_cursor();
+        held::written();
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_keeps_what_the_lookout_held_and_where_it_had_read_to() {
+        let dir = std::env::temp_dir().join(format!("lookout-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        stopped_behind_a_turn_under_way(&store);
+        // The news mark waits on the read owed; the replay floor on the
+        // turn under way, for a lookout with no checkpoint.
+        assert_eq!(marks(&store), (Some(479), Some(100)));
+        let kept = checkpoint(&store).unwrap();
+        assert_eq!(kept.offset, 500);
+        assert_eq!(kept.bounces, None);
+        assert_eq!(
+            kept.in_flight,
+            HashMap::from([(("calc.fix".to_owned(), 7), 101)])
+        );
+        assert_eq!(
+            kept.senders[&("calc.fix".to_owned(), 7)],
+            vec![("shop.lead".to_owned(), Some(3))]
+        );
+        assert_eq!(
+            kept.askers[&("calc.fix".to_owned(), 7)].from.as_deref(),
+            Some("shop.lead")
+        );
+        assert_eq!(kept.lookouts["calc.lead"].bot_id, Some(1));
+        assert_eq!(kept.lookouts["calc.lead"].reads.len(), 1);
+        let mut again = service(store.clone(), &[]);
+        again.resume = marks(&store).0;
+        assert_eq!(again.take_up(), Some(500));
+        assert_eq!(again.read, Some(500));
+        assert_eq!(again.in_flight, kept.in_flight);
+        // Seated for the bot it was kept for, the lookout holds it again;
+        // for another bot of the name, nothing.
+        again.subscribers = subs::all(&store).into_iter().collect();
+        again.seat(&json!({"name": "calc.lead", "bot_id": 1}));
+        let calc = &again.lookouts["calc.lead"];
+        assert_eq!(
+            calc.cut_short.iter().map(|p| p.order).collect::<Vec<_>>(),
+            [480]
+        );
+        assert_eq!(
+            serde_json::to_value(&calc.activity).unwrap(),
+            serde_json::to_value(&kept.lookouts["calc.lead"].activity).unwrap()
+        );
+        let mut other = service(store.clone(), &[]);
+        other.resume = marks(&store).0;
+        other.take_up();
+        other.subscribers = subs::all(&store).into_iter().collect();
+        other.seat(&json!({"name": "calc.lead", "bot_id": 2}));
+        assert!(other.lookouts["calc.lead"].cut_short.is_empty());
+        // One that does not read, or whose offset is behind the news mark,
+        // is replayed from the turn under way as before.
+        let text = std::fs::read_to_string(cursor_path(&store)).unwrap();
+        let first = text.lines().next().unwrap();
+        for last in [
+            "{\"offset\":",
+            "{\"offset\":400,\"bounces\":null,\"in_flight\":[],\"senders\":[],\"askers\":[],\"lookouts\":{}}",
+        ] {
+            std::fs::write(cursor_path(&store), format!("{first}\n{last}\n")).unwrap();
+            let mut fallback = service(store.clone(), &[]);
+            fallback.resume = marks(&store).0;
+            assert_eq!(fallback.take_up(), None);
+            assert_eq!(fallback.read, None);
+        }
+        // A file from before checkpoints: the same.
+        std::fs::write(cursor_path(&store), format!("{first}\n")).unwrap();
+        let mut before = service(store.clone(), &[]);
+        before.resume = marks(&store).0;
+        assert_eq!(before.take_up(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A restart behind a turn long under way read the stream again from
+    /// that turn's start, every event since history to replay before any
+    /// news: on George's machine, half a million. From a checkpoint it
+    /// goes on after the event the checkpoint reflects, and still knows
+    /// who asked for the turn, and that a sender waits on its end.
+    #[tokio::test]
+    async fn a_restart_from_a_checkpoint_goes_on_after_it_not_from_the_turn_under_way() {
+        let dir = std::env::temp_dir().join(format!("lookout-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        stopped_behind_a_turn_under_way(&store);
+        let bots = json!([{"name": "calc.lead", "bot_id": 1},
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 7},
+            {"name": "shop.lead", "bot_id": 3}]);
+        let failed = json!({"event": "turn_finished", "bot": "calc.fix", "turn": 7,
+            "data": {"status": "failed", "error": "provider_http_400"}});
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        // As the next lookout starts.
+        let mut service = service(store.clone(), &[]);
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = marks(&store);
+        service.kept = told_marks(&store);
+        service.subscribers = subs::all(&store).into_iter().collect();
+        assert_eq!(service.take_up(), Some(500));
+        let (client, events) = replaying(bots.clone(), vec![failed], asked.clone()).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(500));
+        // The turn's end, at 501, is news: its sender is told, and the
+        // lead reads its reply knowing who asked, from what was kept.
+        assert!(service.live);
+        assert!(!service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        assert!(!service.senders.contains_key(&("calc.fix".to_owned(), 7)));
+        let calc = &service.lookouts["calc.lead"];
+        let owed: Vec<&activity::Pending> = (calc.reading.iter().map(|(_, p)| p))
+            .chain(&calc.cut_short)
+            .chain(&calc.due)
+            .collect();
+        assert!(owed.iter().any(|p| p.order == 480), "{owed:?}");
+        assert!(
+            owed.iter().any(|p| p.order == 501
+                && matches!(
+                    &p.kind,
+                    activity::Kind::Reply {
+                        asked_by: Some(_),
+                        ..
+                    }
+                )),
+            "{owed:?}"
+        );
+        // Without the checkpoint, the stream starts again before the turn.
+        let text = std::fs::read_to_string(cursor_path(&store)).unwrap();
+        let first = text.lines().next().unwrap().to_owned();
+        std::fs::write(cursor_path(&store), format!("{first}\n")).unwrap();
+        let mut replayed = super::tests::service(store.clone(), &[]);
+        (replayed.live, replayed.replay_over) = (false, false);
+        (replayed.resume, replayed.replay) = marks(&store);
+        replayed.subscribers = subs::all(&store).into_iter().collect();
+        assert_eq!(replayed.take_up(), None);
+        let (client, events) = replaying(bots, Vec::new(), asked).await;
+        replayed.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon that answers the first page of the listing, `page`, and
+    /// drops on the next request; each one asked goes to `asked`.
+    async fn listing_cut_short(
+        page: Value,
+        asked: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> (Arc<Client>, agent_client::Events) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("lookout-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut pages = 0;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let _ = asked.send(request["op"].as_str().unwrap_or_default().to_owned());
+                pages += 1;
+                if pages > 1 {
+                    return;
+                }
+                let result = json!({"bots": page, "next_after": "calc.fix"});
+                let answer = json!({"id": request["id"], "result": result});
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        Client::connect(&socket).await.unwrap()
+    }
+
+    /// The daemon drops while a restart lists the bots: what the listing
+    /// missed, calc.lead, was let go, its checkpoint seat with the read it
+    /// owed for 480 cleared, while the stream went on after 500, past it.
+    /// Nothing changes on a listing cut short: the next connection lists
+    /// the bots again, and the read is still owed.
+    #[tokio::test]
+    async fn a_listing_cut_short_at_a_restart_keeps_the_reads_owed() {
+        let dir = std::env::temp_dir().join(format!("lookout-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        stopped_behind_a_turn_under_way(&store);
+        let fix = json!({"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead",
+            "running_turn": 7});
+        let bots = json!([{"name": "calc.lead", "bot_id": 1}, fix,
+            {"name": "shop.lead", "bot_id": 3}]);
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        let mut service = service(store.clone(), &[]);
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = marks(&store);
+        service.kept = told_marks(&store);
+        service.subscribers = subs::all(&store).into_iter().collect();
+        assert_eq!(service.take_up(), Some(500));
+        let (ops, mut asked_ops) = tokio::sync::mpsc::unbounded_channel();
+        let (client, events) = listing_cut_short(json!([fix]), ops).await;
+        service.watch(client, events, &mut from_sources).await;
+        // Nothing followed, seated or let go of.
+        let mut ops = Vec::new();
+        while let Some(op) = asked_ops.recv().await {
+            ops.push(op);
+        }
+        assert_eq!(ops, ["bots", "bots"]);
+        assert!(service.lookouts.is_empty());
+        assert!(service.restored.contains_key("calc.lead"));
+        assert_eq!(service.read, Some(500));
+        assert!(service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        let (client, events) = replaying(bots, Vec::new(), asked).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(500));
+        let calc = &service.lookouts["calc.lead"];
+        let owed: Vec<i64> = (calc.reading.iter().map(|(_, p)| p))
+            .chain(&calc.cut_short)
+            .chain(&calc.due)
+            .map(|p| p.order)
+            .collect();
+        assert!(owed.contains(&480), "{owed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source says something while the stream replays history: it is
+    /// read off the channel now, not left there till the stream is live,
+    /// where every source waited on its next line, its finished run never
+    /// reaped, for as long as the replay took. It reaches the lookouts once
+    /// the stream is live, so a subscriber the replay shows deleted and
+    /// made again still hears it.
+    #[tokio::test]
+    async fn a_source_is_heard_while_the_stream_still_replays() {
+        let dir = std::env::temp_dir().join(format!("lookout-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        subs::put(&store, "calc.lead", hears("chat")).unwrap();
+        let mut service = service(store, &[]);
+        // News starts past 5,000: the 2,000 events this connection carries
+        // are history, calc.lead deleted and made again among them.
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = (Some(5_000), Some(100));
+        let bots = json!([{"name": "calc.lead", "bot_id": 1}]);
+        let mut events = vec![
+            json!({"event": "deleted", "bot": "calc.lead"}),
+            json!({"event": "created", "bot": "calc.lead", "data": {"bot_id": 1}}),
+        ];
+        events.extend((0..1_998).map(|n| {
+            json!({"event": "turn_finished", "bot": "other", "turn": n,
+            "data": {"status": "completed"}})
+        }));
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        sent.send(sources::Said::Event(Box::new(slack("deploy done", false))))
+            .await
+            .unwrap();
+        let (client, events) = replaying(bots, events, asked).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(100));
+        assert!(!service.live);
+        // Read, so the source could say more; held till the stream is live.
+        assert!(from_sources.try_recv().is_err());
+        assert_eq!(service.early.len(), 1);
+        assert!(service.lookouts["calc.lead"].heard.is_empty());
+        service.go_live();
+        let heard = &service.lookouts["calc.lead"].heard;
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].event.text, "deploy done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the stream replays, sources are read only as far as a lookout
+    /// keeps waiting: past that they wait on the channel, as before, not
+    /// in the lookout's memory.
+    #[test]
+    fn a_replay_reads_sources_no_further_than_a_lookout_keeps_waiting() {
+        let dir = std::env::temp_dir().join(format!("lookout-early-{}", std::process::id()));
+        let mut service = service(dir.join("state.sqlite"), &[]);
+        (service.live, service.waiting) = (false, 2);
+        let said = || sources::Said::Event(Box::new(slack("news", false)));
+        assert!(service.reads_sources());
+        service.early.extend([said(), said()]);
+        assert!(!service.reads_sources());
+        // No limit, or live: read on.
+        service.waiting = 0;
+        assert!(service.reads_sources());
+        (service.live, service.waiting) = (true, 2);
+        assert!(service.reads_sources());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn lookout() -> Lookout {
@@ -4106,7 +6060,7 @@ mod tests {
     fn read_due(lookout: &mut Lookout, read: impl Fn(&activity::Pending) -> activity::Read) {
         for pending in std::mem::take(&mut lookout.due) {
             let started = Instant::now();
-            (lookout.reading).push((started, pending.task.clone(), pending.order));
+            (lookout.reading).push((started, pending.clone()));
             let answer = read(&pending);
             lookout.read(started, &pending, answer);
         }
@@ -4116,10 +6070,12 @@ mod tests {
     /// asked unknown.
     fn says(text: &str) -> impl Fn(&activity::Pending) -> activity::Read + '_ {
         move |pending| match &pending.kind {
-            activity::Kind::Words { .. } => activity::Read::Words {
-                text: text.to_owned(),
-                someone: false,
-            },
+            activity::Kind::Words { .. } | activity::Kind::Answered { .. } => {
+                activity::Read::Words {
+                    text: text.to_owned(),
+                    someone: false,
+                }
+            }
             activity::Kind::Reply { .. } => activity::Read::Reply {
                 text: text.to_owned(),
                 asker: None,
@@ -4128,6 +6084,8 @@ mod tests {
                 name: name.clone(),
                 text: text.to_owned(),
             },
+            activity::Kind::Steps { .. } => activity::Read::Steps(Vec::new()),
+            activity::Kind::Cut { .. } => activity::Read::Cut(Some(text.to_owned())),
         }
     }
 
@@ -4153,6 +6111,293 @@ mod tests {
             quiet: None,
             about: None,
         }
+    }
+
+    #[test]
+    fn what_lookouts_hear_of_agents_is_kept_once_to_test_follows_on() {
+        let store =
+            std::env::temp_dir().join(format!("lookout-kept-agents-{}", std::process::id()));
+        let sources_dir = beside(&store, ".sources");
+        let _ = std::fs::remove_dir_all(&sources_dir);
+        let records = [
+            json!({"name": "home.lead"}),
+            json!({"name": "calc.lead"}),
+            json!({"name": "calc.parser", "created_by": "calc.lead"}),
+            json!({"name": "calc.side", "created_by": "calc.lead", "expire_ms": 60_000}),
+        ];
+        let mut service = service(store.clone(), &records);
+        let file = sources::recent_file(&sources_dir, activity::SOURCE);
+        service.agents_kept = Some(activity::Kept::read(&sources_dir));
+        // Two lookouts watch the parser: the lead its task, the superlead
+        // by name.
+        let mut superlead = Lookout::new("home.lead");
+        superlead.subs = vec![sub("calcs", &[], &["calc.*"])];
+        let mut lead = Lookout::new("calc.lead");
+        lead.subs = vec![subs::Sub::lead("calc.lead", "calc")];
+        for (name, mut lookout) in [("home.lead", superlead), ("calc.lead", lead)] {
+            lookout.roots(&service.records, &service.made);
+            lookout.live = true;
+            lookout.replay_over = true;
+            service.lookouts.insert(name.into(), lookout);
+        }
+        service.index();
+        let feed = |service: &mut Service, event: Value, cursor: i64| {
+            let event = at(event, cursor);
+            let hearing = service.hearing(&event);
+            service.hand(&event, &hearing, Some(cursor), true);
+            for lookout in service.lookouts.values_mut() {
+                read_due(lookout, says("parsed"));
+            }
+        };
+        // The lead briefs the parser, which replies: the superlead hears
+        // the lead's words and the reply, the lead the reply alone.
+        let brief = json!({"from": {"bot": "calc.lead"}, "node": 3});
+        feed(&mut service, ev("calc.parser", 6, "accepted", brief), 40);
+        let done = json!({"status": "completed", "checkpoint": 9});
+        feed(
+            &mut service,
+            ev("calc.parser", 6, "turn_finished", done),
+            41,
+        );
+        let heard: usize = (service.lookouts.values()).map(|l| l.sampled.len()).sum();
+        assert_eq!(heard, 3);
+        // What the service takes of each, kept once.
+        let mut sampled = Vec::new();
+        for lookout in service.lookouts.values_mut() {
+            for event in lookout.sampled.drain(..) {
+                sampled.push((lookout.lead.clone(), event));
+            }
+        }
+        service.keep_agents(sampled);
+        // Written whole, as a shape is.
+        service.agents_kept.as_mut().unwrap().flush(true);
+        sources::kept_written();
+        let kept: Vec<Value> = (std::fs::read_to_string(&file).unwrap().lines())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let kinds: Vec<&str> = (kept.iter())
+            .map(|k| k["fields"]["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["wrote", "turn.ended"], "{kept:?}");
+        for kept in &kept {
+            assert_eq!(kept["topic"], "calc.parser");
+            assert_eq!(kept["makers"], json!(["calc.lead"]));
+        }
+        // Who asked for the turn is named for whoever tests, not `you`.
+        assert_eq!(kept[1]["fields"]["asked_by"], "calc.lead", "{:?}", kept[1]);
+        // A follow's test hears them, as the lookout would.
+        let test = |subscriber: &str, add: Value| {
+            subs::tried(&store, subscriber, &add, &[]).unwrap()["test"].clone()
+        };
+        // The lead's own words to its task are no news to it.
+        let tasks = json!({"name": "t", "tasks_of": ["calc.lead"]});
+        assert_eq!(test("calc.lead", tasks.clone())["heard"], 1);
+        assert_eq!(test("home.lead", tasks)["heard"], 2);
+        let asked =
+            json!({"name": "t", "tasks_of": ["calc.lead"], "filter": {"asked_by": ["you"]}});
+        assert_eq!(test("calc.lead", asked.clone())["heard"], 1);
+        assert_eq!(test("home.lead", asked)["heard"], 0);
+        // What it heard is kept once, whoever hears it again.
+        let again = service.lookouts["home.lead"].heard[0].event.clone();
+        service.keep_agents(vec![("home.lead".into(), again)]);
+        service.agents_kept.as_mut().unwrap().flush(true);
+        sources::kept_written();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2);
+        // A lookout started again takes up what was kept.
+        let mut again = sources::Kept::read(file.clone());
+        let event = &service.lookouts["calc.lead"].heard[0].event;
+        again.add(event.at_ms, sources::recent_kept(event).to_string());
+        again.flush(true);
+        sources::kept_written();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 3);
+        // A side chat is no one's task: what it made is its own.
+        let above =
+            |service: &Service, bot: &str| tasks_above(&service.records, &service.made, bot);
+        assert_eq!(above(&service, "calc.side"), Vec::<String>::new());
+        assert_eq!(above(&service, "calc.parser"), ["calc.lead"]);
+        // An answer in a side chat the parser opened rises to the parser,
+        // as the lookout carries it up: kept with its makers all the way
+        // up, and which of them are side chats.
+        let chat = json!({"name": "calc.chat", "created_by": "calc.parser", "expire_ms": 60_000});
+        service.records.insert("calc.chat".into(), chat.clone());
+        service.made.add("calc.chat", &chat);
+        let answer = sources::Event::from_json(&json!({"source": activity::SOURCE,
+            "id": "calc.parser/answered/calc.chat/2", "topic": "calc.parser", "text": "yes",
+            "at_ms": epoch_ms(), "seq": 0,
+            "fields": {"type": "answered", "bot": "calc.parser", "maker": "calc.lead",
+                "asker": "calc.chat", "turn": 2, "text": "yes"}}))
+        .unwrap();
+        service.keep_agents(vec![("calc.lead".into(), answer)]);
+        service.agents_kept.as_mut().unwrap().flush(true);
+        sources::kept_written();
+        let last: Value = serde_json::from_str(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            last["makers"],
+            json!(["calc.parser", "calc.lead"]),
+            "{last}"
+        );
+        assert_eq!(last["sides"], json!(["calc.chat"]), "{last}");
+        let tasks = json!({"name": "t", "tasks_of": ["calc.lead"]});
+        let said = subs::tried(&store, "home.lead", &tasks, &[]).unwrap();
+        assert_eq!(said["test"]["heard"], 3, "{said}");
+        assert_eq!(
+            said["test"]["examples"][0]["topic"], "calc.parser",
+            "{said}"
+        );
+        // A task deleted while what it made runs on is among that one's
+        // makers still, as the lead's lineage keeps it, until that is gone.
+        let lexer = json!({"name": "calc.lexer", "created_by": "calc.parser"});
+        service.records.insert("calc.lexer".into(), lexer.clone());
+        service.made.add("calc.lexer", &lexer);
+        let parser = service.records.remove("calc.parser").unwrap();
+        service.made.remove("calc.parser", &parser);
+        assert_eq!(above(&service, "calc.lexer"), ["calc.parser", "calc.lead"]);
+        // Through two deleted, as far as the lead, whichever goes first.
+        let token = json!({"name": "calc.token", "created_by": "calc.lexer"});
+        service.records.insert("calc.token".into(), token.clone());
+        service.made.add("calc.token", &token);
+        service.records.remove("calc.lexer");
+        service.made.remove("calc.lexer", &lexer);
+        assert_eq!(
+            above(&service, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        let mut made = Made::of(&service.records);
+        let mut records = service.records.clone();
+        for (name, record) in [("calc.parser", &parser), ("calc.lexer", &lexer)] {
+            records.insert(name.into(), record.clone());
+            made.add(name, record);
+        }
+        for (name, record) in [("calc.lexer", &lexer), ("calc.parser", &parser)] {
+            records.remove(name);
+            made.remove(name, record);
+        }
+        assert_eq!(
+            tasks_above(&records, &made, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        // Listed again, as at a reconnect: the same.
+        let made = Made::again(&service.records, service.made.gone.clone());
+        assert_eq!(
+            tasks_above(&service.records, &made, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        service.records.remove("calc.token");
+        service.made.remove("calc.token", &token);
+        // The side chat it opened is listed still.
+        assert_eq!(service.made.gone.len(), 1, "{:?}", service.made.gone);
+        let chat = service.records.remove("calc.chat").unwrap();
+        service.made.remove("calc.chat", &chat);
+        assert!(service.made.gone.is_empty(), "{:?}", service.made.gone);
+        let _ = std::fs::remove_dir_all(&sources_dir);
+    }
+
+    #[test]
+    fn an_answer_below_a_lead_reaches_who_follows_the_lead_by_name_once() {
+        let records = [
+            json!({"name": "home.lead"}),
+            json!({"name": "calc.lead"}),
+            json!({"name": "calc.parser", "created_by": "calc.lead"}),
+            json!({"name": "calc.parser-tests", "created_by": "calc.parser"}),
+        ];
+        let mut service = service(PathBuf::from("/nonexistent"), &records);
+        let mut superlead = Lookout::new("home.lead");
+        superlead.subs = vec![sub("leads", &[], &["calc.lead"])];
+        let mut lead = Lookout::new("calc.lead");
+        lead.subs = vec![subs::Sub::lead("calc.lead", "calc")];
+        for (name, mut lookout) in [("home.lead", superlead), ("calc.lead", lead)] {
+            lookout.roots(&service.records, &service.made);
+            lookout.live = true;
+            lookout.replay_over = true;
+            service.lookouts.insert(name.into(), lookout);
+        }
+        service.index();
+        assert!(service.lookouts["home.lead"].watches("calc.lead"));
+        assert!(!service.lookouts["home.lead"].watches("calc.parser"));
+        let answered = "You asked (ask:4/c1): Which grammar?\n\nThe spec";
+        let feed = |service: &mut Service, event: Value, cursor: i64| {
+            let event = at(event, cursor);
+            let hearing = service.hearing(&event);
+            service.track(&event, !hearing.is_empty(), Some(cursor));
+            service.hand(&event, &hearing, Some(cursor), true);
+            for lookout in service.lookouts.values_mut() {
+                read_due(lookout, says(answered));
+            }
+        };
+        let heard = |service: &Service, name: &str| -> Vec<(String, String)> {
+            (service.lookouts[name].heard.iter())
+                .map(|heard| {
+                    let kind = heard.event.fields["type"].as_str().unwrap_or("").to_owned();
+                    (kind, heard.event.topic.clone().unwrap_or_default())
+                })
+                .collect()
+        };
+        // The person answers the lead's task: who follows the lead by name
+        // hears it on the lead, quoted from the task; the lead, which
+        // watches the task, hears the task's own words and not again.
+        let answer = json!({"request_id": "answer-0a1b", "node": 12});
+        feed(
+            &mut service,
+            ev("calc.parser", 5, "accepted", answer.clone()),
+            30,
+        );
+        assert_eq!(
+            heard(&service, "home.lead"),
+            [("answered".into(), "calc.lead".into())]
+        );
+        let told = &service.lookouts["home.lead"].heard[0].event;
+        assert_eq!(told.quote, Some(("calc.parser".into(), 5)));
+        assert_eq!(told.fields["asker"], "calc.parser");
+        assert_eq!(told.fields["from"], activity::PERSON);
+        assert_eq!(told.fields["text"], answered);
+        assert!(!told.text.contains("The spec"), "the daemon quotes it");
+        assert!(!told.steer);
+        assert_eq!(
+            heard(&service, "calc.lead"),
+            [("wrote".into(), "calc.parser".into())]
+        );
+        // From a task's own task, steered in: still once, on the lead.
+        let steer = json!({"request_id": "answer-2c3d", "delivery": "steer"});
+        let queued = json!({"bot": "calc.parser-tests", "turn": null, "message": 8,
+            "event": "queued", "data": steer});
+        feed(&mut service, queued, 31);
+        assert_eq!(
+            heard(&service, "home.lead").len(),
+            1,
+            "told once it is taken in"
+        );
+        // Until then a restart reads the stream again from where it waits.
+        let waits = ("calc.parser-tests".to_owned(), 8);
+        assert_eq!(service.in_flight.get(&waits), Some(&31));
+        // The daemon names the message taken in on the event and its data.
+        let mut steered = ev(
+            "calc.parser-tests",
+            7,
+            "steered",
+            json!({"message": 8, "node": 20}),
+        );
+        steered["message"] = json!(8);
+        feed(&mut service, steered, 32);
+        assert!(!service.in_flight.contains_key(&waits));
+        let superlead = heard(&service, "home.lead");
+        assert_eq!(superlead.len(), 2);
+        assert_eq!(superlead[1], ("answered".into(), "calc.lead".into()));
+        let told = &service.lookouts["home.lead"].heard[1].event;
+        assert_eq!(told.quote, Some(("calc.parser-tests".into(), 8)));
+        assert_eq!(told.fields["maker"], json!(null));
+        // The person's other words, and an agent's, are no answer.
+        let plain = json!({"request_id": "r-9", "node": 30});
+        feed(&mut service, ev("calc.parser", 9, "accepted", plain), 33);
+        let agent = json!({"request_id": "answer-ffff", "from": {"bot": "calc.lead", "turn": 2}});
+        feed(&mut service, ev("calc.parser", 10, "accepted", agent), 34);
+        assert_eq!(heard(&service, "home.lead").len(), 2);
     }
 
     #[test]
@@ -4450,15 +6695,19 @@ mod tests {
             replay_over: true,
             cursor: None,
             saved: None,
+            changed: false,
+            restored: HashMap::new(),
+            restored_bounces: None,
             kept: HashMap::new(),
             resume: None,
-            replayed: None,
+            read: None,
             replay: None,
             in_flight: HashMap::new(),
             bouncing: HashMap::new(),
             watchers: HashMap::new(),
-            started: false,
             rewriting: HashSet::new(),
+            early: Vec::new(),
+            agents_kept: None,
             senders: HashMap::new(),
             askers: HashMap::new(),
         }
@@ -4562,6 +6811,37 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_disk_holds_one_checkpoint_and_the_newest_lands() {
+        let dir =
+            std::env::temp_dir().join(format!("sonny-slow-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        let mut service = service(store.clone(), &[]);
+        service.lookouts.insert("calc.lead".into(), seated());
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let (stalling, writer) = std::sync::mpsc::channel();
+        held::then(PathBuf::new(), move |_| {
+            let _ = stalling.send(());
+            let _ = stalled.recv();
+        });
+        writer.recv().unwrap();
+        // A tick a checkpoint, many ticks while the disk is stalled: each
+        // waits in place of the one before, the clone it holds let go.
+        for tick in 1..=500 {
+            (service.cursor, service.read) = (Some(tick), Some(tick));
+            service.changed = true;
+            service.save_cursor();
+        }
+        assert_eq!(held::calls_waiting(&store), 1);
+        release.send(()).unwrap();
+        held::written();
+        assert_eq!(checkpoint(&store).unwrap().offset, 500);
+        assert_eq!(marks(&store), (Some(500), Some(500)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_lookout_holds_as_many_from_sources_as_the_settings_say() {
         let record = json!({"name": "calc.fix", "bot_id": 4, "workspace": "/", "status": "idle"});
         let mut service = service(PathBuf::new(), std::slice::from_ref(&record));
@@ -4603,7 +6883,7 @@ mod tests {
         // Both reads start; the later one ends first.
         let started = Instant::now();
         for pending in [&earlier, &later] {
-            (lookout.reading).push((started, pending.task.clone(), pending.order));
+            (lookout.reading).push((started, (*pending).clone()));
         }
         lookout.read(started, &later, says("done")(&later));
         assert!(
@@ -4651,7 +6931,7 @@ mod tests {
         let earlier = due.pop().unwrap();
         let started = Instant::now();
         for pending in [&earlier, &later] {
-            (lookout.reading).push((started, pending.task.clone(), pending.order));
+            (lookout.reading).push((started, (*pending).clone()));
         }
         // The later read ends and is kept; the lookout stops before the
         // earlier one does.
@@ -4670,9 +6950,7 @@ mod tests {
         assert!(!again.blocked(&again.heard[0]));
         // Read again from the stream, the earlier one holds it back while
         // under way, and is told before it.
-        again
-            .reading
-            .push((started, earlier.task.clone(), earlier.order));
+        again.reading.push((started, earlier.clone()));
         assert!(again.blocked(&again.heard[0]));
         again.read(started, &earlier, says("look at this")(&earlier));
         let froms: Vec<&str> = (again.heard.iter())
@@ -5631,7 +7909,7 @@ mod tests {
     fn a_quiet_alert_is_not_kept_past_what_may_wait() {
         let mut lookout = lookout();
         let mut held = hears("held");
-        held.sources = vec!["ci".into()];
+        held.sources = vec!["ci".into(), "slack".into()];
         held.quiet = Some("15m".into());
         let mut chat = hears("chat");
         chat.sources = vec!["slack".into()];
@@ -5764,6 +8042,44 @@ mod tests {
             ..slack("x", false)
         };
         assert_eq!(lookout.hearing(&untopical), ["all"]);
+    }
+
+    /// A reconnect reads every subscription again: a lookout whose
+    /// subscriptions and what it holds are the same writes nothing, so a
+    /// reconnect never rewrites every lead's file; one whose changed does.
+    #[test]
+    fn what_it_holds_is_written_again_only_when_it_changed() {
+        let mut lookout = lookout();
+        lookout.subs.push(hears("chat"));
+        lookout.held = Some(PathBuf::from("/nonexistent/calc.lead.json"));
+        lookout.heard_from(&slack("one", false));
+        assert!(std::mem::take(&mut lookout.dirty));
+        // The same again, as every reconnect reads them.
+        lookout.resubscribed(lookout.subs.clone());
+        lookout.rehear();
+        assert!(!lookout.dirty);
+        assert_eq!(lookout.heard.len(), 1);
+        // Another that hears it too: what waits is heard by both.
+        let mut more = lookout.subs.clone();
+        more.push(hears("also"));
+        lookout.resubscribed(more);
+        lookout.rehear();
+        assert!(std::mem::take(&mut lookout.dirty));
+        assert_eq!(lookout.heard[0].subs, ["chat", "also"]);
+        // None that hears it: it goes.
+        lookout.resubscribed(Vec::new());
+        assert!(std::mem::take(&mut lookout.dirty));
+        lookout.rehear();
+        assert!(lookout.dirty && lookout.heard.is_empty());
+        // One read back from its file names no subscriptions: dropped as
+        // no longer heard, the file is written again all the same.
+        lookout.subs.push(hears("chat"));
+        lookout.heard_from(&slack("two", false));
+        lookout.subs.clear();
+        lookout.heard[0].subs.clear();
+        lookout.dirty = false;
+        lookout.rehear();
+        assert!(lookout.dirty && lookout.heard.is_empty());
     }
 
     #[test]
@@ -6445,6 +8761,90 @@ mod tests {
         (Client::connect(&socket).await.unwrap().0, got)
     }
 
+    /// A daemon that lists `bots` by name from `rows` (a name it holds as
+    /// `null` refuses the read) and takes every submit, sending each on.
+    async fn lists(rows: Value) -> (Arc<Client>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lookout-lists-{}-{}",
+            std::process::id(),
+            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (sent, got) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                let answer = match asked["op"].as_str() {
+                    Some("bots") => {
+                        let name = asked["names"][0].as_str().unwrap_or_default();
+                        match &rows[name] {
+                            Value::Null if rows.get(name).is_some() => json!({"id": asked["id"],
+                                "error": {"code": "store_busy"}}),
+                            Value::Null => json!({"id": asked["id"], "result": {"bots": []}}),
+                            row => json!({"id": asked["id"], "result": {"bots": [row]}}),
+                        }
+                    }
+                    _ => {
+                        let _ = sent.send(asked.clone());
+                        json!({"id": asked["id"], "result": {}})
+                    }
+                };
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (Client::connect(&socket).await.unwrap().0, got)
+    }
+
+    #[tokio::test]
+    async fn a_closed_sender_is_never_bounced_and_stays_closed() {
+        let (client, mut got) = lists(json!({
+            "calc.old": {"name": "calc.old", "bot_id": 3, "closed_ms": 1_000},
+            "calc.fix": {"name": "calc.fix", "bot_id": 4},
+            // Made again under the name since it sent: another bot.
+            "calc.docs": {"name": "calc.docs", "bot_id": 9, "closed_ms": 1_000},
+            "calc.slow": null,
+        }))
+        .await;
+        // An interrupted turn and a failed one: only senders not closed
+        // are told, and a closed one gets nothing that would open it.
+        for (turn, error) in [(4, "interrupted"), (6, "provider_http_400")] {
+            for (to, id) in [
+                ("calc.old", Some(3)),
+                ("calc.fix", Some(4)),
+                ("calc.docs", Some(5)),
+                ("calc.gone", None),
+                ("calc.slow", Some(7)),
+            ] {
+                tell_bounced(&client, (to, id), ("calc.lead", turn), error)
+                    .await
+                    .unwrap();
+            }
+            let mut told = Vec::new();
+            while let Ok(submit) = got.try_recv() {
+                assert_eq!(submit["delivery"], "steer");
+                told.push(submit["bot"].as_str().unwrap().to_owned());
+            }
+            // A row it cannot read is told as before.
+            assert_eq!(told, ["calc.fix", "calc.docs", "calc.gone", "calc.slow"]);
+        }
+    }
+
     /// `wake_sources`, and what the daemon answered it, if it sent.
     async fn wake(lookout: &mut Lookout, client: &Arc<Client>) {
         // As if the group interval since the last note had passed.
@@ -6488,6 +8888,84 @@ mod tests {
         let urgent = got.recv().await.unwrap();
         assert_eq!(urgent["delivery"], "steer");
         assert!(urgent["prompt"].as_str().unwrap().contains("down"));
+    }
+
+    /// A follow a digest holds past `lookout_waiting` loses only its own
+    /// newest events: another follow's are all kept and told, and a steer
+    /// takes the place of the full follow's newest plain one.
+    #[tokio::test]
+    async fn a_full_follow_crowds_out_none_of_the_others() {
+        let (client, mut got) = submits().await;
+        let mut lookout = lookout();
+        lookout.live = true;
+        lookout.lead_id = Some(1);
+        let mut chat = hears("chat");
+        chat.digest = Some("1h".into());
+        let mut eng = hears("eng");
+        eng.sources = vec!["ci".into()];
+        lookout.subs = vec![chat, eng];
+        lookout.told_subs.insert("chat".into(), Instant::now());
+        lookout.waiting = 4;
+        for n in 1..=6 {
+            lookout.heard_from(&slack(&format!("s{n}"), false));
+        }
+        lookout.heard_from(&slack("down: prod", true));
+        for n in 1..=4 {
+            let ci = sources::Event {
+                source: "ci".into(),
+                ..slack(&format!("c{n}"), false)
+            };
+            lookout.heard_from(&ci);
+        }
+        let texts: Vec<&str> = (lookout.heard.iter())
+            .map(|heard| heard.event.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            ["s1", "s2", "s3", "down: prod", "c1", "c2", "c3", "c4"]
+        );
+        assert_eq!(lookout.unkept.count, 3);
+        assert_eq!(lookout.unkept.sources, ["slack".to_owned()].into());
+        // What is ready goes; what the digest holds waits for it.
+        wake(&mut lookout, &client).await;
+        let prompt = told(got.recv().await.unwrap()["prompt"].as_str().unwrap());
+        for text in ["down: prod", "c1", "c4"] {
+            assert!(prompt.contains(&format!("\n{text}\n")), "{prompt}");
+        }
+        assert!(!prompt.contains("\ns1\n"), "{prompt}");
+        assert!(
+            prompt.contains("3 more events from slack came less than a minute ago"),
+            "{prompt}"
+        );
+        let texts: Vec<&str> = (lookout.heard.iter())
+            .map(|heard| heard.event.text.as_str())
+            .collect();
+        assert_eq!(texts, ["s1", "s2", "s3"]);
+        // The full follow has room again once what it held is told, and
+        // only then.
+        lookout.heard_from(&slack("s7", false));
+        assert_eq!(lookout.heard.len(), 4);
+        lookout.heard_from(&slack("s8", false));
+        assert_eq!((lookout.heard.len(), lookout.unkept.count), (4, 1));
+    }
+
+    /// A steer never takes the place of an event a follow with room
+    /// still hears.
+    #[test]
+    fn a_steer_spares_what_a_follow_with_room_hears() {
+        let mut lookout = lookout();
+        let mut b = hears("b");
+        b.filter = Some(json!({"text": ["shared"]}));
+        lookout.subs = vec![hears("a"), b];
+        lookout.waiting = 4;
+        for text in ["a1", "a2", "a3", "shared"] {
+            lookout.heard_from(&slack(text, false));
+        }
+        lookout.heard_from(&slack("down: prod", true));
+        let texts: Vec<&str> = (lookout.heard.iter())
+            .map(|heard| heard.event.text.as_str())
+            .collect();
+        assert_eq!(texts, ["a1", "a2", "shared", "down: prod"]);
     }
 
     #[tokio::test]
@@ -6620,6 +9098,30 @@ mod tests {
             )),
             "{prompt}"
         );
+    }
+
+    /// What a digest holds is not said to wait for the next note: only
+    /// what was ready and did not fit is.
+    #[tokio::test]
+    async fn what_a_digest_holds_is_not_said_to_wait() {
+        let (client, mut got) = submits().await;
+        let mut lookout = lookout();
+        lookout.live = true;
+        let mut chat = hears("chat");
+        chat.digest = Some("1h".into());
+        let mut eng = hears("eng");
+        eng.sources = vec!["ci".into()];
+        lookout.subs = vec![chat, eng];
+        lookout.told_subs.insert("chat".into(), Instant::now());
+        lookout.heard_from(&slack("lunch?", false));
+        lookout.heard_from(&sources::Event {
+            source: "ci".into(),
+            ..slack("build failed", false)
+        });
+        wake(&mut lookout, &client).await;
+        let prompt = told(got.recv().await.unwrap()["prompt"].as_str().unwrap());
+        assert_eq!(prompt, "[ci · ana]\nbuild failed");
+        assert_eq!(lookout.heard.len(), 1);
     }
 
     #[tokio::test]
@@ -6847,17 +9349,18 @@ mod tests {
             post("b.y", json!({"reply": {"thread": "t", "text": "one"}}));
             crate::commons::told(&crash.home, "c.z", "t", &[0, 1]);
             post("c.z", json!({"reply": {"thread": "t", "text": "two"}}));
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "lookout::tests::commons_crash_child",
-                    "--exact",
-                    "--nocapture",
-                ])
-                .env("HOME", &crash.home)
-                .env("SONNY_CRASH_STEP", step)
-                .env("SONNY_CRASH_STORE", &crash.store)
-                .output()
-                .unwrap();
+            let child = agent_client::process::output(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "lookout::tests::commons_crash_child",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env("HOME", &crash.home)
+                    .env("SONNY_CRASH_STEP", step)
+                    .env("SONNY_CRASH_STORE", &crash.store),
+            )
+            .unwrap();
             assert!(
                 !child.status.success(),
                 "{step}: the child ran to the end: {}",

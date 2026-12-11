@@ -57,10 +57,10 @@ rmcp = { version = "3.8", default-features = false, features = ["client", "trans
 sse-stream = "0.2"
 # Runs agents' `exec` scripts: QuickJS, as Pi's code mode does, small
 # beside V8, with a memory limit and an interrupt for a script's time.
-rquickjs = { version = "0.14", features = ["futures", "disable-assertions"] }
+rquickjs = { version = "0.15", features = ["futures", "disable-assertions"] }
 # What `/status` read of each agent's history, kept for the next window.
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 # Runs command rules files as Codex runs them: Starlark (Meta's crate, as
 # Codex uses it), its examples split as shell words with shlex, as Codex
 # splits them, and builtins that fail with anyhow, as starlark's want.
@@ -90,7 +90,12 @@ minijinja = { version = "3.1", default-features = false, features = ["builtins",
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 # Checks a workflow agent's structured reply against its schema, as Claude
 # Code checks one; no remote $refs.
-jsonschema = { version = "0.61.1", default-features = false }
+jsonschema = { version = "0.64.1", default-features = false }
+# Checks a release tarball against the release workflow's GitHub build
+# attestation before auto update or `sonny upgrade` takes it, as `gh
+# attestation verify` does, with no GitHub CLI: Sigstore's own Rust verifier,
+# offline against its public root built in. No HTTP or TUF client.
+sigstore-verify = { version = "0.18.0", default-features = false, features = ["aws-lc-rs"] }
 
 # jemalloc in the static Linux builds, as Codex ships them (codex-rs/cli,
 # codex-rs/app-server): musl's own allocator serializes every thread on one

@@ -53,6 +53,28 @@ class AnthropicCompactionTests(ModelFixture):
         self.assertIsNotNone(client.request('inspect', bot='Bob')['result']['compaction'])
         self.assertFalse(any(m.get('event') == 'compaction_failed' for m in client.saved))
 
+    def test_a_wide_old_round_is_summarized_at_the_next_boundary(self):
+        # As on the Responses route, where a round's calls are one item
+        # here: one round of 56 calls, then turns that leave less than the
+        # tail target beside it.
+        client = Client(self.binary, self.path / 'state.sqlite', self.url,
+                        tools='echo,shell', provider='anthropic', family='anthropic',
+                        model='synthetic-claude', key_env='ANTHROPIC_TEST_KEY',
+                        env={**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'},
+                        settings={'context_items': 64})
+        self.addCleanup(client.close)
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path),
+                                               compaction_instructions='Summarize.', effort='low'))
+        # Each prompt is longer than the summary this model writes of it.
+        calls = json.dumps([['echo', {'text': f'e{k}'}] for k in range(56)])
+        prompts = [f'hello {n}:' + 'x' * 400 for n in range(2)] + [f'calls:{calls}']
+        for n, prompt in enumerate(prompts + [f'next {n}:' + 'x' * 400 for n in range(6)]):
+            turn = client.request('submit', bot='Bob', request_id=str(n), prompt=prompt)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        self.assertEqual([m['data'] for m in client.saved if m.get('event') == 'compaction_failed'], [])
+        compacted = [m['data'] for m in client.saved if m.get('event') == 'compacted']
+        self.assertTrue(any(c['covered_turns'][1] >= 3 for c in compacted))
+
     def refusing_client(self, **create):
         """A bot whose summaries the classifier declines on its own model."""
         self.model.refuse_summaries = {'synthetic-claude'}
@@ -660,6 +682,21 @@ class CompactionTests(ModelFixture):
             self.assertGreater(c['reclaimed_bytes'], 0)
             self.assertGreaterEqual(c['reclaimed_items'], 0)
             self.assertEqual(c['headroom_bytes'], c['input_limit']['bytes'] - c['context_after']['bytes'])
+
+    def test_a_wide_old_round_is_summarized_at_the_next_boundary(self):
+        # One round of 28 calls leaves the newest turns short of the tail
+        # the summary aims to keep: it keeps less rather than refuse.
+        client = self.client(settings={'context_items': 64})
+        self.create(client)
+        for n in range(2):
+            self.run_turn(client, 'Bob', n, f'hello {n}')
+        self.model.call_script = [[('echo', {'text': f'e{k}'}) for k in range(28)]]
+        self.run_turn(client, 'Bob', 'wide', 'script')
+        for n in range(6):
+            self.assertEqual(self.run_turn(client, 'Bob', f'n{n}', f'next {n}')['data']['status'], 'completed')
+        self.assertEqual([m['data'] for m in client.saved if m.get('event') == 'compaction_failed'], [])
+        compacted = [m['data'] for m in client.saved if m.get('event') == 'compacted']
+        self.assertTrue(any(c['covered_turns'][1] >= 3 for c in compacted))
 
     def test_prompt_cache_keys_follow_the_shared_prefix(self):
         client = self.client(settings={'context_bytes': 4096, 'compact_at': 50})

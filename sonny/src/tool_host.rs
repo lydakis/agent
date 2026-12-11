@@ -58,7 +58,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None => replace(&store, NAME)?,
     };
     let Some(_held) = held else {
-        println!("{}", json!({"event": "already_serving"}));
+        say(json!({"event": "already_serving"}));
         return Ok(());
     };
     let _ = std::fs::write(beside(&store, &format!(".{NAME}.sonny")), identity());
@@ -85,7 +85,7 @@ pub fn with_status(lookout: String, store: &Path) -> String {
 }
 
 async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
-    println!("{}", json!({"event": "serving", "pid": std::process::id()}));
+    say(json!({"event": "serving", "pid": std::process::id()}));
     // Asked to give way, as by another build's host: the calls it still
     // answers stop first. They were taken, so that one answers that their
     // outcome is unknown and never runs them again.
@@ -100,16 +100,14 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
     let server = Server::start(store.clone(), socket.clone());
     let mut cursor = saved(&store);
     let mut kept = cursor;
-    let mut started = true;
     let mut gone: Option<Instant> = None;
     loop {
         if let Ok((client, mut events)) = Client::connect(&socket).await {
             gone = None;
             server.connected(&client);
-            // For as long as this connection lasts. Every bot's tools only
-            // once a host: a connection dropped and made again changes none.
-            let following =
-                tokio::spawn(follow_config(client.clone(), std::mem::take(&mut started)));
+            // For as long as this connection lasts: a daemon met again is
+            // told Sonny's sets again, which changes nothing it holds.
+            let following = tokio::spawn(follow_config(client.clone(), store.clone()));
             let follow = json!({"bot": "*", "after": cursor, "kinds": KINDS});
             match client.request("follow", follow).await {
                 Ok(_) => {
@@ -130,18 +128,17 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                         }
                     }
                     keep(&store, cursor, &mut kept);
-                    println!("{}", json!({"event": "disconnected", "cursor": cursor}));
+                    say(json!({"event": "disconnected", "cursor": cursor}));
                 }
-                Err(error) => println!(
-                    "{}",
-                    json!({"event": "follow_refused", "error": error.code, "after": cursor})
-                ),
+                Err(error) => {
+                    say(json!({"event": "follow_refused", "error": error.code, "after": cursor}))
+                }
             }
             server.disconnected();
             following.abort();
         }
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
-            println!("{}", json!({"event": "daemon_gone"}));
+            say(json!({"event": "daemon_gone"}));
             // As when asked to give way: no call or MCP server goes on
             // behind a host that has left.
             crate::served::stop();
@@ -183,12 +180,6 @@ fn save(store: &Path, cursor: i64) {
     }
 }
 
-/// How long an agent found at work waits to be asked again for this
-/// build's tools, and how many times in all it is asked: each minute, for
-/// an hour.
-const REFRESH_AGAIN: Duration = Duration::from_secs(60);
-const REFRESH_ROUNDS: usize = 60;
-
 /// What the daemon says of `bot`, as listed; none when it says nothing.
 async fn inspect(client: &Client, bot: &Value) -> Option<Value> {
     let mut record = client
@@ -203,55 +194,34 @@ async fn inspect(client: &Client, bot: &Value) -> Option<Value> {
     Some(record)
 }
 
-/// Bring the agent `record` describes, listed as `bot`, up to this build's
-/// tools when Sonny declared on it, as opening its window would, so one no
-/// one opens after an upgrade, such as a task out of sight, gets a tool
-/// added since. Whether it was at work, to ask again.
-async fn refresh(client: &Client, bot: &Value, record: &Value) -> bool {
-    let fields = match crate::declared::refresh(record) {
-        Ok(Some(fields)) => fields,
-        Ok(None) => return false,
-        // Said, not skipped in silence: the agent goes on without the
-        // tools added since.
-        Err(why) => {
-            println!(
-                "{}",
-                json!({"event": "tools_refresh_failed", "bot": bot["name"], "error": "tools_too_large", "why": why})
-            );
-            return false;
-        }
-    };
-    match client.request("configure", Value::Object(fields)).await {
-        Ok(_) => println!(
-            "{}",
-            json!({"event": "tools_refreshed", "bot": bot["name"]})
-        ),
-        Err(error) if error.code == "bot_busy" => return true,
-        Err(error) => println!(
-            "{}",
-            json!({"event": "tools_refresh_failed", "bot": bot["name"], "error": error.code})
-        ),
-    }
-    false
+/// What came of bringing one agent up to what the config gives it.
+#[derive(Clone, Copy, PartialEq)]
+enum Done {
+    /// It had them already.
+    Had,
+    Configured,
+    /// It was at work: to ask again.
+    Busy,
+    Failed,
 }
 
-/// Ask the agents found at work for this build's tools again each minute,
-/// for the rest of the hour.
-async fn refresh_again(client: Arc<Client>, mut busy: Vec<Value>) {
-    for _ in 1..REFRESH_ROUNDS {
-        if busy.is_empty() {
-            return;
+/// What a pass over the agents did, for its line in the log.
+#[derive(Default)]
+struct Tally {
+    read: usize,
+    configured: usize,
+    busy: usize,
+    failed: usize,
+}
+
+impl Tally {
+    fn add(&mut self, done: Done, configured: fn(&mut Tally) -> &mut usize) {
+        match done {
+            Done::Had => {}
+            Done::Configured => *configured(self) += 1,
+            Done::Busy => self.busy += 1,
+            Done::Failed => self.failed += 1,
         }
-        tokio::time::sleep(REFRESH_AGAIN).await;
-        let mut left = Vec::new();
-        for bot in busy {
-            if let Some(record) = inspect(&client, &bot).await
-                && refresh(&client, &bot, &record).await
-            {
-                left.push(bot);
-            }
-        }
-        busy = left;
     }
 }
 
@@ -262,78 +232,248 @@ const CONFIG_EVERY: Duration = Duration::from_secs(5);
 
 /// Keep Sonny's agents on what `config.toml` gives an agent when it is
 /// made: each model's fallback, the tiers and context windows models
-/// have, and whether senders are named, and on the
-/// command rules in `~/.agent/rules`. Read at first and whenever either
-/// changes. The daemon takes the rules alone from an agent at work, for
+/// have, the price sheet's long-context thresholds, and whether senders
+/// are named, and on the command rules in `~/.agent/rules`. Read at first
+/// and whenever any of them changes. The daemon takes the rules alone from an agent at work, for
 /// its next round; the rest it is asked again until it is idle, since
 /// `configure` otherwise waits for the turn to end.
 ///
-/// With `tools`, and whenever what `exec` reaches changes (code mode, or
-/// what linked machines lend), every agent is brought up to this build's
-/// tools too, on the same read of it: one `inspect` an agent for both.
-async fn follow_config(client: Arc<Client>, tools: bool) {
-    let stamp = || {
-        let found = agent_client::config::path().and_then(|path| std::fs::metadata(path).ok());
+/// First, and whenever Sonny's tools come out otherwise than they were
+/// last declared (what linked machines lend, code mode, an MCP server's
+/// tools, the commons), Sonny's sets are declared: six requests, whatever
+/// the fleet's size, a set unchanged changing nothing. Once they are, the
+/// agents Sonny declared on before this build are moved onto them, once a
+/// store ([`crate::declared::move_onto`]).
+async fn follow_config(client: Arc<Client>, store: PathBuf) {
+    let stamp = |path: Option<PathBuf>| {
+        let found = path.and_then(|path| std::fs::metadata(path).ok());
         found.map(|found| (found.len(), found.modified().ok()))
     };
+    // The price sheet the config read last names, whose change is the
+    // config's too: its thresholds go to every agent.
+    let mut sheet: Option<PathBuf> = None;
     let mut seen = None;
     let mut waiting: Vec<Value> = Vec::new();
     let mut live = std::collections::HashSet::new();
-    let mut tools = tools;
-    // What the machines linked here lend, which their agents' tools say.
-    let mut lent = crate::link::stamp();
-    // Code mode, which says what `exec` reaches, read as the file changes.
-    let mut coded = crate::exec::code_mode();
+    let mut sets = crate::declared::sets();
+    let mut declared = publish(&client, &sets).await;
+    let record = beside(&store, ".sonny-migrated");
+    // What the store's histories said of their asks, written once as
+    // relations, beside the rest.
+    // Then the asks they hold open flagged so, once.
+    let related = crate::upgrade::done(&record, crate::asks::RELATED);
+    if !related || !crate::upgrade::done(&record, crate::asks::FLAGGED) {
+        let (client, record) = (client.clone(), record.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if !related {
+                if !crate::asks::backfill(&client).await {
+                    return;
+                }
+                crate::upgrade::add(&record, &[crate::asks::RELATED.to_owned()]);
+                say(json!({"event": "asks_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+            let started = Instant::now();
+            if crate::asks::raise_open(&client).await {
+                crate::upgrade::add(&record, &[crate::asks::FLAGGED.to_owned()]);
+                say(json!({"event": "asks_flagged",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
+    // What each agent's history did to its margin, likewise.
+    if !crate::upgrade::done(&record, crate::margin::BACKFILLED) {
+        let (client, record) = (client.clone(), record.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if crate::margin::backfill(&client).await {
+                crate::upgrade::add(&record, &[crate::margin::BACKFILLED.to_owned()]);
+                say(json!({"event": "margin_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
+    // The person's reactions the windows kept in files, likewise.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home.filter(|_| !crate::upgrade::done(&record, crate::reactions::RELATED)) {
+        let (client, record) = (client.clone(), record.clone());
+        let store = std::fs::canonicalize(&store).unwrap_or_else(|_| store.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if crate::reactions::backfill(&client, &home, &store).await {
+                crate::upgrade::add(&record, &[crate::reactions::RELATED.to_owned()]);
+                say(json!({"event": "reactions_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
+    // The questions windows kept read beside the store, read from its
+    // relations now: taken away, once a store.
+    crate::upgrade::once(&record, crate::QUESTION_READS_GONE, || {
+        crate::forget_question_reads(&store)
+    });
+    let mut moved = false;
+    let mut read = inputs();
     loop {
-        let now_lent = crate::link::stamp();
-        if now_lent != lent {
-            lent = now_lent;
-            tools = true;
+        let now_read = inputs();
+        if now_read != read {
+            read = now_read;
+            let now = crate::declared::sets();
+            if now != sets {
+                sets = now;
+                declared = false;
+            }
+        }
+        if !declared {
+            declared = publish(&client, &sets).await;
+        }
+        if declared && !moved {
+            let started = Instant::now();
+            moved = crate::upgrade::done(&record, crate::declared::ONTO_SETS)
+                || (crate::declared::move_onto(&client, &sets).await && {
+                    crate::upgrade::add(&record, &[crate::declared::ONTO_SETS.to_owned()]);
+                    say(json!({"event": "moved_onto_sets",
+                        "ms": started.elapsed().as_millis() as u64}));
+                    true
+                });
         }
         let rules = crate::rules::given();
-        let now = (stamp(), rules.clone());
+        let now = (
+            [stamp(agent_client::config::path()), stamp(sheet.clone())],
+            rules.clone(),
+        );
         let changed = seen.as_ref() != Some(&now);
         if changed {
             seen = Some(now);
-            if crate::exec::code_mode() != coded {
-                coded = !coded;
-                tools = true;
-            }
         }
-        if changed || tools {
+        let started = Instant::now();
+        if changed {
             waiting = crate::lookout::all_bots(&client).await;
             live = (waiting.iter())
                 .filter_map(|bot| bot["bot_id"].as_i64())
                 .collect();
         }
+        let bots = waiting.len();
         if !waiting.is_empty() {
             let config = agent_client::config::load();
             // Its next change is read again.
             if let Err(error) = &config {
-                println!("{}", json!({"event": "config_unread", "error": error}));
+                say(json!({"event": "config_unread", "error": error}));
+            }
+            let prices = config.as_ref().ok().and_then(|config| {
+                sheet = agent_client::config::prices_path(config);
+                agent_client::config::prices(config)
+                    .inspect_err(|error| say(json!({"event": "prices_unread", "error": error})))
+                    .ok()
+            });
+            // The sheet as just read is the one seen, so naming it starts
+            // no pass of its own.
+            if let Some((stamps, _)) = &mut seen {
+                stamps[1] = stamp(sheet.clone());
             }
             let given = config.as_ref().ok().map(|config| Given {
                 config,
+                prices: prices.as_deref(),
                 rules: rules.as_ref(),
                 live: &live,
             });
-            let mut refreshing = tools.then(Vec::new);
-            waiting = match (&given, &refreshing) {
-                (None, None) => Vec::new(),
-                _ => apply_config(&client, given.as_ref(), waiting, refreshing.as_mut()).await,
+            let mut tally = Tally::default();
+            waiting = match &given {
+                None => Vec::new(),
+                Some(given) => apply_config(&client, given, waiting, &mut tally).await,
             };
-            if let Some(busy) = refreshing.filter(|busy| !busy.is_empty()) {
-                tokio::spawn(refresh_again(client.clone(), busy));
+            if changed {
+                say(json!({"event": "pass", "config": changed, "bots": bots,
+                    "read": tally.read, "configured": tally.configured,
+                    "busy": tally.busy, "failed": tally.failed,
+                    "ms": started.elapsed().as_millis() as u64}));
             }
         }
-        tools = false;
         tokio::time::sleep(CONFIG_EVERY).await;
     }
+}
+
+/// Declare Sonny's `sets` on the daemon, one request each. Whether the
+/// daemon took every one; one it refused is said, and all are asked
+/// again at the next look.
+async fn publish(client: &Client, sets: &[crate::declared::Set]) -> bool {
+    let started = Instant::now();
+    let mut all = true;
+    let mut changed = Vec::new();
+    for (set, answer) in declare(client, sets).await {
+        match answer {
+            Ok(true) => changed.push(set),
+            Ok(false) => {}
+            Err(error) => {
+                all = false;
+                say(
+                    json!({"event": "set_refused", "set": set, "error": error.code,
+                    "why": error.detail}),
+                );
+            }
+        }
+    }
+    say(json!({"event": "sets_declared", "changed": changed,
+        "ms": started.elapsed().as_millis() as u64}));
+    all
+}
+
+/// Declare each of `sets` on the daemon, one request each: whether it
+/// changed, or why the daemon refused it.
+pub async fn declare(
+    client: &Client,
+    sets: &[crate::declared::Set],
+) -> Vec<(&'static str, agent_client::Result<bool>)> {
+    let mut answers = Vec::with_capacity(sets.len());
+    for set in sets {
+        let asked = json!({"set": set.name, "tools": set.tools, "inherit": set.inherit});
+        let answer =
+            (client.request("declare_set", asked).await).map(|answer| answer["changed"] == true);
+        answers.push((set.name, answer));
+    }
+    answers
+}
+
+/// The files Sonny's tools are built from, each by its size and time: the
+/// config, the person's models, what each linked machine lends and each
+/// MCP server's last listing. A host at rest reads these, not the files.
+fn inputs() -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+    let stamp = |path: PathBuf| {
+        let found = std::fs::metadata(&path).ok();
+        let (len, at) = found.map_or((0, None), |found| (found.len(), found.modified().ok()));
+        (path, len, at)
+    };
+    let mut files: Vec<PathBuf> = [agent_client::config::path(), agent_client::models::path()]
+        .into_iter()
+        .flatten()
+        .collect();
+    for dir in [crate::link::here(), crate::mcp::cache_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let mut each: Vec<PathBuf> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        each.sort();
+        files.extend(each);
+    }
+    files.into_iter().map(stamp).collect()
+}
+
+/// One line of the host's log on its output, with when it happened, as
+/// the lookout's.
+fn say(line: Value) {
+    crate::lookout::say(line);
 }
 
 /// What Sonny gives an agent it makes, that the agent follows after.
 struct Given<'a> {
     config: &'a agent_client::config::Config,
+    /// The price sheet, as read with `config`; none when it could not be,
+    /// so each agent keeps the thresholds it has.
+    prices: Option<&'a [(String, agent_client::config::Prices)]>,
     rules: Option<&'a agent_client::rules::Policy>,
     /// The bots there are, by id: one whose creator is among them goes by
     /// that creator's rules.
@@ -341,17 +481,15 @@ struct Given<'a> {
 }
 
 /// Read each of `bots` once, and configure each that `given` would make
-/// otherwise and, with `tools`, each this build's tools would; those at
-/// work, to ask again: the config's returned, the tools' put in `tools`.
-/// The next agent is read while this one's `configure`s are out, and both
-/// go out at once, as two passes apart kept two requests out.
+/// otherwise; those at work, to ask again, are returned. What came of
+/// each goes in `tally`. The next agent is read while this one's
+/// `configure` is out.
 async fn apply_config(
     client: &Client,
-    given: Option<&Given<'_>>,
+    given: &Given<'_>,
     bots: Vec<Value>,
-    mut tools: Option<&mut Vec<Value>>,
+    tally: &mut Tally,
 ) -> Vec<Value> {
-    let refreshing = tools.is_some();
     let mut busy = Vec::new();
     let mut bots = bots.into_iter();
     let mut read = match bots.next() {
@@ -363,20 +501,12 @@ async fn apply_config(
     };
     while let Some((bot, record)) = read.take() {
         let next = bots.next();
-        let ((refreshed, applied), after) = tokio::join!(
+        let (applied, after) = tokio::join!(
             async {
-                let Some(record) = &record else {
-                    return (false, false);
-                };
-                tokio::join!(
-                    async { refreshing && refresh(client, &bot, record).await },
-                    async {
-                        match given {
-                            Some(given) => apply(client, given, &bot, record).await,
-                            None => false,
-                        }
-                    },
-                )
+                match &record {
+                    Some(record) => apply(client, given, &bot, record).await,
+                    None => Done::Had,
+                }
             },
             async {
                 match &next {
@@ -385,11 +515,10 @@ async fn apply_config(
                 }
             },
         );
+        tally.read += usize::from(record.is_some());
+        tally.add(applied, |tally| &mut tally.configured);
         read = next.map(|next| (next, after));
-        if refreshed && let Some(tools) = tools.as_deref_mut() {
-            tools.push(bot.clone());
-        }
-        if applied {
+        if applied == Done::Busy {
             busy.push(bot);
         }
     }
@@ -397,11 +526,10 @@ async fn apply_config(
 }
 
 /// Configure the agent `record` describes, listed as `bot`, to what
-/// `given` gives it, when that is not what it has; whether it was at work,
-/// to ask again.
-async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) -> bool {
+/// `given` gives it, when that is not what it has.
+async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) -> Done {
     let Some(mut fields) = configured(record, given) else {
-        return false;
+        return Done::Had;
     };
     fields.insert("bot".into(), bot["name"].clone());
     fields.insert("bot_id".into(), bot["bot_id"].clone());
@@ -409,10 +537,12 @@ async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) 
         .and_then(|settings| settings.get("rules"))
         .cloned();
     match client.request("configure", Value::Object(fields)).await {
-        Ok(answer) => println!(
-            "{}",
-            json!({"event": "config_applied", "bot": bot["name"], "changed": answer["changed"]})
-        ),
+        Ok(answer) => {
+            say(
+                json!({"event": "config_applied", "bot": bot["name"], "changed": answer["changed"]}),
+            );
+            Done::Configured
+        }
         Err(error) if error.code == "bot_busy" => {
             // The rules alone reach an agent at work, at its next round;
             // the rest waits for it to be idle.
@@ -420,21 +550,17 @@ async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) 
                 let alone = json!({"bot": bot["name"], "bot_id": bot["bot_id"],
                     "settings": {"rules": rules}});
                 if let Ok(answer) = client.request("configure", alone).await {
-                    println!(
-                        "{}",
-                        json!({"event": "config_applied", "bot": bot["name"],
-                            "changed": answer["changed"]})
-                    );
+                    say(json!({"event": "config_applied", "bot": bot["name"],
+                        "changed": answer["changed"]}));
                 }
             }
-            return true;
+            Done::Busy
         }
-        Err(error) => println!(
-            "{}",
-            json!({"event": "config_failed", "bot": bot["name"], "error": error.code})
-        ),
+        Err(error) => {
+            say(json!({"event": "config_failed", "bot": bot["name"], "error": error.code}));
+            Done::Failed
+        }
     }
-    false
 }
 
 /// The `configure` fields that bring one of Sonny's agents, as `inspect`
@@ -472,10 +598,11 @@ fn configured(record: &Value, given: &Given<'_>) -> Option<serde_json::Map<Strin
     if record["settings"]["trailer"] != trailer {
         settings.insert("trailer".into(), trailer);
     }
-    // The tiers and windows the person says models have, for its next
-    // turn.
+    // The tiers and windows the person says models have, and the price
+    // sheet's long-context thresholds, for its next turn.
     settings.extend(agent_client::config::model_tables_changed(
         given.config,
+        given.prices,
         &record["settings"],
     ));
     // Code mode on or off, as the config says.
@@ -583,6 +710,7 @@ mod tests {
         fn given(config: &agent_client::config::Config) -> Given<'_> {
             Given {
                 config,
+                prices: None,
                 rules: None,
                 live: &NONE,
             }
@@ -618,6 +746,76 @@ mod tests {
         );
     }
 
+    /// The price sheet's long-context thresholds go to every agent as
+    /// they change, and come off when the sheet drops them; a sheet that
+    /// could not be read leaves each agent's as they are.
+    #[test]
+    fn an_agent_follows_the_price_sheet_s_long_context_thresholds() {
+        static NONE: LazyLock<HashSet<i64>> = LazyLock::new(HashSet::new);
+        let config = agent_client::config::Config::default();
+        let agent = |settings: Value| {
+            let mut settings = settings;
+            settings["trailer"] = json!(["sender", "time"]);
+            settings["steps_only"] = json!(["*"]);
+            json!({"provider": "bedrock", "model": "us.openai.gpt-6.1-sol", "settings": settings,
+                "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
+        };
+        let price = agent_client::config::Price {
+            input: 1.0,
+            cached: 1.0,
+            cache_write: 1.0,
+            cache_write_1h: 1.0,
+            output: 1.0,
+        };
+        let sheet = vec![(
+            "bedrock/*gpt-6.1-sol".to_owned(),
+            agent_client::config::Prices {
+                standard: price,
+                fast: None,
+                ultrafast: None,
+                long: Some(agent_client::config::Long {
+                    above: 272_000,
+                    standard: price,
+                    fast: None,
+                    ultrafast: None,
+                }),
+            },
+        )];
+        fn given<'a>(
+            config: &'a agent_client::config::Config,
+            prices: Option<&'a [(String, agent_client::config::Prices)]>,
+        ) -> Given<'a> {
+            Given {
+                config,
+                prices,
+                rules: None,
+                live: &NONE,
+            }
+        }
+        let sent = json!({"long_context": {"bedrock/*gpt-6.1-sol": 272_000}});
+        assert_eq!(
+            configured(&agent(json!({})), &given(&config, Some(sheet.as_slice())))
+                .map(Value::Object),
+            Some(json!({"settings": sent}))
+        );
+        assert_eq!(
+            configured(
+                &agent(sent.clone()),
+                &given(&config, Some(sheet.as_slice()))
+            ),
+            None
+        );
+        // Unread, kept; dropped from the sheet, taken off.
+        assert_eq!(
+            configured(&agent(sent.clone()), &given(&config, None)),
+            None
+        );
+        assert_eq!(
+            configured(&agent(sent), &given(&config, Some(&[][..]))).map(Value::Object),
+            Some(json!({"settings": {"long_context": null}}))
+        );
+    }
+
     #[test]
     fn an_agent_follows_what_config_gives_its_model() {
         let mut config = agent_client::config::Config::default();
@@ -631,6 +829,7 @@ mod tests {
             static NONE: LazyLock<HashSet<i64>> = LazyLock::new(HashSet::new);
             Given {
                 config,
+                prices: None,
                 rules: None,
                 live: &NONE,
             }
@@ -731,11 +930,13 @@ mod tests {
         let live = HashSet::from([7]);
         let ruled = Given {
             config: &config,
+            prices: None,
             rules: Some(&policy),
             live: &live,
         };
         let unruled = Given {
             config: &config,
+            prices: None,
             rules: None,
             live: &live,
         };

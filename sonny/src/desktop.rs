@@ -71,7 +71,7 @@ const REF_TIMEOUT: &[&str] = &["--timeout-ms"];
 const EXPECTED: &[&str] = &["--app", "--expected-app", "--expected-title"];
 
 /// Every command the tool runs, with only the flags it passes, as
-/// agent-desktop 1.0.2 takes them.
+/// agent-desktop 1.4.0 takes them.
 const SPECS: &[Spec] = &[
     // Looking.
     spec(
@@ -161,6 +161,7 @@ const SPECS: &[Spec] = &[
             "--count",
             "--timeout",
             "--app",
+            "--surface",
         ],
         1,
     ),
@@ -180,7 +181,13 @@ const SPECS: &[Spec] = &[
     spec("double-click", Kind::Acts, &[], REF_TIMEOUT, 1),
     spec("triple-click", Kind::Acts, &[], REF_TIMEOUT, 1),
     spec("right-click", Kind::Acts, &[], REF_TIMEOUT, 1),
-    spec("type", Kind::Acts, &[], REF_TIMEOUT, 2),
+    spec(
+        "type",
+        Kind::Acts,
+        &[],
+        &["--timeout-ms", "--interval-ms"],
+        2,
+    ),
     spec("set-value", Kind::Acts, &[], REF_TIMEOUT, 2),
     spec("select", Kind::Acts, &[], REF_TIMEOUT, 2),
     spec("clear", Kind::Acts, &[], REF_TIMEOUT, 1),
@@ -292,6 +299,14 @@ const REFUSED: &[(&str, &str)] = &[
         "runs commands the tool would not check; give them as separate commands",
     ),
     ("trace", "writes and reads files outside your sandbox"),
+    (
+        "mcp",
+        "serves commands the tool would not check; give them as commands",
+    ),
+    (
+        "sandbox",
+        "installs and runs virtual machines, which are the person's to set up",
+    ),
     ("session", "keeps files outside your sandbox"),
     ("cursor-overlay", "is the person's to set up"),
     ("key-down", "holds a key that nothing would release"),
@@ -535,11 +550,11 @@ async fn run(args: &[String]) -> Ran {
             };
         }
     };
-    // With Sonny's own temporary folder, where agent-desktop keeps the host
-    // its commands go through: one Sonny started from the copy, never one
-    // another program left running for the same copy, whose permissions
-    // and process would then be what acts; and in the folder the daemon
-    // walls off, so no sandboxed command reaches it past the agent's gate.
+    // With Sonny's own temporary folder, where agent-desktop keeps what it
+    // leaves running, as the helper that holds what it put on the
+    // clipboard: one Sonny started from the copy, never one another program
+    // left running for the same copy; and in the folder the daemon walls
+    // off, so no sandboxed command reaches it past the agent's gate.
     let temporary = match crate::trusted::temporary() {
         Ok(temporary) => temporary,
         Err(e) => {
@@ -835,7 +850,9 @@ mod tests {
         "mouse-wheel --x 10 --y 20 --dy=-3",
         "mouse-click --xy 100,200 --headed",
         "skills get desktop",
-        "skills get desktop workflows",
+        "skills get platform",
+        "wait --surface popover --app Notes",
+        "type @s1:e2 hello --interval-ms 50",
         "skills",
         "permissions",
         "permissions --guide",
@@ -885,11 +902,12 @@ mod tests {
         };
         for line in SKILL_LINES {
             let args = args(line).unwrap();
-            let out = std::process::Command::new(&program)
-                .args(&args)
-                .current_dir("/")
-                .output()
-                .unwrap();
+            let out = agent_client::process::output(
+                std::process::Command::new(&program)
+                    .args(&args)
+                    .current_dir("/"),
+            )
+            .unwrap();
             let said = String::from_utf8_lossy(&out.stdout);
             assert!(
                 out.status.code() != Some(2) && !said.contains("\"message\":\"error:"),
@@ -993,12 +1011,15 @@ mod tests {
             "clipboard-get --out /tmp/x.png",
             "clipboard-set --image /tmp/x.png",
             "clipboard-set --file-url /etc/passwd",
+            "type @s1:e2 --stdin",
             "trace show",
             "session start",
             "--session other snapshot",
             "--agent-id x click @s1:e1",
             "batch '[{\"command\":\"launch\",\"args\":{\"app\":\"x\",\"args\":[\"-e\"]}}]'",
             "cursor-overlay enable",
+            "mcp",
+            "sandbox exec demo -- status",
             // Held keys and buttons, and keys held back as dangerous.
             "key-down shift",
             "mouse-down --xy 1,1",

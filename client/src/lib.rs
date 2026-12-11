@@ -12,6 +12,7 @@ pub mod judge;
 pub mod memory;
 pub mod models;
 pub mod policy;
+pub mod process;
 pub mod project;
 pub mod rules;
 pub mod socket;
@@ -74,6 +75,27 @@ impl From<serde_json::Error> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Whether `text` is blank as a text block a request sends: only what
+/// JavaScript's `String.prototype.trim` takes, the test Pi leaves blank
+/// text out by. Anthropic and Bedrock refuse such a block ("text content
+/// blocks must contain non-whitespace text"). A zero-width space (U+200B)
+/// is text.
+pub fn blank_text(text: &str) -> bool {
+    text.chars().all(|c| {
+        matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200a}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202f}'
+                    | '\u{205f}'
+                    | '\u{3000}'
+                    | '\u{feff}'
+        )
+    })
+}
+
 /// A new bot's tools when its client names none: the daemon's own, with
 /// the file editor its model family is trained on, Codex's `apply_patch`
 /// for a Responses model and Claude Code's `edit` for an Anthropic one.
@@ -123,7 +145,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 105;
+pub const PROTOCOL: u64 = 125;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -465,6 +487,19 @@ pub struct Client {
     in_flight: std::sync::OnceLock<Semaphore>,
 }
 
+/// The tiers faster than standard the model at `path`, `PROVIDER/MODEL`,
+/// serves for a bot whose `speeds` setting is `set`, as the daemon decides
+/// it: the most specific pattern there that matches, else `announced`, the
+/// provider's `speeds` as `ready` or a `provider_models` answer last gave
+/// them.
+pub fn speeds_for(set: &[(String, Vec<String>)], announced: &Value, path: &str) -> Vec<String> {
+    if let Some((_, tiers)) = (set.iter()).find(|(pattern, _)| config::matches(pattern, path)) {
+        return tiers.clone();
+    }
+    let model = path.split_once('/').map_or(path, |(_, model)| model);
+    names(&announced[model])
+}
+
 /// A bot's `speeds` setting, as `inspect` gives it, by pattern, most
 /// specific first, for [`Client::speeds`].
 pub fn speeds_set(settings: &Value) -> Vec<(String, Vec<String>)> {
@@ -494,14 +529,35 @@ impl Client {
     /// daemon does to a lagging follower: it drops the session and tells the
     /// UI `follow_lagged`, and the UI attaches again from its cursor.
     pub async fn connect(socket: &Path) -> Result<(Arc<Self>, Events)> {
+        Self::connected(socket, false).await
+    }
+
+    /// Connect as [`Client::connect`] does, but when the queue fills the
+    /// reader stops reading the socket until the caller takes events, as
+    /// TCP holds a sender back, rather than let the session go. The daemon
+    /// is held back in turn: a replay pages only as fast as the caller
+    /// takes it, and live delivery that outruns the caller is the daemon's
+    /// to end, as it ends any follower that falls behind.
+    ///
+    /// Replies come in order behind the events, so a caller must go on
+    /// taking events while it awaits a reply on this connection: one that
+    /// awaits a request where it takes them waits for itself.
+    pub async fn connect_paced(socket: &Path) -> Result<(Arc<Self>, Events)> {
+        Self::connected(socket, true).await
+    }
+
+    async fn connected(socket: &Path, paced: bool) -> Result<(Arc<Self>, Events)> {
         let unavailable = |error: std::io::Error| {
             Error::with(
                 "daemon_unavailable",
                 &format!("{}: {error}", socket.display()),
             )
         };
-        // Only the Linux sandbox broker can require a blocking read.
-        let handed = if cfg!(target_os = "linux") && std::env::var_os(socket::HANDED).is_some() {
+        // Only a sandbox broker (Linux, or macOS for a command run for a
+        // call) can require a blocking read.
+        let handed = if cfg!(any(target_os = "linux", target_os = "macos"))
+            && std::env::var_os(socket::HANDED).is_some()
+        {
             let path = socket.to_owned();
             tokio::task::spawn_blocking(move || socket::handed(&path))
                 .await
@@ -592,11 +648,27 @@ impl Client {
                             let _ = sender.send(line);
                         }
                     }
-                    None => {
-                        let Ok(size) = u32::try_from(line.len()) else {
-                            lagged = true;
+                    // One line larger than the whole budget never fits,
+                    // waited for or not.
+                    None if line.len() > QUEUE_BYTES => {
+                        lagged = true;
+                        break;
+                    }
+                    None if paced => {
+                        let size = line.len() as u32;
+                        let Ok(bytes) = budget.clone().acquire_many_owned(size).await else {
                             break;
                         };
+                        let notification = Notification {
+                            encoded: line,
+                            _bytes: Some(bytes),
+                        };
+                        if events.send(notification).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let size = line.len() as u32;
                         let Ok(bytes) = budget.clone().try_acquire_many_owned(size) else {
                             lagged = true;
                             break;
@@ -714,11 +786,8 @@ impl Client {
     /// A bot's speed reaches only these; on any other model its calls run
     /// at standard.
     pub fn speeds(&self, set: &[(String, Vec<String>)], path: &str) -> Vec<String> {
-        if let Some((_, tiers)) = (set.iter()).find(|(pattern, _)| config::matches(pattern, path)) {
-            return tiers.clone();
-        }
-        let (provider, model) = path.split_once('/').unwrap_or(("", path));
-        names(&self.providers[provider]["speeds"][model])
+        let provider = path.split_once('/').map_or("", |(provider, _)| provider);
+        speeds_for(set, &self.providers[provider]["speeds"], path)
     }
 
     /// The most generations below the bot that starts its line the daemon
@@ -883,6 +952,87 @@ mod tests {
         }
     }
 
+    /// A daemon that greets, and answers a client's `stats` only after
+    /// `count` notifications, numbered, as a replay ahead of a reply.
+    async fn flooding(count: usize) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("agent-flood-{}-{count}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let id = loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                if asked["op"] == "stats" {
+                    break asked["id"].clone();
+                }
+            };
+            for n in 0..count {
+                let event = json!({"event": "tool_started", "n": n, "durable": true});
+                if write
+                    .write_all(format!("{event}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let reply = json!({"id": id, "result": {"sent": count}});
+            let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            // The session stays open, as a daemon's does.
+            let _held = lines;
+            std::future::pending::<()>().await;
+        });
+        path
+    }
+
+    #[tokio::test]
+    async fn a_paced_client_holds_the_daemon_back_rather_than_let_go() {
+        let count = 2 * QUEUE + 7;
+        let path = flooding(count).await;
+        let (client, mut events) = Client::connect_paced(&path).await.unwrap();
+        let asked = tokio::spawn({
+            let client = client.clone();
+            async move { client.request("stats", json!({})).await }
+        });
+        // Nothing is taken until the queue has filled and the reader waits.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!client.is_closed());
+        for n in 0..count {
+            let event = events.recv().await.unwrap();
+            assert_eq!(event["n"], n, "{event}");
+        }
+        // The reply behind them comes once they are taken.
+        assert_eq!(asked.await.unwrap().unwrap()["sent"], count);
+        assert!(!client.is_closed());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_client_lets_go_of_a_session_whose_queue_fills() {
+        let count = 2 * QUEUE + 7;
+        let path = flooding(count).await;
+        let (client, mut events) = Client::connect(&path).await.unwrap();
+        let asked = client.request("stats", json!({})).await;
+        assert_eq!(asked.unwrap_err().code, "daemon_disconnected");
+        for n in 0..QUEUE {
+            assert_eq!(events.recv().await.unwrap()["n"], n);
+        }
+        let lagged = events.recv().await.unwrap();
+        assert_eq!(lagged["event"], "follow_lagged");
+        assert_eq!(lagged["reason"], "client_lagged");
+        assert!(events.recv().await.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn a_notification_is_taken_as_the_value_it_was_sent_as() {
         let (sender, receiver) = mpsc::channel(4);
@@ -906,7 +1056,7 @@ mod tests {
         let mut command = std::process::Command::new("sleep");
         command.arg("5");
         own_session(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = crate::process::spawn(&mut command).unwrap();
         let pid = child.id() as libc::pid_t;
         // SAFETY: getsid only reads the session of a process this test owns.
         let (theirs, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
@@ -1022,6 +1172,11 @@ mod tests {
                 .speeds(&none, "home/us.openai.gpt-6.1-sol")
                 .is_empty()
         );
+        // A newer `provider_models` answer's speeds read the same way.
+        let listed = json!({"us.xai.grok-4.7": ["fast"]});
+        assert_eq!(speeds_for(&none, &listed, "work/us.xai.grok-4.7"), ["fast"]);
+        assert!(speeds_for(&none, &listed, "work/us.openai.gpt-6.1-sol").is_empty());
+        assert_eq!(speeds_for(&set, &listed, "work/other"), ["fast"]);
     }
 
     #[tokio::test]

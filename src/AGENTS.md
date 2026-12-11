@@ -12,7 +12,7 @@ here, check it against these, and discuss any daemon change with George first:
 - No fixed limit that decides how a bot works (rounds, what counts as a
   secret, what to keep); capacity bounds that protect the daemon are fine.
 - Known exceptions, chosen: the line after a prompt (`trailer`), provider-key
-  stripping and redaction, Codex's `[shell_environment_policy]`, and
+  stripping, Codex's `[shell_environment_policy]`, and
   `spawn_agent` composing a fresh bot's instructions (and a profile's) as
   the CLI's `run --agents` and `--profile` do, the tool that replaced
   them; Codex's core composes AGENTS.md for its agents too.
@@ -51,10 +51,16 @@ mechanism, and borrow a client's word only where it means the same thing.
   held as a store row, with no task, slot or timer of its own.
 - **pool** / **pacer**: a provider's shared capacity, and what learns its
   limits from what the provider says.
+- **instance**: one account of a provider name (`NAME@ACCOUNT`), with
+  its own credential and pools. A bot sticks to one and moves to its next
+  while a refusal closes it.
 - **companion**: a command the daemon keeps running for as long as it
   runs, a client's helper; the daemon knows nothing of what it does.
 - **event**: what the daemon reports of a bot as it happens, read with
   `events` or `follow`.
+- **relation**: what one entry of a bot's history says about another
+  (`kind`, `target`, `body`), happening `at` a node, seen by the histories
+  that hold that node. The daemon never reads its kind or body.
 - **namespace**: the group a client puts a bot in, a setting: its agent
   tools list `NAMESPACE.*` and name the bots it makes `NAMESPACE.NAME`.
   The daemon never reads one from a name.

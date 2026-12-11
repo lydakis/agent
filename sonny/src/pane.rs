@@ -80,6 +80,10 @@ pub struct Pane {
     /// A line kept on the last row under a card, however it is scrolled:
     /// `/background`'s keys, or what its last key did.
     pub foot: Option<Line<'static>>,
+    /// The foot's link: its columns (from the foot's first word) and its
+    /// button; and where the foot's row was last drawn, its first column.
+    pub foot_link: Option<(std::ops::Range<u16>, String)>,
+    foot_at: Option<(u16, u16)>,
     /// Its rows are prose, read at the width the conversation is written
     /// at however wide the pane, its title over them as wide: Markdown,
     /// plain text, a tree, the margin and the cards. Code, pictures,
@@ -237,6 +241,8 @@ impl Pane {
             focused: false,
             bigger,
             bigger_at: None,
+            foot_link: None,
+            foot_at: None,
             agent: None,
             main_at: None,
             name_at: None,
@@ -455,6 +461,8 @@ impl Pane {
             focused: false,
             bigger: None,
             bigger_at: None,
+            foot_link: None,
+            foot_at: None,
             agent: None,
             main_at: None,
             name_at: None,
@@ -493,6 +501,8 @@ impl Pane {
             focused: false,
             bigger: None,
             bigger_at: None,
+            foot_link: None,
+            foot_at: None,
             agent: None,
             main_at: None,
             name_at: None,
@@ -574,6 +584,12 @@ impl Pane {
             self.card = Some(lines);
             self.marks = marks;
         }
+    }
+
+    /// The foot's button under `column` on `row`, if any.
+    pub fn foot_button(&self, column: u16, row: u16) -> Option<String> {
+        let ((at, x), (columns, button)) = (self.foot_at?, self.foot_link.as_ref()?);
+        (row == at && column >= x && columns.contains(&(column - x))).then(|| button.clone())
     }
 
     /// The button under `column` on the title row, if any.
@@ -804,8 +820,13 @@ impl Pane {
             let width = (area.width as usize).saturating_sub(1).max(1);
             let foot = crate::transcript::wrap(inset(foot), width, Span::raw(""), Span::raw(" "));
             let high = foot.len() as u16;
+            self.foot_at = None;
             if rows.height > high + 1 {
                 rows.height -= high + 1;
+                // A link on one row, past the inset's space.
+                if high == 1 {
+                    self.foot_at = Some((rows.bottom() + 1, area.x + 1));
+                }
                 for (at, line) in foot.iter().enumerate() {
                     buf.set_line(area.x, rows.bottom() + 1 + at as u16, line, area.width);
                 }
@@ -1667,7 +1688,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sonny-fifo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("pipe.svg");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        let made = agent_client::process::status(std::process::Command::new("mkfifo").arg(&fifo));
         if made.is_ok_and(|s| s.success()) {
             // Opening it would wait for a writer that never comes.
             let mut pane = Pane::preview(&format!("file://{}", fifo.display()), &dir, 60).unwrap();

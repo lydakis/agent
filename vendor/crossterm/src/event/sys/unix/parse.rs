@@ -38,9 +38,9 @@ fn parse_osc(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
     let body = &buffer[2..];
     let number = body.iter().take_while(|b| b.is_ascii_digit()).count();
     match body.get(number) {
-        None => return Ok(None),
+        None if buffer.len() <= OSC_MAX => return Ok(None),
         Some(b';') if number > 0 => {}
-        Some(_) => return Err(could_not_parse_event_error()),
+        _ => return Err(could_not_parse_event_error()),
     }
     if buffer.ends_with(b"\x07") || buffer.ends_with(b"\x1B\\") {
         return Ok(Some(InternalEvent::Event(reply(buffer))));
@@ -102,7 +102,9 @@ pub(crate) fn parse_event(
                         }
                     }
                     b'[' => parse_csi(buffer),
-                    b']' => parse_osc(buffer),
+                    // `ESC ]` and nothing more to read is Alt+], as a
+                    // lone `ESC` is Esc.
+                    b']' if buffer.len() > 2 || input_available => parse_osc(buffer),
                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
                     _ => parse_event(&buffer[1..], input_available).map(|event_option| {
                         event_option.map(|event| {
@@ -930,6 +932,23 @@ mod tests {
         assert!(parse_event(b"\x1B];", true).is_err());
         let endless = format!("\x1B]11;{}", "f".repeat(OSC_MAX));
         assert!(parse_event(endless.as_bytes(), true).is_err());
+        // Nor a number with no end.
+        let digits = format!("\x1B]{}", "1".repeat(OSC_MAX));
+        assert!(parse_event(digits.as_bytes(), true).is_err());
+    }
+
+    #[test]
+    fn test_alt_right_bracket_alone_is_a_key() {
+        // `ESC ]` with nothing more to read is Alt+], not an answer's
+        // start that waits and swallows the next key.
+        assert_eq!(
+            parse_event(b"\x1B]", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char(']'),
+                KeyModifiers::ALT
+            )))),
+        );
+        assert_eq!(parse_event(b"\x1B]", true).unwrap(), None);
     }
 
     #[test]

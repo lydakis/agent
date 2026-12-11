@@ -1,0 +1,683 @@
+//! The audio half on this machine: the default mic and speaker through
+//! cpal (CoreAudio on macOS, ALSA on Linux), echo cancellation, noise
+//! suppression and gain through Sonora (WebRTC's audio processing in pure
+//! Rust), and resampling through Rubato, as Codex's voice host has them.
+//! Echo cancellation runs here, beside the devices' clocks: it is given
+//! what the speaker played, so the voice's own speech never reaches Sonic
+//! as the person's and never cuts the voice off.
+//!
+//! The devices' callbacks only copy samples; one thread of its own does
+//! the processing, so nothing here runs on the session's runtime.
+use crate::audio::{
+    AudioEnd, AudioLink, FromAudio, MIC_FRAME, MIC_RATE, Opening, SPEAK_RATE, ToAudio,
+};
+use crate::lock;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Resampler};
+use sonora::config::{EchoCanceller, GainController2, NoiseSuppression};
+use sonora::{AudioProcessing, Config, StreamConfig};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Sonora works in 10 ms frames.
+const APM_FRAME: usize = MIC_RATE as usize / 100;
+
+/// Opens the mic and speaker `opening` names, else the system's own, and
+/// starts the audio half, holding the machine's mic lock, which its `name`
+/// (the agent the window shows) is left with for a helper it takes the mic
+/// from. Fails with a code the window knows.
+pub fn open(opening: &Opening) -> Result<AudioLink, (&'static str, String)> {
+    let (link, end) = AudioLink::pair(256);
+    let moved = lock::moved().map_err(|e| ("device_lost", e.to_string()))?;
+    let path = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".agent/sonny/voice.lock"))
+        .ok_or(("device_lost", "HOME is not set".to_owned()))?;
+    let held = lock::take(&path, opening.name.as_deref()).map_err(|why| ("device_lost", why))?;
+    let opening = opening.clone();
+    let to_session = end.to.clone();
+    tokio::spawn(async move {
+        moved.await;
+        let _ = to_session.send(FromAudio::Moved(lock::taker(&path))).await;
+    });
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("sonny-voice-audio".into())
+        .spawn(move || {
+            let _held = held;
+            run(end, ready_tx, &opening)
+        })
+        .map_err(|e| ("device_lost", e.to_string()))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(link),
+        Ok(Err(failed)) => Err(failed),
+        Err(_) => Err(("device_lost", "the audio thread ended".to_owned())),
+    }
+}
+
+type Failed = (&'static str, String);
+
+fn failed(code: &'static str) -> impl Fn(cpal::Error) -> Failed {
+    move |e| {
+        let code = match e.kind() {
+            cpal::ErrorKind::PermissionDenied => "mic_denied",
+            _ => code,
+        };
+        (code, e.to_string())
+    }
+}
+
+/// What the device callbacks share with the processing thread.
+struct Shared {
+    /// Captured mic samples, mono, at the mic's rate.
+    captured: VecDeque<f32>,
+    /// Speech to play, mono, at the speaker's rate.
+    playing: VecDeque<f32>,
+    /// What the speaker played, mono, at its rate: the echo to cancel.
+    played: VecDeque<f32>,
+    /// When the speaker last took samples, or the streams opened.
+    pulled: Instant,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            captured: VecDeque::new(),
+            playing: VecDeque::new(),
+            played: VecDeque::new(),
+            pulled: Instant::now(),
+        }
+    }
+}
+
+/// The most the mic's and the echo's queues hold before the oldest is
+/// dropped: two seconds at 48 kHz, so a stalled thread never grows memory.
+/// Speech to play has no such cap: Sonic sends it faster than it plays.
+const QUEUE_MOST: usize = 96_000;
+
+/// How long the speaker may go without taking a sample before speech sent
+/// to it is dropped instead of queued: Codex's voice host waits as long
+/// for its speaker to make room before dropping a chunk. Speech only ahead
+/// of a speaker that plays is all kept, however far ahead. The speaker's
+/// callback stamps each time it takes samples, so a slow pass here is never
+/// taken for a stuck speaker.
+const SPEAKER_STUCK: Duration = Duration::from_millis(100);
+
+/// Whether macOS has yet to ask the person whether this program may use
+/// the mic: opening it then waits, however long, on their answer to the
+/// prompt it puts up.
+#[cfg(target_os = "macos")]
+fn unasked() -> bool {
+    use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+    // SAFETY: a constant AVFoundation exports, read once it is loaded.
+    let Some(audio) = (unsafe { AVMediaTypeAudio }) else {
+        return false;
+    };
+    // SAFETY: AVMediaTypeAudio is a media type this call takes.
+    let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(audio) };
+    status == AVAuthorizationStatus::NotDetermined
+}
+
+/// Elsewhere nothing asks the person.
+#[cfg(not(target_os = "macos"))]
+fn unasked() -> bool {
+    false
+}
+
+/// The mic (`input`) or speaker named, else the system's own. A name not
+/// there fails, saying the names that are.
+fn device(host: &cpal::Host, input: bool, named: Option<&str>) -> Result<cpal::Device, Failed> {
+    let (what, none) = match input {
+        true => ("microphone", "no_mic"),
+        false => ("speaker", "no_speaker"),
+    };
+    let Some(named) = named else {
+        let device = match input {
+            true => host.default_input_device(),
+            false => host.default_output_device(),
+        };
+        return device.ok_or((none, format!("this machine has no {what}")));
+    };
+    let found: Vec<cpal::Device> = match input {
+        true => host.input_devices().map(Iterator::collect),
+        false => host.output_devices().map(Iterator::collect),
+    }
+    .map_err(failed(none))?;
+    let names: Vec<String> = (found.iter())
+        .map(|device| {
+            (device.description()).map_or_else(|_| String::new(), |d| d.name().to_owned())
+        })
+        .collect();
+    match names.iter().position(|name| name == named) {
+        Some(at) => Ok(found.into_iter().nth(at).expect("a device of those found")),
+        None => Err(("no_device", missing(what, named, &names))),
+    }
+}
+
+/// Why a `what` named `named` can't be opened, with the names of those
+/// found, as the window says it after `voice stopped:`.
+fn missing(what: &str, named: &str, found: &[String]) -> String {
+    let found: Vec<String> = (found.iter())
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    match found.is_empty() {
+        true => format!("no {what} named \"{named}\" here, and no other either"),
+        false => format!(
+            "no {what} named \"{named}\" here; found {}",
+            found.join(", ")
+        ),
+    }
+}
+
+fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, opening: &Opening) {
+    // While the person is asked, the session runs on and the window says
+    // the voice waits for them; what opening comes to follows as a frame.
+    let asking = unasked();
+    if asking {
+        let _ = end.to.try_send(FromAudio::Asking);
+        let _ = ready.send(Ok(()));
+    }
+    let host = cpal::default_host();
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let lost = end.to.clone();
+    let on_error = move |e: cpal::Error| {
+        let code = match e.kind() {
+            cpal::ErrorKind::PermissionDenied => "mic_denied",
+            _ => "device_lost",
+        };
+        let _ = lost.try_send(FromAudio::DeviceError(code, e.to_string()));
+    };
+    let streams = (|| -> Result<_, Failed> {
+        let mic = device(&host, true, opening.microphone.as_deref())?;
+        let speaker = device(&host, false, opening.speaker.as_deref())?;
+        let mic_config = mic.default_input_config().map_err(failed("no_mic"))?;
+        let speaker_config = speaker
+            .default_output_config()
+            .map_err(failed("no_speaker"))?;
+        let input = input_stream(&mic, &mic_config, Arc::clone(&shared), on_error.clone())?;
+        let output = output_stream(&speaker, &speaker_config, Arc::clone(&shared), on_error)?;
+        input.play().map_err(failed("no_mic"))?;
+        output.play().map_err(failed("no_speaker"))?;
+        Ok((
+            input,
+            output,
+            mic_config.sample_rate(),
+            speaker_config.sample_rate(),
+        ))
+    })();
+    let (_input, _output, mic_rate, speaker_rate) = match streams {
+        Ok(streams) => streams,
+        Err((code, detail)) if asking => {
+            let _ = end.to.try_send(FromAudio::Answered);
+            let _ = end.to.try_send(FromAudio::DeviceError(code, detail));
+            return;
+        }
+        Err(failed) => {
+            let _ = ready.send(Err(failed));
+            return;
+        }
+    };
+    if asking {
+        let _ = end.to.try_send(FromAudio::Answered);
+    } else {
+        let _ = ready.send(Ok(()));
+    }
+    // Opening can wait on the person's answer to the mic prompt.
+    shared.lock().unwrap_or_else(|e| e.into_inner()).pulled = Instant::now();
+    let mut processor = Processor::new(mic_rate, speaker_rate);
+    let mut captured = Vec::new();
+    let mut played = Vec::new();
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
+        loop {
+            match end.from.try_recv() {
+                Ok(ToAudio::Speak(samples)) => {
+                    let out = processor.speak(&samples);
+                    let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let since_pulled = shared.pulled.elapsed();
+                    queue_speech(&mut shared.playing, out, since_pulled);
+                }
+                Ok(ToAudio::Flush) => {
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .playing
+                        .clear();
+                    processor.flush();
+                }
+                Ok(ToAudio::Mute(on)) => processor.muted = on,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return,
+            }
+        }
+        {
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            captured.extend(shared.captured.drain(..));
+            played.extend(shared.played.drain(..));
+        }
+        processor.played(&played);
+        played.clear();
+        for frame in processor.captured(&captured) {
+            // A session that falls behind loses mic frames, never blocks
+            // the devices.
+            let _ = end.to.try_send(FromAudio::Mic(frame));
+        }
+        captured.clear();
+    }
+}
+
+/// Queues speech behind what is still to play, all of it, unless the
+/// speaker has taken nothing for longer than SPEAKER_STUCK.
+fn queue_speech(playing: &mut VecDeque<f32>, speech: Vec<f32>, since_pulled: Duration) {
+    if since_pulled <= SPEAKER_STUCK {
+        playing.extend(speech);
+    }
+}
+
+fn trim(queue: &mut VecDeque<f32>) {
+    let over = queue.len().saturating_sub(QUEUE_MOST);
+    queue.drain(..over);
+}
+
+fn input_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    shared: Arc<Mutex<Shared>>,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream, Failed> {
+    let channels = config.channels() as usize;
+    let push = move |mono: &mut dyn Iterator<Item = f32>| {
+        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.captured.extend(mono);
+        trim(&mut shared.captured);
+    };
+    macro_rules! build {
+        ($t:ty, $to_f32:expr) => {{
+            let push = push;
+            device.build_input_stream::<$t, _, _>(
+                config.config(),
+                move |data: &[$t], _| {
+                    let mut mono = data.chunks(channels).map(|frame| {
+                        frame.iter().map(|s| $to_f32(*s)).sum::<f32>() / channels as f32
+                    });
+                    push(&mut mono)
+                },
+                on_error,
+                None,
+            )
+        }};
+    }
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => build!(f32, |s: f32| s),
+        cpal::SampleFormat::I16 => build!(i16, |s: i16| s as f32 / 32768.0),
+        cpal::SampleFormat::I32 => build!(i32, |s: i32| s as f32 / 2_147_483_648.0),
+        cpal::SampleFormat::U16 => build!(u16, |s: u16| (s as f32 - 32768.0) / 32768.0),
+        other => {
+            return Err((
+                "no_mic",
+                format!("the mic's sample format {other} is not one we read"),
+            ));
+        }
+    };
+    stream.map_err(failed("no_mic"))
+}
+
+fn output_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    shared: Arc<Mutex<Shared>>,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream, Failed> {
+    let channels = config.channels() as usize;
+    macro_rules! build {
+        ($t:ty, $from_f32:expr) => {{
+            let shared = Arc::clone(&shared);
+            device.build_output_stream::<$t, _, _>(
+                config.config(),
+                move |data: &mut [$t], _| {
+                    let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    shared.pulled = Instant::now();
+                    for frame in data.chunks_mut(channels) {
+                        let sample = shared.playing.pop_front().unwrap_or(0.0);
+                        shared.played.push_back(sample);
+                        for out in frame {
+                            *out = $from_f32(sample);
+                        }
+                    }
+                    trim(&mut shared.played);
+                },
+                on_error,
+                None,
+            )
+        }};
+    }
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => build!(f32, |s: f32| s),
+        cpal::SampleFormat::I16 => build!(i16, |s: f32| (s.clamp(-1.0, 1.0) * 32767.0) as i16),
+        cpal::SampleFormat::I32 => build!(i32, |s: f32| (s.clamp(-1.0, 1.0) as f64
+            * 2_147_483_647.0) as i32),
+        cpal::SampleFormat::U16 => build!(u16, |s: f32| (s.clamp(-1.0, 1.0) * 32767.0 + 32768.0)
+            as u16),
+        other => {
+            return Err((
+                "no_speaker",
+                format!("the speaker's sample format {other} is not one we write"),
+            ));
+        }
+    };
+    stream.map_err(failed("no_speaker"))
+}
+
+/// Resamples a stream that comes in pieces, mono.
+pub struct Rate {
+    resampler: Option<Fft<f32>>,
+    held: Vec<f32>,
+    out: Vec<f32>,
+}
+
+impl Rate {
+    pub fn new(from: u32, to: u32) -> Rate {
+        let resampler = (from != to).then(|| {
+            Fft::<f32>::new(
+                from as usize,
+                to as usize,
+                from as usize / 100,
+                1,
+                FixedSync::Input,
+            )
+        });
+        let resampler = resampler.and_then(Result::ok);
+        let out = vec![0.0; resampler.as_ref().map_or(0, |r| r.output_frames_max())];
+        Rate {
+            resampler,
+            held: Vec::new(),
+            out,
+        }
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        let Some(resampler) = &mut self.resampler else {
+            return samples.to_vec();
+        };
+        self.held.extend_from_slice(samples);
+        let mut out = Vec::new();
+        loop {
+            let need = resampler.input_frames_next();
+            if self.held.len() < need {
+                return out;
+            }
+            let Ok(input) = InterleavedSlice::new(&self.held[..need], 1, need) else {
+                return out;
+            };
+            let capacity = self.out.len();
+            let Ok(mut output) = InterleavedSlice::new_mut(&mut self.out, 1, capacity) else {
+                return out;
+            };
+            match resampler.process_into_buffer(&input, &mut output, None) {
+                Ok((_, written)) => out.extend_from_slice(&self.out[..written]),
+                Err(_) => return out,
+            }
+            self.held.drain(..need);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.held.clear();
+        if let Some(resampler) = &mut self.resampler {
+            resampler.reset();
+        }
+    }
+}
+
+/// The audio processing between the devices and the session.
+pub struct Processor {
+    apm: AudioProcessing,
+    mic_in: Rate,
+    echo_in: Rate,
+    speak_out: Rate,
+    /// 16 kHz mic and echo waiting for a whole 10 ms frame.
+    mic: Vec<f32>,
+    echo: VecDeque<f32>,
+    /// Processed mic waiting for a whole 32 ms frame.
+    frame: Vec<i16>,
+    pub muted: bool,
+}
+
+impl Processor {
+    pub fn new(mic_rate: u32, speaker_rate: u32) -> Processor {
+        let config = Config {
+            echo_canceller: Some(EchoCanceller::default()),
+            noise_suppression: Some(NoiseSuppression::default()),
+            gain_controller2: Some(GainController2::default()),
+            ..Default::default()
+        };
+        let apm = AudioProcessing::builder()
+            .config(config)
+            .capture_config(StreamConfig::new(MIC_RATE, 1))
+            .render_config(StreamConfig::new(MIC_RATE, 1))
+            .build();
+        Processor {
+            apm,
+            mic_in: Rate::new(mic_rate, MIC_RATE),
+            echo_in: Rate::new(speaker_rate, MIC_RATE),
+            speak_out: Rate::new(SPEAK_RATE, speaker_rate),
+            mic: Vec::new(),
+            echo: VecDeque::new(),
+            frame: Vec::with_capacity(MIC_FRAME),
+            muted: false,
+        }
+    }
+
+    /// Speech from Sonic, at the speaker's rate.
+    pub fn speak(&mut self, samples: &[i16]) -> Vec<f32> {
+        let samples: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        self.speak_out.push(&samples)
+    }
+
+    pub fn flush(&mut self) {
+        self.speak_out.reset();
+    }
+
+    /// What the speaker played, at its rate.
+    pub fn played(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let echo = self.echo_in.push(samples);
+        self.echo.extend(echo);
+    }
+
+    /// What the mic heard, at its rate: whole echo-cancelled mic frames.
+    pub fn captured(&mut self, samples: &[f32]) -> Vec<Vec<i16>> {
+        let mut frames = Vec::new();
+        if samples.is_empty() {
+            return frames;
+        }
+        let resampled = self.mic_in.push(samples);
+        self.mic.extend(resampled);
+        let mut out = [0.0f32; APM_FRAME];
+        let mut render = [0.0f32; APM_FRAME];
+        let mut render_out = [0.0f32; APM_FRAME];
+        while self.mic.len() >= APM_FRAME {
+            // The echo the speaker played meanwhile goes first, so the
+            // canceller knows it before it hears it.
+            while self.echo.len() >= APM_FRAME {
+                for sample in render.iter_mut() {
+                    *sample = self.echo.pop_front().unwrap_or(0.0);
+                }
+                let _ = self
+                    .apm
+                    .process_render_f32(&[&render], &mut [&mut render_out]);
+            }
+            let input: Vec<f32> = self.mic.drain(..APM_FRAME).collect();
+            if self
+                .apm
+                .process_capture_f32(&[&input], &mut [&mut out])
+                .is_err()
+            {
+                out.copy_from_slice(&input);
+            }
+            for sample in out {
+                let sample = match self.muted {
+                    // Muted: the room never leaves this machine.
+                    true => 0,
+                    false => (sample.clamp(-1.0, 1.0) * 32767.0) as i16,
+                };
+                self.frame.push(sample);
+                if self.frame.len() == MIC_FRAME {
+                    frames.push(std::mem::replace(
+                        &mut self.frame,
+                        Vec::with_capacity(MIC_FRAME),
+                    ));
+                }
+            }
+        }
+        frames
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_named_that_isn_t_there_says_the_names_that_are() {
+        let found = [
+            "MacBook Pro Microphone".to_owned(),
+            String::new(),
+            "AirPods".to_owned(),
+        ];
+        assert_eq!(
+            missing("microphone", "USB Mic", &found),
+            "no microphone named \"USB Mic\" here; found \"MacBook Pro Microphone\", \"AirPods\""
+        );
+        assert_eq!(
+            missing("speaker", "Desk", &[]),
+            "no speaker named \"Desk\" here, and no other either"
+        );
+    }
+
+    fn tone(rate: u32, hz: f32, secs: f32, gain: f32) -> Vec<f32> {
+        (0..(rate as f32 * secs) as usize)
+            .map(|n| gain * (2.0 * std::f32::consts::PI * hz * n as f32 / rate as f32).sin())
+            .collect()
+    }
+
+    fn energy(frames: &[Vec<i16>]) -> f64 {
+        let samples: Vec<f64> = frames.iter().flatten().map(|s| *s as f64).collect();
+        samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64
+    }
+
+    #[test]
+    fn speech_sent_faster_than_it_plays_is_all_kept_unless_the_speaker_is_stuck() {
+        // Sonic sends a reply faster than it plays: ten seconds at once,
+        // then more, all queued from the first sample.
+        let mut playing = VecDeque::new();
+        let reply = tone(48_000, 440.0, 10.0, 0.5);
+        queue_speech(&mut playing, reply.clone(), Duration::from_millis(10));
+        queue_speech(&mut playing, vec![0.25; 4_800], Duration::ZERO);
+        assert_eq!(playing.len(), 480_000 + 4_800);
+        assert_eq!(playing.front(), reply.first());
+        // A speaker that has taken nothing past SPEAKER_STUCK gets no more.
+        queue_speech(
+            &mut playing,
+            vec![0.25; 4_800],
+            SPEAKER_STUCK + Duration::from_millis(1),
+        );
+        assert_eq!(playing.len(), 480_000 + 4_800);
+    }
+
+    #[test]
+    fn resampling_keeps_the_length_of_a_stream_whatever_its_pieces() {
+        let mut rate = Rate::new(48_000, 16_000);
+        let input = tone(48_000, 440.0, 1.0, 0.5);
+        let mut out = Vec::new();
+        for piece in input.chunks(333) {
+            out.extend(rate.push(piece));
+        }
+        // All but the last partial chunk: within 10 ms of a third.
+        assert!((16_000 - out.len() as i64).abs() <= 160, "{}", out.len());
+        let mut same = Rate::new(16_000, 16_000);
+        assert_eq!(same.push(&[0.25, 0.5]), vec![0.25, 0.5]);
+    }
+
+    #[test]
+    fn mic_frames_are_32_ms_at_16_khz() {
+        let mut processor = Processor::new(48_000, 48_000);
+        let frames = processor.captured(&tone(48_000, 300.0, 1.0, 0.3));
+        assert!(frames.len() >= 29, "{}", frames.len());
+        assert!(frames.iter().all(|frame| frame.len() == MIC_FRAME));
+    }
+
+    #[test]
+    fn muted_the_mic_sends_only_silence() {
+        let mut processor = Processor::new(16_000, 16_000);
+        processor.muted = true;
+        let frames = processor.captured(&tone(16_000, 300.0, 0.5, 0.5));
+        assert!(!frames.is_empty());
+        assert!(frames.iter().flatten().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn the_voice_s_own_speech_heard_back_by_the_mic_is_cancelled() {
+        // Speech plays at 48 kHz and reaches the mic a little quieter. With
+        // what was played given as the echo, the mic sends far less of it
+        // than without.
+        let speech = tone(48_000, 500.0, 4.0, 0.4);
+        let echo: Vec<f32> = speech.iter().map(|s| s * 0.6).collect();
+        let run = |cancel: bool| {
+            let mut processor = Processor::new(48_000, 48_000);
+            let mut frames = Vec::new();
+            for (played, heard) in speech.chunks(480).zip(echo.chunks(480)) {
+                if cancel {
+                    processor.played(played);
+                }
+                frames.extend(processor.captured(heard));
+            }
+            // The canceller converges over the first seconds: the last one.
+            energy(&frames[frames.len() - 31..])
+        };
+        let (with, without) = (run(true), run(false));
+        assert!(
+            with * 10.0 < without,
+            "echo energy {with} with the reference, {without} without"
+        );
+    }
+
+    #[test]
+    fn speech_is_resampled_to_the_speaker_s_rate() {
+        let mut processor = Processor::new(48_000, 48_000);
+        let speech = vec![1000i16; 24_000];
+        let out = processor.speak(&speech);
+        assert!((48_000 - out.len() as i64).abs() <= 480, "{}", out.len());
+    }
+
+    /// What a minute of talk costs the audio thread: echo cancellation,
+    /// noise suppression, gain and resampling at 48 kHz both ways, as one
+    /// core's share of real time. `cargo test --release -p sonny-voice --
+    /// --ignored --nocapture audio_cost`
+    #[test]
+    #[ignore]
+    fn audio_cost() {
+        let speech = tone(48_000, 500.0, 60.0, 0.4);
+        let echo: Vec<f32> = speech.iter().map(|s| s * 0.6).collect();
+        let said = vec![1000i16; 24_000 * 60];
+        let mut processor = Processor::new(48_000, 48_000);
+        let started = std::time::Instant::now();
+        for (n, (played, heard)) in speech.chunks(480).zip(echo.chunks(480)).enumerate() {
+            if n % 4 == 0 {
+                let at = n / 4 * 960;
+                processor.speak(&said[at..(at + 960).min(said.len())]);
+            }
+            processor.played(played);
+            processor.captured(heard);
+        }
+        let spent = started.elapsed().as_secs_f64();
+        println!(
+            "audio: {spent:.3} s of one core for 60 s of talk ({:.2}%)",
+            spent / 60.0 * 100.0
+        );
+    }
+}

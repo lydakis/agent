@@ -21,8 +21,8 @@ use agent_runtime::{
     store::{
         AfterTurn, Answer, ArtifactLines, Bot, CallAnswer, Charge, ContextPrefix, ContextUsage,
         Database, DetachedRow, ElisionPlan, Gated, Halt, Halted, Joined, Lifted, LiftedRun, Limit,
-        ProcessKind, Retained, Settings, Slot, Spend, Store, Strip, TURN_VIEW_ACCOUNTING, Waiting,
-        Window, listed_command, unserved,
+        LostRow, ProcessKind, Retained, Settings, Slot, Spend, Store, Strip, TURN_VIEW_ACCOUNTING,
+        Waiting, Window, listed_command, unserved,
     },
     tools::{
         Agents, Cord, Files, HISTORY_PAGE_BYTES, Outcome, POLL_YIELD_MS, Place, Prepared,
@@ -279,6 +279,12 @@ pub struct Turn {
     pub ruled: std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>,
     /// The turn's model's context window, as the turn starts.
     pub window: std::sync::OnceLock<u64>,
+    /// The bot's last call's bytes and the input tokens the provider
+    /// counted for them, and the bytes of the instructions and of the
+    /// tools sent beside the view, as the turn last read them: what puts
+    /// the model's window in view bytes ([`Turn::input_limit`]). `None`
+    /// before a first call.
+    pub estimate: std::sync::Mutex<Option<(u64, u64, usize, usize)>>,
     /// The bot's own effort and the levels its model's family takes, when
     /// the turn's model takes a change of effort inside the conversation:
     /// what its windows keep room for ([`Turn::marks_room`]).
@@ -519,6 +525,8 @@ struct Accounting {
     call_spent_ms: u64,
     /// The fallback the unfinished call went to.
     call_fallback: Option<agent_runtime::store::ParkedFallback>,
+    /// The unfinished call fell back to standard speed.
+    call_standard: bool,
     /// A call the provider refused as past the model's window, and whether
     /// a summary installed since made room: the next boundary summarizes,
     /// and the call goes once more only if it made room. Kept in the park
@@ -527,6 +535,19 @@ struct Accounting {
     /// The unfinished call went once more after such a refusal, kept in
     /// the park record: a second refusal ends the turn.
     refilled: bool,
+    /// The turn's call ended on a 400 it had nothing left to resend
+    /// without: no replayed thinking, or none left to withhold. No error
+    /// type says a view is past the model's window for every provider
+    /// (Anthropic's and Bedrock's say it in words alone), so the turn
+    /// takes the view as one the model cannot take, as a refusal of a
+    /// full window: summarized and sent once more.
+    unaccepted: bool,
+    /// The estimate such a 400 took from the refused view, as the whole
+    /// window, and what the bot knew before: put back if the view sent once
+    /// more is refused too, as then its size was not the cause. A call
+    /// accepted after it records what it measured, as any. Kept in the
+    /// park record until then.
+    unproven: Option<agent_runtime::store::Unproven>,
     /// Set when a call parked the turn on a closed pool.
     parked_until: u64,
     /// Persist the call's phase with its existing park transaction.
@@ -569,8 +590,13 @@ impl Accounting {
     /// waiting on its summary, and whether the call already went once more.
     fn resume_refusal(&mut self, waiting: &agent_runtime::store::Waiting) {
         self.refilled = waiting.refilled;
+        self.unproven = waiting.unproven;
+        let code = match waiting.unproven {
+            Some(_) => "provider_http_400",
+            None => agent_runtime::provider::CONTEXT_FULL,
+        };
         self.full = waiting.refused.clone().map(|detail| {
-            let mut error = Error::new(agent_runtime::provider::CONTEXT_FULL);
+            let mut error = Error::new(code);
             error.detail = Some(detail).filter(|detail| !detail.is_empty());
             (error, false)
         });
@@ -621,6 +647,16 @@ impl Accounting {
         self.report = Report::default();
         self.retrying = retrying;
     }
+}
+
+/// What the round that just ran does to its turn, by its results' end mark.
+enum RoundEnd {
+    /// It goes on: some result did not carry the mark.
+    On,
+    /// It ends here.
+    Ends,
+    /// It ends unless the steer that joined meanwhile goes in.
+    UnlessSteered,
 }
 
 enum Round {
@@ -811,13 +847,14 @@ impl Turn {
         let flushed = if let Ok(Round::Paced(at)) = &result {
             let (at, attempts, spent) = (*at, accounting.call_attempts, accounting.call_spent_ms);
             let fallback = accounting.call_fallback.take();
+            let standard = std::mem::take(&mut accounting.call_standard);
             let compaction = accounting.compaction;
             let copied = accounting.copied.take().filter(|_| compaction);
             let route = accounting.route.get().cloned();
             let blocked = accounting.blocked.take();
             let retrying = accounting.backing_off.take();
             let held_since = accounting.held_since;
-            let refilled = accounting.refilled;
+            let (refilled, unproven) = (accounting.refilled, accounting.unproven);
             // A refusal whose summary has not yet made room.
             let refused = accounting
                 .full
@@ -842,7 +879,8 @@ impl Turn {
                         blocked,
                         retrying,
                         held_since,
-                        (refilled, refused),
+                        (refilled, refused, unproven),
+                        standard,
                     )
                     .map(|_| ())
                 })
@@ -856,6 +894,7 @@ impl Turn {
                     .full
                     .as_ref()
                     .map(|(error, _)| error.detail.clone().unwrap_or_default()),
+                accounting.unproven,
             );
             let parked = self
                 .store
@@ -1075,12 +1114,121 @@ impl Turn {
     fn set_ruled(&self, ruled: Option<Arc<agent_runtime::rules::Rules>>) {
         *self.ruled.lock().unwrap_or_else(|e| e.into_inner()) = ruled;
     }
-    /// The configured envelope bounds input. Completion headroom is a soft
-    /// compaction trigger, not a tax on every request's usable history.
+    /// The input limit: the configured envelope, or less once the model's
+    /// usable window comes first: `usable_window_percent` of it (95 unless
+    /// set, Codex's `effective_context_window_percent`), the rest headroom,
+    /// put in view bytes from the bot's last call ([`Turn::estimate`]):
+    /// the bytes it sent against the tokens the provider counted, less the
+    /// instructions and tools sent beside the view. Before a first call
+    /// there is no estimate and bytes alone apply. Completion headroom is a
+    /// soft compaction trigger, not a tax on every request's usable
+    /// history.
     fn input_limit(&self) -> ContextUsage {
+        self.limit_beside(self.window.get().copied(), |instructions, tools| {
+            instructions + tools
+        })
+    }
+
+    /// The input limit of a summary's request of its own to `summarizer`
+    /// (provider/model), which sends the summarizer's `instructions` and,
+    /// in `family`, its own tools rather than the bot's: its spans fit what
+    /// that request leaves of the summarizer's window. A copy of the bot's
+    /// call sends the bot's, as the view does.
+    fn summary_limit(
+        &self,
+        family: agent_runtime::codec::Family,
+        instructions: &str,
+        summarizer: &str,
+    ) -> Result<ContextUsage> {
+        let own = match family {
+            agent_runtime::codec::Family::Anthropic => None,
+            agent_runtime::codec::Family::Responses => Some(self.no_tools(family)?),
+        };
+        // A summarizer not bound is refused when the summary is asked for.
+        let (name, model) = split_model(summarizer)?;
+        let window = match self.providers.get(name) {
+            Some(provider) => Some(agent_runtime::provider::context_window(
+                provider,
+                &self.settings().context_windows,
+                model,
+            )),
+            None => self.window.get().copied(),
+        };
+        Ok(self.limit_beside(window, |_, tools| instructions.len() + own.unwrap_or(tools)))
+    }
+
+    /// The configured envelope, or less once `window`'s usable share comes
+    /// first, beside what `overhead` makes of the estimate's instructions
+    /// and tools.
+    fn limit_beside(
+        &self,
+        window: Option<u64>,
+        overhead: impl FnOnce(usize, usize) -> usize,
+    ) -> ContextUsage {
+        let bytes = self.settings().context_bytes();
         ContextUsage {
+            bytes: self
+                .window_bytes(window, overhead)
+                .map_or(bytes, |window| window.min(bytes)),
+            items: self.settings().context_items(),
+        }
+    }
+
+    /// The bytes that, beside what `overhead` makes of the instructions
+    /// and tools, send `window`'s usable share, by the turn's estimate of
+    /// bytes a token. `None` without both.
+    fn window_bytes(
+        &self,
+        window: Option<u64>,
+        overhead: impl FnOnce(usize, usize) -> usize,
+    ) -> Option<usize> {
+        let window = u128::from(window?);
+        let estimate = *self.estimate.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, counted, instructions, tools) = estimate?;
+        let percent = u128::from(self.settings().usable_window_percent());
+        let usable = window * percent / 100 * u128::from(bytes) / u128::from(counted);
+        Some(
+            (usable.min(usize::MAX as u128) as usize).saturating_sub(overhead(instructions, tools)),
+        )
+    }
+
+    /// Take the bot's estimate as it is now, with the `tools` its next
+    /// call sends beside the view and its instructions.
+    fn estimate_from(&self, record: &agent_runtime::store::Bot, tools: usize) {
+        let estimate = record
+            .sent
+            .filter(|(_, counted)| *counted > 0)
+            .map(|(bytes, counted)| (bytes, counted, record.instructions.len(), tools));
+        *self.estimate.lock().unwrap_or_else(|e| e.into_inner()) = estimate;
+    }
+
+    /// A view that cannot be sent after every step to make it room: when
+    /// it would fit the configured envelope, so the model's usable window
+    /// is what it is past, it ends the turn as a provider's refusal of a
+    /// full window does (`provider_context_full`), with no call made;
+    /// otherwise as it failed, on the configured limit it is past.
+    async fn unsent(&self, error: Error) -> Result<Error> {
+        let configured = ContextUsage {
             bytes: self.settings().context_bytes(),
             items: self.settings().context_items(),
+        };
+        if self.input_limit().bytes >= configured.bytes {
+            return Ok(error);
+        }
+        let fits = match self
+            .context(configured.bytes, configured.items, configured.bytes * 2 / 3)
+            .await
+        {
+            Ok(context) => self.fit_context(context, configured).await,
+            Err(error) => Err(error),
+        };
+        match fits {
+            Ok(_) => Ok(Error::with(
+                agent_runtime::provider::CONTEXT_FULL,
+                "the view is past the model's usable window and no summary made it room",
+            )),
+            Err(past) if past.code == "context_limit" => Ok(error),
+            Err(other) => Err(other),
         }
     }
 
@@ -2475,7 +2623,16 @@ impl Turn {
         (again, asked): (bool, bool),
         sent: Option<Sent<'_>>,
     ) -> Result<Option<Planned<'_>>> {
-        let limit = self.input_limit();
+        // Sized for a request of its own, which a copy is chosen over only
+        // where it fits the bot's limit too.
+        let limit = self.summary_limit(
+            record.family()?,
+            record
+                .compaction_instructions
+                .as_deref()
+                .unwrap_or_default(),
+            &summarizer(record),
+        )?;
         let (max_bytes, max_items) = (limit.bytes as i64, limit.items as i64);
         // Nodes are immutable and only this turn moves the bot's head, so
         // the reader's snapshot plans what the worker would. A catch-up walk
@@ -2723,7 +2880,12 @@ impl Turn {
             } else if summary.len() > limit {
                 Error::with(
                     "compaction_summary_limit",
-                    format!("{} bytes, asked for {}", summary.len(), plan.summary_bytes),
+                    format!(
+                        "{} bytes, asked for {} characters ({} bytes)",
+                        summary.len(),
+                        agent_runtime::store::CompactionPlan::characters(plan.summary_bytes),
+                        plan.summary_bytes
+                    ),
                 )
             } else if summary.trim().is_empty() {
                 Error::new("empty_summary")
@@ -2915,11 +3077,16 @@ impl Turn {
         accounting: &mut Accounting,
     ) -> Result<(Choice, Option<(&'a Window, usize, Strip, Bytes)>)> {
         let family = summarizer.family();
-        let span = view.window.as_ref().and_then(|window| {
-            let at = window.ids.binary_search(plan.ids.first()?).ok()?;
-            let span = at..at + plan.ids.len();
-            (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
-        });
+        // A copy could not say that a part goes unread.
+        let span = view
+            .window
+            .as_ref()
+            .filter(|_| !plan.unread)
+            .and_then(|window| {
+                let at = window.ids.binary_search(plan.ids.first()?).ok()?;
+                let span = at..at + plan.ids.len();
+                (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
+            });
         let Some((window, span)) = span else {
             return Ok((Choice::default(), None));
         };
@@ -3042,31 +3209,41 @@ impl Turn {
         again: bool,
     ) -> Result<Option<agent_runtime::store::CompactionPlan>> {
         use agent_runtime::store::Planning;
-        let bot = self.bot.clone();
-        let planning = self
-            .store
-            .read("compaction_plan", move |db| {
-                db.compaction_plan(&bot, keep, keep_items, max_bytes, max_items, again)
-            })
-            .await?;
-        let mut walk = match planning {
-            None => return Ok(None),
-            Some(Planning::Plan(plan)) => return Ok(Some(plan)),
-            Some(Planning::CatchUp(walk)) => walk,
-        };
-        while !walk.done() {
-            walk = self
+        // A step that fits no other way is planned again with every tool
+        // result as its stub.
+        let mut stubbed = false;
+        loop {
+            let bot = self.bot.clone();
+            let planning = self
                 .store
-                .read("catch_up_piece", move |db| {
-                    db.catch_up_piece(&mut walk, CATCH_UP_PIECE_NODES)?;
-                    Ok(walk)
+                .read("compaction_plan", move |db| {
+                    db.compaction_plan(&bot, keep, keep_items, max_bytes, max_items, again, stubbed)
                 })
                 .await?;
+            let mut walk = match planning {
+                None => return Ok(None),
+                Some(Planning::Plan(plan)) => return Ok(Some(plan)),
+                Some(Planning::CatchUp(walk)) => walk,
+            };
+            while !walk.done() {
+                walk = self
+                    .store
+                    .read("catch_up_piece", move |db| {
+                        db.catch_up_piece(&mut walk, CATCH_UP_PIECE_NODES)?;
+                        Ok(walk)
+                    })
+                    .await?;
+            }
+            let bot = self.bot.clone();
+            match self
+                .store
+                .read("catch_up_plan", move |db| db.catch_up_plan(&bot, walk))
+                .await
+            {
+                Err(error) if error.code == "compaction_span_limit" && !stubbed => stubbed = true,
+                planned => return planned,
+            }
         }
-        let bot = self.bot.clone();
-        self.store
-            .read("catch_up_plan", move |db| db.catch_up_plan(&bot, walk))
-            .await
     }
 
     /// Whether the bot's newest failed summary was refused on the summary
@@ -3124,12 +3301,17 @@ impl Turn {
         Ok(instructions.len()
             + match family {
                 agent_runtime::codec::Family::Anthropic => tools.get().len(),
-                agent_runtime::codec::Family::Responses => self
-                    .registry
-                    .encoded(family, false, &[], &Default::default(), &[], false)?
-                    .get()
-                    .len(),
+                agent_runtime::codec::Family::Responses => self.no_tools(family)?,
             })
+    }
+
+    /// The bytes of the empty tools a Responses summary sends.
+    fn no_tools(&self, family: agent_runtime::codec::Family) -> Result<usize> {
+        Ok(self
+            .registry
+            .encoded(family, false, &[], &Default::default(), &[], false)?
+            .get()
+            .len())
     }
 
     /// The thinking bytes a request of its own leaves out of the span.
@@ -3153,11 +3335,16 @@ impl Turn {
         stripped: usize,
     ) -> Result<Items> {
         let bot = self.bot.clone();
-        let (family, refused) = self
+        let (family, refused, instructions, reference) = self
             .store
             .op("inspect", move |db| {
                 let record = db.inspect(&bot)?;
-                Ok((record.family()?, record.thinking))
+                Ok((
+                    record.family()?,
+                    record.thinking,
+                    record.compaction_instructions.clone().unwrap_or_default(),
+                    summarizer(&record),
+                ))
             })
             .await?;
         // A Responses bot's reasoning a provider refused stays out of its
@@ -3179,11 +3366,12 @@ impl Turn {
             family,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
+            plan.unread,
         )?;
         let total = own_items(family, plan)?.saturating_sub(stripped);
-        if total > self.input_limit().bytes
-            || plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some())
-                > self.input_limit().items
+        let limit = self.summary_limit(family, &instructions, &reference)?;
+        if total > limit.bytes
+            || plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some()) > limit.items
         {
             return fail("compaction_input_limit");
         }
@@ -3226,12 +3414,19 @@ impl Turn {
             .op("context", move |db| db.running_context(&bot, turn))
             .await?;
         // A bot that names no fallback takes the person's for this turn's
-        // model, as the daemon was started with.
+        // model, as the daemon held them when the turn started.
         if record.fallback.is_none() {
             record.fallback = self.fallbacks.get(&context.model).map(str::to_owned);
         }
-        self.settings
-            .get_or_init(|| self.with_one_lifetime(&record, &context.model));
+        self.settings.get_or_init(|| {
+            let mut settings = self.with_one_lifetime(&record, &context.model);
+            // A turn may run at its own speed, as at its own effort; what
+            // it makes or runs takes this turn's too.
+            if let Some(speed) = context.speed {
+                settings.speed = Some(speed);
+            }
+            settings
+        });
         {
             let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
             if rules.is_none() {
@@ -3267,6 +3462,7 @@ impl Turn {
             accounting.summary_retry_at = waiting.summary_retry_ms.unwrap_or(0);
             accounting.held_since = waiting.held_since_ms;
             accounting.call_fallback = waiting.fallback.clone();
+            accounting.call_standard = waiting.standard;
             accounting.compaction = waiting.compaction;
             accounting.copied = waiting.copied.clone().filter(|_| waiting.compaction);
             accounting.resume_refusal(waiting);
@@ -3297,7 +3493,7 @@ impl Turn {
             &context.model,
             (&context.bot, context.bot_id),
             turn,
-            record.effort.as_deref(),
+            (record.effort.as_deref(), self.settings().speed()),
             context.created_by.as_deref().zip(context.created_by_id),
         );
         let mut resume_window = false;
@@ -3324,7 +3520,12 @@ impl Turn {
                 accounting.call_attempts = waiting.call_attempts;
                 accounting.call_spent_ms = waiting.call_spent_ms;
                 accounting.call_fallback = waiting.fallback.clone();
+                accounting.call_standard = waiting.standard;
                 accounting.resume_refusal(waiting);
+                // A 400's view counts as the window again, as before the park.
+                if let Some(unproven) = &accounting.unproven {
+                    record.sent = Some(unproven.sent);
+                }
                 resume_window = !waiting.compaction;
                 copied = waiting.copied.clone().filter(|_| waiting.compaction);
                 // A stop or a cut-off kept the calls that had not started:
@@ -3562,6 +3763,17 @@ impl Turn {
         // Replies in a row the model's own output cap cut short, kept on
         // the turn so a park or a restart counts on.
         let mut drops = context.drops;
+        // A restart after the commit that kept the `max_drops`th in a row,
+        // before the turn ended on it, ends it now, as it would have.
+        if drops >= self.settings().max_drops() {
+            let detail = match provider.family() {
+                agent_runtime::codec::Family::Anthropic => "max_tokens",
+                agent_runtime::codec::Family::Responses => "max_output_tokens",
+            };
+            return Err(
+                Error::with("provider_incomplete", detail).facts(json!({"limit":"max_tokens"}))
+            );
+        }
         // Whether this task has made a call, whose cache a summary beside
         // the next one reads.
         let mut sent_here = false;
@@ -3595,7 +3807,28 @@ impl Turn {
                             || *effort == record.effort)
                 })
         });
-        while model_rounds < self.settings().max_rounds() {
+        // Whether the round that just ran may have ended the turn: one with
+        // a call whose result can carry the end mark, or one a resumed turn
+        // finished, which the store says.
+        let mut check_end = self.resumed.is_some();
+        // The round ended the turn but for a steer that joined meanwhile:
+        // it ends still unless that steer goes in before the next call.
+        let mut ends_unless_steered = false;
+        loop {
+            // A round whose every result carried the end mark ends the turn
+            // here, as a reply that called nothing does, with no other model
+            // call, as Pi's `terminate` does; a steer that joined meanwhile
+            // still gets its round.
+            if std::mem::take(&mut check_end) {
+                match self.ended_by_calls(&record, model_rounds).await? {
+                    RoundEnd::On => {}
+                    RoundEnd::Ends => return Ok(Round::Finished),
+                    RoundEnd::UnlessSteered => ends_unless_steered = true,
+                }
+            }
+            if model_rounds >= self.settings().max_rounds() {
+                break;
+            }
             // A stopping daemon starts no call: the turn parks here, every
             // result so far committed, and the next start continues it.
             if self.stopping.load(Relaxed) {
@@ -3626,6 +3859,7 @@ impl Turn {
             }
             let output_bytes = provider.output_byte_estimate(model);
             let budget = self.soft_bytes(&record, record.instructions.len() + tools.get().len());
+            self.estimate_from(&record, tools.get().len());
             let mut made_room = false;
             let mut context = match self
                 .context(
@@ -3661,7 +3895,7 @@ impl Turn {
                         *context
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(error),
+                    Overflow::Stuck => return Err(self.unsent(error).await?),
                 },
                 Err(error) => return Err(error),
             };
@@ -3715,7 +3949,7 @@ impl Turn {
                 .absorb(&context.prefix, &mut capped, false, true)
                 .await?
             {
-                resume_window = resuming;
+                (resume_window, ends_unless_steered) = (resuming, false);
                 continue;
             }
             // A summary copies the view a call sent, from before this
@@ -3826,8 +4060,14 @@ impl Turn {
                     .absorb(&context.prefix, &mut capped, whole, true)
                     .await?
             {
-                (resume_window, steer_first) = (resuming, whole);
+                (resume_window, steer_first, ends_unless_steered) = (resuming, whole, false);
                 continue;
+            }
+            // A steer that stays queued gives the round that ended the turn
+            // nothing to answer: the turn ends there, as a final reply's
+            // does when its steer cannot join.
+            if ends_unless_steered {
+                return Ok(Round::Finished);
             }
             if let Some(error) = record
                 .exhausted()
@@ -3873,7 +4113,7 @@ impl Turn {
                         continue;
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(error),
+                    Overflow::Stuck => return Err(self.unsent(error).await?),
                 },
                 Err(error) => return Err(error),
             };
@@ -3890,8 +4130,6 @@ impl Turn {
             inherited = false;
             // A summary planned at this boundary runs beside the call.
             let running = beside.take();
-            // Rounds before the call, to tell whether its failure counted one.
-            let rounds_before = model_rounds;
             // The call and its retries count from what is left after the
             // summary's share: its two rounds and the tokens it holds.
             let held = running
@@ -3966,13 +4204,29 @@ impl Turn {
             // as one that fills it, as Codex marks the window full: the
             // bot's token estimate takes this view's bytes for the whole
             // window, so this turn's next boundary and the bot's next
-            // turn summarize before calling.
-            if let Err(error) = &called
-                && error.code == agent_runtime::provider::CONTEXT_FULL
+            // turn summarize before calling. A view refused with a 400
+            // alone (`unaccepted`) counts so for this turn only, until a
+            // call after it is accepted; refused once more, its size was
+            // not the cause, and the bot keeps what it knew before.
+            let unaccepted = std::mem::take(&mut accounting.unaccepted);
+            if unaccepted && accounting.refilled {
+                if let Some(unproven) = accounting.unproven.take() {
+                    record.sent = unproven.before;
+                    self.estimate_from(&record, tools.get().len());
+                }
+            } else if let Err(error) = &called
+                && (error.code == agent_runtime::provider::CONTEXT_FULL || unaccepted)
             {
                 let bytes = context.usage().bytes + record.instructions.len() + tools.get().len();
                 let window = self.window.get().copied().unwrap_or(200_000);
+                if unaccepted {
+                    accounting.unproven = Some(agent_runtime::store::Unproven {
+                        sent: (bytes as u64, window),
+                        before: record.sent,
+                    });
+                }
                 record.sent = Some((bytes as u64, window));
+                self.estimate_from(&record, tools.get().len());
                 // Said as a retry when the turn goes on to make room.
                 let retry = (!accounting.refilled).then(|| {
                     json!({"attempt":1,"error":error.code,"detail":error.detail,
@@ -3981,7 +4235,9 @@ impl Turn {
                 let name = self.bot.clone();
                 self.store
                     .op("context_full", move |db| {
-                        db.record_sent(&name, bytes as u64, window)?;
+                        if !unaccepted {
+                            db.record_sent(&name, bytes as u64, window)?;
+                        }
                         match retry {
                             Some(retry) => db.retried(turn, retry),
                             None => Ok(()),
@@ -3991,15 +4247,21 @@ impl Turn {
             }
             let mut response = match called {
                 Ok(Some(response)) => {
-                    drops = 0;
+                    // Replies the output cap cut in a row, which the commit
+                    // below keeps on the turn too.
+                    drops = match response.cut {
+                        Some(_) => drops + 1,
+                        None => 0,
+                    };
                     // Each call may go once more after a refusal.
                     accounting.refilled = false;
+                    accounting.unproven = None;
                     response
                 }
                 // The view did not fit the model's window: summarized at the
                 // next boundary, as Pi Durable compacts and asks once more.
                 Err(error)
-                    if error.code == agent_runtime::provider::CONTEXT_FULL
+                    if (error.code == agent_runtime::provider::CONTEXT_FULL || unaccepted)
                         && !accounting.refilled =>
                 {
                     let installed = self
@@ -4012,39 +4274,6 @@ impl Turn {
                         )
                         .await?;
                     accounting.full = Some((error, installed));
-                    continue;
-                }
-                // The model's own output cap cut its reply short. The reply
-                // is dropped, nothing of it recorded, so no partial call can
-                // run; the model is told what cut it, in a steer from the
-                // `limit` origin that the next boundary takes, and the turn
-                // goes on. The round counts, billed or not. The cap cutting
-                // the bot's `max_drops` replies in a row ends the turn on it:
-                // each can cost a whole reply's output.
-                Err(error)
-                    if agent_runtime::provider::was_cut_short(&error)
-                        && drops + 1 < self.settings().max_drops() =>
-                {
-                    let count = model_rounds == rounds_before;
-                    self.join_summary(
-                        running,
-                        landed,
-                        Some(&mut record),
-                        &mut model_rounds,
-                        accounting,
-                    )
-                    .await?;
-                    drops += 1;
-                    if count {
-                        model_rounds += 1;
-                    }
-                    let facts = error
-                        .facts
-                        .map_or(Value::Null, |facts| Value::Object(*facts));
-                    self.store
-                        .op("drop_reply", move |db| db.drop_reply(turn, &facts, count))
-                        .await?;
-                    self.steers.store(true, Relaxed);
                     continue;
                 }
                 // It lands before the turn parks or fails.
@@ -4092,19 +4321,61 @@ impl Turn {
                     (bytes as u64, usage.input_tokens)
                 });
             record.sent = sent.or(record.sent);
+            self.estimate_from(&record, tools.get().len());
             let name = self.bot.clone();
             let rules = self.rules();
-            let gated = calls
-                .iter()
-                .any(|call| record.gated(call, &workspace, &rules));
+            // A reply the output cap cut is kept, marked, and its calls
+            // answered unrun (see `append_under`), as Pi keeps it.
+            let cut = response.cut.take();
+            let facts = (cut.as_ref())
+                .map(|cut| Value::Object(cut.facts.as_deref().cloned().unwrap_or_default()));
+            let gated = cut.is_none()
+                && calls
+                    .iter()
+                    .any(|call| record.gated(call, &workspace, &rules));
             // Taken before the commit that stamps the gates' announcement,
             // so a gate's first lapse is never counted late.
             let planned = tokio::time::Instant::now();
             let limit = accounting.limit.take();
             wrapped |= limit.is_some_and(|limit| limit != Limit::Rounds);
+            let appended_facts = facts.clone();
+            // A cut reply that called nothing and does not end the turn is
+            // told to the model in a note committed with it, so a restart
+            // between the two never keeps the reply without the note. What
+            // was kept beside the reply stays there: it can be as long as
+            // the reply.
+            let note = (facts.as_ref())
+                .filter(|_| calls.is_empty() && drops < self.settings().max_drops())
+                .map(|facts| {
+                    let mut note = facts.clone();
+                    if let Some(note) = note.as_object_mut() {
+                        note.remove("arguments");
+                        note.remove("thinking");
+                    }
+                    note
+                });
+            let noted = note.is_some();
             let append = self.store.op("append", move |db| {
-                let entries =
-                    db.append_under(turn, items, &calls, usage.as_ref(), &rules, limit, added)?;
+                let append = |db: &mut Database| {
+                    db.append_under(
+                        turn,
+                        items,
+                        &calls,
+                        usage.as_ref(),
+                        &rules,
+                        limit,
+                        added,
+                        appended_facts.as_ref(),
+                    )
+                };
+                let entries = match &note {
+                    None => append(db)?,
+                    Some(note) => db.atomic(|db| {
+                        let entries = append(db)?;
+                        db.cut_note(turn, note)?;
+                        Ok(entries)
+                    })?,
+                };
                 if let Some((bytes, tokens)) = sent {
                     db.record_sent(&name, bytes, tokens)?;
                 }
@@ -4172,6 +4443,32 @@ impl Turn {
             if installed && capped.is_some() {
                 self.steers.store(true, Relaxed);
             }
+            // A cut reply: its calls were answered unrun as it was kept.
+            // The cap cutting `max_drops` replies in a row ends the turn on
+            // the last, each costing a whole reply's output; before then
+            // one that called nothing was told to the model in the note
+            // committed with it, which the next boundary takes, and the
+            // turn goes on as after calls.
+            if let Some(mut cut) = cut {
+                // What was kept beside the reply stays there: it can be as
+                // long as the reply.
+                if let Some(facts) = cut.facts.as_deref_mut() {
+                    facts.remove("arguments");
+                    facts.remove("thinking");
+                }
+                if drops >= self.settings().max_drops() {
+                    return Err(cut);
+                }
+                if noted {
+                    self.steers.store(true, Relaxed);
+                }
+                last = if installed {
+                    None
+                } else {
+                    LastCall::of(&context, true)
+                };
+                continue;
+            }
             if installed && response.calls.is_empty() {
                 // A steer that came during the call is weighed against the
                 // view the summary left.
@@ -4228,6 +4525,10 @@ impl Turn {
                 return Ok(Round::Finished);
             }
             let summary_retry = accounting.summary_retry();
+            check_end = response
+                .calls
+                .iter()
+                .any(|call| record.may_end_turn(&call.name));
             let ran = tokio::time::Instant::now();
             let stop = self
                 .execute_calls(
@@ -4253,6 +4554,30 @@ impl Turn {
             };
         }
         fail("tool_round_limit")
+    }
+
+    /// Whether the round that just ran ends the turn: every result in it
+    /// carried the end mark, as the store counted them, unless a steer
+    /// joins that the turn has a call left for, which is let in at the
+    /// boundary.
+    async fn ended_by_calls(
+        &self,
+        record: &agent_runtime::store::Bot,
+        model_rounds: usize,
+    ) -> Result<RoundEnd> {
+        let bot = self.bot.clone();
+        let ended = self
+            .store
+            .read("round_ended", move |db| db.round_ended(&bot))
+            .await?;
+        Ok(match ended {
+            None => RoundEnd::On,
+            Some(true) if calls_left(record, model_rounds) => {
+                self.steers.store(true, Relaxed);
+                RoundEnd::UnlessSteered
+            }
+            Some(_) => RoundEnd::Ends,
+        })
     }
 
     /// Whether a summary could take the rounds behind a steer admitted
@@ -4427,6 +4752,12 @@ impl Turn {
             record.cache_bot(),
             matches!(body, Body::Span(..)),
         );
+        // What ranks the provider's instances for this bot: its own cache's
+        // key, so its summaries go where its calls do.
+        let home = match body {
+            Body::Span(..) => self::cache_key(self.identity, record.cache_bot(), false),
+            _ => cache_key.clone(),
+        };
         // Replayed thinking a 400 may have come from, withheld from this
         // call's later attempts.
         let mut withheld = None;
@@ -4445,6 +4776,10 @@ impl Turn {
         let mut tool_calls = tool_calls;
         // A budget a failed attempt spent, said once its retry goes.
         let mut announce = None;
+        // Whether this call fell back to standard speed once a faster tier
+        // it asked for cooled down, which its later attempts keep, a park's
+        // resume among them.
+        let mut slowed = std::mem::take(&mut accounting.call_standard);
         loop {
             // This attempt's own time runs from here: its notices, its
             // items (a summary's read the store) and its send.
@@ -4488,6 +4823,44 @@ impl Turn {
                 Some((to, model)) => (to.as_ref(), model.as_str()),
                 None => (provider, model),
             };
+            // A call that fell back to standard picks its instance by the
+            // standard pools, where it goes.
+            let standard_head;
+            let provider = match slowed && provider.speed_for(model).is_some() {
+                true => {
+                    standard_head = provider.at_standard();
+                    &standard_head
+                }
+                false => provider,
+            };
+            // The provider's instance the bot's calls go to now, which
+            // clients hear of when it is not the one its last call went to.
+            let (picked, moved) = provider.instance(&self.bot, &home, model);
+            let provider = &*picked;
+            if let Some(moved) = moved {
+                self.hub
+                    .live(
+                        &self.bot,
+                        json!({"event":"instance_changed","bot":self.bot,"turn":turn,
+                            "durable":false,"from":moved.from,"to":moved.to,"error":moved.error}),
+                    )
+                    .await?;
+            }
+            // A faster tier capacity refused lately is left alone until it
+            // cools down, and a call that fell back stays at standard: it
+            // goes at standard, the bot's speed kept.
+            let cooled = (slowed && provider.speed_for(model).is_some())
+                || provider.cooling(model).is_some();
+            let standard;
+            let provider = match cooled {
+                true => {
+                    standard = provider.at_standard();
+                    &standard
+                }
+                false => provider,
+            };
+            // The faster tier this attempt asks for, if any.
+            let faster = provider.speed_for(model);
             // A model that takes a change of effort inside the conversation
             // keeps the bot's own on the request, and its cache with it;
             // each turn at another effort says so where it starts.
@@ -4543,7 +4916,7 @@ impl Turn {
                         // be woken when a place frees; one beside it waits.
                         asker: match accounting.beside {
                             true => Asker::Beside,
-                            false => Asker::Turn(self.bot.as_str(), self.turn),
+                            false => Asker::Turn(self.bot.as_str(), self.turn, attempt),
                         },
                         cache_key: Some(&cache_key),
                         items,
@@ -4576,7 +4949,14 @@ impl Turn {
                     },
                     &mut accounting.report,
                 );
-            let result = call.await;
+            // A summary the output cap cut is no summary: it fails as
+            // before, its usage spent as a failed call's.
+            let result = call
+                .await
+                .and_then(|mut completion| match completion.cut.take() {
+                    Some(cut) if summary => Err(cut),
+                    cut => Ok(agent_runtime::provider::Completion { cut, ..completion }),
+                });
             // The daemon's clock runs again from the answer to the turn's
             // own call, whatever it was.
             if accounting.since.is_some() && !summary {
@@ -4590,6 +4970,9 @@ impl Turn {
                 .saturating_sub(std::time::Duration::from_millis(accounting.report.paced_ms));
             let error = match result {
                 Ok(mut completion) => {
+                    if faster.is_some() {
+                        provider.served_at_speed(model);
+                    }
                     if let Some(to) = &fallback {
                         completion.usage = (completion.usage.take())
                             .map(|usage| priced_at(usage, &to.name, &to.model));
@@ -4701,6 +5084,7 @@ impl Turn {
                 // incrementing attempts or cumulative dispatched retries.
                 accounting.call_attempts = attempt;
                 accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
+                accounting.call_standard = slowed;
                 accounting.call_spent_ms = spent.as_millis() as u64;
                 accounting.parked_until = now_ms() + block.as_millis() as u64;
                 accounting.blocked = None;
@@ -4748,8 +5132,33 @@ impl Turn {
                 to.credit = None;
                 resend = true;
                 retry = json!({"fallback_credit":false});
+            } else if let Some(speed) = faster.filter(|_| capacity(&error.code))
+                && let Some(cooldown) = provider.cool(
+                    model,
+                    (agent_runtime::provider::paced(&error.code))
+                        .then(|| provider.blocked_for(model))
+                        .flatten()
+                        .or_else(|| asked(&error)),
+                    |streak| backoff(streak, turn as u64),
+                )
+            {
+                // Capacity refused the faster tier: the call goes again at
+                // standard at once, and the tier cools down for the
+                // provider's delay, else the ladder's.
+                resend = true;
+                slowed = true;
+                retry = json!({"speed":"standard","cooled":speed.name(),
+                    "cooldown_ms":cooldown.as_millis() as u64});
+            } else if agent_runtime::provider::closes(&error.code)
+                && let Some(to) = provider.elsewhere(&home, model)
+            {
+                // The refusal closed this instance and another is open:
+                // the call goes there at once.
+                resend = true;
+                retry = json!({"instance": to});
             } else if let Body::Window(context) = body
                 && withheld.is_none()
+                && !(accounting.refilled && accounting.unproven.is_some())
                 && let Some(strip) = withhold_thinking(context, &error)
             {
                 withheld = Some(strip);
@@ -4811,6 +5220,7 @@ impl Turn {
                     && (held(&error.code) || retryable(&error.code))
                 {
                     accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
+                    accounting.call_standard = slowed;
                     accounting.hold(&error, record.settings.hold_ms());
                     return Ok(None);
                 }
@@ -4827,15 +5237,23 @@ impl Turn {
                         facts.insert("unused_fallback".into(), unusable);
                     }
                 }
+                // A 400 from the bot's own model with nothing left to send
+                // without: the turn takes its view as one the model cannot
+                // take.
+                accounting.unaccepted = matches!(body, Body::Window(_))
+                    && !resend
+                    && fallback.is_none()
+                    && error.code == "provider_http_400";
                 return Err(error);
             }
-            // A pool closed by a rate limit for a while is not this turn's to
-            // wait out with a live task and an active slot: park durably
-            // and let the service retry when the block lifts. The retry is
+            // A pool closed by a rate limit for a while, on every instance
+            // of the provider, is not this turn's to wait out with a live
+            // task and an active slot: park durably and let the service
+            // retry when the first block lifts. The retry is
             // announced now and counted only when dispatched. Its call-local
             // budget survives the park independently of cumulative totals.
             let pool = paced
-                .then(|| provider.blocked_for(model))
+                .then(|| provider.closed_for(model))
                 .flatten()
                 .filter(|block| *block >= MIN_PARK);
             // A rate limit holds the pool, as do clustered overloads; a lone
@@ -4878,6 +5296,7 @@ impl Turn {
                 accounting.call_attempts = attempt;
                 accounting.call_spent_ms = (spent + backoff).as_millis() as u64;
                 accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
+                accounting.call_standard = slowed;
                 accounting.parked_until = now_ms() + block.as_millis() as u64;
                 accounting.blocked = None;
                 // A backoff's park says what it backs off from: a dropped
@@ -5217,13 +5636,21 @@ impl Turn {
                     ControlFlow::Continue(None) => continue,
                     ControlFlow::Break(stop) => return Ok(Some(stop)),
                 },
-                Ok(Prepared::Declared(result)) => Outcome::text(result),
+                // Its result carries the end mark when its client declared
+                // it so, as the tool reads as the call is answered.
+                Ok(Prepared::Declared(result)) => {
+                    let mut outcome = Outcome::text(result);
+                    outcome.ends_turn = declared.is_some_and(|tool| tool.ends_turn);
+                    outcome
+                }
                 // Codex's `web.run`, answered by the provider that serves
-                // the bot; it keeps the bot's searches under its cache key.
+                // the bot, on the instance its calls go to; it keeps the
+                // bot's searches under its cache key.
                 Ok(Prepared::WebSearch(commands)) => {
                     let session = cache_key(self.identity, record.cache_bot(), false);
                     let search = async {
                         provider
+                            .instance_for(&session, model)
                             .run_search(model, &session, &commands)
                             .await
                             .map(Outcome::text)
@@ -5437,7 +5864,7 @@ impl Turn {
                         Err(error) => Err(error),
                     };
                     match text {
-                        Ok(page) => Outcome::text(self.registry.redact_text(page)),
+                        Ok(page) => Outcome::text(page),
                         Err(error) => failure(error),
                     }
                 }
@@ -5450,8 +5877,8 @@ impl Turn {
                     Err(error) => failure(error),
                 },
                 Ok(Prepared::Agents(asked)) => {
-                    match self
-                        .agents(&call.call_id, record.bot_id, workspace, asked)
+                    match (self.agent_call(record.bot_id))
+                        .agents(&call.call_id, workspace, asked)
                         .await
                     {
                         Ok(outcome) => outcome,
@@ -5489,6 +5916,15 @@ impl Turn {
                 }) => {
                     let (started, running) = oneshot::channel();
                     let place = self.registry.place();
+                    // Its connections into the daemon are bound to this
+                    // call while it holds the foreground.
+                    let (sandbox, foreground) = agent_runtime::sandbox::Policy::launched(
+                        sandbox,
+                        self.registry.daemon(),
+                        record.bot_id,
+                        self.turn,
+                        &call.call_id,
+                    );
                     // What lists it, should it move to the background.
                     let listed = listed(&command);
                     let spill = (self.outputs(workspace))
@@ -5514,6 +5950,7 @@ impl Turn {
                         }
                         Ran::Done(Err(error)) => failure(error),
                         Ran::Yielded(run) => {
+                            drop(foreground);
                             let outputs = self.outputs(workspace);
                             let owner = record.bot_id;
                             self.yield_shell(&call.call_id, listed, owner, run, &place, outputs)
@@ -5747,6 +6184,13 @@ impl Turn {
             } => {
                 let (started, running) = oneshot::channel();
                 let place = self.registry.place();
+                let (sandbox, foreground) = agent_runtime::sandbox::Policy::launched(
+                    sandbox,
+                    self.registry.daemon(),
+                    record.bot_id,
+                    self.turn,
+                    &call_id,
+                );
                 let listed = listed(&command);
                 let spill =
                     (self.outputs(workspace)).map(|outputs| outputs.spill(self.turn, &call_id));
@@ -5776,6 +6220,7 @@ impl Turn {
                 match finished {
                     Some(result) => result,
                     None => {
+                        drop(foreground);
                         let outputs = self.outputs(workspace);
                         return (
                             call_id.clone(),
@@ -5877,7 +6322,7 @@ impl Turn {
                 .iter()
                 .filter(|gate| {
                     round.clone().any(|c| {
-                        record.gated(c, workspace, &self.ruled()) && gate.tools.contains(&c.name)
+                        record.gated(c, workspace, &self.ruled()) && record.holds(gate, &c.name)
                     })
                 })
                 .filter_map(|gate| gate.expire_ms)
@@ -5931,7 +6376,7 @@ impl Turn {
             if self.lift.is_armed() {
                 let served = self.hub.serving(
                     (record.gates.iter())
-                        .filter(|gate| gate.tools.contains(&call.name))
+                        .filter(|gate| record.holds(gate, &call.name))
                         .map(|gate| gate.tag.as_str()),
                 );
                 match self.lift_call(&call.call_id, Some(call), served).await? {
@@ -5959,7 +6404,7 @@ impl Turn {
             // other bots' reviewers serve.
             let served = self.hub.serving(
                 (record.gates.iter())
-                    .filter(|gate| gate.tools.contains(&call.name))
+                    .filter(|gate| record.holds(gate, &call.name))
                     .map(|gate| gate.tag.as_str()),
             );
             let parked = self
@@ -6257,10 +6702,10 @@ impl Turn {
                 self.read_results.lock().unwrap().push(node);
                 checked = true;
             }
-            // Numbering, JSON escaping, redaction, and the result envelope
-            // all count: shrink the page by what the item overshoots until
-            // the item itself fits.
-            let output = self.registry.redact_text(page);
+            // Numbering, JSON escaping, and the result envelope all count:
+            // shrink the page by what the item overshoots until the item
+            // itself fits.
+            let output = page;
             let item = family.tool_result_item(call_id, false, &output)?.len();
             if item <= budget {
                 return Ok(Outcome::text(output));
@@ -6283,46 +6728,29 @@ impl Turn {
         offset: u64,
     ) -> Result<Outcome> {
         let (family, budget) = self.page_budget(2, "history_context_exhausted").await?;
-        // A handle names its bot and the store's number for the turn.
-        let (bot, wanted) = match handle.as_deref().map(Handle::parse).transpose()? {
-            Some(Handle::Message { bot, message: turn }) => {
-                let named = bot.clone();
-                let number = self
-                    .store
-                    .read("history_number", move |db| db.history_number(&named, turn))
-                    .await?;
-                (bot, Some(number))
+        let read = history_read(
+            &self.store,
+            &self.bot,
+            bot,
+            wanted,
+            handle,
+            offset,
+            HISTORY_PAGE_BYTES.min(budget),
+        )
+        .await?;
+        let mut page = match read {
+            HistoryRead::Turns(listed) => {
+                let output = listed.to_string();
+                if family.tool_result_item(call_id, false, &output)?.len() > budget {
+                    return fail("history_context_exhausted");
+                }
+                return Ok(Outcome::text(output));
             }
-            Some(Handle::Process(_)) => {
-                return Err(Error::with(
-                    "invalid_handle",
-                    "history reads turns, not commands",
-                ));
-            }
-            None => (bot.unwrap_or_else(|| self.bot.clone()), wanted),
+            HistoryRead::Page(page) => page,
         };
-        let Some(wanted) = wanted else {
-            let listed = self
-                .store
-                .read("history_turns", move |db| {
-                    db.history_turns(&bot, HISTORY_TURNS)
-                })
-                .await?;
-            let output = self.registry.redact_text(listed.to_string());
-            if family.tool_result_item(call_id, false, &output)?.len() > budget {
-                return fail("history_context_exhausted");
-            }
-            return Ok(Outcome::text(output));
-        };
-        let mut page = self
-            .store
-            .read("history_read", move |db| {
-                db.history_read(&bot, wanted, offset, HISTORY_PAGE_BYTES.min(budget))
-            })
-            .await?;
         loop {
-            let output = self.registry.redact_text(page.to_string());
-            // Page metadata, JSON escaping, redaction, and the provider's tool
+            let output = page.to_string();
+            // Page metadata, JSON escaping, and the provider's tool
             // result envelope all count. Shrink in memory, without rereading
             // history, until the actual encoded item fits the reserved budget.
             if family.tool_result_item(call_id, false, &output)?.len() <= budget {
@@ -6345,55 +6773,84 @@ impl Turn {
         }
     }
 
-    /// A page of the audit trail for the bot to read, redacted as its
-    /// other reads of history are.
+    /// This turn's bot, `bot_id`, making an agent tool's call.
+    fn agent_call(&self, bot_id: i64) -> AgentCall<'_> {
+        AgentCall {
+            bot: &self.bot,
+            bot_id,
+            turn: self.turn,
+            settings: self.settings(),
+            store: &self.store,
+            registry: &self.registry,
+            providers: &self.providers,
+            steered: Some(&self.lift.notify),
+            captured: None,
+        }
+    }
+
+    /// `read` on the person's file system, ended by a steer for this turn
+    /// ([`AgentCall::on_folder`]).
+    #[cfg(test)]
+    async fn on_folder<T: Send + 'static>(
+        &self,
+        folder: &str,
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        on_folder(Some(&self.lift.notify), folder, read).await
+    }
+}
+
+/// An agent tool's call, as the bot that makes it: `bot` in `turn`, with
+/// its settings as the call was taken, and the daemon parts it asks. A
+/// turn's direct call and a script's step make the same requests.
+pub(super) struct AgentCall<'a> {
+    pub bot: &'a str,
+    pub bot_id: i64,
+    pub turn: i64,
+    pub settings: &'a Settings,
+    pub store: &'a Store,
+    pub registry: &'a Registry,
+    pub providers: &'a HashMap<String, Provider>,
+    /// What ends a wait on a folder that never answers: a turn's steer.
+    /// A step has none; its stop ends the wait.
+    pub steered: Option<&'a Notify>,
+    /// The model and effort a step's call captured at its first step,
+    /// which a script yielded past its turn still runs at. A direct call
+    /// has none: it reads its running turn's.
+    pub captured: Option<(&'a str, Option<&'a str>)>,
+}
+
+impl AgentCall<'_> {
+    fn settings(&self) -> &Settings {
+        self.settings
+    }
+
     /// What the bot asked of the daemon with its own tools, made as the
     /// bot on a session of its own ([`Registry::request`]), so the bot's
     /// own socket's limits hold, and its answer as the call's result.
-    async fn agents(
+    pub(super) async fn agents(
         &self,
         call_id: &str,
-        bot_id: i64,
         workspace: &std::path::Path,
         asked: Agents,
     ) -> Result<Outcome> {
+        let bot_id = self.bot_id;
         let request = |request: Value| self.registry.request(bot_id, request);
+        // Whether this bot closed itself, which marks the result.
+        let mut closed_itself = false;
         let answer = match asked {
             Agents::Send {
                 to,
                 message,
-                interrupt,
                 quotes,
                 replaces,
                 schema,
                 request_id,
             } => {
                 // A message to another bot steers, as Codex's agent mail
-                // joins the running turn; only an interrupt's message, and
-                // one whose schema shapes the reply of the turn it starts,
-                // wait, for a turn of their own.
-                let mut delivery = if schema.is_some() { "queue" } else { "steer" };
-                // The turn to stop, of a bot this one made, read before the
-                // message goes; it is stopped only once the message is in
-                // line, so a retried call, which sends nothing new, stops
-                // nothing either.
-                let mut running = None;
-                if interrupt {
-                    let target = request(json!({"op":"inspect","bot":to})).await?;
-                    let made = target["bot_id"].as_i64() == Some(bot_id)
-                        || target["created_by_id"].as_i64() == Some(bot_id);
-                    if !made {
-                        return Err(Error::with(
-                            "not_permitted",
-                            format!(
-                                "{to} was not made by this bot, so this bot may not interrupt it"
-                            ),
-                        ));
-                    }
-                    running = target["running_turn"].as_i64();
-                    // Its own turn, after the one stopped.
-                    delivery = "queue";
-                }
+                // joins the running turn; only one whose schema shapes the
+                // reply of the turn it starts waits, for a turn of its own.
+                let delivery = if schema.is_some() { "queue" } else { "steer" };
                 let request_id = request_id.unwrap_or_else(|| self.call_request(call_id));
                 let sent = request(json!({"op":"submit","bot":to,"request_id":request_id,
                     "prompt":message,"delivery":delivery,
@@ -6401,23 +6858,12 @@ impl Turn {
                     "quotes":(!quotes.is_empty()).then_some(quotes),"replaces":replaces,
                     "output_schema":schema}))
                 .await?;
-                let mut interrupted = Value::Null;
-                if let Some(turn) = running
-                    && sent["duplicate"] != true
-                {
-                    // A turn that ended meanwhile answers how it ended.
-                    request(json!({"op":"interrupt","bot":to,"turn":turn})).await?;
-                    interrupted = json!(turn);
-                }
                 let mut answer = json!({"status":sent["status"]});
                 if let Some(message) = sent["message"].as_i64() {
                     answer["handle"] = json!(format!("{to}/{message}"));
                 }
                 if sent["duplicate"] == true {
                     answer["duplicate"] = json!(true);
-                }
-                if !interrupted.is_null() {
-                    answer["interrupted_turn"] = interrupted;
                 }
                 // What became of the message this one replaces.
                 let replaced = &sent["replaced"];
@@ -6441,6 +6887,8 @@ impl Turn {
                 running,
                 closed,
                 approvals: false,
+                record: false,
+                usage: None,
                 after,
                 limit,
             } => {
@@ -6449,30 +6897,100 @@ impl Turn {
                     "open":!closed,"limit":limit,"after":after.as_str()}))
                 .await?;
                 let bots: Vec<Value> = (page["bots"].as_array().into_iter().flatten())
+                    .map(agent_row)
+                    .collect();
+                json!({"bots":bots,"next_after":page["next_after"]})
+            }
+            Agents::List {
+                name,
+                running,
+                closed,
+                record: true,
+                after,
+                limit,
+                ..
+            } => {
+                let name = name.or_else(|| self.namespace_agents());
+                let after = after.as_str().map(str::to_owned);
+                let page = (self.store)
+                    .read("list", move |db| {
+                        db.records(after.as_deref(), limit, name.as_deref(), running, !closed)
+                    })
+                    .await?;
+                let bots: Vec<Value> = (page["bots"].as_array().into_iter().flatten())
                     .map(|bot| {
-                        let mut row = json!({"name":bot["name"],"status":bot["status"]});
+                        let mut row = agent_row(bot);
+                        // What it may do and spend, and how it runs.
                         for field in [
-                            "running_turn",
-                            "waiting_on",
-                            "last",
-                            "workspace",
-                            "created_by",
-                            "profile",
-                            "closed_ms",
+                            "effort",
+                            "tools",
+                            "allowed",
+                            "declared",
+                            "sets",
+                            "select",
+                            "missing_sets",
+                            "gates",
+                            "fallback",
+                            "compaction_model",
+                            "budget_tokens",
+                            "budget_counts",
+                            "tokens_used",
+                            "work_tokens",
+                            "expire_ms",
+                            "expires_at",
+                            "settings",
                         ] {
                             if !bot[field].is_null() {
                                 row[field] = bot[field].clone();
                             }
                         }
-                        row["model"] = json!(format!(
-                            "{}/{}",
-                            bot["provider"].as_str().unwrap_or_default(),
-                            bot["model"].as_str().unwrap_or_default()
-                        ));
                         row
                     })
                     .collect();
                 json!({"bots":bots,"next_after":page["next_after"]})
+            }
+            Agents::List {
+                name,
+                usage: Some((since, until)),
+                limit,
+                ..
+            } => {
+                let name = name.or_else(|| self.namespace_agents());
+                let spent = request(json!({"op":"usage","name":name,"since_ms":since,
+                    "until_ms":until,"limit":limit}))
+                .await?;
+                // Tokens alone: what the turns took is not what they spent.
+                let tokens = |row: &Value, keys: &[&str]| {
+                    let mut kept = serde_json::Map::new();
+                    for key in keys.iter().chain(&SPENT) {
+                        if !row[*key].is_null() {
+                            kept.insert((*key).to_owned(), row[*key].clone());
+                        }
+                    }
+                    Value::Object(kept)
+                };
+                let mut answer = tokens(&spent, &["since_ms", "until_ms"]);
+                answer["bots"] = (spent["bots"].as_array().into_iter().flatten())
+                    .map(|row| tokens(row, &["bot"]))
+                    .collect();
+                if !spent["other_bots"].is_null() {
+                    answer["other_bots"] = tokens(&spent["other_bots"], &["bots"]);
+                }
+                answer["models"] = (spent["models"].as_array().into_iter().flatten())
+                    .map(|row| {
+                        tokens(
+                            row,
+                            &[
+                                "model",
+                                "speed",
+                                "tier",
+                                "cache_write_tokens",
+                                "cache_write_1h_tokens",
+                            ],
+                        )
+                    })
+                    .collect();
+                answer
             }
             Agents::List {
                 name,
@@ -6492,12 +7010,10 @@ impl Turn {
                         })
                     })
                     .map(|call| {
-                        // Redacted whole, before the cut, so a cut through
-                        // a secret cannot keep part of it.
-                        let arguments = self.registry.redact_text(match &call["arguments"] {
+                        let arguments = match &call["arguments"] {
                             Value::String(text) => text.clone(),
                             other => other.to_string(),
-                        });
+                        };
                         let mut start: String = arguments.chars().take(300).collect();
                         if start.len() < arguments.len() {
                             start.push('…');
@@ -6545,15 +7061,21 @@ impl Turn {
                 } else {
                     // Its record, at this turn's own model and effort.
                     let mut me = request(json!({"op":"inspect","bot":self.bot})).await?;
-                    let (bot, turn) = (self.bot.clone(), self.turn);
-                    let (_, context) = (self.store)
-                        .op("context", move |db| db.running_context(&bot, turn))
-                        .await?;
-                    if let Some((provider, model)) = context.model.split_once('/') {
+                    let (turn_model, turn_effort) = match self.captured {
+                        Some((model, effort)) => (model.to_owned(), effort.map(str::to_owned)),
+                        None => {
+                            let (bot, turn) = (self.bot.to_owned(), self.turn);
+                            let (_, context) = (self.store)
+                                .op("context", move |db| db.running_context(&bot, turn))
+                                .await?;
+                            (context.model, context.effort)
+                        }
+                    };
+                    if let Some((provider, model)) = turn_model.split_once('/') {
                         me["provider"] = json!(provider);
                         me["model"] = json!(model);
                     }
-                    me["effort"] = json!(context.effort);
+                    me["effort"] = json!(turn_effort);
                     // What the call set itself, which a resend must match;
                     // the rest the daemon derives, from files that may change.
                     let mut asked: Vec<String> = made.keys().cloned().collect();
@@ -6678,9 +7200,10 @@ impl Turn {
                 limit,
             } => {
                 // The daemon closes, as this bot: the bots it made, whose
-                // turns stop, and itself, named alone, whose turn asking runs
-                // on to its end: it stays closed after, until a turn of its
-                // starts.
+                // turns stop, and itself, named alone, whose turn asking ends
+                // once its round's calls are answered, as Codex's worker
+                // stopping itself does: the result carries the end mark. It
+                // stays closed after, until a turn of its starts.
                 let mut asked = json!({"op":"close"});
                 let fields = [
                     ("bot", json!(name)),
@@ -6694,10 +7217,15 @@ impl Turn {
                         asked[key] = value;
                     }
                 }
-                request(asked).await?
+                let answer = request(asked).await?;
+                closed_itself = (answer["closed"].as_array().into_iter().flatten())
+                    .any(|closed| closed["bot_id"].as_i64() == Some(bot_id));
+                answer
             }
         };
-        Ok(Outcome::text(self.registry.redact_text(answer.to_string())))
+        let mut outcome = Outcome::text(answer.to_string());
+        outcome.ends_turn = closed_itself;
+        Ok(outcome)
     }
 
     /// The id a call's request to the daemon goes with when the bot named
@@ -6820,7 +7348,19 @@ impl Turn {
             let sandbox = role.sandbox.clone()?;
             Some((role.name.clone(), sandbox))
         });
-        let tools: Vec<String> = match role.and_then(|role| role.tools) {
+        // None the profile's disallowedTools takes away: of the daemon's,
+        // nor of those a client answers that this one passes on.
+        let taken = role.as_ref().and_then(|role| role.disallowed_tools.clone());
+        // Of those a client answers, it copies its creator's and goes
+        // without the ones taken, by name: an entry that is no tool's
+        // name, such as a command pattern, takes none away.
+        let named: Vec<String> = (taken.iter().flatten())
+            .filter(|name| agent_runtime::tools::tool_name(name))
+            .cloned()
+            .collect();
+        let select =
+            (!named.is_empty()).then(|| crate::client::going_without(&me["select"], &named));
+        let mut tools: Vec<String> = match role.and_then(|role| role.tools) {
             Some(tools) => tools,
             None => {
                 let searches = (self.providers.get(provider))
@@ -6832,10 +7372,8 @@ impl Turn {
                     .collect()
             }
         };
-        let mut settings = (self.settings.get())
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or_else(|| json!({}));
+        tools.retain(|tool| agent_client::policy::allows(taken.as_deref(), tool));
+        let mut settings = serde_json::to_value(self.settings)?;
         // The profile's sandbox over this agent's, never looser. One looser
         // is asked for as it is, so the daemon refuses a new agent and a
         // resend still finds the one it made; why is said in the profile's
@@ -6854,13 +7392,14 @@ impl Turn {
             }
             looser = Some(format!("profile {role}: {why}"));
         }
-        Ok((
-            json!({"bot":name,"workspace":workspace,"model":model,"effort":effort,
+        let mut create = json!({"bot":name,"workspace":workspace,"model":model,"effort":effort,
             "instructions":instructions,"tools":tools,"settings":settings,
             "compaction_instructions":me["compaction_instructions"],
-            "compaction_model":compaction_model,"profile":profile}),
-            looser,
-        ))
+            "compaction_model":compaction_model,"profile":profile});
+        if let Some(select) = select {
+            create["select"] = select;
+        }
+        Ok((create, looser))
     }
 
     /// `read`, which waits on the person's file system (the folder a new
@@ -6880,48 +7419,7 @@ impl Turn {
         folder: &str,
         read: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let steered = self.lift.notify.notified();
-        tokio::pin!(steered);
-        steered.as_mut().enable();
-        let since = std::time::Instant::now();
-        let hold = FolderHold::new(folder);
-        let entry = &hold.entry;
-        let unanswered = || {
-            let at = (entry
-                .waiting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone())
-            .map_or_else(|| folder.to_owned(), |path| path.display().to_string());
-            Err(Error::with(
-                "folder_unanswered",
-                format!(
-                    "{at} had not answered after {} ms when a message for this agent ended the wait; nothing was made, and the call can be made again",
-                    since.elapsed().as_millis()
-                ),
-            ))
-        };
-        let turn = tokio::select! {
-            biased;
-            turn = entry.one.clone().acquire_owned() => turn.expect("a folder's turn is never closed"),
-            () = &mut steered => return unanswered(),
-        };
-        // The read holds the folder until it ends, though this call may
-        // stop waiting on it first.
-        let reading = hold.again();
-        let read = tokio::task::spawn_blocking(move || {
-            let noted = reading.entry.waiting.clone();
-            let done = agent_client::policy::noting(noted, read);
-            // The turn ends before the hold does.
-            drop(turn);
-            drop(reading);
-            done
-        });
-        tokio::select! {
-            biased;
-            done = read => done.map_err(|_| Error::new("folder_read_failed"))?,
-            () = &mut steered => unanswered(),
-        }
+        on_folder(self.steered, folder, read).await
     }
 
     /// The bots in this one's namespace, as a name pattern, or every bot
@@ -6929,7 +7427,248 @@ impl Turn {
     fn namespace_agents(&self) -> Option<String> {
         (self.settings().namespace.as_ref()).map(|namespace| format!("{namespace}.*"))
     }
+}
 
+/// A bot as `list_agents` lists it, from its row in a `bots` page.
+fn agent_row(bot: &Value) -> Value {
+    let mut row = json!({"name":bot["name"],"status":bot["status"]});
+    for field in [
+        "running_turn",
+        "waiting_on",
+        "last",
+        "workspace",
+        "created_by",
+        "profile",
+        "closed_ms",
+    ] {
+        if !bot[field].is_null() {
+            row[field] = bot[field].clone();
+        }
+    }
+    row["model"] = json!(format!(
+        "{}/{}",
+        bot["provider"].as_str().unwrap_or_default(),
+        bot["model"].as_str().unwrap_or_default()
+    ));
+    row
+}
+/// What `list_agents` keeps of each sum `usage` gives: the turns and
+/// their tokens.
+const SPENT: [&str; 4] = [
+    "turns",
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+];
+
+/// `read` on the person's file system, as [`AgentCall::on_folder`] waits
+/// on it: ended by `steered`, a turn's steer, when one is given; a step's,
+/// given none, by its stop alone, which drops the wait.
+async fn on_folder<T: Send + 'static>(
+    steered: Option<&Notify>,
+    folder: &str,
+    read: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let mut steered = steered.map(|notify| Box::pin(notify.notified()));
+    if let Some(steered) = steered.as_mut() {
+        steered.as_mut().enable();
+    }
+    let steered = async move {
+        match steered {
+            Some(steered) => steered.await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(steered);
+    let since = std::time::Instant::now();
+    let hold = FolderHold::new(folder);
+    let entry = &hold.entry;
+    let unanswered = || {
+        let at = (entry
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+        .map_or_else(|| folder.to_owned(), |path| path.display().to_string());
+        Err(Error::with(
+            "folder_unanswered",
+            format!(
+                "{at} had not answered after {} ms when a message for this agent ended the wait; nothing was made, and the call can be made again",
+                since.elapsed().as_millis()
+            ),
+        ))
+    };
+    let turn = tokio::select! {
+        biased;
+        turn = entry.one.clone().acquire_owned() => turn.expect("a folder's turn is never closed"),
+        () = &mut steered => return unanswered(),
+    };
+    // The read holds the folder until it ends, though this call may
+    // stop waiting on it first.
+    let reading = hold.again();
+    let read = tokio::task::spawn_blocking(move || {
+        let noted = reading.entry.waiting.clone();
+        let done = agent_client::policy::noting(noted, read);
+        // The turn ends before the hold does.
+        drop(turn);
+        drop(reading);
+        done
+    });
+    tokio::select! {
+        biased;
+        done = read => done.map_err(|_| Error::new("folder_read_failed"))?,
+        () = &mut steered => unanswered(),
+    }
+}
+
+/// A wait's `handles`, made by bot `bot` in `turn`, checked before it
+/// parks, a turn's or a script's step's alike: each one a handle, a
+/// message's never its own turn's, a command's one the bot started, and
+/// with `terminate` only commands, each stopped as a kill stops it, the
+/// wait then collecting how it ended. The inner error is the wait's
+/// refusal, its result; the outer, the daemon's own failure.
+pub(super) async fn wait_checked(
+    store: &Store,
+    registry: &Registry,
+    handles: &Handles,
+    bot: &str,
+    turn: i64,
+    waited: &[String],
+    terminate: bool,
+) -> Result<Result<()>> {
+    let mut processes = Vec::new();
+    for text in waited {
+        match Handle::parse(text) {
+            Err(refused) => return Ok(Err(refused)),
+            // A message's turn is its bot's: wait stops only commands.
+            Ok(Handle::Message { .. }) if terminate => {
+                return Ok(Err(Error::with(
+                    "invalid_handle",
+                    format!("{text}: terminate stops only proc:N handles"),
+                )));
+            }
+            Ok(Handle::Message { bot: of, message }) if of == bot && message == turn => {
+                return Ok(Err(Error::with(
+                    "invalid_handle",
+                    "a turn cannot wait on itself",
+                )));
+            }
+            Ok(Handle::Process(id)) => processes.push(id),
+            Ok(Handle::Message { .. }) => {}
+        }
+    }
+    // A bot waits only on commands it started; one its history inherited
+    // from a fork's source is not its to collect. An owned command stays
+    // owned, so checking before the wait parks is enough.
+    if !processes.is_empty() {
+        let (owner, ids) = (bot.to_owned(), processes.clone());
+        let refused = store
+            .op("unowned_process", move |db| {
+                db.unowned_process(&owner, &ids)
+            })
+            .await?;
+        if let Some(refused) = refused {
+            return Ok(Err(refused));
+        }
+        // Waited on, as Codex counts a poll: the last its bot prunes.
+        registry.used(&processes);
+    }
+    if terminate {
+        for &process in &processes {
+            stop_handle(store, registry, handles, bot, process).await?;
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// What a script's wait step reads once its handles resolved or its time
+/// ran out: each handle's result as a turn's wait tells it, pictures
+/// among its parts. Off the runtime thread: pictures run to megabytes.
+pub(super) fn waited(results: BTreeMap<String, Arc<Value>>) -> Result<Outcome> {
+    let mut results = for_model(results);
+    let parts = pictures_of(&mut results)?;
+    let mut outcome = Outcome::text(wait_result(results).to_string());
+    outcome.parts = parts;
+    Ok(outcome)
+}
+
+/// What a history read finds: with no turn named, the bot's newest turns;
+/// else a page of the turn.
+pub(super) enum HistoryRead {
+    Turns(Value),
+    Page(Value),
+}
+
+/// What the history tool reads for bot `own`, a direct call's or a
+/// script's step's alike: the turn a handle or `bot` and `wanted` name,
+/// from `offset`, in a page of at most `bytes`; with no turn, the bot's
+/// newest turns.
+pub(super) async fn history_read(
+    store: &Store,
+    own: &str,
+    bot: Option<String>,
+    wanted: Option<i64>,
+    handle: Option<String>,
+    offset: u64,
+    bytes: usize,
+) -> Result<HistoryRead> {
+    // A handle names its bot and the store's number for the turn.
+    let (bot, wanted) = match handle.as_deref().map(Handle::parse).transpose()? {
+        Some(Handle::Message { bot, message: turn }) => {
+            let named = bot.clone();
+            let number = store
+                .read("history_number", move |db| db.history_number(&named, turn))
+                .await?;
+            (bot, Some(number))
+        }
+        Some(Handle::Process(_)) => {
+            return Err(Error::with(
+                "invalid_handle",
+                "history reads turns, not commands",
+            ));
+        }
+        None => (bot.unwrap_or_else(|| own.to_owned()), wanted),
+    };
+    let Some(wanted) = wanted else {
+        let listed = store
+            .read("history_turns", move |db| {
+                db.history_turns(&bot, HISTORY_TURNS)
+            })
+            .await?;
+        return Ok(HistoryRead::Turns(listed));
+    };
+    let page = store
+        .read("history_read", move |db| {
+            db.history_read(&bot, wanted, offset, bytes)
+        })
+        .await?;
+    Ok(HistoryRead::Page(page))
+}
+
+/// Matches of literal text in bot `own`'s history or `bot`'s, or with a
+/// GLOB pattern every matching bot's, newest first; `own`'s turn `turn`,
+/// the one searching, is left out of a search that holds it.
+pub(super) async fn history_found(
+    store: &Store,
+    own: &str,
+    turn: i64,
+    bot: Option<String>,
+    query: String,
+    before: Option<i64>,
+) -> Result<Value> {
+    let mine = bot.is_none() || bot.as_deref() == Some(own);
+    let bot = bot.unwrap_or_else(|| own.to_owned());
+    // No name holds a GLOB's metacharacters, so one names many bots.
+    let many = bot.contains(['*', '?', '[']);
+    store
+        .read("history_search", move |db| match many {
+            true => db.history_search_bots(&bot, &query, before, Some(turn)),
+            false => db.history_search(&bot, &query, before, mine),
+        })
+        .await
+}
+
+impl Turn {
     async fn history_audit(
         &self,
         call_id: &str,
@@ -6937,7 +7676,7 @@ impl Turn {
     ) -> Result<Outcome> {
         let (family, budget) = self.page_budget(2, "history_context_exhausted").await?;
         let page = self.store.read("audit", move |db| db.audit(&query)).await?;
-        let output = self.registry.redact_text(page.to_string());
+        let output = page.to_string();
         if family.tool_result_item(call_id, false, &output)?.len() > budget {
             return fail("history_context_exhausted");
         }
@@ -6955,19 +7694,8 @@ impl Turn {
         before: Option<i64>,
     ) -> Result<Outcome> {
         let (family, budget) = self.page_budget(2, "history_context_exhausted").await?;
-        let own = bot.is_none() || bot.as_deref() == Some(self.bot.as_str());
-        let bot = bot.unwrap_or_else(|| self.bot.clone());
-        // No name holds a GLOB's metacharacters, so one names many bots.
-        let many = bot.contains(['*', '?', '[']);
-        let turn = self.turn;
-        let found = self
-            .store
-            .read("history_search", move |db| match many {
-                true => db.history_search_bots(&bot, &query, before, Some(turn)),
-                false => db.history_search(&bot, &query, before, own),
-            })
-            .await?;
-        let output = self.registry.redact_text(found.to_string());
+        let found = history_found(&self.store, &self.bot, self.turn, bot, query, before).await?;
+        let output = found.to_string();
         if family.tool_result_item(call_id, false, &output)?.len() > budget {
             return fail("history_context_exhausted");
         }
@@ -6988,57 +7716,18 @@ impl Turn {
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
     ) -> Result<ControlFlow<Stop, Outcome>> {
-        let mut processes = Vec::new();
-        for text in &handles {
-            match Handle::parse(text) {
-                Err(error) => return Ok(ControlFlow::Continue(failure(error))),
-                // A message's turn is its bot's: wait stops only commands.
-                Ok(Handle::Message { .. }) if terminate => {
-                    return Ok(ControlFlow::Continue(failure(Error::with(
-                        "invalid_handle",
-                        format!("{text}: terminate stops only proc:N handles"),
-                    ))));
-                }
-                Ok(Handle::Message { bot, message: turn })
-                    if bot == self.bot && turn == self.turn =>
-                {
-                    return Ok(ControlFlow::Continue(failure(Error::with(
-                        "invalid_handle",
-                        "a turn cannot wait on itself",
-                    ))));
-                }
-                Ok(Handle::Process(id)) => processes.push(id),
-                Ok(_) => {}
-            }
-        }
-        // A bot waits only on commands it started; one its history
-        // inherited from a fork's source is not its to collect. An owned
-        // command stays owned, so checking before the wait parks is enough.
-        if !processes.is_empty() {
-            let (bot, ids) = (self.bot.clone(), processes.clone());
-            let refused = self
-                .store
-                .op("unowned_process", move |db| db.unowned_process(&bot, &ids))
-                .await?;
-            if let Some(error) = refused {
-                return Ok(ControlFlow::Continue(failure(error)));
-            }
-            // Waited on, as Codex counts a poll: the last its bot prunes.
-            self.registry.used(&processes);
-        }
-        // Each stopped as a kill stops it; the wait then collects how it
-        // ended, as any end of a command it waits on.
-        if terminate {
-            for &process in &processes {
-                stop_handle(
-                    &self.store,
-                    &self.registry,
-                    &self.handles,
-                    &self.bot,
-                    process,
-                )
-                .await?;
-            }
+        if let Err(refused) = wait_checked(
+            &self.store,
+            &self.registry,
+            &self.handles,
+            &self.bot,
+            self.turn,
+            &handles,
+            terminate,
+        )
+        .await?
+        {
+            return Ok(ControlFlow::Continue(failure(refused)));
         }
         // A steer waiting for the next boundary makes the wait a poll: it
         // reports what resolved, and the rest pending.
@@ -7408,6 +8097,7 @@ impl Lifts {
             workspace,
             model,
             effort,
+            speed,
             ruling,
             confined,
         } = run;
@@ -7431,7 +8121,7 @@ impl Lifts {
             &model,
             (&bot.name, bot.bot_id),
             turn,
-            effort.as_deref(),
+            (effort.as_deref(), speed),
             bot.created_by.as_deref().zip(bot.created_by_id),
         );
         let root = workspace.clone();
@@ -7680,22 +8370,16 @@ impl Lifts {
     /// Watch again each detached command in `rows`, which an earlier
     /// daemon started: one that still runs is stopped by its handle and its
     /// end told as it comes; one that ended, or whose leader did, while no
-    /// daemon watched is recorded ended now, with no exit code, and told.
+    /// daemon watched is recorded ended now, with the exit code its shell
+    /// recorded, if any, and told.
     pub async fn adopt(&self, rows: Vec<DetachedRow>) {
         for row in rows {
             let (sender, receiver) = oneshot::channel();
             let elapsed = Duration::from_millis(now_ms().saturating_sub(row.started_ms as u64));
             let stopper = self.registry.stopper(row.id);
-            let runs = (self.registry)
+            (self.registry)
                 .adopt(stopper, row.detached, row.sandboxed, elapsed, sender)
                 .await;
-            let (ended, receiver) = match runs {
-                true => (None, receiver),
-                false => {
-                    let (ended, receiver) = oneshot::channel();
-                    (Some(ended), receiver)
-                }
-            };
             self.collect(
                 &row.bot,
                 row.turn,
@@ -7704,14 +8388,8 @@ impl Lifts {
                 receiver,
                 None,
                 None,
-                runs,
+                true,
             );
-            if let Some(ended) = ended {
-                let _ = ended.send(Ok(Outcome::text(
-                    json!({"exit_code":null,"detail":"it ended, or its first process did, while no daemon watched it; what it left running is no longer tracked"})
-                        .to_string(),
-                )));
-            }
         }
     }
 
@@ -7741,9 +8419,15 @@ impl Lifts {
             bot.to_owned(),
         );
         // A detached command runs on past the daemon: its collector lets
-        // the store go as the daemon stops, recording no end.
+        // the store go as the daemon stops, recording no end. Any other's
+        // end the daemon's stop waits for, as the stop ends it.
         let stopping = outlives.then(|| self.registry.until_stopping());
+        let recorded = (!outlives).then(|| self.registry.recording());
+        // The file its shell recorded how it exited in, for a daemon that
+        // is not its parent, goes once its end is recorded.
+        let exit = outlives.then(|| self.registry.exit_file(id)).flatten();
         tokio::spawn(async move {
+            let _recorded = recorded;
             let received = match stopping {
                 Some(stopping) => tokio::select! {
                     received = receiver => received,
@@ -7802,6 +8486,9 @@ impl Lifts {
                     handles.process_finished(id, value);
                     if ready {
                         handles.turn_ready();
+                    }
+                    if let Some(exit) = exit {
+                        tokio::task::spawn_blocking(move || std::fs::remove_file(exit));
                     }
                 }
                 Err(error) => {
@@ -8057,14 +8744,16 @@ fn pieces(text: &str, most: usize) -> impl Iterator<Item = &str> {
 /// Failures of the provider's pace, capacity, or transport, none of which say
 /// anything about the request. Every 5xx is one, as Anthropic's SDK treats it
 /// (anthropic-sdk-python 4421d56, `_should_retry`): a CDN's 520 says no more
-/// than a 502. Model-level outcomes (`provider_incomplete`) and client errors
-/// are final.
+/// than a 502. A response the provider failed for a cause of its own
+/// (`provider_response_failed`) is one, as Codex retries it. Model-level
+/// outcomes (`provider_incomplete`) and client errors are final.
 fn retryable(code: &str) -> bool {
     matches!(
         code,
         "provider_rate_limited"
             | "provider_overloaded"
             | "provider_server_error"
+            | "provider_response_failed"
             | "provider_http_429"
             | "provider_stream_failed"
             | "provider_stream_stalled"
@@ -8079,6 +8768,14 @@ fn retryable(code: &str) -> bool {
         || code.starts_with("provider_http_5")
 }
 
+/// Failures for the provider's capacity, which a faster tier's call goes
+/// again at standard after: refusals for pace or overload, and a response
+/// it failed for a cause of its own. Never a refusal of the tier itself
+/// (`provider_speed_refused`), nor any other client error.
+fn capacity(code: &str) -> bool {
+    agent_runtime::provider::paced(code) || code == "provider_response_failed"
+}
+
 /// Causes a person can fix that refuse a turn's start, which hold it in
 /// line until they are: a provider the config lacks, no folder to work in.
 /// A bot's budget is a lifetime cap no request raises, so it ends the turn.
@@ -8087,15 +8784,19 @@ pub fn held_at_start(code: &str) -> bool {
 }
 
 /// Causes a person can fix, which hold the turn until they are: a login
-/// refused or expired, a key the daemon started without, a key or account
-/// the provider refuses, a provider quota spent. The bot's and the turn's own token caps are limits their
-/// makers set, and end it.
+/// refused or expired, AWS keys expired or the AWS CLI unable to give any
+/// (an SSO session to sign in again; the next try asks the CLI again), a
+/// key the daemon started without, a key or account the provider refuses,
+/// a provider quota spent. The bot's and the turn's own token caps are
+/// limits their makers set, and end it.
 fn held(code: &str) -> bool {
     matches!(
         code,
         "provider_login_rejected"
             | "provider_login_expired"
             | "provider_login_unavailable"
+            | "provider_aws_credentials_expired"
+            | "provider_aws_credentials_unavailable"
             | "provider_quota_exhausted"
             | "provider_key_unavailable"
             | "provider_http_401"
@@ -8276,6 +8977,107 @@ impl Outputs {
             Err(_) => true,
         }
     }
+}
+
+/// Put in the result of each background command an earlier daemon lost
+/// while it ran, `lost`, what its streams' files hold: the output it read
+/// before it ended, shown as a finished command's is, and the files named
+/// where they hold more. Only where its bot's commands may not write the
+/// folder, as `keep` writes there: a file one put there is not read.
+pub(super) async fn lost_outputs(
+    store: &Store,
+    registry: &Registry,
+    lost: Vec<LostRow>,
+) -> Result<()> {
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let mut lost_by_bot: HashMap<String, Vec<LostRow>> = HashMap::new();
+    for row in lost {
+        lost_by_bot.entry(row.bot.clone()).or_default().push(row);
+    }
+    let names: Vec<String> = lost_by_bot.keys().cloned().collect();
+    let bots: Vec<Bot> = store
+        .read("lost_bots", move |db| {
+            Ok(names
+                .iter()
+                .filter_map(|name| db.inspect(name).ok())
+                .collect())
+        })
+        .await?;
+    let daemon = registry.daemon().clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let (mut found, mut shown) = (Vec::new(), Vec::new());
+        for bot in bots {
+            let Some(rows) = lost_by_bot.remove(&bot.name) else {
+                continue;
+            };
+            let root = PathBuf::from(bot.workspace.clone().unwrap_or_default());
+            let Some(outputs) = Outputs::of(&bot, root, &daemon) else {
+                continue;
+            };
+            if outputs.exposed() {
+                continue;
+            }
+            for row in rows {
+                let name = format!("{}-{}", row.turn, file_name(&row.call_id));
+                let streams = ["stdout", "stderr"].map(|stream| {
+                    let kept =
+                        agent_runtime::tools::retained_stream(&outputs.folder, &name, stream);
+                    (stream, kept)
+                });
+                if streams.iter().all(|(_, kept)| kept.is_none()) {
+                    continue;
+                }
+                let mut result = json!({"error":"process_lost"});
+                let mut files = Vec::new();
+                for (stream, kept) in streams {
+                    let Some((text, file)) = kept else {
+                        result[stream] = json!("");
+                        continue;
+                    };
+                    result[stream] = json!(text);
+                    match file {
+                        Some(file) => files.push((stream, file)),
+                        // Shown whole, as a stream within a preview is: its
+                        // file goes once the result holds it.
+                        None => shown.push(outputs.folder.join(format!("{name}-{stream}"))),
+                    }
+                }
+                // Named as `annotate` names a finished command's files.
+                if !files.is_empty() {
+                    let refs: Vec<String> = (files.iter())
+                        .map(|(stream, _)| format!("{}/{}/{stream}", row.turn, row.call_id))
+                        .collect();
+                    result["artifacts"] = json!(refs);
+                    result["files"] = json!(files.iter().map(|(_, file)| file).collect::<Vec<_>>());
+                }
+                found.push((row.id, result, files));
+            }
+        }
+        (found, shown)
+    })
+    .await
+    .map_err(|_| Error::new("tool_outcome_failed"))?;
+    let (found, shown) = found;
+    if found.is_empty() {
+        return Ok(());
+    }
+    store
+        .op("lost_output", move |db| {
+            for (id, result, files) in found {
+                db.lost_output(id, &result, &files)?;
+            }
+            Ok(())
+        })
+        .await?;
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in shown {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+    .await;
+    Ok(())
 }
 
 /// A call's id as part of a file's name: letters, digits, `_` and `-`.
@@ -8888,6 +9690,7 @@ fn own_items(
         family,
         plan.previous_summary.as_deref(),
         plan.summary_bytes,
+        plan.unread,
     )?;
     Ok(head.len()
         + plan.sizes.iter().map(|&size| size as usize).sum::<usize>()
@@ -9075,7 +9878,7 @@ pub(super) fn commands_environment(
     model: &str,
     (bot, bot_id): (&str, i64),
     turn: i64,
-    effort: Option<&str>,
+    (effort, speed): (Option<&str>, Option<agent_runtime::provider::Speed>),
     parent: Option<(&str, i64)>,
 ) -> Vec<(String, String)> {
     let mut environment: Vec<(String, String)> = (record.settings.env.iter())
@@ -9089,6 +9892,10 @@ pub(super) fn commands_environment(
     ]);
     if let Some(level) = effort {
         environment.push(("AGENT_EFFORT".to_owned(), level.to_owned()));
+    }
+    // Standard is every bot's unless it says otherwise.
+    if let Some(speed) = speed.filter(|speed| *speed != agent_runtime::provider::Speed::Standard) {
+        environment.push(("AGENT_SPEED".to_owned(), speed.name().to_owned()));
     }
     if let Some((parent, id)) = parent {
         environment.push(("AGENT_PARENT".to_owned(), parent.to_owned()));
@@ -9104,6 +9911,8 @@ fn failure(error: Error) -> Outcome {
         files: Files::default(),
         parts: Vec::new(),
         failed: true,
+        dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 
@@ -9187,6 +9996,7 @@ fn priced_at(
             cached_input_tokens: usage.cached_input_tokens,
             cache_write_tokens: usage.cache_write_tokens,
             cache_write_1h_tokens: usage.cache_write_1h_tokens,
+            tier: Default::default(),
         });
     }
     for attempt in &mut usage.models {
@@ -9492,6 +10302,8 @@ mod tests {
                             gate: None,
                             settings: Default::default(),
                             declared: None,
+                            sets: None,
+                            select: None,
                             request_id: None,
                             starts_line: false,
                             profile: None,
@@ -9562,6 +10374,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -9721,6 +10534,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -9753,6 +10568,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -9818,6 +10634,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// AWS keys that expired, or that the AWS CLI cannot give (no CLI, an
+    /// SSO session to sign in again), hold the turn as an expired login
+    /// does: it parks with the cause shown and is tried again after the
+    /// hold's wait, when the signer asks the CLI again.
+    #[tokio::test]
+    async fn a_turn_whose_aws_keys_cannot_be_had_is_held_not_failed() {
+        use agent_client::aws::{Aws, Keys};
+        use agent_runtime::{
+            codec::Family,
+            provider::Transport,
+            store::{Binding, TurnOptions},
+        };
+        let dir = std::env::temp_dir().join(format!("agent-aws-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let url = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1";
+        let mut expired = Keys::new("SYNTHETIC".into(), "synthetic".into(), Some("t".into()));
+        expired.expires = Some(std::time::UNIX_EPOCH);
+        // No environment keys and no `aws` on PATH: the CLI cannot be run.
+        let without_cli = Aws::new(
+            "us-east-1".into(),
+            "bedrock",
+            None,
+            None,
+            vec![
+                ("AWS_ACCESS_KEY_ID".into(), String::new()),
+                ("AWS_SECRET_ACCESS_KEY".into(), String::new()),
+                ("PATH".into(), dir.join("bin").display().to_string()),
+            ],
+        );
+        for (name, signer, code) in [
+            (
+                "Expired",
+                Aws::fixed("us-east-1", "bedrock", expired),
+                "provider_aws_credentials_expired",
+            ),
+            (
+                "Unresolved",
+                without_cli,
+                "provider_aws_credentials_unavailable",
+            ),
+        ] {
+            assert!(super::held(code), "{code}");
+            let (store, publications) = Store::open(&dir.join(format!("{name}.sqlite")))
+                .await
+                .unwrap();
+            let turn = store
+                .op("create", move |db| {
+                    db.create(
+                        name,
+                        Some("/synthetic"),
+                        Binding {
+                            provider: "bedrock",
+                            family: Family::Anthropic,
+                            model: "anthropic.claude-sonnet-5",
+                            instructions: "",
+                            effort: None,
+                            budget_tokens: None,
+                            budget_counts: Default::default(),
+                            tools: &[],
+                            created_by: None,
+                            created_by_id: None,
+                            compaction_instructions: None,
+                            compaction_model: None,
+                            fallback: None,
+                            gate: None,
+                            settings: Default::default(),
+                            declared: None,
+                            sets: None,
+                            select: None,
+                            request_id: None,
+                            starts_line: false,
+                            profile: None,
+                        },
+                    )?;
+                    Ok(db
+                        .begin(
+                            name,
+                            "first",
+                            "work",
+                            true,
+                            &TurnOptions::default(),
+                            |_, _| Ok(()),
+                        )?
+                        .turn)
+                })
+                .await
+                .unwrap();
+            let handles = Handles::new(mpsc::unbounded_channel().0);
+            let publisher = tokio::spawn(crate::server::publish(
+                publications,
+                Hub::default(),
+                handles.clone(),
+            ));
+            let provider =
+                Provider::new(Transport::new(1, 1).unwrap(), Family::Anthropic, url, None)
+                    .unwrap()
+                    .with_aws(Arc::new(signer))
+                    .unwrap();
+            let (_cancel, cancelled) = watch::channel(None);
+            let task = Turn {
+                aheads: Default::default(),
+                ahead: None,
+                after: Default::default(),
+                tailing: Default::default(),
+                failed: Default::default(),
+                estimate: Default::default(),
+                identity: 0,
+                bot: name.into(),
+                turn,
+                store: store.clone(),
+                fallbacks: Default::default(),
+                providers: Arc::new(HashMap::from([("bedrock".into(), provider)])),
+                registry: Registry::new("echo").unwrap(),
+                hub: Hub::default(),
+                handles,
+                background_failures: mpsc::unbounded_channel().0,
+                settings: Default::default(),
+                rules: Default::default(),
+                given_rules: Default::default(),
+                ruled: Default::default(),
+                window: Default::default(),
+                marking: Default::default(),
+                resumed: None,
+                steers: Arc::default(),
+                compact: Arc::default(),
+                lift: Arc::default(),
+                tokens: Arc::default(),
+                read_results: Default::default(),
+                side: Default::default(),
+                stopping: Arc::new(AtomicBool::new(false)),
+            };
+            let began = now_ms();
+            let exit = tokio::time::timeout(Duration::from_secs(10), task.execute(cancelled))
+                .await
+                .unwrap();
+            // Tried again after the first hold's wait, a minute: by then the
+            // signer may ask the CLI again, so a login made meanwhile is used.
+            let Exit::Paced(resume_at) = exit else {
+                panic!("{name}: the turn did not park on its hold");
+            };
+            assert!(resume_at >= began + 60_000, "{name}");
+            let status = store
+                .op("status", move |db| db.turn_status(name, turn))
+                .await
+                .unwrap();
+            assert_eq!(status, "paced", "{name}");
+            let events = store
+                .op("events", move |db| db.events(name, 0, 64))
+                .await
+                .unwrap();
+            let paced = events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["event"] == "turn_paced")
+                .unwrap()
+                .clone();
+            assert_eq!(paced["data"]["blocked"]["code"], code, "{name}");
+            assert_eq!(paced["data"]["resume_at_ms"], resume_at, "{name}");
+            drop(store);
+            let _ = tokio::time::timeout(Duration::from_secs(2), publisher).await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn a_shut_load_gate_holds_a_batch_whole_when_a_later_call_is_a_command() {
         use agent_runtime::{
@@ -9868,6 +10850,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -9926,6 +10910,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -10150,6 +11135,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn: 1,

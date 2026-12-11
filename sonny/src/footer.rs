@@ -12,6 +12,9 @@ use unicode_width::UnicodeWidthStr;
 /// Where an item sits, in its side's order; the left side first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Slot {
+    /// `/voice`'s state while it is on: never goes, as an open
+    /// microphone is always said.
+    Voice,
     /// The permissions mode, when not Auto.
     Access,
     /// The model with its effort, boost and speed.
@@ -35,6 +38,8 @@ pub enum Slot {
     /// What needs the person in the other projects, drawn `← ? N`: the
     /// arrow to **Projects** and the count, one item.
     Elsewhere,
+    /// Auto update: a new release ready or out, or a failure.
+    Update,
     /// The context while under half of it is used: good to know.
     RoomyContext,
     /// The context once half of it is used: it never goes.
@@ -49,12 +54,14 @@ impl Slot {
 
 /// The order things give way: each step takes that item to its next
 /// form, and a step for an item absent or at its last form is passed.
-const LADDER: [Slot; 13] = [
+const LADDER: [Slot; 15] = [
     Slot::Idle,
+    Slot::Update,
     Slot::Folded,
     Slot::Access,
     Slot::Place,
     Slot::RoomyContext,
+    Slot::Update,
     Slot::Place,
     Slot::LowContext,
     Slot::Place,
@@ -181,10 +188,23 @@ pub fn lay(mut items: Vec<Item>, width: usize) -> (Line<'static>, Vec<(Range<u16
             true => 0,
             false => 2,
         });
+    // Where each linked item lands: one on the left ends where the left
+    // laid up to it ends.
+    let mut opens = Vec::new();
+    for (i, item) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.slot.left())
+    {
+        let shown = &item.forms[at[i]];
+        if let Some(link) = item.opens.filter(|_| !shown.is_empty()) {
+            let end = self::width(&sides(&items[..=i], &at[..=i]).0);
+            opens.push(((end - self::width(shown)) as u16..end as u16, link));
+        }
+    }
     let mut spans = left;
     spans.push(Span::raw(" ".repeat(fill)));
-    // Where each linked item lands, counted as the spans are laid.
-    let mut opens = Vec::new();
+    // Each on the right, counted as the spans are laid.
     let mut column = self::width(&spans);
     let mut first = true;
     for (item, form) in items.iter().zip(&at).filter(|(item, _)| !item.slot.left()) {
@@ -412,6 +432,17 @@ mod tests {
                 ("○ 4".into(), "status"),
             ]
         );
+    }
+
+    #[test]
+    fn a_click_lands_on_voice_first_on_the_left() {
+        let mut items = busy();
+        let meter = vec![Span::raw("voice "), Span::raw("▁▁▁▁▂▅")];
+        items.push(Item::new(Slot::Voice, vec![meter]).opens("voice"));
+        let (line, opens) = lay(items, 160);
+        assert!(text(&line.spans).starts_with("voice ▁▁▁▁▂▅ · "));
+        assert_eq!(opens[0], (0..12, "voice"));
+        assert_eq!(opens.len(), 5);
     }
 
     #[test]

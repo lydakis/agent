@@ -8,7 +8,11 @@ import sys
 import time
 import unittest
 
-from tests.test_runtime import ModelFixture
+import http.server
+import queue
+import threading
+
+from tests.test_runtime import AnthropicModel, ModelFixture
 from bench.runtime_client import PROTECTING, Client, node_item
 from bench.targets import clean_env
 
@@ -23,6 +27,14 @@ def calls(*called):
 def grouped(bot, **settings):
     """A bot's settings as Sonny makes them: its namespace is its name up to the first dot."""
     return {'namespace': bot.split('.', 1)[0], **settings}
+
+
+def provider(handler):
+    model = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    model.requests = queue.Queue()
+    model.daemon_threads = True
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    return model
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
@@ -67,19 +79,7 @@ class AgentToolsTests(ModelFixture):
         self.assertIn('invalid_tool_arguments', self.output(client, 'shop.lead', 'send_message-1'))
         self.assertEqual(client.request('messages', bot='shop.fix', after=0)['result']['messages'], [])
 
-    def test_a_message_may_not_interrupt_an_agent_the_caller_did_not_make(self):
-        client = self.client(TOOLS)
-        for bot in ('shop.lead', 'shop.other'):
-            client.request('create', bot=bot, workspace=str(self.path), settings=grouped(bot))
-        busy = client.request('submit', bot='shop.other', request_id='busy', prompt='wait')['result']['message']
-        self.run_calls(client, 'shop.lead', 'go',
-                       ('send_message', {'to': 'shop.other', 'message': 'stop', 'interrupt': True}))
-        refused = self.output(client, 'shop.lead', 'send_message-1')
-        self.assertIn('not_permitted', refused)
-        self.assertIn('not made by this bot', refused)
-        client.request('interrupt', bot='shop.other', turn=busy)
-
-    def test_an_interrupt_stops_the_turn_of_an_agent_the_caller_made_and_queues_the_message(self):
+    def test_a_message_takes_no_interrupt_and_leaves_the_running_turn_going(self):
         client = self.client(TOOLS)
         lead = client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))['result']
         client.request('create', bot='shop.fix', workspace=str(self.path), settings=grouped('shop.fix'),
@@ -88,13 +88,11 @@ class AgentToolsTests(ModelFixture):
         self.model.requests.get(timeout=3)
         self.run_calls(client, 'shop.lead', 'go',
                        ('send_message', {'to': 'shop.fix', 'message': 'do this instead', 'interrupt': True}))
-        sent = json.loads(self.output(client, 'shop.lead', 'send_message-1'))
-        self.assertEqual(sent['interrupted_turn'], busy, sent)
-        self.assertEqual(client.finished(busy)['data']['status'], 'interrupted')
-        message = int(sent['handle'].rsplit('/', 1)[1])
-        self.assertEqual(client.finished(message)['data']['status'], 'completed')
-        listed = {m['message']: m for m in client.request('messages', bot='shop.fix', after=0)['result']['messages']}
-        self.assertEqual(listed[message]['delivery'], 'queue')
+        self.assertIn('invalid_tool_arguments', self.output(client, 'shop.lead', 'send_message-1'))
+        listed = client.request('messages', bot='shop.fix', after=0)['result']['messages']
+        self.assertEqual([m['message'] for m in listed], [busy], listed)
+        self.assertEqual(client.request('inspect', bot='shop.fix')['result']['running_turn'], busy)
+        client.request('interrupt', bot='shop.fix', turn=busy)
 
     def test_a_message_still_in_line_is_replaced_and_one_taken_in_is_followed(self):
         import threading
@@ -189,6 +187,19 @@ class AgentToolsTests(ModelFixture):
                 break
             time.sleep(0.05)
         self.assertEqual(client.request('stats')['result']['sessions'], 1)
+
+    def test_an_agent_made_with_spawn_agent_takes_the_speed_of_the_turn_that_made_it(self):
+        # As it takes that turn's effort: the lead runs this turn at
+        # standard, so the agent it makes does too.
+        client = self.client(TOOLS)
+        client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead', speed='fast'))
+        turn = client.request('submit', bot='shop.lead', request_id='go', speed='standard',
+                              prompt=calls(('spawn_agent', {'name': 'review', 'message': 'look it over'})))
+        self.assertEqual(client.finished(turn['result']['message'])['data']['status'], 'completed')
+        review = client.request('inspect', bot='shop.review')['result']
+        self.assertEqual(review['settings']['speed'], 'standard', review['settings'])
+        # The lead's own is as it was.
+        self.assertEqual(client.request('inspect', bot='shop.lead')['result']['settings']['speed'], 'fast')
 
     def test_an_agent_made_with_spawn_agent_works_in_the_callers_project_folder_and_tools(self):
         client = self.client(TOOLS)
@@ -340,6 +351,73 @@ class AgentToolsTests(ModelFixture):
         helper = client.request('inspect', bot='shop.helper')['result']
         asked = client.request('inspect', bot='shop.asked')['result']
         self.assertEqual((helper['tools'], asked['tools']), (['echo', 'spawn_agent'], ['echo']))
+
+    def test_a_caller_kept_to_some_tools_makes_an_agent_of_its_sets_in_a_profile(self):
+        agents = self.path / '.agents' / 'agents'
+        agents.mkdir(parents=True)
+        (agents / 'lean.md').write_text('---\ndisallowedTools: echo\n---\nLean.\n')
+        client = self.client(TOOLS)
+        memory = {'name': 'memory', 'description': 'memory', 'parameters': {'type': 'object'}, 'answered_by': 'sonny'}
+        self.assertIn('result', client.request('declare_set', set='notes', tools=[memory]))
+        client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'),
+                       sets=['notes'])
+        client.request('fork', source='shop.lead', bot='shop.narrow', allow=['echo', 'spawn_agent'])
+        # A profile that takes away a tool keeps it from what the caller may
+        # not pass on, as a helper made without one is.
+        self.run_calls(client, 'shop.narrow', 'go',
+                       ('spawn_agent', {'name': 'helper', 'message': 'q'}),
+                       ('spawn_agent', {'name': 'lean', 'message': 'q', 'profile': 'lean'}))
+        helper = client.request('inspect', bot='shop.helper')['result']
+        lean = client.request('inspect', bot='shop.lean')['result']
+        self.assertEqual((helper.get('declared') or [], lean.get('declared') or []), ([], []), (helper, lean))
+        self.assertEqual(lean['tools'], ['spawn_agent'])
+
+    def test_a_profile_takes_away_what_its_disallowed_tools_name(self):
+        agents = self.path / '.agents' / 'agents'
+        agents.mkdir(parents=True)
+        (agents / 'lean.md').write_text('---\ndisallowedTools: echo, memory, Bash(git push *)\n---\nLean.\n')
+        (agents / 'listed.md').write_text('---\ntools: [echo, wait]\ndisallowedTools: [echo]\n---\nListed.\n')
+        (agents / 'plain.md').write_text('---\ndescription: Plain\n---\nPlain.\n')
+        declare = [{'name': 'memory', 'description': 'Notes.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny', 'inherit': 2},
+                   {'name': 'ask', 'description': 'Ask.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny'}]
+        client = self.client(TOOLS)
+        made = client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'),
+                              declare=declare)
+        self.assertIn('result', made, made)
+        self.run_calls(client, 'shop.lead', 'go',
+                       ('spawn_agent', {'name': 'lean', 'message': 'q', 'profile': 'lean'}),
+                       ('spawn_agent', {'name': 'listed', 'message': 'q', 'profile': 'listed'}),
+                       ('spawn_agent', {'name': 'plain', 'message': 'q', 'profile': 'plain'}))
+        inspect = lambda bot: client.request('inspect', bot=f'shop.{bot}')['result']
+        declared = lambda bot: {tool['name']: tool.get('inherit', True) for tool in inspect(bot).get('declared') or []}
+        # The daemon's tools and its maker's Sonny tools alike: none named.
+        self.assertEqual(inspect('lean')['tools'], [t for t in TOOLS.split(',') if t != 'echo'])
+        self.assertEqual(declared('lean'), {'ask': True})
+        # Taken first, so a tool its own list names too is gone.
+        self.assertEqual((inspect('listed')['tools'], declared('listed')), (['wait'], {'memory': 1, 'ask': True}))
+        # A profile without the key changes nothing.
+        self.assertEqual((inspect('plain')['tools'], declared('plain')),
+                         (TOOLS.split(','), {'memory': 1, 'ask': True}))
+
+    def test_a_profile_takes_away_a_tool_of_a_set_its_maker_follows(self):
+        agents = self.path / '.agents' / 'agents'
+        agents.mkdir(parents=True)
+        (agents / 'lean.md').write_text('---\ndisallowedTools: note, Bash(git push *)\n---\nLean.\n')
+        client = self.client(TOOLS)
+        tool = lambda name: {'name': name, 'description': name, 'parameters': {'type': 'object'},
+                             'answered_by': 'sonny'}
+        self.assertIn('result', client.request('declare_set', set='notes', tools=[tool('memory'), tool('note')]))
+        made = client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'),
+                              sets=['notes'])
+        self.assertIn('result', made, made)
+        self.run_calls(client, 'shop.lead', 'go',
+                       ('spawn_agent', {'name': 'lean', 'message': 'q', 'profile': 'lean'}))
+        lean = client.request('inspect', bot='shop.lean')['result']
+        self.assertEqual(lean['sets'], ['notes'], lean)
+        self.assertIn('note', lean['select']['remove'])
+        self.assertEqual([tool['name'] for tool in lean['declared']], ['memory'])
 
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_profile_starts_its_agent_in_its_sandbox_and_never_looser(self):
@@ -564,3 +642,128 @@ class AgentToolsTests(ModelFixture):
         # `*` is a pattern: a person's connection closes every open bot.
         every = client.request('close', bot='*')['result']
         self.assertEqual([c['bot'] for c in every['closed']], ['shop.lead', 'shop.other'], every)
+
+    def test_a_record_names_tools_and_variables_and_leaves_instructions_and_values_out(self):
+        declare = [{'name': 'memory', 'description': 'Notes.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny'},
+                   {'name': 'ask', 'description': 'Ask.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny'}]
+        client = self.client(TOOLS)
+        for bot in ('shop.lead', 'shop.fix', 'web.lead'):
+            made = client.request('create', bot=bot, workspace=str(self.path), declare=declare,
+                                  settings=grouped(bot, env={'SHOP_TOKEN': 'synthetic-secret', 'MODE': 'x'}),
+                                  budget_tokens=90000, instructions='Secret instructions.')
+            self.assertIn('result', made, made)
+        # One that follows tool sets: the tools they resolve to, by name.
+        client.request('declare_set', set='base', tools=declare[:1])
+        made = client.request('create', bot='shop.sets', workspace=str(self.path), settings=grouped('shop.sets'),
+                              sets=['base', 'later'], declare=declare[1:], select={'remove': ['ask']})
+        self.assertIn('result', made, made)
+        self.run_calls(client, 'shop.lead', 'go',
+                       ('list_agents', {'record': True}),
+                       ('list_agents', {'record': True, 'name': '*.lead', 'limit': 1}),
+                       ('list_agents', {'record': True, 'usage': True, 'since_ms': 0}),
+                       ('list_agents', {'record': True, 'approvals': True}))
+        text = self.output(client, 'shop.lead', 'list_agents-1')
+        self.assertNotIn('synthetic-secret', text)
+        self.assertNotIn('Secret instructions', text)
+        own = json.loads(text)
+        self.assertEqual([a['name'] for a in own['bots']], ['shop.fix', 'shop.lead', 'shop.sets'])
+        fix, lead, follows = own['bots']
+        self.assertEqual((follows['sets'], follows['select'], follows['missing_sets'], follows['declared']),
+                         (['base', 'later'], {'remove': ['ask']}, ['later'], ['memory']))
+        self.assertNotIn('sets', lead)
+        # The listing's row, and the record beside it.
+        self.assertEqual((lead['status'], lead['model'], lead['workspace']),
+                         ('running', 'openai/synthetic-model', str(self.path)))
+        self.assertEqual(lead['tools'], TOOLS.split(','))
+        self.assertEqual(lead['declared'], ['memory', 'ask'])
+        self.assertEqual(lead['settings']['env'], ['MODE', 'SHOP_TOKEN'])
+        self.assertEqual(lead['settings']['namespace'], 'shop')
+        self.assertEqual((lead['budget_tokens'], lead['budget_counts'], lead['gates']), (90000, 'tokens', []))
+        self.assertIn('tokens_used', lead)
+        for kept_out in ('instructions', 'compaction_instructions', 'bot_id', 'head', 'declared_digest'):
+            self.assertNotIn(kept_out, lead)
+        inspected = client.request('inspect', bot='shop.fix')['result']
+        self.assertEqual({k: v for k, v in fix['settings'].items() if k != 'env'},
+                         {k: v for k, v in inspected['settings'].items() if k != 'env'})
+        # Same name pattern and pages as the listing.
+        first = json.loads(self.output(client, 'shop.lead', 'list_agents-2'))
+        self.assertEqual(([a['name'] for a in first['bots']], first['next_after']), (['shop.lead'], 'shop.lead'))
+        # One mode a call.
+        for call in ('list_agents-3', 'list_agents-4'):
+            self.assertIn('one at a time', self.output(client, 'shop.lead', call))
+
+
+    def test_usage_sums_each_routes_tokens_by_bot_and_model_and_nothing_else(self):
+        # Every provider route: OpenAI and Anthropic direct, and Bedrock
+        # Mantle and Runtime for Claude and GPT, each a wire family the
+        # daemon speaks, bound here to local endpoints under Bedrock's
+        # model ids, since only Bedrock's own hosts are signed.
+        claude = provider(AnthropicModel)
+        # Bedrock's ids for Claude, Mantle's and Runtime's.
+        claude.more_models = ('anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5-v1:0')
+        # And for GPT.
+        self.model.models = ('synthetic-model', 'openai.gpt-oss-120b', 'openai.gpt-6-2-v1:0')
+        self.addCleanup(claude.server_close)
+        self.addCleanup(claude.shutdown)
+        messages = f'http://127.0.0.1:{claude.server_port}/v1'
+        routes = {
+            'shop.openai': 'openai/synthetic-model',
+            'shop.anthropic': 'anthropic/synthetic-claude',
+            'shop.mantle-claude': 'mantle-claude/anthropic.claude-opus-5-5',
+            'shop.mantle-gpt': 'mantle-gpt/openai.gpt-oss-120b',
+            'shop.runtime-claude': 'runtime-claude/us.anthropic.claude-opus-5-5-v1:0',
+            'shop.runtime-gpt': 'runtime-gpt/openai.gpt-6-2-v1:0',
+        }
+        extra = ('--provider', f'anthropic=anthropic,{messages},ANTHROPIC_TEST_KEY',
+                 '--provider', f'mantle-claude=anthropic,{messages},ANTHROPIC_TEST_KEY',
+                 '--provider', f'mantle-gpt=responses,{self.url}',
+                 '--provider', f'runtime-claude=anthropic,{messages},ANTHROPIC_TEST_KEY',
+                 '--provider', f'runtime-gpt=responses,{self.url}', *PROTECTING)
+        client = Client(self.binary, self.path / 'state.sqlite', self.url, TOOLS, extra=extra,
+                        env={**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'})
+        self.addCleanup(client.close)
+        started = int(time.time() * 1000) - 1000
+        for n, (bot, model) in enumerate(routes.items()):
+            made = client.request('create', bot=bot, model=model, workspace=str(self.path),
+                                  settings=grouped(bot), tools=['echo', 'shell'])
+            self.assertIn('result', made, made)
+            turn = client.request('submit', bot=bot, request_id=f'u{n}', prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed', bot)
+        client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))
+        self.run_calls(client, 'shop.lead', 'go',
+                       ('list_agents', {'usage': True, 'since_ms': started}),
+                       ('list_agents', {'usage': True, 'since_ms': started, 'name': 'shop.runtime-claude'}),
+                       ('list_agents', {'usage': True, 'since_ms': started, 'limit': 2}),
+                       ('list_agents', {'usage': True}),
+                       ('list_agents', {'usage': True, 'since_ms': started, 'after': 'shop.a'}),
+                       ('list_agents', {'since_ms': started}))
+        spent = json.loads(self.output(client, 'shop.lead', 'list_agents-1'))
+        op = client.request('usage', name='shop.*', since_ms=started, limit=50)['result']
+        tokens = ('turns', 'input_tokens', 'cached_input_tokens', 'output_tokens')
+        # Each route's turns by the usage op's own sums, tokens alone; the
+        # lead's turn, which made the call, ran on after it.
+        by_bot = lambda rows: {row['bot']: {k: row[k] for k in tokens} for row in rows if row['bot'] != 'shop.lead'}
+        self.assertEqual(by_bot(spent['bots']), by_bot(op['bots']))
+        self.assertEqual(set(by_bot(spent['bots'])), set(routes))
+        self.assertEqual(spent['turns'], len(routes) + 1)
+        listed = {row['model']: row for row in spent['models']}
+        for bot, model in routes.items():
+            row = listed[model]
+            # The lead's turn runs on OpenAI's too.
+            self.assertEqual((row['turns'], row['speed']), (1 + (bot == 'shop.openai'), 'standard'), (bot, row))
+            self.assertGreater(row['input_tokens'] + row['output_tokens'], 0, (bot, row))
+            self.assertIn('cache_write_tokens', row)
+        for row in [spent, *spent['bots'], *spent['models']]:
+            for timing in ('time', 'model_ms', 'first_token_ms', 'daemon_ms', 'bot_id', 'origins', 'series'):
+                self.assertNotIn(timing, row)
+        # A whole name is that bot's own, by its model.
+        one = json.loads(self.output(client, 'shop.lead', 'list_agents-2'))
+        self.assertEqual(([b['bot'] for b in one['bots']], len(one['models']), one['turns']),
+                         (['shop.runtime-claude'], 1, 1))
+        # limit lists those that spent most, the rest summed.
+        top = json.loads(self.output(client, 'shop.lead', 'list_agents-3'))
+        self.assertEqual((len(top['bots']), top['other_bots']['bots']), (2, len(op['bots']) - 2))
+        for refused in ('list_agents-4', 'list_agents-5', 'list_agents-6'):
+            self.assertIn('usage takes a since_ms', self.output(client, 'shop.lead', refused))

@@ -36,7 +36,7 @@ pub struct Embedded {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     size: (u16, u16),
     copied: Arc<Mutex<Vec<String>>>,
-    opened: Arc<Mutex<Option<(String, bool)>>>,
+    opened: Arc<Mutex<Option<Opened>>>,
     /// The program gave the keys back since last asked ([`give_back`]).
     left: Arc<AtomicBool>,
     /// The program asked for color-scheme reports (mode 2031).
@@ -62,6 +62,9 @@ impl Embedded {
         drawn: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         let (rows, cols) = (rows.max(2), cols.max(10));
+        // Its terminal's two ends are made, as a pipe is, and it starts,
+        // while no other start can catch them (`agent_client::process`).
+        let held = agent_client::process::held();
         let pty = portable_pty::native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -74,6 +77,7 @@ impl Embedded {
             .slave
             .spawn_command(command)
             .map_err(|e| e.to_string())?;
+        drop(held);
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
         let mut input = pty.master.take_writer().map_err(|e| e.to_string())?;
@@ -144,14 +148,17 @@ impl Embedded {
                             }
                         }
                         Piece::Opens(asked) => {
-                            let (bot, land) = match asked.strip_suffix(LAND) {
-                                Some(bot) => (bot, true),
-                                None => (asked, false),
+                            let (bot, land, turn) = match asked.strip_suffix(LAND) {
+                                Some(bot) => (bot, true, None),
+                                None => match turn_of(asked) {
+                                    Some((bot, turn)) => (bot, false, Some(turn)),
+                                    None => (asked, false, None),
+                                },
                             };
                             if let Some(bot) = agent_name(bot)
                                 && let Ok(mut opened) = opens.lock()
                             {
-                                *opened = Some((bot, land));
+                                *opened = Some((bot, land, turn));
                             }
                         }
                     }
@@ -197,8 +204,8 @@ impl Embedded {
 
     /// The agent the program, an agent's Sonny, asked to show in its
     /// place since last asked ([`open_here`]), if it asked, and whether it
-    /// lands on what that agent needs.
-    pub fn opened(&self) -> Option<(String, bool)> {
+    /// lands on what that agent needs, or on the start of a turn.
+    pub fn opened(&self) -> Option<Opened> {
         self.opened.lock().ok().and_then(|mut opened| opened.take())
     }
 
@@ -441,6 +448,10 @@ enum Piece<'a> {
 const COPY: &[u8] = b"\x1b]52;";
 /// The longest copy waited for over reads; a longer one is let through.
 const MOST_COPIED: usize = 8 << 20;
+/// An agent a program asked to show in its place: its name, whether it
+/// lands on what the agent needs, and the turn it lands on, if one.
+pub type Opened = (String, bool, Option<i64>);
+
 /// Where an agent's Sonny drawn in a pane asks the Sonny it is drawn in
 /// to show another agent there instead (`/switch` in the pane): an OSC of
 /// Sonny's own, `OPEN` `AGENT` and ST, which no terminal reads.
@@ -448,6 +459,9 @@ const OPEN: &[u8] = b"\x1b]7700;open=";
 /// After the agent's name in an [`OPEN`]: it lands on what the agent
 /// needs, as one gone to from its row in `/status` or by `alt+n` does.
 const LAND: &[u8] = b";land";
+/// After the agent's name in an [`OPEN`], instead: it lands on the start
+/// of this turn, as one a `/problems` report names.
+const TURN: &[u8] = b";turn=";
 /// The longest agent name an [`OPEN`] carries.
 const MOST_OPENED: usize = 256;
 
@@ -475,11 +489,12 @@ pub static GAVE_BACK: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 
 /// Asks the Sonny this one is drawn in to show `bot` in its place, as
 /// a click on an agent's name opens it there, landing on what it needs
-/// with `land`; a terminal ignores it.
-pub fn open_here(bot: &str, land: bool) {
-    let land = match land {
-        true => ";land",
-        false => "",
+/// with `land`, else on the start of `turn`; a terminal ignores it.
+pub fn open_here(bot: &str, land: bool, turn: Option<i64>) {
+    let land = match (land, turn) {
+        (true, _) => ";land".to_owned(),
+        (false, Some(turn)) => format!(";turn={turn}"),
+        (false, None) => String::new(),
     };
     // A test says nothing to the terminal it is run in: what it asked is
     // kept for it to read.
@@ -496,6 +511,18 @@ pub fn open_here(bot: &str, land: bool) {
 /// What a test's Sonny asked the one it is drawn in to show.
 #[cfg(test)]
 pub static OPENED_HERE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The agent's name and the turn an [`OPEN`] carried after it ([`TURN`]).
+fn turn_of(asked: &[u8]) -> Option<(&[u8], i64)> {
+    let at = asked
+        .windows(TURN.len())
+        .rposition(|window| window == TURN)?;
+    let turn = std::str::from_utf8(&asked[at + TURN.len()..])
+        .ok()?
+        .parse()
+        .ok()?;
+    Some((&asked[..at], turn))
+}
 
 /// An agent's name an [`OPEN`] carried, if it reads as one.
 fn agent_name(bytes: &[u8]) -> Option<String> {
@@ -889,6 +916,13 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_to_show_an_agent_on_a_turn_carries_the_turn() {
+        assert_eq!(turn_of(b"shop.fix;turn=42"), Some((&b"shop.fix"[..], 42)));
+        assert_eq!(turn_of(b"shop.fix"), None);
+        assert_eq!(turn_of(b"shop.fix;turn=x"), None);
+    }
+
+    #[test]
     fn a_program_s_ask_to_show_an_agent_is_read_once() {
         // It stays on after asking: macOS drops what a terminal holds
         // unread once its program's side closes, as a printf's at once.
@@ -909,7 +943,7 @@ mod tests {
             }
         };
         // The last asked wins, its landing with it.
-        assert_eq!(opened, ("shop.web".to_owned(), true));
+        assert_eq!(opened, ("shop.web".to_owned(), true, None));
         assert_eq!(program.opened(), None);
     }
 

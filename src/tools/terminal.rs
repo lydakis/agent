@@ -4,7 +4,8 @@
 //! its command exits or is killed, across turns, and reports its end on its
 //! proc handle as a background command does.
 use super::{
-    Cord, DRAIN_PAUSE, MAX_YIELD_MS, Outcome, PREVIEW_BYTES, Redacting, Registry, Stopper, sh,
+    Cord, DRAIN_PAUSE, Decoding, MAX_YIELD_MS, Outcome, PREVIEW_BYTES, Registry, STOP_GRACE,
+    Stopper, sh,
 };
 use crate::{Error, Result, fail_with, sandbox::Policy};
 use serde_json::{Value, json};
@@ -65,9 +66,9 @@ pub fn peek(terminals: &Terminals, handle: i64) -> Option<super::Peek> {
 struct State {
     /// Output not yet read: at most its last `PREVIEW_BYTES`.
     unread: Vec<u8>,
-    /// The output read so far, redacted as one stream: what may still be
-    /// redacted is held across reads.
-    redacting: Redacting,
+    /// The output read so far, decoded as one stream: a character cut at
+    /// a read's end is held for the next.
+    decoding: Decoding,
     dropped: u64,
     /// How the command ended, with what it wrote that no write read.
     end: Option<(Value, String)>,
@@ -77,25 +78,96 @@ struct State {
 impl State {
     /// Keep `bytes`, the command's next output, for the next read: at most
     /// the last `PREVIEW_BYTES` unread. Whether any were dropped; the
-    /// stream is redacted afresh after a gap, as the text the read tells
-    /// reads, and what it held from before the gap goes with the gap.
+    /// stream is decoded afresh after a gap, and what it held from before
+    /// the gap goes with the gap.
     fn push(&mut self, bytes: &[u8]) -> bool {
         self.unread.extend_from_slice(bytes);
         let over = self.unread.len().saturating_sub(PREVIEW_BYTES);
         if over > 0 {
             self.unread.drain(..over);
             self.dropped += over as u64;
-            self.redacting.restart();
+            self.decoding.restart();
         }
         over > 0
     }
 }
 
+/// A stopped terminal's [`Terminal::end`], which comes when this drops: once
+/// its grace has passed, or as the daemon ends, with the task waiting it out.
+struct Ending(Arc<Terminal>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 impl Terminal {
+    /// Stop the command as Codex stops a cancelled one: SIGTERM to its
+    /// group and the job in the terminal's foreground, then, once it has
+    /// ended or `STOP_GRACE` has passed, [`end`](Self::end). A task of its
+    /// own waits out the grace; with no runtime to run it, the end comes at
+    /// once.
+    fn kill(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.end();
+        };
+        let ending = Ending(self.clone());
+        drop(runtime.spawn(async move {
+            let terminal = &ending.0;
+            terminal.terminate().await;
+            let mut exited = terminal.exited.clone();
+            let _ = tokio::time::timeout(STOP_GRACE, exited.wait_for(|e| *e)).await;
+        }));
+    }
+
+    /// SIGTERM to the command's group and the job in the terminal's
+    /// foreground, while it runs. Sandboxed on Linux, both are
+    /// bubblewrap's, which SIGTERM would end with its namespace before the
+    /// command could act on it: the group the namespace's init leads, where
+    /// the command runs, is sent it instead.
+    async fn terminate(&self) {
+        #[cfg(target_os = "linux")]
+        if self.sandbox.is_some() {
+            if self.ended() {
+                return;
+            }
+            let inits = super::namespace_inits(self.group as u32).await;
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.end.is_none() {
+                for init in inits {
+                    // SAFETY: kill takes no pointers; the group is in this
+                    // command's namespace.
+                    unsafe { libc::kill(-init, libc::SIGTERM) };
+                }
+            }
+            return;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.end.is_none() {
+            // SAFETY: kill and tcgetpgrp take no pointers; the group and
+            // the terminal are this command's own.
+            unsafe {
+                libc::kill(-self.group, libc::SIGTERM);
+                let foreground = libc::tcgetpgrp(self.master.get_ref().as_raw_fd());
+                if foreground > 0 {
+                    libc::kill(-foreground, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    /// Whether the command has ended, after which its group's number may
+    /// be another's.
+    #[cfg(target_os = "linux")]
+    fn ended(&self) -> bool {
+        (self.state.lock().unwrap_or_else(|e| e.into_inner()).end).is_some()
+    }
+
     /// End the command's whole session: its own group, the job in the
     /// terminal's foreground, and, looked up off the runtime thread, every
     /// other group a shell with job control made in it.
-    fn kill(&self) {
+    fn end(&self) {
         // Only while the command runs: after its end the group's number
         // may be another's.
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,7 +229,7 @@ impl Terminal {
         let dropped = std::mem::take(&mut state.dropped);
         let (text, end) = match &mut state.end {
             Some((end, rest)) => (std::mem::take(rest), Some(end.clone())),
-            None => (text(&mut state.unread, &mut state.redacting), None),
+            None => (text(&mut state.unread, &mut state.decoding), None),
         };
         drop(guard);
         report(Some(handle), text, dropped, end)
@@ -192,7 +264,7 @@ fn least_used(
         .cloned()
 }
 
-/// A start's, a write's, or an end's result: the output, redacted, and how
+/// A start's, a write's, or an end's result: the output, and how
 /// the command ended once it has, or that it runs.
 fn report(handle: Option<i64>, text: String, dropped: u64, end: Option<Value>) -> Outcome {
     let mut output = json!({"output":text});
@@ -219,26 +291,24 @@ fn report(handle: Option<i64>, text: String, dropped: u64, end: Option<Value>) -
     }
 }
 
-/// What was read, redacted, keeping for the next read the carriage
-/// returns at its end, which a newline may follow; a terminal's line ends
-/// read as plain newlines before they are redacted, as a program wrote
-/// them. The stream holds what more output may still redact: a character
-/// or a credential.
-fn text(unread: &mut Vec<u8>, redacting: &mut Redacting) -> String {
+/// What was read, keeping for the next read the carriage returns at its
+/// end, which a newline may follow; a terminal's line ends read as plain
+/// newlines, as a program wrote them. The stream holds a character that
+/// more output finishes.
+fn text(unread: &mut Vec<u8>, decoding: &mut Decoding) -> String {
     let mut whole = unread.len();
     while whole > 0 && unread[whole - 1] == b'\r' {
         whole -= 1;
     }
     let rest = unread.split_off(whole);
     let read = std::mem::replace(unread, rest);
-    redacting.feed(&lines(&read))
+    decoding.feed(&lines(&read))
 }
 
-/// The rest of what was read at the command's end, redacted: nothing more
-/// is held.
-fn last(unread: &mut Vec<u8>, mut redacting: Redacting) -> String {
-    let mut read = redacting.feed(&lines(&std::mem::take(unread)));
-    read.push_str(&redacting.finish());
+/// The rest of what was read at the command's end: nothing more is held.
+fn last(unread: &mut Vec<u8>, mut decoding: Decoding) -> String {
+    let mut read = decoding.feed(&lines(&std::mem::take(unread)));
+    read.push_str(&decoding.finish());
     read
 }
 
@@ -450,7 +520,7 @@ impl Registry {
             }
             let (master, slave) = open()?;
             let (mut process, ended) = sh(
-                &command,
+                &["-c", &command],
                 &workspace,
                 self,
                 &environment,
@@ -502,7 +572,7 @@ impl Registry {
             group,
             state: Mutex::new(State {
                 unread: Vec::new(),
-                redacting: Redacting::new(self.credentials.clone()),
+                decoding: Decoding::default(),
                 dropped: 0,
                 end: None,
                 used: Instant::now(),
@@ -534,7 +604,6 @@ impl Registry {
         }
         let reader = {
             let terminal = terminal.clone();
-            let mut redacting = Redacting::new(self.credentials.clone());
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 16 * 1024];
                 loop {
@@ -554,12 +623,9 @@ impl Registry {
                     match read {
                         Err(_) => continue,
                         // An end of file, or the far end gone (EIO).
-                        Ok(Ok(0) | Err(_)) => {
-                            terminal.peek.end(&mut redacting);
-                            return;
-                        }
+                        Ok(Ok(0) | Err(_)) => return,
                         Ok(Ok(n)) => {
-                            terminal.peek.feed(&mut redacting, &buffer[..n]);
+                            terminal.peek.feed(&buffer[..n]);
                             let dropping = {
                                 let mut state =
                                     terminal.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -577,7 +643,7 @@ impl Registry {
             })
         };
         {
-            let (registry, terminal) = (self.clone(), terminal.clone());
+            let terminal = terminal.clone();
             tokio::spawn(async move {
                 let status = child.wait().await;
                 // What the command wrote last is still on its way; a process
@@ -616,11 +682,8 @@ impl Registry {
                 let last = {
                     let mut state = terminal.state.lock().unwrap_or_else(|e| e.into_inner());
                     let state = &mut *state;
-                    let redacting = std::mem::replace(
-                        &mut state.redacting,
-                        Redacting::new(registry.credentials.clone()),
-                    );
-                    let rest = last(&mut state.unread, redacting);
+                    let decoding = std::mem::take(&mut state.decoding);
+                    let rest = last(&mut state.unread, decoding);
                     let last = report(None, rest.clone(), state.dropped, Some(end.clone()));
                     state.end = Some((end, rest));
                     last
@@ -800,39 +863,32 @@ fn not_running<T>(handle: i64) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Redacting, last, lines, text};
-    use crate::tools::Credentials;
+    use super::{Decoding, last, lines, text};
 
-    /// A running terminal's reads, redacted as one stream.
+    /// A running terminal's reads, decoded as one stream.
+    #[derive(Default)]
     struct Reads {
         unread: Vec<u8>,
-        redacting: Redacting,
+        decoding: Decoding,
     }
 
     impl Reads {
-        fn new(credentials: &Credentials) -> Self {
-            Reads {
-                unread: Vec::new(),
-                redacting: Redacting::new(credentials.clone()),
-            }
-        }
-
-        /// `more` read as the terminal's next output, redacted.
+        /// `more` read as the terminal's next output.
         fn read(&mut self, more: &[u8]) -> String {
             self.unread.extend_from_slice(more);
-            text(&mut self.unread, &mut self.redacting)
+            text(&mut self.unread, &mut self.decoding)
         }
 
         /// `more` read as the command's last output.
         fn end(mut self, more: &[u8]) -> String {
             self.unread.extend_from_slice(more);
-            last(&mut self.unread, self.redacting)
+            last(&mut self.unread, self.decoding)
         }
     }
 
     #[test]
     fn a_character_split_across_reads_waits_for_its_end() {
-        let mut reads = Reads::new(&Credentials::default());
+        let mut reads = Reads::default();
         let typed = "a\r\r\né".as_bytes();
         let (head, last) = typed.split_at(typed.len() - 1);
         assert_eq!(reads.read(head), "a\n");
@@ -840,36 +896,19 @@ mod tests {
         assert!(reads.unread.is_empty());
     }
 
+    /// What a terminal prints reads as printed however the reads cut it,
+    /// a secret it shows included, as Codex shows a command's output.
     #[test]
-    fn a_credential_split_across_reads_is_redacted_whole() {
-        let credentials = Credentials::default();
-        credentials.set("KEY", "sk-secret-1234");
-        let mut reads = Reads::new(&credentials);
-        assert_eq!(reads.read(b"key: sk-sec"), "key: ");
-        assert_eq!(reads.read(b"ret-1234\r\n> "), "[redacted by agent]\n> ");
-        // A whole credential that ends with another's start waits for what
-        // follows, which may finish the other.
-        credentials.set("OTHER", "sk-example-s");
-        let mut reads = Reads::new(&credentials);
-        assert_eq!(reads.read(b"sk-example-s"), "");
-        assert_eq!(reads.read(b"\n> "), "[redacted by agent]\n> ");
-        // A command's end holds nothing back.
-        assert_eq!(Reads::new(&credentials).end(b"sk-"), "sk-");
-    }
-
-    #[test]
-    fn reads_cut_anywhere_redact_as_the_whole() {
-        let credentials = Credentials::default();
-        credentials.set("KEY", "sk-secret-1234");
+    fn reads_cut_anywhere_read_as_the_whole() {
         let typed = "$ export MY_PASSWORD=abcd1234efgh\r\n$ echo $KEY\r\nsk-secret-1234\r\n\
-            {\"token\": \"zz9zz9zz9zz9\"}\r\nPassword: hunter22x\r\n$ ";
-        let typed_lines = String::from_utf8(lines(typed.as_bytes())).unwrap();
-        let whole = credentials.redact(typed_lines);
+            {\"token\": \"zz9zz9zz9zz9\"}\r\nPassword: hunter22x é\r\n$ ";
+        let whole = String::from_utf8(lines(typed.as_bytes())).unwrap();
+        assert!(whole.contains("\nsk-secret-1234\n"));
         for cut in 1..typed.len() {
             for second in [cut + 1, cut + 7, typed.len()] {
                 let second = second.min(typed.len());
                 let bytes = typed.as_bytes();
-                let mut reads = Reads::new(&credentials);
+                let mut reads = Reads::default();
                 let mut shown = reads.read(&bytes[..cut]);
                 shown += &reads.read(&bytes[cut..second]);
                 shown += &reads.end(&bytes[second..]);
@@ -879,26 +918,24 @@ mod tests {
     }
 
     #[test]
-    fn output_after_a_gap_is_redacted_afresh() {
-        let credentials = Credentials::default();
-        credentials.set("KEY", "sk-secret-1234");
+    fn output_after_a_gap_is_decoded_afresh() {
         let mut state = super::State {
             unread: Vec::new(),
-            redacting: Redacting::new(credentials.clone()),
+            decoding: Decoding::default(),
             dropped: 0,
             end: None,
             used: tokio::time::Instant::now(),
         };
-        // A credential's start, held at the read's end.
-        assert!(!state.push(b"key sk-sec"));
-        assert_eq!(text(&mut state.unread, &mut state.redacting), "key ");
+        // A character's start, held at the read's end.
+        assert!(!state.push(b"key caf\xc3"));
+        assert_eq!(text(&mut state.unread, &mut state.decoding), "key caf");
         // It is dropped with the gap: what is kept reads as a text of its
-        // own, and a whole credential in it is still redacted.
+        // own.
         assert!(!state.push(&vec![b'x'; super::PREVIEW_BYTES]));
         assert!(state.push(b"sk-secret-1234\n"));
-        let shown = text(&mut state.unread, &mut state.redacting);
-        assert!(!shown.starts_with("sk-sec"), "{shown}");
-        assert!(shown.ends_with("x[redacted by agent]\n"), "{shown}");
+        let shown = text(&mut state.unread, &mut state.decoding);
+        assert!(!shown.starts_with('\u{fffd}'), "{shown}");
+        assert!(shown.ends_with("xsk-secret-1234\n"), "{shown}");
     }
 
     #[test]

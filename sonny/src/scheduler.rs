@@ -40,10 +40,6 @@ pub const VERB: &str = "scheduler";
 /// unique among the person's jobs, as launchd and systemd need, and no
 /// one's name, as Homebrew's `homebrew.mxcl.NAME` is no one's domain.
 const LABEL: &str = "sonny.scheduler.";
-/// What the label was before 0.9.0, which [`relabel`] moves off once.
-const OLD_LABEL: &str = "me.lydakis.agent.scheduler.";
-/// The record of [`relabel`] in `~/.agent/sonny/migrated`.
-pub const RELABELED: &str = "scheduler-label";
 /// The longest it sleeps: a clock set forward, a sleep that paused its
 /// timer, or a ring it missed is seen within this.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -221,50 +217,106 @@ fn start(scheduler: Scheduler, file: &Path, label: &str) -> Result<(), String> {
 /// run: its key, and the system's own words for the job's state.
 pub const NOT_RUNNING: &str = "scheduler_not_running";
 
+/// What a listing of the automations adds when the system could not be
+/// asked from where the listing runs, as in an agent's sandbox with no
+/// way to the user's service manager: its key, and the system's own
+/// words for why. The scheduler may well run; this shell cannot tell.
+pub const STATE_UNKNOWN: &str = "scheduler_state_unknown";
+
+/// What one read of the system said of this HOME's scheduler, when it
+/// did not say that it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// The service manager answered: the job does not run, in its own
+    /// words for its state, as `failed (Result: resources)`.
+    NotRunning(String),
+    /// The service manager could not be asked from here: its command
+    /// failed to run or exited with an error, or there is no user
+    /// manager to ask. The system's own words for why.
+    Unknown(String),
+}
+
+impl Read {
+    /// The key a listing of automations says it under.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Read::NotRunning(_) => NOT_RUNNING,
+            Read::Unknown(_) => STATE_UNKNOWN,
+        }
+    }
+    /// The system's own words.
+    pub fn words(&self) -> &str {
+        match self {
+            Read::NotRunning(words) | Read::Unknown(words) => words,
+        }
+    }
+}
+
 /// Whether this HOME's scheduler runs, as one read of the system says:
-/// none while it runs, else the service manager's own words for its
-/// state, as `failed (Result: resources)`. A fact only: nothing is
-/// started or changed.
-pub fn not_running() -> Option<String> {
+/// none while it runs. Only a read the service manager answered says it
+/// does not run; a read that could not be made says so apart, by the
+/// command's exit status and never by its words. A fact only: nothing
+/// is started or changed.
+pub fn read() -> Option<Read> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let label = label(&home);
     match Scheduler::here() {
-        Scheduler::Systemd => {
-            let manager = match UserManager::find() {
-                Ok(manager) => manager,
-                Err(error) => return Some(error),
-            };
-            let out = std::process::Command::new(systemctl())
-                .arg("--user")
-                .args([
-                    "show",
-                    &format!("{label}.service"),
-                    "--property=LoadState,ActiveState,SubState,Result,NRestarts",
-                ])
-                .env("XDG_RUNTIME_DIR", &manager.runtime)
-                .stdin(std::process::Stdio::null())
-                .output();
-            match out {
-                Ok(out) if out.status.success() => {
-                    systemd_state(&String::from_utf8_lossy(&out.stdout))
-                }
-                Ok(out) => Some(last_line(&out.stderr, &out.stdout)),
-                Err(error) => Some(format!("systemctl: {error}")),
+        Scheduler::Systemd => match UserManager::find() {
+            Ok(manager) => systemd_read(Path::new(systemctl()), &manager.runtime, &label),
+            Err(error) => Some(Read::Unknown(error)),
+        },
+        Scheduler::Launchd => launchd_read(Path::new("/bin/launchctl"), &launchd_domain(), &label),
+    }
+}
+
+/// `systemctl --user show` of the job, by `systemctl`. It answers for a
+/// unit it has no file of too (`LoadState=not-found`), so a failed exit
+/// is only ever a manager it could not reach.
+fn systemd_read(systemctl: &Path, runtime: &Path, label: &str) -> Option<Read> {
+    let out = agent_client::process::output(
+        std::process::Command::new(systemctl)
+            .arg("--user")
+            .args([
+                "show",
+                &format!("{label}.service"),
+                "--property=LoadState,ActiveState,SubState,Result,NRestarts",
+            ])
+            .env("XDG_RUNTIME_DIR", runtime)
+            .stdin(std::process::Stdio::null()),
+    );
+    match out {
+        Ok(out) if out.status.success() => {
+            systemd_state(&String::from_utf8_lossy(&out.stdout)).map(Read::NotRunning)
+        }
+        Ok(out) => Some(Read::Unknown(last_line(&out.stderr, &out.stdout))),
+        Err(error) => Some(Read::Unknown(format!("systemctl: {error}"))),
+    }
+}
+
+/// `launchctl print` of the job in `domain`, by `launchctl`. It fails for
+/// a job launchd has not loaded as for a launchd it could not reach, so
+/// when it fails the domain itself is printed: a domain that prints
+/// without the job is a job not loaded, which does not run.
+fn launchd_read(launchctl: &Path, domain: &str, label: &str) -> Option<Read> {
+    let print = |target: &str| {
+        agent_client::process::output(
+            std::process::Command::new(launchctl)
+                .args(["print", target])
+                .stdin(std::process::Stdio::null()),
+        )
+    };
+    match print(&format!("{domain}/{label}")) {
+        Ok(out) if out.status.success() => {
+            launchd_state(&String::from_utf8_lossy(&out.stdout)).map(Read::NotRunning)
+        }
+        Ok(out) => {
+            let words = last_line(&out.stderr, &out.stdout);
+            match print(domain).is_ok_and(|out| out.status.success()) {
+                true => Some(Read::NotRunning(words)),
+                false => Some(Read::Unknown(words)),
             }
         }
-        Scheduler::Launchd => {
-            let out = std::process::Command::new("/bin/launchctl")
-                .args(["print", &format!("{}/{label}", launchd_domain())])
-                .stdin(std::process::Stdio::null())
-                .output();
-            match out {
-                Ok(out) if out.status.success() => {
-                    launchd_state(&String::from_utf8_lossy(&out.stdout))
-                }
-                Ok(out) => Some(last_line(&out.stderr, &out.stdout)),
-                Err(error) => Some(format!("launchctl: {error}")),
-            }
-        }
+        Err(error) => Some(Read::Unknown(format!("launchctl: {error}"))),
     }
 }
 
@@ -388,13 +440,14 @@ impl UserManager {
     }
     /// `systemctl --user ARGS`, also fine when it exits with one of `fine`.
     pub(crate) fn run_allowing(&self, args: &[&str], fine: &[i32]) -> Result<(), String> {
-        let out = std::process::Command::new(systemctl())
-            .arg("--user")
-            .args(args)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("systemctl: {e}"))?;
+        let out = agent_client::process::output(
+            std::process::Command::new(systemctl())
+                .arg("--user")
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &self.runtime)
+                .stdin(std::process::Stdio::null()),
+        )
+        .map_err(|e| format!("systemctl: {e}"))?;
         match out.status.success() || out.status.code().is_some_and(|c| fine.contains(&c)) {
             true => Ok(()),
             false => Err(format!(
@@ -417,11 +470,12 @@ fn launchctl(args: &[&str]) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("automations_unsupported: launchd is macOS's".into());
     }
-    let out = std::process::Command::new("/bin/launchctl")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("launchctl: {e}"))?;
+    let out = agent_client::process::output(
+        std::process::Command::new("/bin/launchctl")
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("launchctl: {e}"))?;
     match out.status.success() {
         true => Ok(()),
         false => Err(format!(
@@ -472,28 +526,6 @@ pub(crate) fn let_go(scheduler: Scheduler, dir: &Path, label: &str) {
     }
 }
 
-/// The job under its label from before 0.9.0 in `home`, when there is
-/// one: let go of, its file removed, and the job made again by `make`,
-/// under [`LABEL`]. Whether it is done, so a job that could not be made
-/// is made at the next start.
-fn relabel(home: &Path, scheduler: Scheduler, make: impl FnOnce() -> Result<(), String>) -> bool {
-    let old = format!("{OLD_LABEL}{}", trigger::home_tag(home.as_os_str()));
-    let dir = scheduler.jobs(home);
-    let file = dir.join(format!("{old}{}", scheduler.suffix()));
-    if !file.exists() {
-        return true;
-    }
-    let_go(scheduler, &dir, &old);
-    let _ = std::fs::remove_file(&file);
-    match make() {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("{}", trigger::error_json(&error));
-            false
-        }
-    }
-}
-
 /// At Sonny's start: the job under its own label, runs this Sonny, when
 /// it ran one from elsewhere (an install that keeps each version in its
 /// own folder), even while the old one still answers its doorbell; and
@@ -503,12 +535,6 @@ pub fn at_start() {
     let Ok(places) = Places::home() else {
         return;
     };
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let record = home.join(".agent/sonny/migrated");
-        crate::upgrade::once(&record, RELABELED, || {
-            relabel(&home, Scheduler::here(), ensure)
-        });
-    }
     if stale()
         && let Err(error) = ensure()
     {
@@ -1084,15 +1110,15 @@ pub fn run() -> i32 {
     let mut kept = Kept::read(&places);
     let mut fleet = Fleet::new();
     let mut folder = None;
-    let mut last_look = std::time::Instant::now() - LOOK_EVERY;
-    let mut last_watch = std::time::Instant::now() - WATCH_EVERY;
+    let mut last_look: Option<std::time::Instant> = None;
+    let mut last_watch: Option<std::time::Instant> = None;
     let mut rang = true;
     let mut first = true;
     loop {
         if orphaned() {
             return let_job_go();
         }
-        let every_minute = last_look.elapsed() >= LOOK_EVERY;
+        let every_minute = due(last_look, LOOK_EVERY);
         // Sonny upgraded where it stays: the new one schedules from here.
         // So does a new one when the time zone changed, as the C library
         // keeps the zone it read at the start: its calendar times are
@@ -1157,9 +1183,9 @@ pub fn run() -> i32 {
             schedule.file(name, instant);
         }
         // Watched paths every two seconds, however often it wakes.
-        let watch = instant.duration_since(last_watch) >= WATCH_EVERY;
+        let watch = due(last_watch, WATCH_EVERY);
         if watch {
-            last_watch = instant;
+            last_watch = Some(instant);
         }
         fired |= schedule.pass(
             &mut fleet,
@@ -1188,15 +1214,24 @@ pub fn run() -> i32 {
             kept.write(&places);
         }
         if every_minute {
-            last_look = std::time::Instant::now();
+            last_look = Some(std::time::Instant::now());
         }
         // Asleep until the next time, a watched path's next look, a fire
         // run again, or a ring.
         let minute = Duration::from_secs((60 - now.rem_euclid(60)) as u64).min(LOOK_EVERY);
-        let watch_in = WATCH_EVERY.saturating_sub(last_watch.elapsed());
+        let watch_in = last_watch.map_or(Duration::ZERO, |at| {
+            WATCH_EVERY.saturating_sub(at.elapsed())
+        });
         let wake = schedule.wake(&fleet, minute, watch_in);
         rang = bell.wait(wake.max(Duration::from_millis(50)));
     }
+}
+
+/// Whether `every` has passed since `last`, or it never happened: at once
+/// on the first, as a machine up for less than `every` has no instant that
+/// far back to start from.
+pub(crate) fn due(last: Option<std::time::Instant>, every: Duration) -> bool {
+    last.is_none_or(|at| at.elapsed() >= every)
 }
 
 /// Read the definitions again: a new one is followed from the time kept
@@ -1235,7 +1270,13 @@ fn read_jobs(
         let read_job = std::fs::read_to_string(entry.path())
             .ok()
             .and_then(|text| Job::read(&text))
-            .and_then(|job| Some((trigger::trigger_of(&job.program)?.0.generation, job)));
+            .and_then(|job| {
+                let generation = match trigger::trigger_of(&job.program) {
+                    Some((trigger, _)) => trigger.generation,
+                    None => job.generation.clone()?,
+                };
+                Some((generation, job))
+            });
         let Some((generation, job)) = read_job else {
             if followed.remove(name).is_some() {
                 read.push(name.to_owned());
@@ -1330,14 +1371,15 @@ fn asked(places: &Places, name: &str) -> bool {
 
 /// Sonny itself with `args`, reaped with the fires.
 fn run_own(me: &Path, args: &[&str]) -> Option<libc::pid_t> {
-    std::process::Command::new(me)
-        .args(args)
-        .current_dir("/")
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| eprintln!("{}", trigger::error_json(&format!("{}: {e}", me.display()))))
-        .ok()
-        .map(|child| child.id() as libc::pid_t)
+    agent_client::process::spawn(
+        std::process::Command::new(me)
+            .args(args)
+            .current_dir("/")
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| eprintln!("{}", trigger::error_json(&format!("{}: {e}", me.display()))))
+    .ok()
+    .map(|child| child.id() as libc::pid_t)
 }
 
 /// `wait` run on a thread of its own, for a wait on another process (a
@@ -1407,7 +1449,8 @@ fn spawn(places: &Places, name: &str, job: &Job) -> Result<Option<libc::pid_t>, 
             Ok(())
         });
     }
-    let child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
+    let child =
+        agent_client::process::spawn(&mut command).map_err(|e| format!("{program}: {e}"))?;
     // The fire's copy keeps the lock; it is reaped with waitpid.
     Ok(Some(child.id() as libc::pid_t))
 }
@@ -1928,6 +1971,16 @@ fn civil_from_days(days: i64) -> (i32, u8, u8) {
 mod tests {
     use super::*;
 
+    /// The first look, watch and ping go at once, however long the period
+    /// and however briefly the machine has been up: there is no instant
+    /// that far back to start from (the scheduler started within a minute
+    /// of boot panicked, and systemd started it again every ten seconds).
+    #[test]
+    fn the_first_look_goes_at_once_on_a_machine_just_up() {
+        assert!(due(None, Duration::MAX));
+        assert!(!due(Some(std::time::Instant::now()), LOOK_EVERY));
+    }
+
     #[test]
     fn a_window_ending_while_it_waits_apart_ends_at_once() {
         // Another process holding the lock: the wait never ends by itself.
@@ -2070,8 +2123,38 @@ mod tests {
         (every, hourly)
     }
 
+    /// A timezone-specific check runs in a separate process so its clock
+    /// does not change under the other tests.
+    fn in_zone(test: &str, zone: &str) -> bool {
+        if std::env::var("TZ").as_deref() == Ok(zone) {
+            return true;
+        }
+        let me = std::env::current_exe().unwrap();
+        let out = agent_client::process::output(
+            std::process::Command::new(me)
+                .arg("--exact")
+                .arg(format!("scheduler::tests::{test}"))
+                .arg("--nocapture")
+                .env("TZ", zone),
+        )
+        .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     #[test]
     fn the_next_time_tries_no_time_of_the_day_before_the_first_it_may_be() {
+        if !in_zone(
+            "the_next_time_tries_no_time_of_the_day_before_the_first_it_may_be",
+            "UTC",
+        ) {
+            return;
+        }
         // Late in the day, every minute tried each time of the day before
         // it: 1,410 at 23:30. Now one, and one or two for a time an hour.
         let (every, hourly) = next_times_agree(clock(2026, 10, 30, 0, 0) + 11);
@@ -2081,24 +2164,10 @@ mod tests {
 
     #[test]
     fn the_next_time_agrees_across_the_nights_the_clock_changes() {
-        if std::env::var_os("AGENT_TEST_DST").is_none() {
-            let me = std::env::current_exe().unwrap();
-            let out = std::process::Command::new(me)
-                .args([
-                    "--exact",
-                    "scheduler::tests::the_next_time_agrees_across_the_nights_the_clock_changes",
-                    "--nocapture",
-                ])
-                .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !in_zone(
+            "the_next_time_agrees_across_the_nights_the_clock_changes",
+            "America/New_York",
+        ) {
             return;
         }
         // The days around 2026-11-01, when 01:00 to 02:00 comes twice, and
@@ -2157,6 +2226,7 @@ mod tests {
             environment: Vec::new(),
             calendar: Vec::new(),
             watch: None,
+            generation: None,
         };
         let mut followed: HashMap<String, Followed> = (0..10_000)
             .map(|i| {
@@ -2254,6 +2324,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar: Vec::new(),
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: 0,
@@ -2317,6 +2388,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar: Vec::new(),
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: 0,
@@ -2367,6 +2439,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar,
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: now,
@@ -2660,20 +2733,10 @@ mod tests {
     /// its TZ is no other test's.
     #[test]
     fn the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute() {
-        if std::env::var_os("AGENT_TEST_DST").is_none() {
-            let me = std::env::current_exe().unwrap();
-            let out = std::process::Command::new(me)
-                .args(["--exact", "scheduler::tests::the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute", "--nocapture"])
-                .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !in_zone(
+            "the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute",
+            "America/New_York",
+        ) {
             return;
         }
         // 2026-11-01 01:00 EST, the second 01:00 of that night.
@@ -2874,6 +2937,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar: trigger::every("1m", 0).unwrap().entries,
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: 0,
@@ -2913,6 +2977,86 @@ mod tests {
         f.next = Some(120);
         assert!(came("t", &mut f, true, 130, &mut kept));
         assert_eq!(kept["t"].1, 130);
+    }
+
+    #[test]
+    fn a_fire_that_asks_to_run_again_is_started_again_once_also_after_a_restart() {
+        let root = std::env::temp_dir().join(format!("sonny-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let places = Places::under(&root);
+        // Its time came at 90, and its fire started: the time is kept.
+        let mut schedule = Schedule {
+            followed: [("t".to_owned(), followed(false, Some(1), 0))].into(),
+            ..Schedule::default()
+        };
+        let at = std::time::Instant::now();
+        schedule.file("t", at);
+        let mut fleet = Fleet::new();
+        let mut kept = Kept::default();
+        let starts = std::cell::RefCell::new(Vec::new());
+        let mut spawn = |name: &str, _: &Job| {
+            starts.borrow_mut().push(name.to_owned());
+            Ok::<_, String>(Some(starts.borrow().len() as libc::pid_t))
+        };
+        let none = std::collections::HashSet::new();
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            90,
+            at,
+            false,
+            false,
+            &none,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(starts.borrow().len(), 1);
+        // It met a daemon newer than it, and left its ask to run again.
+        std::fs::create_dir_all(places.asks("t")).unwrap();
+        std::fs::write(places.asks("t").join("again.wake.90.1.0"), "").unwrap();
+        // Its end: started again, for that ask, and its time not again.
+        assert_eq!(fleet.ended(1).as_deref(), Some("t"));
+        let ended: std::collections::HashSet<String> = ["t".to_owned()].into();
+        let later = at + AGAIN_AFTER;
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            91,
+            later,
+            false,
+            false,
+            &ended,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(starts.borrow().len(), 2);
+        // A scheduler run again as the new Sonny before that fire ended:
+        // its first look finds the ask, its time kept, and starts it once.
+        let mut schedule = Schedule {
+            followed: [("t".to_owned(), followed(false, Some(1), 90))].into(),
+            ..Schedule::default()
+        };
+        schedule.file("t", later);
+        let mut fleet = Fleet::new();
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            91,
+            later,
+            false,
+            true,
+            &none,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(*starts.borrow(), ["t", "t", "t"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2985,38 +3129,11 @@ mod tests {
     }
 
     #[test]
-    fn the_job_under_its_old_label_is_made_again_under_one_that_names_no_one() {
-        let root = std::env::temp_dir().join(format!("relabel-{}", std::process::id()));
-        let home = root.join("home");
-        let scheduler = Scheduler::Launchd;
-        let dir = scheduler.jobs(&home);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn the_job_s_label_names_no_one() {
+        let home = std::env::temp_dir().join("label-home");
         let tag = trigger::home_tag(home.as_os_str());
-        let old = dir.join(format!("me.lydakis.agent.scheduler.{tag}.plist"));
-        std::fs::write(&old, "old").unwrap();
         assert_eq!(label(&home), format!("sonny.scheduler.{tag}"));
         assert!(!label(&home).contains("lydakis"));
-        // The new job could not be made: the old one is gone and it is
-        // tried again at the next start.
-        let mut made = 0;
-        assert!(!relabel(&home, scheduler, || {
-            made += 1;
-            Err("no".into())
-        }));
-        assert!(!old.exists());
-        std::fs::write(&old, "old").unwrap();
-        assert!(relabel(&home, scheduler, || {
-            made += 1;
-            Ok(())
-        }));
-        assert!(!old.exists());
-        // With none under the old label, nothing to make.
-        assert!(relabel(&home, scheduler, || {
-            made += 1;
-            Ok(())
-        }));
-        assert_eq!(made, 2);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3086,5 +3203,114 @@ mod tests {
             ),
             "Could not find service \"sonny.scheduler.0a\" in domain for user gui: 501"
         );
+    }
+
+    /// A folder of its own for a test's stand-in service manager.
+    fn stand_in_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("agent-scheduler-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_service_manager_that_could_not_be_asked_is_no_scheduler_stopped() {
+        let dir = stand_in_dir("systemctl");
+        let systemctl = dir.join("systemctl");
+        // 12-02: an agent's sandbox has no way to the user's bus.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\necho 'Failed to connect to bus: No data available' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            systemd_read(&systemctl, &dir, "sonny.scheduler.0a"),
+            Some(Read::Unknown(
+                "Failed to connect to bus: No data available".into()
+            ))
+        );
+        // A systemctl that is not there is the same: nothing was asked.
+        let gone = dir.join("no-systemctl");
+        let read = systemd_read(&gone, &dir, "sonny.scheduler.0a");
+        assert!(matches!(&read, Some(Read::Unknown(words)) if words.starts_with("systemctl: ")));
+        assert_eq!(read.as_ref().map(Read::key), Some(STATE_UNKNOWN));
+
+        // The manager answered that the job failed: not running, as before.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=failed\\nSubState=failed\\nResult=resources\\nNRestarts=5\\n'\n",
+        );
+        let read = systemd_read(&systemctl, &dir, "sonny.scheduler.0a");
+        assert_eq!(
+            read,
+            Some(Read::NotRunning(
+                "failed (Result: resources) · restart counter is at 5".into()
+            ))
+        );
+        assert_eq!(read.as_ref().map(Read::key), Some(NOT_RUNNING));
+        // Inactive, as a job stopped by hand.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nResult=success\\nNRestarts=0\\n'\n",
+        );
+        assert_eq!(
+            systemd_read(&systemctl, &dir, "sonny.scheduler.0a"),
+            Some(Read::NotRunning("inactive (dead)".into()))
+        );
+        // Active: nothing to say.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nResult=success\\nNRestarts=0\\n'\n",
+        );
+        assert_eq!(systemd_read(&systemctl, &dir, "sonny.scheduler.0a"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_launchd_has_not_loaded_is_not_running_and_a_launchd_not_reached_is_unknown() {
+        let dir = stand_in_dir("launchctl");
+        let launchctl = dir.join("launchctl");
+        // The domain prints; the job is not in it.
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\ncase \"$2\" in\n  */*/*) echo 'Bad request.' >&2; echo 'Could not find service \"sonny.scheduler.0a\" in domain for user gui: 501' >&2; exit 1 ;;\n  *) echo 'gui/501 = {'; echo '}' ;;\nesac\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            Some(Read::NotRunning(
+                "Could not find service \"sonny.scheduler.0a\" in domain for user gui: 501".into()
+            ))
+        );
+        // Neither prints: launchd could not be asked from here.
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\necho 'Could not print: Operation not permitted' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            Some(Read::Unknown(
+                "Could not print: Operation not permitted".into()
+            ))
+        );
+        // The job prints, stopped; then running.
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\nprintf 'gui/501/sonny.scheduler.0a = {\\n\\tstate = not running\\n\\tlast exit code = 78: EX_CONFIG\\n}\\n'\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            Some(Read::NotRunning(
+                "state = not running · last exit code = 78: EX_CONFIG".into()
+            ))
+        );
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\nprintf 'gui/501/sonny.scheduler.0a = {\\n\\tstate = running\\n}\\n'\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

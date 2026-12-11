@@ -65,7 +65,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     for key in LOCATING {
         command.env_remove(key);
     }
-    let output = command.output().map_err(|e| format!("running git: {e}"))?;
+    let output =
+        agent_client::process::output(&mut command).map_err(|e| format!("running git: {e}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {}: {}", args.join(" "), said.trim()));
@@ -131,58 +132,6 @@ pub(crate) fn folders(
     Ok(at)
 }
 
-/// Before 0.9.0 the lookout kept a task's files after each turn it
-/// completed, for a fork from that turn, as commits under
-/// `refs/agent/snapshots` in its repository, staged through indexes in a
-/// folder beside the store. That folder, Sonny's own, goes once a store.
-pub const NO_SNAPSHOTS: &str = "no-snapshots";
-
-/// Drop the snapshot indexes beside `store`, once.
-pub fn drop_snapshot_indexes(store: &Path) {
-    let (mut record, mut indexes) = (store.as_os_str().to_owned(), store.as_os_str().to_owned());
-    record.push(".migrated");
-    indexes.push(".snapshot-indexes");
-    crate::upgrade::once(
-        Path::new(&record),
-        NO_SNAPSHOTS,
-        || match std::fs::remove_dir_all(&indexes) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        },
-    );
-}
-
-/// Whether no task worktree's repository holds snapshot refs, which are
-/// the person's repository's to drop: read from its files, running no git.
-pub fn no_snapshot_refs() -> bool {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return true;
-    };
-    let Ok(worktrees) = std::fs::read_dir(home.join(".agent/worktrees")) else {
-        return true;
-    };
-    worktrees
-        .flatten()
-        .all(|entry| !snapshot_refs_in(&entry.path()))
-}
-
-/// Whether the repository of the worktree `worktree` holds snapshot refs,
-/// loose or packed.
-fn snapshot_refs_in(worktree: &Path) -> bool {
-    let Ok(link) = std::fs::read_to_string(worktree.join(".git")) else {
-        return false;
-    };
-    let Some(own) = link.trim().strip_prefix("gitdir: ") else {
-        return false;
-    };
-    let own = worktree.join(own);
-    let common = std::fs::read_to_string(own.join("commondir"))
-        .map_or(own.clone(), |common| own.join(common.trim()));
-    common.join("refs/agent/snapshots").exists()
-        || std::fs::read_to_string(common.join("packed-refs"))
-            .is_ok_and(|packed| packed.contains(" refs/agent/snapshots/"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,45 +191,6 @@ mod tests {
         unwind(&top, Path::new(&copy), "agent/copy");
         assert!(!ran.exists());
         assert!(!Path::new(&copy).exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn snapshot_refs_are_found_loose_or_packed_through_a_worktree() {
-        let dir = scratch("refs");
-        let (top, copy) = (dir.join("repo"), dir.join("copy"));
-        std::fs::create_dir(&top).unwrap();
-        plain(&top, &["init", "-q", "-b", "main"]).unwrap();
-        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
-        plain(
-            &top,
-            &[&id[..], &["commit", "-q", "--allow-empty", "-m", "one"]].concat(),
-        )
-        .unwrap();
-        let path = copy.to_string_lossy().into_owned();
-        plain(&top, &["worktree", "add", "-q", "-b", "agent/copy", &path]).unwrap();
-        assert!(!snapshot_refs_in(&copy));
-        plain(&top, &["update-ref", "refs/agent/snapshots/a/1/2", "HEAD"]).unwrap();
-        assert!(snapshot_refs_in(&copy));
-        plain(&top, &["pack-refs", "--all"]).unwrap();
-        assert!(snapshot_refs_in(&copy));
-        plain(&top, &["update-ref", "-d", "refs/agent/snapshots/a/1/2"]).unwrap();
-        assert!(!snapshot_refs_in(&copy));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_store_s_snapshot_indexes_go_once() {
-        let dir = scratch("indexes");
-        let store = dir.join("state.sqlite");
-        std::fs::create_dir_all(dir.join("state.sqlite.snapshot-indexes/x")).unwrap();
-        drop_snapshot_indexes(&store);
-        assert!(!dir.join("state.sqlite.snapshot-indexes").exists());
-        assert!(
-            std::fs::read_to_string(dir.join("state.sqlite.migrated"))
-                .unwrap()
-                .contains(NO_SNAPSHOTS)
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

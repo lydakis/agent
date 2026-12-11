@@ -1,12 +1,20 @@
 //! The agent source: what happens in the tasks a subscriber watches, as
 //! events in the one envelope every source uses (`sources::Event`). Its
-//! topic is always the task's bot name, and it has five kinds:
+//! topic is the task's bot name, and it has six kinds:
 //!
 //! - `wrote`: someone other than the subscriber wrote in the task.
 //! - `turn.ended`: a turn ended, with the task's reply.
 //! - `question`: the task asked the person with the ask tool.
 //! - `approval`: a call reached the person for approval.
 //! - `margin`: the task put a margin note, or took one away.
+//! - `answered`: a question an agent below the task asked was answered.
+//!   Its topic is the agent above the asker that the subscriber watches,
+//!   the nearest one: an answer goes up its makers as the question went
+//!   up to the person, so one who follows a lead by name hears what was
+//!   answered under it. One who watches the asker itself hears the
+//!   answer there, as `wrote`, and not again. The lookout hands this
+//!   source the events that may carry an answer up ([`rises`]) with the
+//!   asker's makers; which, and to whom, is said here ([`Activity::below`]).
 //!
 //! It holds the logic of this source alone, as any source holds its own:
 //! who asked for each turn, whose words are whose, and two things it does
@@ -27,10 +35,10 @@ pub const PERSON: &str = "the person";
 
 /// The fields its events have, as the `follows` tool lists them for an
 /// agent to filter on.
-pub const FIELDS: [(&str, &str); 15] = [
+pub const FIELDS: [(&str, &str); 16] = [
     (
         "type",
-        "string: wrote, turn.ended, question, approval or margin",
+        "string: wrote, turn.ended, question, approval, margin or answered",
     ),
     (
         "bot",
@@ -41,7 +49,10 @@ pub const FIELDS: [(&str, &str); 15] = [
         "from",
         "string, who wrote it: \"the person\", an agent's name, a client or \"someone\"; for the other kinds, the task",
     ),
-    ("turn", "number, the turn's number in its task"),
+    (
+        "turn",
+        "number, the turn's number in its task, for answered in the asker",
+    ),
     (
         "text",
         "string, what was written, the task's reply, the question, what waits for approval, or the margin note's handle",
@@ -70,12 +81,16 @@ pub const FIELDS: [(&str, &str); 15] = [
     ),
     ("id", "string, a margin note's id"),
     ("removed", "boolean, the margin note was taken away"),
+    (
+        "asker",
+        "string, for answered: the agent below that asked the question",
+    ),
 ];
 
 type Key = (String, i64);
 
 /// What a pending event still needs read before it is built.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// The words someone wrote, at their history node, or still queued in
     /// their turn's record; `brief` is the node of the subscriber's latest
@@ -95,6 +110,13 @@ pub enum Kind {
         error: Option<String>,
         done: bool,
         asked_by: Option<String>,
+        /// The model's output limit cut a reply of the turn short, which
+        /// the turn kept and went on past: the reply read may be its end.
+        cut: bool,
+        /// It ended on calls whose results carried the daemon's end mark,
+        /// such as `end_turn`: it has no reply, so none is read.
+        #[serde(default)]
+        by_call: bool,
     },
     /// A call waiting on the person, whose arguments are in the history
     /// or the approvals listing; `reason` is the reviewer's, when it
@@ -105,10 +127,26 @@ pub enum Kind {
         node: Option<i64>,
         reason: Option<String>,
     },
+    /// The answer to a question `asker`, an agent below the event's task,
+    /// asked, by `from` as `wrote` names them: their words at its history
+    /// node, or still queued in its turn's record.
+    Answered {
+        asker: String,
+        node: Option<i64>,
+        from: String,
+    },
+    /// The steps call `call`'s script ran, kept in the task's history:
+    /// the margin notes it put and the questions it asked, told as its
+    /// own calls of them are.
+    Steps { call: String },
+    /// A margin note or question whose call's arguments the daemon cut,
+    /// carried out: tool `name`'s arguments, read whole from the task's
+    /// history once the call ends, as any other read beside the stream.
+    Cut { call: String, name: String },
 }
 
 /// An event to build once something is read.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Pending {
     pub task: String,
     pub maker: Option<String>,
@@ -119,6 +157,22 @@ pub struct Pending {
     pub kind: Kind,
 }
 
+/// The read pendings share when one read answers them all.
+pub type Shared = (String, i64, String);
+
+impl Pending {
+    /// The read this shares with any other subscriber's pending of the
+    /// same key, read once and told to each: a cut call's arguments, which
+    /// are the same whoever hears the call. A call id is its turn's own,
+    /// so the turn is in the key.
+    pub fn shared(&self) -> Option<Shared> {
+        match &self.kind {
+            Kind::Cut { call, .. } => Some((self.task.clone(), self.turn, call.clone())),
+            _ => None,
+        }
+    }
+}
+
 /// What one of the daemon's events makes.
 #[derive(Debug)]
 pub enum Out {
@@ -127,7 +181,7 @@ pub enum Out {
 }
 
 /// Who asked for a turn, before it is known what it comes to.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Asker {
     /// Named as its end names them.
     By(String),
@@ -136,13 +190,19 @@ enum Asker {
     Note,
 }
 
-/// The agent source's view of the tasks one subscriber watches.
+/// The agent source's view of the tasks one subscriber watches, kept in
+/// the lookout's checkpoint for the next lookout to take up (its `lead`
+/// is the subscriber it is seated for).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Activity {
+    #[serde(skip)]
     lead: String,
     /// Who asked for each turn seen starting, until it ends.
+    #[serde(with = "super::pairs")]
     asked: HashMap<Key, Asker>,
     /// Steers waiting to be taken in, by task and message: who sent it,
     /// `None` for the subscriber.
+    #[serde(with = "super::pairs")]
     steers: HashMap<Key, Option<String>>,
     /// Queued messages whose words were read as they were queued.
     pub queued: HashSet<Key>,
@@ -152,9 +212,16 @@ pub struct Activity {
     /// Turns that closed their task.
     resolving: crate::resolved::Own,
     /// Margin calls under way: the note's id and whether it goes.
+    #[serde(with = "super::pairs")]
     margin_calls: HashMap<(String, String), (String, bool)>,
     /// Ask calls under way: what they asked.
+    #[serde(with = "super::pairs")]
     ask_calls: HashMap<(String, String), crate::asks::Ask>,
+    /// Margin and ask calls under way whose arguments the daemon cut
+    /// before they say what they are: the tool, its arguments read whole
+    /// once the call ends.
+    #[serde(default, with = "super::pairs")]
+    cut_calls: HashMap<(String, String), String>,
     /// Calls told as waiting on the person, so one asked twice is one event.
     approvals: HashSet<(String, String)>,
 }
@@ -173,8 +240,15 @@ impl Activity {
             resolving: Default::default(),
             margin_calls: HashMap::new(),
             ask_calls: HashMap::new(),
+            cut_calls: HashMap::new(),
             approvals: HashSet::new(),
         }
+    }
+
+    /// What a lookout before this one kept for `lead`, taken up as its own.
+    pub fn seated(mut self, lead: &str) -> Self {
+        self.lead = lead.to_owned();
+        self
     }
 
     /// The task under `name` is gone: what was kept for it goes.
@@ -185,6 +259,7 @@ impl Activity {
         self.briefs.remove(name);
         self.margin_calls.retain(|(task, _), _| task != name);
         self.ask_calls.retain(|(task, _), _| task != name);
+        self.cut_calls.retain(|(task, _), _| task != name);
         self.approvals.retain(|(task, _)| task != name);
     }
 
@@ -319,26 +394,45 @@ impl Activity {
                 self.asked.remove(&key);
             }
             "tool_started" if data["name"] == crate::margin::TOOL => {
-                if let (Some(call), Some(called)) =
-                    (data["call_id"].as_str(), crate::margin::called(data))
-                {
-                    if self.margin_calls.len() >= CALLS {
-                        self.margin_calls.clear();
+                let Some(call) = data["call_id"].as_str() else {
+                    return out;
+                };
+                let key = (task.to_owned(), call.to_owned());
+                match crate::margin::called(data) {
+                    Some(called) => {
+                        if self.margin_calls.len() >= CALLS {
+                            self.margin_calls.clear();
+                        }
+                        self.margin_calls.insert(key, called);
                     }
-                    self.margin_calls
-                        .insert((task.to_owned(), call.to_owned()), called);
+                    None => self.cut(data, key),
                 }
             }
             "tool_started" if data["name"] == crate::asks::TOOL => {
+                let Some(call) = data["call_id"].as_str() else {
+                    return out;
+                };
+                let key = (task.to_owned(), call.to_owned());
                 let asked = (data["arguments"].as_str())
                     .and_then(|a| serde_json::from_str::<Value>(a).ok())
                     .and_then(|arguments| crate::asks::call("", &arguments));
-                if let (Some(call), Some(asked)) = (data["call_id"].as_str(), asked) {
-                    if self.ask_calls.len() >= CALLS {
-                        self.ask_calls.clear();
+                match asked {
+                    Some(asked) => {
+                        if self.ask_calls.len() >= CALLS {
+                            self.ask_calls.clear();
+                        }
+                        self.ask_calls.insert(key, asked);
                     }
-                    self.ask_calls
-                        .insert((task.to_owned(), call.to_owned()), asked);
+                    None => self.cut(data, key),
+                }
+            }
+            // A script that ran on past the handle that answered its call
+            // may have put notes or asked meanwhile: read what it ran.
+            "lifted_ended" if data["stepped"] == true => {
+                if let Some(call) = data["call_id"].as_str() {
+                    out.push(Out::Read(pending(Kind::Steps {
+                        call: call.to_owned(),
+                    })));
                 }
             }
             "tool_completed" => {
@@ -346,6 +440,13 @@ impl Activity {
                     task.to_owned(),
                     data["call_id"].as_str().unwrap_or("").to_owned(),
                 );
+                // A script that ran steps may have put notes or asked:
+                // read what it ran.
+                if data["stepped"] == true {
+                    out.push(Out::Read(pending(Kind::Steps {
+                        call: call.1.clone(),
+                    })));
+                }
                 let carried = data["failed"] != true && data["denied"] != true;
                 if let Some((id, removed)) = self.margin_calls.remove(&call)
                     && carried
@@ -360,6 +461,13 @@ impl Activity {
                     out.push(Out::Now(Box::new(question(
                         task, maker, turn, &call.1, &asked,
                     ))));
+                }
+                // One whose arguments were cut is read whole now, beside
+                // the stream; the task's later events wait for it.
+                if let Some(name) = self.cut_calls.remove(&call)
+                    && carried
+                {
+                    out.push(Out::Read(pending(Kind::Cut { call: call.1, name })));
                 }
             }
             "approval_requested" => {
@@ -410,11 +518,96 @@ impl Activity {
                     error,
                     done,
                     asked_by,
+                    cut: data["cut"].as_i64().is_some_and(|cut| cut > 0),
+                    by_call: data["ended_by_call"] == true,
                 })));
             }
             _ => {}
         }
         out
+    }
+
+    /// One of the daemon's events in a task the subscriber does not watch,
+    /// whose makers are `above`, nearest first ([`rises`]): an answer to
+    /// its question is news on the nearest of them the subscriber
+    /// `watches`, told as it reaches the asker, as its words would be.
+    pub fn below(
+        &mut self,
+        event: &Value,
+        above: &[String],
+        watches: impl Fn(&str) -> bool,
+        order: i64,
+    ) -> Vec<Out> {
+        let (Some(kind), Some(asker)) = (event["event"].as_str(), event["bot"].as_str()) else {
+            return Vec::new();
+        };
+        let Some(at) = above.iter().position(|bot| watches(bot)) else {
+            return Vec::new();
+        };
+        let Some(turn) = super::number(event) else {
+            return Vec::new();
+        };
+        let data = &event["data"];
+        let key = (asker.to_owned(), turn);
+        let answered = |turn: i64, node: Option<i64>, from: String| {
+            vec![Out::Read(Pending {
+                task: above[at].clone(),
+                maker: above.get(at + 1).cloned(),
+                turn,
+                order,
+                kind: Kind::Answered {
+                    asker: asker.to_owned(),
+                    node,
+                    from,
+                },
+            })]
+        };
+        // Who answered, as `wrote` names them.
+        let from = (answer(data).then(|| self.author(data)).flatten())
+            .unwrap_or_else(|| PERSON.to_owned());
+        match kind {
+            "accepted" if answer(data) && !self.queued.remove(&key) => {
+                answered(turn, data["node"].as_i64(), from)
+            }
+            "queued" if answer(data) && data["delivery"] == "steer" => {
+                self.steers.insert(key, Some(from));
+                Vec::new()
+            }
+            "queued" if answer(data) => {
+                self.queued.insert(key);
+                answered(turn, None, from)
+            }
+            "steered" => {
+                let Some(message) = data["message"].as_i64() else {
+                    return Vec::new();
+                };
+                match self.steers.remove(&(asker.to_owned(), message)) {
+                    Some(Some(from)) => answered(message, data["node"].as_i64(), from),
+                    _ => Vec::new(),
+                }
+            }
+            "message_ended" => {
+                self.steers.remove(&key);
+                self.queued.remove(&key);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A margin or ask call under way whose arguments the daemon cut
+    /// before they say what it is: read whole once it ends.
+    fn cut(&mut self, data: &Value, key: (String, String)) {
+        let Some(name) = data["name"].as_str() else {
+            return;
+        };
+        if data["arguments_truncated"] != true {
+            return;
+        }
+        if self.cut_calls.len() >= CALLS {
+            self.cut_calls.clear();
+        }
+        self.cut_calls.insert(key, name.to_owned());
     }
 
     /// Whether a call waiting on the person is told now: once a turn.
@@ -435,6 +628,29 @@ impl Activity {
 pub(super) fn note(data: &Value) -> bool {
     (data["request_id"].as_str()).is_some_and(|id| id.starts_with("lookout-"))
         || (data["origin"] == crate::commons::ORIGIN && data["from"]["bot"].is_null())
+}
+
+/// Whether a message is an answer to a question an agent asked, from the
+/// person or a person a client named: every answer goes under a request id
+/// [`crate::asks::request_id`] gives, from Sonny or a client, with neither
+/// an agent's turn nor an origin. A bot's own socket sends under its name
+/// as origin, under any request id it likes: its words are no one's
+/// answer, least of all the person's.
+pub fn answer(data: &Value) -> bool {
+    data["from"]["bot"].is_null()
+        && data["origin"].is_null()
+        && (data["request_id"].as_str()).is_some_and(|id| id.starts_with(crate::asks::ANSWER))
+}
+
+/// Whether one of the daemon's events may carry an answer up to the
+/// agents above its bot ([`Activity::below`]): an answer taken in or put
+/// in line, or a steer taken in or ended in line, which may be one.
+pub fn rises(event: &Value) -> bool {
+    match event["event"].as_str() {
+        Some("accepted" | "queued") => answer(&event["data"]),
+        Some("steered" | "message_ended") => true,
+        _ => false,
+    }
 }
 
 /// Who asked for a turn, as its end names them: `you` for the subscriber,
@@ -552,6 +768,40 @@ fn question(
     made
 }
 
+/// The events a pending one builds from what was read: a script's steps
+/// make one for each note it put and question it asked, as its own calls
+/// of them would, each but those that failed; any other, at most one, as
+/// [`built`] has it.
+pub fn built_all(lead: &str, pending: &Pending, read: Read) -> Vec<Event> {
+    let Read::Steps(steps) = read else {
+        return built(lead, pending, read).into_iter().collect();
+    };
+    let (task, maker, turn) = (
+        pending.task.as_str(),
+        pending.maker.as_deref(),
+        pending.turn,
+    );
+    (steps.iter())
+        .filter(|step| step["failed"] != true && step["output"].is_string())
+        .filter_map(|step| {
+            let call = step["call_id"].as_str()?;
+            match step["name"].as_str()? {
+                name if name == crate::margin::TOOL => {
+                    let (id, removed) = crate::margin::called(step)?;
+                    Some(margin(task, maker, turn, call, &id, removed))
+                }
+                name if name == crate::asks::TOOL => {
+                    let arguments: Value =
+                        serde_json::from_str(step["arguments"].as_str()?).ok()?;
+                    let asked = crate::asks::call("", &arguments)?;
+                    Some(question(task, maker, turn, call, &asked))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Builds a pending event from what was read: `None` when it is no event,
 /// as an automation's quiet run, or the words of a message that turned
 /// out to be no one's.
@@ -601,6 +851,7 @@ pub fn built(lead: &str, pending: &Pending, read: Read) -> Option<Event> {
                 error,
                 done,
                 asked_by,
+                cut,
                 ..
             },
             Read::Reply { text, asker },
@@ -628,6 +879,9 @@ pub fn built(lead: &str, pending: &Pending, read: Read) -> Option<Event> {
             if let Some(error) = error {
                 from.push_str(&format!(": {error}"));
             }
+            if *cut {
+                from.push_str(", cut by the output limit and continued");
+            }
             if *done {
                 from.push_str(", closed itself");
             }
@@ -641,6 +895,30 @@ pub fn built(lead: &str, pending: &Pending, read: Read) -> Option<Event> {
                 text,
                 json!({"status": status, "done": done, "asked_by": asked_by, "error": error}),
             ))
+        }
+        // The person's words go as the daemon quotes them from the
+        // asker's turn, as `wrote` has them; a client's, as written.
+        (Kind::Answered { asker, from, .. }, Read::Words { text, .. }) => {
+            let person = from == PERSON;
+            let said = match person {
+                true => format!("(their words are quoted below, from {asker}/{turn})"),
+                false => text.clone(),
+            };
+            let mut made = event(
+                task,
+                maker,
+                *turn,
+                "answered",
+                format!("{task}/answered/{asker}/{turn}"),
+                format!("{from} answered {asker}'s question"),
+                said,
+                json!({"from": from, "asker": asker}),
+            );
+            if person {
+                made.quote = Some((asker.clone(), *turn));
+                Arc::make_mut(&mut made.fields)["text"] = json!(cut(&text));
+            }
+            Some(made)
         }
         (
             Kind::Call {
@@ -664,6 +942,38 @@ pub fn built(lead: &str, pending: &Pending, read: Read) -> Option<Event> {
             made.steer = true;
             Some(made)
         }
+        (Kind::Cut { call, name }, Read::Cut(arguments)) => {
+            let parsed = (arguments.as_deref()).and_then(|a| serde_json::from_str::<Value>(a).ok());
+            match name.as_str() {
+                crate::margin::TOOL => {
+                    let (id, removed) =
+                        crate::margin::called(&json!({"arguments": arguments.as_deref()?}))?;
+                    Some(margin(task, maker, *turn, call, &id, removed))
+                }
+                crate::asks::TOOL => {
+                    let asked =
+                        (parsed.as_ref()).and_then(|arguments| crate::asks::call("", arguments));
+                    if let Some(asked) = asked {
+                        return Some(question(task, maker, *turn, call, &asked));
+                    }
+                    // Not read in time, it is told without its words, as
+                    // any read that never came.
+                    let mut made = event(
+                        task,
+                        maker,
+                        *turn,
+                        "question",
+                        format!("{task}/{turn}/question/{call}"),
+                        format!("{task} asked the person"),
+                        String::new(),
+                        json!({"options": [], "recommended": null}),
+                    );
+                    made.steer = true;
+                    Some(made)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -682,6 +992,10 @@ pub enum Read {
     },
     /// The call's tool and what it wants to run.
     Call { name: Option<String>, text: String },
+    /// A script's steps, as the daemon keeps them.
+    Steps(Vec<Value>),
+    /// A cut call's whole arguments, `None` when they were not read.
+    Cut(Option<String>),
 }
 
 /// What a call waiting for approval wants to run, from its arguments: the
@@ -709,6 +1023,167 @@ pub fn call_text(name: Option<&str>, arguments: Option<&str>) -> String {
     }
 }
 
+/// Which event one kept to test follows on is, though several
+/// subscribers heard it: its ID, but for an answer, which each heard on
+/// the agent it watches above the asker: the asker and its turn.
+pub fn kept_key(event: &Event) -> String {
+    match event.fields["type"] == "answered" {
+        true => format!(
+            "answered/{}/{}",
+            event.fields["asker"].as_str().unwrap_or_default(),
+            event.fields["turn"]
+        ),
+        false => event.id.clone().unwrap_or_default(),
+    }
+}
+
+/// An event `lead`'s lookout heard, as it is kept to test follows on,
+/// the same whoever tests: who asked for a turn is named, not `you`.
+/// The agent whose makers a test needs: the task, or for an answer the
+/// asker, from whom it rises to the nearest agent a follow watches.
+fn as_kept(lead: &str, event: &mut Event) -> String {
+    if event.fields["asked_by"] == "you" {
+        Arc::make_mut(&mut event.fields)["asked_by"] = json!(lead);
+    }
+    match event.fields["type"] == "answered" {
+        true => event.fields["asker"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        false => event.topic.clone().unwrap_or_default(),
+    }
+}
+
+/// An event kept to test on, as `sub`, a follow of `subscriber`'s, would
+/// have heard it, before its filter: none when it watches no agent the
+/// event is news on, as the lookout watches them. `makers` are those of
+/// the agent [`as_kept`] named, nearest first. An answer is news on the
+/// nearest of them the follow watches, unless it watches the asker, where
+/// it heard the answer written; who asked for a turn is `you` to the one
+/// who did. An answer rises through side chats, `sides`: none is watched,
+/// and none above one made what is below it, as tasks go.
+pub fn as_heard(
+    sub: &super::subs::Sub,
+    subscriber: &str,
+    event: &Event,
+    makers: &[String],
+    sides: &[String],
+) -> Option<Event> {
+    // As the lookout's `globs`: the tasks follow Sonny gives a lead never
+    // names another lead of its folder by name, nor what that one made.
+    let project = crate::project::lead_project(subscriber);
+    let sibling = |name: &str| {
+        name != subscriber && project.is_some() && crate::project::lead_project(name) == project
+    };
+    let theirs = |bot: &str, makers: &[String]| {
+        sub.name == "tasks" && (sibling(bot) || makers.iter().any(|maker| sibling(maker)))
+    };
+    // As the lookout's `sub_watches`: a workflow's workers wake no one,
+    // and the subscriber's own doings are no news.
+    let watches = |bot: &str, makers: &[String]| {
+        bot != subscriber
+            && !crate::workflow::is_worker(bot)
+            && ((sub.tasks_of.iter()).any(|root| makers.contains(root))
+                || (!theirs(bot, makers)
+                    && (sub.agents.iter()).any(|glob| super::subs::matches(glob, bot))))
+    };
+    // An agent's makers as tasks go: up to the first side chat among them,
+    // which is no one's task.
+    let tasks_above = |above: &[String]| -> Vec<String> {
+        let to =
+            (above.iter().position(|maker| sides.contains(maker))).map_or(above.len(), |at| at + 1);
+        above[..to].to_vec()
+    };
+    let watched = |bot: &str, above: &[String]| {
+        !sides.iter().any(|side| side == bot) && watches(bot, &tasks_above(above))
+    };
+    let mut heard = event.clone();
+    if event.fields["type"] == "answered" {
+        let asker = event.fields["asker"].as_str().unwrap_or_default();
+        if watched(asker, makers) {
+            return None;
+        }
+        let at = (0..makers.len()).find(|&at| watched(&makers[at], &makers[at + 1..]))?;
+        let task = &makers[at];
+        let fields = Arc::make_mut(&mut heard.fields);
+        fields["bot"] = json!(task);
+        match makers.get(at + 1) {
+            Some(maker) => fields["maker"] = json!(maker),
+            None => {
+                if let Some(fields) = fields.as_object_mut() {
+                    fields.remove("maker");
+                }
+            }
+        }
+        heard.id = Some(format!("{task}/answered/{asker}/{}", event.fields["turn"]));
+        heard.topic = Some(task.clone());
+    } else if !watches(event.topic.as_deref().unwrap_or_default(), makers) {
+        return None;
+    }
+    if heard.fields["asked_by"] == subscriber {
+        Arc::make_mut(&mut heard.fields)["asked_by"] = json!("you");
+    }
+    Some(heard)
+}
+
+/// What the lookouts heard of agents lately, kept as a source's events
+/// are, to test a follow on: each once, the same for whoever tests
+/// ([`as_kept`]), with the makers of its task nearest first. Held in
+/// memory and written whole at most once a minute, as a shape is.
+pub(super) struct Kept {
+    file: super::sources::Kept,
+    /// What was kept lately, by [`kept_key`]: what several lookouts heard
+    /// is kept once.
+    seen: super::sources::Seen,
+}
+
+impl Kept {
+    /// What is kept beside `sources`, the folder the sources keep theirs
+    /// in, taken up again.
+    pub(super) fn read(sources: &std::path::Path) -> Self {
+        Kept {
+            file: super::sources::Kept::read(super::sources::recent_file(sources, SOURCE)),
+            seen: super::sources::Seen::default(),
+        }
+    }
+
+    /// Keeps what lookouts heard, each with the lead whose lookout heard
+    /// it. `makers` names the agents above an agent, nearest first, and
+    /// the side chats among them and it: for an answer, all the way up, as
+    /// an answer rises ([`rises`]); otherwise those whose tasks it is
+    /// among, as far as a follow of tasks reaches.
+    pub(super) fn keep(
+        &mut self,
+        mut heard: Vec<(String, Event)>,
+        makers: impl Fn(&str, bool) -> (Vec<String>, Vec<String>),
+    ) {
+        // In the order they happened, though their lookouts took turns.
+        heard.sort_by_key(|(_, event)| (event.at_ms, event.seq));
+        for (lead, mut event) in heard {
+            if !self.seen.first(&kept_key(&event)) {
+                continue;
+            }
+            let answer = event.fields["type"] == "answered";
+            let of = as_kept(&lead, &mut event);
+            let (makers, sides) = makers(&of, answer);
+            let makers = json!(makers);
+            let line = match sides.is_empty() {
+                true => super::sources::recent_line_with(&event, &[("makers", &makers)]),
+                false => super::sources::recent_line_with(
+                    &event,
+                    &[("makers", &makers), ("sides", &json!(sides))],
+                ),
+            };
+            self.file.add(event.at_ms, line);
+        }
+    }
+
+    /// Writes what changed: at once, or when a minute has passed.
+    pub(super) fn flush(&mut self, now: bool) {
+        self.file.flush(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,6 +1199,32 @@ mod tests {
                 Out::Now(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_test_of_the_tasks_follow_leaves_out_another_leads_as_the_lookout_does() {
+        let ended = |bot: &str| {
+            super::super::sources::Event::from_json(&json!({"source": SOURCE,
+                "id": format!("{bot}/3/ended"), "topic": bot, "text": "done",
+                "at_ms": 1, "seq": 0,
+                "fields": {"type": "turn.ended", "bot": bot, "turn": 3}}))
+            .unwrap()
+        };
+        let tasks = super::super::subs::Sub::lead("shop.lead", "shop");
+        let heard = |sub: &super::super::subs::Sub, bot: &str, makers: &[&str]| {
+            let makers: Vec<String> = makers.iter().map(|m| m.to_string()).collect();
+            as_heard(sub, "shop.lead", &ended(bot), &makers, &[]).is_some()
+        };
+        // The project's names, as the first lead's tasks follow hears them:
+        // not the other lead's, nor its task's.
+        assert!(heard(&tasks, "shop.stray", &[]));
+        assert!(!heard(&tasks, "shop.lead.billing", &[]));
+        assert!(!heard(&tasks, "shop.invoices", &["shop.lead.billing"]));
+        // A follow that names them by the same glob hears them.
+        let mut asked = tasks.clone();
+        asked.name = "shop".into();
+        assert!(heard(&asked, "shop.lead.billing", &[]));
+        assert!(heard(&asked, "shop.invoices", &["shop.lead.billing"]));
     }
 
     #[test]
@@ -747,6 +1248,111 @@ mod tests {
         assert!(!made.text.contains("blue"), "the daemon quotes it");
         assert_eq!(made.fields["text"], "make the button blue");
         assert_eq!(made.fields["type"], "wrote");
+    }
+
+    #[test]
+    fn an_answer_below_is_told_once_on_the_nearest_agent_watched_above() {
+        let mut activity = Activity::new("home.lead");
+        let above = ["calc.parser".to_owned(), "calc.lead".to_owned()];
+        let watches = |bot: &str| bot == "calc.lead";
+        let mut below = |event: Value| reads(activity.below(&event, &above, watches, 1));
+        let answer = |delivery: &str| json!({"request_id": "answer-0a1b", "delivery": delivery});
+        let in_line = |kind: &str, data: Value| json!({"bot": "calc.ui", "turn": null, "message": 4, "event": kind, "data": data});
+        // Taken in as a turn starts: on the lead, the nearest watched.
+        let started = json!({"request_id": "answer-0a1b", "node": 9});
+        let told = below(ev("calc.ui", 3, "accepted", started));
+        assert_eq!(told.len(), 1);
+        assert_eq!(
+            (
+                told[0].task.as_str(),
+                told[0].maker.as_deref(),
+                told[0].turn
+            ),
+            ("calc.lead", None, 3)
+        );
+        assert_eq!(
+            told[0].kind,
+            Kind::Answered {
+                asker: "calc.ui".into(),
+                node: Some(9),
+                from: PERSON.into()
+            }
+        );
+        // Put in line: told then, not again as its turn starts.
+        assert_eq!(below(in_line("queued", answer("queue"))).len(), 1);
+        let taken = json!({"request_id": "answer-0a1b"});
+        assert!(below(ev("calc.ui", 4, "accepted", taken)).is_empty());
+        // A steer is told once taken in; one that ends in line never.
+        assert!(below(in_line("queued", answer("steer"))).is_empty());
+        let steered = json!({"message": 4, "node": 11});
+        let told = below(ev("calc.ui", 5, "steered", steered.clone()));
+        assert_eq!((told.len(), told[0].turn), (1, 4));
+        assert!(below(in_line("queued", answer("steer"))).is_empty());
+        assert!(below(in_line("message_ended", json!({}))).is_empty());
+        assert!(below(ev("calc.ui", 5, "steered", steered)).is_empty());
+        // Another request, or an agent's message, is no answer.
+        let person = json!({"request_id": "r-1", "node": 12});
+        assert!(below(ev("calc.ui", 6, "accepted", person)).is_empty());
+        let agent = json!({"request_id": "answer-0a1b", "from": {"bot": "calc.lead"}});
+        assert!(below(ev("calc.ui", 7, "accepted", agent)).is_empty());
+        // A person a client named answered: by their name, as written.
+        let named = json!({"request_id": "answer-0a1b", "person": "Dana", "node": 14});
+        let told = below(ev("calc.ui", 8, "accepted", named));
+        let made = built(
+            "home.lead",
+            &told[0],
+            Read::Words {
+                text: "the spec".into(),
+                someone: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            made.from.as_deref(),
+            Some("Dana answered calc.ui's question")
+        );
+        assert_eq!(
+            (made.fields["from"].as_str(), made.quote.as_ref()),
+            (Some("Dana"), None)
+        );
+        assert_eq!(made.text, "the spec");
+        // Nothing above it watched: nothing.
+        let none = activity.below(
+            &ev("calc.ui", 9, "accepted", json!({"request_id": "answer-1"})),
+            &above,
+            |_| false,
+            1,
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_bot_s_own_message_under_an_answer_s_request_id_answers_nothing_above() {
+        // A bot's own socket sends under its name as origin, and may pick
+        // any request id; a name the lookout keeps for its own senders
+        // would otherwise read as the person's.
+        for bot in ["shop.w1", "automation", "background", "commons"] {
+            let mut activity = Activity::new("home.lead");
+            let above = ["calc.lead".to_owned()];
+            let mut below = |event: Value| reads(activity.below(&event, &above, |_| true, 1));
+            let sent = |delivery: &str| json!({"request_id": "answer-0a1b", "origin": bot, "delivery": delivery, "node": 9});
+            let in_line = |kind: &str, data: Value| json!({"bot": "calc.ui", "turn": null, "message": 4, "event": kind, "data": data});
+            for (kind, delivery) in [("accepted", "queue"), ("queued", "queue")] {
+                let event = in_line(kind, sent(delivery));
+                assert!(!rises(&event), "{bot} {kind}");
+                assert!(below(event).is_empty(), "{bot} {kind}");
+            }
+            let started = ev("calc.ui", 3, "accepted", sent("steer"));
+            assert!(!rises(&started), "{bot}");
+            assert!(below(started).is_empty(), "{bot}");
+            // Steered in after waiting in line: nothing kept to tell.
+            assert!(below(in_line("queued", sent("steer"))).is_empty(), "{bot}");
+            let steered = json!({"message": 4, "node": 11});
+            assert!(
+                below(ev("calc.ui", 5, "steered", steered)).is_empty(),
+                "{bot}"
+            );
+        }
     }
 
     #[test]
@@ -843,6 +1449,47 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_the_daemon_started_to_tell_of_ended_commands_reaches_the_maker_as_it_ends() {
+        // The daemon tells a task of its background commands that ended, a
+        // restart's among them, in a turn of its own: its words are no one's,
+        // and its end is news to the maker, said or quiet.
+        let mut activity = Activity::new("calc.lead");
+        let told = json!({"origin": "background", "request_id": "background-1", "node": 13});
+        for (turn, text, from) in [
+            (
+                4,
+                "proc:1 ended with the daemon; I'll start it again.",
+                "calc.ui replied to background, completed",
+            ),
+            (5, " ", "calc.ui ended to background, completed"),
+        ] {
+            let accepted = activity.event(&ev("calc.ui", turn, "accepted", told.clone()), None, 1);
+            assert!(reads(accepted).is_empty());
+            let ended = reads(activity.event(
+                &ev(
+                    "calc.ui",
+                    turn,
+                    "turn_finished",
+                    json!({"status": "completed", "checkpoint": 16}),
+                ),
+                None,
+                2,
+            ));
+            assert_eq!(ended.len(), 1);
+            let made = built(
+                "calc.lead",
+                &ended[0],
+                Read::Reply {
+                    text: text.into(),
+                    asker: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(made.from.as_deref(), Some(from));
+        }
+    }
+
+    #[test]
     fn an_automation_s_quiet_run_is_no_event_but_a_failed_one_is() {
         let mut activity = Activity::new("calc.lead");
         let run = json!({"origin": "automation"});
@@ -935,6 +1582,35 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_ended_by_a_call_is_an_ending_with_no_reply_to_read() {
+        let mut activity = Activity::new("calc.lead");
+        let ended = reads(activity.event(
+            &ev(
+                "calc.ui",
+                4,
+                "turn_finished",
+                json!({"status": "completed", "ended_by_call": true}),
+            ),
+            None,
+            1,
+        ));
+        assert!(matches!(&ended[0].kind, Kind::Reply { by_call: true, .. }));
+        let made = built(
+            "calc.lead",
+            &ended[0],
+            Read::Reply {
+                text: String::new(),
+                asker: Some((None, None)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            made.from.as_deref(),
+            Some("calc.ui ended to the person, completed")
+        );
+    }
+
+    #[test]
     fn a_turn_not_seen_starting_names_who_asked_once_read() {
         let mut activity = Activity::new("calc.lead");
         let ended = reads(activity.event(
@@ -961,6 +1637,67 @@ mod tests {
             made.from.as_deref(),
             Some("calc.ui replied to the person, completed")
         );
+    }
+
+    #[test]
+    fn a_script_s_questions_and_margin_notes_are_events_as_its_own_calls_are() {
+        let mut activity = Activity::new("calc.lead");
+        let plain = activity.event(
+            &ev("calc.ui", 2, "tool_completed", json!({"call_id": "s0"})),
+            None,
+            1,
+        );
+        assert!(plain.is_empty());
+        let pending = reads(activity.event(
+            &ev(
+                "calc.ui",
+                2,
+                "tool_completed",
+                json!({"call_id": "s1", "stepped": true}),
+            ),
+            None,
+            2,
+        ));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, Kind::Steps { call: "s1".into() });
+        // A lifted call's script tells at its end, its handle's answer
+        // having told nothing.
+        let lifted = reads(activity.event(
+            &ev(
+                "calc.ui",
+                2,
+                "lifted_ended",
+                json!({"call_id": "s9", "stepped": true, "outcome": "answered"}),
+            ),
+            None,
+            3,
+        ));
+        assert_eq!(lifted.len(), 1);
+        assert_eq!(lifted[0].kind, Kind::Steps { call: "s9".into() });
+        let ask = json!({"question": "Ship dark mode first?",
+            "options": [{"label": "Yes"}, {"label": "No"}], "recommended": 0})
+        .to_string();
+        let steps = vec![
+            json!({"call_id": "s1/1", "name": "margin", "output": "ok",
+                "arguments": json!({"id": "release", "text": "v2"}).to_string()}),
+            json!({"call_id": "s1/2", "name": "ask", "output": "asked", "arguments": ask}),
+            json!({"call_id": "s1/3", "name": "ask", "output": "no", "failed": true,
+                "arguments": ask}),
+            json!({"call_id": "s1/4", "name": "margin",
+                "arguments": json!({"id": "never", "text": "v3"}).to_string()}),
+        ];
+        let made = built_all("calc.lead", &pending[0], Read::Steps(steps));
+        let froms: Vec<_> = made.iter().map(|event| event.from.as_deref()).collect();
+        assert_eq!(
+            froms,
+            [
+                Some("calc.ui put the margin note \"release\""),
+                Some("calc.ui asked the person")
+            ]
+        );
+        assert_eq!(made[1].id.as_deref(), Some("calc.ui/2/question/s1/2"));
+        assert!(made[1].steer);
+        assert!(built_all("calc.lead", &pending[0], Read::Steps(Vec::new())).is_empty());
     }
 
     #[test]

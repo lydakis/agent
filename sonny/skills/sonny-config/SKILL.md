@@ -34,9 +34,10 @@ each setting is; what to set is the person's call.
   such as a monitor's files. Settings and skills stay where they are above.
 - `[sonny.mcp_servers.NAME]` in the config: MCP servers, kept with
   `sonny mcp add|remove|list|import`. One behind AWS IAM takes `sigv4` (the
-  service, `execute-api` for API Gateway) and `region`
-  (`sonny mcp add NAME --url URL --sigv4 SERVICE --region REGION`): each
-  request is signed with keys from the AWS chain, none stored.
+  service, `execute-api` for API Gateway), `region` and, for one AWS
+  profile's keys alone, `profile` (`sonny mcp add NAME --url URL --sigv4
+  SERVICE --region REGION [--profile PROFILE]`): each request is signed with
+  keys from the AWS chain or that profile, none stored.
 - `[sonny.sources.NAME]` in the config: news from outside for the lookout,
   a `command` run `every` so often, in its own folder (`$SONNY_SOURCE_DIR`),
   where a path it names relative is kept. Each line it prints is an event;
@@ -91,9 +92,13 @@ each setting is; what to set is the person's call.
   with `*` wildcards, the most specific pattern winning, one row each:
   `"anthropic/claude-opus-5*" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25 }`.
   `input` and `output` are required; `cached` and `cache_write` are
-  `input`'s when unset, `cache_write_1h` is `cache_write`'s. Nothing is
-  bundled: take the numbers from the provider's own pricing page. Read at
-  each `/usage` refresh.
+  `input`'s when unset, `cache_write_1h` is `cache_write`'s. A model its
+  provider prices higher past an input size adds
+  `long = { above = 272000, input = 4.4, output = 16.5 }`, and a faster
+  tier may have its own `long`: a call whose input, cache reads and writes
+  included, is past `above` tokens is priced at those rates, on a `/usage`
+  row of its own. Nothing is bundled: take the numbers from the provider's
+  own pricing page. Read at each `/usage` refresh.
 - Command rules are not in the config: `~/.agent/rules/*.rules` holds
   Codex-style `prefix_rule(pattern = ["mcpx"], decision = "allow")` lines
   (`allow` runs outside the sandbox without asking, `prompt` always asks,
@@ -195,6 +200,7 @@ A key `table.key` goes under `[table]`; a bare key goes at the top.
 | --- | --- | --- |
 | `model` | the lead's model | `model` |
 | `effort` | a new lead's effort | `sonny.lead_effort` |
+| `speed` | a new lead's speed: `standard`, `fast` or `ultrafast` | `sonny.lead_speed` |
 | `task_model` | each new task's model | the lead's |
 | `task_effort` | each new task's effort | `sonny.task_effort` |
 | `task_speed` | each new task's speed: `standard`, `fast` or `ultrafast` | `sonny.task_speed` |

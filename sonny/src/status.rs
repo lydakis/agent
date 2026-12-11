@@ -48,6 +48,9 @@ pub struct Row {
     /// The agent that made it, when one did.
     pub maker: String,
     pub group: Group,
+    /// The questions it has open, as [`needing`] counts it while it needs
+    /// the person.
+    pub questions: usize,
     /// The workflow run this row is, whose strip stands where an
     /// agent's state does.
     pub run: Option<Box<crate::workflow::view::Live>>,
@@ -79,10 +82,11 @@ pub enum Group {
     NeedsYou,
     /// Its last turn failed: it asks nothing, but it stopped short.
     Failed,
-    /// A turn running, queued, rate limited, or waiting on other tasks.
+    /// A turn running, queued, paced, or waiting on other tasks;
+    /// or one made and not run yet.
     Working,
-    /// Its turn ended, stopped, or never started, with nothing open; a
-    /// pull request it opened shows on its row.
+    /// Its turn ended, or was stopped, with nothing open; a pull request
+    /// it opened shows on its row.
     #[default]
     Idle,
     /// Closed, by itself, its lead or the person: nothing left to do now,
@@ -96,36 +100,35 @@ impl Group {
     pub fn key(self) -> &'static str {
         match self {
             Group::NeedsYou => "needs_you",
-            Group::Failed => "failed",
-            Group::Working => "working",
-            Group::Idle => "idle",
-            Group::Done => "done",
+            group => group.own(),
         }
     }
 
     /// The group in a count of `n` of its agents: `1 needs you`,
     /// `2 need you`, `3 working`.
-    fn counted(self, n: usize) -> &'static str {
+    pub fn counted(self, n: usize) -> &'static str {
         match self {
-            Group::NeedsYou if n == 1 => "needs you",
-            Group::NeedsYou => "need you",
-            Group::Failed => "failed",
-            Group::Working => "working",
-            Group::Idle => "idle",
-            Group::Done => "done",
+            Group::NeedsYou if n != 1 => "need you",
+            group => group.own(),
         }
     }
 
     /// The state word a row in this group leaves unsaid: its heading
     /// says it.
-    fn own(self) -> &'static str {
+    pub fn own(self) -> &'static str {
         match self {
-            Group::NeedsYou => "needs you",
-            Group::Failed => "failed",
-            Group::Working => "working",
-            Group::Idle => crate::started::IDLE,
-            Group::Done => crate::started::DONE,
+            Group::NeedsYou => NEEDS_YOU,
+            Group::Failed => FAILED,
+            Group::Working => WORKING,
+            Group::Idle => IDLE,
+            Group::Done => DONE,
         }
+    }
+
+    /// The group's state: its word, mark and hue, as the footer and the
+    /// sky count it.
+    pub fn state(self) -> State {
+        State::of(self.own())
     }
 
     fn heading(self) -> &'static str {
@@ -136,22 +139,6 @@ impl Group {
             Group::Idle => "Idle",
             Group::Done => "Done",
         }
-    }
-}
-
-/// Where a task stands: `state` as `/status` names it, whether a turn
-/// runs, whether it has a question open for the person, and whether it is
-/// closed, done, which only a task with no turn running is.
-pub fn group(state: &str, running: bool, asking: bool, done: bool) -> Group {
-    match state {
-        _ if done && !running => Group::Done,
-        "needs you" => Group::NeedsYou,
-        // Held on a cause the person can fix: theirs to set right.
-        _ if state.starts_with(HELD) => Group::NeedsYou,
-        _ if asking => Group::NeedsYou,
-        "failed" => Group::Failed,
-        _ if running => Group::Working,
-        _ => Group::Idle,
     }
 }
 
@@ -218,84 +205,290 @@ pub fn pull_requests(text: &str) -> Vec<String> {
     found
 }
 
+/// What the daemon lists of an agent's turn, as a `bots` row or an
+/// `inspect` record holds it: whether a turn runs, the agent's status
+/// while it does, what that turn waits on, and how its newest turn that
+/// ran ended. Every surface that shows an agent's state reads this much
+/// and no more.
+#[derive(Clone, Copy)]
+pub struct Turn<'a> {
+    /// Whether a turn of its runs.
+    pub running: bool,
+    /// Its status while a turn runs: `running`, `waiting`, `paced`.
+    pub status: Option<&'a str>,
+    /// What its turn waits on (`waiting_on`): what it waits for, or why
+    /// it is held or paced.
+    pub waiting_on: &'a serde_json::Value,
+    /// Its newest turn that ended having run: its status and the code it
+    /// ended with. None for an agent that never ran.
+    pub last: Option<(&'a str, Option<&'a str>)>,
+}
+
+impl<'a> Turn<'a> {
+    /// The turn a `bots` row or an `inspect` record lists, and whether
+    /// it says its agent is closed, read in one pass over the row: a list
+    /// of thousands reads each row once.
+    pub fn of(row: &'a serde_json::Value) -> (Self, bool) {
+        static NONE: serde_json::Value = serde_json::Value::Null;
+        let (mut running, mut status, mut closed) = (false, None, false);
+        let (mut waiting_on, mut last) = (&NONE, &NONE);
+        for (key, value) in row.as_object().into_iter().flatten() {
+            match key.as_str() {
+                "running_turn" => running = !value.is_null(),
+                "status" => status = value.as_str(),
+                "waiting_on" => waiting_on = value,
+                "last" => last = value,
+                "closed_ms" => closed = !value.is_null(),
+                _ => {}
+            }
+        }
+        let last = (!running && last.is_object()).then(|| {
+            (
+                last["status"].as_str().unwrap_or(""),
+                last["error"].as_str(),
+            )
+        });
+        let turn = Turn {
+            running,
+            status,
+            waiting_on,
+            last,
+        };
+        (turn, closed)
+    }
+}
+
+/// What Sonny knows of an agent beside what the daemon lists of its turn.
+pub struct Beside<'a> {
+    /// A question of its is open, or a call of its waits on the person.
+    pub needs_you: bool,
+    /// Whether the calls that wait on the person were listed: a call that
+    /// waits on approval and is none of theirs waits on its reviewer;
+    /// unlisted, it may be theirs.
+    pub listed: bool,
+    /// Closed, done, by itself, its lead or the person.
+    pub done: bool,
+    /// How an agent it waits on is named where it is shown.
+    pub name: &'a dyn Fn(&str) -> String,
+}
+
+/// How an agent's state is drawn: its mark's color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hue {
+    NeedsYou,
+    Failed,
+    Live,
+    Muted,
+}
+
+/// An agent's state as every surface shows it: its word, its group, and
+/// its mark in its hue, all from [`State::of`]'s one table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub word: String,
+    pub group: Group,
+    pub mark: &'static str,
+    pub hue: Hue,
+}
+
+// The States table's words, each written here and nowhere else.
+/// A question is open, or a call waits on the person's approval.
+pub const NEEDS_YOU: &str = "needs you";
+/// Its turn waits on something only the person can fix ([`persons`]),
+/// before the cause.
+pub const HELD: &str = "held: ";
+/// Its turn ended in an error.
+pub const FAILED: &str = "failed";
+/// A turn runs.
+pub const WORKING: &str = "working";
+/// It waits on its own tasks or its reviewer, before whom.
+pub const WAITING_ON: &str = "waiting on ";
+/// Who a call that waits on a reviewer waits on.
+pub const REVIEWER: &str = "its reviewer";
+/// Its turn waits in line.
+pub const QUEUED: &str = "queued";
+/// Its turn waits on something Sonny tries again by itself: a backoff, a
+/// rate limit, a usage limit, a stalled stream. Why and when are said
+/// beside it ([`pacing`]).
+pub const PACED: &str = "paced";
+/// It was made and has not run yet.
+pub const STARTING: &str = "starting";
+/// Its turn ended and nothing is open: it rests, until it or the person
+/// picks the work up again, or it is closed, done.
+pub const IDLE: &str = "idle";
+/// Its turn ended with the model saying nothing: no failure, and not a
+/// reply either.
+pub const QUIET: &str = "no reply";
+/// The person ended its turn.
+pub const INTERRUPTED: &str = "interrupted";
+/// Closed, done, by itself, its lead or the person, until new work
+/// reopens it.
+pub const DONE: &str = "done";
+
+// Built, with no row in the States table: kept as built until the
+// Rulebook rules on them.
 /// A turn the daemon's stop parked, which its next start goes on with.
 pub const PARKED: &str = "parked by a restart";
 /// A turn the pull cord parked until work resumes.
 pub const PAUSED: &str = "paused";
-/// How long a turn's wait for its pool goes unsaid: past it, the state
-/// says when it is tried again.
-const PACED_SAID_MS: u64 = 5 * 60_000;
+/// An agent that is gone.
+pub const REMOVED: &str = "removed";
 
-/// A paced turn's state, as what it waits on says (`waiting_on`), at
-/// `now` in milliseconds: parked by a stop or the pause, or waiting out a
-/// rate limit or a failed call's backoff, with the time it is tried again
-/// once that is more than five minutes off.
-pub fn paced(on: &serde_json::Value, now: u64) -> String {
-    if on["stopped"] == true {
-        return PARKED.into();
+impl State {
+    /// The state a `word` of the table is: its group, mark and hue. A
+    /// word the table does not have is drawn as idle, as is a turn whose
+    /// end it does not know ([`state`]); no surface writes one of its own.
+    pub fn of(word: impl Into<String>) -> Self {
+        let word = word.into();
+        let (group, mark, hue) = match word.as_str() {
+            NEEDS_YOU => (Group::NeedsYou, "?", Hue::NeedsYou),
+            held if held.starts_with(HELD) => (Group::NeedsYou, "?", Hue::NeedsYou),
+            FAILED => (Group::Failed, "✗", Hue::Failed),
+            WORKING => (Group::Working, "●", Hue::Live),
+            QUEUED | STARTING | PARKED | PAUSED | PACED => (Group::Working, "◌", Hue::Muted),
+            waits if waits.starts_with(WAITING_ON) => (Group::Working, "◌", Hue::Muted),
+            INTERRUPTED | REMOVED => (Group::Idle, "■", Hue::Muted),
+            DONE => (Group::Done, "✓", Hue::Muted),
+            _ => (Group::Idle, "○", Hue::Muted),
+        };
+        State {
+            word,
+            group,
+            mark,
+            hue,
+        }
     }
-    if on["paused"] == true {
-        return PAUSED.into();
+
+    /// Its mark, alone, in its hue.
+    pub fn sign(&self) -> Span<'static> {
+        let mark = Span::raw(self.mark);
+        match self.hue {
+            Hue::NeedsYou => mark.fg(Color::Yellow).bold(),
+            Hue::Failed => mark.fg(Color::Red),
+            Hue::Live => mark.fg(Color::Cyan),
+            Hue::Muted => mark.dim(),
+        }
     }
-    let what = waits_out(on);
-    match on["resume_at_ms"].as_u64() {
-        Some(at) if at > now + PACED_SAID_MS => format!(
-            "{what} until {}",
+}
+
+/// An agent's state, from what the daemon lists of its `turn` and what
+/// Sonny knows `beside` it: the one function every surface that shows a
+/// state calls. Done once closed and no turn runs; needs you while it
+/// waits on the person; held on a cause the person can fix; while a turn
+/// runs, waiting on its tasks or its reviewer, paced, or working; else as
+/// its newest turn ended, or starting before it ran. A turn whose end the
+/// table has no word for rests, idle: the daemon's word stays in the
+/// protocol.
+pub fn state(turn: &Turn, beside: &Beside) -> State {
+    State::of(word(turn, beside))
+}
+
+fn word(turn: &Turn, beside: &Beside) -> String {
+    if beside.done && !turn.running {
+        return DONE.into();
+    }
+    if beside.needs_you {
+        return NEEDS_YOU.into();
+    }
+    let on = turn.waiting_on;
+    let blocked = &on["blocked"];
+    if let Some(code) = blocked["code"].as_str().filter(|code| persons(code)) {
+        let (what, _) = held_cause(code, blocked["detail"].as_str());
+        return format!("{HELD}{what}");
+    }
+    if turn.running {
+        return match turn.status {
+            // A call a reviewer weighs waits on no one here; unlisted, the
+            // call may be the person's.
+            Some("waiting") if on["approval"] == true => match beside.listed {
+                true => format!("{WAITING_ON}{REVIEWER}"),
+                false => NEEDS_YOU.into(),
+            },
+            Some("waiting") => {
+                let named: Vec<String> = (on["handles"].as_array().into_iter().flatten())
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|handle| (beside.name)(&crate::calls::handle_bot(handle)))
+                    .collect();
+                // A call that waits on no agent (its client's answer, a
+                // load) is the turn at work.
+                match named.is_empty() {
+                    true => WORKING.into(),
+                    false => format!("{WAITING_ON}{}", named.join(", ")),
+                }
+            }
+            Some("paced") if on["stopped"] == true => PARKED.into(),
+            Some("paced") if on["paused"] == true => PAUSED.into(),
+            Some("paced") => PACED.into(),
+            _ => WORKING.into(),
+        };
+    }
+    match turn.last {
+        None => STARTING,
+        Some(("failed", Some(crate::EMPTY))) => QUIET,
+        Some(("failed", _)) => FAILED,
+        Some(("interrupted", _)) => INTERRUPTED,
+        Some(_) => IDLE,
+    }
+    .into()
+}
+
+/// Why a paced turn waits and when it tries again, from what it waits
+/// on (`waiting_on`) at `now` in milliseconds: `stream stalled · retries
+/// 16:23`, the time left out where the daemon gives none.
+pub fn pacing(on: &serde_json::Value, now: u64) -> String {
+    let why = why(on);
+    match retries(on, now) {
+        Some(when) => format!("{why} · {when}"),
+        None => why,
+    }
+}
+
+/// Why a paced turn waits (`waiting_on`), in [`cause`]'s words: what
+/// failed, for a backoff or a hold Sonny tries again by itself; else its
+/// provider's pool, closed by a rate limit.
+pub fn why(on: &serde_json::Value) -> String {
+    let code = on["retrying"].as_str().or(on["blocked"]["code"].as_str());
+    cause(code.unwrap_or("provider_rate_limited"))
+}
+
+/// When a paced turn (`waiting_on`) tries again, at `now` in
+/// milliseconds: `retries 16:23`, under a minute off `retries in 12s`,
+/// on another day as a question's card says a time. None where the
+/// daemon gives no time.
+pub fn retries(on: &serde_json::Value, now: u64) -> Option<String> {
+    let at = on["resume_at_ms"].as_u64()?;
+    Some(match at.saturating_sub(now) {
+        0 => "retries now".to_owned(),
+        left if left < 60_000 => format!("retries in {}s", left.div_ceil(1000)),
+        _ => format!(
+            "retries {}",
             crate::asks::clock((at / 1000) as i64, (now / 1000) as i64)
         ),
-        _ => what,
-    }
+    })
 }
 
-/// What a paced turn waits out (`waiting_on`): a failed call's backoff
-/// says what failed, so a dropped connection never reads as a rate limit;
-/// else its provider's pool, closed by a rate limit.
-pub fn waits_out(on: &serde_json::Value) -> String {
-    match on["retrying"].as_str() {
-        Some(code) => backs_off(code),
-        None => "rate limited".into(),
-    }
-}
-
-/// What a failed call waits out before it is tried again, from what
-/// failed (`code`): a provider that said slow down is rate limited, the
-/// state's own word; anything else is retrying, with what failed in
-/// [`cause`]'s words.
-pub fn backs_off(code: &str) -> String {
-    match code {
-        "provider_rate_limited" | "provider_http_429" => "rate limited".into(),
-        _ => format!("{RETRYING}{}", cause(code)),
-    }
-}
-
-/// A paced turn's state while it backs off from a failed call, before
-/// what failed.
-pub const RETRYING: &str = "retrying: ";
-
-/// A state's mark, alone, in its hue: the one table every surface that
-/// shows a state draws from. Muted unless it needs you, failed or works.
+/// A state word's mark, alone, in its hue, as [`State::of`] draws it.
 pub fn sign(state: &str) -> Span<'static> {
-    match state {
-        "needs you" => Span::raw("?").fg(Color::Yellow).bold(),
-        _ if state.starts_with(HELD) => Span::raw("?").fg(Color::Yellow).bold(),
-        "failed" => Span::raw("✗").fg(Color::Red),
-        "working" => Span::raw("●").fg(Color::Cyan),
-        _ if state.starts_with("waiting") => Span::raw("◌").dim(),
-        _ if state.starts_with("rate limited") || state.starts_with(RETRYING) => {
-            Span::raw("◌").dim()
-        }
-        "queued" | "starting" | PARKED | PAUSED => Span::raw("◌").dim(),
-        crate::started::IDLE | crate::started::QUIET | "completed" => Span::raw("○").dim(),
-        crate::started::INTERRUPTED | "removed" => Span::raw("■").dim(),
-        crate::started::DONE => Span::raw("✓").dim(),
-        _ => Span::raw("·").dim(),
-    }
+    State::of(state).sign()
 }
 
 /// A state's mark and the space after it, as rows lead with it.
 pub fn mark(state: &str) -> Span<'static> {
     let sign = sign(state);
     Span::styled(format!("{} ", sign.content), sign.style)
+}
+
+/// A daemon status word as a tool's output prints it (`agent ls`,
+/// `list_agents`), marked as it was before the States table had one
+/// function: the protocol's own word, which is no state of the table's.
+pub fn protocol_mark(status: &str) -> Span<'static> {
+    let word = match status {
+        FAILED | INTERRUPTED | QUEUED | IDLE => status,
+        "completed" => IDLE,
+        "waiting" => QUEUED,
+        _ => return Span::raw("· ").dim(),
+    };
+    mark(word)
 }
 
 /// A reply's first line of prose: fenced blocks and headings skipped,
@@ -351,7 +544,34 @@ pub struct Card {
     /// Each row of a task with several agents: its line, the task
     /// ([`task_of`]), and its most pressing agent, where `enter` goes.
     pub tasks: Vec<(usize, String, String)>,
+    /// Each question's row of [`Asked`]: its line and its question's key.
+    pub questions: Vec<(usize, String)>,
+    /// Each option's first line under a question, its key and its number
+    /// (from 1), which a click answers it with.
+    pub options: Vec<(usize, String, usize)>,
 }
+
+/// Every open question, in two sections after the last group: `Asks`,
+/// those whose cards this window draws, then `Asks elsewhere`, every
+/// other, each oldest first. The one `picked` (by
+/// [`crate::asks::Ask::key`]) is whole; the one `answered` here folds
+/// to its answer, its label, until it leaves. `name` is how a question's
+/// asker is shown.
+pub struct Asked<'a> {
+    pub here: &'a [crate::asks::Ask],
+    pub elsewhere: &'a [crate::asks::Ask],
+    pub picked: Option<&'a str>,
+    pub answered: Option<(&'a str, &'a str)>,
+    pub name: &'a dyn Fn(&crate::asks::Ask) -> String,
+    /// Each open question's rows as last laid out, by its key: laid out
+    /// again only when it is picked or let go, or the width changes.
+    pub drawn: &'a std::cell::RefCell<Drawn>,
+}
+
+/// A question's rows as [`Asked::drawn`] keeps them: the width and pick
+/// they were laid out at, the rows, and where each option starts.
+pub type Drawn = std::collections::HashMap<String, (usize, bool, QuestionRows)>;
+pub type QuestionRows = std::rc::Rc<(Vec<Line<'static>>, Vec<(usize, usize)>)>;
 
 /// The task a numbered agent is one of, and its number: `calc.errors`
 /// and 2 for `calc.errors.2`. A task with several agents names them so,
@@ -474,8 +694,10 @@ fn listing<R: std::borrow::Borrow<Row>>(rows: &[R]) -> Listing<'_> {
     }
 }
 
-/// How many agents each of `/status`'s groups lists, as its head and its
-/// headings count them: the footer shows these same counts.
+/// What each of `/status`'s groups counts, as its head counts it: every
+/// question open of the agents that need the person ([`needing`]), and the
+/// agents of every other group. The footer, **Projects** and the sky show
+/// these same counts; a group's heading counts its rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     pub needs_you: usize,
@@ -497,6 +719,25 @@ impl Counts {
     }
 }
 
+/// What one agent that needs the person counts for, wherever a count of
+/// what needs them is shown: each question it has open, and one for a
+/// call held for their approval with none open.
+pub fn needing(questions: usize) -> usize {
+    questions.max(1)
+}
+
+/// The agents that need the person, each with the questions its row has
+/// open.
+pub type Open = HashMap<String, usize>;
+
+/// Each agent of `rows` that needs the person, as [`Open`] has it.
+pub fn open<R: std::borrow::Borrow<Row>>(rows: &[R]) -> Open {
+    (rows.iter().map(|row| row.borrow()))
+        .filter(|row| row.group == Group::NeedsYou)
+        .map(|row| (row.bot.clone(), row.questions))
+        .collect()
+}
+
 /// `/status`'s groups in the page's order.
 pub const GROUPS: [Group; 5] = [
     Group::NeedsYou,
@@ -514,7 +755,10 @@ pub fn counts(rows: &[Row]) -> Counts {
 fn tally(listed: &[&Row]) -> Counts {
     let n = |group| listed.iter().filter(|r| r.group == group).count();
     Counts {
-        needs_you: n(Group::NeedsYou),
+        needs_you: (listed.iter())
+            .filter(|r| r.group == Group::NeedsYou)
+            .map(|r| needing(r.questions))
+            .sum(),
         failed: n(Group::Failed),
         working: n(Group::Working),
         idle: n(Group::Idle),
@@ -543,11 +787,12 @@ pub fn card(
     details: Details,
     helpers: &[String],
 ) -> Card {
-    card_after(project, rows, 0, width, open, details, helpers)
+    card_after(project, rows, 0, width, open, details, helpers, None)
 }
 
 /// [`card`], `since` seconds after `rows` were read: each running turn's
 /// time counts on by that much.
+#[allow(clippy::too_many_arguments)]
 pub fn card_after(
     project: &str,
     rows: &[Row],
@@ -556,8 +801,10 @@ pub fn card_after(
     open: &[Group],
     details: Details,
     helpers: &[String],
+    asked: Option<&Asked>,
 ) -> Card {
     let mut named = Vec::new();
+    let mut questions = Vec::new();
     let mut folds = Vec::new();
     let mut toggles = Vec::new();
     let mut task_rows = Vec::new();
@@ -669,13 +916,159 @@ pub fn card_after(
             }
         }
     }
+    // Every open question after the last group, its card under it.
+    let mut options = Vec::new();
+    if let Some(asked) = asked {
+        for (heading, asks) in [(ASKS, asked.here), (ASKS_ELSEWHERE, asked.elsewhere)] {
+            if asks.is_empty() {
+                continue;
+            }
+            // An answer counts down at once, its fold still drawn.
+            let open = (asks.iter())
+                .filter(|ask| asked.answered.is_none_or(|(key, _)| ask.key() != key))
+                .count();
+            out.push(Line::default());
+            out.push(Line::from(vec![
+                Span::raw(heading).bold(),
+                Span::raw(format!(" · {open}")).dim(),
+            ]));
+            for ask in asks {
+                let key = ask.key();
+                let answer = (asked.answered)
+                    .and_then(|(answered, label)| (answered == key).then_some(label));
+                let picked = asked.picked == Some(key.as_str());
+                let drawn = match answer {
+                    Some(_) => None,
+                    None => (asked.drawn.borrow().get(&key))
+                        .filter(|(at, was, _)| (*at, *was) == (width, picked))
+                        .map(|(_, _, rows)| rows.clone()),
+                };
+                let drawn = drawn.unwrap_or_else(|| {
+                    let rows = std::rc::Rc::new(question_lines(
+                        ask,
+                        &(asked.name)(ask),
+                        width,
+                        picked,
+                        answer,
+                    ));
+                    if answer.is_none() {
+                        asked
+                            .drawn
+                            .borrow_mut()
+                            .insert(key.clone(), (width, picked, rows.clone()));
+                    }
+                    rows
+                });
+                let (rows, at) = &*drawn;
+                questions.push((out.len(), key.clone()));
+                options.extend((at.iter()).map(|(at, n)| (out.len() + at, key.clone(), *n)));
+                out.extend(rows.iter().cloned());
+            }
+        }
+    }
     Card {
         lines: out,
         named,
         folds,
         helpers: toggles,
         tasks: task_rows,
+        questions,
+        options,
     }
+}
+
+/// The headings of the questions whose cards a window draws, and of
+/// every other.
+pub const ASKS: &str = "Asks";
+pub const ASKS_ELSEWHERE: &str = "Asks elsewhere";
+
+/// `ask`'s rows in its section, and the line each option starts on with
+/// its number: its `?`, the question cut at a word with `…`, and at the
+/// right the asker `by`, a link; under it its card as the conversation
+/// draws it (why, the options, what happens meanwhile), three columns
+/// in. Picked, the question is whole, wrapped if it must be, and
+/// reversed from its `?` to one column past it. `answered` here with a
+/// label, it folds to two rows: `✓`, the question and the asker, then
+/// `└ Answered · LABEL`.
+fn question_lines(
+    ask: &crate::asks::Ask,
+    by: &str,
+    width: usize,
+    picked: bool,
+    answered: Option<&str>,
+) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+    const INSET: &str = "   ";
+    let question = (ask.question.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let by = Span::raw(by.to_owned()).fg(Color::Blue);
+    // The question's room, its mark before it and two columns and the
+    // asker after.
+    let room = width.saturating_sub(INSET.width() + 2 + by.width());
+    let at_right = |mut line: Line<'static>, by: Span<'static>| {
+        let gap = width.saturating_sub(line.width() + by.width()).max(2);
+        line.spans.push(Span::raw(" ".repeat(gap)));
+        line.spans.push(by);
+        line
+    };
+    if let Some(label) = answered {
+        let state = crate::asks::State::Answered(label.to_owned());
+        let first = Line::from(vec![
+            Span::raw(" ✓ ").fg(Color::Green),
+            Span::raw(crate::transcript::cut(&question, room)),
+        ]);
+        let mut stands = vec![Span::raw(format!("{INSET}└ "))];
+        stands.extend(crate::asks::stands(ask, &state).unwrap_or_default());
+        return (vec![at_right(first, by), Line::from(stands)], Vec::new());
+    }
+    let mark = || Span::raw("?").bold().fg(Color::Yellow);
+    let mut out = match picked {
+        false => vec![at_right(
+            Line::from(vec![
+                Span::raw(" "),
+                mark(),
+                Span::raw(" "),
+                Span::raw(crate::transcript::cut(&question, room)),
+            ]),
+            by,
+        )],
+        // Whole, reversed as the pick is from its `?` to a column past
+        // the question; the asker after it on its first row.
+        true => {
+            let rows = crate::transcript::wrap(
+                Line::from(question),
+                room.saturating_sub(1).max(1) + 2,
+                Span::raw("? ").bold().fg(Color::Yellow),
+                Span::raw("  "),
+            );
+            let mut out: Vec<Line<'static>> = (rows.into_iter())
+                .map(|row| {
+                    let mut row = Line::from([vec![Span::raw(" ")], row.spans].concat());
+                    crate::list::pick(&mut row);
+                    row
+                })
+                .collect();
+            if let Some(first) = out.first_mut() {
+                *first = at_right(std::mem::take(first), by);
+            }
+            out
+        }
+    };
+    let card = crate::asks::card(
+        ask,
+        &crate::asks::State::Open,
+        false,
+        width.saturating_sub(INSET.width()),
+    );
+    let options = (card.options.iter().enumerate())
+        .map(|(n, at)| ((out.len() + at).saturating_sub(card.question.end), n + 1))
+        .collect();
+    out.extend(
+        card.rows[card.question.end..]
+            .iter()
+            .map(|row| Line::from([vec![Span::raw(INSET)], row.spans.clone()].concat())),
+    );
+    (out, options)
 }
 
 /// A task's row in `/status`: the mark of its most pressing agent `row`,
@@ -1032,7 +1425,7 @@ pub fn agents_drawn(
                 phase: String::new(),
                 ..(**run).clone()
             };
-            let mut spans = vec![Span::raw(format!(" {hang}")), mark("working")];
+            let mut spans = vec![Span::raw(format!(" {hang}")), mark(WORKING)];
             spans.extend(run_spans(&run, width, &spans.clone(), None));
             out.push((Line::from(spans), None));
             continue;
@@ -1253,9 +1646,6 @@ pub fn temp_alerts(temp: &serde_json::Value) -> Vec<Alert> {
         .collect()
 }
 
-/// How `/status` names an agent whose turn is held, before the cause.
-pub const HELD: &str = "held: ";
-
 /// A provider failure in the person's words, from the daemon's code: the
 /// one table every view that says why a provider failed reads (a held
 /// turn, a backoff, `/model`'s listing). A code it does not know is said
@@ -1273,8 +1663,18 @@ pub fn cause(code: &str) -> String {
         "provider_unavailable" => "provider not set up",
         "workspace_required" => "no folder to work in",
         "provider_overloaded" | "provider_http_529" => "provider overloaded",
+        "provider_response_failed" => "provider failed",
         "provider_rate_limited" | "provider_http_429" => "rate limited",
         "provider_models_limit" | "provider_response_limit" => "reply too large",
+        "provider_stream_stalled" => "stream stalled",
+        "provider_server_error" => "provider error",
+        "provider_plan_unavailable" => "plan unavailable",
+        "provider_login_throttled" => "sign-in rate limited",
+        "provider_login_refreshed" => "sign-in refreshed",
+        "provider_signature_expired" => "request signature expired",
+        "provider_socket_expired" => "connection expired",
+        "provider_admission_timeout" => "connections full",
+        "truncated_sse_frame" => "reply cut off",
         _ if code.starts_with("provider_connection_") || code.starts_with("provider_stream_") => {
             "provider unreachable"
         }
@@ -1286,6 +1686,27 @@ pub fn cause(code: &str) -> String {
         }
     };
     what.to_owned()
+}
+
+/// Whether a turn held on `code` waits on the person: a sign-in, a key or
+/// an account to fix, a provider or a folder to give. Every other hold, an
+/// outage that outlasted its retries or a usage limit that resets, the
+/// daemon tries again on its own, so the turn reads as paced. The one list
+/// for every route: each provider says these causes in these codes.
+pub fn persons(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_login_rejected"
+            | "provider_login_expired"
+            | "provider_login_unavailable"
+            | "provider_aws_credentials_expired"
+            | "provider_aws_credentials_unavailable"
+            | "provider_key_unavailable"
+            | "provider_http_401"
+            | "provider_http_403"
+            | "provider_unavailable"
+            | "workspace_required"
+    )
 }
 
 /// What holds a turn, in the person's words ([`cause`]), and how to set it
@@ -1307,8 +1728,12 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
         "provider_login_rejected" | "provider_login_expired" | "provider_login_unavailable" => {
             "run agent login chatgpt; held turns go on at once".to_owned()
         }
-        "provider_quota_exhausted" => {
-            "they go on when the limit resets, tried again each hour at most".to_owned()
+        // The profile the daemon signs with is the one Sonny starts it with.
+        _ if code.starts_with("provider_aws_credentials") => {
+            match agent_client::env_file::var("AWS_PROFILE") {
+                Some(profile) => format!("run aws sso login --profile {profile}, then agent retry"),
+                None => "run aws sso login, then agent retry".to_owned(),
+            }
         }
         "provider_key_unavailable" => {
             "set the key in ~/.agent/keys/env and restart the daemon".to_owned()
@@ -1325,14 +1750,19 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
     (cause(code), fix)
 }
 
-/// The turns held on a cause (`held`'s answer: its counts by cause and
-/// its first page), one alert per cause: what holds them, how many agents,
-/// those the page names, and how to set it right.
+/// The turns held on a cause the person must fix ([`persons`]; `held`'s
+/// answer: its counts by cause and its first page), one alert per cause:
+/// what holds them, how many agents, those the page names, and how to set
+/// it right. A cause Sonny tries again by itself is no alert: each of its
+/// agents' rows says it is paced.
 pub fn held_alerts(listed: &serde_json::Value) -> Vec<Alert> {
     // What, its fix, how many agents, and the names the page holds.
     let mut causes: Vec<(String, String, u64, Vec<String>)> = Vec::new();
     for cause in listed["causes"].as_array().into_iter().flatten() {
         let code = cause["code"].as_str().unwrap_or("");
+        if !persons(code) {
+            continue;
+        }
         let (what, fix) = held_cause(code, cause["detail"].as_str());
         // Codes that read the same are one alert; an agent held on two of
         // them counts in each.
@@ -1512,9 +1942,9 @@ fn time_of(row: &Row, since: u64) -> String {
 /// `row`'s mark as its row leads with it.
 fn row_mark(row: &Row) -> Span<'static> {
     match row.group {
-        Group::Done => Span::raw("✓ ").dim(),
+        Group::Done => mark(DONE),
         // A workflow that has not ended works.
-        _ if row.run.is_some() => mark("working"),
+        _ if row.run.is_some() => mark(WORKING),
         _ => mark(&row.state),
     }
 }
@@ -1555,7 +1985,7 @@ fn agent_lines(
 
 /// A row's `spans` ended: what it tracks at its right edge, then under
 /// it, as asked, its model and profile, and what one that needs the
-/// person waits for.
+/// person waits for, or why a paced one waits.
 fn row_end(
     row: &Row,
     mut spans: Vec<Span<'static>>,
@@ -1614,7 +2044,8 @@ fn row_end(
             ));
         }
     }
-    let says = matches!(row.group, Group::NeedsYou | Group::Failed);
+    // What it waits for, or why it is paced and when it tries again.
+    let says = matches!(row.group, Group::NeedsYou | Group::Failed) || row.state == PACED;
     if !row.latest.is_empty() && (details || says) {
         // The agent's words, read as the Markdown they are.
         let line = Line::from(crate::transcript::inline(&row.latest, Default::default())).dim();
@@ -1720,6 +2151,7 @@ mod tests {
             ("provider_stream_failed", "provider unreachable"),
             ("provider_http_501", "HTTP 501"),
             ("provider_http_529", "provider overloaded"),
+            ("provider_response_failed", "provider failed"),
             // Reached fine, its answer too big: not "unreachable".
             ("provider_models_limit", "reply too large"),
             ("provider_response_limit", "reply too large"),
@@ -1751,55 +2183,76 @@ mod tests {
     }
 
     #[test]
-    fn a_paced_turn_says_what_holds_it() {
+    fn a_paced_turn_says_why_and_when_it_retries() {
         use serde_json::json;
         let now = 1_800_000_000_000;
-        assert_eq!(
-            paced(&json!({"resume_at_ms": null, "stopped": true}), now),
-            PARKED
-        );
-        assert_eq!(
-            paced(&json!({"resume_at_ms": null, "paused": true}), now),
-            PAUSED
-        );
-        assert_eq!(
-            paced(&json!({"resume_at_ms": now + 30_000}), now),
-            "rate limited"
-        );
+        let clock = |at: u64| crate::asks::clock((at / 1000) as i64, (now / 1000) as i64);
         let later = now + 2 * 3_600_000;
-        assert_eq!(
-            paced(&json!({"resume_at_ms": later}), now),
-            format!(
-                "rate limited until {}",
-                crate::asks::clock((later / 1000) as i64, (now / 1000) as i64)
-            )
-        );
-        // A dropped connection's backoff says so, not a rate limit.
-        assert_eq!(
-            paced(
-                &json!({"resume_at_ms": now + 4_000, "retrying": "provider_stream_failed"}),
-                now
+        // Each reason from the one cause table, whichever way the daemon
+        // paced it: a backoff, a hold it tries again, a closed pool.
+        for (on, why) in [
+            (
+                json!({"retrying": "provider_stream_stalled"}),
+                "stream stalled",
             ),
-            "retrying: provider unreachable"
-        );
-        assert_eq!(
-            paced(
-                &json!({"resume_at_ms": later, "retrying": "provider_http_529"}),
-                now
+            (
+                json!({"blocked": {"code": "provider_stream_stalled"}}),
+                "stream stalled",
             ),
-            format!(
-                "retrying: provider overloaded until {}",
-                crate::asks::clock((later / 1000) as i64, (now / 1000) as i64)
-            )
-        );
-        for state in [
-            PARKED,
-            PAUSED,
-            "rate limited until 14:05",
-            "retrying: provider unreachable",
+            (
+                json!({"retrying": "provider_connection_reset"}),
+                "provider unreachable",
+            ),
+            (
+                json!({"retrying": "provider_http_529"}),
+                "provider overloaded",
+            ),
+            (json!({"retrying": "provider_http_503"}), "HTTP 503"),
+            (
+                json!({"retrying": "provider_server_error"}),
+                "provider error",
+            ),
+            (json!({"retrying": "truncated_sse_frame"}), "reply cut off"),
+            (json!({"retrying": "provider_http_429"}), "rate limited"),
+            (
+                json!({"blocked": {"code": "provider_quota_exhausted"}}),
+                "usage limit reached",
+            ),
+            (json!({}), "rate limited"),
         ] {
-            assert_eq!(mark(state).content, "◌ ", "{state}");
+            let mut on = on;
+            on["resume_at_ms"] = json!(later);
+            assert_eq!(
+                pacing(&on, now),
+                format!("{why} · retries {}", clock(later))
+            );
         }
+        // When: under a minute off it counts down, at its time it is now,
+        // with no time from the daemon it says why alone.
+        let at = |ms: u64| json!({"resume_at_ms": ms, "retrying": "provider_stream_stalled"});
+        assert_eq!(
+            pacing(&at(now + 11_200), now),
+            "stream stalled · retries in 12s"
+        );
+        assert_eq!(
+            pacing(&at(now + 59_000), now),
+            "stream stalled · retries in 59s"
+        );
+        assert_eq!(pacing(&at(now), now), "stream stalled · retries now");
+        let minutes = now + 3 * 60_000;
+        assert_eq!(
+            retries(&at(minutes), now),
+            Some(format!("retries {}", clock(minutes)))
+        );
+        let unsaid = json!({"resume_at_ms": null, "retrying": "provider_stream_stalled"});
+        assert_eq!(pacing(&unsaid, now), "stream stalled");
+        // Another day says it as a question's card does.
+        let days = now + 3 * 86_400_000;
+        assert_eq!(
+            retries(&at(days), now),
+            Some(format!("retries {}", clock(days)))
+        );
+        assert!(clock(days).contains('-'), "{}", clock(days));
     }
 
     #[test]
@@ -1912,34 +2365,195 @@ mod tests {
         );
         // Counted in all, named as far as the page goes.
         let many = serde_json::json!({"held": [
-            {"bot": "api", "blocked": {"code": "provider_quota_exhausted", "since_ms": 1}},
-        ], "causes": [{"code": "provider_quota_exhausted", "turns": 7000, "bots": 6000}]});
+            {"bot": "api", "blocked": {"code": "provider_http_401", "since_ms": 1}},
+        ], "causes": [{"code": "provider_http_401", "turns": 7000, "bots": 6000}]});
         assert_eq!(
             held_alerts(&many)[0].said,
-            "usage limit reached · 6000 agents waiting: api and 5999 more"
+            "API key refused · 6000 agents waiting: api and 5999 more"
+        );
+        // What Sonny tries again by itself is no alert: its rows say paced.
+        let paced = serde_json::json!({"held": [
+            {"bot": "api", "blocked": {"code": "provider_quota_exhausted", "since_ms": 1}},
+            {"bot": "web", "blocked": {"code": "provider_stream_stalled", "since_ms": 1}},
+        ], "causes": [{"code": "provider_quota_exhausted", "turns": 1, "bots": 1},
+                      {"code": "provider_stream_stalled", "turns": 1, "bots": 1}]});
+        assert!(held_alerts(&paced).is_empty());
+        assert_eq!(State::of("held: ChatGPT sign-in").group, Group::NeedsYou);
+        // Expired AWS keys and keys the AWS CLI cannot give read as one
+        // sign-in, with how to sign in again.
+        let aws = serde_json::json!({"held": [
+            {"bot": "api", "blocked": {"code": "provider_aws_credentials_expired", "since_ms": 1}},
+            {"bot": "web", "blocked": {"code": "provider_aws_credentials_unavailable",
+                                       "detail": "Token has expired", "since_ms": 2}},
+        ], "causes": [
+            {"code": "provider_aws_credentials_expired", "turns": 1, "bots": 1},
+            {"code": "provider_aws_credentials_unavailable", "turns": 1, "bots": 1,
+             "detail": "Token has expired"},
+        ]});
+        let alerts = held_alerts(&aws);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].said, "AWS sign-in · 2 agents waiting: api, web");
+        assert!(alerts[0].detail.starts_with("run aws sso login"));
+        assert!(alerts[0].detail.ends_with(", then agent retry"));
+    }
+
+    /// The state of a listed agent `row`, with what is known `beside`
+    /// it: needs you, done, and whether the person's calls were listed.
+    fn said(row: serde_json::Value, needs_you: bool, done: bool, listed: bool) -> State {
+        let name = |bot: &str| bot.strip_prefix("shop.").unwrap_or(bot).to_owned();
+        let beside = Beside {
+            needs_you,
+            listed,
+            done,
+            name: &name,
+        };
+        state(&Turn::of(&row).0, &beside)
+    }
+
+    #[test]
+    fn one_function_says_every_state_from_what_the_daemon_lists() {
+        use serde_json::json;
+        let word = |row, needs_you, done| said(row, needs_you, done, true).word;
+        // A turn that runs works, or waits on its tasks or its reviewer.
+        let running =
+            |status: &str, on| json!({"running_turn": 4, "status": status, "waiting_on": on});
+        assert_eq!(
+            word(running("running", json!(null)), false, false),
+            "working"
+        );
+        let tasks = json!({"handles": ["shop.fix/3", "shop.docs/9"]});
+        assert_eq!(
+            word(running("waiting", tasks), false, false),
+            "waiting on fix, docs"
+        );
+        let review = json!({"approval": true});
+        assert_eq!(
+            word(running("waiting", review.clone()), false, false),
+            "waiting on its reviewer"
+        );
+        // Unlisted, a call that waits on approval may be the person's.
+        assert_eq!(
+            said(running("waiting", review), false, false, false).word,
+            "needs you"
+        );
+        // A call that waits on no agent is the turn at work.
+        let answer = json!({"call_id": "c1", "answer": "ask"});
+        assert_eq!(word(running("waiting", answer), false, false), "working");
+        // Paced, whatever it waits out; paused and parked by a restart
+        // are not paced, though the daemon's word is.
+        assert_eq!(word(running("paced", json!({})), false, false), "paced");
+        let retry = json!({"retrying": "provider_connection_reset"});
+        assert_eq!(word(running("paced", retry), false, false), "paced");
+        assert_eq!(
+            word(running("paced", json!({"paused": true})), false, false),
+            "paused"
+        );
+        let stopped = json!({"stopped": true});
+        assert_eq!(
+            word(running("paced", stopped), false, false),
+            "parked by a restart"
+        );
+        // Held on a cause only the person can fix: theirs to set right,
+        // whichever route said it.
+        for (code, what) in [
+            ("provider_login_expired", "ChatGPT sign-in"),
+            ("provider_aws_credentials_expired", "AWS sign-in"),
+            ("provider_aws_credentials_unavailable", "AWS sign-in"),
+            ("provider_key_unavailable", "API key not set"),
+            ("provider_http_401", "API key refused"),
+            ("provider_http_403", "access refused"),
+            ("provider_unavailable", "provider not set up"),
+            ("workspace_required", "no folder to work in"),
+        ] {
+            let held = json!({"resume_at_ms": 9_000_000, "blocked": {"code": code}});
+            let held = said(running("paced", held), false, false, true);
+            assert_eq!(
+                (held.word, held.mark, held.group),
+                (format!("held: {what}"), "?", Group::NeedsYou)
+            );
+        }
+        // A hold the daemon tries again on its own, an outage that outlasted
+        // its retries or a usage limit, is paced: nothing for the person.
+        for code in [
+            "provider_stream_stalled",
+            "provider_connection_reset",
+            "provider_http_503",
+            "provider_overloaded",
+            "provider_quota_exhausted",
+            "provider_rate_limited",
+        ] {
+            let on = json!({"resume_at_ms": 9_000_000, "blocked": {"code": code}});
+            let paced = said(running("paced", on), false, false, true);
+            assert_eq!(
+                (paced.word.as_str(), paced.mark, paced.group),
+                ("paced", "◌", Group::Working),
+                "{code}"
+            );
+        }
+        // An agent that never ran is starting, and works.
+        let never = said(
+            json!({"running_turn": null, "last": null}),
+            false,
+            false,
+            true,
         );
         assert_eq!(
-            group("held: ChatGPT sign-in", true, false, false),
-            Group::NeedsYou
+            (never.word.as_str(), never.mark, never.group),
+            ("starting", "◌", Group::Working)
+        );
+        // An ended turn says how it ended.
+        let ended = |status: &str, error| json!({"running_turn": null, "last": {"status": status, "error": error}});
+        assert_eq!(word(ended("completed", json!(null)), false, false), "idle");
+        assert_eq!(
+            word(ended("failed", json!("provider_http_500")), false, false),
+            "failed"
+        );
+        assert_eq!(
+            word(ended("failed", json!("empty_completion")), false, false),
+            "no reply"
+        );
+        assert_eq!(
+            word(ended("interrupted", json!(null)), false, false),
+            "interrupted"
+        );
+        // A status the table has no word for rests, idle: the daemon's word
+        // stays in the protocol, and its mark is never `·`.
+        let unknown = said(ended("vanished", json!(null)), false, false, true);
+        assert_eq!((unknown.word.as_str(), unknown.mark), ("idle", "○"));
+        // A question open needs the person, a failed turn too; done wins
+        // once no turn runs, never while one does.
+        assert_eq!(word(ended("failed", json!("x")), true, false), "needs you");
+        assert_eq!(word(ended("failed", json!("x")), true, true), "done");
+        assert_eq!(
+            word(running("running", json!(null)), false, true),
+            "working"
         );
     }
 
     #[test]
-    fn tasks_are_grouped_by_where_they_stand() {
-        assert_eq!(group("working", true, false, false), Group::Working);
-        assert_eq!(group("waiting on fix", true, false, true), Group::Working);
-        assert_eq!(group("needs you", true, false, false), Group::NeedsYou);
-        // A question asked ends the turn; it still needs the person.
-        assert_eq!(group("idle", false, true, false), Group::NeedsYou);
-        // A failed turn asks nothing: a group of its own, unless its
-        // agent also asks something.
-        assert_eq!(group("failed", false, false, false), Group::Failed);
-        assert_eq!(group("failed", false, true, false), Group::NeedsYou);
-        // A pull request shows on the row, not as a group of its own.
-        assert_eq!(group("idle", false, false, false), Group::Idle);
-        assert_eq!(group("interrupted", false, false, false), Group::Idle);
-        assert_eq!(group("no reply", false, false, false), Group::Idle);
-        assert_eq!(group("failed", false, true, true), Group::Done);
+    fn every_word_has_one_group() {
+        for (word, group) in [
+            ("needs you", Group::NeedsYou),
+            ("held: AWS sign-in", Group::NeedsYou),
+            ("failed", Group::Failed),
+            ("working", Group::Working),
+            ("waiting on fix", Group::Working),
+            ("queued", Group::Working),
+            ("paced", Group::Working),
+            ("paused", Group::Working),
+            ("parked by a restart", Group::Working),
+            ("starting", Group::Working),
+            ("idle", Group::Idle),
+            ("no reply", Group::Idle),
+            ("interrupted", Group::Idle),
+            ("done", Group::Done),
+        ] {
+            assert_eq!(State::of(word).group, group, "{word}");
+        }
+        // The groups' own words, and their counts.
+        assert_eq!(Group::NeedsYou.counted(1), "needs you");
+        assert_eq!(Group::NeedsYou.counted(2), "need you");
+        assert_eq!(Group::Working.state().mark, "●");
     }
 
     #[test]
@@ -1953,8 +2567,7 @@ mod tests {
             ("waiting on fix, docs", "◌", None),
             ("waiting on its reviewer", "◌", None),
             ("queued", "◌", None),
-            ("rate limited", "◌", None),
-            ("retrying: provider unreachable", "◌", None),
+            ("paced", "◌", None),
             ("starting", "◌", None),
             ("idle", "○", None),
             ("no reply", "○", None),
@@ -2428,6 +3041,25 @@ mod tests {
         let alert = background_alert(2).unwrap();
         assert_eq!(alert.said, "2 failed in the background");
         assert_eq!(alert.opens, Some("background"));
+    }
+
+    #[test]
+    fn what_needs_you_counts_every_question_open_and_its_heading_the_agents() {
+        // A lead with two questions open, a task held on an approval alone.
+        let rows = [
+            Row {
+                questions: 2,
+                ..row("lead", "needs you", Group::NeedsYou)
+            },
+            row("deploy", "needs you", Group::NeedsYou),
+            row("halves", "working", Group::Working),
+        ];
+        let card = card("calc", &rows, 80, &[], Details::Quiet, &[]);
+        let text = text(&card);
+        assert_eq!(text[0], "calc · 3 need you · 1 working");
+        assert_eq!(text[2], "Needs you · 2");
+        assert_eq!((counts(&rows).needs_you, counts(&rows).working), (3, 1));
+        assert_eq!((needing(0), needing(1), needing(4)), (1, 1, 4));
     }
 
     #[test]

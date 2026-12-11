@@ -290,6 +290,55 @@ class ApprovalTests(ModelFixture):
         self.assertTrue((made / '.git/hooks/pre-commit').exists())
 
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
+    def test_a_writable_folder_is_taken_as_each_command_finds_it(self):
+        # As Codex takes its writable roots: kept as named, one not there
+        # skipped until it is made. One that turns into a link is refused,
+        # as Codex's Seatbelt refuses a root behind a link: an agent that
+        # writes the folder above could point it anywhere.
+        (ROOT / '.local').mkdir(exist_ok=True)
+        outside = Path(tempfile.mkdtemp(dir=ROOT / '.local'))
+        self.addCleanup(shutil.rmtree, outside)
+        later, link, target = outside / 'later', outside / 'link', outside / 'target'
+        client = self.client('shell', settings={'sandbox': 'workspace-write',
+                                                'writable': [str(later), str(link)]})
+        created = client.request('create', bot='Bob', workspace=str(self.path))['result']
+        real = Path(os.path.realpath(outside))
+        self.assertEqual(created['settings']['writable'], [str(real / 'later'), str(real / 'link')])
+
+        def run(request_id, command):
+            turn = client.request('submit', bot='Bob', request_id=request_id,
+                                  prompt='shell:' + command)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            return self.tool_output(client, 'shell-1')[1]
+
+        # Not there: the command runs. On Linux it can't make it, as
+        # bubblewrap binds only what is; Seatbelt's rule names it all the
+        # same, so there the command makes it, as under Codex's.
+        made = run('a', f'mkdir {later}')
+        if sys.platform == 'darwin':
+            self.assertEqual(made['exit_code'], 0)
+            later.rmdir()
+        else:
+            self.assertNotEqual(made.get('exit_code'), 0)
+            self.assertFalse(later.exists())
+        # Made since, with no change to the bot: written.
+        later.mkdir()
+        self.assertEqual(run('b', f'touch {later}/x')['exit_code'], 0)
+        self.assertTrue((later / 'x').exists())
+        target.mkdir()
+        link.symlink_to(target)
+        linked = run('c', f'touch {link}/y')
+        self.assertEqual(linked['error'], 'sandbox_unavailable')
+        self.assertFalse((target / 'y').exists())
+        # Gone again: skipped, not refused.
+        shutil.rmtree(later)
+        link.unlink()
+        self.assertEqual(run('d', 'touch still')['exit_code'], 0)
+        self.assertTrue((self.path / 'still').exists())
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['writable'],
+                         created['settings']['writable'])
+
+    @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_sandboxed_bot_without_a_gate_cannot_leave_its_sandbox(self):
         (ROOT / '.local').mkdir(exist_ok=True)
         outside = Path(tempfile.mkdtemp(dir=ROOT / '.local'))
@@ -829,15 +878,16 @@ class ApprovalTests(ModelFixture):
 
     def test_a_gate_lapses_from_its_announcement_not_when_its_call_comes_up(self):
         # An ungated command outlasts the gate on the call after it, so that
-        # call is past its expiry when it comes up and is judged at once.
-        client = self.gated(approve=['echo'], approve_expire_ms=300)
-        turn = client.request('submit', bot='Bob', request_id='t', prompt='shellecho:sleep 1|hi')['result']['message']
+        # call is past its expiry when it comes up and is judged at once,
+        # well before a gate timed from then would lapse.
+        client = self.gated(approve=['echo'], approve_expire_ms=2000)
+        turn = client.request('submit', bot='Bob', request_id='t', prompt='shellecho:sleep 2.5|hi')['result']['message']
         client.receive(lambda m: m.get('event') == 'tool_completed' and m.get('turn') == turn
                        and m['data']['call_id'] == 'shell-1')
         ran = time.monotonic()
         finished = client.finished(turn)
         self.assertEqual((finished['data']['status'], finished['data']['error']), ('interrupted', 'approval_expired'))
-        self.assertLess(finished['_received_at'] - ran, 0.2)
+        self.assertLess(finished['_received_at'] - ran, 1)
 
     def test_a_successful_call_whose_output_reads_as_a_failure_keeps_the_rounds_verdicts(self):
         # Echoed text is the call's output, not its status.
@@ -1275,6 +1325,9 @@ class PromptReadTests(ModelFixture):
                                         person='not a name')['error'], 'invalid_person')
         self.assertEqual(client.request('submit', bot='Bob', request_id='pf', prompt='hi', person='ana',
                                         origin='tasks')['error'], 'invalid_person')
+        # A bot's turn writes its words: none it wrote was spoken.
+        self.assertEqual(client.request('submit', bot='Bob', request_id='sf', prompt='hi', spoken=True,
+                                        **{'from': {'bot': 'Bob', 'turn': first}})['error'], 'invalid_spoken')
         self.assertEqual(client.request('submit', bot='Bob', request_id='q0', prompt='hi',
                                         quotes=[{'bot': 'Bob', 'message': 0}])['error'], 'invalid_quote')
         self.assertEqual(client.request('submit', bot='Bob', request_id='q1', prompt='hi',
@@ -1745,13 +1798,9 @@ class AutoApproverTests(ModelFixture):
         older = 'You judge tool calls an AI agent has planned, before they run. An older policy.'
         daemon.request('create', bot='.reviewer.auto', workspace='/', model='openai/old-judge',
                        instructions=older, tools=[])
-        # The base by its name before 0.9.1 goes; it never ran a turn.
-        daemon.request('create', bot='approver.auto', workspace='/', model='openai/old-judge',
-                       instructions=older, tools=[])
         old, _ = self.approver(daemon, judge='openai/old-judge')
         self.assertIn('# Outcome policy',
                       daemon.request('inspect', bot='.reviewer.auto')['result']['instructions'])
-        self.assertEqual(daemon.request('inspect', bot='approver.auto')['error'], 'bot_not_found')
         old.kill()
         old.wait()
         deadline = time.monotonic() + 5
@@ -1805,7 +1854,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(daemon.finished(vague)['data']['status'], 'completed')
         self.assertTrue(self.denial(daemon, vague).startswith(FAILED + "the reviewer's answer was not the JSON asked for\n"))
         events = [lines.get(timeout=5) for _ in range(3)]
-        # The reply it could not read is kept, redacted, to be read later.
+        # The reply it could not read is kept, to be read later.
         self.assertIn({'event': 'review_failed', 'bot': 'Bob', 'turn': vague,
                        'detail': "the reviewer's answer was not the JSON asked for", 'reply': 'They look fine to me.',
                        'hung': None}, events)
@@ -1876,15 +1925,16 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(daemon.finished(safe)['data']['status'], 'completed')
         self.assertEqual((self.path / 'out').read_text(), 'safe')
 
-    def test_secrets_are_redacted_before_the_judge_sees_them(self):
+    def test_the_judge_sees_the_call_as_the_agent_made_it(self):
         daemon = self.daemon()
         self.approver(daemon)
         prompt = 'shell:printf "Authorization: Bearer synthetic-secret-value" > sent'
         turn = daemon.request('submit', bot='Bob', request_id='a', prompt=prompt)['result']['message']
         self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
+        # As Codex's guardian is shown the planned action: nothing masked.
         sent = json.dumps(self.judge.requests.get(timeout=5))
-        self.assertNotIn('synthetic-secret-value', sent)
-        self.assertIn('[secret: bearer token]', sent)
+        self.assertIn('synthetic-secret-value', sent)
+        self.assertNotIn('[secret:', sent)
 
     def test_a_failed_check_is_tried_three_times_then_denied(self):
         daemon = self.daemon()
@@ -1949,6 +1999,75 @@ class AutoApproverTests(ModelFixture):
         request = self.judge.requests.get(timeout=5)['state']['request']
         self.assertEqual(request, [{'by': 'person', 'text': 'delete the build directory'},
                                    {'by': 'model', 'text': 'shell:printf DANGER'}])
+
+    def test_the_persons_answer_to_an_ask_above_counts_down_the_made_by_line_for_what_it_covers(self):
+        daemon = self.daemon()
+        ask = {'name': 'ask', 'description': 'Ask the person.', 'parameters': {'type': 'object'},
+               'answered_by': 'sonny'}
+        lead = daemon.request('create', bot='Lead', workspace=str(self.path), declare=[ask])['result']
+
+        def made(name, by, **fields):
+            return daemon.request('create', bot=name, workspace=str(self.path), created_by=by['name'],
+                                  created_by_id=by['bot_id'], **fields)['result']
+        # The lead made the task, which made the helper; the docs agent is
+        # the task's sibling, the lead's too.
+        task = made('Task', lead)
+        made('Docs', lead)
+        made('Sub', task, approve=['shell'], approver='auto', approve_expire_ms=15000)
+        self.approver(daemon)
+
+        def asked(bot, request_id, question, covers):
+            """`bot` asks, its yes covering `covers`: its turn, and its call's node."""
+            self.model.call_script = [('ask', {'question': question, 'why': 'w', 'one_way': True,
+                                               'options': [{'label': 'Do it', 'explanation': 'e'},
+                                                           {'label': 'Not yet', 'explanation': 'e'}],
+                                               'covers': covers})]
+            turn = daemon.request('submit', bot=bot, request_id=request_id, prompt='script')['result']['message']
+            deadline = time.monotonic() + 5
+            while 'error' in (result := daemon.request('tool_result', bot=bot, turn=turn, call_id='script-0',
+                                                       output='asked')):
+                self.assertLess(time.monotonic(), deadline, result)
+                time.sleep(.02)
+            daemon.finished(turn)
+            nodes = daemon.request('history_nodes', bot=bot, limit=400)['result']['nodes']
+            entries = daemon.request('history_items', bot=bot, nodes=[n['node'] for n in nodes])['result']['items']
+            call = next(e for e in entries if e['item'].get('call_id') == 'script-0'
+                        and e['item'].get('type') == 'function_call')
+            return turn, call['node']
+
+        def picked(bot, request_id, turn, node, question, line):
+            """The person picks the yes to `bot`'s ask: the answer's message."""
+            words = f'You asked (ask:{turn}/script-0): {question}\nCovers: {line}\n\nDo it'
+            answered = daemon.request('submit', bot=bot, request_id=request_id, prompt=words, delivery='queue',
+                                      relates_to={'kind': 'answer', 'body': {'words': 'Do it'},
+                                                  'target': {'node': node, 'call_id': 'script-0'}})
+            answered = answered['result']['message']
+            daemon.finished(answered)
+            return answered
+
+        covers = {'action': 'publish', 'target': 'notes', 'revision': 'A'}
+        publish, node = asked('Lead', 'a', 'Publish the notes?', covers)
+        answered = picked('Lead', 'b', publish, node, 'Publish the notes?', 'publish · notes · at A')
+        # The person then writes to the lead again.
+        later = daemon.request('submit', bot='Lead', request_id='c', prompt='Only the notes.')['result']['message']
+        daemon.finished(later)
+        # The sibling's yes is the person's too, but not for the task's helper.
+        wipe, node = asked('Docs', 'd', 'Wipe the site?', {'action': 'wipe', 'target': 'site'})
+        picked('Docs', 'e', wipe, node, 'Wipe the site?', 'wipe · site')
+        # The helper's turn was opened by the sibling's note, not by any
+        # agent above it: the line, not the turn's sender, says whose
+        # answers count.
+        note = daemon.request('submit', bot='Docs', request_id='f', prompt='the notes are ready')
+        note = note['result']['message']
+        daemon.finished(note)
+        sub = daemon.request('submit', bot='Sub', request_id='g', prompt='shell:printf published',
+                             **{'from': {'bot': 'Docs', 'turn': note}})['result']['message']
+        daemon.finished(sub)
+        state = self.judge.requests.get(timeout=5)['state']
+        self.assertEqual(state['decisions'], [{'id': f'ask:{publish}/script-0', 'question': 'Publish the notes?',
+                                               'covers': covers,
+                                               'answered': {'turn': answered, 'pick': 'Do it'}}])
+        self.assertIn({'agent': 'Lead', 'text': 'Only the notes.'}, state['persons_words'])
 
     def test_a_risky_or_unreviewed_call_is_denied_at_once_even_when_its_gate_does_not_lapse(self):
         daemon = self.daemon()

@@ -44,6 +44,8 @@ fn binding(family: Family) -> Binding<'static> {
         gate: None,
         settings: Default::default(),
         declared: None,
+        sets: None,
+        select: None,
         request_id: None,
         starts_line: false,
         profile: None,
@@ -281,6 +283,8 @@ fn large_artifacts_remain_exact_after_reopen_and_background_completion() {
                 parts: Vec::new(),
                 failed: false,
                 files: Default::default(),
+                dropped: Vec::new(),
+                ends_turn: false,
             },
         )
         .unwrap();

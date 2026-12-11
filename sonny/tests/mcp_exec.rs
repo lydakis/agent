@@ -3,20 +3,32 @@
 //! connection to each, so a server that keeps a cursor per session pages.
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+
+/// `command` started through the gate every start here takes: on macOS a
+/// pipe one test makes as another starts a process stays open in it, and
+/// a command's stdin never ends.
+fn spawn(command: &mut Command) -> Child {
+    agent_client::process::spawn(command).unwrap()
+}
+
+/// A pipe, made through the same gate.
+fn pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    agent_client::process::pipe().unwrap()
+}
 
 /// A log server that knows each cursor only in the session it gave it,
 /// on a free port: it, and its URL.
-fn log_server(home: &Path) -> (std::process::Child, String) {
-    let mut child = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../tests/mcp_http_server.py"
-        ))
-        .env("MCP_SESSIONS", home.join("sessions"))
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+fn log_server(home: &Path) -> (Child, String) {
+    let mut child = spawn(
+        Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/mcp_http_server.py"
+            ))
+            .env("MCP_SESSIONS", home.join("sessions"))
+            .stdout(Stdio::piped()),
+    );
     let mut port = String::new();
     std::io::BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut port)
@@ -27,17 +39,17 @@ fn log_server(home: &Path) -> (std::process::Child, String) {
 /// `sonny mcp exec -` under `home`, as a source's `sh -c` runs it, with
 /// `script` on stdin.
 fn exec(home: &Path, script: &str) -> std::process::Output {
-    let mut child = Command::new("sh")
-        .args(["-c", &format!("{} mcp exec -", env!("CARGO_BIN_EXE_sonny"))])
-        .env("HOME", home)
-        .env("AGENT_TEST_HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        Command::new("sh")
+            .args(["-c", &format!("{} mcp exec -", env!("CARGO_BIN_EXE_sonny"))])
+            .env("HOME", home)
+            .env("AGENT_TEST_HOME", home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     (child.stdin.take().unwrap())
         .write_all(script.as_bytes())
         .unwrap();
@@ -100,20 +112,20 @@ fn home_with(name: &str, config: &str) -> std::path::PathBuf {
 
 /// `sonny mcp exec -` under `home`, `script` on stdin, in a process
 /// group of its own, as the lookout starts a source's command.
-fn started(home: &Path, script: &str, stdout: Stdio) -> std::process::Child {
+fn started(home: &Path, script: &str, stdout: Stdio) -> Child {
     use std::os::unix::process::CommandExt;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sonny"))
-        .args(["mcp", "exec", "-"])
-        .env("HOME", home)
-        .env("AGENT_TEST_HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .stdin(Stdio::piped())
-        .stdout(stdout)
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        Command::new(env!("CARGO_BIN_EXE_sonny"))
+            .args(["mcp", "exec", "-"])
+            .env("HOME", home)
+            .env("AGENT_TEST_HOME", home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .process_group(0),
+    );
     (child.stdin.take().unwrap())
         .write_all(script.as_bytes())
         .unwrap();
@@ -124,7 +136,7 @@ fn started(home: &Path, script: &str, stdout: Stdio) -> std::process::Child {
 fn a_script_whose_output_cannot_go_out_fails() {
     let home = home_with("closed", "");
     // Its stdout's reader gone before it says a word.
-    let (reader, writer) = std::io::pipe().unwrap();
+    let (reader, writer) = pipe();
     drop(reader);
     let child = started(&home, "text('one');\ntext('two');", Stdio::from(writer));
     let ran = child.wait_with_output().unwrap();
@@ -132,7 +144,7 @@ fn a_script_whose_output_cannot_go_out_fails() {
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(said.contains("its output could not be written"), "{said}");
     // So does one that catches the error and goes on.
-    let (reader, writer) = std::io::pipe().unwrap();
+    let (reader, writer) = pipe();
     drop(reader);
     let child = started(
         &home,
@@ -157,7 +169,7 @@ fn a_stdio_server_stops_with_the_command_s_process_group() {
     );
     let home = home_with("group", &config);
     let never = dir.join("never");
-    let child = started(
+    let mut child = started(
         &home,
         &format!(
             "await tools.mcp__test__slow({{until: {:?}}});",
@@ -173,35 +185,57 @@ fn a_stdio_server_stops_with_the_command_s_process_group() {
         {
             break pid;
         }
-        assert!(
-            started_at.elapsed().as_secs() < 30,
-            "the server never started"
-        );
+        // A command that ended first, or never got its server up, says
+        // why on its stderr: stop its group and show it.
+        let ended = child.try_wait().unwrap().is_some();
+        if ended || started_at.elapsed().as_secs() >= 30 {
+            let _ = spawn(
+                Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .stderr(Stdio::null()),
+            )
+            .wait();
+            let ran = child.wait_with_output().unwrap();
+            panic!(
+                "the server never started ({}, after {:?}): {}",
+                if ended {
+                    "the command ended"
+                } else {
+                    "the command still ran"
+                },
+                started_at.elapsed(),
+                String::from_utf8_lossy(&ran.stderr)
+            );
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     // In the command's group, as the lookout's SIGTERM to a source's group
     // reaches every process of it.
     let pgid = |pid: &str| {
-        let out = Command::new("ps")
-            .args(["-o", "pgid=", "-p", pid])
-            .output()
-            .unwrap();
+        let out = spawn(
+            Command::new("ps")
+                .args(["-o", "pgid=", "-p", pid])
+                .stdout(Stdio::piped()),
+        )
+        .wait_with_output()
+        .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     let group = child.id().to_string();
     assert_eq!(pgid(&server), group);
-    Command::new("kill")
-        .args(["-TERM", "--", &format!("-{group}")])
-        .status()
+    spawn(Command::new("kill").args(["-TERM", "--", &format!("-{group}")]))
+        .wait()
         .unwrap();
     let _ = child.wait_with_output();
     let gone_at = std::time::Instant::now();
-    while Command::new("kill")
-        .args(["-0", &server])
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+    while spawn(
+        Command::new("kill")
+            .args(["-0", &server])
+            .stderr(Stdio::null()),
+    )
+    .wait()
+    .unwrap()
+    .success()
     {
         assert!(
             gone_at.elapsed().as_secs() < 10,

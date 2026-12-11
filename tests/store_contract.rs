@@ -6,7 +6,7 @@ use agent_runtime::{
         Answered, ApprovalPolicy, Binding, Blocked, Bot, CacheTtl, CompactionPlan, ContextUsage,
         Counts, Database, Decision, Delivery, Fork, Gate, Gated, Halt, Halted, Joined, Lifted,
         Limit, PACK_IDLE_MS, Pack, Planning, ProcessKind, QuoteRef, Reclaim, Retained, Settings,
-        Strip, Switch, Trailer, TurnBudget, TurnOptions, Waiting, Wake,
+        Store, Strip, Switch, Trailer, TurnBudget, TurnOptions, Unproven, Waiting, Wake,
     },
     tools::{Declared, Inherit, Outcome, ToolList},
 };
@@ -57,12 +57,15 @@ fn binding() -> Binding<'static> {
         gate: None,
         settings: Default::default(),
         declared: None,
+        sets: None,
+        select: None,
         request_id: None,
         starts_line: false,
         profile: None,
     }
 }
-/// Compaction planning as a turn runs it: a catch-up walk goes in pieces.
+/// Compaction planning as a turn runs it: a catch-up walk goes in pieces,
+/// and a step that fits no other way is planned again stubbed.
 fn compaction_plan(
     db: &Database,
     name: &str,
@@ -70,14 +73,20 @@ fn compaction_plan(
     max_bytes: i64,
     max_items: i64,
 ) -> Result<Option<CompactionPlan>> {
-    match db.compaction_plan(name, keep, i64::MAX, max_bytes, max_items, false)? {
-        None => Ok(None),
-        Some(Planning::Plan(plan)) => Ok(Some(plan)),
-        Some(Planning::CatchUp(mut walk)) => {
-            while !walk.done() {
-                db.catch_up_piece(&mut walk, 16)?;
-            }
-            db.catch_up_plan(name, walk)
+    let mut stubbed = false;
+    loop {
+        let mut walk =
+            match db.compaction_plan(name, keep, i64::MAX, max_bytes, max_items, false, stubbed)? {
+                None => return Ok(None),
+                Some(Planning::Plan(plan)) => return Ok(Some(plan)),
+                Some(Planning::CatchUp(walk)) => walk,
+            };
+        while !walk.done() {
+            db.catch_up_piece(&mut walk, 16)?;
+        }
+        match db.catch_up_plan(name, walk) {
+            Err(error) if error.code == "compaction_span_limit" && !stubbed => stubbed = true,
+            planned => return planned,
         }
     }
 }
@@ -96,6 +105,8 @@ fn result(output: &str) -> Outcome {
         parts: Vec::new(),
         failed: false,
         files: Default::default(),
+        dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 
@@ -206,11 +217,13 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         workspace: Some("/synthetic/alternative".into()),
         model: None,
         effort: None,
+        speed: None,
         delivery: Delivery::Reject,
         expected_turn: None,
         from: None,
         origin: None,
         person: None,
+        spoken: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -219,6 +232,7 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         wait_ms: None,
         output_schema: None,
         fact: false,
+        relates_to: None,
     };
     let alt = db
         .begin("Alternative", "r1", "different", true, &branch, |_, _| {
@@ -680,6 +694,7 @@ fn gated_turn(db: &mut Database, expire_ms: Option<u64>) -> i64 {
         tag: "manual".into(),
         tools: vec!["shell".into()],
         expire_ms,
+        sets: Vec::new(),
     };
     let binding = Binding {
         tools: &tools,
@@ -780,6 +795,7 @@ fn gated_bot(
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms,
+        sets: Vec::new(),
     };
     let binding = Binding {
         tools: &tools,
@@ -988,6 +1004,7 @@ fn a_sandboxed_bot_waits_for_a_verdict_only_on_an_escape() {
         tag: "manual".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     let binding = Binding {
         tools: &tools,
@@ -1082,6 +1099,7 @@ fn a_bot_asked_for_with_no_gate_under_a_gated_creator_is_refused_once_made_never
         tag: "auto".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (ann, _) = db
         .create(
@@ -1130,6 +1148,7 @@ fn a_bot_that_never_asks_announces_nothing_its_gates_hold() {
         tag: "auto".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     let never = |sandbox| Settings {
         sandbox,
@@ -1307,6 +1326,7 @@ fn lapsing_round(db: &mut Database, calls: &[(&str, &str)]) -> (i64, Vec<ToolCal
         tag: tag.into(),
         tools: vec![tool.into()],
         expire_ms,
+        sets: Vec::new(),
     };
     let (slow, quick) = (
         gate("slow", "shell", None),
@@ -1603,6 +1623,7 @@ fn a_tag_listing_reads_no_call_that_tag_answered() {
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (a, b) = (gate("a"), gate("b"));
     let ann = db
@@ -2235,6 +2256,7 @@ fn a_verdict_that_leaves_a_call_waiting_says_who_holds_it_now() {
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (first, second) = (gate("first"), gate("second"));
     let ann = db
@@ -2451,6 +2473,7 @@ fn each_gate_keeps_its_own_handoff_to_a_person() {
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (a, b) = (gate("a"), gate("b"));
     let first = Binding {
@@ -3816,7 +3839,8 @@ fn a_turn_held_on_its_call_says_so_and_is_woken_to_try_again() {
             Some(blocked),
             None,
             None,
-            (false, None),
+            (false, None, None),
+            false,
         )
         .unwrap();
     assert_eq!(entry["event"], "turn_paced");
@@ -3870,7 +3894,8 @@ fn an_ordinary_retry_between_holds_keeps_when_they_began() {
             None,
             Some("provider_stream_failed".into()),
             Some(5),
-            (false, None),
+            (false, None, None),
+            false,
         )
         .unwrap();
     // A retry the provider asked for, not a hold: nothing says held, and
@@ -3931,6 +3956,53 @@ fn store_at_77(name: &str) -> std::path::PathBuf {
     path
 }
 
+/// An empty file at `path`, as if written `hours` ago.
+fn written_before(path: &std::path::Path, hours: u64) {
+    let file = std::fs::File::create(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600))
+        .unwrap();
+}
+
+/// A store taken back to an older schema keeps the copy that undoes its
+/// next migration, whatever schemas the copies beside it were taken at,
+/// and an older copy of its own schema does not take the other place.
+#[test]
+fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
+    let path = store_at_77("backup-kept");
+    let folder = path.parent().unwrap().to_path_buf();
+    // Copies at 78 and 79 from before the store went back, and a plain one
+    // at 77 an older release took.
+    for (file, hours) in [
+        ("state.sqlite.schema-78.backup.zst", 3),
+        ("state.sqlite.schema-79.backup.zst", 2),
+        ("state.sqlite.schema-77.backup", 1),
+    ] {
+        written_before(&folder.join(file), hours);
+    }
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    let mut left: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".backup"))
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "state.sqlite.schema-77.backup.zst",
+            "state.sqlite.schema-79.backup.zst"
+        ]
+    );
+    // The one kept at 77 is the copy just taken, not the plain one.
+    assert!(
+        std::fs::metadata(folder.join("state.sqlite.schema-77.backup.zst"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_kept() {
     let path = store_at_77("backup");
@@ -3940,20 +4012,26 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    // Copies from two earlier upgrades are there already.
-    for old in [70, 75] {
-        std::fs::write(
-            folder.join(format!("state.sqlite.schema-{old}.backup")),
-            b"",
-        )
-        .unwrap();
+    // Copies from two earlier upgrades are there already, 75's the later.
+    for (old, hours) in [(70, 2), (75, 1)] {
+        written_before(
+            &folder.join(format!("state.sqlite.schema-{old}.backup")),
+            hours,
+        );
     }
     let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     drop(db);
-    // The copy is the store as it was: schema 77, its bot, no column the
+    // The copy is kept packed, one zstd frame with its checksum; unpacked,
+    // it is the store as it was: schema 77, its bot, no column the
     // migration added, and it passes SQLite's integrity check.
-    let copy = folder.join("state.sqlite.schema-77.backup");
-    let copied = Connection::open(&copy).unwrap();
+    let copy = folder.join("state.sqlite.schema-77.backup.zst");
+    let unpacked = folder.join("unpacked.sqlite");
+    std::io::copy(
+        &mut zstd::stream::read::Decoder::new(std::fs::File::open(&copy).unwrap()).unwrap(),
+        &mut std::fs::File::create(&unpacked).unwrap(),
+    )
+    .unwrap();
+    let copied = Connection::open(&unpacked).unwrap();
     let at: i32 = copied
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
@@ -3971,13 +4049,16 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         )
         .unwrap();
     assert_eq!((at, check.as_str(), bots, held), (77, "ok", 1, false));
+    drop(copied);
+    std::fs::remove_file(&unpacked).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the copy is as private as the store");
     }
-    // The two newest copies are kept.
+    // The two newest copies are kept, packed or from before copies were;
+    // no plain copy is left beside the packed one.
     let mut left: Vec<String> = std::fs::read_dir(&folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -3988,7 +4069,7 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         left,
         [
             "state.sqlite.schema-75.backup",
-            "state.sqlite.schema-77.backup"
+            "state.sqlite.schema-77.backup.zst"
         ]
     );
     // A store at the current schema is not copied again.
@@ -3998,6 +4079,54 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         std::fs::metadata(&copy).unwrap().modified().unwrap(),
         before
     );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A store whose every step to the current schema only adds is migrated
+/// with no copy: 116 -> 117 adds two columns to `answers`, which
+/// release/store_down.py drops again. A step that does more is copied
+/// before, as above: 120 -> 121 rebuilds `turn_models` with its tier in the
+/// key, so a store from 116 is copied once a release has that step.
+#[test]
+fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
+    let folder = std::env::temp_dir().join(format!("agent-adds-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("state.sqlite");
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE answers DROP COLUMN parent; ALTER TABLE answers DROP COLUMN audit;
+             PRAGMA user_version=116;",
+        )
+        .unwrap();
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    let at: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    let added: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('answers') WHERE name IN ('parent','audit')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bots: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((at, added, bots), (Database::SCHEMA, 2, 1));
+    let copies: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".backup"))
+        .collect();
+    assert_eq!(copies.is_empty(), Database::only_adds(116), "{copies:?}");
+    drop(conn);
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -4023,6 +4152,37 @@ fn a_store_that_cannot_be_copied_is_not_migrated() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(at, 77);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_copy_that_cannot_be_packed_leaves_no_plain_copy_and_no_migration() {
+    let path = store_at_77("backup-pack-fails");
+    let folder = path.parent().unwrap().to_path_buf();
+    // The copy is taken and checked, but something stands where it is packed.
+    std::fs::create_dir(folder.join("state.sqlite.schema-77.backup.zst.partial")).unwrap();
+    let Err(failed) = Database::initialize(Connection::open(&path).unwrap()) else {
+        panic!("a store whose copy could not be packed was opened");
+    };
+    assert_eq!(failed.code, "store_backup_failed");
+    assert!(
+        failed
+            .detail
+            .unwrap()
+            .ends_with("the store was left at schema 77"),
+        "it says the store is as it was"
+    );
+    let at: i32 = Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(at, 77);
+    assert!(
+        !folder
+            .join("state.sqlite.schema-77.backup.partial")
+            .exists()
+    );
+    assert!(!folder.join("state.sqlite.schema-77.backup.zst").exists());
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -4168,12 +4328,16 @@ fn schema_78_counts_a_call_left_unanswered_before_the_upgrade_as_taken() {
             yields: false,
             inherit: Inherit::All,
             kind: None,
+            description_sandboxed: None,
+            ends_turn: false,
         };
         db.create(
             "Lead",
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -4596,6 +4760,174 @@ fn a_bot_whose_trailer_names_the_time_reads_when_each_message_was_sent() {
     );
 }
 
+/// Words a client says were spoken read as a transcript on their line, on
+/// a turn's first message and on a steer, whatever the trailer names, and
+/// every read of the message says so, a fork's too. Typed words read as
+/// they did.
+#[test]
+fn spoken_words_read_as_a_transcript_and_every_read_says_so() {
+    const TRANSCRIPT: &str =
+        ": a transcript that may be unpunctuated or contain recognition errors.]";
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let mut quiet = binding();
+    quiet.settings.trailer = Some(Vec::new());
+    db.create("Carol", Some("/synthetic"), quiet).unwrap();
+    let spoken = TurnOptions {
+        spoken: true,
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin(
+            "Bob",
+            "s1",
+            "run the tests then ship it",
+            true,
+            &spoken,
+            allow_provider,
+        )
+        .unwrap();
+    let turn = started.turn;
+    let data = &started.entry.as_ref().unwrap()["data"];
+    assert_eq!(data["spoken"], true);
+    let node = data["node"].as_i64().unwrap();
+    let read = db.history_items("Bob", &[node]).unwrap();
+    assert_eq!(read["items"][0]["spoken"], true);
+    assert_eq!(
+        read["items"][0]["item"]["content"],
+        json!([{"type":"input_text","text":"run the tests then ship it"},
+            {"type":"input_text","text":format!("[Message Bob/{turn}, spoken{TRANSCRIPT}")}])
+    );
+    // A steer a named person spoke, then one typed.
+    let by_ana = TurnOptions {
+        delivery: Delivery::Steer,
+        person: Some("ana".into()),
+        spoken: true,
+        ..TurnOptions::default()
+    };
+    let said = (db.begin("Bob", "s2", "and the docs", true, &by_ana, allow_provider))
+        .unwrap()
+        .turn;
+    let typed = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    let wrote = (db.begin("Bob", "s3", "no, wait", true, &typed, allow_provider))
+        .unwrap()
+        .turn;
+    let absorbed = db
+        .absorb(
+            turn,
+            None,
+            8 << 20,
+            4096,
+            ContextUsage::default(),
+            false,
+            true,
+        )
+        .unwrap();
+    let steered: Vec<Value> = (absorbed.entries.iter())
+        .filter(|e| e["event"] == "steered")
+        .map(|e| {
+            let node = e["data"]["node"].as_i64().unwrap();
+            let read = db.history_items("Bob", &[node]).unwrap();
+            json!([
+                e["data"]["spoken"],
+                read["items"][0]["spoken"],
+                read["items"][0]["item"]["content"][1]["text"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        steered,
+        [
+            json!([
+                true,
+                true,
+                format!("[Message Bob/{said}, spoken by ana{TRANSCRIPT}")
+            ]),
+            json!([null, null, format!("[Message Bob/{wrote}.]")]),
+        ]
+    );
+    // A bot whose trailer names nothing reads typed words alone, and
+    // spoken ones as spoken still.
+    for (request, options, line) in [
+        ("c1", &spoken, true),
+        ("c2", &TurnOptions::default(), false),
+    ] {
+        let started = db
+            .begin("Carol", request, "hello", true, options, allow_provider)
+            .unwrap();
+        let turn = started.turn;
+        let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+        let mut said = vec![json!({"type":"input_text","text":"hello"})];
+        if line {
+            said.push(json!({"type":"input_text","text":format!("[Message Carol/{turn}, spoken{TRANSCRIPT}")}));
+        }
+        assert_eq!(
+            read_item(&db, "Carol", node).unwrap()["content"],
+            json!(said)
+        );
+        db.finish(turn, None).unwrap();
+    }
+    // A fork reads it on the nodes it shares.
+    db.finish(turn, None).unwrap();
+    db.fork("Bob", "Branch", Fork::default()).unwrap();
+    assert_eq!(
+        db.history_items("Branch", &[node]).unwrap()["items"][0]["spoken"],
+        true
+    );
+}
+
+/// Schema 125 lets a message say its words were spoken: a store from 124
+/// comes forward with none said so, and says so of those sent after.
+#[test]
+fn schema_125_lets_a_message_say_its_words_were_spoken() {
+    let path = std::env::temp_dir().join(format!("agent-schema125-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let typed = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        let started = db
+            .begin(
+                "Bob",
+                "p1",
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap();
+        db.finish(started.turn, None).unwrap();
+        started.entry.unwrap()["data"]["node"].as_i64().unwrap()
+    };
+    // As 124 wrote it: what release/store_down.py's step leaves.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE messages DROP COLUMN spoken; ALTER TABLE senders DROP COLUMN spoken;
+             PRAGMA user_version=124;",
+        )
+        .unwrap();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let read = db.history_items("Bob", &[typed]).unwrap();
+    assert_eq!(read["items"][0]["spoken"], Value::Null);
+    let spoken = TurnOptions {
+        spoken: true,
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin("Bob", "p2", "more work", true, &spoken, allow_provider)
+        .unwrap();
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    assert_eq!(
+        db.history_items("Bob", &[node]).unwrap()["items"][0]["spoken"],
+        true
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn a_turn_started_from_the_line_names_its_author_again() {
     let mut db = db();
@@ -4747,6 +5079,14 @@ fn prompts_name_who_wrote_each_and_what_the_turn_ran() {
         (&read["prompts_more"], &read["calls_more"]),
         (&json!(false), &json!(false))
     );
+    // Asked for the words alone, the same words, and no calls read.
+    let words = db
+        .prompts_and_persons("Carol", turn, 64 * 1024, 0, 0, false)
+        .unwrap();
+    assert_eq!(words["prompts"], read["prompts"]);
+    for key in ["calls", "calls_more", "written", "written_more"] {
+        assert!(words.get(key).is_none(), "{key}: {words}");
+    }
     // The author's own turn is a person's words.
     let bob = db.prompts("Bob", person, 1024).unwrap();
     assert_eq!(bob["prompts"], json!([{"message":person,"text":"work"}]));
@@ -4879,7 +5219,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     // The notes fill `earlier`; the person's words have their own budget,
     // newest first, each whole or left out whole.
     let read = db
-        .prompts_and_persons("Ann", now, 1024, 64 * 1024, each)
+        .prompts_and_persons("Ann", now, 1024, 64 * 1024, each, true)
         .unwrap();
     assert_eq!(read["more"], true);
     assert_eq!(
@@ -4891,7 +5231,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     // How long one may be is the caller's: with no limit of its own, the
     // budget alone decides, and the long one is listed whole.
     let read = db
-        .prompts_and_persons("Ann", now, 1024, 64 * 1024, 0)
+        .prompts_and_persons("Ann", now, 1024, 64 * 1024, 0, true)
         .unwrap();
     assert_eq!(read["persons"][1]["message"], long_turn);
     assert_eq!(read["persons"][1]["text"].as_str().unwrap().len(), each + 1);
@@ -4899,13 +5239,13 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     // Past the budget the older ones are left out, never cut.
     let entry = Database::PROMPTS_ENTRY;
     let read = db
-        .prompts_and_persons("Ann", now, 1024, entry + 2, each)
+        .prompts_and_persons("Ann", now, 1024, entry + 2, each, true)
         .unwrap();
     assert_eq!(read["persons"], json!([{"message":ok,"text":"ok"}]));
     assert_eq!(read["persons_more"], true);
     // Only words from before the turn are listed.
     let read = db
-        .prompts_and_persons("Ann", rule, 1024, 1024, each)
+        .prompts_and_persons("Ann", rule, 1024, 1024, each, true)
         .unwrap();
     assert_eq!(
         (&read["persons"], &read["persons_more"]),
@@ -4922,7 +5262,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
         .unwrap()
         .turn;
     let read = db
-        .prompts_and_persons("Ann", last, 1024, Database::PROMPTS_BYTES, 0)
+        .prompts_and_persons("Ann", last, 1024, Database::PROMPTS_BYTES, 0, true)
         .unwrap();
     assert_eq!(
         read["persons"].as_array().unwrap().len(),
@@ -4930,7 +5270,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     );
     assert_eq!(read["persons_more"], true);
     assert_eq!(
-        db.prompts_and_persons("Ann", now, 1024, Database::PROMPTS_BYTES + 1, 0)
+        db.prompts_and_persons("Ann", now, 1024, Database::PROMPTS_BYTES + 1, 0, true)
             .unwrap_err()
             .code,
         "invalid_limit"
@@ -5722,10 +6062,11 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
     assert_eq!(
         serde_json::to_value(&bob).unwrap()["settings"],
         json!({"context_bytes":4096,"context_items":4096,"note_turns":48,"compact_at":75,
-            "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
+            "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
             "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
             "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
-            "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"namespace":null})
+            "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
+            "namespace":null})
     );
     // Retention follows the bot's own setting.
     for n in 1..=3 {
@@ -5844,6 +6185,8 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     // The lead's own tool, which a bot it creates does not take.
     let resolve = Declared {
@@ -5859,6 +6202,8 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let declared = [react.clone()];
     let leads = [react.clone(), resolve];
@@ -5869,6 +6214,8 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
             Some("/synthetic"),
             Binding {
                 declared: Some(&list(&leads)),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -5969,6 +6316,8 @@ fn a_tool_declared_for_some_generations_goes_that_far_down_and_no_further() {
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let (lead, _) = db
         .create(
@@ -5976,6 +6325,8 @@ fn a_tool_declared_for_some_generations_goes_that_far_down_and_no_further() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6037,12 +6388,16 @@ fn a_call_is_taken_once_and_a_second_take_is_refused_so_it_never_runs_twice() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6134,12 +6489,16 @@ fn waiting_calls_page_past_held_answers_and_an_answer_out_of_time_is_refused() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6212,6 +6571,8 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     writer
         .create(
@@ -6219,6 +6580,8 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6301,12 +6664,16 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6521,6 +6888,8 @@ fn artifacts_are_scoped_to_the_owning_bot_and_lineage_checks_use_depth() {
         parts: Vec::new(),
         failed: false,
         files: Default::default(),
+        dropped: Vec::new(),
+        ends_turn: false,
     };
     let (_, entry) = db.tool_finish(turn, "c1", &outcome).unwrap();
     assert_eq!(entry["data"]["artifacts"][0], "stdout");
@@ -6903,11 +7272,13 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         workspace: Some("/synthetic/elsewhere".into()),
         model: Some("openai/other-model".into()),
         effort: None,
+        speed: None,
         delivery: Delivery::Reject,
         expected_turn: None,
         from: None,
         origin: None,
         person: None,
+        spoken: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -6916,6 +7287,7 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         wait_ms: None,
         output_schema: None,
         fact: false,
+        relates_to: None,
     };
     let started = db
         .begin("Bob", "r1", "work", true, &options, allow_provider)
@@ -7040,11 +7412,13 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         workspace: Some("/synthetic/today".into()),
         model: None,
         effort: None,
+        speed: None,
         delivery: Delivery::Reject,
         expected_turn: None,
         from: None,
         origin: None,
         person: None,
+        spoken: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -7053,6 +7427,7 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         wait_ms: None,
         output_schema: None,
         fact: false,
+        relates_to: None,
     };
     let turn = db
         .begin("Nomad", "r1", "work", true, &options, allow_provider)
@@ -7392,6 +7767,47 @@ fn bot_pages_obey_byte_budget_without_loading_instructions() {
     assert_eq!(bots.len() + rest["bots"].as_array().unwrap().len(), 140);
     assert!(rest["next_after"].is_null());
     assert_eq!(db.inspect("bot-000").unwrap().instructions, instructions);
+}
+
+#[test]
+fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
+    let mut db = db();
+    let workspace = format!("/{}", "x".repeat(4000));
+    for n in 0..140 {
+        db.create(&format!("bot-{n:03}"), Some(&workspace), binding())
+            .unwrap();
+    }
+    db.close("bot-001", 7).unwrap();
+    let written = |after: Option<&str>, limit, name: Option<&str>| match db
+        .list_json(after, limit, name, false, None, false, None)
+        .unwrap()
+    {
+        agent_runtime::output::Reply::Json(json) => json,
+        agent_runtime::output::Reply::Value(_) => panic!("a listing page is written"),
+    };
+    // Cut by the byte budget, by the limit, the last page, and none.
+    let mut pages = 0;
+    for (limit, name) in [
+        (256, None),
+        (3, None),
+        (256, Some("bot-13*")),
+        (5, Some("none*")),
+    ] {
+        let mut after: Option<String> = None;
+        loop {
+            let value = db
+                .list(after.as_deref(), limit, name, false, None, false, None)
+                .unwrap();
+            let json = written(after.as_deref(), limit, name);
+            assert_eq!(String::from_utf8(json).unwrap(), value.to_string());
+            pages += 1;
+            match value["next_after"].as_str() {
+                Some(next) if pages < 60 => after = Some(next.to_owned()),
+                _ => break,
+            }
+        }
+    }
+    assert!(pages > 4);
 }
 
 #[test]
@@ -7750,6 +8166,7 @@ fn usage(input: u64, output: u64, model: &str) -> Usage {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     }
 }
 /// A model round whose request sent `added` input tokens new.
@@ -7762,6 +8179,7 @@ fn round(db: &mut Database, turn: i64, text: &str, usage: Usage, added: u64) {
         &Default::default(),
         None,
         added,
+        None,
     )
     .unwrap();
 }
@@ -8345,7 +8763,7 @@ fn a_small_bot_is_deleted_in_one_piece_and_a_large_one_in_several() {
     assert_eq!(piece["done"], false, "{piece}");
     let mut pieces = 1;
     while piece["done"] != true {
-        piece = db.delete_bot_piece("Bob", id, 4, false).unwrap();
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
         pieces += 1;
     }
     assert!(pieces >= 2, "{pieces}");
@@ -8394,7 +8812,7 @@ fn a_deletion_takes_its_switch_rows_a_page_at_a_time() {
     let (id, mut piece) = db.start_delete_bot("Bob", 4).unwrap();
     let mut pieces = 1;
     while piece["done"] != true {
-        piece = db.delete_bot_piece("Bob", id, 4, false).unwrap();
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
         pieces += 1;
     }
     assert!(pieces >= 5, "{pieces}");
@@ -8601,6 +9019,7 @@ fn a_turn_that_completes_on_a_limits_last_call_names_the_limit() {
         &Default::default(),
         Some(Limit::TurnBudget),
         110,
+        None,
     )
     .unwrap();
     let ended = db.finish(turn, None).unwrap();
@@ -8625,6 +9044,7 @@ fn a_turn_that_completes_on_a_limits_last_call_names_the_limit() {
             &Default::default(),
             limit,
             0,
+            None,
         )
         .unwrap();
     };
@@ -9346,11 +9766,13 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 workspace: Some("/synthetic/b".into()),
                 model: None,
                 effort: None,
+                speed: None,
                 delivery: Delivery::Reject,
                 expected_turn: None,
                 from: None,
                 origin: None,
                 person: None,
+                spoken: false,
                 quotes: Vec::new(),
                 kept: None,
                 budget_tokens: None,
@@ -9359,6 +9781,7 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 wait_ms: None,
                 output_schema: None,
                 fact: false,
+                relates_to: None,
             },
             allow_provider,
         )
@@ -11984,7 +12407,17 @@ fn steer_batches_bound_count_and_utf8_bytes_without_losing_the_remainder() {
 fn a_deletion_is_published_before_a_replacement_in_the_same_commit() {
     use agent_runtime::store::Publication;
     let mut db = db();
-    let (first, _) = db.create("Bob", None, binding()).unwrap();
+    db.create("Source", None, binding()).unwrap();
+    let (first, _) = db
+        .fork(
+            "Source",
+            "Bob",
+            Fork {
+                expire_ms: Some(900_000),
+                ..Fork::default()
+            },
+        )
+        .unwrap();
     let mut watermark = db.last_event_id().unwrap();
     let through = watermark;
     // A rolled back deletion must leave no notice behind.
@@ -11992,7 +12425,9 @@ fn a_deletion_is_published_before_a_replacement_in_the_same_commit() {
     db.delete_bot("Bob").unwrap();
     db.abandon_group().unwrap();
     db.begin_group().unwrap();
-    let piece = db.delete_bot_piece("Bob", first.bot_id, 4, true).unwrap();
+    let piece = db
+        .delete_bot_piece("Bob", first.bot_id, Some(first.expires_at.unwrap()), 4)
+        .unwrap();
     assert_eq!(piece["done"], true);
     let (second, _) = db.create("Bob", None, binding()).unwrap();
     db.commit_group().unwrap();
@@ -12249,6 +12684,143 @@ fn strict_steers_are_for_one_running_turn_or_nobody() {
     );
 }
 
+/// A bot keeps how full its context is as its conversation's last round
+/// left it: that round's input and output, the last attempt's after a
+/// fallback, with the window it was served in. A summary's call, or a
+/// round whose window is unknown, leaves what it says alone.
+#[test]
+fn a_bot_keeps_its_context_as_its_last_round_left_it() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    assert_eq!(db.inspect("Bob").unwrap().context, None);
+    let listed = serde_json::to_value(db.inspect("Bob").unwrap()).unwrap();
+    assert!(listed.get("context_tokens").is_none());
+    let turn = db
+        .begin(
+            "Bob",
+            "c1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let served = |input, output, window| Usage {
+        input_tokens: input,
+        output_tokens: output,
+        context_window: window,
+        ..Usage::default()
+    };
+    db.append(
+        turn,
+        vec![assistant("one")],
+        &[],
+        Some(&served(1000, 50, 200_000)),
+    )
+    .unwrap();
+    let record = serde_json::to_value(db.inspect("Bob").unwrap()).unwrap();
+    assert_eq!(
+        (&record["context_tokens"], &record["context_window"]),
+        (&json!(1050), &json!(200_000))
+    );
+    // A summary is not the conversation's own round.
+    db.compaction_usage(turn, Some(&served(9000, 400, 400_000)))
+        .unwrap();
+    let bot = db.inspect("Bob").unwrap();
+    assert_eq!(
+        (bot.context, bot.context_window),
+        (Some(1050), Some(200_000))
+    );
+    // After a fallback the totals add up both attempts; the next call reads
+    // what the last one read and wrote. Its window unknown, the last stays.
+    let attempt = |input, output| ModelTokens {
+        model: "m".into(),
+        provider: None,
+        input_tokens: input,
+        output_tokens: output,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        tier: Default::default(),
+    };
+    let fell_back = Usage {
+        models: vec![attempt(1200, 0), attempt(1300, 70)],
+        ..served(2500, 70, 0)
+    };
+    db.append(turn, vec![assistant("two")], &[], Some(&fell_back))
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    let bot = db.inspect("Bob").unwrap();
+    assert_eq!(
+        (bot.context, bot.context_window),
+        (Some(1370), Some(200_000))
+    );
+}
+
+/// Schema 127 keeps each bot's context on its row: a store from 126 comes
+/// forward with each bot's read from its newest round still kept, a
+/// summary's passed over, the window from the newest round that knew it,
+/// and none for a bot that never ran one.
+#[test]
+fn schema_127_reads_each_bot_s_context_from_its_newest_round() {
+    let path = std::env::temp_dir().join(format!("agent-schema127-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        db.create("Carol", Some("/synthetic"), binding()).unwrap();
+        let round = |db: &mut Database, request: &str, input, output| {
+            let turn = (db.begin(
+                "Bob",
+                request,
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            ))
+            .unwrap()
+            .turn;
+            let usage = Usage {
+                input_tokens: input,
+                output_tokens: output,
+                context_window: 128_000,
+                ..Usage::default()
+            };
+            db.append(turn, vec![assistant("done")], &[], Some(&usage))
+                .unwrap();
+            turn
+        };
+        let first = round(&mut db, "c1", 500, 20);
+        db.finish(first, None).unwrap();
+        let newest = round(&mut db, "c2", 800, 30);
+        db.compaction_usage(newest, Some(&usage(5000, 300, "m")))
+            .unwrap();
+        // A failed attempt is billed with no window: the one before stands.
+        db.failed_usage(newest, &usage(900, 0, "m"), 0, None)
+            .unwrap();
+        db.finish(newest, None).unwrap();
+    }
+    // As 126 wrote it: what release/store_down.py's step leaves.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE bots DROP COLUMN context_tokens; ALTER TABLE bots DROP COLUMN context_window;
+             PRAGMA user_version=126;",
+        )
+        .unwrap();
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let bob = db.inspect("Bob").unwrap();
+    assert_eq!(
+        (bob.context, bob.context_window),
+        (Some(900), Some(128_000))
+    );
+    let carol = db.inspect("Carol").unwrap();
+    assert_eq!((carol.context, carol.context_window), (None, None));
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
     let mut db = db();
@@ -12278,6 +12850,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     let warm = Usage {
         input_tokens: 300,
@@ -12293,6 +12866,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     db.append(turn, vec![assistant("one")], &[], Some(&cold))
         .unwrap();
@@ -12362,6 +12936,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                         first_token_ms: 0,
                         daemon_ms: 0,
                         speed: None,
+                        tier: Default::default(),
                     }),
                 )
                 .unwrap();
@@ -12403,6 +12978,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                     first_token_ms: 0,
                     daemon_ms: 0,
                     speed: None,
+                    tier: Default::default(),
                 },
                 100,
                 None,
@@ -12659,6 +13235,8 @@ fn a_declared_list_is_stored_once_and_let_go_when_no_bot_holds_it() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -12720,6 +13298,8 @@ fn a_bot_made_by_another_takes_one_stored_list() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&lead),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -12788,6 +13368,8 @@ fn schema_100_declared_tools_move_to_lists_by_digest() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 request_id: Some("once"),
                 starts_line: false,
                 profile: None,
@@ -12818,6 +13400,7 @@ fn schema_47_turns_take_their_own_token_cap() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -13112,7 +13695,7 @@ fn deletion_runs_in_pieces_refuses_work_and_resumes_after_interruption() {
             ("bot_exists", Some(id))
         );
         assert_eq!(
-            db.delete_bot_piece("Bob", id, 16, false).unwrap()["done"],
+            db.delete_bot_piece("Bob", id, None, 16).unwrap()["done"],
             false
         );
     }
@@ -13205,7 +13788,7 @@ fn stale_deletion_piece_cannot_remove_a_replacement_bot() {
     converse(&mut db, "Bob", 3);
     let history = stored(&mut db, "Bob");
     assert_eq!(
-        db.delete_bot_piece("Bob", original, 1, false)
+        db.delete_bot_piece("Bob", original, None, 1)
             .unwrap_err()
             .code,
         "bot_not_found"
@@ -13245,7 +13828,7 @@ fn deletion_pieces_report_replay_gaps_until_the_bot_is_gone() {
                 .is_none()
         );
         assert_eq!(db.events("Other", 0, 256).unwrap(), other);
-        piece = db.delete_bot_piece("Bob", id, 4, false).unwrap();
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
     }
     assert_eq!(db.events("Bob", 0, 256).unwrap_err().code, "bot_not_found");
 }
@@ -13493,8 +14076,19 @@ fn a_store_from_before_skip_pointers_places_every_node() {
 fn a_halt_keeps_where_a_refusal_s_recovery_was() {
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
     for (bot, full) in [
-        ("Bob", (false, Some("past the window".to_owned()))),
-        ("Ann", (true, None)),
+        ("Bob", (false, Some("past the window".to_owned()), None)),
+        ("Ann", (true, None, None)),
+        (
+            "Cid",
+            (
+                false,
+                Some("prompt is too long".to_owned()),
+                Some(Unproven {
+                    sent: (60_000, 20_000),
+                    before: Some((80_000, 20_000)),
+                }),
+            ),
+        ),
     ] {
         db.create(bot, Some("/synthetic"), binding()).unwrap();
         let turn = db
@@ -13512,7 +14106,10 @@ fn a_halt_keeps_where_a_refusal_s_recovery_was() {
             .unwrap();
         let parked = db.waiting_turns().unwrap();
         let parked = parked.iter().find(|w| w.turn == turn).unwrap();
-        assert_eq!((parked.refilled, parked.refused.clone()), full);
+        assert_eq!(
+            (parked.refilled, parked.refused.clone(), parked.unproven),
+            full
+        );
     }
 }
 
@@ -13533,7 +14130,7 @@ fn a_turn_parked_by_a_stop_continues_and_one_a_pull_parked_before_74_keeps_its_p
         )
         .unwrap()
         .turn;
-    db.suspend_halted(turn, Halt::Shutdown, (0, 0, 0), None, (false, None))
+    db.suspend_halted(turn, Halt::Shutdown, (0, 0, 0), None, (false, None, None))
         .unwrap();
     // A stop leaves no deadline: the next start wakes it at once.
     let parked = db.waiting_turns().unwrap();
@@ -13604,7 +14201,7 @@ fn a_halt_says_a_call_it_cut_off_has_an_unknown_outcome_and_keeps_one_it_never_s
         db.append(turn, items, &calls, None).unwrap();
         db.tool_start(turn, &calls[0], false, false).unwrap();
         let Halted::Parked(events) = db
-            .suspend_halted(turn, halt, (0, 0, 0), None, (false, None))
+            .suspend_halted(turn, halt, (0, 0, 0), None, (false, None, None))
             .unwrap()
         else {
             panic!("a running turn parks");
@@ -13947,6 +14544,132 @@ fn a_turn_cut_off_after_its_final_reply_ends_with_it_and_asks_nothing_again() {
             .iter()
             .any(|e| e["event"] == "retry" || e["event"] == "turn_paced")
     );
+}
+
+#[test]
+fn a_turn_cut_off_after_a_round_that_ended_it_ends_with_no_final_text() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    // Words and two calls, each answered with the end mark, recorded
+    // before the process ended and the turn's end was not.
+    let (first, one) = call("first");
+    let (second, two) = call("second");
+    db.append(
+        turn,
+        vec![assistant("nothing to add"), first, second],
+        &[one.clone(), two.clone()],
+        None,
+    )
+    .unwrap();
+    let marked = Outcome {
+        ends_turn: true,
+        ..result("ended")
+    };
+    db.tool_start(turn, &one, false, false).unwrap();
+    db.tool_finish(turn, "first", &marked).unwrap();
+    // One of the round's results still to come ends nothing.
+    assert_eq!(db.round_ended("Bob").unwrap(), None);
+    db.tool_start(turn, &two, false, false).unwrap();
+    db.tool_finish(turn, "second", &marked).unwrap();
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(false));
+    db.continue_cut_off(Some(5), |_| 300).unwrap();
+    let view = db.turn_view("Bob", turn).unwrap();
+    assert_eq!(view["status"], "completed", "{view}");
+    let outcome = db.turn_outcome("Bob", turn).unwrap().unwrap();
+    assert_eq!(
+        (&outcome["ended_by_call"], &outcome["text"]),
+        (&json!(true), &json!(""))
+    );
+    // The next turn starts with nothing counted.
+    assert_eq!(db.round_ended("Bob").unwrap(), None);
+}
+
+#[test]
+fn a_turn_cut_off_after_a_round_that_ended_it_is_continued_for_a_steer_that_joins() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let (first, one) = call("first");
+    db.append(turn, vec![first], std::slice::from_ref(&one), None)
+        .unwrap();
+    db.tool_start(turn, &one, false, false).unwrap();
+    let marked = Outcome {
+        ends_turn: true,
+        ..result("ended")
+    };
+    db.tool_finish(turn, "first", &marked).unwrap();
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    db.begin("Bob", "r2", "also this", true, &steer, allow_provider)
+        .unwrap();
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(true));
+    // The turn goes on, as it would have, so the steer gets its round.
+    db.continue_cut_off(Some(5), |_| 300).unwrap();
+    let view = db.turn_view("Bob", turn).unwrap();
+    assert_ne!(view["status"], "completed", "{view}");
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(true));
+}
+
+#[test]
+fn a_round_with_an_unmarked_or_failed_result_ends_no_turn() {
+    for second in [
+        result("ok"),
+        Outcome {
+            ends_turn: true,
+            failed: true,
+            ..result("failed")
+        },
+    ] {
+        let mut db = db();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "r",
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let (first, one) = call("first");
+        let (other, two) = call("second");
+        db.append(turn, vec![first, other], &[one.clone(), two.clone()], None)
+            .unwrap();
+        db.tool_start(turn, &one, false, false).unwrap();
+        let marked = Outcome {
+            ends_turn: true,
+            ..result("ended")
+        };
+        db.tool_finish(turn, "first", &marked).unwrap();
+        db.tool_start(turn, &two, false, false).unwrap();
+        db.tool_finish(turn, "second", &second).unwrap();
+        assert_eq!(db.round_ended("Bob").unwrap(), None);
+    }
 }
 
 #[test]
@@ -15591,6 +16314,7 @@ fn oversized_backlogs_are_summarized_oldest_first_in_bounded_spans() {
             Family::Responses,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
+            false,
         )
         .unwrap();
         let request = bytes
@@ -15676,7 +16400,7 @@ fn catch_up_is_bounded_by_items_and_rejects_a_turn_larger_than_the_budget() {
     // The walk's pieces do not change the plan, whatever their size.
     for piece in [1, 7, 4096] {
         let Some(Planning::CatchUp(mut walk)) = db
-            .compaction_plan("Bob", 1, i64::MAX, i64::MAX, 16, false)
+            .compaction_plan("Bob", 1, i64::MAX, i64::MAX, 16, false, false)
             .unwrap()
         else {
             panic!("expected a catch-up walk");
@@ -15710,6 +16434,179 @@ fn catch_up_is_bounded_by_items_and_rejects_a_turn_larger_than_the_budget() {
             .len(),
         200
     );
+}
+
+#[test]
+fn catch_up_keeps_less_than_the_tail_target_rather_than_refuse() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=100 {
+        converse(&mut db, "Bob", n);
+    }
+    // No step can leave a tail this large: the shortest step goes, which
+    // keeps the most, as Pi keeps less than its target when it must.
+    let plan = compaction_plan(&db, "Bob", i64::MAX, i64::MAX, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.covered, (1, 1));
+    assert_eq!(plan.ids.len(), 2);
+    assert!(plan.catch_up && !plan.unread);
+    // A tail the step can leave is still left whole.
+    let tail = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    let keep = tail.item_bytes - tail.sizes[..170].iter().map(|&s| i64::from(s)).sum::<i64>();
+    let plan = compaction_plan(&db, "Bob", keep, i64::MAX, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.covered, (1, 7));
+}
+
+/// A round of `count` calls made together, each answered with `output`.
+fn parallel(db: &mut Database, turn: i64, tag: &str, count: usize, output: &str) {
+    let calls: Vec<ToolCall> = (0..count)
+        .map(|n| ToolCall {
+            custom: false,
+            name: "shell".into(),
+            call_id: format!("{tag}{n}"),
+            arguments: "{}".into(),
+            links: Default::default(),
+        })
+        .collect();
+    let items = calls
+        .iter()
+        .map(|call| {
+            let item = json!({"type":"function_call","call_id":call.call_id,"name":"shell","arguments":"{}"});
+            Bytes::from(serde_json::to_vec(&item).unwrap())
+        })
+        .collect();
+    db.append(turn, items, &calls, None).unwrap();
+    for call in &calls {
+        db.tool_start(turn, call, false, false).unwrap();
+        db.tool_finish(turn, &call.call_id, &result(output))
+            .unwrap();
+    }
+}
+
+/// A turn whose one round of six calls answered at length has no place
+/// to cut inside it, then `later` short turns.
+fn wide_turn(db: &mut Database, later: usize) {
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "wide task",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    parallel(db, turn, "c", 6, &lines(1, 400));
+    db.append(turn, vec![assistant("done")], &[], None).unwrap();
+    db.finish(turn, None).unwrap();
+    for n in 2..=later + 1 {
+        converse(db, "Bob", n);
+    }
+}
+
+#[test]
+fn a_round_larger_than_a_catch_up_step_goes_to_the_summarizer_as_stubs() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    let round: i64 = window.sizes[..13].iter().map(|&s| i64::from(s)).sum();
+    // The step is smaller than the round's results, so before they go as
+    // stubs no step fits.
+    let max_bytes = round / 2;
+    let Some(Planning::CatchUp(mut walk)) = db
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
+        .unwrap()
+    else {
+        panic!("expected a catch-up walk");
+    };
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 16).unwrap();
+    }
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_span_limit"
+    );
+    let plan = compaction_plan(&db, "Bob", 1, max_bytes, 256)
+        .unwrap()
+        .unwrap();
+    assert!(plan.catch_up && !plan.unread);
+    assert_eq!(plan.covered.0, 1);
+    assert_eq!(plan.ids[..14], window.ids[..14]);
+    // Each result goes as its stub, and the sizes count them so.
+    let mut stubs = 0;
+    for (id, size) in plan.ids.iter().zip(&plan.sizes) {
+        let bytes = db.items_by_ids(&[*id], 0, plan.elided).unwrap();
+        assert_eq!(bytes.len(), *size as usize, "node {id}");
+        stubs += String::from_utf8_lossy(&bytes).contains("[tool result elided") as usize;
+    }
+    assert_eq!(stubs, 6);
+    let (head, tail) =
+        CompactionPlan::frame(Family::Responses, None, plan.summary_bytes, false).unwrap();
+    let sizes: i64 = plan.sizes.iter().map(|&s| i64::from(s)).sum();
+    assert!(sizes + plan.ids.len() as i64 - 1 + (head.len() + tail.len()) as i64 <= max_bytes);
+}
+
+#[test]
+fn summary_requests_ask_for_characters() {
+    // Both families, in both a request of its own and a copy's request.
+    for family in [Family::Responses, Family::Anthropic] {
+        let (_, tail) = CompactionPlan::frame(family, None, 65_536, false).unwrap();
+        let request = CompactionPlan::request(family, "Summarize.", 65_536).unwrap();
+        for bytes in [tail, request] {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(
+                text.contains("Keep the summary within 32768 characters."),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_round_too_large_even_as_stubs_goes_unread_up_to_the_next_turn() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    // Eight items: the prompt and five calls fit beside the note and the
+    // request, but a call goes only with its result, so only the prompt is
+    // read; the round, its results and its reply are not.
+    let plan = compaction_plan(&db, "Bob", 1, i64::MAX, 8)
+        .unwrap()
+        .unwrap();
+    assert!(plan.catch_up && plan.unread);
+    assert_eq!(plan.ids, window.ids[..1]);
+    assert_eq!(plan.cut, window.ids[14]);
+    assert_eq!((plan.covered, plan.pinned), ((1, 1), None));
+    let (_, tail) =
+        CompactionPlan::frame(Family::Responses, None, plan.summary_bytes, true).unwrap();
+    let tail: Value = serde_json::from_slice(&[b"[", &tail[1..], b"]"].concat()).unwrap();
+    assert!(
+        tail[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[not shown: the rest of this turn")
+    );
+    // Recorded, the summary's cut starts the next turn.
+    db.compact(
+        "Bob",
+        &plan,
+        "summary of a part",
+        None,
+        0,
+        agent_runtime::store::ContextUsage {
+            bytes: 4096,
+            items: 8,
+        },
+        Value::Null,
+    )
+    .unwrap();
+    let after = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    assert_eq!(after.ids.first(), Some(&window.ids[14]));
 }
 
 #[test]
@@ -17302,7 +18199,7 @@ fn a_catch_up_step_may_end_before_a_steer_that_follows_a_result() {
     let mut db = db();
     let (prompt, steered, calls) = steered_turn(&mut db);
     let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
         .unwrap()
     else {
         panic!("expected a catch-up walk");
@@ -17313,6 +18210,131 @@ fn a_catch_up_step_may_end_before_a_steer_that_follows_a_result() {
     let plan = db.catch_up_plan("Bob", walk).unwrap().unwrap();
     assert_eq!((plan.cut, plan.pinned), (steered, Some(prompt)));
     assert_eq!(plan.ids.last(), Some(&calls[3].1));
+}
+
+/// A running turn whose prompt `count` steers of about two kilobytes
+/// joined at one boundary, before any round: the prompt and the steers.
+fn messages_turn(db: &mut Database, count: usize) -> (i64, Vec<i64>) {
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "long task",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let prompt = db.inspect("Bob").unwrap().head.unwrap();
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    for n in 0..count {
+        db.begin(
+            "Bob",
+            &format!("s{n}"),
+            &format!("note {n} {}", "n".repeat(2000)),
+            true,
+            &steer,
+            allow_provider,
+        )
+        .unwrap();
+    }
+    let absorbed = db
+        .absorb(
+            turn,
+            None,
+            8 << 20,
+            4096,
+            ContextUsage::default(),
+            false,
+            true,
+        )
+        .unwrap();
+    let steers = absorbed
+        .outcomes
+        .iter()
+        .map(|(_, outcome)| outcome["node"].as_i64().unwrap())
+        .collect();
+    (prompt, steers)
+}
+
+#[test]
+fn a_turn_of_messages_and_no_rounds_is_cut_between_two_of_them() {
+    // Eight notes joined the prompt before any call (Nov 30 item 8): no
+    // round starts, yet the summary may take the older notes, the tail
+    // starting at a later one, the prompt kept beside it.
+    let mut db = db();
+    let (prompt, steers) = messages_turn(&mut db, 8);
+    assert_eq!(steers.len(), 8);
+    let plan = compaction_plan(&db, "Bob", 5000, 64 << 10, 256)
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan.cut, plan.pinned), (steers[5], Some(prompt)));
+    assert!(steers[..5].iter().all(|steer| plan.ids.contains(steer)));
+    let limit = ContextUsage {
+        bytes: 64 << 10,
+        items: 256,
+    };
+    db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+        .unwrap();
+    let window = db.window("Bob", 64 << 10, 256).unwrap().unwrap();
+    assert_eq!(window.ids.first(), Some(&prompt));
+    assert_eq!(&window.ids[window.ids.len() - 3..], &steers[5..]);
+}
+
+#[test]
+fn a_catch_up_step_through_a_turn_of_messages_ends_between_two_of_them() {
+    // The notes outgrow what one summary request may carry: the first
+    // step takes the oldest that fit and ends before a later one, keeping
+    // the prompt, and the next step goes on from there, until the view
+    // holds only what the request limit allows.
+    let mut db = db();
+    let (prompt, steers) = messages_turn(&mut db, 12);
+    let limit = ContextUsage {
+        bytes: 8192,
+        items: 256,
+    };
+    let plan = compaction_plan(&db, "Bob", 1, 8192, 256).unwrap().unwrap();
+    assert!(plan.catch_up);
+    assert_eq!(plan.pinned, Some(prompt));
+    let first = steers.iter().position(|steer| *steer == plan.cut).unwrap();
+    assert!(first > 0 && first < steers.len() - 1, "{first}");
+    assert!(steers[..first].iter().all(|steer| plan.ids.contains(steer)));
+    db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+        .unwrap();
+    // Each further step at this head, as an overflow takes them.
+    let again = |db: &Database| match db
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, true, false)
+        .unwrap()
+    {
+        None => None,
+        Some(Planning::Plan(plan)) => Some(plan),
+        Some(Planning::CatchUp(mut walk)) => {
+            while !walk.done() {
+                db.catch_up_piece(&mut walk, 16).unwrap();
+            }
+            db.catch_up_plan("Bob", walk).unwrap()
+        }
+    };
+    let mut cuts = vec![first];
+    while let Some(plan) = again(&db) {
+        let at = steers.iter().position(|steer| *steer == plan.cut).unwrap();
+        assert!(at > *cuts.last().unwrap());
+        assert_eq!(plan.pinned, Some(prompt));
+        db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+            .unwrap();
+        cuts.push(at);
+        if at == steers.len() - 1 {
+            break;
+        }
+    }
+    assert_eq!(cuts.last(), Some(&(steers.len() - 1)));
+    let window = db.window("Bob", 8192, 256).unwrap().unwrap();
+    assert_eq!(window.ids, [prompt, steers[steers.len() - 1]]);
 }
 
 /// A round of a running turn, then a steer of about a kilobyte absorbed
@@ -17514,7 +18536,7 @@ fn a_summary_span_is_sized_without_the_thinking_its_request_leaves_out() {
         assert_eq!(plan.catch_up, catch_up);
         assert!(plan.ids.len() >= 4);
         let (head, tail) =
-            CompactionPlan::frame(Family::Anthropic, None, plan.summary_bytes).unwrap();
+            CompactionPlan::frame(Family::Anthropic, None, plan.summary_bytes, false).unwrap();
         let sent = db.items_by_ids(&plan.ids, i64::MAX, 0).unwrap();
         assert!(!String::from_utf8_lossy(&sent).contains("\"thinking\""));
         assert!(head.len() + sent.len() + tail.len() <= 2048);
@@ -17534,7 +18556,7 @@ fn catch_up_steps(
 ) -> Vec<CompactionPlan> {
     let mut steps: Vec<CompactionPlan> = Vec::new();
     while let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
         .unwrap()
     {
         while !walk.done() {
@@ -17620,7 +18642,7 @@ fn catch_up_through_a_turn_larger_than_the_budget_cuts_at_its_rounds() {
     let mut first = Vec::new();
     for piece in [1, 7, 4096] {
         let Some(Planning::CatchUp(mut walk)) = db
-            .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false)
+            .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
             .unwrap()
         else {
             panic!("expected a catch-up walk");
@@ -17695,7 +18717,7 @@ fn catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds() {
         converse(&mut db, "Bob", n);
     }
     let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
         .unwrap()
     else {
         panic!("expected a catch-up walk");
@@ -17730,7 +18752,7 @@ fn catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds() {
     let mut n = 5;
     converse(&mut db, "Bob", n);
     while let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
         .unwrap()
     {
         while !walk.done() {
@@ -17933,6 +18955,7 @@ fn schema_33_adds_approvals_with_no_gates_on_existing_bots() {
         tag: "manual".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Ann",
@@ -18146,7 +19169,7 @@ fn catch_up_steps_at_one_head_extend_the_summary_made_there() {
     let head = db.inspect("Bob").unwrap().head;
     let max_bytes = 8192;
     let plan = |db: &Database, again: bool| match db
-        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, again)
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, again, false)
         .unwrap()
     {
         None => None,
@@ -18234,7 +19257,7 @@ fn a_version_a_fork_sees_is_not_extended_under_it() {
         items: 256,
     };
     let plan = |db: &Database, again: bool| match db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, again)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, again, false)
         .unwrap()
     {
         None => None,
@@ -18293,6 +19316,7 @@ fn a_fork_narrows_what_it_may_call_and_never_widens() {
         tag: "manual".into(),
         tools: vec!["shell".into(), "read".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Bob",
@@ -18611,8 +19635,8 @@ fn a_turn_reads_with_the_message_its_words_answer() {
     let read = db.prompts("Bob", second, 3 + 12).unwrap();
     assert_eq!(read["prompts"][0]["reply"]["text"], "the tests?");
     db.finish(second, None).unwrap();
-    // A secret is redacted before the end is kept, so a key whose opening
-    // line falls outside it is not shown either.
+    // What the bot said is shown as it said it, as Codex's guardian is
+    // shown the transcript: a key in it included, its end kept.
     let third = begin(&mut db, "r3");
     let key = format!(
         "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\nShall I use it?",
@@ -18622,7 +19646,12 @@ fn a_turn_reads_with_the_message_its_words_answer() {
     db.finish(third, None).unwrap();
     let fourth = begin(&mut db, "r4");
     let reply = &db.prompts("Bob", fourth, 64 * 1024).unwrap()["prompts"][0]["reply"];
-    assert_eq!(reply["text"], "[secret: private key]\nShall I use it?");
+    let text = reply["text"].as_str().unwrap();
+    assert_eq!(reply["truncated"], true);
+    assert!(
+        text.ends_with("-----END PRIVATE KEY-----\nShall I use it?"),
+        "{text}"
+    );
     // A steer answers what the bot said since the words before it, and
     // only that.
     let steer = |db: &mut Database, key: &str| {
@@ -18770,7 +19799,7 @@ fn a_deleted_identity_is_gone_and_a_later_namesake_is_not() {
     let mut db = db();
     let (first, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     assert!(!db.gone("Bob", first.bot_id).unwrap());
-    while db.delete_bot_piece("Bob", first.bot_id, 4, false).unwrap()["done"] != true {}
+    while db.delete_bot_piece("Bob", first.bot_id, None, 4).unwrap()["done"] != true {}
     let (second, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let (alice, _) = db.create("Alice", Some("/synthetic"), binding()).unwrap();
     assert!(db.gone("Bob", first.bot_id).unwrap());
@@ -18794,7 +19823,7 @@ fn a_deleted_identity_is_gone_and_a_later_namesake_is_not() {
         ..binding()
     };
     let (kay, _) = db.create("Kay", Some("/synthetic"), keyed()).unwrap();
-    while db.delete_bot_piece("Kay", kay.bot_id, 4, false).unwrap()["done"] != true {}
+    while db.delete_bot_piece("Kay", kay.bot_id, None, 4).unwrap()["done"] != true {}
     let error = db.create("Kay", Some("/synthetic"), keyed()).unwrap_err();
     assert_eq!(error.code, "bot_deleted");
     assert_eq!(error.facts.unwrap()["bot_id"], kay.bot_id);
@@ -18904,6 +19933,7 @@ fn a_bot_changes_its_gate_even_one_another_bot_made() {
         tag: "auto".into(),
         tools: vec![tool.into()],
         expire_ms: Some(45_000),
+        sets: Vec::new(),
     };
     assert!(db.set_gate("Ann", None, Some(gate("read")), None).unwrap());
     assert_eq!(db.inspect("Ann").unwrap().gates, [gate("read")]);
@@ -19132,6 +20162,74 @@ fn an_expiring_fork_is_due_once_idle_that_long_and_never_while_a_turn_runs() {
     assert_eq!(db.next_expiry(0).unwrap(), (None, false));
     assert!(db.expired(i64::MAX, 16).unwrap().is_empty());
     assert_eq!(db.inspect("Bob").unwrap().head, side.head);
+}
+
+#[test]
+fn an_expiry_leaves_a_copy_whose_turn_ended_after_it_was_found_due() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    converse(&mut db, "Bob", 1);
+    let (side, _) = db
+        .fork(
+            "Bob",
+            "Bob.side",
+            Fork {
+                expire_ms: Some(900_000),
+                ..Fork::default()
+            },
+        )
+        .unwrap();
+    // The sweep's clock finds it due at its time.
+    let due = side.expires_at.unwrap();
+    assert_eq!(
+        db.expired(due, 16).unwrap(),
+        vec![("Bob.side".to_owned(), side.bot_id)]
+    );
+    // Before its deletion runs, a turn ends a millisecond or more after the
+    // copy was made, which starts its time again.
+    let forked = due - 900_000;
+    while (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64)
+        <= forked
+    {}
+    let turn = db
+        .begin(
+            "Bob.side",
+            "q1",
+            "what are you doing?",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(turn, vec![assistant("fixing the cart")], &[], None)
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    let again = db.inspect("Bob.side").unwrap().expires_at.unwrap();
+    assert!(again > due, "{again} not after {due}");
+    // The deletion the sweep started refuses it and leaves it whole.
+    let error = db
+        .delete_bot_piece("Bob.side", side.bot_id, Some(due), 4)
+        .unwrap_err();
+    assert_eq!(error.code, "not_expired");
+    assert_ne!(db.inspect("Bob.side").unwrap().status, "deleting");
+    let turns = db.turns("Bob.side", 0, None, 10, false).unwrap();
+    assert_eq!(turns["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(db.next_expiry(due).unwrap(), (Some(again), false));
+    // Once its new time runs out, it goes.
+    assert_eq!(
+        db.expired(again, 16).unwrap(),
+        vec![("Bob.side".to_owned(), side.bot_id)]
+    );
+    while db
+        .delete_bot_piece("Bob.side", side.bot_id, Some(again), 4)
+        .unwrap()["done"]
+        != true
+    {}
+    assert_eq!(db.inspect("Bob.side").unwrap_err().code, "bot_not_found");
 }
 
 #[test]
@@ -19493,6 +20591,7 @@ fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     let hour = 3_600_000;
     let now = std::time::SystemTime::now()
@@ -19727,6 +20826,7 @@ fn usage_files_each_call_under_the_model_that_spent_it_with_its_cache_writes() {
         cached_input_tokens: 0,
         cache_write_tokens: written,
         cache_write_1h_tokens: 0,
+        tier: Default::default(),
     };
     let of = |models: Vec<ModelTokens>| Usage {
         input_tokens: models.iter().map(|m| m.input_tokens).sum(),
@@ -19825,6 +20925,221 @@ fn usage_files_each_call_under_the_model_that_spent_it_with_its_cache_writes() {
 }
 
 #[test]
+fn usage_files_a_call_past_its_model_s_long_context_threshold_under_the_long_tier() {
+    let mut db = db();
+    let settings: Settings = serde_json::from_value(json!({"long_context": {
+        "openai/synthetic-*": 272_000, "bedrock/summarizer": 100_000}}))
+    .unwrap();
+    db.create(
+        "Bob",
+        Some("/synthetic"),
+        Binding {
+            settings,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let call = |input, cached, written, output| Usage {
+        input_tokens: input,
+        cached_input_tokens: cached,
+        cache_write_tokens: written,
+        output_tokens: output,
+        ..Usage::default()
+    };
+    // At the threshold, standard; past it, counting cache reads and writes,
+    // long: the whole call.
+    for usage in [
+        call(272_000, 0, 0, 10),
+        call(272_001, 200_000, 50_000, 20),
+        call(300_000, 290_000, 0, 30),
+    ] {
+        db.append(turn, vec![assistant("round")], &[], Some(&usage))
+            .unwrap();
+    }
+    // A summary on another binding, past that model's own threshold; a
+    // provider-side fallback whose attempts each fall by their own input,
+    // on the turn's binding; a model with no threshold stays standard.
+    let attempt = |provider: Option<&str>, model: &str, input| ModelTokens {
+        model: model.to_owned(),
+        provider: provider.map(str::to_owned),
+        input_tokens: input,
+        output_tokens: 1,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        tier: Default::default(),
+    };
+    let of = |models: Vec<ModelTokens>| Usage {
+        input_tokens: models.iter().map(|m| m.input_tokens).sum(),
+        output_tokens: models.iter().map(|m| m.output_tokens).sum(),
+        models,
+        ..Usage::default()
+    };
+    db.compaction_usage(
+        turn,
+        Some(&of(vec![attempt(Some("bedrock"), "summarizer", 150_000)])),
+    )
+    .unwrap();
+    db.append(
+        turn,
+        vec![assistant("fell back")],
+        &[],
+        Some(&of(vec![
+            attempt(None, "synthetic-model", 280_000),
+            attempt(None, "sturdier-model", 400_000),
+        ])),
+    )
+    .unwrap();
+    db.finish(turn, None).unwrap();
+    let usage = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 0,
+            until_ms: None,
+            bucket_ms: None,
+            limit: 64,
+        })
+        .unwrap();
+    let mut models: Vec<_> = usage["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["model"].as_str().unwrap().to_owned(),
+                m["speed"].as_str().unwrap().to_owned(),
+                m["tier"].as_str().unwrap().to_owned(),
+                m["input_tokens"].as_i64().unwrap(),
+                m["cached_input_tokens"].as_i64().unwrap(),
+                m["output_tokens"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    models.sort();
+    let row = |model: &str, tier: &str, input, cached, output| {
+        (
+            model.to_owned(),
+            "standard".to_owned(),
+            tier.to_owned(),
+            input,
+            cached,
+            output,
+        )
+    };
+    assert_eq!(
+        models,
+        [
+            row("bedrock/summarizer", "long", 150_000, 0, 1),
+            row("openai/sturdier-model", "standard", 400_000, 0, 1),
+            row("openai/synthetic-model", "long", 852_001, 490_000, 51),
+            row("openai/synthetic-model", "standard", 272_000, 0, 10),
+        ]
+    );
+    // Each call's usage event says its tier, as it says its speed.
+    let events = db.events("Bob", 0, 64).unwrap();
+    let tiers: Vec<Value> = (events["events"].as_array().unwrap().iter())
+        .filter(|event| event["event"] == "usage")
+        .map(|event| match event["data"]["models"].as_array() {
+            Some(models) => json!(models.iter().map(|m| m["tier"].clone()).collect::<Vec<_>>()),
+            None => event["data"]["tier"].clone(),
+        })
+        .collect();
+    assert_eq!(
+        tiers,
+        [
+            Value::Null,
+            json!("long"),
+            json!("long"),
+            json!(["long"]),
+            json!(["long", Value::Null]),
+        ]
+    );
+}
+
+#[test]
+fn schema_121_files_each_earlier_call_at_standard_and_keeps_its_times() {
+    let path = std::env::temp_dir().join(format!("agent-tier-121-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "1",
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let usage = Usage {
+            input_tokens: 300_000,
+            cached_input_tokens: 100,
+            output_tokens: 50,
+            model_ms: 900,
+            first_token_ms: 40,
+            speed: Some(agent_runtime::provider::Speed::Fast),
+            ..Usage::default()
+        };
+        db.append(turn, vec![assistant("done")], &[], Some(&usage))
+            .unwrap();
+        db.finish(turn, None).unwrap();
+    }
+    // As 121 kept it: no tier.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE old(turn INTEGER NOT NULL, model TEXT NOT NULL,
+            speed TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+            model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(turn,model,speed)) WITHOUT ROWID;
+         INSERT INTO old SELECT turn,model,speed,input_tokens,cached_input_tokens,cache_write_tokens,
+            cache_write_1h_tokens,output_tokens,timed_rounds,timed_output_tokens,model_ms,first_token_ms
+            FROM turn_models;
+         DROP TABLE turn_models; ALTER TABLE old RENAME TO turn_models;
+         PRAGMA user_version=121;",
+    )
+    .unwrap();
+    let db = Database::initialize(conn).unwrap();
+    let usage = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 0,
+            until_ms: None,
+            bucket_ms: None,
+            limit: 64,
+        })
+        .unwrap();
+    assert_eq!(
+        usage["models"],
+        json!([{"model":"openai/synthetic-model","speed":"fast","tier":"standard","turns":1,
+            "input_tokens":300_000,"cached_input_tokens":100,"output_tokens":50,
+            "cache_write_tokens":0,"cache_write_1h_tokens":0,"timed_rounds":1,
+            "timed_output_tokens":50,"model_ms":900,"first_token_ms":40}]),
+        "a call from before the tier was kept stays standard, its times with it"
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
     let path = std::env::temp_dir().join(format!("agent-spend-85-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -19873,7 +21188,7 @@ fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
     assert_eq!(usage["turns"], 2);
     assert_eq!(
         usage["models"],
-        json!([{"model":"openai/synthetic-model","speed":"standard","turns":1,"input_tokens":500,
+        json!([{"model":"openai/synthetic-model","speed":"standard","tier":"standard","turns":1,"input_tokens":500,
             "cached_input_tokens":100,"output_tokens":50,
             "cache_write_tokens":0,"cache_write_1h_tokens":0,"timed_rounds":0,
             "timed_output_tokens":0,"model_ms":0,"first_token_ms":0}]),
@@ -20182,6 +21497,7 @@ fn a_trimmed_row_a_fallback_and_summaries_leave_a_turns_time_as_it_ran() {
         cached_input_tokens: 0,
         cache_write_tokens: 0,
         cache_write_1h_tokens: 0,
+        tier: Default::default(),
     };
     let usage = Usage {
         input_tokens: 100,
@@ -20499,7 +21815,7 @@ fn schema_90_files_earlier_spend_at_standard() {
         .unwrap();
     assert_eq!(
         usage["models"],
-        json!([{"model":"openai/synthetic-model","speed":"standard","turns":1,"input_tokens":500,
+        json!([{"model":"openai/synthetic-model","speed":"standard","tier":"standard","turns":1,"input_tokens":500,
             "cached_input_tokens":100,"output_tokens":50,
             "cache_write_tokens":40,"cache_write_1h_tokens":0,"timed_rounds":0,
             "timed_output_tokens":0,"model_ms":0,"first_token_ms":0}])
@@ -20556,17 +21872,22 @@ fn a_waiting_step_ended_in_a_group_that_fails_is_told_of_once_one_commits() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
         tools: vec!["run".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             ..binding()
         },
@@ -20762,7 +22083,7 @@ fn a_planned_call_keeps_what_the_rules_made_of_it() {
     let (git, git_call) = shell_call("fc_2", "c2", "git push");
     let (ls, ls_call) = shell_call("fc_3", "c3", "ls");
     let calls = [rm_call.clone(), git_call.clone(), ls_call.clone()];
-    db.append_under(turn, vec![rm, git, ls], &calls, None, &rules, None, 0)
+    db.append_under(turn, vec![rm, git, ls], &calls, None, &rules, None, 0, None)
         .unwrap();
     // The prompt one is announced.
     let page = db.approvals(Some("Bob"), None, 0, None, 64).unwrap();
@@ -21654,7 +22975,7 @@ fn messages_that_joined_a_declined_request_go_back_in_line_as_sent() {
         allow_provider,
     )
     .unwrap();
-    db.drop_reply(turn, &json!({"limit":"max_tokens","output_tokens":7}), true)
+    db.cut_note(turn, &json!({"limit":"max_tokens","output_tokens":7}))
         .unwrap();
     db.absorb(
         turn,
@@ -21865,7 +23186,7 @@ fn a_message_sent_again_keeps_who_sent_it_and_what_it_quoted() {
     };
     db.begin("Carol", "p1", "see this", true, &steer, allow_provider)
         .unwrap();
-    db.drop_reply(turn, &json!({"limit":"max_tokens","output_tokens":7}), true)
+    db.cut_note(turn, &json!({"limit":"max_tokens","output_tokens":7}))
         .unwrap();
     db.absorb(
         turn,
@@ -21926,7 +23247,7 @@ fn a_cut_reply_s_note_reaches_its_turn_with_a_steer_for_another_folder_before_it
     };
     db.begin("Bob", "p3", "and then", true, &steer, allow_provider)
         .unwrap();
-    db.drop_reply(turn, &json!({"limit":"max_tokens","output_tokens":7}), true)
+    db.cut_note(turn, &json!({"limit":"max_tokens","output_tokens":7}))
         .unwrap();
     let absorbed = db
         .absorb(
@@ -22048,6 +23369,64 @@ fn each_call_is_kept_in_the_audit_trail_with_its_facts_and_outcome() {
 }
 
 #[test]
+fn a_call_an_interrupt_a_halt_or_a_crash_cut_off_is_interrupted_in_the_trail() {
+    for how in ["interrupt", "pause", "shutdown", "crash"] {
+        let mut db = db();
+        let turn = tooled_turn(&mut db);
+        let (first, running) = shell_call("fc_1", "s1", "sleep 60");
+        let (second, later) = shell_call("fc_2", "s2", "true");
+        db.append(
+            turn,
+            vec![first, second],
+            &[running.clone(), later.clone()],
+            None,
+        )
+        .unwrap();
+        db.tool_start(turn, &running, true, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        match how {
+            "interrupt" => {
+                db.finish(turn, Some(&Error::new("cancelled"))).unwrap();
+            }
+            "pause" | "shutdown" => {
+                let halt = match how {
+                    "pause" => Halt::Pause,
+                    _ => Halt::Shutdown,
+                };
+                db.suspend_halted(turn, halt, (0, 0, 0), None, (false, None, None))
+                    .unwrap();
+            }
+            _ => db.continue_cut_off(Some(5), |_| 0).unwrap(),
+        }
+        // Only the call that ran has a row: it says it was cut off, and
+        // how long it ran until then.
+        let rows = trail(&db);
+        assert_eq!(rows.len(), 1, "{how}");
+        assert_eq!(rows[0]["call_id"], "s1", "{how}");
+        assert_eq!(rows[0]["outcome"], "interrupted", "{how}");
+        assert!(
+            rows[0]["ms"].as_i64().is_some_and(|ms| ms >= 20),
+            "{how}: {}",
+            rows[0]
+        );
+        let found = db
+            .audit(&agent_runtime::store::audit::Query {
+                outcome: Some("interrupted".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found["rows"].as_array().unwrap().len(), 1, "{how}");
+        let running = db
+            .audit(&agent_runtime::store::audit::Query {
+                outcome: Some("unknown".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(running["rows"].as_array().unwrap().is_empty(), "{how}");
+    }
+}
+
+#[test]
 fn the_trail_says_who_approved_or_denied_each_gated_call() {
     let mut db = db();
     let turn = gated_turn(&mut db, None);
@@ -22122,17 +23501,22 @@ fn stepping_turn_under(db: &mut Database, gated: bool, settings: Settings) -> (i
         yields: false,
         inherit: Inherit::All,
         kind: Some("mcp".into()),
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
         tools: vec!["run".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: gated.then_some(&gate),
             settings,
             ..binding()
@@ -22209,7 +23593,7 @@ fn a_tool_hosts_steps_are_kept_with_the_facts_it_declares() {
     assert_eq!(step["arguments"], json!({"to":"x"}));
     // A step waiting has no row yet, so it cannot be reported.
     let early = db
-        .step_result("Lead", turn, "c1", "2", false)
+        .step_result("Lead", turn, "c1", "2", false, None)
         .err()
         .unwrap();
     assert_eq!(early.code, "no_allowed_step");
@@ -22231,9 +23615,11 @@ fn a_tool_hosts_steps_are_kept_with_the_facts_it_declares() {
         Step::Decided(_)
     ));
     // Each report ends its step's row; told twice, the first holds.
-    db.step_result("Lead", turn, "c1", "1", false).unwrap();
-    db.step_result("Lead", turn, "c1", "2", true).unwrap();
-    db.step_result("Lead", turn, "c1", "2", false).unwrap();
+    db.step_result("Lead", turn, "c1", "1", false, None)
+        .unwrap();
+    db.step_result("Lead", turn, "c1", "2", true, None).unwrap();
+    db.step_result("Lead", turn, "c1", "2", false, None)
+        .unwrap();
     let rows = trail(&db);
     assert_eq!(
         rows.iter()
@@ -22261,7 +23647,7 @@ fn a_tool_hosts_steps_are_kept_with_the_facts_it_declares() {
     assert_eq!(rows[0]["preview"], json!({"to":"x"}).to_string());
     // A step never announced cannot be reported.
     let unknown = db
-        .step_result("Lead", turn, "c1", "9", false)
+        .step_result("Lead", turn, "c1", "9", false, None)
         .err()
         .unwrap();
     assert_eq!(unknown.code, "no_allowed_step");
@@ -22321,7 +23707,8 @@ fn a_step_under_no_gate_is_recorded_even_when_it_would_ask() {
         )
         .unwrap();
     assert!(matches!(stepped.step, Step::Decided(_)));
-    db.step_result("Lead", turn, "c1", "1", false).unwrap();
+    db.step_result("Lead", turn, "c1", "1", false, None)
+        .unwrap();
     assert_eq!(
         facts(&trail(&db)[0]),
         json!(["click", null, null, "nobody", "unknown", "completed"])
@@ -22345,12 +23732,15 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
         yields: false,
         inherit: Inherit::All,
         kind: Some("mcp".into()),
+        description_sandboxed: None,
+        ends_turn: false,
     };
     // Writes are gated, edits and patches are not.
     let gate = Gate {
         tag: "manual".into(),
         tools: vec!["write".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let tools: Vec<String> = ["read", "write", "edit", "apply_patch"]
         .map(str::to_owned)
@@ -22360,6 +23750,8 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             tools: &tools,
             ..binding()
@@ -22730,10 +24122,11 @@ fn a_gated_step_is_told_done_once_even_when_its_row_was_trimmed() {
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
     assert_eq!(db.audit_trim(bound).unwrap(), 2);
     let before = db.last_event_id().unwrap();
-    db.step_result("Lead", turn, "c1", "1", true).unwrap();
+    db.step_result("Lead", turn, "c1", "1", true, None).unwrap();
     // Its end is still told, once: a judge sees it done.
     assert_eq!(db.last_event_id().unwrap(), before + 1);
-    db.step_result("Lead", turn, "c1", "1", false).unwrap();
+    db.step_result("Lead", turn, "c1", "1", false, None)
+        .unwrap();
     assert_eq!(db.last_event_id().unwrap(), before + 1);
     assert!(trail(&db).is_empty());
 }
@@ -22770,7 +24163,8 @@ fn paced(db: &mut Database, turn: i64) {
         Some(blocked),
         None,
         None,
-        (false, None),
+        (false, None, None),
+        false,
     )
     .unwrap();
 }
@@ -23767,6 +25161,49 @@ fn a_lifted_calls_verdict_leaves_a_later_turns_denials_be() {
     assert_eq!(counts(&db), (later, 1, 1));
 }
 
+/// A lifted call that runs as its command when the daemon stops is cut off
+/// with it: its command is lost, and its row in the trail says it was
+/// interrupted.
+#[test]
+fn a_lifted_call_running_when_the_daemon_stops_is_interrupted_in_the_trail() {
+    let path = std::env::temp_dir().join(format!("agent-lifted-cut-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let p1 = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let turn = gated_turn(&mut db, None);
+        let (first, s1) = shell_call("fc_1", "s1", "sleep 60");
+        db.append(turn, vec![first], std::slice::from_ref(&s1), None)
+            .unwrap();
+        let now = epoch_now();
+        let (p1, _) = db
+            .lift(turn, "s1", Some(&s1), None, &[], now)
+            .unwrap()
+            .unwrap();
+        db.append(turn, vec![assistant("done")], &[], None).unwrap();
+        db.finish(turn, None).unwrap();
+        allow(&mut db, turn, "s1").unwrap();
+        let Lifted::Run(_) = db.lifted_check(p1, now, false).unwrap() else {
+            panic!("an allowed call did not run");
+        };
+        assert_eq!(trail(&db)[0]["outcome"], "unknown");
+        p1
+    };
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        db.process_result(p1).unwrap().map(|(status, _)| status),
+        Some("lost".into())
+    );
+    let rows = trail(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (&rows[0]["call_id"], &rows[0]["outcome"]),
+        (&json!("s1"), &json!("interrupted"))
+    );
+    assert!(rows[0]["ms"].as_i64().is_some_and(|ms| ms >= 0));
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A call its client answers that a message lifted keeps waiting for that
 /// answer past its turn: listed for its client, answered into its command,
 /// or stopped by its agent; and across a restart it still waits.
@@ -23787,6 +25224,8 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let (turn, p1, p2, p3) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -23795,6 +25234,8 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -23882,6 +25323,19 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
         panic!("a taken call was not stopped");
     };
     assert_eq!(taken["ran"], true);
+    // The answered call's row ends with its answer; the stopped ones' rows
+    // say they were cut off.
+    let ends: Vec<(Value, Value)> = (trail(&db).iter())
+        .map(|row| (row["call_id"].clone(), row["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            (json!("c3"), json!("interrupted")),
+            (json!("c2"), json!("interrupted")),
+            (json!("c1"), json!("completed")),
+        ]
+    );
     assert!(db.lifted_stop("Lead", p1).unwrap().is_none());
     assert!(db.lifted_waiting().unwrap().is_empty());
     drop(db);
@@ -23909,17 +25363,22 @@ fn a_lifted_answered_call_keeps_its_time_steps_listing_and_audit_row() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
         tools: vec!["run".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             ..binding()
         },
@@ -24389,6 +25848,8 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     for bot in ["Lead", "Halted"] {
         db.create(
@@ -24396,6 +25857,8 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -24491,7 +25954,7 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
     // A pause keeps the call a client answers: the turn waits on for
     // its answer, as it would once parked on it.
     let parked = db
-        .suspend_halted(halted, Halt::Pause, (0, 0, 0), None, (false, None))
+        .suspend_halted(halted, Halt::Pause, (0, 0, 0), None, (false, None, None))
         .unwrap();
     assert!(matches!(parked, agent_runtime::store::Halted::Kept(..)));
     assert_eq!(heard(&mut db), vec![]);
@@ -24776,6 +26239,8 @@ fn a_yielded_call_waits_on_its_answer_with_no_deadline() {
         yields: true,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let quick = Declared {
         name: "note".into(),
@@ -24788,6 +26253,8 @@ fn a_yielded_call_waits_on_its_answer_with_no_deadline() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![exec, quick]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -25062,6 +26529,8 @@ fn schema_109_names_a_lifted_tool_yields() {
                 Some("/synthetic"),
                 Binding {
                     declared: Some(declared),
+                    sets: None,
+                    select: None,
                     request_id: Some("once"),
                     starts_line: false,
                     profile: None,
@@ -25131,6 +26600,8 @@ fn schema_109_names_a_lifted_tool_yields() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 request_id: Some("once"),
                 starts_line: false,
                 profile: None,
@@ -25317,6 +26788,99 @@ fn messages_pick_bots_by_pattern_time_and_sender() {
         "invalid_message_filter"
     );
     assert_eq!(refused("*", Some(vec![])), "invalid_message_filter");
+}
+
+/// Those still in line by pattern are the pattern's queued and ready
+/// messages, paged as the whole list is.
+#[test]
+fn waiting_messages_by_pattern_are_the_listed_ones_in_line() {
+    let mut db = db();
+    for name in ["shop.a", "shop.b", "web.c"] {
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+    }
+    let queue = TurnOptions {
+        delivery: Delivery::Queue,
+        ..TurnOptions::default()
+    };
+    let mut sent = 0;
+    let mut send = |db: &mut Database, bot: &str| {
+        sent += 1;
+        (db.begin(
+            bot,
+            &format!("r{sent}"),
+            "hi",
+            false,
+            &queue,
+            allow_provider,
+        ))
+        .unwrap()
+        .turn
+    };
+    // Each shop bot: one turn done, one running, two behind it; web.c's
+    // one is ready and outside the pattern.
+    let mut running = 0;
+    for bot in ["shop.a", "shop.b"] {
+        let done = send(&mut db, bot);
+        db.start(done, allow_provider).unwrap();
+        db.append(done, vec![assistant("done")], &[], None).unwrap();
+        db.finish(done, None).unwrap();
+        running = send(&mut db, bot);
+        db.start(running, allow_provider).unwrap();
+        send(&mut db, bot);
+        send(&mut db, bot);
+    }
+    send(&mut db, "web.c");
+    // Ready ones beside the queued ones: shop.b's running turn ends.
+    db.append(running, vec![assistant("done")], &[], None)
+        .unwrap();
+    db.finish(running, None).unwrap();
+    let page = |after: i64, before: Option<i64>, limit: usize, newest: bool, waiting: bool| {
+        let page = messages_page(&db, "shop.*", after, before, limit, newest, waiting).unwrap();
+        (page["messages"].as_array().unwrap().iter())
+            .map(|m| {
+                (
+                    m["message"].as_i64().unwrap(),
+                    m["status"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let every = page(0, None, 256, false, false);
+    let in_line: Vec<_> = (every.iter())
+        .filter(|(_, status)| status == "queued" || status == "ready")
+        .cloned()
+        .collect();
+    // Turns taken in, running and done, beside both kinds in line.
+    assert!(
+        ["queued", "ready", "running", "completed"]
+            .iter()
+            .all(|status| every.iter().any(|(_, s)| s == status)),
+        "{every:?}"
+    );
+    assert_eq!(page(0, None, 256, false, true), in_line);
+    // Every page, both ways, against the same rows read from the whole list.
+    let ids: Vec<i64> = every.iter().map(|(id, _)| *id).collect();
+    for &after in [0].iter().chain(&ids) {
+        for before in [None].into_iter().chain(ids.iter().map(|&id| Some(id))) {
+            for limit in [1, 2, 256] {
+                for newest in [false, true] {
+                    let mut kept: Vec<_> = (in_line.iter())
+                        .filter(|(id, _)| *id > after && before.is_none_or(|b| *id < b))
+                        .cloned()
+                        .collect();
+                    if newest {
+                        kept.reverse();
+                    }
+                    kept.truncate(limit);
+                    assert_eq!(
+                        page(after, before, limit, newest, true),
+                        kept,
+                        "after {after} before {before:?} limit {limit} newest {newest}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -25581,6 +27145,8 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
     };
     let start = Declared {
         name: "start_task".into(),
@@ -25591,6 +27157,7 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         tag: "auto".into(),
         tools: vec!["run".into(), "shell".into(), "start_task".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let mut settings = Settings {
         rules,
@@ -25605,6 +27172,8 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         Binding {
             tools: &STEPPING,
             declared: Some(&ToolList::new(vec![run, start]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             settings,
             ..binding()
@@ -26014,6 +27583,163 @@ fn pack_all(db: &mut Database, now_ms: i64) -> usize {
         batches += 1;
     }
     batches
+}
+
+/// A store at `name` with Bob, idle a week, and Carol, at work: each
+/// turn's answer is long and repeats, so packing frees whole pages and a
+/// `VACUUM` the room left inside them. Bob's turns, and what a client
+/// reads of his history.
+fn shrinkable_store(name: &str) -> (std::path::PathBuf, Vec<i64>, Vec<Value>) {
+    let dir = std::env::temp_dir().join(format!("agent-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.sqlite");
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.create("Carol", Some("/synthetic"), binding()).unwrap();
+    let mut turns = Vec::new();
+    for index in 0..40 {
+        let turn = db
+            .begin(
+                "Bob",
+                &format!("r{index}"),
+                &format!("prompt {index}"),
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let words = format!("answer {index} repeats itself. ").repeat(800);
+        db.append(turn, vec![assistant(&words), assistant("ok")], &[], None)
+            .unwrap();
+        db.finish(turn, None).unwrap();
+        turns.push(turn);
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE bots SET last_finished_ms=last_finished_ms-? WHERE name='Bob'",
+            [PACK_IDLE_MS + 1_000],
+        )
+        .unwrap();
+    let reads = every_read(&mut db, "Bob", &turns);
+    drop(db);
+    (path, turns, reads)
+}
+
+fn remove_store(path: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A shrink by hand packs every bot due now and rewrites the file without
+/// the room inside its pages: the file is smaller, every read of a packed
+/// bot gives back what was written, and the store keeps giving freed
+/// pages back. Carol's turns, written all the while, all land.
+#[tokio::test]
+async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
+    let (path, turns, before) = shrinkable_store("shrink");
+    let (store, _publications) = Store::open(&path).await.unwrap();
+    let now = epoch_now() as i64;
+    let plan = store.shrink_plan(now, |_| Some(u64::MAX)).await.unwrap();
+    assert_eq!(plan.found.due_bots, 1);
+    assert!(plan.found.due_bytes > 40 * 20_000, "{plan:?}");
+    assert!(plan.room().is_ok());
+    // Carol works through the shrink, a turn at a time.
+    let writing = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let mut written = Vec::new();
+            for index in 0..30 {
+                let turn = store
+                    .op("begin", move |db| {
+                        let turn = db
+                            .begin(
+                                "Carol",
+                                &format!("c{index}"),
+                                "hello",
+                                true,
+                                &TurnOptions::default(),
+                                allow_provider,
+                            )?
+                            .turn;
+                        db.append(turn, vec![assistant(&format!("reply {index}"))], &[], None)?;
+                        db.finish(turn, None)?;
+                        Ok(turn)
+                    })
+                    .await
+                    .unwrap();
+                written.push(turn);
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            written
+        })
+    };
+    let shrunk = store.shrink(now, |_| Some(u64::MAX)).await.unwrap();
+    let written = writing.await.unwrap();
+    assert_eq!(shrunk.packed_bots, 1);
+    assert!(shrunk.packed_items >= 40, "{shrunk:?}");
+    assert!(shrunk.bytes_after * 2 < shrunk.bytes_before, "{shrunk:?}");
+    // Nothing left to pack: a second shrink packs nothing.
+    let again = store.shrink(now, |_| Some(u64::MAX)).await.unwrap();
+    assert_eq!((again.packed_bots, again.packed_items), (0, 0));
+    drop(store);
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let reads = every_read(&mut db, "Bob", &turns);
+    let carol = (written.iter())
+        .map(|turn| db.turn_view("Carol", *turn))
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    let mode: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .unwrap();
+    let check: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    assert_eq!(reads, before);
+    assert_eq!(carol.len(), 30);
+    assert!(
+        carol.iter().all(|view| view["status"] == "completed"),
+        "{carol:?}"
+    );
+    assert_eq!(mode, 2);
+    assert_eq!(check, "ok");
+    remove_store(&path);
+}
+
+/// A file system with less free than the `VACUUM` may write there: the
+/// shrink is refused before it changes anything, and says what it needs.
+#[tokio::test]
+async fn a_shrink_without_room_is_refused_and_changes_nothing() {
+    let (path, _, _) = shrinkable_store("shrink-no-room");
+    let (store, _publications) = Store::open(&path).await.unwrap();
+    let now = epoch_now() as i64;
+    let file = || std::fs::read(&path).unwrap();
+    let before = file();
+    let plan = store.shrink_plan(now, |_| Some(1)).await.unwrap();
+    assert!(!plan.needs.is_empty());
+    assert!(plan.needs.iter().all(|need| need.bytes > 1));
+    assert_eq!(plan.json()["room"], false);
+    let refused = store.shrink(now, |_| Some(1)).await.unwrap_err();
+    assert_eq!(refused.code, "store_shrink_no_room");
+    // So with a file system whose room cannot be read.
+    let unknown = store.shrink(now, |_| None).await.unwrap_err();
+    assert_eq!(unknown.code, "store_shrink_no_room");
+    let packed: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM nodes WHERE packed IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(packed, 0);
+    assert_eq!(file(), before);
+    drop(store);
+    remove_store(&path);
 }
 
 /// What a client reads of a bot's history, every way it can.
@@ -26562,4 +28288,498 @@ fn schema_114_keeps_texts_once() {
     drop(db);
     drop(conn);
     let _ = std::fs::remove_file(&path);
+}
+
+/// A message may name the speed its turn runs at, as it names its effort:
+/// the turn runs at it and its events say it, a resend with another is
+/// another request, and a steer joining a running turn keeps it for the
+/// bot's next turn as a `configure`'s `speed` setting.
+#[test]
+fn a_turn_runs_at_the_speed_its_message_names_and_a_steer_keeps_it() {
+    use agent_runtime::provider::Speed;
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let at = |speed, delivery| TurnOptions {
+        speed: Some(speed),
+        delivery,
+        ..TurnOptions::default()
+    };
+    let running = db
+        .begin(
+            "Bob",
+            "r0",
+            "work",
+            true,
+            &at(Speed::Ultrafast, Delivery::Queue),
+            allow_provider,
+        )
+        .unwrap();
+    assert_eq!(running.entry.unwrap()["data"]["speed"], "ultrafast");
+    assert_eq!(
+        db.context(running.turn).unwrap().speed,
+        Some(Speed::Ultrafast)
+    );
+    let error = db
+        .begin(
+            "Bob",
+            "r0",
+            "work",
+            true,
+            &at(Speed::Fast, Delivery::Queue),
+            allow_provider,
+        )
+        .unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.facts.unwrap()["field"].clone()),
+        ("idempotency_conflict", json!("speed"))
+    );
+    // Queued behind it at standard, and at the bot's own with none named.
+    let queued = db
+        .begin(
+            "Bob",
+            "q1",
+            "later",
+            true,
+            &at(Speed::Standard, Delivery::Queue),
+            allow_provider,
+        )
+        .unwrap();
+    assert_eq!(queued.entry.unwrap()["data"]["speed"], "standard");
+    // A steer's speed is the bot's own from its next turn.
+    let steered = db
+        .begin(
+            "Bob",
+            "s1",
+            "faster",
+            true,
+            &at(Speed::Fast, Delivery::Steer),
+            allow_provider,
+        )
+        .unwrap();
+    assert!(steered.carried);
+    let kept = |db: &Database| db.inspect("Bob").unwrap().configure_pending;
+    assert_eq!(kept(&db), Some(json!({"settings": {"speed": "fast"}})));
+    // An effort after it keeps the speed kept before.
+    db.begin(
+        "Bob",
+        "s2",
+        "harder",
+        true,
+        &TurnOptions {
+            effort: Some("xhigh".into()),
+            delivery: Delivery::Steer,
+            ..TurnOptions::default()
+        },
+        allow_provider,
+    )
+    .unwrap();
+    assert_eq!(
+        kept(&db),
+        Some(
+            json!({"settings": {"speed": "fast"}, "model": "openai/synthetic-model",
+            "effort": "xhigh"})
+        )
+    );
+    db.finish(running.turn, None).unwrap();
+    let (accepted, _) = db.start(queued.turn, allow_provider).unwrap();
+    assert_eq!(accepted["data"]["speed"], "standard");
+    assert_eq!(
+        db.context(queued.turn).unwrap().speed,
+        Some(Speed::Standard)
+    );
+    // Each run lists the speed its message named.
+    let turns = db.turns("Bob", 0, None, 8, false).unwrap()["turns"].clone();
+    let named: Vec<&Value> = (turns.as_array().unwrap().iter())
+        .map(|turn| &turn["speed"])
+        .collect();
+    assert_eq!(named, [&json!("ultrafast"), &json!("standard")]);
+    // One that names none runs at the bot's own.
+    db.create("Ann", Some("/synthetic"), binding()).unwrap();
+    let plain = db
+        .begin(
+            "Ann",
+            "r0",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap();
+    assert_eq!(plain.entry.unwrap()["data"]["speed"], "standard");
+    assert_eq!(db.context(plain.turn).unwrap().speed, None);
+}
+
+/// Schema 116 keeps the speed a message names, and the turn it opens: a
+/// store from 115 opens with both, its earlier turns at their bots' own.
+#[test]
+fn schema_116_keeps_each_messages_speed() {
+    let path = std::env::temp_dir().join(format!("agent-schema116-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let earlier = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        db.begin(
+            "Bob",
+            "r0",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn
+    };
+    // As 115 had them: no `speed` on either.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE messages DROP COLUMN speed; ALTER TABLE turns DROP COLUMN speed;
+             PRAGMA user_version=115;",
+        )
+        .unwrap();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(db.context(earlier).unwrap().speed, None);
+    db.finish(earlier, None).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "work",
+            true,
+            &TurnOptions {
+                speed: Some(agent_runtime::provider::Speed::Fast),
+                ..TurnOptions::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    assert_eq!(
+        db.context(turn).unwrap().speed,
+        Some(agent_runtime::provider::Speed::Fast)
+    );
+    drop(db);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[test]
+fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
+    let path = std::env::temp_dir().join(format!("agent-relations-{}.sqlite", std::process::id()));
+    let kept = format!("{}.relations.jsonl", path.display());
+    let _ = std::fs::remove_file(&path);
+    let node = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic/bob"), binding()).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "r1",
+                "first",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.append(turn, vec![assistant("answer one")], &[], None)
+            .unwrap();
+        let node = db.finish(turn, None).unwrap().last().unwrap()["data"]["checkpoint"]
+            .as_i64()
+            .unwrap();
+        db.fork("Bob", "Copy", Fork::default()).unwrap();
+        db.fork("Copy", "Third", Fork::default()).unwrap();
+        node
+    };
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE relations; DROP TABLE forks; PRAGMA user_version=123;")
+        .unwrap();
+    // What store_down.py wrote: one relation on Bob's reply, one on a
+    // node since freed, a fork whose bot is gone, and Copy's fork, which
+    // read relations up to 5 whose bots are gone too.
+    let row = |id: i64, on: i64| {
+        json!({"id":id,"bot_id":1,"kind":"reaction","node":on,"call_id":null,"at":on,
+            "message":null,"body":"{\"key\":\"+1\"}","author":null,"request_id":null,"written_ms":5})
+    };
+    std::fs::write(
+        &kept,
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            row(1, node),
+            row(2, node + 1000),
+            // Taken in from a message since deleted: its entries hold it.
+            json!({"id":3,"bot_id":1,"kind":"note","node":node,"call_id":null,"at":node,
+                "message":999,"body":null,"author":null,"request_id":null,"written_ms":5}),
+            json!({"bot_id":99,"source":1,"node":node,"upto":2,"fork":true}),
+            json!({"bot_id":2,"source":1,"node":node,"upto":5,"fork":true})
+        ),
+    )
+    .unwrap();
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    for bot in ["Bob", "Copy", "Third"] {
+        let listed = db
+            .relations(bot, &["reaction".to_owned()], None, None, 64)
+            .unwrap();
+        assert_eq!(
+            listed["relations"],
+            json!([{"id":1,"kind":"reaction","node":node,"at":node,"written_ms":5,
+                "body":{"key":"+1"}}]),
+            "{bot}"
+        );
+        let read = db.history_items(bot, &[node]).unwrap();
+        assert_eq!(
+            read["items"][0]["relations"][0], listed["relations"][0],
+            "{bot}"
+        );
+    }
+    let noted = db
+        .relations("Bob", &["note".to_owned()], None, None, 64)
+        .unwrap();
+    assert_eq!(noted["relations"].as_array().unwrap().len(), 1, "{noted}");
+    // The next relation is numbered past what Copy reads.
+    let next: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='relations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(next, 5);
+    let _ = std::fs::remove_file(&kept);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A lead's turn of notes and the replies it answered them with, no tool
+/// rounds: the prompt, then `count` times a reply of about `reply` bytes in
+/// `family`'s shape and a note steered in after it. The prompt, the notes.
+fn notes_and_replies_turn(
+    db: &mut Database,
+    family: Family,
+    count: usize,
+    reply: usize,
+) -> (i64, Vec<i64>) {
+    let turn = db
+        .begin(
+            "Bob",
+            "lead",
+            "watch the tasks",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let prompt = db.inspect("Bob").unwrap().head.unwrap();
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    let mut notes = Vec::new();
+    for n in 0..count {
+        let words = format!("noted {n} {}", "w".repeat(reply));
+        let item = match family {
+            Family::Responses => assistant(&words),
+            Family::Anthropic => serde_json::to_vec(
+                &json!({"role":"assistant","content":[{"type":"text","text":words}]}),
+            )
+            .unwrap()
+            .into(),
+        };
+        db.append(turn, vec![item], &[], None).unwrap();
+        db.begin(
+            "Bob",
+            &format!("note{n}"),
+            &format!("note {n} from a task"),
+            true,
+            &steer,
+            allow_provider,
+        )
+        .unwrap();
+        let absorbed = db
+            .absorb(
+                turn,
+                None,
+                8 << 20,
+                4096,
+                ContextUsage::default(),
+                false,
+                true,
+            )
+            .unwrap();
+        notes.push(absorbed.outcomes[0].1["node"].as_i64().unwrap());
+    }
+    db.append(turn, vec![assistant("done")], &[], None).unwrap();
+    db.finish(turn, None).unwrap();
+    (prompt, notes)
+}
+
+fn binding_for(family: Family) -> Binding<'static> {
+    Binding {
+        family,
+        compaction_instructions: Some("Summarize."),
+        ..binding()
+    }
+}
+
+#[test]
+fn a_turn_of_notes_and_replies_is_cut_before_a_note_that_follows_a_reply() {
+    // A lead answers each note in words and calls no tool: the turn has no
+    // round start and no two messages in a row, yet a cut may fall before
+    // any note, the prompt kept beside the tail, on either family.
+    for family in [Family::Responses, Family::Anthropic] {
+        let mut db = db();
+        db.create("Bob", Some("/synthetic"), binding_for(family))
+            .unwrap();
+        let (prompt, notes) = notes_and_replies_turn(&mut db, family, 8, 2000);
+        let plan = compaction_plan(&db, "Bob", 5000, 64 << 10, 256)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.pinned, Some(prompt), "{family:?}");
+        assert!(notes.contains(&plan.cut), "{family:?}");
+        let limit = ContextUsage {
+            bytes: 64 << 10,
+            items: 256,
+        };
+        db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+            .unwrap();
+        // The prompt, the notes kept beside it, then the tail from the cut.
+        let window = db.window("Bob", 64 << 10, 256).unwrap().unwrap();
+        assert_eq!(window.ids.first(), Some(&prompt));
+        let at = window.ids.iter().position(|id| *id == plan.cut).unwrap();
+        assert!(window.ids[1..at].iter().all(|id| notes.contains(id)));
+    }
+}
+
+#[test]
+fn catch_up_summarizes_a_long_turn_of_notes_and_replies_in_steps() {
+    // Dec 7: a small turn, then a turn of notes and replies larger than a
+    // step. With no cut inside the long turn, the only step was the small
+    // turn, smaller than the summary written for it, refused at every
+    // boundary. Each step now ends before a note inside the long turn and
+    // installs, with a summary as long as it may be, until the backlog is
+    // caught up.
+    for family in [Family::Responses, Family::Anthropic] {
+        let mut db = db();
+        db.create("Bob", Some("/synthetic"), binding_for(family))
+            .unwrap();
+        converse(&mut db, "Bob", 1);
+        let (_, notes) = notes_and_replies_turn(&mut db, family, 60, 3000);
+        converse(&mut db, "Bob", 2);
+        let limit = ContextUsage {
+            bytes: 256 << 10,
+            items: 4096,
+        };
+        let mut steps = 0;
+        while let Some(plan) = compaction_plan(&db, "Bob", 1, 48 << 10, 4096).unwrap() {
+            assert!(
+                !plan.unread,
+                "{family:?}: the long turn is read, not skipped"
+            );
+            let summary = "s".repeat(plan.summary_bytes);
+            db.compact("Bob", &plan, &summary, None, 48, limit, Value::Null)
+                .unwrap_or_else(|error| panic!("{family:?} step {steps}: {error:?}"));
+            steps += 1;
+            if !plan.catch_up {
+                break;
+            }
+            // A step a turn, as each turn's end takes one.
+            converse(&mut db, "Bob", 10 + steps);
+        }
+        assert!(steps > 2, "{family:?}: {steps}");
+        let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+        assert!(!window.ids.contains(&notes[0]), "{family:?}");
+    }
+}
+
+#[test]
+fn a_summary_is_bounded_by_what_it_replaces() {
+    // A first step over one small turn may write no more than the turn:
+    // any more would make the view bigger, and the install refuse it.
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding_for(Family::Responses))
+        .unwrap();
+    converse(&mut db, "Bob", 1);
+    notes_and_replies_turn(&mut db, Family::Responses, 60, 3000);
+    let plan = compaction_plan(&db, "Bob", 1, 48 << 10, 4096)
+        .unwrap()
+        .unwrap();
+    let span: usize = plan.sizes.iter().map(|size| *size as usize).sum();
+    assert!(
+        plan.summary_bytes <= span,
+        "{} > {span}",
+        plan.summary_bytes
+    );
+}
+
+#[test]
+fn a_summary_that_does_not_shrink_the_view_says_what_was_weighed() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding_for(Family::Responses))
+        .unwrap();
+    for n in 1..=3 {
+        converse(&mut db, "Bob", n);
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 64 << 10, 256)
+        .unwrap()
+        .unwrap();
+    let limit = ContextUsage {
+        bytes: 64 << 10,
+        items: 256,
+    };
+    let error = db
+        .compact("Bob", &plan, &"s".repeat(4096), None, 0, limit, Value::Null)
+        .unwrap_err();
+    assert_eq!(error.code, "compaction_not_smaller");
+    let facts = error.facts.unwrap();
+    assert!(facts["after_bytes"].as_u64() >= facts["before_bytes"].as_u64());
+    assert_eq!(facts["summary_bytes"], 4096);
+    assert_eq!(facts["previous_summary_bytes"], 0);
+    assert_eq!(facts["span_items"], plan.ids.len());
+    for key in ["before_items", "after_items", "span_bytes", "pinned"] {
+        assert!(facts.contains_key(key), "{key}");
+    }
+}
+
+#[test]
+fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
+    // A summary started as a turn ended can land between a deletion's
+    // pieces; the deletion has cleared the bot's view and goes on to free
+    // the nodes a summary would name, so the summary is refused.
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=5 {
+        converse(&mut db, "Bob", n);
+    }
+    let plan = compaction_plan(&db, "Bob", 1, i64::MAX, i64::MAX)
+        .unwrap()
+        .unwrap();
+    let bot = db.inspect("Bob").unwrap();
+    let after = agent_runtime::store::AfterTurn {
+        turn: 5,
+        base: bot.compaction,
+        setup: bot.summary_setup(),
+    };
+    let (id, mut piece) = db.start_delete_bot("Bob", 4).unwrap();
+    assert_eq!(piece["done"], false, "{piece}");
+    let installed = db.compact_after(
+        "Bob",
+        &plan,
+        "summary",
+        None,
+        0,
+        agent_runtime::store::ContextUsage {
+            bytes: 1 << 20,
+            items: 1 << 20,
+        },
+        Value::Null,
+        after,
+    );
+    assert_eq!(installed.unwrap_err().code, "compaction_stale");
+    while piece["done"] != true {
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
+    }
+    assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
 }

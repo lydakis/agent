@@ -48,8 +48,8 @@ rounds alternate between them on the same seed, each build's binaries
 copied fresh together so neither reads warmer from the page cache, and
 the summary sets them side by side.
 
-    python3 -m bench.ui_loads --build main=target/release --sizes 50,5000,10000 --out .local/ui
-    python3 -m bench.ui_loads --build main=.local/main --build head=target/release --rounds 3 --out .local/ui
+    python3 -m bench.ui_loads --build main=.local/target/release --sizes 50,5000,10000 --out .local/ui
+    python3 -m bench.ui_loads --build main=.local/main --build head=.local/target/release --rounds 3 --out .local/ui
     python3 -m bench.ui_loads --report .local/ui
 """
 import argparse
@@ -58,16 +58,19 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import statistics
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench.ends import connect, need  # noqa: E402
 from bench.lookout_scale import cpu_seconds, rss_mib  # noqa: E402
+from bench.project_workspace import project_workspace  # noqa: E402
 from bench.sonny_screen import Screen, Tap  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 
@@ -207,16 +210,16 @@ def both(*tests):
 
 def bar(working, idle=None, exact=False):
     """The status bar under the composer shows these counts: the row
-    after the composer's last line holds `● working` (and `○ idle`). One
-    more working counts too: the lead's own turn as its window opens (the
-    upgrade note a fresh HOME's first lead gets) is rightly counted until
-    it ends."""
+    after the composer's last line (or an open ask's) holds `● working`
+    (and `○ idle`). One more working counts too: the lead's own turn as its
+    window opens (the upgrade note a fresh HOME's first lead gets) is
+    rightly counted until it ends."""
     def test(lines):
         return one(working, lines) or (not exact and one(working + 1, lines))
 
     def one(working, lines):
         for at, line in enumerate(lines):
-            if '›' in line[:3] or 'Message' in line:
+            if '›' in line[:3] or 'Message' in line or line.lstrip().startswith('? Answer'):
                 for below in lines[at + 1:at + 4]:
                     shows = f'● {working}' in below if working else '○' in below and '●' not in below
                     if shows and (idle is None or f'○ {idle}' in below):
@@ -265,25 +268,28 @@ class Fleet:
         self.agent, self.size = agent, size
         self.projects, self.per = SIZES[size]
         self.work = work
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(parents=True)
+        work.mkdir(mode=0o700, parents=True)
         self.home, self.store, self.sock = work / 'home', work / 'state.sqlite', work / 'd.sock'
         (self.home / '.agent').mkdir(parents=True)
         (self.home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
-        self.server, self.url = start()
         self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.home), 'TERM': 'xterm-256color',
                     'LANG': 'en_US.UTF-8'}
         self.folders = [work / 'w' / f'p{n}' for n in range(self.projects)]
+        seed = Path(seeds) / f'{size}.sqlite'
+        seeded = seed.exists()
+        if seeded:
+            shutil.copy(seed, self.store)
+            with closing(sqlite3.connect(self.store)) as db:
+                saved = db.execute("SELECT workspace FROM bots WHERE name = 'p0.lead'").fetchone()
+            if not saved or not saved[0] or Path(saved[0]).resolve() != self.folders[0].resolve():
+                raise ValueError(f'{seed} belongs to another workspace. Choose a fresh --seeds directory.')
         for n, folder in enumerate(self.folders):
             (folder / '.agents').mkdir(parents=True)
             (folder / '.agents/project.toml').write_text(f'name = "p{n}"\ntitle = "{title(n)}"\n')
             subprocess.run(['git', 'init', '-q', '-b', 'main', str(folder)], check=True)
-        seed = Path(seeds) / f'{size}.sqlite'
-        if seed.exists():
-            shutil.copy(seed, self.store)
-            self.serve()
-        else:
-            self.serve()
+        self.server, self.url = start()
+        self.serve()
+        if not seeded:
             self.seed()
             self.control.request('shutdown', grace_ms=0)
             self.daemon.wait(120)
@@ -363,6 +369,7 @@ class Fleet:
             self.daemon.kill()
         self.server.shutdown()
         subprocess.run(['pkill', '-f', str(self.work) + '/'], check=False)
+        shutil.rmtree(self.work)
 
 
 def step(window, daemon, keys, limit=300, need_all=True, **tests):
@@ -687,6 +694,11 @@ def main():
         return
     if not args.build:
         parser.error('--build NAME=DIR, at least one')
+    with project_workspace(Path(args.seeds), args.out, WORK):
+        rounds(args)
+
+
+def rounds(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     found = builds(args.build, out)

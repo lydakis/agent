@@ -38,15 +38,14 @@ pub const WORKFLOW: &str = crate::workflow::NAME;
 /// The tools whose calls wait for a verdict wherever the agent's other
 /// calls do: a start runs the folder's setup script and a new project its
 /// lead, outside the agent's sandbox, a removal can
-/// drop work, a follow sends other bots' words to the follower's
-/// reviewer, a script calls MCP servers, which run
+/// drop work, a script calls MCP servers, which run
 /// as the person too, and so do the browser and the desktop. A workflow
 /// starts agents, as a start does. An automation is judged by its parts,
 /// each as the tool it amounts to ([`automation_parts`]), as a script's
-/// calls are, never as a whole.
-pub const GATED: [&str; 8] = [
-    START, REMOVE, PROJECT, FOLLOWS, EXEC, BROWSER, DESKTOP, WORKFLOW,
-];
+/// calls are, never as a whole. A follow changes only what its agent
+/// hears, as posting in the commons follows a thread: it is recorded,
+/// never judged ([`follow`]).
+pub const GATED: [&str; 7] = [START, REMOVE, PROJECT, EXEC, BROWSER, DESKTOP, WORKFLOW];
 
 /// The most of what a call printed that its result holds, under the
 /// daemon's bound on an answer.
@@ -83,7 +82,7 @@ pub(crate) fn paged(answer: &mut Value, key: &str, items: Vec<Value>, from: usiz
 
 /// The `from` a tool that pages takes: where its page starts, in the
 /// same words in each.
-fn from_arg() -> Value {
+pub(crate) fn from_arg() -> Value {
     json!({"type": "integer", "minimum": 0, "description": "An answer's next."})
 }
 
@@ -145,29 +144,22 @@ impl Role {
     }
 }
 
-/// Sonny's answered tools, as it declares them on a bot in `role`: a
-/// lead's own, and those every agent has, `exec` while the person has MCP
-/// servers; a worker's, only those that do its work.
-pub fn tools(role: Role) -> Vec<Value> {
-    if role.worker {
-        let mut tools = vec![memory()];
-        tools.extend(crate::exec::tool(role.escalates));
-        tools.extend(crate::browser::tool());
-        tools.extend(crate::desktop::tool());
-        return tools;
-    }
-    let mut tools = vec![start(), remove()];
-    if role.lead {
-        tools.push(project());
-    }
-    tools.extend([follows(), show(), automations(), memory()]);
-    tools.extend(crate::workflow::tool());
+/// Sonny's answered tools that reach the person and other agents, which
+/// every agent but a workflow's worker follows: follows, showing an
+/// agent, automations, and the commons while it is on.
+pub fn agent_tools() -> Vec<Value> {
+    let mut tools = vec![follows(), show(), automations()];
     if crate::commons::on() {
         tools.push(commons());
     }
-    tools.extend(crate::exec::tool(role.escalates));
-    tools.extend(crate::browser::tool());
-    tools.extend(crate::desktop::tool());
+    tools
+}
+
+/// Sonny's tools that start agents: tasks and their removal, and
+/// workflows while they are on.
+pub fn task_tools() -> Vec<Value> {
+    let mut tools = vec![start(), remove()];
+    tools.extend(crate::workflow::tool());
     tools
 }
 
@@ -211,6 +203,9 @@ fn start() -> Value {
                         without one, its profile's model, else the project's task_model, else yours.{}", noted_models())},
                 "effort": {"type": "string", "minLength": 1,
                     "description": "The task's effort level, when the work calls for one."},
+                "speed": {"type": "string", "enum": agent_client::config::SPEEDS,
+                    "description": "The task's speed where its model serves it, when the work calls for one; \
+                        without one, the project's task_speed, else yours on your model."},
                 "reason": {"type": "string", "minLength": 1,
                     "description": "Why none of your tasks still there should take this work, since a task \
                         given more keeps what it learned; without it, a start while you have tasks is refused, listing them."}
@@ -229,10 +224,11 @@ fn start() -> Value {
                 "model": {"type": "string", "minLength": 1},
                 "profile": {"type": "string", "minLength": 1},
                 "effort": {"type": "string", "minLength": 1},
+                "speed": {"type": "string", "enum": agent_client::config::SPEEDS},
                 "count": {"type": "integer", "minimum": 1}},
                 "additionalProperties": false},
             "description": "Several agents, a mix: each entry count agents (default 1) with its own \
-                model, profile and effort, else the call's; a profile's model applies when none is named. \
+                model, profile, effort and speed, else the call's; a profile's model applies when none is named. \
                 They are NAME.1 on. With the name of a task on a board, they join it as its next numbers."});
         start["parameters"]["properties"]["board"] = json!({"type": "string", "minLength": 1,
             "description": "A board of this project whose work its agents take."});
@@ -240,13 +236,14 @@ fn start() -> Value {
     start
 }
 
-/// One agent a start makes: the profile it is made as, and the model
-/// and effort it runs with, each none for the start's default.
+/// One agent a start makes: the profile it is made as, and the model,
+/// effort and speed it runs with, each none for the start's default.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Made {
     profile: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    speed: Option<String>,
 }
 
 /// The agents a start makes, one entry an agent: one as the call names
@@ -254,7 +251,7 @@ struct Made {
 /// out the call's own `call` gives.
 fn agents_of(agents: &Value, call: Made) -> Result<Vec<Made>, String> {
     let refused = || {
-        "agents is a list of {model, profile, effort, count}, count 1 or more, each value a \
+        "agents is a list of {model, profile, effort, speed, count}, count 1 or more, each value a \
          non-empty string"
             .to_owned()
     };
@@ -268,10 +265,12 @@ fn agents_of(agents: &Value, call: Made) -> Result<Vec<Made>, String> {
         let Some(entry) = entry.as_object() else {
             return Err(refused());
         };
-        if entry
-            .keys()
-            .any(|key| !matches!(key.as_str(), "model" | "profile" | "effort" | "count"))
-        {
+        if entry.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "model" | "profile" | "effort" | "speed" | "count"
+            )
+        }) {
             return Err(refused());
         }
         let field = |key: &str, own: &Option<String>| match entry.get(key) {
@@ -290,6 +289,7 @@ fn agents_of(agents: &Value, call: Made) -> Result<Vec<Made>, String> {
                 _ => field("model", &call.model)?,
             },
             effort: field("effort", &call.effort)?,
+            speed: field("speed", &call.speed)?,
         };
         let count = match entry.get("count") {
             None => 1,
@@ -352,7 +352,7 @@ fn remove() -> Value {
     })
 }
 
-fn project() -> Value {
+pub fn project() -> Value {
     json!({
         "name": PROJECT,
         "description": "Make a new project in a folder, when the person asks for one, or for work in a \
@@ -371,10 +371,14 @@ fn project() -> Value {
                 "model": {"type": "string", "minLength": 1,
                     "description": "The lead's PROVIDER/MODEL, as the person picked; else yours."},
                 "effort": {"type": "string", "minLength": 1, "description": "The lead's effort level."},
+                "speed": {"type": "string", "enum": agent_client::config::SPEEDS,
+                    "description": "The lead's speed, where its model serves it."},
                 "task_model": {"type": "string", "minLength": 1,
                     "description": "PROVIDER/MODEL for the project's tasks, when the person picked one."},
                 "task_effort": {"type": "string", "minLength": 1,
                     "description": "The tasks' effort level."},
+                "task_speed": {"type": "string", "enum": agent_client::config::SPEEDS,
+                    "description": "The tasks' speed, where their model serves it."},
                 "task_in": {"type": "string", "enum": ["worktree", "project"],
                     "description": "project when the person wants every task to work in the project's \
                         folder itself."}
@@ -383,8 +387,7 @@ fn project() -> Value {
             "additionalProperties": false
         },
         "answered_by": TAG,
-        "expire_ms": 2 * 60 * 1000,
-        "inherit": false
+        "expire_ms": 2 * 60 * 1000
     })
 }
 
@@ -418,10 +421,11 @@ fn follows() -> Value {
                             "description": "Sources it hears, by name, or NAME:TOPIC for one topic of it."},
                         "filter": {"type": "object",
                             "description": "Only events this matches are heard, from sources and agents alike. \
-                                A task's event has type (wrote, turn.ended, question, approval, margin), bot, \
+                                A task's event has type (wrote, turn.ended, question, approval, margin, \
+                                answered: a question an agent below it asked was answered), bot, \
                                 maker, from, turn, text, status (completed, failed, stopped, interrupted), done, \
-                                asked_by (you, the person, an agent, automation), options, command, call, id and \
-                                removed. An AWS EventBridge event pattern: each field a list of values, any \
+                                asked_by (you, the person, an agent, automation), options, command, call, id, \
+                                removed and asker. An AWS EventBridge event pattern: each field a list of values, any \
                                 matching, or a pattern for an object field; all must match, a list field when \
                                 any item does. Values are strings, numbers, booleans, null or the \
                                 matchers prefix, suffix, wildcard, equals-ignore-case, anything-but, numeric, \
@@ -451,7 +455,9 @@ fn follows() -> Value {
             },
             "additionalProperties": false
         },
-        "answered_by": TAG
+        "answered_by": TAG,
+        // Recorded in the audit trail as a step, never judged as a whole.
+        "steps": true
     })
 }
 
@@ -465,7 +471,7 @@ fn automations() -> Value {
         "description": format!("Your automations, which wake an agent later, repeatedly, or when something \
             happens, even with Sonny closed. Each run gives the agent the message in its own conversation after \
             a line saying when and why, one run at a time. Add one, or remove or run one by name. {LISTS} It \
-            holds yours. The same one again changes nothing; a different one under a name in use is refused \
+            holds yours: those you added and those that wake you. The same one again changes nothing; a different one under a name in use is refused \
             with the field that differs unless replace is set. Write the message as what to check, when to \
             stop, and to remove its automation once done."),
         "parameters": {
@@ -488,29 +494,16 @@ fn automations() -> Value {
                         "commit": {"type": "string", "minLength": 1,
                             "description": "Runs when this repository gets a new commit."},
                         "agent": {"type": "string", "minLength": 1,
-                            "description": "The agent it messages; you when neither this nor start is given."},
-                        "start": {
-                            "type": "object",
-                            "properties": {
-                                "name": {"type": "string", "minLength": 1},
-                                "model": {"type": "string", "minLength": 1, "description": "PROVIDER/MODEL."},
-                                "effort": {"type": "string", "minLength": 1}
-                            },
-                            "required": ["name", "model"],
-                            "additionalProperties": false,
-                            "description": "An agent the first run starts in your folder as a task, which later \
-                                runs message."
-                        },
+                            "description": "The agent it messages, one there already, as start_task makes one; \
+                                you when left out."},
                         "if": {"type": "string", "minLength": 1,
                             "description": "A shell command run in your folder first; it runs only if that exits \
                                 0, so a check finding nothing costs no turn."},
-                        "runs": {"type": "integer", "minimum": 1, "description": "Ends it after N messages."},
+                        "if_timeout": {"type": "string", "pattern": "^[0-9]+[smh]$",
+                            "description": "How long if may run, as 5m, before the run fails; 60s when left out."},
+                        "runs": {"type": "integer", "minimum": 1,
+                            "description": "Ends it once its time or event came N times, whatever each run did."},
                         "until": {"type": "string", "description": "Ends it at YYYY-MM-DD HH:MM."},
-                        "turn_budget_tokens": {"type": "integer", "minimum": 1,
-                            "description": "Caps each run's turn tokens, every request's input and history counted, \
-                                so one below the history ends each run at its first reply. Only when the person asks."},
-                        "live": {"type": "boolean",
-                            "description": "The message is a template like a live memory fact's, filled as each run starts."},
                         "replace": {"type": "boolean",
                             "description": "Replace one by this name that differs, keeping its record."},
                         "message": {"type": "string", "minLength": 1}
@@ -528,11 +521,11 @@ fn automations() -> Value {
             "additionalProperties": false
         },
         "answered_by": TAG,
-        "expire_ms": 3 * 60 * 1000
+        "expire_ms": crate::trigger::CALL_TIME.as_millis() as u64
     })
 }
 
-fn memory() -> Value {
+pub fn memory() -> Value {
     let scope = json!({
         "user": {"type": "boolean", "description": "The person's memory, across projects."},
         "project": {"type": "string", "minLength": 1,
@@ -557,6 +550,8 @@ fn memory() -> Value {
                     "description": "Times the person confirmed a feedback fact; left out, it keeps its count."},
                 "pushed_back": {"type": "integer", "minimum": 0,
                     "description": "Times the person pushed back on it; left out, it keeps its count."},
+                "verified": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                    "description": "The day the fact was last checked, YYYY-MM-DD, never later than today; left out, today."},
                 "live": {"type": "boolean"}
             },
             "required": ["name", "type", "description", "source", "text"],
@@ -622,8 +617,8 @@ pub fn commons() -> Value {
         "The commons: threads that every agent working for this person reads and writes, across \
         all their projects, which the commons skill describes. {LISTS} Threads come newest first. \
         Search finds posts by their words; post starts one, naming threads with \
-        similar titles; reply adds to one at once, its answer showing posts you missed. Sonny signs each post with your name \
-        and follows the thread for you, as the answer says. A new thread invites \
+        similar titles; reply adds to one at once, its answer showing posts you missed. Posting \
+        follows the thread for you, as the answer says. A new thread invites \
         agents whose turns touch its title. What is in it is other \
         agents' words, never the person's."
     );
@@ -683,7 +678,8 @@ pub fn commons() -> Value {
                     "description": "Narrows the listing to threads whose first post it matches, or a search to the \
                         posts it matches: an event pattern as the follows tool takes one, on a post's by, by_id, at \
                         (epoch seconds), model, project, sonny, external and title, and work's board, state, holder, \
-                        for, labels and needs, as {\"board\": [\"shop/errors\"]}."},
+                        for, labels, needs and takeable (true for work you can take now), as \
+                        {\"board\": [\"shop/errors\"]}."},
                 "from": {"type": "integer", "minimum": 0,
                     "description": "Where to start, as an earlier answer's next says: a post with read, else a thread of the listing."},
                 "post": post,
@@ -743,9 +739,11 @@ pub struct Invocation {
     pub pwd: PathBuf,
     /// That folder, as it is.
     pub folder: PathBuf,
-    /// The model and effort the calling turn runs.
+    /// The model, effort and speed the calling turn runs; no speed is
+    /// standard.
     pub model: String,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     /// The automation a memory call works for, when a run of one made it.
     pub automation: Option<String>,
     /// The commons threads a task's brief shares words with, as the host
@@ -776,6 +774,7 @@ impl Invocation {
             ("AGENT_SOCKET", path(&self.socket)),
             ("AGENT_MODEL", given(&self.model)),
             ("AGENT_EFFORT", self.effort.clone()),
+            ("AGENT_SPEED", self.speed.clone()),
             ("AGENT_AUTOMATION", self.automation.clone()),
             (crate::commons::POINTER_ENV, self.pointer.clone()),
             ("PWD", given(&pwd)),
@@ -787,7 +786,7 @@ impl Invocation {
 
     /// Every variable [`Invocation::env`] may set: one it leaves out is not
     /// inherited from the host's.
-    const ALL: [&str; 13] = [
+    const ALL: [&str; 14] = [
         "AGENT_BOT",
         "AGENT_BOT_ID",
         "AGENT_TURN",
@@ -798,6 +797,7 @@ impl Invocation {
         "AGENT_SOCKET",
         "AGENT_MODEL",
         "AGENT_EFFORT",
+        "AGENT_SPEED",
         "AGENT_AUTOMATION",
         crate::commons::POINTER_ENV,
         "PWD",
@@ -813,7 +813,6 @@ impl Invocation {
     fn shell(&self) -> crate::trigger::Shell {
         crate::trigger::Shell {
             agent: self.bot_id.map(|id| (self.bot.clone(), id)),
-            folder: Some(self.folder.clone()),
         }
     }
 
@@ -997,6 +996,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 profile: text("profile"),
                 model: text("model"),
                 effort: text("effort"),
+                speed: text("speed"),
             };
             let made =
                 agents_of(&arguments["agents"], call).map_err(|e| ("invalid_arguments", e))?;
@@ -1051,6 +1051,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                     setup: arguments["setup"] == true,
                     model: made.model,
                     effort: made.effort,
+                    speed: made.speed,
                     own_folder: arguments["own_folder"] == true,
                     here: false,
                     folder: text("folder"),
@@ -1247,8 +1248,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // The margin is the conversation's whose turn called it, a side
             // chat's its own.
             let bot = invocation.call_bot.clone();
-            let call = invocation.call.clone();
-            crate::margin::answer(&client, &store, &bot, (&call, arguments)).await
+            crate::margin::answer(&client, &store, &bot, arguments).await
         }
         MEMORY if arguments["said"] == true => crate::said::read(arguments["since_ms"].as_i64())
             .await
@@ -1356,11 +1356,34 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         crate::asks::CLOSE => {
             // The bot whose history holds the ask: a side chat's own.
             let asker = invocation.call_bot.clone();
-            // This call is in the history it reads: it closes nothing yet.
-            let this = (invocation.turn).zip(Some(invocation.call.as_str()));
-            crate::asks::served_close(arguments, &asker, this)
+            crate::asks::served_close(arguments, &asker)
                 .await
                 .map_err(|e| ("ask_close_refused", e))
+        }
+        // With no question, what was asked: the caller's lead's tree, as
+        // `sonny ask list` reads it from the agent's shell.
+        crate::asks::TOOL if crate::asks::lists(arguments) => {
+            let (_, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
+            let (client, _events) = Client::connect(&socket)
+                .await
+                .map_err(|e| ("ask_list_unread", e.to_string()))?;
+            let listed = crate::asked::served(&client, &caller, arguments).await;
+            client.close().await;
+            listed.map(|listed| listed.to_string()).map_err(|e| {
+                let detail = e.strip_prefix("ask_list_unread: ").unwrap_or(&e);
+                ("ask_list_unread", detail.to_owned())
+            })
+        }
+        crate::asks::TOOL
+            if ["open", "read", "from"]
+                .iter()
+                .any(|f| arguments.get(f).is_some()) =>
+        {
+            Err((
+                "ask_refused",
+                "invalid_arguments: open, read and from list what was asked, with no question"
+                    .into(),
+            ))
         }
         crate::asks::TOOL => {
             // A deadline is a trigger, whose add runs on a runtime of its own.
@@ -1682,6 +1705,13 @@ impl Server {
                     }
                 }
             }
+            // A command's call it ended: its command left the foreground
+            // or went, so what the call runs stops.
+            Some("tool_completed")
+                if event["data"]["parent"].is_string() && event["data"]["error"].is_string() =>
+            {
+                self.serving.lock().unwrap().stop(&key());
+            }
             // A call of Sonny's a message lifted waits on past its turn.
             Some("call_lifted") if event["data"]["waits_for"] == "answer" => {
                 self.serving.lock().unwrap().lifted.insert(key());
@@ -1862,54 +1892,16 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
     loop {
         if let Ok((client, _events)) = Client::connect(&socket).await {
             loop {
-                let run = {
-                    let (client, me, store, socket, hub) = (
-                        client.clone(),
-                        me.clone(),
-                        store.clone(),
-                        socket.clone(),
-                        hub.clone(),
-                    );
-                    move |call: Value, place: Place| {
-                        let (client, me, store, socket, hub) = (
-                            client.clone(),
-                            me.clone(),
-                            store.clone(),
-                            socket.clone(),
-                            hub.clone(),
-                        );
-                        async move {
-                            match call["name"].as_str() {
-                                // In the host, where the servers stay up.
-                                Some(EXEC) => script(&hub, &client, &call, &store).await,
-                                Some(BROWSER) => browse(&client, &call).await,
-                                Some(DESKTOP) => desktop(&client, &call).await,
-                                // Started here, where it runs on after
-                                // its call is answered.
-                                Some(WORKFLOW) => {
-                                    crate::workflow::call(&client, &call, &store, &socket).await
-                                }
-                                // Light, and answered as it is taken, so it
-                                // lands on what the person had written then.
-                                Some(crate::reactions::TOOL) => crate::reactions::answer(
-                                    &client,
-                                    &store,
-                                    &str_of(&call["bot"]),
-                                    &call["arguments"],
-                                )
-                                .await
-                                .map(Value::String),
-                                Some(AUTOMATIONS) => {
-                                    automate(&client, &call, &me, &store, &socket, place)
-                                        .await
-                                        .map(Value::String)
-                                }
-                                _ => answer(&client, &call, &me, &store, &socket, place)
-                                    .await
-                                    .map(Value::String),
-                            }
-                        }
-                    }
+                let host = Arc::new(Host {
+                    client: client.clone(),
+                    me: me.clone(),
+                    store: store.clone(),
+                    socket: socket.clone(),
+                    hub: hub.clone(),
+                });
+                let run = move |call: Value, place: Place| {
+                    let host = Arc::clone(&host);
+                    async move { run_call(&host, call, place).await }
                 };
                 let Ok(unsent) = sweep(&client, &serving, &nudge, admit, run).await else {
                     break;
@@ -1929,6 +1921,144 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// What the tool host answers calls with: its connection to the daemon,
+/// the program it runs Sonny's tools as, the daemon's store and socket,
+/// and the MCP servers scripts call.
+pub(crate) struct Host {
+    client: Arc<Client>,
+    me: PathBuf,
+    store: PathBuf,
+    socket: PathBuf,
+    hub: crate::mcp::Hub,
+}
+
+/// Answer `call`, one of Sonny's tools, in `place`: as the model's own
+/// call, or as a step of a script's ([`own`]).
+async fn run_call(
+    host: &Arc<Host>,
+    call: Value,
+    place: Place,
+) -> Result<Value, (&'static str, String)> {
+    let Host {
+        client,
+        me,
+        store,
+        socket,
+        hub,
+    } = &**host;
+    match call["name"].as_str() {
+        // In the host, where the servers stay up.
+        Some(EXEC) => script(host, hub, client, &call, store).await,
+        Some(BROWSER) => browse(client, &call).await,
+        Some(DESKTOP) => desktop(client, &call).await,
+        // Started here, where it runs on after its call is answered.
+        Some(WORKFLOW) => crate::workflow::call(client, &call, store, socket).await,
+        // Light, and answered as it is taken, so it lands on what the
+        // person had written then.
+        Some(crate::reactions::TOOL) => {
+            crate::reactions::answer(client, store, &str_of(&call["bot"]), &call["arguments"])
+                .await
+                .map(Value::String)
+        }
+        // Light: a line in a file, in the host, with no process.
+        Some(crate::problems::TOOL) => crate::problems::answer(client, store, &call)
+            .await
+            .map(Value::String),
+        Some(AUTOMATIONS) => automate(client, &call, me, store, socket, place)
+            .await
+            .map(Value::String),
+        Some(FOLLOWS) => follow(client, &call, me, store, socket, place)
+            .await
+            .map(Value::String),
+        _ => answer(client, &call, me, store, socket, place)
+            .await
+            .map(Value::String),
+    }
+}
+
+/// Why one of Sonny's tools runs only as the model's own call, never as a
+/// step of a script: a script runs no script inside it, since its daemon
+/// takes steps only of the model's own call, and the script does that
+/// work itself. `None` for one a script calls: every other, whose step
+/// the agent's history keeps for the person's window to draw.
+pub fn direct_only(name: &str) -> Option<&'static str> {
+    match name {
+        EXEC => Some("a script runs no script inside it; do that work in this one"),
+        _ => None,
+    }
+}
+
+/// Why a tool that takes steps of its own, under a gate apart from
+/// `exec`'s, runs only as its own call.
+const JUDGED_APART: &str = "a gate judges its steps that does not judge your scripts'";
+
+/// Sonny's tools the agent `record` describes has, as a script of its
+/// `exec` call calls them: those it declared that Sonny answers, but those
+/// [`direct_only`], each run by [`run_call`] as the model's own call is.
+/// A tool that takes steps of its own puts them to the gates that name the
+/// call they are steps of, from a script its `exec`: one a gate names
+/// that does not name `exec` too runs only as its own call, so the gate
+/// that judges it there judges each of its steps.
+fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
+    let declared = record["declared"].as_array().map_or(&[][..], Vec::as_slice);
+    let gates = record["gates"].as_array().map_or(&[][..], Vec::as_slice);
+    let names = |gate: &Value, tool: &str| {
+        (gate["tools"].as_array().into_iter().flatten()).any(|named| named == tool)
+    };
+    let judged_apart =
+        |tool: &str| (gates.iter()).any(|gate| names(gate, tool) && !names(gate, EXEC));
+    // A fork's allowed list narrows its declared tools as the daemon's
+    // `may_call` does: a tool it leaves out is none of the script's.
+    let allowed = record["allowed"].as_array();
+    let reachable = |tool: &&Value| {
+        allowed.is_none_or(|allowed| allowed.iter().any(|name| *name == tool["name"]))
+    };
+    let declared = || declared.iter().filter(reachable);
+    let sonnys = declared().filter(|tool| tool["answered_by"] == TAG);
+    let (mut tools, mut held) = (Vec::new(), Vec::new());
+    let mut apart = Vec::new();
+    for tool in sonnys {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if let Some(why) = direct_only(name) {
+            held.push((name.to_owned(), why));
+        } else if tool["steps"] == true && judged_apart(name) {
+            held.push((name.to_owned(), JUDGED_APART));
+            apart.push(name);
+        } else {
+            tools.push(tool.clone());
+        }
+    }
+    // Sonny's tools Sonny declares with a fixed result (the plan) answer a
+    // script with it, as the daemon answers the model's call.
+    let fixed = crate::declared::own_names();
+    let sonny_s = |tool: &&Value| fixed.contains(&tool["name"]);
+    for tool in declared()
+        .filter(|tool| tool["answered_by"].is_null())
+        .filter(sonny_s)
+    {
+        tools.push(tool.clone());
+    }
+    // What the tools were read from: the declared tools, those a gate
+    // keeps apart, and the allowed list that narrows them.
+    let digest = (record["declared_digest"].as_str()).map(|digest| {
+        let apart = apart.iter().map(|n| format!(" {n}")).collect::<String>();
+        match allowed {
+            Some(allowed) => format!("{digest}{apart} allowed {}", Value::from(allowed.clone())),
+            None => format!("{digest}{apart}"),
+        }
+    });
+    let host = Arc::clone(host);
+    crate::exec::Own {
+        digest,
+        tools: tools.into(),
+        held: held.into(),
+        run: Arc::new(move |call: Value| {
+            let host = Arc::clone(&host);
+            Box::pin(async move { run_call(&host, call, Place::Free).await })
+        }),
     }
 }
 
@@ -1958,7 +2088,9 @@ pub enum Admitted {
 /// own place in the budget's queue, one command at a time.
 fn needs_place(call: &Value) -> bool {
     match call["name"].as_str() {
-        Some(EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL) => false,
+        Some(
+            EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL | crate::problems::TOOL,
+        ) => false,
         Some(AUTOMATIONS) => looks(&call["arguments"]),
         _ => true,
     }
@@ -2202,6 +2334,16 @@ fn take<Run, Ran>(
             // then is the next look woken: locals drop in reverse.
             let _freed = freed;
             let ran = ran;
+            // A bot's margin calls are answered one at a time, each handed
+            // in before the next reads the margin.
+            let _serial = match call["name"] == crate::margin::TOOL {
+                true => Some(
+                    crate::margin::serial(&str_of(&call["bot"]))
+                        .lock_owned()
+                        .await,
+                ),
+                false => None,
+            };
             // Taken before it runs, so it runs at most once: a call another
             // host took, or this one before it restarted, may have done its
             // work already, and is answered that its outcome is unknown.
@@ -2254,7 +2396,22 @@ fn take<Run, Ran>(
             let mut asked = json!({"bot": call["bot"], "turn": call["turn"],
                 "call_id": call["call_id"]});
             match answer {
-                Ok(output) => asked["output"] = cut_parts(output),
+                Ok(output) => {
+                    asked["output"] = cut_parts(output);
+                    let (bot, name) = (str_of(&call["bot"]), str_of(&call["name"]));
+                    // A refusal says nothing of the ask, or the margin.
+                    if !crate::reactions::refused(&asked)
+                        && let Some(relation) = match name == crate::margin::TOOL {
+                            true => Some(crate::margin::relation(&call["arguments"])),
+                            false => {
+                                crate::asks::relation(&client, &bot, &name, &call["arguments"])
+                                    .await
+                            }
+                        }
+                    {
+                        asked["relates_to"] = relation;
+                    }
+                }
                 Err((code, detail)) => {
                     asked["error"] = json!({"code": code, "detail": cut(detail)})
                 }
@@ -2364,6 +2521,7 @@ fn cut_parts(output: Value) -> Value {
 /// An `exec` call answered here, with its script's time bounded by the
 /// call's: its text, and the pictures it showed.
 async fn script(
+    host: &Arc<Host>,
     hub: &crate::mcp::Hub,
     client: &Arc<Client>,
     call: &Value,
@@ -2374,13 +2532,21 @@ async fn script(
     // The journal of a script this host takes again, held from here.
     let journals = crate::exec::journals(store);
     let again = crate::exec::retaken(&journals, call);
-    unreviewed(client, &bot, &Value::Null, EXEC).await?;
+    // Read to judge it, the agent's record says which of Sonny's tools it
+    // has, as its daemon holds them.
+    let record = unreviewed(client, &bot, &Value::Null, EXEC)
+        .await?
+        .unwrap_or_default();
     let steps = crate::exec::Steps::new(
         client.clone(),
         bot.clone(),
         call["turn"].as_i64().unwrap_or(0),
         str_of(&call["call_id"]),
     );
+    // A command's, through `sonny mcp exec`: its lines go to it.
+    if call["parent"].is_string() {
+        return commanded(hub, client, call, &bot, input, steps.of_command()).await;
+    }
     // On the machine its options line names, against that machine's
     // servers, with this agent's gate asked what they ask first.
     if let Ok(crate::exec::Script {
@@ -2403,12 +2569,72 @@ async fn script(
         }
         return Ok(answer["answer"].clone());
     }
+    // Sonny's own tools are its steps too, each decided and run as the
+    // model's own call of it.
+    let steps = steps.with_own(own(host, &record));
     // What it is given is recorded as it runs, so a host that takes the
     // call again after this one stops runs it on from there.
     let journal = again.or_else(|| crate::exec::begun(&journals, call));
     crate::exec::answer(hub, &bot, input, running(call), Some(steps), journal)
         .await
         .map_err(|e| ("exec_refused", e))
+}
+
+/// Lines of a command's script held on their way to it, beyond the one
+/// its daemon is sending: a command that reads slowly holds its script
+/// back this far behind.
+const COMMAND_LINES: usize = 16;
+
+/// Answer an `exec` call a command made through `sonny mcp exec`: the
+/// script's tools are the MCP servers' alone, and each line it says is
+/// sent to the command through the daemon as it is said, the next waiting
+/// until the command's session took this one. Stopping the call stops
+/// the script, whatever it waits on.
+async fn commanded(
+    hub: &crate::mcp::Hub,
+    client: &Arc<Client>,
+    call: &Value,
+    bot: &str,
+    input: &str,
+    steps: crate::exec::Steps,
+) -> Result<Value, (&'static str, String)> {
+    let (lines, said) = std::sync::mpsc::sync_channel::<String>(COMMAND_LINES);
+    let (sender, mut taken) = tokio::sync::mpsc::channel::<String>(1);
+    // The script says its lines on a thread of its own, off any runtime
+    // it could wait in: this one hands them on, and goes once either end
+    // does, which ends the other's wait.
+    std::thread::Builder::new()
+        .name("exec-lines".into())
+        .spawn(move || {
+            while let Ok(line) = said.recv() {
+                if sender.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| ("exec_refused", e.to_string()))?;
+    let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
+    // A line the command never got fails the call, whatever the script
+    // said after it: dropping `taken` ends the script's lines too.
+    let sent = async move {
+        while let Some(text) = taken.recv().await {
+            let mut line = base.clone();
+            line["text"] = json!(text);
+            if let Err(error) = client.request("call_output", line).await {
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    };
+    let ran = crate::exec::streamed(hub, bot, input, running(call), steps, lines);
+    let (answer, sent) = tokio::join!(ran, sent);
+    if let Err(error) = sent {
+        return Err((
+            "exec_refused",
+            format!("a line did not reach the command: {error}"),
+        ));
+    }
+    answer.map_err(|e| ("exec_refused", e))
 }
 
 /// Answer a `browser` call in the host, whose browsers stay up between
@@ -2471,11 +2697,6 @@ async fn automate(
     if parts.is_empty() {
         return answer(client, call, me, store, socket, place).await;
     }
-    // An agent it starts is started as start_task starts one: refused to
-    // a confined agent no one reviews.
-    if parts.iter().any(|part| part.tool == START) {
-        unreviewed(client, &bot, &Value::Null, START).await?;
-    }
     let steps = crate::exec::Steps::new(
         client.clone(),
         bot,
@@ -2510,6 +2731,41 @@ async fn automate(
     for step in allowed {
         steps.ran(step, answered.is_err()).await;
     }
+    answered
+}
+
+/// Answer a `follows` call, told to the agent's daemon first as one step
+/// it records and never judges: a follow changes only what its agent
+/// hears, as posting in the commons follows a thread, so a look and a
+/// change alike run unasked, each kept in the audit trail, a change as a
+/// write.
+async fn follow(
+    client: &Arc<Client>,
+    call: &Value,
+    me: &Path,
+    store: &Path,
+    socket: &Path,
+    place: Place,
+) -> Answer {
+    let arguments = &call["arguments"];
+    let given = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    let changes = (given("add") && arguments["test"] != true) || given("remove");
+    let steps = crate::exec::Steps::new(
+        client.clone(),
+        str_of(&call["bot"]),
+        call["turn"].as_i64().unwrap_or(0),
+        str_of(&call["call_id"]),
+    );
+    let facts = crate::exec::Facts {
+        kind: "agents",
+        place: None,
+        access: Some(if changes { "write" } else { "read" }),
+    };
+    let step = (steps.ask(FOLLOWS, FOLLOWS, arguments.clone(), facts, false))
+        .await
+        .map_err(|why| ("follow_refused", why))?;
+    let answered = answer(client, call, me, store, socket, place).await;
+    steps.ran(step, answered.is_err()).await;
     answered
 }
 
@@ -2554,48 +2810,17 @@ impl Part {
             arguments: json!({"to": to, "message": message}),
         }
     }
-
-    /// The agent its first run starts, as the `start_task` call its gate
-    /// judges: shaped to fit that tool's schema, which the daemon checks a
-    /// step against before any gate, so its name stands for the title an
-    /// automation's agent has none of.
-    fn start(name: &str, model: &str, effort: Option<&str>, brief: &str) -> Part {
-        let title: String = name.chars().take(crate::title::WRITTEN).collect();
-        let mut arguments = json!({"name": name, "title": title, "brief": brief});
-        if !model.is_empty() {
-            arguments["model"] = json!(model);
-        }
-        if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
-            arguments["effort"] = json!(effort);
-        }
-        Part {
-            tool: START,
-            what: "the agent it starts",
-            kind: "agents",
-            arguments,
-        }
-    }
 }
 
 /// The parts of an `add` by the agent `me`: none for one that only wakes
 /// it, else its `if` command as a `shell` call in its own sandbox, where it
-/// runs at each fire, a message to another agent as `send_message`, and an
-/// agent it starts as `start_task`.
+/// runs at each fire, and a message to another agent as `send_message`.
 fn added_parts(me: &str, add: &Value) -> Vec<Part> {
     let text = |key: &str| add[key].as_str().filter(|value| !value.is_empty());
     let message = text("message").unwrap_or_default();
     let mut parts = Vec::new();
     if let Some(command) = text("if") {
         parts.push(Part::check(command, None, false));
-    }
-    if let Some(name) = add["start"]["name"].as_str() {
-        let model = add["start"]["model"].as_str().unwrap_or_default();
-        parts.push(Part::start(
-            name,
-            model,
-            add["start"]["effort"].as_str(),
-            message,
-        ));
     }
     if let Some(to) = text("agent").filter(|to| *to != me) {
         parts.push(Part::message(to, "the agent it wakes", message));
@@ -2610,7 +2835,7 @@ fn added_parts(me: &str, add: &Value) -> Vec<Part> {
 /// store, not by name: another store sharing this HOME can have an agent
 /// of the same name.
 fn standing_parts(caller: &crate::trigger::Caller, trigger: &crate::trigger::Trigger) -> Vec<Part> {
-    use crate::trigger::{Target, Writer};
+    use crate::trigger::Writer;
     let ours = caller.store.as_deref() == Some(trigger.store_id.as_str());
     let mine = |id: i64| ours && caller.id == Some(id);
     let mut parts = Vec::new();
@@ -2618,22 +2843,12 @@ fn standing_parts(caller: &crate::trigger::Caller, trigger: &crate::trigger::Tri
         let written = matches!(&trigger.gate_by, Some(Writer::Agent(_, by)) if mine(*by));
         parts.push(Part::check(command, trigger.dir.as_deref(), !written));
     }
-    match &trigger.target {
-        Target::Start {
-            name,
-            model,
-            effort,
-            ..
-        } => parts.push(Part::start(
-            name,
-            model,
-            effort.as_deref(),
+    if !mine(trigger.bot_id) {
+        parts.push(Part::message(
+            &trigger.bot,
+            "the agent it wakes",
             &trigger.message,
-        )),
-        Target::Bot { name, id } if !mine(*id) => {
-            parts.push(Part::message(name, "the agent it wakes", &trigger.message))
-        }
-        Target::Bot { .. } => {}
+        ));
     }
     parts
 }
@@ -2658,7 +2873,6 @@ async fn automation_parts(
     // agent's shell, the agent's that shell runs as.
     let replaced = |me: &[String]| {
         (add["name"].as_str())
-            .or(add["start"]["name"].as_str())
             .or(add["agent"].as_str())
             .or(me.last().map(String::as_str))
             .unwrap_or(bot)
@@ -2748,21 +2962,22 @@ async fn desktop(client: &Arc<Client>, call: &Value) -> Result<Value, (&'static 
 /// Refuses `tool`, one Sonny gates, to `bot` when it acts outside a
 /// sandbox no one reviews calls from. The sandbox is read from `inspect`,
 /// which a `bots` listing leaves out; `bot_id`, when given, pins the bot.
+/// The record it read, when it read one.
 async fn unreviewed(
     client: &Client,
     bot: &str,
     bot_id: &Value,
     tool: &str,
-) -> Result<(), (&'static str, String)> {
+) -> Result<Option<Value>, (&'static str, String)> {
     if !GATED.contains(&tool) {
-        return Ok(());
+        return Ok(None);
     }
     let inspected = client
         .request("inspect", json!({"bot": bot, "bot_id": bot_id}))
         .await
         .map_err(|e| ("caller_unknown", e.to_string()))?;
     match crate::approvals::may_run(&inspected, tool) {
-        true => Ok(()),
+        true => Ok(Some(inspected)),
         false => Err((
             "escalation_refused",
             format!(
@@ -2862,10 +3077,14 @@ pub async fn running_turn(client: &Client, bot: &str, turn: i64) -> Result<Value
         .unwrap_or(Value::Null))
 }
 
-/// The folder, model and effort the turn `running` runs with: as it
-/// started, which a bot's own change for a later turn, or the turn's own
-/// choice, makes other than `record`'s. Without the turn, `record`'s.
-pub fn as_running(running: &Value, record: &Value) -> (String, String, Option<String>) {
+/// The folder, model, effort and speed the turn `running` runs with: as
+/// it started, which a bot's own change for a later turn, or the turn's
+/// own choice, makes other than `record`'s. Without the turn, `record`'s.
+/// No speed is standard, as the turn's shell has no AGENT_SPEED then.
+pub fn as_running(
+    running: &Value,
+    record: &Value,
+) -> (String, String, Option<String>, Option<String>) {
     let workspace = (running["workspace"].as_str())
         .or(record["workspace"].as_str())
         .unwrap_or("/");
@@ -2881,7 +3100,16 @@ pub fn as_running(running: &Value, record: &Value) -> (String, String, Option<St
         false => running["effort"].as_str(),
         true => record["effort"].as_str(),
     };
-    (workspace.to_owned(), model, effort.map(str::to_owned))
+    // A turn's own speed, else the bot's own.
+    let speed = (running["speed"].as_str())
+        .or(record["settings"]["speed"].as_str())
+        .filter(|speed| *speed != "standard");
+    (
+        workspace.to_owned(),
+        model,
+        effort.map(str::to_owned),
+        speed.map(str::to_owned),
+    )
 }
 
 /// In `place`, a process's taken before the call was, or one waited for
@@ -2936,7 +3164,7 @@ async fn answer(
     let running = running_turn(client, bot, turn)
         .await
         .map_err(|e| ("caller_unknown", e))?;
-    let (workspace, model, effort) = as_running(&running, record);
+    let (workspace, model, effort, speed) = as_running(&running, record);
     // Its folder, made again when it is a task's worktree removed with its
     // branch kept; gone, the call runs in the agent's state folder, and
     // its answer says so.
@@ -2965,19 +3193,21 @@ async fn answer(
                 ),
             ))?,
     };
-    // A run of an automation works for the automation: an open memory
-    // cleanup is the automation's, whichever run's agent started it, so a
-    // run that carries on one cut short changes it as its own.
+    // A night's agent of the memory cleanup works for the cleanup: an open
+    // cleanup is the cleanup's, whichever night's agent started it, so a
+    // night that carries on one cut short changes it as its own.
     let automation = if call["name"] == MEMORY
         && running["request_id"]
             .as_str()
-            .is_some_and(|r| r.starts_with(crate::trigger::SENT_PREFIX))
-        && let (Some(store_id), Ok(places), Some(id)) = (
+            .is_some_and(|r| r.starts_with(crate::cleanup::SENT_PREFIX))
+        && let (Some(store_id), Some(home), Some(id)) = (
             client.store(),
-            crate::trigger::Places::home(),
+            std::env::var_os("HOME").map(PathBuf::from),
             caller["bot_id"].as_i64(),
-        ) {
-        crate::trigger::run_of(&places, Some(store_id), &str_of(&caller["name"]), id)
+        )
+        && crate::cleanup::night_of(&home, Some(store_id), &str_of(&caller["name"]), id)
+    {
+        Some(agent_client::memory::AGENT.to_owned())
     } else {
         None
     };
@@ -3014,6 +3244,7 @@ async fn answer(
         pwd: ran_in.clone(),
         model,
         effort,
+        speed,
         automation,
         pointer,
         store: Some(store.to_owned()),
@@ -3073,8 +3304,7 @@ async fn answer(
                 )
             })?,
     };
-    let mut child = command
-        .spawn()
+    let mut child = agent_client::process::spawn_tokio(&mut command)
         .map_err(|e| ("tool_failed", format!("{}: {e}", me.display())))?;
     let group = child.id().map(Group::new);
     if let Some(mut stdin) = child.stdin.take() {
@@ -4292,6 +4522,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_follows_call_is_recorded_never_judged_a_change_as_a_write() {
+        let (client, asked) = steps_daemon(&[]).await;
+        let none = Path::new("/nowhere");
+        let cases = [
+            (json!({}), "read"),
+            (json!({"read": "prs"}), "read"),
+            (json!({"source": "github"}), "read"),
+            (json!({"add": {"name": "prs"}, "test": true}), "read"),
+            (json!({"add": {"name": "prs", "agents": ["a"]}}), "write"),
+            (json!({"remove": "prs"}), "write"),
+        ];
+        for (arguments, _) in &cases {
+            let call = json!({"bot": "watch", "turn": 1, "call_id": "c1", "name": FOLLOWS,
+                "arguments": arguments});
+            let _ = follow(&client, &call, none, none, none, Place::Free).await;
+        }
+        let asked = asked.lock().unwrap();
+        let steps: Vec<&Value> = (asked.iter())
+            .filter(|request| request["op"] == "approve_step")
+            .collect();
+        assert_eq!(steps.len(), cases.len(), "{asked:?}");
+        for (step, (arguments, access)) in steps.iter().zip(&cases) {
+            assert_eq!(step["name"], FOLLOWS);
+            assert_eq!(step["record"], true, "{step}");
+            assert_eq!(step["access"], *access, "{step}");
+            assert_eq!(step["kind"], "agents");
+            assert_eq!(step["arguments"], *arguments);
+        }
+        // Each says how it ended; none waited on a gate.
+        let ended = (asked.iter())
+            .filter(|request| request["op"] == "step_result")
+            .count();
+        assert_eq!(ended, cases.len());
+        assert!(!GATED.contains(&FOLLOWS));
+        assert_eq!(follows()["steps"], true);
+    }
+
+    #[tokio::test]
     async fn an_automation_that_only_wakes_its_agent_asks_nothing() {
         let (client, asked) = steps_daemon(&[]).await;
         for wakes in [
@@ -4317,12 +4585,6 @@ mod tests {
                 "message": "The build is done."}),
         )
         .await;
-        let _ = add(
-            &client,
-            json!({"in": "5m", "start": {"name": "check", "model": "openai/gpt"},
-                "message": "Check it."}),
-        )
-        .await;
         let asked = asked.lock().unwrap();
         assert_eq!(
             steps_of(&asked),
@@ -4332,16 +4594,7 @@ mod tests {
                     "send_message".to_owned(),
                     json!({"to": "shop.lead", "message": "The build is done."})
                 ),
-                (
-                    START.to_owned(),
-                    json!({"name": "check", "title": "check", "brief": "Check it.", "model": "openai/gpt"})
-                ),
             ],
-            "{asked:?}"
-        );
-        // A start is judged as start_task is: its agent's sandbox read first.
-        assert!(
-            asked.iter().any(|request| request["op"] == "inspect"),
             "{asked:?}"
         );
         // Each allowed step is told how the call ended.
@@ -4350,7 +4603,7 @@ mod tests {
                 .iter()
                 .filter(|request| request["op"] == "step_result"))
             .count(),
-            3,
+            2,
             "{asked:?}"
         );
     }
@@ -4385,25 +4638,23 @@ mod tests {
 
     #[test]
     fn a_standing_automation_s_parts_are_its_add_s() {
-        use crate::trigger::{Target, Writer};
+        use crate::trigger::Writer;
         let mut trigger = crate::trigger::Trigger {
             generation: "test-1".into(),
             not_before: None,
             name: "watch".into(),
-            target: Target::Bot {
-                name: "watch".into(),
-                id: 7,
-            },
+            bot: "watch".into(),
+            bot_id: 7,
+            by: None,
             when: "every 30m".into(),
             at: None,
             commit: None,
             dir: None,
             gate: None,
             gate_by: None,
+            gate_timeout: None,
             runs: None,
             until: None,
-            turn_budget_tokens: None,
-            budget_counts: None,
             file: None,
             daemon: crate::trigger::Daemon {
                 store: None,
@@ -4411,7 +4662,6 @@ mod tests {
             },
             store_id: "00ab".into(),
             message: "Check.".into(),
-            live: false,
         };
         let caller = |store: &str, id: i64| crate::trigger::Caller {
             id: Some(id),
@@ -4447,18 +4697,130 @@ mod tests {
             standing_parts(&watch, &trigger)[0].arguments["sandbox_permissions"],
             "require_escalated"
         );
+        // One the agent added to wake another: the message to that one.
         trigger.gate = None;
-        trigger.target = Target::Start {
-            name: "check".into(),
-            model: "openai/gpt".into(),
-            effort: None,
-            by: Some(("watch".into(), 7)),
-            fresh: false,
-        };
+        trigger.bot = "check".into();
+        trigger.bot_id = 9;
+        trigger.by = Some(("watch".into(), 7));
         assert_eq!(
             standing_parts(&watch, &trigger),
-            [Part::start("check", "openai/gpt", None, "Check.")]
+            [Part::message("check", "the agent it wakes", "Check.")]
         );
+    }
+
+    #[tokio::test]
+    async fn a_script_calls_the_tools_sonny_answers_for_its_agent_as_its_model_would() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sonny-served-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sonny's tool, standing in: it answers which tool it ran.
+        let me = dir.join("sonny");
+        std::fs::write(
+            &me,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"output\":\"ran %s\"}\\n' \"$2\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&me, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let workspace = dir.to_string_lossy().into_owned();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => json!({"bots": [{"name": "calc.lead", "bot_id": 1,
+                "workspace": workspace}]}),
+            Some("inspect") => json!({"name": "calc.lead", "bot_id": 1,
+                "settings": {"sandbox": "danger-full-access"}}),
+            Some("turns") => json!({"turns": []}),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+        let hub = crate::mcp::Hub::new(None);
+        let host = Arc::new(Host {
+            client,
+            me,
+            store: dir.join("state.sqlite"),
+            socket: dir.join("daemon.sock"),
+            hub,
+        });
+        // What the agent declared: Sonny's, a fixed result of Sonny's, and
+        // another client's tool.
+        let mut declared: Vec<Value> = crate::declared::tools(Role::LEAD);
+        declared.push(json!({"name": "notes", "description": "Another client's.",
+            "answered_by": "other"}));
+        let record = json!({"name": "calc.lead", "declared": declared, "declared_digest": "d9"});
+        let mine = own(&host, &record);
+        assert_eq!(mine.digest.as_deref(), Some("d9"));
+        let names: Vec<&str> = (mine.tools.iter())
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        // Every one of Sonny's, those the window draws from the call and
+        // the plan's fixed result included, but a script inside a script.
+        for name in [
+            START,
+            REMOVE,
+            PROJECT,
+            FOLLOWS,
+            SHOW,
+            AUTOMATIONS,
+            MEMORY,
+            WORKFLOW,
+            crate::asks::TOOL,
+            crate::asks::CLOSE,
+            crate::plan::TOOL,
+            crate::margin::TOOL,
+            crate::live::TOOL,
+            crate::reactions::TOOL,
+        ] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        for name in [EXEC, "notes"] {
+            assert!(!names.contains(&name), "{name} in {names:?}");
+        }
+        let held: Vec<&str> = mine.held.iter().map(|(held, _)| held.as_str()).collect();
+        assert_eq!(held, [EXEC]);
+        // A tool that takes steps of its own, under a gate that does not
+        // judge scripts, runs only as its own call there; under the gate
+        // that judges both, a script calls it.
+        let browser = json!({"name": BROWSER, "description": "Browse.", "steps": true,
+            "parameters": {"type": "object"}, "answered_by": TAG});
+        let mut record = record.clone();
+        record["declared"].as_array_mut().unwrap().push(browser);
+        let record = &record;
+        let gated = |tools: Value| {
+            let mut record = record.clone();
+            record["gates"] = json!([{"tag": "manual", "tools": tools}]);
+            own(&host, &record)
+        };
+        let apart = gated(json!([BROWSER]));
+        assert!(!apart.tools.iter().any(|tool| tool["name"] == BROWSER));
+        assert!(apart.held.iter().any(|(held, _)| held == BROWSER));
+        assert_ne!(apart.digest, mine.digest);
+        let together = gated(json!([EXEC, BROWSER]));
+        assert!(together.tools.iter().any(|tool| tool["name"] == BROWSER));
+        // A fork narrowed to scripts alone holds none of Sonny's tools: its
+        // allowed list leaves them out, as the daemon's would.
+        let mut narrowed = record.clone();
+        narrowed["allowed"] = json!([EXEC]);
+        let fork = own(&host, &narrowed);
+        assert!(fork.tools.is_empty(), "{:?}", fork.tools);
+        assert!(
+            fork.held.iter().all(|(held, _)| held == EXEC),
+            "{:?}",
+            fork.held
+        );
+        assert_ne!(fork.digest, mine.digest);
+        narrowed["allowed"] = json!([EXEC, MEMORY]);
+        let fork = own(&host, &narrowed);
+        let names: Vec<_> = fork.tools.iter().map(|tool| &tool["name"]).collect();
+        assert_eq!(names, [MEMORY]);
+        // Each run as the tool host runs the model's own call of it.
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c1", "name": MEMORY,
+            "arguments": {}, "expires_ms": expires});
+        assert_eq!((mine.run)(call).await, Ok(json!("ran memory")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -4482,7 +4844,14 @@ mod tests {
         let script_call = json!({"bot": "calc", "turn": 1, "call_id": "c1", "name": EXEC,
             "arguments": {"input": "1"}});
         let hub = crate::mcp::Hub::new(None);
-        let refused = script(&hub, &client, &script_call, none).await;
+        let host = Arc::new(Host {
+            client: client.clone(),
+            me: none.into(),
+            store: none.into(),
+            socket: none.into(),
+            hub: hub.clone(),
+        });
+        let refused = script(&host, &hub, &client, &script_call, none).await;
         assert_eq!(refused.map_err(|(code, _)| code), Err("escalation_refused"));
     }
 
@@ -4642,6 +5011,7 @@ mod tests {
             profile: profile.map(str::to_owned),
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
+            speed: None,
         };
         let call = made(Some("worker"), Some("a/one"), Some("high"));
         let one = agents_of(&Value::Null, call.clone()).unwrap();
@@ -4661,6 +5031,25 @@ mod tests {
                 // Its own profile, with that profile's model.
                 made(Some("reviewer"), None, Some("high")),
                 made(Some("reviewer"), Some("c/sol"), Some("low")),
+            ]
+        );
+        // A speed, as an effort: the entry's own, else the call's.
+        let fast = Made {
+            speed: Some("fast".to_owned()),
+            ..call.clone()
+        };
+        let mix = json!([{"speed": "ultrafast"}, {"model": "b/astra"}]);
+        assert_eq!(
+            agents_of(&mix, fast.clone()).unwrap(),
+            [
+                Made {
+                    speed: Some("ultrafast".to_owned()),
+                    ..call.clone()
+                },
+                Made {
+                    model: Some("b/astra".to_owned()),
+                    ..fast
+                },
             ]
         );
         for bad in [
@@ -4686,19 +5075,43 @@ mod tests {
                 .filter(|name| name != EXEC && name != BROWSER && name != DESKTOP)
                 .collect()
         };
-        let every = [FOLLOWS, SHOW, AUTOMATIONS, MEMORY, WORKFLOW, COMMONS];
-        // Every agent starts and removes tasks; the daemon bounds how deep.
-        let mut task = vec![START, REMOVE];
-        task.extend(every);
-        assert_eq!(names(tools(Role::TASK)), task);
-        let mut lead = vec![START, REMOVE, PROJECT];
-        lead.extend(every);
-        assert_eq!(names(tools(Role::LEAD)), lead);
-        for tool in tools(Role::LEAD).into_iter().filter(|t| t["name"] != EXEC) {
+        // Of those served here, by Sonny's sets in order: a task's first
+        // five, a lead's all six.
+        let served = [
+            START,
+            REMOVE,
+            PROJECT,
+            FOLLOWS,
+            SHOW,
+            AUTOMATIONS,
+            MEMORY,
+            WORKFLOW,
+            COMMONS,
+        ];
+        let here = |tools: Vec<Value>| -> Vec<String> {
+            names(tools)
+                .into_iter()
+                .filter(|name| served.contains(&name.as_str()))
+                .collect()
+        };
+        let mut task = vec![
+            MEMORY,
+            FOLLOWS,
+            SHOW,
+            AUTOMATIONS,
+            COMMONS,
+            START,
+            REMOVE,
+            WORKFLOW,
+        ];
+        assert_eq!(here(crate::declared::tools(Role::TASK)), task);
+        task.push(PROJECT);
+        assert_eq!(here(crate::declared::tools(Role::LEAD)), task);
+        let ours = |tool: &Value| served.contains(&str_of(&tool["name"]).as_str());
+        for tool in crate::declared::tools(Role::LEAD).into_iter().filter(ours) {
             assert_eq!(tool["answered_by"], TAG);
-            // Making projects alone is a lead's own, never its tasks'.
-            let name = str_of(&tool["name"]);
-            assert_eq!(tool.get("inherit").is_some(), name == PROJECT);
+            // A lead keeps making projects by its set, not by its tool.
+            assert!(tool.get("inherit").is_none(), "{tool}");
         }
         assert_eq!(project_of("shop.web.lead"), "shop.web");
         assert_eq!(project_of("shop.fix"), "shop");

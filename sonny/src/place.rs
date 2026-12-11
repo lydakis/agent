@@ -81,12 +81,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(read(&dir).branch, None);
         let git = |args: &[&str]| {
-            let done = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(args)
-                .output()
-                .unwrap();
+            let done =
+                agent_client::process::output(Command::new("git").arg("-C").arg(&dir).args(args))
+                    .unwrap();
             assert!(done.status.success(), "{done:?}");
         };
         git(&["init", "-q", "-b", "agent/fix-cart"]);
@@ -119,12 +116,12 @@ mod tests {
         ]);
         assert_eq!(read(&tree).branch.as_deref(), Some("agent/other"));
         git(&["checkout", "-q", "--detach"]);
-        let short = Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["rev-parse", "--short=7", "HEAD"])
-            .output()
-            .unwrap();
+        let short = agent_client::process::output(Command::new("git").arg("-C").arg(&dir).args([
+            "rev-parse",
+            "--short=7",
+            "HEAD",
+        ]))
+        .unwrap();
         let short = String::from_utf8(short.stdout).unwrap();
         assert_eq!(read(&dir).branch.as_deref(), Some(short.trim()));
         std::fs::remove_dir_all(&tree).unwrap();

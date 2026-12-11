@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 /// What every agent of Sonny's leans on: the lead's and tasks' roles (and
-/// the superlead's, which a project opts into), the memory, plan, margin, zen,
+/// the superlead's, which a project opts into; and the voice's, which
+/// `/voice` tells its voice model, in `~/.agents/voice`), the memory, plan, margin, zen,
 /// coordination, commons (with boards), workflow and automation skills, the nightly cleanup's,
 /// agent-browser's and agent-desktop's own when they are installed, and `~/.agent/memory` and
 /// `~/.agent/automation`, which run this Sonny. Written at each start, so they
@@ -13,6 +14,7 @@ pub fn install_own() {
     for (name, text) in crate::project::builtins() {
         install_role(name, &text);
     }
+    crate::voice::install();
     install("memory", include_str!("../skills/memory/SKILL.md"));
     install(
         "memory-cleanup",
@@ -104,11 +106,13 @@ fn install_browser() {
         return;
     };
     let refresh = move || {
-        let served = std::process::Command::new(program)
-            .args(["skills", "get", NAME])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
+        let served = agent_client::process::output(
+            std::process::Command::new(program)
+                .args(["skills", "get", NAME])
+                // As its copy serves it, from the skills installed beside it.
+                .env_remove("AGENT_BROWSER_SKILLS_DIR")
+                .stdin(std::process::Stdio::null()),
+        );
         if let Ok(served) = served
             && served.status.success()
             && let Ok(text) = String::from_utf8(served.stdout)
@@ -140,11 +144,11 @@ fn install_desktop() {
         return;
     };
     let refresh = move || {
-        let served = std::process::Command::new(program)
-            .args(["skills", "get", "desktop"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
+        let served = agent_client::process::output(
+            std::process::Command::new(program)
+                .args(["skills", "get", "desktop"])
+                .stdin(std::process::Stdio::null()),
+        );
         if let Ok(served) = served
             && let Some(text) = served_skill(&served.stdout)
         {
@@ -1275,6 +1279,42 @@ mod tests {
         std::fs::write(home.join(".agents/agents/task.md"), "theirs").unwrap();
         install_role_in(&home, "task", "sonny's");
         assert!(upgraded_in(&home).is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A window that goes (a switch ends its runtime) before its job
+    /// beside the loop tells the agent of an upgrade gives the claim back,
+    /// whether the job ran or was never polled, so the next window tells
+    /// it; this process's own claims are never recovered as stale.
+    #[test]
+    fn an_upgrade_claimed_by_a_window_that_goes_untold_is_given_back() {
+        use crate::setup::Step;
+        let home = std::env::temp_dir().join(format!("sonny-unsaid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let steps = [Step {
+            id: "backup",
+            what: "a git backup",
+            how: "sonny setup backup",
+            done: || false,
+        }];
+        let one = "# F\n| Feature | Status |\n|---|---|\n| Tasks | shipped |\n";
+        queue_news(&home, one, &steps, &[]);
+        queue_news(&home, one, &steps, &[]);
+        let claimed = upgraded_with(&home, one, &steps, &[]).unwrap();
+        assert!(upgraded_with(&home, one, &steps, &[]).is_none());
+        // The job beside the window, cut before it ran.
+        let unsaid = crate::Unsaid(Some(claimed));
+        let job = async move {
+            let _unsaid = unsaid;
+            std::future::pending::<()>().await;
+        };
+        drop(job);
+        let again = upgraded_with(&home, one, &steps, &[]).expect("given back");
+        assert!(again.note().contains("set up backup"), "{}", again.note());
+        // Told, nothing is given back.
+        again.told();
+        drop(crate::Unsaid(None));
+        assert!(upgraded_with(&home, one, &steps, &[]).is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 

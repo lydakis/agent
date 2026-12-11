@@ -644,6 +644,33 @@ class SocketAndCliTests(ModelFixture):
         listed = {b['name']: b['effort'] for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)}
         self.assertEqual(listed['Bob'], 'xhigh')
 
+    def test_a_peer_on_its_creators_model_takes_its_speed(self):
+        # As its effort: Bob's shell sees his speed; Alice, on his model,
+        # takes it; Carol, given a model, and Dan, given his own, do not.
+        spawn = ' && '.join(f'"$AGENT_BIN" run --detach --no-spawn --new --bot {name} {flags} -- shell:true'
+                            for name, flags in (('Alice', ''), ('Carol', '--model openai/synthetic-model'),
+                                                ('Dan', '--speed standard')))
+        bob = self.agent('run', *self.common, '--speed', 'fast', '--new', '--bot', 'Bob',
+                         f'shell:printf "$AGENT_SPEED" > speed && {spawn}')
+        self.assertEqual(bob.returncode, 0, bob.stderr)
+        self.assertEqual((self.path / 'speed').read_text(), 'fast')
+        def speeds():
+            return {name: json.loads(self.agent('inspect', '--store', str(self.store), '--bot', name).stdout)
+                    ['settings']['speed'] for name in ('Bob', 'Alice', 'Carol', 'Dan')}
+        self.assertEqual(speeds(), {'Bob': 'fast', 'Alice': 'fast', 'Carol': 'standard', 'Dan': 'standard'})
+        for name in ('Alice', 'Carol', 'Dan'):
+            turn = json.loads(self.agent('turns', '--store', str(self.store), '--bot', name).stdout)[-1]['turn']
+            self.agent('wait', '--store', str(self.store), f'{name}/{turn}')
+        # On an existing bot a speed is that turn's alone, as --effort is:
+        # standard here, so its shell names none.
+        again = self.agent('run', '--store', str(self.store), '--bot', 'Bob', '--speed', 'standard',
+                           'shell:printf "${AGENT_SPEED:-none}" > speed')
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((self.path / 'speed').read_text(), 'none')
+        self.assertEqual(speeds()['Bob'], 'fast')
+        refused = self.agent('run', '--store', str(self.store), '--bot', 'Bob', '--speed', 'warp', 'hi', check=False)
+        self.assertEqual((refused.returncode, json.loads(refused.stderr)['error']), (2, 'usage'))
+
     def test_new_bots_get_the_cli_compaction_text_unless_declined(self):
         env = dict(clean_env(), AGENT_MODEL='openai/synthetic-model')
         for bot, extra in (('Default', ()), ('Declined', ('--no-compaction',)), ('Own', ('--compaction-instructions', 'Keep it short.'))):
@@ -697,6 +724,45 @@ class SocketAndCliTests(ModelFixture):
         listed = json.loads(self.agent('ls', '--store', str(self.store)).stdout)
         providers = {b['name']: b['provider'] for b in listed}
         self.assertEqual((providers['Bob'], providers['Inherited']), ('openai', 'peer'))
+
+    def test_attach_checks_the_account_even_with_one_instance(self):
+        def start(account, check=True):
+            provider = f'openai{account}=responses,{self.url}'
+            return self.agent('start', '--store', str(self.store), '--provider', provider, check=check)
+        ready = json.loads(start('@A').stdout)
+        self.assertEqual(list(ready['providers']['openai']['instances']), ['openai@A'])
+        self.assertEqual(json.loads(start('@A').stdout)['pid'], ready['pid'])
+        for account in ('@B', ''):
+            refused = start(account, check=False)
+            self.assertEqual(json.loads(refused.stderr)['error'], 'daemon_configuration_mismatch')
+        self.shutdown()
+        start('')
+        refused = start('@A', check=False)
+        self.assertEqual(json.loads(refused.stderr)['error'], 'daemon_configuration_mismatch')
+
+    def test_invalid_input_never_starts_a_daemon(self):
+        large = self.path / 'large.png'
+        with large.open('wb') as out:
+            out.write(b'\x89PNG\r\n\x1a\n')
+            out.truncate(3 << 20)
+        invalid = self.path / 'not-a-picture.gif'
+        invalid.write_bytes(b'wrong type')
+        for flags, code in [
+            (['--delivery', 'queue', '--attach-wait', '1s'], 'usage'),
+            (['--image', 'missing.png'], 'image_unreadable'),
+            (['--image', str(invalid)], 'invalid_image'),
+            (['--image', str(large)] * 2, 'image_limit'),
+            (['--image', 'missing.png'] * 21, 'image_limit'),
+        ]:
+            with self.subTest(flags=flags[:2], code=code):
+                refused = self.agent('run', *self.common, '--new', '--bot', 'Bob', *flags, 'look', check=False)
+                self.assertEqual(json.loads(refused.stderr)['error'], code, refused)
+                self.assertFalse(self.store.exists(), 'local validation started a daemon')
+        # A multibyte character crosses the byte limit while reading stdin.
+        refused = self.agent('run', *self.common, '--new', '--bot', 'Bob', '-', check=False,
+                             stdin='x' * ((1 << 20) - 1) + '猫')
+        self.assertEqual(json.loads(refused.stderr)['error'], 'prompt_limit')
+        self.assertFalse(self.store.exists(), 'an oversized prompt created a bot')
 
     def test_attach_refuses_a_running_daemon_with_a_different_configuration(self):
         self.agent('run', *self.common, '--new', '--bot', 'Bob', 'p0')
@@ -911,6 +977,9 @@ class SocketAndCliTests(ModelFixture):
         for name in ('shop.fix', 'shop.look', 'web.lead'):
             self.agent('run', *self.common, '--new', '--bot', name, 'hi')
         store = ['--store', str(self.store)]
+        with closing(Connection(self.socket)) as client:
+            refused = client.request('close', names=['shop.fix'], bot_id=987)
+            self.assertEqual(refused.get('error'), 'invalid_close_selector', refused)
         # A pattern with no turn for an hour: none yet, all ran just now.
         quiet = json.loads(self.agent('close', *store, '--bot', 'shop.*', '--no-turn-since', '1h').stdout)
         self.assertEqual(quiet, {'closed': [], 'refused': []})
@@ -1257,6 +1326,136 @@ class SocketAndCliTests(ModelFixture):
         self.assertNotEqual(kept.returncode, 0)
         self.assertIn('unsupported_tool_set', kept.stderr + kept.stdout)
 
+    def test_a_profile_takes_away_what_its_disallowed_tools_name(self):
+        roles = self.path / '.agents' / 'agents'
+        roles.mkdir(parents=True)
+        (roles / 'lean.md').write_text('---\ndisallowedTools: [shell, memory]\n---\nLean.\n')
+        self.agent('run', *self.common, '--new', '--bot', 'p.first', 'hello')
+        control = Connection(self.socket)
+        self.addCleanup(control.close)
+        declare = [{'name': 'ask', 'description': 'Ask.', 'parameters': {'type': 'object'}},
+                   {'name': 'memory', 'description': 'Notes.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny', 'inherit': 2}]
+        made = control.request('create', bot='p.lead', workspace=str(self.path), declare=declare,
+                               model='openai/synthetic-model', tools=['echo', 'shell'])
+        self.assertIn('result', made, made)
+        inspect = lambda bot: control.request('inspect', bot=bot)['result']
+        declared = lambda bot: {tool['name']: tool.get('inherit', True) for tool in inspect(bot).get('declared') or []}
+        plain = self.common[:6]
+        # Without --tools: none the profile names, the daemon's or its maker's.
+        self.agent('run', *plain, '--profile', 'lean', '--new', '--created-by', 'p.lead', '--bot', 'p.lean',
+                   '--detach', 'hi')
+        self.assertNotIn('shell', inspect('p.lean')['tools'])
+        self.assertEqual(declared('p.lean'), {'ask': True})
+        # With --tools: those named, less those it names.
+        self.agent('run', *plain, '--profile', 'lean', '--tools', 'echo,shell,memory', '--new',
+                   '--created-by', 'p.lead', '--bot', 'p.named', '--detach', 'hi')
+        self.assertEqual((inspect('p.named')['tools'], declared('p.named')), (['echo'], {}))
+        # Made by no agent: the daemon's tools alone, less those it names.
+        self.agent('run', *self.common, '--profile', 'lean', '--new', '--bot', 'p.alone', '--detach', 'hi')
+        self.assertEqual(inspect('p.alone')['tools'], ['echo'])
+
+    def test_a_bot_made_by_one_that_follows_sets_takes_what_its_flags_say(self):
+        """The findings the tool sets fix, on the CLI: --tools names exactly
+        the tools a bot gets and keeps (B, C); without it a bot copies its
+        maker and follows new tools (D); --without keeps every one of its
+        maker's but those, with the daemon's tools it names (E)."""
+        self.agent('run', *self.common, '--new', '--bot', 'p.first', 'hello')
+        control = Connection(self.socket)
+        self.addCleanup(control.close)
+        tool = lambda name, text: {'name': name, 'description': text, 'parameters': {'type': 'object'},
+                                   'answered_by': 'sonny'}
+        declare_set = lambda name, tools, inherit=True: self.assertIn(
+            'result', control.request('declare_set', set=name, tools=tools, inherit=inherit))
+        declare_set('s.base', [tool('memory', 'Notes.')])
+        declare_set('s.tasks', [tool('start_task', 'Start.')])
+        declare_set('s.lead', [tool('new_project', 'New.')], inherit=False)
+        # The lead also has a tool of its own it passes on.
+        made = control.request('create', bot='p.lead', workspace=str(self.path), model='openai/synthetic-model',
+                               tools=['echo', 'shell'], sets=['s.base', 's.tasks', 's.lead'],
+                               declare=[{'name': 'notes', 'description': 'Its own.',
+                                         'parameters': {'type': 'object'}}])
+        self.assertIn('result', made, made)
+        inspect = lambda bot: control.request('inspect', bot=bot)['result']
+        names = lambda bot: sorted(tool['name'] for tool in inspect(bot).get('declared') or [])
+        plain = self.common[:6]
+        # B: exactly those named, the private one of its maker's not among them.
+        self.agent('run', *plain, '--tools', 'echo,memory', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.b', '--detach', 'hi')
+        self.assertEqual((inspect('p.b')['tools'], names('p.b')), (['echo'], ['memory']))
+        # Kept when the sets are declared again, memory's text following them.
+        declare_set('s.base', [tool('memory', 'Notes, newer.'), tool('later', 'Later.')])
+        b = inspect('p.b')
+        self.assertEqual([t['description'] for t in b['declared']], ['Notes, newer.'])
+        # C: naming none of its maker's gives none; a name that is no tool fails.
+        self.agent('run', *plain, '--tools', 'echo,shell', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.c', '--detach', 'hi')
+        self.assertEqual((inspect('p.c')['tools'], names('p.c')), (['echo', 'shell'], []))
+        typo = self.agent('run', *plain, '--tools', 'echo,shlel', '--new', '--created-by', 'p.lead',
+                          '--bot', 'p.typo', '--detach', 'hi', check=False)
+        self.assertNotEqual(typo.returncode, 0)
+        self.assertEqual(control.request('inspect', bot='p.typo')['error'], 'bot_not_found')
+        # D: no --tools copies its maker, but the set it keeps, and follows
+        # what its sets gain.
+        self.agent('run', *plain, '--new', '--created-by', 'p.lead', '--bot', 'p.d', '--detach', 'hi')
+        self.assertEqual(inspect('p.d')['sets'], ['s.base', 's.tasks'])
+        self.assertEqual(names('p.d'), ['later', 'memory', 'notes', 'start_task'])
+        declare_set('s.tasks', [tool('start_task', 'Start.'), tool('remove_task', 'Remove.')])
+        self.assertIn('remove_task', names('p.d'))
+        # E: --without, with the daemon's tools --tools names: every one of
+        # its maker's but those, and the tools named; a gain reaches it.
+        self.agent('run', *plain, '--tools', 'echo,shell', '--without', '', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.e', '--detach', 'hi')
+        self.assertEqual((inspect('p.e')['tools'], names('p.e')),
+                         (['echo', 'shell'], ['later', 'memory', 'notes', 'remove_task', 'start_task']))
+        self.agent('run', *plain, '--tools', 'echo', '--without', 'memory,notes', '--new',
+                   '--created-by', 'p.lead', '--bot', 'p.e2', '--detach', 'hi')
+        self.assertEqual(names('p.e2'), ['later', 'remove_task', 'start_task'])
+        self.assertEqual(inspect('p.e2')['select'], {'remove': ['memory', 'notes']})
+        # With --without, --tools names the daemon's tools only.
+        named = self.agent('run', *plain, '--tools', 'echo,memory', '--without', '', '--new',
+                           '--created-by', 'p.lead', '--bot', 'p.e3', '--detach', 'hi', check=False)
+        self.assertNotEqual(named.returncode, 0)
+        # Only a new bot goes without.
+        again = self.agent('run', *self.again, '--without', 'memory', '--bot', 'p.e2', 'more', check=False)
+        self.assertEqual(again.returncode, 2)
+        # A gate it asks for reaches the sets its maker's gates name, even
+        # with --approve naming tools: no list names a tool a set gains later.
+        self.assertIn('result', control.request('configure', bot='p.lead', approve_sets=['s.tasks'],
+                                                approver='auto'))
+        self.agent('run', *plain, '--tools', 'echo', '--approval', 'manual', '--approve', 'echo', '--new',
+                   '--created-by', 'p.lead', '--bot', 'p.f', '--detach', 'hi')
+        gates = inspect('p.f')['gates']
+        own = [gate for gate in gates if gate['tag'] == 'manual']
+        self.assertEqual([(gate['tools'], gate.get('sets')) for gate in own], [(['echo'], ['s.tasks'])], gates)
+        # So does one whose tools are none it gates now, its maker's gated
+        # set empty for now: the tools that set gains wait for it too.
+        made = control.request('create', bot='p.lead2', workspace=str(self.path), model='openai/synthetic-model',
+                               tools=['echo'], sets=['s.later'], approve_sets=['s.later'], approver='auto')
+        self.assertIn('result', made, made)
+        self.agent('run', *plain, '--tools', 'echo', '--without', '', '--approval', 'manual', '--new',
+                   '--created-by', 'p.lead2', '--bot', 'p.g', '--detach', 'hi')
+        gates = inspect('p.g')['gates']
+        own = [gate for gate in gates if gate['tag'] == 'manual']
+        self.assertEqual([(gate['tools'], gate.get('sets')) for gate in own], [([], ['s.later'])], gates)
+
+    def test_tools_names_its_maker_s_own_tool_where_a_set_it_keeps_has_one_so_named(self):
+        """--tools names what its maker passes on as the daemon says: an
+        own tool that takes the place of a set's it keeps passes on."""
+        self.agent('run', *self.common, '--new', '--bot', 'p.first', 'hello')
+        control = Connection(self.socket)
+        self.addCleanup(control.close)
+        tool = {'name': 'new_project', 'description': 'New.', 'parameters': {'type': 'object'}}
+        self.assertIn('result', control.request('declare_set', set='s.lead', tools=[tool], inherit=False))
+        made = control.request('create', bot='p.lead', workspace=str(self.path), model='openai/synthetic-model',
+                               tools=['echo'], sets=['s.lead'], declare=[{**tool, 'description': 'Its own.'}])
+        self.assertIn('result', made, made)
+        self.assertEqual(control.request('inspect', bot='p.lead')['result']['passes'], ['new_project'])
+        self.agent('run', *self.common[:6], '--tools', 'echo,new_project', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.own', '--detach', 'hi')
+        own = control.request('inspect', bot='p.own')['result']
+        self.assertEqual((own['tools'], [t['description'] for t in own['declared']]), (['echo'], ['Its own.']))
+
     def test_a_client_makes_a_bot_for_another_while_the_prompt_stays_its_own(self):
         # As Sonny's /new starts a task for the lead in its window: the task
         # is the lead's, by its id, and what it was told has no bot author.
@@ -1573,6 +1772,34 @@ class SocketAndCliTests(ModelFixture):
         self.assertEqual(json.loads(self.agent('audit', *store, 'trim', '--older-than', '0s').stdout)['trimmed'], 2)
         self.assertEqual(audit(), [])
 
+    def test_a_store_shrinks_by_hand_from_an_agent_s_shell_too(self):
+        self.agent('run', *self.common, '--new', '--bot', 'Bob', 'shell:seq 1 2000')
+        store = ['--store', str(self.store)]
+        # A week passes for Bob, so packing finds him due.
+        import sqlite3
+        conn = sqlite3.connect(self.store)
+        conn.execute('UPDATE bots SET last_finished_ms=last_finished_ms-8*86400000')
+        conn.commit()
+        conn.close()
+        plan = json.loads(self.agent('store', *store, 'shrink', '--dry-run').stdout)
+        self.assertEqual(plan['due_bots'], 1)
+        self.assertTrue(plan['room'])
+        self.assertEqual(sum(need['bytes'] for need in plan['needs']), 2 * plan['used_bytes'])
+        # An agent may run it from its own shell; it says first what it will do.
+        shrunk = self.agent('sandbox', *store, '--bot', 'Bob', '--', '/bin/sh', '-c',
+                            '"$AGENT_BIN" store shrink')
+        self.assertIn('agent: shrinking a ', shrunk.stderr)
+        result = json.loads(shrunk.stdout)
+        self.assertEqual(result['packed_bots'], 1)
+        self.assertGreater(result['packed_items'], 0)
+        # A new store's pages may all still be in its WAL, which the shrink empties.
+        self.assertLessEqual(result['bytes_after'] + result['wal_bytes_after'],
+                             result['bytes_before'] + result['wal_bytes_before'])
+        self.assertEqual(json.loads(self.agent('store', *store, 'shrink', '--dry-run').stdout)['due_bots'], 0)
+        for args in (('store',), ('store', 'pack'), ('store', 'shrink', 'now')):
+            usage = self.agent(*args, *store, check=False)
+            self.assertEqual((usage.returncode, json.loads(usage.stderr)['error']), (2, 'usage'), args)
+
     def test_large_shell_output_is_previewed_and_retained_as_an_artifact(self):
         run = self.agent('run', *self.common, '--new', '--bot', 'Bob',
                          'shell:head -c 1048576 /dev/zero | tr "\\0" y')
@@ -1697,11 +1924,13 @@ class CliTests(ModelFixture):
                                             request = json.loads(line)
                                             ops.append(request['op'])
                                             if request['op'] == 'inspect':
-                                                send(dict(id=request['id'], result=dict(name='Bob', gates=[])))
+                                                self.assertEqual(request.get('bot_id'), 42 if pretty else None)
+                                                send(dict(id=request['id'], result=dict(name='Bob', bot_id=42, gates=[])))
                                             elif request['op'] == 'follow':
                                                 self.assertIn('since_ms', request)
                                                 send(dict(id=request['id'], result=dict(following='Bob', after=3)), live)
                                             elif request['op'] == 'submit':
+                                                self.assertEqual(request.get('bot_id'), 42)
                                                 # The turn ran and ended before its submit's reply.
                                                 send(*earlier, *fast,
                                                      dict(id=request['id'], result=dict(message=8, turn=8, cursor=5, status='accepted')))
@@ -1712,7 +1941,7 @@ class CliTests(ModelFixture):
                     worker = threading.Thread(target=serve)
                     worker.start()
                     try:
-                        result = subprocess.run([str(self.binary), 'run', *(['--pretty'] if pretty else []),
+                        result = subprocess.run([str(self.binary), 'run', *(['--pretty', '--bot-id', '42'] if pretty else []),
                                                  '--bot', 'Bob', '--store', str(Path(directory)/'state.db'),
                                                  '--socket', str(path), '--no-spawn', 'hi'],
                                                 env=clean_env(), capture_output=True, text=True, timeout=5)
@@ -2168,7 +2397,7 @@ class CliTests(ModelFixture):
         # their folder, or Sonny's above it, neither reads nor replaces one.
         home = self.path/'home'
         programs = home/'.agent'/'sonny'/'programs'
-        program = programs/'agent-browser'/'agent-browser-linux-x64'
+        program = programs/'agent-browser'/'bin'/'agent-browser-linux-x64'
         program.parent.mkdir(parents=True)
         program.write_text('#!/bin/sh\necho pinned\n')
         env = {**clean_env(), 'HOME': str(home)}
@@ -2256,13 +2485,12 @@ class CliTests(ModelFixture):
         (home/'.agent'/'config.toml').write_text('[shell_environment_policy]\nexclude = ["SECRET_*"]\n')
         env['SECRET_TOKEN'] = 'hidden-value'
         self.assertEqual(ran(call(*writing, 'shell', {'command': 'echo "[$SECRET_TOKEN]"'}))['stdout'], '[]\n')
-        # Nor a provider's key, whatever the policy says, and its value is
-        # cut from what the call prints.
+        # Nor a provider's key, whatever the policy says. What the call
+        # prints comes back as printed, as Codex shows it.
         (home/'.agent'/'config.toml').write_text('')
         env['OPENAI_API_KEY'] = 'sk-lent-machine-key-0123456789'
         shown = ran(call(*writing, 'shell', {'command': 'echo "[$OPENAI_API_KEY]"; echo sk-lent-machine-key-0123456789'}))
-        self.assertNotIn('sk-lent-machine-key-0123456789', shown['stdout'])
-        self.assertTrue(shown['stdout'].startswith('[]\n'), shown)
+        self.assertEqual(shown['stdout'], '[]\nsk-lent-machine-key-0123456789\n')
         # Arguments past what one argument of a command holds come on stdin.
         content = 'x' * (300 << 10)
         big = subprocess.run([str(self.binary), 'tool', *writing, 'write', '-'], env=env, cwd=work, timeout=30,
@@ -2753,6 +2981,98 @@ class ModelListTests(ModelFixture):
         self.assertEqual(refused['provider_reload']['facts'],
                          {'providers': ['second'], 'fallbacks': {'openai/*': 'second/synthetic-model'}})
         self.assertEqual(sorted(refused['providers']), ['openai', 'second'])
+        # The same edit with the fallbacks moved off second applies whole.
+        moved = '[fallbacks]\n"openai/*" = "openai/synthetic-backup"\n'
+        config.write_text(f'provider = "openai=responses,{self.url}"\n{moved}')
+        while (stats()['provider_reload'] or {}).get('status') != 'applied':
+            self.assertLess(time.monotonic(), deadline + 20)
+            time.sleep(0.05)
+        applied = stats()
+        self.assertEqual(applied['provider_reload']['removed'], ['second'])
+        self.assertEqual(applied['provider_reload']['fallbacks'], {'openai/*': 'openai/synthetic-backup'})
+        self.assertEqual(sorted(applied['providers']), ['openai'])
+
+    def test_an_account_dropped_from_the_config_is_reported_and_the_rest_kept(self):
+        # Two accounts of one provider, keyed from the keys file.
+        keys = self.home / '.agent' / 'keys' / 'env'
+        keys.parent.mkdir(parents=True)
+        keys.write_text('KEY_A=a\nKEY_B=b\n')
+        keys.chmod(0o600)
+        config = self.home / '.agent' / 'config.toml'
+        both = f'openai@KEY_A=responses,{self.url} openai@KEY_B=responses,{self.url}'
+        config.write_text(f'provider = "{both}"\n')
+
+        def stats():
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(self.state) + '.sock')
+                lines = s.makefile('rw')
+                lines.readline()
+                lines.write(json.dumps({'id': 1, 'op': 'stats'}) + '\n')
+                lines.flush()
+                return next(m for m in map(json.loads, lines) if m.get('id') == 1)['result']
+
+        self.agent('run', *self.store, '--model', 'openai/synthetic-model', '--new', '--bot', 'Bob', 'hello')
+        self.assertEqual(sorted(stats()['providers']['openai']['instances']), ['openai@KEY_A', 'openai@KEY_B'])
+        # One account goes: reported as removed, so held turns are tried
+        # again, and the provider stays for its agents on the other.
+        config.write_text(f'provider = "openai@KEY_A=responses,{self.url}"\n')
+        deadline = time.monotonic() + 20
+        while (stats()['provider_reload'] or {}).get('status') != 'applied':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        reload = stats()['provider_reload']
+        self.assertEqual((reload['added'], reload['removed'], reload['changed']), ([], ['openai@KEY_B'], []))
+        self.assertNotIn('instances', stats()['providers']['openai'])
+        self.agent('run', *self.store, '--bot', 'Bob', 'hello again')
+
+    def test_an_edit_to_the_config_s_fallbacks_applies_without_a_restart(self):
+        self.model.models = ('synthetic-model', 'synthetic-backup')
+        config = self.home / '.agent' / 'config.toml'
+        config.parent.mkdir(exist_ok=True)
+        provider = f'provider = "openai=responses,{self.url}"\n'
+        config.write_text(provider)
+
+        def stats():
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(self.state) + '.sock')
+                lines = s.makefile('rw')
+                lines.readline()
+                lines.write(json.dumps({'id': 1, 'op': 'stats'}) + '\n')
+                lines.flush()
+                return next(m for m in map(json.loads, lines) if m.get('id') == 1)['result']
+
+        # The content filter stops Bob's model, and no fallback is set: the
+        # turn ends on a refusal with the filter's category.
+        run = ('run', *self.store, '--model', 'openai/synthetic-model', '--new', '--bot', 'Bob', 'filtered: hello')
+        declined = self.agent(*run, check=False)
+        self.assertNotEqual(declined.returncode, 0)
+        self.assertIn('provider_refusal', declined.stdout + declined.stderr)
+        self.assertIn('content_filter', declined.stdout + declined.stderr)
+        self.assertIsNone(stats()['provider_reload'])
+
+        # Only [fallbacks] change: applied live, no provider bound again,
+        # and the next turn's declined request goes to the fallback.
+        config.write_text(provider + '[fallbacks]\n"openai/synthetic-model" = "openai/synthetic-backup"\n')
+        deadline = time.monotonic() + 20
+        while (stats()['provider_reload'] or {}).get('status') != 'applied':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        reload = stats()['provider_reload']
+        self.assertEqual((reload['added'], reload['removed'], reload['changed']), ([], [], []))
+        self.assertEqual(reload['fallbacks'], {'openai/synthetic-model': 'openai/synthetic-backup'})
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(self.state) + '.sock')
+            ready = json.loads(s.makefile('r').readline())
+        self.assertEqual(ready['fallbacks'], {'openai/synthetic-model': 'openai/synthetic-backup'})
+        answered = self.agent('run', *self.store, '--model', 'openai/synthetic-model', '--new', '--bot', 'Ann',
+                              'filtered: hello')
+        events = [json.loads(line) for line in answered.stdout.splitlines()]
+        retry = next(e['data'] for e in events if e['event'] == 'retry')
+        self.assertEqual((retry['error'], retry['detail'], retry['fallback']),
+                         ('provider_refusal', 'category content_filter', 'openai/synthetic-backup'))
+        self.assertIn({'event': 'model_fallback', 'from': 'synthetic-model', 'to': 'synthetic-backup'},
+                      [{k: e.get(k) for k in ('event', 'from', 'to')} for e in events])
+        self.assertEqual(events[-1]['data']['status'], 'completed')
 
     def test_providers_given_on_the_command_line_are_not_reloaded(self):
         config = self.home / '.agent' / 'config.toml'
