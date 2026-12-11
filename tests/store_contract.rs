@@ -26743,6 +26743,99 @@ fn messages_pick_bots_by_pattern_time_and_sender() {
     assert_eq!(refused("*", Some(vec![])), "invalid_message_filter");
 }
 
+/// Those still in line by pattern are the pattern's queued and ready
+/// messages, paged as the whole list is.
+#[test]
+fn waiting_messages_by_pattern_are_the_listed_ones_in_line() {
+    let mut db = db();
+    for name in ["shop.a", "shop.b", "web.c"] {
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+    }
+    let queue = TurnOptions {
+        delivery: Delivery::Queue,
+        ..TurnOptions::default()
+    };
+    let mut sent = 0;
+    let mut send = |db: &mut Database, bot: &str| {
+        sent += 1;
+        (db.begin(
+            bot,
+            &format!("r{sent}"),
+            "hi",
+            false,
+            &queue,
+            allow_provider,
+        ))
+        .unwrap()
+        .turn
+    };
+    // Each shop bot: one turn done, one running, two behind it; web.c's
+    // one is ready and outside the pattern.
+    let mut running = 0;
+    for bot in ["shop.a", "shop.b"] {
+        let done = send(&mut db, bot);
+        db.start(done, allow_provider).unwrap();
+        db.append(done, vec![assistant("done")], &[], None).unwrap();
+        db.finish(done, None).unwrap();
+        running = send(&mut db, bot);
+        db.start(running, allow_provider).unwrap();
+        send(&mut db, bot);
+        send(&mut db, bot);
+    }
+    send(&mut db, "web.c");
+    // Ready ones beside the queued ones: shop.b's running turn ends.
+    db.append(running, vec![assistant("done")], &[], None)
+        .unwrap();
+    db.finish(running, None).unwrap();
+    let page = |after: i64, before: Option<i64>, limit: usize, newest: bool, waiting: bool| {
+        let page = messages_page(&db, "shop.*", after, before, limit, newest, waiting).unwrap();
+        (page["messages"].as_array().unwrap().iter())
+            .map(|m| {
+                (
+                    m["message"].as_i64().unwrap(),
+                    m["status"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let every = page(0, None, 256, false, false);
+    let in_line: Vec<_> = (every.iter())
+        .filter(|(_, status)| status == "queued" || status == "ready")
+        .cloned()
+        .collect();
+    // Turns taken in, running and done, beside both kinds in line.
+    assert!(
+        ["queued", "ready", "running", "completed"]
+            .iter()
+            .all(|status| every.iter().any(|(_, s)| s == status)),
+        "{every:?}"
+    );
+    assert_eq!(page(0, None, 256, false, true), in_line);
+    // Every page, both ways, against the same rows read from the whole list.
+    let ids: Vec<i64> = every.iter().map(|(id, _)| *id).collect();
+    for &after in [0].iter().chain(&ids) {
+        for before in [None].into_iter().chain(ids.iter().map(|&id| Some(id))) {
+            for limit in [1, 2, 256] {
+                for newest in [false, true] {
+                    let mut kept: Vec<_> = (in_line.iter())
+                        .filter(|(id, _)| *id > after && before.is_none_or(|b| *id < b))
+                        .cloned()
+                        .collect();
+                    if newest {
+                        kept.reverse();
+                    }
+                    kept.truncate(limit);
+                    assert_eq!(
+                        page(after, before, limit, newest, true),
+                        kept,
+                        "after {after} before {before:?} limit {limit} newest {newest}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_message_kept_without_a_time_counts_as_sent_with_the_next_dated_one() {
     let path = std::env::temp_dir().join(format!("agent-undated-{}.sqlite", std::process::id()));
