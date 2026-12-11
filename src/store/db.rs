@@ -4808,11 +4808,11 @@ fn encode_stored_entry(
     written_ms: Option<i64>,
 ) -> Result<PublishedEvent> {
     let mut buf = Vec::with_capacity(bot.len() + kind.len() + data.len() + 128);
-    buf.extend_from_slice(br#"{"bot":"#);
+    buf.extend_from_slice(b"{\"bot\":");
     let bot_field = push_json_str(&mut buf, bot);
-    buf.extend_from_slice(br#","cursor":"#);
+    buf.extend_from_slice(b",\"cursor\":");
     push_i64(&mut buf, cursor);
-    buf.extend_from_slice(br#","data":"#);
+    buf.extend_from_slice(b",\"data\":");
     if HOLDING.contains(&kind) {
         let expanded = spelled(conn, kind, serde_json::from_str(data)?)?;
         serde_json::to_writer(&mut buf, &expanded)?;
@@ -4822,19 +4822,19 @@ fn encode_stored_entry(
     } else {
         buf.extend_from_slice(data.as_bytes());
     }
-    buf.extend_from_slice(br#","event":"#);
+    buf.extend_from_slice(b",\"event\":");
     let kind_field = push_json_str(&mut buf, kind);
     if let Some(message) = message {
-        buf.extend_from_slice(br#","message":"#);
+        buf.extend_from_slice(b",\"message\":");
         push_i64(&mut buf, message);
     }
-    buf.extend_from_slice(br#","turn":"#);
+    buf.extend_from_slice(b",\"turn\":");
     match turn {
         Some(turn) => push_i64(&mut buf, turn),
         None => buf.extend_from_slice(b"null"),
     }
     if let Some(written_ms) = written_ms {
-        buf.extend_from_slice(br#","written_ms":"#);
+        buf.extend_from_slice(b",\"written_ms\":");
         push_i64(&mut buf, written_ms);
     }
     buf.extend_from_slice(b"}\n");
