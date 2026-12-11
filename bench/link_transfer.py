@@ -3,8 +3,9 @@
 python -m bench.link_transfer BEFORE AFTER AFTER BEFORE
 
 Each fresh release binary relays a synthetic browser upload and save through
-its real local socket and SSH stdio framing. A separate process asks for a
-fresh socket challenge every millisecond. The peer and files are synthetic.
+its real local socket and SSH stdio framing (`PROTOCOL = 2`). A separate
+process asks for a fresh socket challenge every millisecond. The peer and
+files are synthetic.
 """
 import argparse
 import json
@@ -21,6 +22,7 @@ import time
 
 import psutil
 
+from bench.link_wire import PROTOCOL, encode_binary, encode_json, read_frame
 from bench.targets import clean_env
 
 
@@ -33,7 +35,8 @@ def probes(path, stop, pipe):
                 start = time.perf_counter()
                 conn.connect(path)
                 with conn.makefile('rb') as reader:
-                    assert 'challenge' in json.loads(reader.readline())
+                    frame = read_frame(reader)
+                    assert frame is not None and 'challenge' in frame[0]
                 samples.append(1000 * (time.perf_counter() - start))
             if len(samples) == 1:
                 pipe.send('ready')
@@ -50,32 +53,43 @@ def run(binary, size, calls):
             # wait4 includes the child's pre-exec footprint. Start the relay
             # before allocating the synthetic peer's file-shaped messages.
             data = b'Y' * size
-            call = b'{"call":{"payload":{"uploads":[{"data":"' + data + b'"}]},"tool":"browser"}}'
-            done = b'{"output":{"files":[{"data":"' + data + b'"}]}}'
+            call_meta = {
+                'call': {
+                    'payload': {'uploads': [{'path': 'f', 'name': 'f', 'offset': 0, 'len': size}]},
+                    'tool': 'browser',
+                }
+            }
+            call_frame = encode_binary(call_meta, data)
+            done_output = [{'type': 'file', 'path': 'f', 'offset': 0, 'len': size}]
+
             def transfer(n):
-                which = str(n).encode()
                 with socket.socket(socket.AF_UNIX) as conn:
                     conn.settimeout(30)
                     conn.connect(path)
                     with conn.makefile('rb') as reader:
-                        proof = json.loads(reader.readline())['challenge']
+                        proof = read_frame(reader)[0]['challenge']
                         (link / '.proof' / proof).touch(exist_ok=False)
-                        conn.sendall(json.dumps({'proof': proof}).encode() + b'\n')
-                        conn.sendall(call + b'\n')
-                        assert json.loads(reader.readline()) == {'queued': True}
-                        assert json.loads(reader.readline()) == {'sent': True}
-                        assert server.stdout.readline() == call[:-1] + b',"id":' + which + b'}\n'
-                        server.stdin.write(b'{"id":' + which + b',"done":' + done + b'}\n')
+                        conn.sendall(encode_json({'proof': proof}))
+                        conn.sendall(call_frame)
+                        assert read_frame(reader) == ({'queued': True}, b'')
+                        assert read_frame(reader) == ({'sent': True}, b'')
+                        got_meta, got_bin = read_frame(server.stdout)
+                        assert got_meta['id'] == n and got_meta['call'] == call_meta['call']
+                        assert got_bin == data
+                        reply = encode_binary({'id': n, 'done': {'output': done_output}}, data)
+                        server.stdin.write(reply)
                         server.stdin.flush()
-                        assert reader.readline() == b'{"done":' + done + b'}\n'
+                        back_meta, back_bin = read_frame(reader)
+                        assert back_meta == {'done': {'output': done_output}}
+                        assert back_bin == data
 
             ctx = multiprocessing.get_context('spawn')
             stop = ctx.Event()
             results, child = ctx.Pipe(duplex=False)
             probe = ctx.Process(target=probes, args=(path, stop, child))
             try:
-                assert 'hello' in json.loads(server.stdout.readline())
-                server.stdin.write(b'{"hello":{"protocol":1,"lends":{"calls":16}}}\n')
+                assert 'hello' in read_frame(server.stdout)[0]
+                server.stdin.write(encode_json({'hello': {'protocol': PROTOCOL, 'lends': {'calls': 16}}}))
                 server.stdin.flush()
                 while not (link / 'm.json').exists():
                     time.sleep(.001)
