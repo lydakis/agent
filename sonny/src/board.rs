@@ -257,8 +257,7 @@ pub fn mentioned(arguments: &Value, caller: &str) -> Vec<String> {
 /// What the post at `n` of a thread on a board did there, as the board's
 /// follow hears it: one of [`EVENTS`], or `waiting` (work posted that
 /// waits on its needs), `set` (fields changed) or `reply` (talk).
-pub fn event_of(posts: &[Value], n: usize, thread: &str) -> &'static str {
-    let post = &posts[n];
+pub fn event_of(post: &Value, n: usize, thread: &str) -> &'static str {
     let opens = (post["opened"].as_array().into_iter().flatten()).any(|t| t == thread);
     match post["do"].as_str() {
         None if n == 0 => "posted",
@@ -2270,7 +2269,7 @@ mod tests {
         assert_eq!(work["state"], "canceled");
         assert_eq!(work["result"], "The API refuses it.");
         assert_eq!(work["holder"], "shop.w1");
-        assert_eq!(event_of(&posts, 2, "fix"), "canceled");
+        assert_eq!(event_of(&posts[2], 2, "fix"), "canceled");
         assert!(!EVENTS.contains(&"failed"));
     }
 
@@ -2625,8 +2624,8 @@ mod tests {
         // A board with paused work left is not emptied.
         let posts = commons::posts(&commons::dir(&home).join("store.jsonl")).unwrap();
         assert!(posts.last().unwrap()["emptied"].is_null());
-        assert_eq!(event_of(&posts, 0, "store"), "opened");
-        assert_eq!(event_of(&posts, 1, "store"), "paused");
+        assert_eq!(event_of(&posts[0], 0, "store"), "opened");
+        assert_eq!(event_of(&posts[1], 1, "store"), "paused");
         let opened = lead(act("api", "open")).unwrap();
         assert_eq!(opened["work"]["state"], "open", "{opened}");
         // Taken work is its holder's to drop, never paused.

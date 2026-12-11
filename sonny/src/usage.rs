@@ -206,7 +206,12 @@ pub struct View {
     /// The daemon's own state from its last two `stats` reads, which a
     /// read beside the window fills in ([`stats`]).
     daemon: Arc<std::sync::Mutex<Readings>>,
+    /// Daemon connections kept across refreshes while the view stays open.
+    pool: Pool,
 }
+
+/// Connections kept across `/usage` refreshes while the view stays open.
+type Pool = Arc<tokio::sync::Mutex<Vec<(Arc<agent_client::Client>, agent_client::Events)>>>;
 
 struct Read {
     since: i64,
@@ -233,6 +238,7 @@ impl View {
             prices: Vec::new(),
             scroll: 0,
             daemon: Arc::default(),
+            pool: Arc::default(),
         }
     }
 
@@ -261,6 +267,7 @@ impl View {
             name: (!self.all).then(|| self.scope.glob.clone()),
             since: window.0,
             now,
+            pool: self.pool.clone(),
         };
         (ask, window)
     }
@@ -1014,12 +1021,23 @@ impl Reading {
 /// The daemon's last two `stats` reads, the earlier none until a second
 /// lands or once the daemon started again between them; the last read's
 /// error; and whether a read is under way.
+#[derive(Clone)]
+struct CachedClient(Arc<std::sync::Mutex<(Arc<agent_client::Client>, agent_client::Events)>>);
+
+impl std::fmt::Debug for CachedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedClient")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Readings {
     last: Option<Reading>,
     before: Option<Reading>,
     error: Option<String>,
     asked: bool,
+    /// Daemon connection kept across `stats` refreshes while `/usage` is open.
+    client: Option<CachedClient>,
 }
 
 impl Readings {
@@ -1146,17 +1164,52 @@ impl Readings {
 
 /// The daemon's state, read with `stats` on a connection of its own to
 /// `socket`, so its reply never waits behind the window's reads, into
-/// `kept`; `woken` once it is there.
+/// `kept`; `woken` once it is there. The connection is reused across
+/// refreshes while the view stays open.
 pub async fn stats(
     socket: PathBuf,
     kept: Arc<std::sync::Mutex<Readings>>,
     woken: Arc<tokio::sync::Notify>,
 ) {
-    let read = match agent_client::Client::connect(&socket).await {
-        Ok((client, _events)) => {
-            (client.request("stats", json!({})).await).map_err(|error| error.to_string())
+    let cached = kept.lock().ok().and_then(|kept| {
+        let holder = kept.client.as_ref()?;
+        let mut guard = holder.0.lock().ok()?;
+        if guard.0.is_closed() {
+            return None;
         }
-        Err(error) => Err(error.to_string()),
+        while guard.1.try_recv().is_ok() {}
+        Some(guard.0.clone())
+    });
+    let client = match cached {
+        Some(client) => Ok(client),
+        None => agent_client::Client::connect(&socket)
+            .await
+            .map(|(client, events)| {
+                if let Ok(mut kept) = kept.lock() {
+                    kept.client = Some(CachedClient(Arc::new(std::sync::Mutex::new((
+                        client.clone(),
+                        events,
+                    )))));
+                }
+                client
+            })
+            .map_err(|error| error.to_string()),
+    };
+    let read = match client {
+        Ok(client) => {
+            let read = client
+                .request("stats", json!({}))
+                .await
+                .map_err(|error| error.to_string());
+            if read.is_err()
+                && client.is_closed()
+                && let Ok(mut kept) = kept.lock()
+            {
+                kept.client = None;
+            }
+            read
+        }
+        Err(error) => Err(error),
     };
     if let Ok(mut kept) = kept.lock() {
         kept.came(read);
@@ -1674,6 +1727,36 @@ pub struct Ask {
     name: Option<String>,
     since: i64,
     now: i64,
+    pool: Pool,
+}
+
+/// Acquire `AT_ONCE` live daemon connections from `pool`, draining any
+/// unsolicited events and reconnecting only closed or missing slots.
+async fn pool_clients(
+    socket: &std::path::Path,
+    pool: &Pool,
+) -> Option<Vec<Arc<agent_client::Client>>> {
+    let mut guard = pool.lock().await;
+    guard.retain_mut(|(client, events)| {
+        if client.is_closed() {
+            return false;
+        }
+        while events.try_recv().is_ok() {}
+        true
+    });
+    let need = AT_ONCE.saturating_sub(guard.len());
+    if need > 0 {
+        let mut connects = tokio::task::JoinSet::new();
+        for _ in 0..need {
+            let socket = socket.to_owned();
+            connects.spawn(async move { agent_client::Client::connect(&socket).await });
+        }
+        while let Some(connected) = connects.join_next().await {
+            let (client, events) = connected.ok()?.ok()?;
+            guard.push((client, events));
+        }
+    }
+    Some(guard.iter().map(|(client, _)| client.clone()).collect())
 }
 
 /// The usage `ask` names, read with `window`, with how its tasks went
@@ -1721,17 +1804,7 @@ async fn tasks(
 ) -> Option<Tasks> {
     let (since, now) = (ask.since, ask.now);
     let before = (since - (now - since).max(1)).max(0);
-    let mut connects = tokio::task::JoinSet::new();
-    for _ in 0..=AT_ONCE {
-        let socket = socket.to_owned();
-        connects.spawn(async move { agent_client::Client::connect(&socket).await });
-    }
-    let (mut clients, mut _events) = (Vec::new(), Vec::new());
-    while let Some(connected) = connects.join_next().await {
-        let (client, events) = connected.ok()?.ok()?;
-        clients.push(client);
-        _events.push(events);
-    }
+    let clients = pool_clients(socket, &ask.pool).await?;
     let scope = ask.name.clone().unwrap_or_else(|| "*".to_owned());
     let spent = async {
         // Each period's usage in one read when its bots fit one; else by
@@ -1955,6 +2028,10 @@ fn split(done: &[Did], since: i64) -> Split {
     split
 }
 
+/// Most uncached task first-message reads [`without_briefs`] keeps in flight
+/// at once, so a large store never fans out thousands of concurrent RPCs.
+const MAX_BRIEF_READS: usize = 16;
+
 /// The person's messages in `wrote` but each task's first: Sonny starts a
 /// task with the person's words as its brief, which is no stepping in. A
 /// task's first message is the first a read of its messages lists, before
@@ -1979,26 +2056,39 @@ async fn without_briefs(
         earliest.1 = earliest.1.min(message);
     }
     let mut briefs = std::collections::HashSet::new();
-    let mut reads = tokio::task::JoinSet::new();
+    let mut pending = Vec::new();
     for (bot_id, (bot, message)) in first {
         if let Some(first) = firsts.get(&bot_id) {
             briefs.insert(*first);
             continue;
         }
-        let client = clients[reads.len() % clients.len()].clone();
-        let query = json!({"bot": bot, "before": message, "limit": 1});
-        reads.spawn(async move {
-            // A task gone since is no brief to leave out.
-            let page = client.request("messages", query).await.ok()?;
-            let first = match page["messages"].as_array()?.first() {
-                None => message,
-                Some(earlier) => earlier["message"].as_i64()?,
-            };
-            Some((bot_id, first))
-        });
+        pending.push((bot_id, bot.to_owned(), message));
     }
+    let mut pending = pending.into_iter();
+    let mut reads = tokio::task::JoinSet::new();
     let mut found = HashMap::new();
-    while let Some(read) = reads.join_next().await {
+    let mut next = 0usize;
+    loop {
+        while reads.len() < MAX_BRIEF_READS {
+            let Some((bot_id, bot, message)) = pending.next() else {
+                break;
+            };
+            let client = clients[next % clients.len()].clone();
+            next += 1;
+            let query = json!({"bot": bot, "before": message, "limit": 1});
+            reads.spawn(async move {
+                // A task gone since is no brief to leave out.
+                let page = client.request("messages", query).await.ok()?;
+                let first = match page["messages"].as_array()?.first() {
+                    None => message,
+                    Some(earlier) => earlier["message"].as_i64()?,
+                };
+                Some((bot_id, first))
+            });
+        }
+        let Some(read) = reads.join_next().await else {
+            break;
+        };
         if let Some((bot_id, first)) = read.ok()? {
             briefs.insert(first);
             found.insert(bot_id, first);
@@ -3238,6 +3328,157 @@ mod tests {
         assert_eq!(left(&again), [12, 20]);
         assert!(found.is_empty());
         assert!(asked.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn without_briefs_bounds_concurrent_reads_for_many_tasks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(crate::unique("usage-bound"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (in_flight_s, peak_s) = (in_flight.clone(), peak.clone());
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (in_flight, peak) = (in_flight_s.clone(), peak_s.clone());
+                tokio::spawn(async move {
+                    let (read, write) = stream.into_split();
+                    let write = Arc::new(tokio::sync::Mutex::new(write));
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL, "providers": {}});
+                    let _ = write
+                        .lock()
+                        .await
+                        .write_all(format!("{ready}\n").as_bytes())
+                        .await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            break;
+                        };
+                        let (write, in_flight, peak) =
+                            (write.clone(), in_flight.clone(), peak.clone());
+                        tokio::spawn(async move {
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(cur, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            let reply = json!({"id": req["id"], "result": {"messages": []}});
+                            let _ = write
+                                .lock()
+                                .await
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await;
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+
+        let pool = Pool::default();
+        let clients = pool_clients(&socket, &pool).await.unwrap();
+        assert_eq!(clients.len(), AT_ONCE);
+        let wrote: Vec<Did> = (1..=64)
+            .map(|id| Did {
+                bot: format!("shop.t{id}"),
+                bot_id: id,
+                message: Some(id * 10),
+                at: id * 10,
+            })
+            .collect();
+        let (left, found) = without_briefs(&clients, wrote, &HashMap::new())
+            .await
+            .unwrap();
+        assert!(left.is_empty());
+        assert_eq!(found.len(), 64);
+        assert!(
+            peak.load(Ordering::SeqCst) <= MAX_BRIEF_READS,
+            "peak concurrency {} exceeded bound {}",
+            peak.load(Ordering::SeqCst),
+            MAX_BRIEF_READS
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pool_clients_and_stats_reuse_open_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(crate::unique("usage-pool"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let seen = accepted.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL, "providers": {}});
+                    if write
+                        .write_all(format!("{ready}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            break;
+                        };
+                        let reply =
+                            json!({"id": req["id"], "result": {"process": {"uptime_ms": 1000}}});
+                        if write
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = Pool::default();
+        let first = pool_clients(&socket, &pool).await.unwrap();
+        assert_eq!(first.len(), AT_ONCE);
+        assert_eq!(accepted.load(Ordering::SeqCst), AT_ONCE);
+        // Second acquisition reuses every open connection without reconnecting.
+        let second = pool_clients(&socket, &pool).await.unwrap();
+        assert_eq!(second.len(), AT_ONCE);
+        assert_eq!(accepted.load(Ordering::SeqCst), AT_ONCE);
+        // Closing one connection reconnects only that slot once EOF lands.
+        first[0].close().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !first[0].is_closed() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("closed connection should observe EOF");
+        let third = pool_clients(&socket, &pool).await.unwrap();
+        assert_eq!(third.len(), AT_ONCE);
+        assert_eq!(accepted.load(Ordering::SeqCst), AT_ONCE + 1);
+
+        // `stats()` also reuses its cached connection across refreshes.
+        let kept = Arc::new(std::sync::Mutex::new(Readings::default()));
+        let woken = Arc::new(tokio::sync::Notify::new());
+        stats(socket.clone(), kept.clone(), woken.clone()).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), AT_ONCE + 2);
+        stats(socket.clone(), kept.clone(), woken.clone()).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), AT_ONCE + 2);
+        assert!(kept.lock().unwrap().error.is_none());
+
+        server.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

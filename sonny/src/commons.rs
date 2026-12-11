@@ -1766,25 +1766,32 @@ pub fn who(name: &str, id: Option<i64>) -> String {
     }
 }
 
-/// How many of `thread`'s posts `bot` (as `who` names it) has been shown.
-fn shown(dir: &Path, thread: &str, bot: &str) -> usize {
-    let shown = json_file(&dir.join(SHOWN));
+fn shown_in(shown: &serde_json::Map<String, Value>, thread: &str, bot: &str) -> usize {
     shown
         .get(thread)
         .map_or(0, |by| by[bot].as_u64().unwrap_or(0)) as usize
 }
 
+/// How many of `thread`'s posts `bot` (as `who` names it) has been shown.
+fn shown(dir: &Path, thread: &str, bot: &str) -> usize {
+    shown_in(&json_file(&dir.join(SHOWN)), thread, bot)
+}
+
 /// `bot` has been shown `thread`'s first `upto` posts, under the lock
 /// the caller holds; never fewer than before.
 fn show(dir: &Path, thread: &str, bot: &str, upto: usize) {
-    if bot.is_empty() || upto <= shown(dir, thread, bot) {
+    if bot.is_empty() {
         return;
     }
-    let mut shown = json_file(&dir.join(SHOWN));
+    let path = dir.join(SHOWN);
+    let mut shown = json_file(&path);
+    if upto <= shown_in(&shown, thread, bot) {
+        return;
+    }
     let by = shown.entry(thread).or_insert_with(|| json!({}));
     by[bot] = json!(upto);
     let _ = agent_client::files::replace_mode(
-        &dir.join(SHOWN),
+        &path,
         Value::Object(shown).to_string().as_bytes(),
         0o600,
     );
@@ -1795,6 +1802,9 @@ fn show(dir: &Path, thread: &str, bot: &str, upto: usize) {
 /// what `bot` was shown already, unbroken, so a post a filter kept from it
 /// stays unshown, and so does every one after it.
 pub fn told(home: &Path, bot: &str, thread: &str, told: &[usize]) {
+    if bot.is_empty() {
+        return;
+    }
     // `bot` as `who` names it.
     let dir = dir(home);
     if valid_name(thread).is_err() || !dir.join(format!("{thread}.jsonl")).exists() {
@@ -1805,7 +1815,10 @@ pub fn told(home: &Path, bot: &str, thread: &str, told: &[usize]) {
     };
     let mut told = told.to_vec();
     told.sort_unstable();
-    let mut upto = shown(&dir, thread, bot);
+    let path = dir.join(SHOWN);
+    let mut shown = json_file(&path);
+    let before = shown_in(&shown, thread, bot);
+    let mut upto = before;
     for n in told {
         match n.cmp(&upto) {
             std::cmp::Ordering::Less => {}
@@ -1813,7 +1826,16 @@ pub fn told(home: &Path, bot: &str, thread: &str, told: &[usize]) {
             std::cmp::Ordering::Greater => break,
         }
     }
-    show(&dir, thread, bot, upto);
+    if upto <= before {
+        return;
+    }
+    let by = shown.entry(thread).or_insert_with(|| json!({}));
+    by[bot] = json!(upto);
+    let _ = agent_client::files::replace_mode(
+        &path,
+        Value::Object(shown).to_string().as_bytes(),
+        0o600,
+    );
 }
 
 fn saw(dir: &Path, thread: &str, bot: &str) -> u64 {
@@ -2735,6 +2757,44 @@ fn first_post(path: &Path) -> Option<Value> {
     serde_json::from_str(first.trim()).ok()
 }
 
+/// Complete JSONL posts of `path` starting at byte `from`, and the byte
+/// offset past the last consumed line. A half-written trailing line with no
+/// newline waits for its end.
+fn tail_posts(path: &Path, from: u64) -> Result<(Vec<Value>, u64), String> {
+    use std::io::{Read, Seek};
+    let failed = |e: std::io::Error| format!("commons_failed: {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    file.seek(std::io::SeekFrom::Start(from)).map_err(failed)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(failed)?;
+    let whole = buf.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+    let mut posts = Vec::new();
+    for raw in buf[..whole].split(|&b| b == b'\n') {
+        let line = std::str::from_utf8(raw)
+            .map_err(|e| format!("commons_failed: {}: {e}", path.display()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        posts.push(
+            serde_json::from_str(line)
+                .map_err(|e| format!("commons_failed: {}: {e}", path.display()))?,
+        );
+    }
+    let mut end = from + whole as u64;
+    let tail = &buf[whole..];
+    if !tail.is_empty()
+        && let Ok(line) = std::str::from_utf8(tail)
+    {
+        if line.trim().is_empty() {
+            end = from + buf.len() as u64;
+        } else if let Ok(post) = serde_json::from_str::<Value>(line) {
+            posts.push(post);
+            end = from + buf.len() as u64;
+        }
+    }
+    Ok((posts, end))
+}
+
 /// What the commons source says: a line for each post since the last
 /// look, as a source's command would print it, its thread the topic.
 /// `cursor` is the source's own folder, where how far each thread was
@@ -2765,25 +2825,60 @@ pub fn news(home: &Path, cursor: &Path) -> News {
         // A thread whose file has not grown has nothing new.
         let bytes = entry.metadata().map_or(0, |m| m.len());
         let had = read.get(&thread).cloned().unwrap_or_default();
-        if had["bytes"].as_u64() == Some(bytes) {
+        let prev_bytes = had["bytes"].as_u64();
+        if prev_bytes == Some(bytes) {
             continue;
         }
-        let Ok(posts) = posts(&file) else {
+        let shrank = prev_bytes.is_some_and(|prev| bytes < prev);
+        let prev_posts = if shrank {
+            0
+        } else {
+            had["posts"].as_u64().unwrap_or(0) as usize
+        };
+        let incremental =
+            !first && !shrank && prev_posts > 0 && prev_bytes.is_some() && had["title"].is_string();
+        let (from, base_index, emit_from) = if incremental {
+            (prev_bytes.unwrap(), prev_posts, prev_posts)
+        } else {
+            (0, 0, prev_posts)
+        };
+        let Ok((posts, end_bytes)) = tail_posts(&file, from) else {
             continue;
         };
-        let had = had["posts"].as_u64().unwrap_or(0) as usize;
-        let title = posts
-            .first()
-            .and_then(|p| p["title"].as_str())
-            .unwrap_or_default();
-        // Its board, which a follow of the board hears it by: work's, or
-        // a plain thread's on a board.
-        let board = (posts.iter().any(|post| post["do"].is_string()))
-            .then(|| crate::board::standing(&posts))
-            .flatten()
-            .and_then(|item| item["board"].as_str().map(str::to_owned))
-            .or_else(|| (posts.first()?["board"].as_str()).map(str::to_owned));
-        for (n, post) in posts.iter().enumerate().skip(had).filter(|_| !first) {
+        if incremental && end_bytes == from {
+            continue;
+        }
+        let total_posts = base_index + posts.len();
+        let (title, mut board, mut work) = if incremental {
+            (
+                had["title"].as_str().unwrap_or_default().to_owned(),
+                had["board"].as_str().map(str::to_owned),
+                had["work"].as_bool().unwrap_or(false),
+            )
+        } else {
+            let title = posts
+                .first()
+                .and_then(|p| p["title"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let plain_board = posts
+                .first()
+                .and_then(|p| p["board"].as_str())
+                .map(str::to_owned);
+            (title, plain_board, false)
+        };
+        // A thread's work board is set once by its first `open` step.
+        if !work && let Some(opened) = posts.iter().find(|p| p["do"].as_str() == Some("open")) {
+            work = true;
+            if let Some(work_board) = opened["board"].as_str() {
+                board = Some(work_board.to_owned());
+            }
+        }
+        for (offset, post) in posts.iter().enumerate() {
+            let n = base_index + offset;
+            if first || n < emit_from {
+                continue;
+            }
             // A board step alone, with no text, ends at its title.
             let text = match post["text"].as_str() {
                 Some(text) => format!(": {text}"),
@@ -2818,7 +2913,7 @@ pub fn news(home: &Path, cursor: &Path) -> News {
             // one event.
             if let Some(board) = &board {
                 line["board"] = json!(board);
-                line["event"] = json!(crate::board::event_of(&posts, n, &thread));
+                line["event"] = json!(crate::board::event_of(post, n, &thread));
             }
             if !post["do"].is_null() {
                 line["do"] = post["do"].clone();
@@ -2858,7 +2953,18 @@ pub fn news(home: &Path, cursor: &Path) -> News {
                 lines.push(line.to_string());
             }
         }
-        read.insert(thread, json!({"posts": posts.len(), "bytes": bytes}));
+        let mut cursor_state = json!({
+            "posts": total_posts,
+            "bytes": end_bytes,
+            "title": title,
+        });
+        if let Some(board) = board {
+            cursor_state["board"] = json!(board);
+        }
+        if work {
+            cursor_state["work"] = json!(true);
+        }
+        read.insert(thread, cursor_state);
         changed = true;
     }
     // What the commons addressed to one agent, each line as it was kept;
@@ -4639,6 +4745,83 @@ mod tests {
         assert_eq!(news(&home, &cursor).lines, lost);
         assert_eq!(look(&home, &cursor), lost);
         assert!(look(&home, &cursor).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn news_tails_incrementally_waits_for_partial_lines_and_recovers_on_truncate() {
+        use std::io::Write;
+        let home = home("tail");
+        let cursor = home.join("cursor");
+        let post =
+            |by: &str, arguments: Value| caught_up(&home, by, None, None, &arguments).unwrap();
+        post(
+            "a.x",
+            json!({"post": {"name": "t", "title": "Tail", "text": "first"}}),
+        );
+        // First look initializes cursor without emitting past posts.
+        assert!(look(&home, &cursor).is_empty());
+        let thread_path = dir(&home).join("t.jsonl");
+        let read_cursor = || json_file(&cursor.join("read.json"))["t"].clone();
+        assert_eq!(read_cursor()["posts"], 1);
+        assert_eq!(read_cursor()["title"], "Tail");
+        let offset1 = read_cursor()["bytes"].as_u64().unwrap();
+        assert_eq!(offset1, std::fs::metadata(&thread_path).unwrap().len());
+
+        // Incremental reply read from byte offset; verify post numbering and title.
+        post("b.y", json!({"reply": {"thread": "t", "text": "second"}}));
+        let lines = look(&home, &cursor);
+        assert_eq!(lines.len(), 1);
+        let parsed: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(parsed["id"], "t/1");
+        assert_eq!(parsed["topic"], "t");
+        assert!(
+            parsed["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"Tail\": second")
+        );
+        let offset2 = read_cursor()["bytes"].as_u64().unwrap();
+        assert!(offset2 > offset1);
+
+        // A half-written trailing line waits until its newline finishes it.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&thread_path)
+            .unwrap();
+        f.write_all(br#"{"by":"c.z","at":1,"text":"par"#).unwrap();
+        drop(f);
+        assert!(look(&home, &cursor).is_empty());
+        assert_eq!(read_cursor()["bytes"].as_u64().unwrap(), offset2);
+
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&thread_path)
+            .unwrap();
+        f.write_all(b"tial\"}\n").unwrap();
+        drop(f);
+        let lines = look(&home, &cursor);
+        assert_eq!(lines.len(), 1);
+        let parsed: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(parsed["id"], "t/2");
+        assert!(parsed["text"].as_str().unwrap().contains("partial"));
+
+        // Truncated/rotated shorter file resets to byte 0 cleanly.
+        let fresh = json!({"by": "d.w", "at": 2, "title": "Rotated", "text": "reset"});
+        std::fs::write(&thread_path, format!("{fresh}\n")).unwrap();
+        assert!(std::fs::metadata(&thread_path).unwrap().len() < offset2);
+        let lines = look(&home, &cursor);
+        assert_eq!(lines.len(), 1);
+        let parsed: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(parsed["id"], "t/0");
+        assert!(
+            parsed["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"Rotated\": reset")
+        );
+        assert_eq!(read_cursor()["posts"], 1);
+        assert_eq!(read_cursor()["title"], "Rotated");
         let _ = std::fs::remove_dir_all(&home);
     }
 
