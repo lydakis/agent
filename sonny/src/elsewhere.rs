@@ -220,16 +220,34 @@ pub struct Waiting {
     pub agents: Vec<(usize, String)>,
 }
 
-/// The agents waiting on the person, each with how many questions it has
-/// open (none while only a call of its is held for them).
-pub type Questions = HashMap<String, usize>;
+/// The agents waiting on the person, each with the questions it has open,
+/// oldest first (none while only a call of its is held for them).
+pub type Questions = HashMap<String, Vec<crate::asks::Ask>>;
 
 impl Shared {
     /// Every agent waiting on the person, as [`Questions`] says it.
     pub fn questions(&self) -> Questions {
         (self.agents.iter())
-            .map(|(_, _, bot)| (bot.clone(), self.asks.get(bot).map_or(0, Vec::len)))
+            .map(|(_, _, bot)| (bot.clone(), self.asks.get(bot).cloned().unwrap_or_default()))
             .collect()
+    }
+
+    /// How many questions `bot` has open, as this follow has it.
+    pub fn open(&self, bot: &str) -> usize {
+        self.asks.get(bot).map_or(0, Vec::len)
+    }
+
+    /// The calls held for the person, as the daemon lists them.
+    pub fn held(&self) -> Vec<needs::Held> {
+        (self.calls.iter())
+            .map(|(bot, turn, call)| needs::Held::new(bot, *turn, call))
+            .collect()
+    }
+
+    /// Whether this follow told anything yet: until it has, it knows of
+    /// nothing waiting, which says nothing.
+    pub fn told(&self) -> bool {
+        !self.order.is_empty()
     }
 
     /// The place of `bot`'s project in **Projects**, if it is listed.
