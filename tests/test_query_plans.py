@@ -88,6 +88,37 @@ class QueryPlanTests(unittest.TestCase):
             self.assertIn('SCAN messages USING COVERING INDEX messages_queued', steps)
             self.assertIn('SCAN messages USING COVERING INDEX messages_ready_bot', steps)
 
+    def test_next_expiry_uses_two_index_probes(self):
+        # `next_expiry` must probe `bots_expiring` with LIMIT 1 / EXISTS
+        # instead of scanning every expiring bot with MIN(CASE ...)/MAX(...).
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        [query] = [q for q in statements(source) if 'ORDER BY expires_at LIMIT 1' in q and 'EXISTS(' in q]
+        conn = connect(':memory:')
+        conn.executescript(ddl)
+        steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, (1000,))]
+        self.assertIn('SEARCH bots USING INDEX bots_expiring (expires_at>?)', steps)
+        self.assertIn('SEARCH bots USING INDEX bots_expiring (expires_at>? AND expires_at<?)', steps)
+        self.assertFalse(any(s.startswith('SCAN bots') for s in steps), steps)
+
+    def test_relations_matching_prefix_seeks_bots_by_name(self):
+        # A prefix pattern in `relations_matching` bounds `bots(name)` and
+        # probes `forks(bot_id)` by primary key instead of scanning all forks.
+        root = Path(__file__).resolve().parent.parent
+        db_source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        rel_source = (root / 'src/store/db/relations.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = db_source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        [query] = [q for q in statements(rel_source)
+                   if 'FROM forks JOIN bots b ON b.id=forks.bot_id' in q and 'b.name >= ?2' in q]
+        conn = connect(':memory:')
+        conn.executescript(ddl)
+        steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, ('p1.*', 'p1.'))]
+        self.assertEqual(steps, [
+            'SEARCH b USING INDEX sqlite_autoindex_bots_1 (name>? AND name<?)',
+            'SEARCH forks USING PRIMARY KEY (bot_id=?)',
+        ], steps)
+
     def test_current_schema_passes_and_missing_indexes_fail(self):
         root = Path(__file__).resolve().parent.parent
         source = (root / 'src/store/db.rs').read_text()

@@ -17273,3 +17273,71 @@ per turn 0.723 / 0.721 ms, written to disk per turn 62.6 / 62.6 KiB, RSS
 after a turn each 51.4 / 54.9 MiB (+6.7%, no warning; no turn's path reads
 this statement). Sonny, which this change does not touch, measured even but
 for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
+
+## Daemon SQLite store scale (5k–50k bots), 2026-12-11
+
+Five store-scale fixes with zero schema or protocol version bump:
+
+- `next_expiry` (`src/store/db.rs`): replaced the combined
+  `MIN(CASE WHEN expires_at>?1 ...)` / `COALESCE(MAX(expires_at<=?1),0)`
+  full scan of `bots_expiring` with two O(log N) scalar index probes
+  (`ORDER BY expires_at LIMIT 1` and `EXISTS(...)`) in one cached
+  statement (`prepare_cached`).
+- `relations_matching` (`src/store/db/relations.rs`): when the GLOB
+  pattern has a literal prefix (`glob_prefix`), bound `bots(name)` with
+  `b.name >= ?2 AND b.name < ?2 || CAST(x'ff' AS TEXT)` and probe
+  `forks(bot_id)` by primary key instead of scanning all forks; prefixless
+  patterns (`*`, `*.fork`) keep scanning `forks` directly so empty-fork
+  stores do not scan all bots.
+- `Database::page` (`src/store/db.rs`): deduplicate `tool_list` SQLite
+  lookups by digest in a page-local map for both `records=false` and
+  `records=true` so listing bots sharing `tool_choice` and declared tool
+  lists reads each unique list once per page instead of once per row.
+- `Identities` (`src/store/db.rs`): replaced the 8,192-entry full-table
+  `.clear()` cliff with an O(1) array-backed doubly-linked LRU capped at
+  8,192 entries so hot bot identities stay cached past 8,192 active bots.
+- SQLite page cache (`src/store.rs`, `src/store/db.rs`): raised writer and
+  shared reader pool budgets from 2 MiB to 4 MiB with a 1 MiB per-reader
+  floor (`READER_CACHE_MIN_KIB = 1024`) so multi-core reader pools do not
+  starve below a B-tree traversal's working set.
+
+### 10,000-bot scale screen (`origin/main` `7e156fb` vs branch)
+
+One seeded 11.1 MiB store copied identically for each side (2-CPU Linux
+container, release builds): 100 projects (`p001`–`p100`) × 100 bots
+(10,000 bots total, 9,900 expiring forks), sharing one `core` tool set
+and two 20-tool declared lists (`alpha`, `beta`), plus one `note` relation
+on each project's source. Cold drops the store file from the OS page cache
+via `posix_fadvise(POSIX_FADV_DONTNEED)`.
+
+| Workload (10,000 bots, 9,900 expiring forks) | `7e156fb` (base) | Branch (head) | Speedup |
+| --- | ---: | ---: | ---: |
+| `bots` full listing (`records=false`), warm client p50 | 1,222.17 ms | 251.67 ms | 4.9× |
+| `bots` full listing (`records=false`), warm store `list` | 1,034.2 ms | 113.8 ms | 9.1× |
+| `bots` full listing (`records=false`), cold store `list` | 1,034 ms | 125 ms | 8.3× |
+| `relations` (`bot="p001.*"`, 100 rows), warm p50 | 7.90 ms | 1.78 ms | 4.4× |
+| `relations` (`bot="p001.*"`, 100 rows), cold p50 | 318.46 ms | 1.85 ms | 172× |
+| `relations` (`bot="*"`, wildcard), warm p50 | 98.21 ms | 85.04 ms | 1.15× |
+| `next_expiry` (5 expiry sweeps, store `ran_ms`) | 9.6 ms/sweep (48 ms total) | <0.2 ms/sweep (0 ms total) | >48× |
+| `next_expiry` (cold startup, store `ran_ms`) | 5 ms | <1 ms (0 ms) | >5× |
+
+### Matched `bench.perf_gate` screen (`origin/main` `7e156fb` vs branch)
+
+Two alternating rounds on the same 2-CPU Linux container (`admission_burst`
+× 5, `completion_burst` × 5, `footprint` × 2, `lifecycle` 32-bot socket
+echo × 1). Same store operation counts per turn; **0 failures, 0 warnings**.
+
+| Bench | Measure | Base (`7e156fb`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 69.555 | 76.163 | +9.5% |
+| admission | burst submit p99, ms | 27.883 | 24.393 | -12.5% |
+| completion | release to terminal p99, ms | 49.128 | 42.023 | -14.5% |
+| footprint | idle RSS, MiB | 18.645 | 18.383 | -1.4% |
+| footprint | per idle bot, KiB | 2.044 | 1.926 | -5.8% |
+| footprint | RSS after a turn each, MiB | 30.445 | 30.678 | +0.8% |
+| footprint | CPU per turn, ms | 1.500 | 1.448 | -3.4% |
+| footprint | written to disk per turn, KiB | 43.192 | 41.772 | -3.3% |
+| lifecycle | CPU, s | 1.125 | 1.020 | -9.3% |
+| lifecycle | p95 turn, ms | 742.981 | 722.558 | -2.7% |
+| lifecycle | peak RSS, MiB | 28.373 | 27.656 | -2.5% |
+
