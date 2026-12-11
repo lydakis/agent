@@ -666,8 +666,9 @@ async fn follow_rows(socket: &Path, book: &Book) {
                     let Ok(set) = standing::rows(&client, &names).await else {
                         return;
                     };
+                    let listed: HashSet<&str> = set.iter().map(|row| row.name.as_str()).collect();
                     let gone = (names.into_iter())
-                        .filter(|name| !set.iter().any(|row| row.name == *name))
+                        .filter(|name| !listed.contains(name.as_str()))
                         .collect();
                     book.tell(Moved {
                         set: set.into_iter().map(Arc::new).collect(),
