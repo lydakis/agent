@@ -19,7 +19,7 @@
 use crate::{approvals, asks, lookout, plan, project, reactions, t3};
 use agent_client::{Client, Events};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -90,11 +90,83 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .block_on(agent.serve())
 }
 
+/// Dedicated writer thread for JSON-RPC output: buffers bursts into one
+/// write/flush while flushing immediately whenever the queue drains so a
+/// single interactive delta adds zero delay.
+struct Writer {
+    tx: Mutex<Option<std::sync::mpsc::Sender<Value>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Writer {
+    #[cfg(not(test))]
+    fn to_stdout() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let thread = std::thread::spawn(move || write_loop(rx, std::io::stdout().lock()));
+        Self {
+            tx: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(thread)),
+        }
+    }
+
+    #[cfg(test)]
+    fn to_writer<W: Write + Send + 'static>(out: W) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let thread = std::thread::spawn(move || write_loop(rx, out));
+        Self {
+            tx: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(thread)),
+        }
+    }
+
+    fn send(&self, message: Value) {
+        if let Ok(tx) = self.tx.lock()
+            && let Some(tx) = tx.as_ref()
+        {
+            let _ = tx.send(message);
+        }
+    }
+
+    fn finish(&self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut thread) = self.thread.lock()
+            && let Some(thread) = thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn write_loop<W: Write>(rx: std::sync::mpsc::Receiver<Value>, out: W) {
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
+    let write_one = |out: &mut std::io::BufWriter<W>, message: Value| -> std::io::Result<()> {
+        serde_json::to_writer(&mut *out, &message)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        out.write_all(b"\n")
+    };
+    while let Ok(message) = rx.recv() {
+        if write_one(&mut out, message).is_err() {
+            return;
+        }
+        while let Ok(message) = rx.try_recv() {
+            if write_one(&mut out, message).is_err() {
+                return;
+            }
+        }
+        if out.flush().is_err() {
+            return;
+        }
+    }
+    let _ = out.flush();
+}
+
 /// The client's side of the line: what Sonny writes, and the answers to
 /// what it asked.
-#[derive(Default)]
 struct Out {
-    stdout: Mutex<()>,
+    #[cfg(not(test))]
+    writer: Writer,
     next: AtomicI64,
     waiting: Mutex<HashMap<i64, oneshot::Sender<Value>>>,
     /// Sessions whose history is being replayed, with what else was sent
@@ -104,6 +176,20 @@ struct Out {
     /// What a test's agent wrote, in order, in place of stdout.
     #[cfg(test)]
     written: Mutex<Vec<Value>>,
+}
+
+impl Default for Out {
+    fn default() -> Self {
+        Self {
+            #[cfg(not(test))]
+            writer: Writer::to_stdout(),
+            next: AtomicI64::new(0),
+            waiting: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            written: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl Out {
@@ -123,26 +209,30 @@ impl Out {
             kept.push(message);
             return;
         }
-        self.write(&message);
+        self.write(message);
     }
 
-    fn write(&self, message: &Value) {
+    fn write(&self, message: Value) {
         #[cfg(test)]
         {
             if let Ok(mut written) = self.written.lock() {
-                written.push(message.clone());
+                written.push(message);
             }
-            return;
         }
-        #[allow(unreachable_code)]
-        let _held = self.stdout.lock();
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{message}");
-        let _ = stdout.flush();
+        #[cfg(not(test))]
+        self.writer.send(message);
+    }
+
+    async fn finish(self: &Arc<Self>) {
+        #[cfg(not(test))]
+        {
+            let out = Arc::clone(self);
+            let _ = tokio::task::spawn_blocking(move || out.writer.finish()).await;
+        }
     }
 
     fn answer(&self, id: &Value, result: Value) {
-        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        self.write(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
 
     fn fail(&self, id: &Value, code: i64, message: &str, data: Option<Value>) {
@@ -150,7 +240,7 @@ impl Out {
         if let Some(data) = data {
             error["data"] = data;
         }
-        self.write(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
+        self.write(json!({"jsonrpc": "2.0", "id": id, "error": error}));
     }
 
     fn update(&self, session: &str, update: Value) {
@@ -167,7 +257,7 @@ impl Out {
 
     /// A replayed update of a held session, sent ahead of what is held.
     fn replayed(&self, session: &str, update: Value) {
-        self.write(&json!({"jsonrpc": "2.0", "method": "session/update",
+        self.write(json!({"jsonrpc": "2.0", "method": "session/update",
             "params": {"sessionId": session, "update": update}}));
     }
 
@@ -178,7 +268,7 @@ impl Out {
             return;
         };
         for message in held.remove(session).unwrap_or_default() {
-            self.write(&message);
+            self.write(message);
         }
     }
 
@@ -216,7 +306,7 @@ impl Out {
                 }
             }
         }
-        self.write(&json!({"jsonrpc": "2.0", "method": "$/cancel_request",
+        self.write(json!({"jsonrpc": "2.0", "method": "$/cancel_request",
             "params": {"requestId": id}}));
     }
 
@@ -323,6 +413,7 @@ impl Agent {
                 (None, None) => {}
             }
         }
+        self.out.finish().await;
         Ok(())
     }
 
@@ -686,7 +777,7 @@ impl Agent {
             }),
             follower: Mutex::new(None),
             switching: AsyncMutex::new(()),
-            children: Mutex::new(HashMap::new()),
+            children: Mutex::new(BTreeMap::new()),
         });
         // What the session's bot does is held while its history replays.
         if resumed.is_some() {
@@ -928,7 +1019,7 @@ struct Session {
     switching: AsyncMutex<()>,
     /// The subagents of a lead's session, by session, each with the state
     /// it last reported.
-    children: Mutex<HashMap<String, Value>>,
+    children: Mutex<BTreeMap<String, Value>>,
 }
 
 impl Session {
@@ -1190,7 +1281,7 @@ impl State {
     /// The session's state as `state_update` reports it: idle, running, or
     /// waiting on the person, with its background work: the calls a
     /// message lifted, shown, and the subagents at work.
-    fn snapshot(&self, children: &HashMap<String, Value>) -> Value {
+    fn snapshot(&self, children: &BTreeMap<String, Value>) -> Value {
         let phase = match self.running {
             // A prompt of the session's still in line is work not done
             // yet: the session runs on to it.
@@ -1204,20 +1295,16 @@ impl State {
             .map(|(turn, call)| json!({"type": "tool_call", "toolCallId": shown_id(*turn, call)}))
             .collect();
         background.sort_by(|a, b| a["toolCallId"].as_str().cmp(&b["toolCallId"].as_str()));
-        let mut working: Vec<&String> = (children.iter())
-            .filter(|(_, child)| {
-                matches!(
-                    child["state"]["state"].as_str(),
-                    Some("running" | "requires_action")
-                )
-            })
-            .map(|(child, _)| child)
-            .collect();
-        working.sort();
         background.extend(
-            working
-                .into_iter()
-                .map(|child| json!({"type": "subagent", "sessionId": child})),
+            children
+                .iter()
+                .filter(|(_, child)| {
+                    matches!(
+                        child["state"]["state"].as_str(),
+                        Some("running" | "requires_action")
+                    )
+                })
+                .map(|(child, _)| json!({"type": "subagent", "sessionId": child})),
         );
         json!({"state": phase, "background": background})
     }
@@ -1278,14 +1365,17 @@ fn choice(id: &str, name: Option<&str>, note: Option<&str>) -> Value {
 }
 
 impl Session {
-    /// The session's subagents, each as its last `subagent_update` said.
-    fn children(&self) -> HashMap<String, Value> {
-        self.children.lock().map(|c| c.clone()).unwrap_or_default()
+    /// Snapshot the session's state without cloning the subagents map.
+    fn snapshot(&self, state: &State) -> Value {
+        match self.children.lock() {
+            Ok(children) => state.snapshot(&children),
+            Err(_) => state.snapshot(&BTreeMap::new()),
+        }
     }
 
     /// Report the session's state, if it changed.
     fn report(&self, agent: &Arc<Agent>, state: &mut State) {
-        let now = state.snapshot(&self.children());
+        let now = self.snapshot(state);
         if state.reported.as_ref() != Some(&now) {
             self.say_state(agent, state, now);
         }
@@ -1348,14 +1438,16 @@ impl Session {
                 (agent.out).update(&self.id, tool_call(&shown, name, arguments, "in_progress"));
             }
         }
-        let mut children: Vec<(String, Value)> = self.children().into_iter().collect();
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, child) in children {
-            let mut update = child;
+        let children: Vec<Value> = self
+            .children
+            .lock()
+            .map(|c| c.values().cloned().collect())
+            .unwrap_or_default();
+        for mut update in children {
             update["sessionUpdate"] = json!("subagent_update");
             agent.out.update(&self.id, update);
         }
-        let now = state.snapshot(&self.children());
+        let now = self.snapshot(&state);
         self.say_state(agent, &mut state, now);
     }
 
@@ -1364,7 +1456,7 @@ impl Session {
         let ids: Vec<String> = self
             .children
             .lock()
-            .map(|mut c| c.drain().map(|(id, _)| id).collect())
+            .map(|mut c| std::mem::take(&mut *c).into_keys().collect())
             .unwrap_or_default();
         let dropped: Vec<Arc<Session>> = match agent.sessions.lock() {
             Ok(mut sessions) => ids.iter().filter_map(|id| sessions.remove(id)).collect(),
@@ -2147,14 +2239,16 @@ impl Session {
         }
         let message = reply["message"].as_i64();
         // Stopped while it was being sent: it is in, so it is answered,
-        // and its work stopped.
-        if std::mem::take(&mut state.cancelled)
-            && let (Some(bound), Some(turn)) = (&state.bound, message)
-        {
-            let _ = (bound.client)
-                .request("interrupt", json!({"bot": bound.bot, "turn": turn}))
-                .await;
-        }
+        // and its work stopped after state is updated and unlocked.
+        let interrupt = std::mem::take(&mut state.cancelled)
+            .then(|| {
+                state
+                    .bound
+                    .as_ref()
+                    .zip(message)
+                    .map(|(bound, turn)| (bound.client.clone(), bound.bot.clone(), turn))
+            })
+            .flatten();
         let inserted = user_id(&bot, message);
         // Shown already when its turn took it before the daemon answered.
         let fresh = message.is_none_or(|message| !state.early.remove(&message));
@@ -2184,7 +2278,7 @@ impl Session {
                 json!({"sessionUpdate": "user_message", "messageId": inserted, "content": shown}),
             );
         }
-        let mut now = state.snapshot(&self.children());
+        let mut now = self.snapshot(&state);
         match ended {
             Some(data) if now["state"] == "idle" => {
                 ended_in_line(&mut now, &data);
@@ -2192,6 +2286,12 @@ impl Session {
             }
             // In line, it is the session's work from now.
             _ => self.report(agent, &mut state),
+        }
+        drop(state);
+        if let Some((client, bot, turn)) = interrupt {
+            let _ = client
+                .request("interrupt", json!({"bot": bot, "turn": turn}))
+                .await;
         }
         Ok(json!({"messageId": inserted}))
     }
@@ -2211,7 +2311,7 @@ impl Session {
             out.update(
                 &self.id,
                 json!({"sessionUpdate": "state_update", "state": "running",
-                "background": state.snapshot(&self.children())["background"]}),
+                "background": self.snapshot(&state)["background"]}),
             );
         }
         if let Some(said) = said {
@@ -2222,7 +2322,7 @@ impl Session {
             );
         }
         if idle {
-            let mut now = state.snapshot(&self.children());
+            let mut now = self.snapshot(&state);
             now["stopReason"] = json!("end_turn");
             self.say_state(agent, &mut state, now);
         }
@@ -2260,13 +2360,13 @@ impl Session {
         } else {
             // Its turn ended before the thread came: its reply, as the
             // work this prompt stands for.
-            let mut now = state.snapshot(&self.children());
+            let mut now = self.snapshot(&state);
             now["state"] = json!("running");
             self.say_state(agent, &mut state, now);
             drop(state);
             self.say_last(agent).await;
             let mut state = self.state.lock().await;
-            let mut now = state.snapshot(&self.children());
+            let mut now = self.snapshot(&state);
             now["stopReason"] = json!("end_turn");
             self.say_state(agent, &mut state, now);
         }
@@ -2296,10 +2396,15 @@ impl Session {
             .into_iter()
             .chain(state.queued.iter().copied())
             .collect();
-        if let Some(bound) = &state.bound {
+        let target = state
+            .bound
+            .as_ref()
+            .map(|bound| (bound.client.clone(), bound.bot.clone()));
+        drop(state);
+        if let Some((client, bot)) = target {
             for turn in stopping {
-                let _ = (bound.client)
-                    .request("interrupt", json!({"bot": bound.bot, "turn": turn}))
+                let _ = client
+                    .request("interrupt", json!({"bot": bot, "turn": turn}))
                     .await;
             }
         }
@@ -2307,9 +2412,11 @@ impl Session {
 
     /// The bot's last reply, for a task's thread that came after its turn.
     async fn say_last(&self, agent: &Agent) {
-        let mut state = self.state.lock().await;
-        let Some(bound) = &state.bound else { return };
-        let (client, bot, bot_id) = (bound.client.clone(), bound.bot.clone(), bound.bot_id);
+        let (client, bot, bot_id) = {
+            let state = self.state.lock().await;
+            let Some(bound) = &state.bound else { return };
+            (bound.client.clone(), bound.bot.clone(), bound.bot_id)
+        };
         let Ok(page) = client
             .request("history_nodes", json!({"bot": bot, "limit": 64}))
             .await
@@ -2343,6 +2450,7 @@ impl Session {
                 "messageId": message, "content": {"type": "text", "text": reply}}),
             );
             // A client reacts to it as to any reply it was shown.
+            let mut state = self.state.lock().await;
             if state.replies.len() == REPLIES {
                 state.replies.pop_front();
             }
@@ -2384,7 +2492,7 @@ impl Session {
                         // is not known: said once, not left as running.
                         if !lost {
                             let mut state = self.state.lock().await;
-                            let mut now = state.snapshot(&self.children());
+                            let mut now = self.snapshot(&state);
                             now["state"] = json!("unknown");
                             self.say_state(agent, &mut state, now);
                         }
@@ -2439,7 +2547,7 @@ impl Session {
             if was.is_some() && running != was {
                 state.end_calls(&agent.out, &self.id, Some("failed"));
                 state.running = None;
-                let mut now = state.snapshot(&self.children());
+                let mut now = self.snapshot(&state);
                 now["stopReason"] = Value::Null;
                 self.say_state(agent, &mut state, now);
             }
@@ -2492,13 +2600,15 @@ impl Session {
                 // it for: what started it, as the thread's next message.
                 // Shown once: a prompt of this session's, whose answer is
                 // still on its way, is not shown again.
-                if let Some(message) = turn
-                    && state.unseen(message)
-                    && let Some(node) = data["node"].as_i64()
+                let show = turn
+                    .filter(|&message| state.unseen(message))
+                    .and_then(|message| data["node"].as_i64().map(|node| (message, node)));
+                drop(state);
+                if let Some((message, node)) = show
                     && let Some(answered) =
                         (self.show_message(out, &client, &bot, message, node, data)).await
                 {
-                    state.take_back(out, &answered);
+                    self.state.lock().await.take_back(out, &answered);
                 }
             }
             // In line, whoever sent it: work the session has until it is
@@ -2544,14 +2654,17 @@ impl Session {
                 }
                 // A message the running turn took in from elsewhere, as
                 // from another window: the thread's next message too.
-                if data["attached"] != true
-                    && let Some(message) = data["message"].as_i64()
-                    && state.unseen(message)
-                    && let Some(node) = data["node"].as_i64()
+                let show = (data["attached"] != true)
+                    .then(|| data["message"].as_i64())
+                    .flatten()
+                    .filter(|&message| state.unseen(message))
+                    .and_then(|message| data["node"].as_i64().map(|node| (message, node)));
+                drop(state);
+                if let Some((message, node)) = show
                     && let Some(answered) =
                         (self.show_message(out, &client, &bot, message, node, data)).await
                 {
-                    state.take_back(out, &answered);
+                    self.state.lock().await.take_back(out, &answered);
                 }
             }
             "text_delta" => {
@@ -2577,6 +2690,7 @@ impl Session {
                 let Some(node) = data["node"].as_i64() else {
                     return;
                 };
+                drop(state);
                 let Some(item) = items(&client, &bot, &[node]).await.into_iter().next() else {
                     return;
                 };
@@ -2584,6 +2698,7 @@ impl Session {
                 if item["role"] != "assistant" || text.is_empty() {
                     return;
                 }
+                let mut state = self.state.lock().await;
                 let streamed = std::mem::take(&mut state.streamed);
                 let message = message_id(&bot, turn, state.part);
                 if let Some(rest) = text.strip_prefix(streamed.as_str())
@@ -2607,7 +2722,14 @@ impl Session {
             // lines go to that command.
             "tool_started" | "tool_completed" if data["parent"].is_string() => {}
             "tool_started" => {
-                let (call, name, arguments) = started_call(&client, &bot, data).await;
+                let (call, name, arguments) = if data["arguments_truncated"] == true {
+                    drop(state);
+                    let started = started_call(&client, &bot, data).await;
+                    state = self.state.lock().await;
+                    started
+                } else {
+                    started_call(&client, &bot, data).await
+                };
                 state.parted(turn, &call);
                 // The bot's reaction to the person's newest message here, as
                 // a client may show it; one in another bot is that bot's.
@@ -2678,14 +2800,20 @@ impl Session {
                         if data["outcome"] == "allowed"
                             && !state.calls.contains_key(&key)
                             && let Some(node) = gated
-                            && let Some((name, arguments)) =
-                                planned_call(&client, &bot, node, &call).await
-                            && name != reactions::TOOL
-                            && name != plan::TOOL
                         {
-                            let shown = shown_id(turn, &call);
-                            out.update(id, tool_call(&shown, &name, &arguments, "in_progress"));
-                            state.calls.insert(key, (name, arguments));
+                            drop(state);
+                            let planned = planned_call(&client, &bot, node, &call).await;
+                            let mut state = self.state.lock().await;
+                            if let Some((name, arguments)) = planned
+                                && name != reactions::TOOL
+                                && name != plan::TOOL
+                            {
+                                let shown = shown_id(turn, &call);
+                                out.update(id, tool_call(&shown, &name, &arguments, "in_progress"));
+                                state.calls.insert(key, (name, arguments));
+                            }
+                            self.report(agent, &mut state);
+                            return;
                         }
                         self.report(agent, &mut state);
                         return;
@@ -2701,9 +2829,12 @@ impl Session {
                 let ended = match (state.calls.remove(&key), gated) {
                     (Some(known), _) => Some(known),
                     (None, Some(node)) if unstarted && stopped => {
-                        planned_call(&client, &bot, node, &call)
+                        drop(state);
+                        let found = planned_call(&client, &bot, node, &call)
                             .await
-                            .filter(|(name, _)| name != reactions::TOOL && name != plan::TOOL)
+                            .filter(|(name, _)| name != reactions::TOOL && name != plan::TOOL);
+                        state = self.state.lock().await;
+                        found
                     }
                     _ => None,
                 };
@@ -2713,6 +2844,9 @@ impl Session {
                     }
                     return;
                 };
+                let project = state.bound.as_ref().and_then(|b| b.project.clone());
+                let lead_id = state.bound.as_ref().and_then(|b| b.bot_id);
+                drop(state);
                 // The client knows the call by its turn too: a later turn's
                 // call of the same id is another.
                 let shown_call = shown_id(turn, &call);
@@ -2760,6 +2894,7 @@ impl Session {
                 update["content"] = json!(content);
                 out.update(id, update);
                 if lifted {
+                    let mut state = self.state.lock().await;
                     self.report(agent, &mut state);
                 }
                 // A question the lead put, taken: put to the person as a
@@ -2775,12 +2910,12 @@ impl Session {
                     // another turn's call of the same id.
                     let mut ask = asks::settled(ask, &shown);
                     ask.node = asks::call_node(&client, &bot, &ask.id).await;
+                    let mut state = self.state.lock().await;
                     self.put(agent, &mut state, ask, Some(shown_call));
                     return;
                 }
                 let started =
                     name == crate::served::START && !failed && shown.starts_with("Started ");
-                let project = state.bound.as_ref().and_then(|b| b.project.clone());
                 let this = (agent.sessions.lock().ok())
                     .and_then(|sessions| sessions.get(&self.id).cloned());
                 // A task the lead started: the lead session's subagent, for
@@ -2806,7 +2941,7 @@ impl Session {
                         .map(str::trim)
                         .filter(|to| !project::is_lead(to))
                     && let Some(lead) = this.clone()
-                    && let Some(lead_id) = state.bound.as_ref().and_then(|b| b.bot_id)
+                    && let Some(lead_id) = lead_id
                 {
                     let (agent, client, to) = (agent.clone(), client.clone(), to.to_owned());
                     tokio::spawn(async move {
@@ -2824,7 +2959,7 @@ impl Session {
                     && agent.t3.is_some()
                     && let Some(session) = this
                 {
-                    state.opening += 1;
+                    self.state.lock().await.opening += 1;
                     let agent = agent.clone();
                     tokio::spawn(async move {
                         let (opener, thread) = (agent.clone(), session.cwd.clone());
@@ -2888,7 +3023,7 @@ impl Session {
                     out.withdraw(request);
                 }
                 state.running = None;
-                let mut now = state.snapshot(&self.children());
+                let mut now = self.snapshot(&state);
                 // With a prompt in line it runs on: that prompt's turn's
                 // end is the one it reports.
                 if now["state"] == "idle" {
@@ -2921,7 +3056,7 @@ impl Session {
                     was_work |= state.sent.remove(&ended);
                 }
                 if was_work && state.running.is_none() {
-                    let mut now = state.snapshot(&self.children());
+                    let mut now = self.snapshot(&state);
                     // Unless another of its prompts is still in line.
                     if now["state"] == "idle" {
                         ended_in_line(&mut now, data);
@@ -2933,7 +3068,7 @@ impl Session {
                 let gone = format!("{bot} was deleted");
                 if state.running.take().is_some() {
                     state.end_calls(out, id, Some("failed"));
-                    let mut now = state.snapshot(&self.children());
+                    let mut now = self.snapshot(&state);
                     now["stopReason"] = json!("error");
                     now["error"] = json!({"code": FAILED, "message": gone});
                     self.say_state(agent, &mut state, now);
@@ -3257,7 +3392,7 @@ impl Session {
             state: AsyncMutex::new(State::default()),
             follower: Mutex::new(None),
             switching: AsyncMutex::new(()),
-            children: Mutex::new(HashMap::new()),
+            children: Mutex::new(BTreeMap::new()),
         });
         // Only while this session is open: one closed or replaced since
         // has no subagents.
@@ -3295,7 +3430,7 @@ impl Session {
         {
             // Not followed: its state is not known.
             let mut state = session.state.lock().await;
-            let mut now = state.snapshot(&HashMap::new());
+            let mut now = state.snapshot(&BTreeMap::new());
             now["state"] = json!("unknown");
             session.say_state(agent, &mut state, now);
             return;
@@ -5398,7 +5533,7 @@ mod tests {
             }),
             follower: Mutex::new(None),
             switching: AsyncMutex::new(()),
-            children: Mutex::new(HashMap::new()),
+            children: Mutex::new(BTreeMap::new()),
         });
         (agent.sessions.lock().unwrap()).insert(id.to_owned(), session.clone());
         session
@@ -5687,7 +5822,7 @@ mod tests {
             .await;
         // Not done: it runs on to the prompt in line, however it is asked.
         assert_eq!(ends(&agent), Vec::<Value>::new());
-        let now = session.state.lock().await.snapshot(&HashMap::new());
+        let now = session.state.lock().await.snapshot(&BTreeMap::new());
         assert_eq!(now["state"], "running");
         session
             .on(&agent, &event("accepted", bot, 8, json!({})))
@@ -6992,7 +7127,7 @@ mod tests {
             running: Some(7),
             ..State::default()
         };
-        let none = HashMap::new();
+        let none = BTreeMap::new();
         assert_eq!(state.snapshot(&none)["state"], "running");
         state.asking.insert(
             1,
@@ -7016,7 +7151,7 @@ mod tests {
         state.lifted.insert(lifted.clone());
         state.calls.insert(lifted, ("shell".into(), json!({})));
         state.running = None;
-        let children = HashMap::from([
+        let children = BTreeMap::from([
             ("t#1".to_owned(), json!({"state": {"state": "running"}})),
             ("t#2".to_owned(), json!({"state": {"state": "idle"}})),
         ]);
@@ -7347,5 +7482,151 @@ mod tests {
         assert_eq!(cancels(&written(&agent)), [in_b]);
         assert!(a.state.lock().await.forms.is_empty());
         assert!(b.state.lock().await.forms.is_empty());
+    }
+
+    #[test]
+    fn writer_preserves_order_flushes_single_coalesces_bursts_and_flushes_eof() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Probe {
+            buf: Arc<Mutex<Vec<u8>>>,
+            flushes: Arc<AtomicUsize>,
+            flushed: std::sync::mpsc::Sender<usize>,
+            gate: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+            gated: std::sync::mpsc::Sender<()>,
+        }
+        impl Write for Probe {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(rx) = self.gate.lock().unwrap().take() {
+                    let _ = self.gated.send(());
+                    let _ = rx.recv();
+                }
+                self.buf.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                let n = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = self.flushed.send(n);
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let (flushed_tx, flushed_rx) = std::sync::mpsc::channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (gated_tx, gated_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(Mutex::new(None));
+        let writer = Writer::to_writer(Probe {
+            buf: buf.clone(),
+            flushes: flushes.clone(),
+            flushed: flushed_tx,
+            gate: gate.clone(),
+            gated: gated_tx,
+        });
+
+        // A single interactive message flushes immediately without waiting for more.
+        writer.send(json!({"seq": 0}));
+        flushed_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("single message flushed promptly");
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+
+        // Hold the next write so a burst of 200 deltas queues behind it, then release.
+        *gate.lock().unwrap() = Some(gate_rx);
+        writer.send(json!({"seq": 1}));
+        gated_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("writer entered write");
+        for i in 2..=200 {
+            writer.send(json!({"seq": i}));
+        }
+        let _ = gate_tx.send(());
+        writer.finish();
+
+        // Exact FIFO ordering and clean EOF flush of all 201 lines.
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let seqs: Vec<i64> = text
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["seq"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(seqs, (0..=200).collect::<Vec<_>>());
+        // The 199 queued messages coalesced into far fewer flushes than messages.
+        assert!(
+            flushes.load(Ordering::SeqCst) <= 10,
+            "expected burst coalescing, got {} flushes",
+            flushes.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_on_releases_state_lock_during_daemon_rpc() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!("acp-unlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut entered = Some(entered_tx);
+            let mut release = Some(release_rx);
+            while let Ok(Some(line)) = lines.next_line().await {
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                if asked["op"] == "history_items" {
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.take() {
+                        let _ = rx.await;
+                    }
+                    let reply = json!({
+                        "id": asked["id"],
+                        "result": {
+                            "items": [{
+                                "node": 42,
+                                "item": {"role": "assistant", "content": [{"type": "output_text", "text": "hello"}]}
+                            }]
+                        }
+                    });
+                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                }
+            }
+        });
+
+        let (client, _events) = Client::connect(&socket).await.unwrap();
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let msg = event("message", "calc.lead", 1, json!({"node": 42}));
+        let handling = {
+            let (session, agent) = (session.clone(), agent.clone());
+            tokio::spawn(async move { session.on(&agent, &msg).await })
+        };
+        entered_rx.await.unwrap();
+        // While `on()` awaits the daemon `history_items` RPC, `session.state`
+        // must be unlocked so cancel/prompt/mirror never stall behind it.
+        assert!(
+            session.state.try_lock().is_ok(),
+            "state lock should be released across daemon RPC"
+        );
+        let _ = release_tx.send(());
+        handling.await.unwrap();
+        assert_eq!(session.state.lock().await.replies.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

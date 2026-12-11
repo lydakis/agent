@@ -254,7 +254,7 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let mut sheet: Option<PathBuf> = None;
     let mut seen = None;
     let mut waiting: Vec<Value> = Vec::new();
-    let mut live = std::collections::HashSet::new();
+    let mut live = Arc::new(std::collections::HashSet::new());
     let mut sets = crate::declared::sets();
     let mut declared = publish(&client, &sets).await;
     let record = beside(&store, ".sonny-migrated");
@@ -350,9 +350,11 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
         let started = Instant::now();
         if changed {
             waiting = crate::lookout::all_bots(&client).await;
-            live = (waiting.iter())
-                .filter_map(|bot| bot["bot_id"].as_i64())
-                .collect();
+            live = Arc::new(
+                (waiting.iter())
+                    .filter_map(|bot| bot["bot_id"].as_i64())
+                    .collect(),
+            );
         }
         let bots = waiting.len();
         if !waiting.is_empty() {
@@ -372,16 +374,18 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
             if let Some((stamps, _)) = &mut seen {
                 stamps[1] = stamp(sheet.clone());
             }
-            let given = config.as_ref().ok().map(|config| Given {
-                config,
-                prices: prices.as_deref(),
-                rules: rules.as_ref(),
-                live: &live,
+            let pass = config.ok().map(|config| {
+                Arc::new(Pass {
+                    config,
+                    prices,
+                    rules,
+                    live: Arc::clone(&live),
+                })
             });
             let mut tally = Tally::default();
-            waiting = match &given {
+            waiting = match pass {
                 None => Vec::new(),
-                Some(given) => apply_config(&client, given, waiting, &mut tally).await,
+                Some(pass) => apply_config(&client, pass, waiting, &mut tally).await,
             };
             if changed {
                 say(json!({"event": "pass", "config": changed, "bots": bots,
@@ -468,6 +472,31 @@ fn say(line: Value) {
     crate::lookout::say(line);
 }
 
+/// Owned inputs for one [`apply_config`] pass, shared across its concurrent
+/// bot updates.
+struct Pass {
+    config: agent_client::config::Config,
+    prices: Option<Vec<(String, agent_client::config::Prices)>>,
+    rules: Option<agent_client::rules::Policy>,
+    live: Arc<std::collections::HashSet<i64>>,
+}
+
+impl Pass {
+    fn given(&self) -> Given<'_> {
+        Given {
+            config: &self.config,
+            prices: self.prices.as_deref(),
+            rules: self.rules.as_ref(),
+            live: &self.live,
+        }
+    }
+}
+
+/// How many agents [`apply_config`] inspects and configures side by side,
+/// pipelining over one daemon socket and letting its store group-commit
+/// writes without saturating it.
+const CONFIG_AT_ONCE: usize = 32;
+
 /// What Sonny gives an agent it makes, that the agent follows after.
 struct Given<'a> {
     config: &'a agent_client::config::Config,
@@ -480,46 +509,43 @@ struct Given<'a> {
     live: &'a std::collections::HashSet<i64>,
 }
 
-/// Read each of `bots` once, and configure each that `given` would make
+/// Read each of `bots` once, and configure each that `pass` would make
 /// otherwise; those at work, to ask again, are returned. What came of
-/// each goes in `tally`. The next agent is read while this one's
-/// `configure` is out.
+/// each goes in `tally`. Up to [`CONFIG_AT_ONCE`] agents are inspected and
+/// configured side by side.
 async fn apply_config(
-    client: &Client,
-    given: &Given<'_>,
+    client: &Arc<Client>,
+    pass: Arc<Pass>,
     bots: Vec<Value>,
     tally: &mut Tally,
 ) -> Vec<Value> {
     let mut busy = Vec::new();
     let mut bots = bots.into_iter();
-    let mut read = match bots.next() {
-        Some(bot) => {
-            let record = inspect(client, &bot).await;
-            Some((bot, record))
-        }
-        None => None,
-    };
-    while let Some((bot, record)) = read.take() {
-        let next = bots.next();
-        let (applied, after) = tokio::join!(
-            async {
-                match &record {
-                    Some(record) => apply(client, given, &bot, record).await,
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        while running.len() < CONFIG_AT_ONCE {
+            let Some(bot) = bots.next() else {
+                break;
+            };
+            let (client, pass) = (Arc::clone(client), Arc::clone(&pass));
+            running.spawn(async move {
+                let record = inspect(&client, &bot).await;
+                let applied = match &record {
+                    Some(record) => apply(&client, &pass.given(), &bot, record).await,
                     None => Done::Had,
-                }
-            },
-            async {
-                match &next {
-                    Some(next) => inspect(client, next).await,
-                    None => None,
-                }
-            },
-        );
-        tally.read += usize::from(record.is_some());
-        tally.add(applied, |tally| &mut tally.configured);
-        read = next.map(|next| (next, after));
-        if applied == Done::Busy {
-            busy.push(bot);
+                };
+                (bot, record.is_some(), applied)
+            });
+        }
+        let Some(done) = running.join_next().await else {
+            break;
+        };
+        if let Ok((bot, read, applied)) = done {
+            tally.read += usize::from(read);
+            tally.add(applied, |tally| &mut tally.configured);
+            if applied == Done::Busy {
+                busy.push(bot);
+            }
         }
     }
     busy
@@ -1030,5 +1056,100 @@ mod tests {
         keep(&store, 95, &mut kept);
         assert_eq!((saved(&store), kept), (95, 95));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_config_pipelines_inspect_and_configure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!("tool-host-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (in_flight_s, peak_s) = (in_flight.clone(), peak.clone());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .lock()
+                .await
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                let (write, in_flight, peak) = (write.clone(), in_flight_s.clone(), peak_s.clone());
+                tokio::spawn(async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let bot = asked["bot"].as_str().unwrap_or("");
+                    let body = match asked["op"].as_str() {
+                        Some("inspect") => json!({
+                            "id": asked["id"],
+                            "result": {
+                                "provider": "anthropic",
+                                "model": "claude",
+                                "fallback": null,
+                                "settings": {"trailer": ["sender"], "steps_only": ["*"]},
+                                "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]
+                            }
+                        }),
+                        Some("configure") if bot == "b0" => json!({
+                            "id": asked["id"],
+                            "error": "bot_busy",
+                            "detail": "running"
+                        }),
+                        Some("configure") if bot == "b1" => json!({
+                            "id": asked["id"],
+                            "error": "storage",
+                            "detail": "io"
+                        }),
+                        Some("configure") => json!({
+                            "id": asked["id"],
+                            "result": {"changed": true}
+                        }),
+                        _ => json!({"id": asked["id"], "result": {}}),
+                    };
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let mut out = write.lock().await;
+                    let _ = out.write_all(format!("{body}\n").as_bytes()).await;
+                });
+            }
+        });
+
+        let (client, _events) = Client::connect(&socket).await.unwrap();
+        let bots: Vec<Value> = (0..64)
+            .map(|i| json!({"name": format!("b{i}"), "bot_id": i}))
+            .collect();
+        let pass = Arc::new(Pass {
+            config: agent_client::config::Config::default(),
+            prices: None,
+            rules: None,
+            live: Arc::new(HashSet::new()),
+        });
+        let mut tally = Tally::default();
+        let busy = apply_config(&client, pass, bots, &mut tally).await;
+
+        assert_eq!(tally.read, 64);
+        assert_eq!(tally.configured, 62);
+        assert_eq!(tally.busy, 1);
+        assert_eq!(tally.failed, 1);
+        assert_eq!(busy.len(), 1);
+        assert_eq!(busy[0]["name"], "b0");
+        assert!(
+            peak.load(Ordering::SeqCst) >= 8 && peak.load(Ordering::SeqCst) <= CONFIG_AT_ONCE,
+            "expected pipelined concurrency in 8..={CONFIG_AT_ONCE}, got {}",
+            peak.load(Ordering::SeqCst)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
