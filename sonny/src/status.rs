@@ -726,9 +726,12 @@ pub fn needing(questions: usize) -> usize {
     questions.max(1)
 }
 
-/// Each agent of `rows` that needs the person, with the questions its row
-/// has open.
-pub fn open<R: std::borrow::Borrow<Row>>(rows: &[R]) -> HashMap<String, usize> {
+/// The agents that need the person, each with the questions its row has
+/// open.
+pub type Open = HashMap<String, usize>;
+
+/// Each agent of `rows` that needs the person, as [`Open`] has it.
+pub fn open<R: std::borrow::Borrow<Row>>(rows: &[R]) -> Open {
     (rows.iter().map(|row| row.borrow()))
         .filter(|row| row.group == Group::NeedsYou)
         .map(|row| (row.bot.clone(), row.questions))
