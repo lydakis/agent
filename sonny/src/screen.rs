@@ -308,6 +308,8 @@ pub struct Screen {
     /// conversation's to mark ([`Screen::spare_row`]): the newest
     /// message's react mark goes there.
     spare: bool,
+    /// Skip scanning drawn cells for hyperlinks/file paths (e.g. braille `/sky` cards).
+    no_links: bool,
 }
 
 /// What the mark over a message says: its handle, `BOT/N`, the number the
@@ -502,6 +504,14 @@ impl Screen {
         });
         *self = Self::default();
         self.finding = finding;
+    }
+
+    /// Skip link scanning on drawn rows (used for braille `/sky` cards).
+    pub fn set_no_links(&mut self, skip: bool) {
+        if self.no_links != skip {
+            self.no_links = skip;
+            self.linked = None;
+        }
     }
 
     pub fn push(&mut self, lines: Vec<Line<'static>>) {
@@ -2109,7 +2119,11 @@ impl Screen {
             height: (bottom - top) as u16,
             ..area
         };
-        if self.linked != Some((top, bottom, self.width, area)) {
+        if self.no_links {
+            self.links.clear();
+            self.link_pick = None;
+            self.linked = Some((top, bottom, self.width, area));
+        } else if self.linked != Some((top, bottom, self.width, area)) {
             self.linked = Some((top, bottom, self.width, area));
             self.links = self.find_links(drawn, &file);
             // A link picked from the keys and in view stays picked only
@@ -5283,5 +5297,29 @@ mod tests {
             screen.mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, 5)),
             Some(Action::Open(url.into()))
         );
+    }
+
+    #[test]
+    fn set_no_links_skips_file_lookup_and_re_enables_cleanly() {
+        let mut screen = Screen::default();
+        screen.push(vec![Line::from("⣿ src/main.rs https://example.com")]);
+        screen.set_no_links(true);
+        let area = Rect::new(0, 0, 40, 2);
+        let mut buf = Buffer::empty(area);
+        let lookups = std::cell::Cell::new(0usize);
+        screen.render(area, &mut buf, |_| {
+            lookups.set(lookups.get() + 1);
+            Some("file:///src/main.rs".into())
+        });
+        assert_eq!(lookups.get(), 0);
+        assert!(screen.link_cells(&buf).is_empty());
+        // Re-enabling link scanning invalidates `linked` and finds links again.
+        screen.set_no_links(false);
+        screen.render(area, &mut buf, |_| {
+            lookups.set(lookups.get() + 1);
+            Some("file:///src/main.rs".into())
+        });
+        assert!(lookups.get() > 0);
+        assert!(!screen.link_cells(&buf).is_empty());
     }
 }

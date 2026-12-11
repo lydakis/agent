@@ -1365,12 +1365,20 @@ type Drawn = (usize, Option<i64>, bool, (u64, u64), PathBuf);
 /// The rows a margin's notes draw, with their marks.
 type Rows = (Vec<Line<'static>>, Vec<(usize, Mark)>);
 
+type FileCheck = (
+    PathBuf,
+    Option<std::time::SystemTime>,
+    Option<Result<String, String>>,
+);
+type FileChecks = std::sync::mpsc::Receiver<Vec<FileCheck>>;
+
 /// The notes in a bot's margin.
 #[derive(Default)]
 pub struct Margin {
     file: Option<PathBuf>,
     kept: Kept,
     reads: HashMap<PathBuf, Read>,
+    file_checks: Option<FileChecks>,
     /// Counts each change to the notes or the files they show.
     changes: u64,
     drawn: Option<(Drawn, Rows)>,
@@ -1778,18 +1786,99 @@ impl Margin {
         self.blanks = blanks;
     }
 
-    pub fn freshen(&mut self, workspace: &Path) {
-        let files: Vec<PathBuf> = (self.kept.notes.iter())
-            .filter_map(|note| match &note.body {
-                Body::File(path) => Some(workspace.join(path)),
-                Body::Markdown(_) | Body::Template(_) | Body::Read { .. } | Body::From { .. } => {
-                    None
+    /// Polls off-thread checks of already-loaded file notes whose [`FRESH`]
+    /// interval has elapsed, avoiding synchronous `stat()`/`read()` calls on
+    /// the UI thread every second. Returns true when any file note changed.
+    pub fn poll_files(&mut self, workspace: &Path) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.file_checks {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.file_checks = None;
+                    let now = Instant::now();
+                    for (path, modified, text) in results {
+                        if let Some(entry) = self.reads.get_mut(&path) {
+                            entry.looked = now;
+                            if let Some(text) = text {
+                                entry.modified = modified;
+                                entry.text = text;
+                                self.changes += 1;
+                                changed = true;
+                            }
+                        }
+                    }
                 }
-            })
-            .collect();
-        self.reads.retain(|path, _| files.contains(path));
-        for path in &files {
-            self.look(path);
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.file_checks = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            }
+        }
+        if self.reads.is_empty() {
+            return changed;
+        }
+        let now = Instant::now();
+        let mut due: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+        for note in &self.kept.notes {
+            let Body::File(rel) = &note.body else {
+                continue;
+            };
+            let full = workspace.join(rel);
+            if let Some(entry) = self.reads.get_mut(&full)
+                && now.duration_since(entry.looked) >= FRESH
+            {
+                entry.looked = now;
+                due.push((full, entry.modified));
+            }
+        }
+        if due.is_empty() {
+            return changed;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return changed;
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.file_checks = Some(rx);
+        handle.spawn_blocking(move || {
+            let mut any_changed = false;
+            let mut out = Vec::with_capacity(due.len());
+            for (path, prev) in due {
+                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if modified.is_some() && prev == modified {
+                    out.push((path, modified, None));
+                } else {
+                    any_changed = true;
+                    out.push((path.clone(), modified, Some(read(&path, &[]))));
+                }
+            }
+            let _ = tx.send(out);
+            if any_changed {
+                crate::drawing::ring();
+            }
+        });
+        changed
+    }
+
+    pub fn freshen(&mut self, workspace: &Path) {
+        let has_files = self
+            .kept
+            .notes
+            .iter()
+            .any(|note| matches!(&note.body, Body::File(_)));
+        if has_files || !self.reads.is_empty() {
+            let files: Vec<PathBuf> = (self.kept.notes.iter())
+                .filter_map(|note| match &note.body {
+                    Body::File(path) => Some(workspace.join(path)),
+                    Body::Markdown(_)
+                    | Body::Template(_)
+                    | Body::Read { .. }
+                    | Body::From { .. } => None,
+                })
+                .collect();
+            self.reads.retain(|path, _| files.contains(path));
+            for path in &files {
+                self.look(path);
+            }
         }
         // Templates, the person's own first: another bot's is filled
         // here, its files read where that bot keeps them. Only those due

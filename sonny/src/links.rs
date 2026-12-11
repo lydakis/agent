@@ -484,6 +484,80 @@ fn shorten(parts: &mut Vec<Part>, mut lead: usize, mut over: usize) {
     }
 }
 
+/// How many `(root, path)` existence checks are kept cached before evicting.
+const FILE_CACHE_MAX: usize = 2_048;
+/// How long a `(root, path)` existence check stays cached.
+const FILE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Bounded short-TTL cache for `(root, path) -> Option<String>` link checks so
+/// rapid scrolling/streaming over repeated paths avoids redundant `stat()` calls.
+#[derive(Default)]
+struct FileCache {
+    roots: std::collections::HashMap<
+        std::path::PathBuf,
+        std::collections::HashMap<String, (std::time::Instant, Option<String>)>,
+    >,
+    count: usize,
+}
+
+impl FileCache {
+    fn lookup(
+        &mut self,
+        root: &Path,
+        path: &str,
+        now: std::time::Instant,
+        resolve: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if let Some((at, cached)) = self.roots.get(root).and_then(|inner| inner.get(path))
+            && now >= *at
+            && now.duration_since(*at) < FILE_CACHE_TTL
+        {
+            return cached.clone();
+        }
+        if self.count >= FILE_CACHE_MAX {
+            self.evict(now);
+        }
+        let value = resolve();
+        let inner = self.roots.entry(root.to_path_buf()).or_default();
+        if inner
+            .insert(path.to_owned(), (now, value.clone()))
+            .is_none()
+        {
+            self.count += 1;
+        }
+        value
+    }
+
+    fn evict(&mut self, now: std::time::Instant) {
+        let mut kept = 0usize;
+        self.roots.retain(|_, inner| {
+            inner.retain(|_, (at, _)| now >= *at && now.duration_since(*at) < FILE_CACHE_TTL);
+            kept += inner.len();
+            !inner.is_empty()
+        });
+        if kept >= FILE_CACHE_MAX {
+            self.roots.clear();
+            self.count = 0;
+        } else {
+            self.count = kept;
+        }
+    }
+}
+
+thread_local! {
+    static FILE_CACHE: std::cell::RefCell<FileCache> =
+        std::cell::RefCell::new(FileCache::default());
+}
+
+fn cached_file(
+    root: &Path,
+    path: &str,
+    resolve: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let now = std::time::Instant::now();
+    FILE_CACHE.with(|cache| cache.borrow_mut().lookup(root, path, now, resolve))
+}
+
 /// Where `word` opens, if it names a file or folder that is there:
 /// relative to `workspace`, absolute, or under `~/`, with any `:LINE`,
 /// `:LINE:COL` or `#L…` after it left off. A `file://` address.
@@ -507,14 +581,27 @@ pub fn file(workspace: &Path, word: &str) -> Option<String> {
     {
         return None;
     }
-    let full = match path.strip_prefix("~/") {
-        Some(rest) => Path::new(&std::env::var_os("HOME")?).join(rest),
-        None => workspace.join(path),
-    };
-    if !full.is_absolute() || !full.exists() {
-        return None;
+    if let Some(rest) = path.strip_prefix("~/") {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+        return cached_file(&home, rest, || {
+            let full = home.join(rest);
+            (full.is_absolute() && full.exists())
+                .then(|| file_url(&full))
+                .flatten()
+        });
     }
-    file_url(&full)
+    let rel = Path::new(path);
+    if rel.is_absolute() {
+        return cached_file(Path::new(""), path, || {
+            rel.exists().then(|| file_url(rel)).flatten()
+        });
+    }
+    cached_file(workspace, path, || {
+        let full = workspace.join(path);
+        (full.is_absolute() && full.exists())
+            .then(|| file_url(&full))
+            .flatten()
+    })
 }
 
 /// Where a `file://` address opens, if the file or folder it names is
@@ -529,10 +616,17 @@ fn file_address(url: &str) -> Option<String> {
         return None;
     }
     let (path, line) = crate::pane::file_url(&format!("file://{rest}"))?;
-    if !path.exists() {
-        return None;
-    }
-    let url = file_url(&path)?;
+    let url = match path.to_str() {
+        Some(key) => cached_file(Path::new(""), key, || {
+            path.exists().then(|| file_url(&path)).flatten()
+        })?,
+        None => {
+            if !path.exists() {
+                return None;
+            }
+            file_url(&path)?
+        }
+    };
     Some(match line {
         Some(line) => format!("{url}#L{line}"),
         None => url,
@@ -1036,5 +1130,81 @@ mod tests {
             ["main.rs"],
             "asked again once it was a while"
         );
+    }
+
+    #[test]
+    fn file_cache_hits_expires_after_ttl_and_bounds_entries() {
+        let mut cache = FileCache::default();
+        let root = Path::new("/tmp/root");
+        let t0 = std::time::Instant::now();
+        let mut calls = 0usize;
+        let first = cache.lookup(root, "src/lib.rs", t0, || {
+            calls += 1;
+            Some("file:///tmp/root/src/lib.rs".into())
+        });
+        assert_eq!(first.as_deref(), Some("file:///tmp/root/src/lib.rs"));
+        assert_eq!(calls, 1);
+        // Within TTL: cached hit does not invoke resolver again.
+        let second = cache.lookup(
+            root,
+            "src/lib.rs",
+            t0 + std::time::Duration::from_millis(500),
+            || {
+                calls += 1;
+                None
+            },
+        );
+        assert_eq!(second, first);
+        assert_eq!(calls, 1);
+        // Negative results are cached within TTL too.
+        let miss = cache.lookup(root, "nope.rs", t0, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(miss, None);
+        assert_eq!(calls, 2);
+        let miss2 = cache.lookup(
+            root,
+            "nope.rs",
+            t0 + std::time::Duration::from_millis(500),
+            || {
+                calls += 1;
+                Some("should-not-run".into())
+            },
+        );
+        assert_eq!(miss2, None);
+        assert_eq!(calls, 2);
+        // Past TTL: entry expires and resolver runs again.
+        let refreshed = cache.lookup(root, "src/lib.rs", t0 + FILE_CACHE_TTL, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(refreshed, None);
+        assert_eq!(calls, 3);
+        // Bounded at FILE_CACHE_MAX: inserting past max evicts cleanly.
+        let t1 = t0 + FILE_CACHE_TTL + std::time::Duration::from_secs(1);
+        for i in 0..=FILE_CACHE_MAX + 10 {
+            let _ = cache.lookup(root, &format!("f{i}.rs"), t1, || None);
+        }
+        assert!(cache.count <= FILE_CACHE_MAX);
+    }
+
+    #[test]
+    fn file_lookup_serves_cached_result_without_restatting_within_ttl() {
+        let dir = std::env::temp_dir().join(format!("sonny-link-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ephemeral.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let expected = format!("file://{}/ephemeral.rs", dir.display());
+        assert_eq!(file(&dir, "ephemeral.rs:10"), Some(expected.clone()));
+        // Remove file: within TTL, the cached existence check returns the same URL
+        // without re-statting (and shares the cache across line numbers).
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file(&dir, "ephemeral.rs:42"), Some(expected));
+        // Clear thread-local cache and verify it now sees the file is gone.
+        FILE_CACHE.with(|cache| *cache.borrow_mut() = FileCache::default());
+        assert_eq!(file(&dir, "ephemeral.rs:42"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

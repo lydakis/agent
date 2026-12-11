@@ -10880,18 +10880,25 @@ impl App {
                 self.cut = false;
                 self.dropped();
             }
+            changed |= self
+                .margin
+                .poll_files(std::path::Path::new(&self.workspace));
+            let mut nodes: Vec<i64> = (self.picked.take_refreshed().into_iter())
+                .map(|(node, ..)| node)
+                .collect();
+            nodes.dedup();
+            if !nodes.is_empty() {
+                changed = true;
+                for node in nodes {
+                    self.place_picked(node);
+                }
+            }
             if self.picked_read.elapsed() > Duration::from_secs(1) {
                 self.picked_read = Instant::now();
                 // Auto update: what the machine's check found, and the
                 // check started apart from the window when due.
                 changed |= (self.auto_update.as_mut()).is_some_and(auto_update::Watch::tick);
-                let mut nodes: Vec<i64> = (self.picked.refresh().into_iter())
-                    .map(|(node, ..)| node)
-                    .collect();
-                nodes.dedup();
-                for node in nodes {
-                    self.place_picked(node);
-                }
+                self.picked.kick_refresh();
             }
             keyed |= self.status_filled().await;
             // A card's read is taken as soon as it is in, and drawn at once
@@ -26926,7 +26933,8 @@ impl App {
         } as usize;
         self.width = width;
         self.height = size.height as usize;
-        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
+        let (composer_rows, (cursor_row, cursor_col), input_cursor_row) =
+            self.composer_laid(width.min(measure()));
         // A short pane keeps the rows around the cursor, where typing goes on.
         let room = (size.height as usize).saturating_sub(VIEWPORT as usize - 1);
         // What is typed to answer a question has the question over it,
@@ -26945,10 +26953,7 @@ impl App {
         // The first of the text's rows shown, for the mouse to find its spot.
         let first_row = match &self.composing {
             Some((_, (_, first, _))) => Some(*first),
-            None => (!self.input.is_empty()).then(|| {
-                let layout = self.input.layout(typed(width.min(measure())));
-                self.input.cursor(&layout).0 - cursor_row
-            }),
+            None => input_cursor_row.map(|row| row - cursor_row),
         };
         cursor_row += headings.len();
         composer_rows.splice(0..0, headings.iter().cloned());
@@ -27017,6 +27022,7 @@ impl App {
             let full = wide.saturating_sub(2) as usize;
             let width = full.min(measure()).saturating_sub(1);
             pane.prose = watch.sky.is_none();
+            pane.screen.set_no_links(watch.sky.is_some());
             if let Some(view) = &mut watch.sky {
                 let width = full;
                 view.drain();
@@ -27423,9 +27429,13 @@ impl App {
             }
             if let (Some(at), Some(open)) = (pane, &mut self.pane) {
                 // Paths in a file are read from its folder first.
-                let base = open.folder().unwrap_or(&workspace).to_owned();
+                let base = open
+                    .folder()
+                    .filter(|folder| *folder != workspace.as_path())
+                    .map(std::path::Path::to_path_buf);
                 let file = |word: &str| {
-                    (links::file_line(&base, word))
+                    base.as_deref()
+                        .and_then(|base| links::file_line(base, word))
                         .or_else(|| links::file_line(&workspace, word))
                         .or_else(|| self.names.borrow_mut().link(word))
                 };
@@ -28111,7 +28121,15 @@ impl App {
     /// is long; or the hint. Also the cursor's row among those and its
     /// column. A list or picker open over the composer keeps it to the
     /// cursor's row.
+    #[cfg(test)]
     fn composer(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
+        let (rows, cursor, _) = self.composer_laid(width);
+        (rows, cursor)
+    }
+
+    /// [`App::composer`], plus the cursor's row in the full laid-out prompt
+    /// when input is non-empty so [`App::frame`] need not lay it out twice.
+    fn composer_laid(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize), Option<usize>) {
         // What is typed wraps at the conversation's edge, as it will read
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
@@ -28161,7 +28179,7 @@ impl App {
                 }
                 spans.push(Span::raw(cue.name().to_owned()).dim());
             }
-            return (vec![Line::from(spans)], (0, prompt::LEAD));
+            return (vec![Line::from(spans)], (0, prompt::LEAD), None);
         }
         if self.input.is_empty() {
             // Named, so a message typed in the wrong pane is caught first.
@@ -28245,10 +28263,10 @@ impl App {
                 spans.push(Span::raw(" · ").dim());
                 spans.extend(hint::spans("? shortcuts"));
             }
-            return (vec![Line::from(spans)], (0, prompt::LEAD));
+            return (vec![Line::from(spans)], (0, prompt::LEAD), None);
         }
         let layout = self.input.layout(typed);
-        let (row, col) = self.input.cursor(&layout);
+        let (full_row, col) = self.input.cursor(&layout);
         // A shell command is marked as one while it is typed.
         let shell = self.input.starts_with('!');
         let selected = self.input.selection();
@@ -28269,13 +28287,13 @@ impl App {
             // found them, so the text under the mouse is what it selects.
             Some((_, (_, first, _))) => {
                 let first = (*first).min(rows - 1);
-                let row = row.saturating_sub(first).min(keep - 1);
+                let row = full_row.saturating_sub(first).min(keep - 1);
                 (layout.iter().copied().skip(first).take(keep).collect(), row)
             }
             None => {
-                let start = rows.saturating_sub(keep).min(row);
+                let start = rows.saturating_sub(keep).min(full_row);
                 let shown: Vec<prompt::Row> = layout[start..].iter().copied().take(keep).collect();
-                (shown, row - start)
+                (shown, full_row - start)
             }
         };
         // Markdown shows as it will read, its marks kept: styled on the
@@ -28307,7 +28325,7 @@ impl App {
                 Line::from(spans)
             })
             .collect();
-        (rows, (row, col))
+        (rows, (row, col), Some(full_row))
     }
 
     #[cfg(test)]

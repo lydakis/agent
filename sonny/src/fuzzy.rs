@@ -199,6 +199,7 @@ impl Picks {
     }
 
     pub fn kept(file: &Path, list: &str) -> Self {
+        flush_writes();
         Self {
             on: read(file, list),
             file: Some(file.to_owned()),
@@ -224,38 +225,101 @@ impl Picks {
         self.pick(name, now_ms());
     }
 
-    /// Notes a pick of `name` at `now`, read again first so another
-    /// window's picks are kept.
+    /// Notes a pick of `name` at `now`: updates in-memory state immediately
+    /// and offloads the read-merge-write to a serialized background thread so
+    /// Enter never blocks the UI thread on disk I/O.
     pub fn pick(&mut self, name: &str, now: i64) {
-        if let Some(file) = &self.file {
-            self.on = read(file, &self.list);
-        }
         let (times, last) = self.on.entry(name.to_owned()).or_default();
         *times += 1;
         *last = now;
         let Some(file) = &self.file else {
             return;
         };
-        let mut all: serde_json::Value = (std::fs::read(file).ok())
-            .and_then(|text| serde_json::from_slice(&text).ok())
-            .filter(serde_json::Value::is_object)
-            .unwrap_or_else(|| serde_json::json!({}));
-        all[&self.list] = (self.on.iter())
-            .map(|(name, (times, last))| {
-                (
-                    name.clone(),
-                    serde_json::json!({"times": times, "last": last}),
-                )
-            })
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let next = file.with_extension(format!("{}.next", std::process::id()));
-        if std::fs::write(&next, format!("{all}\n")).is_ok() {
-            let _ = std::fs::rename(&next, file);
-        }
+        let _ = writer().send(WriteJob::Pick {
+            file: file.clone(),
+            list: self.list.clone(),
+            name: name.to_owned(),
+            now,
+        });
+    }
+}
+
+enum WriteJob {
+    Pick {
+        file: PathBuf,
+        list: String,
+        name: String,
+        now: i64,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+fn writer() -> &'static std::sync::mpsc::Sender<WriteJob> {
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<WriteJob>> =
+        std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<WriteJob>();
+        let _ = std::thread::Builder::new()
+            .name("sonny-picks".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        WriteJob::Pick {
+                            file,
+                            list,
+                            name,
+                            now,
+                        } => persist_pick(&file, &list, &name, now),
+                        WriteJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn flush_writes() {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    if writer().send(WriteJob::Flush(done_tx)).is_ok() {
+        let _ = done_rx.recv();
+    }
+}
+
+#[cfg(test)]
+static PERSIST_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn persist_pick(file: &Path, list: &str, name: &str, now: i64) {
+    #[cfg(test)]
+    PERSIST_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut all: serde_json::Value = (std::fs::read(file).ok())
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let list_map = all
+        .as_object_mut()
+        .expect("object")
+        .entry(list.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if !list_map.is_object() {
+        *list_map = serde_json::json!({});
+    }
+    let list_obj = list_map.as_object_mut().expect("object");
+    let prev_times = list_obj
+        .get(name)
+        .and_then(|entry| entry["times"].as_u64())
+        .unwrap_or(0);
+    list_obj.insert(
+        name.to_owned(),
+        serde_json::json!({"times": prev_times + 1, "last": now}),
+    );
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let next = file.with_extension(format!("{}.next", std::process::id()));
+    if std::fs::write(&next, format!("{all}\n")).is_ok() {
+        let _ = std::fs::rename(&next, file);
     }
 }
 
@@ -370,6 +434,29 @@ mod tests {
             Picks::kept(&file, "models").on.is_empty(),
             "one list's picks are its own"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picks_pick_reads_once_and_persists_off_thread() {
+        let dir = std::env::temp_dir().join(format!("sonny-picks-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("picks.json");
+        let mut picks = Picks::kept(&file, "commands");
+        let before = PERSIST_READS.load(std::sync::atomic::Ordering::Relaxed);
+        picks.pick("/sky", 1_000);
+        // In-memory state updates immediately without waiting on disk.
+        assert_eq!(picks.weight("/sky", 1_000), 1.0);
+        // Flushing completes the single background read-merge-write.
+        flush_writes();
+        let after = PERSIST_READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after - before,
+            1,
+            "each pick reads picks.json once, not twice"
+        );
+        let reloaded = Picks::kept(&file, "commands");
+        assert_eq!(reloaded.on["/sky"], (1, 1_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
