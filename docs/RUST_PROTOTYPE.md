@@ -1780,7 +1780,12 @@ does not, and each is one op:
   event kinds (`invalid_follow_kinds` otherwise), the follow receives only
   those, in replay and live; `follow_live` and `pruned` still come. A
   controller that never reads streamed text leaves the deltas, most of all
-  events, out of its session's queue. New identities publish their `created` or
+  events, out of its session's queue. From protocol 125, `tools`, a list of
+  one or more tool names (`invalid_follow_tools` otherwise), narrows
+  `tool_started` to calls of those tools, in replay and live; other events
+  come as before. A start carries its call's arguments, up to 2 KiB, so a
+  window that watches every agent for one tool's calls leaves the rest of
+  the fleet's out of its queue. New identities publish their `created` or
   `forked` entry to live followers. A store-level watermark records gaps from
   pruning and deletion even after the owning bot is removed; reading this
   watermark does not scan the fleet. Schema 14 seeds it once from surviving

@@ -62,12 +62,12 @@ use crate::needs;
 use crate::standing;
 
 /// The kinds of event every agent is followed for: those that can start
-/// a wait on the person, a call lifted out of its turn and its end (a
-/// step of it held for the person waits past the turn), a fork made (it
-/// keeps any question open in its source's history), an agent made (who
-/// made it), an agent's closing or deletion, and an answer or close the
-/// ask backfill relates apart from any message (goes with
-/// `asks::RELATED`).
+/// a wait on the person (of calls starting, only questions: [`ASKED`]), a
+/// call lifted out of its turn and its end (a step of it held for the
+/// person waits past the turn), a fork made (it keeps any question open in
+/// its source's history), an agent made (who made it), an agent's closing
+/// or deletion, and an answer or close the ask backfill relates apart from
+/// any message (goes with `asks::RELATED`).
 pub const WIDE: [&str; 10] = [
     "approval_requested",
     "approval_asked",
@@ -81,11 +81,20 @@ pub const WIDE: [&str; 10] = [
     "related",
 ];
 
+/// The only tool whose calls starting every agent is followed for: a
+/// question, which waits on the person. Any other call's start, with its
+/// arguments, matters only once its agent waits, and comes on its own
+/// follow ([`NARROW`]); a question asked then comes on both, and reading
+/// it twice changes nothing.
+const ASKED: [&str; 1] = [crate::asks::TOOL];
+
 /// The kinds of event an agent that waits on the person is followed for as
-/// well, which [`needs::Needs::event`] reads: its calls ending or decided,
-/// which let a held call go or take a question's answer, the person's
-/// words, an answer waiting in its line or taken back, and its turn's end.
-pub const NARROW: [&str; 7] = [
+/// well, which [`needs::Needs::event`] reads: its calls starting, ending or
+/// decided, which let a held call go, close a question or take its answer,
+/// the person's words, an answer waiting in its line or taken back, and its
+/// turn's end.
+pub const NARROW: [&str; 8] = [
+    "tool_started",
     "tool_completed",
     "step_decided",
     "accepted",
@@ -931,9 +940,9 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         .map_or(0, |since| since.as_millis() as u64);
     // From now: where things stand comes from the reads below, and an
     // event that lands while they run is applied after them.
-    // Where the follow of every agent has reached: its kinds are none of
-    // [`NARROW`]'s, so each event of a [`WIDE`] kind is its, in order, while
-    // an agent's own follow may run ahead of it.
+    // Where the follow of every agent has reached: each of its events names
+    // what it follows, in order, while an agent's own follow may run ahead
+    // of it.
     let mut wide_from = json!({"since_ms": now});
     let Some((mut client, mut events, mut lanes)) = follow_wide(socket, wide_from.clone()).await
     else {
@@ -989,7 +998,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             continue;
         };
         let cursor = event["cursor"].clone();
-        if (event["event"].as_str()).is_some_and(|kind| WIDE.contains(&kind)) {
+        if event["following"] == "*.*" {
             wide_from = json!({"after": cursor});
         }
         let Some(bot) = event["bot"].as_str() else {
@@ -1151,7 +1160,7 @@ async fn follow_wide(
     from: Value,
 ) -> Option<(Arc<Client>, agent_client::Events, Lanes)> {
     let (client, events) = Client::connect(socket).await.ok()?;
-    let mut asked = json!({"bot": "*.*", "kinds": WIDE});
+    let mut asked = json!({"bot": "*.*", "kinds": WIDE, "tools": ASKED});
     if let (Some(asked), Some(from)) = (asked.as_object_mut(), from.as_object()) {
         asked.extend(from.clone());
     }
@@ -2012,6 +2021,14 @@ mod tests {
         assert_eq!(shared.waits("shop.lead.side-ab12", false), None);
     }
 
+    /// Whether the follow of every agent delivers `event`, as the daemon
+    /// does: of its kinds, and of calls starting, only questions.
+    fn on_wide(event: &Value) -> bool {
+        (event["event"].as_str()).is_some_and(|kind| WIDE.contains(&kind))
+            && (event["event"] != "tool_started"
+                || ASKED.contains(&event["data"]["name"].as_str().unwrap_or_default()))
+    }
+
     /// An approval held in another project is told the window as the
     /// daemon's event comes, with no read on a timer; one in the window's
     /// own project is not. Every agent is followed for the few events of
@@ -2074,7 +2091,7 @@ mod tests {
                             }
                             Some(mut event) = gone.recv() => {
                                 // The follow of every agent's, naming it.
-                                if (event["event"].as_str()).is_some_and(|kind| WIDE.contains(&kind)) {
+                                if on_wide(&event) {
                                     event["following"] = json!("*.*");
                                 }
                                 write.write_all(format!("{event}\n").as_bytes()).await.unwrap();
@@ -2106,6 +2123,7 @@ mod tests {
             ("follow".into(), json!("*.*"))
         );
         assert_eq!(first["kinds"], json!(WIDE));
+        assert_eq!(first["tools"], json!(ASKED));
         // Then those at work, closed ones too.
         while requests.recv().await.unwrap().1["active"] != true {}
         // A second window of the store hears the first: it follows nothing.
@@ -2136,7 +2154,9 @@ mod tests {
                 "after": after, "kinds": NARROW})
             );
         }
-        // Allowed, they start: no one waits, and a new connection.
+        // Allowed, they start: no one waits, and a new connection, on from
+        // the last event the follow of every agent gave (the starts were
+        // each agent's own).
         go.send(started("tally.readme", "c1", 9)).unwrap();
         go.send(started("site.fix", "c2", 10)).unwrap();
         tokio::time::timeout(wait, heard.wait_for(|shared| shared.agents.is_empty()))
@@ -2154,7 +2174,7 @@ mod tests {
                 follow["bot"].clone(),
                 follow["after"].clone()
             ),
-            (2, "follow".into(), json!("*.*"), json!(10))
+            (2, "follow".into(), json!("*.*"), json!(8))
         );
         // The first window closes: the second follows on, on its own.
         drop(open);
@@ -2395,7 +2415,7 @@ mod tests {
                                 }
                             }
                             Some(mut event) = gone.recv() => {
-                                if (event["event"].as_str()).is_some_and(|kind| WIDE.contains(&kind)) {
+                                if on_wide(&event) {
                                     event["following"] = json!("*.*");
                                 }
                                 write.write_all(format!("{event}\n").as_bytes()).await.unwrap();
@@ -2566,7 +2586,7 @@ mod tests {
                                 }
                             }
                             Some(mut event) = gone.recv() => {
-                                if (event["event"].as_str()).is_some_and(|kind| WIDE.contains(&kind)) {
+                                if on_wide(&event) {
                                     event["following"] = json!("*.*");
                                 }
                                 write.write_all(format!("{event}\n").as_bytes()).await.unwrap();

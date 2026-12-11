@@ -904,6 +904,9 @@ enum Command {
         /// Only events of these kinds, when given; notices about the
         /// stream itself (`follow_live`, `pruned`) always come.
         kinds: Option<Vec<String>>,
+        /// Of calls starting, only these tools', when given: any other
+        /// tool's `tool_started` passes the follow by. Other events come.
+        tools: Option<Vec<String>>,
     },
     /// Block this request until the handles resolve; the response carries
     /// the same result shape as the wait tool.
@@ -9319,6 +9322,7 @@ impl Service {
                 after,
                 since_ms,
                 kinds,
+                tools,
             } => {
                 if after < 0 {
                     return fail_with("invalid_event_page", "after must be 0 or more");
@@ -9333,6 +9337,11 @@ impl Service {
                         "invalid_follow_kinds",
                         "kinds must name one or more event kinds",
                     );
+                }
+                if tools.as_ref().is_some_and(|tools| {
+                    tools.is_empty() || tools.iter().any(|tool| name("tool", tool).is_err())
+                }) {
+                    return fail_with("invalid_follow_tools", "tools must name one or more tools");
                 }
                 // `*` follows every bot from a store-wide cursor, and a GLOB
                 // pattern the bots it names, any made later too.
@@ -9355,10 +9364,17 @@ impl Service {
                     }
                     None => after,
                 };
-                let wanted = kinds.clone().map(|kinds| kinds.into_iter().collect());
-                let sub = self
-                    .hub
-                    .subscribe(&bot, session, output.clone(), after, wanted);
+                let set = |names: &Option<Vec<String>>| {
+                    names.clone().map(std::collections::HashSet::from_iter)
+                };
+                let sub = (self.hub).subscribe(
+                    &bot,
+                    session,
+                    output.clone(),
+                    after,
+                    set(&kinds),
+                    set(&tools),
+                );
                 let (store, hub, replay_bot, output) =
                     (store.clone(), self.hub.clone(), bot.clone(), output.clone());
                 let replay_sub = sub.clone();
@@ -9368,7 +9384,7 @@ impl Service {
                     }
                 }));
                 sub.lock().unwrap().set_replay(task);
-                Ok(json!({"following":bot,"after":after,"kinds":kinds}))
+                Ok(json!({"following":bot,"after":after,"kinds":kinds,"tools":tools}))
             }
             command @ Command::Submit { .. } => {
                 self.submit(command, None, session, output, id, bound, workspace_error)
@@ -13622,7 +13638,9 @@ mod tests {
             lines
         });
         for name in std::iter::once(hub::ALL).chain(names.iter().map(String::as_str)) {
-            let sub = service.hub.subscribe(name, 1, output.clone(), 0, None);
+            let sub = service
+                .hub
+                .subscribe(name, 1, output.clone(), 0, None, None);
             replay(store.clone(), service.hub.clone(), name.to_owned(), sub)
                 .await
                 .unwrap();
@@ -13690,7 +13708,9 @@ mod tests {
             }
             lines
         });
-        let sub = service.hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = service
+            .hub
+            .subscribe(hub::ALL, 1, output.clone(), 0, None, None);
         replay(store.clone(), service.hub.clone(), hub::ALL.to_owned(), sub)
             .await
             .unwrap();
@@ -13772,7 +13792,14 @@ mod tests {
                     .await
             }
         });
-        let sub = hub.subscribe(hub::ALL, 1, Output::writer(tokio::io::sink()), 0, None);
+        let sub = hub.subscribe(
+            hub::ALL,
+            1,
+            Output::writer(tokio::io::sink()),
+            0,
+            None,
+            None,
+        );
         let paging = tokio::spawn(replay(store.clone(), hub.clone(), hub::ALL.to_owned(), sub));
         while seats.available_permits() > 0 {
             tokio::task::yield_now().await;
@@ -13812,7 +13839,7 @@ mod tests {
             queued += 1;
         }
         let closed = output.subscribe_closed();
-        let sub = hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = hub.subscribe(hub::ALL, 1, output.clone(), 0, None, None);
         let paging = tokio::spawn(replay(store.clone(), hub.clone(), hub::ALL.to_owned(), sub));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -13871,7 +13898,7 @@ mod tests {
         let follower = Output::writer(near);
         let sub = service
             .hub
-            .subscribe(hub::ALL, 2, follower.clone(), 0, None);
+            .subscribe(hub::ALL, 2, follower.clone(), 0, None, None);
         let paging = tokio::spawn(replay(
             store.clone(),
             service.hub.clone(),
@@ -13934,7 +13961,9 @@ mod tests {
         // The session follows every bot, but its replay has not caught up:
         // the publisher passes it by.
         let output = Output::writer(tokio::io::sink());
-        let sub = service.hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = service
+            .hub
+            .subscribe(hub::ALL, 1, output.clone(), 0, None, None);
         let command = create("Bob", &dir);
         let bound = service.admission_sends(&command, &json!(0), 1);
         assert_eq!(bound.events.packets, 1);
@@ -13982,7 +14011,9 @@ mod tests {
             }
             lines
         });
-        let sub = service.hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = service
+            .hub
+            .subscribe(hub::ALL, 1, output.clone(), 0, None, None);
         replay(store.clone(), service.hub.clone(), hub::ALL.to_owned(), sub)
             .await
             .unwrap();

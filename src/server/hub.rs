@@ -25,6 +25,9 @@ pub struct Subscription {
     /// The event kinds it asked for, when it asked for some: others pass
     /// it by. Notices about the stream itself always reach it.
     kinds: Option<Arc<HashSet<String>>>,
+    /// The tools whose calls' starts it asked for, when it asked for some:
+    /// any other tool's `tool_started` passes it by.
+    tools: Option<Arc<HashSet<String>>>,
     /// The GLOB pattern it follows, when it names bots by one: a replay
     /// reads every bot's events and passes the others by, as the publisher
     /// does.
@@ -70,9 +73,19 @@ impl<'a> Encoding<'a> {
     }
 }
 /// Whether `event` is one of `kinds`, or any event when none were named,
+/// not a call of a tool other than `tools` starting, when they were named,
 /// of a bot `pattern` matches when one was.
-fn wanted(kinds: Option<&Arc<HashSet<String>>>, pattern: Option<&Arc<str>>, event: &Value) -> bool {
+fn wanted(
+    kinds: Option<&Arc<HashSet<String>>>,
+    tools: Option<&Arc<HashSet<String>>>,
+    pattern: Option<&Arc<str>>,
+    event: &Value,
+) -> bool {
     kinds.is_none_or(|kinds| (event["event"].as_str()).is_some_and(|kind| kinds.contains(kind)))
+        && tools.is_none_or(|tools| {
+            event["event"] != "tool_started"
+                || (event["data"]["name"].as_str()).is_some_and(|tool| tools.contains(tool))
+        })
         && pattern
             .is_none_or(|pattern| (event["bot"].as_str()).is_some_and(|bot| glob(pattern, bot)))
 }
@@ -582,6 +595,7 @@ impl Hub {
         output: Output,
         after: i64,
         kinds: Option<HashSet<String>>,
+        tools: Option<HashSet<String>>,
     ) -> Sub {
         let mut inner = self.inner.lock().unwrap();
         inner
@@ -598,6 +612,7 @@ impl Hub {
             session,
             output,
             kinds: kinds.map(Arc::new),
+            tools: tools.map(Arc::new),
             pattern: is_pattern(bot).then(|| Arc::from(bot)),
             live: false,
             cancelled: false,
@@ -729,7 +744,7 @@ impl Hub {
                 if let Some(c) = cursor {
                     s.last_cursor = c;
                 }
-                if !wanted(s.kinds.as_ref(), None, event.event) {
+                if !wanted(s.kinds.as_ref(), s.tools.as_ref(), None, event.event) {
                     continue;
                 }
                 (s.session, s.output.clone(), s.pattern.clone())
@@ -875,7 +890,7 @@ enum Switch {
 pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()> {
     let reader = store.reader();
     loop {
-        let (session, output, after, kinds, pattern) = {
+        let (session, output, after, kinds, tools, pattern) = {
             let s = sub.lock().unwrap();
             if s.cancelled {
                 return Ok(());
@@ -886,6 +901,7 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
                 s.output.clone(),
                 s.last_cursor,
                 s.kinds.clone(),
+                s.tools.clone(),
                 pattern,
             )
         };
@@ -987,8 +1003,8 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
                 return Ok(());
             }
         }
-        for event in
-            (events.into_iter()).filter(|event| wanted(kinds.as_ref(), pattern.as_ref(), event))
+        for event in (events.into_iter())
+            .filter(|event| wanted(kinds.as_ref(), tools.as_ref(), pattern.as_ref(), event))
         {
             if output
                 .send(followed(event, pattern.as_ref()))
@@ -1011,7 +1027,7 @@ mod tests {
     #[tokio::test]
     async fn counting_deliveries_waits_for_no_replay() {
         let hub = Hub::default();
-        let sub = hub.subscribe("B", 1, Output::writer(tokio::io::sink()), 0, None);
+        let sub = hub.subscribe("B", 1, Output::writer(tokio::io::sink()), 0, None, None);
         // A replay holds its subscription's lock across a store page.
         let (locked, inside) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
@@ -1034,13 +1050,26 @@ mod tests {
         assert_eq!(deliveries, Ok((1, 0)));
     }
 
+    #[test]
+    fn a_follow_that_names_tools_passes_other_tools_starting_by() {
+        let tools = Some(Arc::new(["ask".to_owned()].into()));
+        let wants = |kind: &str, tool: &str| {
+            let event = json!({"event": kind, "data": {"name": tool}});
+            wanted(None, tools.as_ref(), None, &event)
+        };
+        assert!(wants("tool_started", "ask"));
+        assert!(!wants("tool_started", "shell"));
+        // Other kinds come whatever they name.
+        assert!(wants("tool_completed", "shell"));
+    }
+
     #[tokio::test]
     async fn a_follow_that_names_kinds_gets_only_those() {
         use tokio::io::AsyncBufReadExt;
         let hub = Hub::default();
         let (near, far) = tokio::io::duplex(4096);
         let kinds = ["turn_finished".to_owned()].into_iter().collect();
-        let sub = hub.subscribe(ALL, 1, Output::writer(near), 0, Some(kinds));
+        let sub = hub.subscribe(ALL, 1, Output::writer(near), 0, Some(kinds), None);
         sub.lock().unwrap().live = true;
         let event = |cursor: i64, kind: &str| json!({"cursor": cursor, "bot": "B", "event": kind});
         hub.live("B", json!({"bot": "B", "event": "text_delta"}))
@@ -1061,7 +1090,7 @@ mod tests {
         use tokio::io::AsyncBufReadExt;
         let hub = Hub::default();
         let (near, far) = tokio::io::duplex(4096);
-        let sub = hub.subscribe("shop.*", 1, Output::writer(near), 0, None);
+        let sub = hub.subscribe("shop.*", 1, Output::writer(near), 0, None, None);
         sub.lock().unwrap().live = true;
         assert_eq!(hub.deliveries("shop.a", 1), 1);
         assert_eq!(hub.deliveries("web.a", 1), 0);
@@ -1083,8 +1112,8 @@ mod tests {
         assert_eq!(followed(event(2, "shop.a"), None), event(2, "shop.a"));
         // A replayed page passes the other bots' by too.
         let pattern: Arc<str> = Arc::from("shop.*");
-        assert!(!wanted(None, Some(&pattern), &event(3, "web.a")));
-        assert!(wanted(None, Some(&pattern), &event(3, "shop.b")));
+        assert!(!wanted(None, None, Some(&pattern), &event(3, "web.a")));
+        assert!(wanted(None, None, Some(&pattern), &event(3, "shop.b")));
         // Its session closing leaves no pattern behind.
         hub.close_session(1);
         assert!(hub.inner.lock().unwrap().patterns.is_empty());
@@ -1099,7 +1128,7 @@ mod tests {
             let (output, lines) = Output::in_process();
             // The third names kinds the event is not: it gets nothing.
             let kinds = (session == 3).then(|| ["turn_finished".to_owned()].into());
-            let sub = hub.subscribe("B", session, output.clone(), 0, kinds);
+            let sub = hub.subscribe("B", session, output.clone(), 0, kinds, None);
             sub.lock().unwrap().live = true;
             sessions.push((output, lines));
         }
@@ -1126,7 +1155,7 @@ mod tests {
         let mut outputs = Vec::new();
         for session in 1..=2 {
             let (output, _lines) = Output::in_process();
-            let sub = hub.subscribe("B", session, output.clone(), 0, None);
+            let sub = hub.subscribe("B", session, output.clone(), 0, None, None);
             sub.lock().unwrap().live = true;
             outputs.push(output);
         }
@@ -1488,8 +1517,8 @@ mod tests {
             let hub = Hub::default();
             let output = || Output::writer(tokio::io::sink());
             for bot in 0..bots {
-                hub.subscribe(&format!("b{bot}"), 1, output(), 0, None);
-                hub.subscribe(&format!("b{bot}"), 2 + bot, output(), 0, None);
+                hub.subscribe(&format!("b{bot}"), 1, output(), 0, None, None);
+                hub.subscribe(&format!("b{bot}"), 2 + bot, output(), 0, None, None);
             }
             let started = std::time::Instant::now();
             for bot in 0..bots {
@@ -1512,9 +1541,9 @@ mod tests {
     async fn an_ended_follow_leaves_nothing_for_its_session_to_close() {
         let hub = Hub::default();
         let output = || Output::writer(tokio::io::sink());
-        let sub = hub.subscribe("Ann", 1, output(), 0, None);
-        hub.subscribe("Bob", 1, output(), 0, None);
-        hub.subscribe("Bob", 2, output(), 0, None);
+        let sub = hub.subscribe("Ann", 1, output(), 0, None, None);
+        hub.subscribe("Bob", 1, output(), 0, None, None);
+        hub.subscribe("Bob", 2, output(), 0, None, None);
         hub.unsubscribe("Ann", 1);
         assert!(sub.lock().unwrap().cancelled);
         assert_eq!(hub.deliveries("Bob", 1), 1);

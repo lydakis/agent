@@ -226,6 +226,31 @@ class DaemonTests(ModelFixture):
         refused = ends.request('follow', bot='*', after=0, kinds=[])
         self.assertEqual(refused['error'], 'invalid_follow_kinds')
 
+    def test_a_follow_that_names_tools_gets_only_their_calls_starting(self):
+        client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo')
+        self.addCleanup(client.close)
+        client.request('create', bot='Alice', workspace=str(self.path), tools=['echo', 'shell'])
+        first = client.request('submit', bot='Alice', request_id='a', prompt='shellecho:true|hi')['result']['message']
+        client.finished(first)
+        # One call of each tool starts and ends: only the echo's start comes,
+        # every end still does, in replay and live.
+        calls = Connection(client.socket_path)
+        self.addCleanup(calls.close)
+        kinds = ['tool_started', 'tool_completed']
+        following = calls.request('follow', bot='*', after=0, kinds=kinds, tools=['echo'])['result']
+        self.assertEqual(following['tools'], ['echo'])
+        calls.receive(lambda e: e.get('event') == 'follow_live')
+        said = lambda turn: [(e['event'], e['data'].get('name'), e['data']['call_id'])
+                             for e in calls.durable if e.get('turn') == turn]
+        ended = [('tool_completed', None, 'shell-1'), ('tool_completed', None, 'echo-1')]
+        self.assertEqual(said(first), [('tool_started', 'echo', 'echo-1'), *ended])
+        second = client.request('submit', bot='Alice', request_id='b', prompt='shellecho:true|hi')['result']['message']
+        calls.receive(lambda e: e.get('event') == 'tool_completed' and e.get('turn') == second
+                      and e['data']['call_id'] == 'echo-1')
+        self.assertEqual(said(second), [('tool_started', 'echo', 'echo-1'), *ended])
+        refused = calls.request('follow', bot='*', after=0, tools=[])
+        self.assertEqual(refused['error'], 'invalid_follow_tools')
+
     def test_a_follow_widened_from_where_a_narrow_replay_ended_repeats_nothing(self):
         client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo')
         self.addCleanup(client.close)

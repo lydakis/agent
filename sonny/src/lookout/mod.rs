@@ -1421,7 +1421,7 @@ impl Service {
         let (notes_lost, mut lost_notes) = tokio::sync::mpsc::channel::<()>(1);
         // Its answer is awaited beside the events too: the replay may come
         // ahead of it.
-        let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
+        let follow = json!({"bot": "*", "after": after, "kinds": KINDS, "tools": TOOLS});
         let mut following = Aborting(tokio::spawn({
             let client = client.clone();
             async move { client.request("follow", follow).await }
@@ -2807,6 +2807,18 @@ const KINDS: [&str; 14] = [
     "lifted_ended",
     "approval_requested",
     "approval_asked",
+];
+
+/// The tools whose calls starting a lookout reads: a margin note, a
+/// question, a follow or commons rewrite, and an agent closing others.
+/// Any other call's start, with its arguments, is no news here; every
+/// call's end still is.
+const TOOLS: [&str; 5] = [
+    crate::margin::TOOL,
+    crate::asks::TOOL,
+    crate::served::FOLLOWS,
+    crate::served::COMMONS,
+    crate::resolved::TOOL,
 ];
 
 /// The most of the log `status` reads, from its end.
