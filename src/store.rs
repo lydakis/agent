@@ -28,11 +28,11 @@ pub use db::{
     EVENT_PAGE_KINDS, ElisionPlan, FOLDERS_JSON, Flag, Fork, Gate, Gated, HOLD_MAX_MS, Halt,
     Halted, Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, LostRow, MAX_GATES, Messages,
     NEVER_ASKS, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Placed, Plan, Planning, ProcessKind,
-    ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim, RelatesTo, Replaced,
-    Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step,
-    StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer,
-    Translation, TurnBudget, TurnOptions, Unproven, UsageQuery, Waiting, Wake, Window, Work,
-    cache_hit, glob, listed_command, share, unserved,
+    ProcessesPage, Publication, PublishedEvent, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim,
+    RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable,
+    Spend, Started, Step, StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER,
+    TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions, Unproven, UsageQuery,
+    Waiting, Wake, Window, Work, cache_hit, glob, listed_command, share, unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;
@@ -1005,6 +1005,7 @@ impl Store {
                         let mut deferred = None;
                         while let Some(job) = deferred.take().or_else(|| receiver.blocking_recv()) {
                             group.push(job);
+                            let changes_before = db.total_changes();
                             let begun = db.begin_group();
                             if begun.is_ok() {
                                 let mut ran = 0;
@@ -1091,9 +1092,13 @@ impl Store {
                             for job in group.drain(..) {
                                 job.answer(failure.as_ref());
                             }
-                            let _ = db.publish_since(&mut watermark, |publication| {
-                                publisher.blocking_send(publication).is_ok()
-                            });
+                            if failure.is_none()
+                                && (db.total_changes() != changes_before || db.has_publications())
+                            {
+                                let _ = db.publish_since(&mut watermark, |publication| {
+                                    publisher.blocking_send(publication).is_ok()
+                                });
+                            }
                         }
                         // What it holds for calls still running is kept,
                         // and it closes, before the owner lock is let go.
@@ -1969,9 +1974,13 @@ mod tests {
         while let Ok(publication) = publications.try_recv() {
             // A turn's end, or a message's that ended in line.
             if let Publication::Event(event) = publication {
-                match event["event"].as_str() {
-                    Some("turn_finished") => terminal.push(event["turn"].as_i64().unwrap()),
-                    Some("message_ended") => terminal.push(event["message"].as_i64().unwrap()),
+                match event.kind() {
+                    "turn_finished" => {
+                        terminal.push(event.parse().unwrap()["turn"].as_i64().unwrap())
+                    }
+                    "message_ended" => {
+                        terminal.push(event.parse().unwrap()["message"].as_i64().unwrap())
+                    }
                     _ => {}
                 }
             }

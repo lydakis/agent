@@ -28,7 +28,7 @@ use crate::{
     Error, Result,
     codec::Family,
     fail, fail_with,
-    output::Reply,
+    output::{Frame, Reply},
     provider::{ToolCall, Usage},
     tools::{Choice, Declared, Outcome, Select, Sets, ToolList, ToolSet},
 };
@@ -1943,13 +1943,89 @@ fn ended_as(result: &Value) -> Value {
     }
     Value::Object(ended)
 }
+/// Where a short string field of a [`PublishedEvent`] lives: inline in its
+/// encoded JSON line when it needed no escaping (every normal bot name and
+/// event kind), or decoded alongside it when it did.
+#[derive(Debug, Clone)]
+enum Field {
+    Inline(usize, usize),
+    Owned(String),
+}
+/// One committed durable event, already encoded as its JSON line so neither
+/// the storage worker nor the publisher parses `data` into a `Value` tree or
+/// re-encodes it for delivery.
+#[derive(Debug, Clone)]
+pub struct PublishedEvent {
+    cursor: i64,
+    bot: Field,
+    kind: Field,
+    /// The JSON object line, ending in `}\n`.
+    line: Bytes,
+}
+impl PublishedEvent {
+    /// Its durable store cursor.
+    pub fn cursor(&self) -> i64 {
+        self.cursor
+    }
+    /// The bot this event belongs to.
+    pub fn bot(&self) -> &str {
+        match &self.bot {
+            Field::Inline(start, end) => std::str::from_utf8(&self.line[*start..*end])
+                .expect("inline bot field is valid utf-8"),
+            Field::Owned(value) => value,
+        }
+    }
+    /// The event kind (`event` field).
+    pub fn kind(&self) -> &str {
+        match &self.kind {
+            Field::Inline(start, end) => std::str::from_utf8(&self.line[*start..*end])
+                .expect("inline event kind is valid utf-8"),
+            Field::Owned(value) => value,
+        }
+    }
+    /// Its encoded JSON line, newline included.
+    pub fn line(&self) -> &[u8] {
+        &self.line
+    }
+    /// This event as a [`Frame`] ready to queue on any session without
+    /// copying its bytes. Fails with `event_size_limit` if it exceeds
+    /// `MAX_EVENT`.
+    pub fn frame(&self) -> Result<Frame> {
+        Frame::from_bytes(self.line.clone())
+    }
+    /// This event with `"following": pattern` spliced before its closing
+    /// `}\n`, for followers of a GLOB pattern.
+    pub fn followed_frame(&self, pattern: &str) -> Result<Frame> {
+        Frame::with_following(&self.line, pattern)
+    }
+    /// Parse this event's JSON line back into a `Value`.
+    pub fn parse(&self) -> Result<Value> {
+        Ok(serde_json::from_slice(&self.line)?)
+    }
+    /// Build a [`PublishedEvent`] from an already-constructed event `Value`.
+    pub fn from_value(entry: &Value) -> Result<Self> {
+        let cursor = entry["cursor"]
+            .as_i64()
+            .ok_or_else(|| Error::new("invalid_event"))?;
+        let bot = entry["bot"].as_str().unwrap_or_default().to_owned();
+        let kind = entry["event"].as_str().unwrap_or_default().to_owned();
+        let mut bytes = serde_json::to_vec(entry)?;
+        bytes.push(b'\n');
+        Ok(Self {
+            cursor,
+            bot: Field::Owned(bot),
+            kind: Field::Owned(kind),
+            line: Bytes::from(bytes),
+        })
+    }
+}
 /// What the storage worker hands to the publisher after each job, in commit
 /// order: every durable event committed past its watermark, how far that
 /// covers when the newest were removed first, then the outcomes of turns
 /// that job ended, for their waiters.
 #[derive(Debug)]
 pub enum Publication {
-    Event(Value),
+    Event(PublishedEvent),
     /// Every event up to this cursor was published or removed before it
     /// could be: a job that deletes events can share a group with the job
     /// that wrote them.
@@ -4681,6 +4757,101 @@ fn stored_entry(
     event
 }
 
+fn push_i64(buf: &mut Vec<u8>, value: i64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    if value < 0 {
+        buf.push(b'-');
+    }
+    let mut n = value.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&digits[at..]);
+}
+
+/// Write `value` as a JSON string into `buf`, returning its inline slice when
+/// no character needed escaping so callers do not allocate a second copy.
+fn push_json_str(buf: &mut Vec<u8>, value: &str) -> Field {
+    let needs_escape = value.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\');
+    if !needs_escape {
+        buf.push(b'"');
+        let start = buf.len();
+        buf.extend_from_slice(value.as_bytes());
+        let end = buf.len();
+        buf.push(b'"');
+        Field::Inline(start, end)
+    } else {
+        serde_json::to_writer(&mut *buf, value).expect("writing to Vec cannot fail");
+        Field::Owned(value.to_owned())
+    }
+}
+
+/// Encode a stored event row straight into its JSON line, matching
+/// [`stored_entry`]'s exact key order and wire format without parsing `data`
+/// into a `serde_json::Value` tree unless [`spelled`] must expand held texts
+/// or `data` contains a raw newline.
+#[allow(clippy::too_many_arguments)]
+fn encode_stored_entry(
+    conn: &Connection,
+    cursor: i64,
+    bot: &str,
+    turn: Option<i64>,
+    message: Option<i64>,
+    kind: &str,
+    data: &str,
+    written_ms: Option<i64>,
+) -> Result<PublishedEvent> {
+    let mut buf = Vec::with_capacity(bot.len() + kind.len() + data.len() + 128);
+    buf.extend_from_slice(br#"{"bot":"#);
+    let bot_field = push_json_str(&mut buf, bot);
+    buf.extend_from_slice(br#","cursor":"#);
+    push_i64(&mut buf, cursor);
+    buf.extend_from_slice(br#","data":"#);
+    if HOLDING.contains(&kind) {
+        let expanded = spelled(conn, kind, serde_json::from_str(data)?)?;
+        serde_json::to_writer(&mut buf, &expanded)?;
+    } else if data.is_empty() || data.bytes().any(|b| b == b'\n' || b == b'\r') {
+        let parsed: Value = serde_json::from_str(data)?;
+        serde_json::to_writer(&mut buf, &parsed)?;
+    } else {
+        buf.extend_from_slice(data.as_bytes());
+    }
+    buf.extend_from_slice(br#","event":"#);
+    let kind_field = push_json_str(&mut buf, kind);
+    if let Some(message) = message {
+        buf.extend_from_slice(br#","message":"#);
+        push_i64(&mut buf, message);
+    }
+    buf.extend_from_slice(br#","turn":"#);
+    match turn {
+        Some(turn) => push_i64(&mut buf, turn),
+        None => buf.extend_from_slice(b"null"),
+    }
+    if let Some(written_ms) = written_ms {
+        buf.extend_from_slice(br#","written_ms":"#);
+        push_i64(&mut buf, written_ms);
+    }
+    buf.extend_from_slice(b"}\n");
+    Ok(PublishedEvent {
+        cursor,
+        bot: bot_field,
+        kind: kind_field,
+        line: Bytes::from(buf),
+    })
+}
+
+fn row_str<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> rusqlite::Result<&'a str> {
+    row.get_ref(col)?.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
 /// What packing does next (see [`Database::to_pack`]).
 pub enum Pack {
     /// Items to pack, or to unpack.
@@ -5738,6 +5909,15 @@ impl Database {
     pub fn announce(&mut self, bot: &str, turn: i64, outcome: Value) {
         self.outcomes.push((bot.to_owned(), turn, outcome));
     }
+    /// Total rows changed on this connection since open, to skip a
+    /// publication pass after a read-only group.
+    pub(crate) fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
+    /// Whether any non-event publication waits to go out after this group.
+    pub(crate) fn has_publications(&self) -> bool {
+        !self.served.is_empty() || !self.stepped.is_empty() || !self.outcomes.is_empty()
+    }
     /// Hand everything the last job committed to the publisher, in commit
     /// order: events past the watermark, then announcements for serving
     /// approvers, then announced outcomes. Only committed rows are read, so
@@ -5756,21 +5936,16 @@ impl Database {
             let mut delivered = 0;
             while let Some(row) = rows.next()? {
                 let cursor: i64 = row.get(0)?;
-                let kind: String = row.get(3)?;
-                let data = spelled(
+                let event = encode_stored_entry(
                     &self.conn,
-                    &kind,
-                    serde_json::from_str(&row.get::<_, String>(4)?)?,
-                )?;
-                let event = stored_entry(
                     cursor,
-                    &row.get::<_, String>(1)?,
+                    row_str(row, 1)?,
                     row.get(2)?,
                     row.get(6)?,
-                    &kind,
-                    data,
+                    row_str(row, 3)?,
+                    row_str(row, 4)?,
                     row.get(5)?,
-                );
+                )?;
                 *watermark = cursor;
                 delivered += 1;
                 if !sink(Publication::Event(event)) {
@@ -28791,5 +28966,190 @@ mod tests {
         assert_eq!(planned_calls(anthropic), ["t1", "t2"]);
         let text = br#"{"role":"user","content":"plain"}"#;
         assert!(planned_calls(text).is_empty());
+    }
+
+    #[test]
+    fn published_events_match_stored_entry_bytes_for_every_shape() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        // Seed held texts for configure_pending / configure_failed so spelled()
+        // expands instructions, compaction_instructions, and declare.
+        let held_data = holding(
+            &db.conn,
+            json!({
+                "configure_pending": {
+                    "instructions": "be \"precise\" \\ fast\nline2",
+                    "compaction_instructions": "keep facts",
+                    "declare": [{"name": "ping", "description": "say pong"}]
+                }
+            }),
+        )
+        .unwrap();
+        assert!(held_data.get("texts").is_some());
+
+        let cases = [
+            (
+                1,
+                "Bob",
+                Some(7),
+                None,
+                "message",
+                json!({"text": "hello", "n": 42}).to_string(),
+                Some(1_700_000_000_123),
+            ),
+            (
+                2,
+                "shop.worker-1",
+                None,
+                Some(99),
+                "queued",
+                json!({"delivery": "queue"}).to_string(),
+                Some(1_700_000_000_456),
+            ),
+            (
+                3,
+                "Bob",
+                Some(11),
+                Some(12),
+                "message_ended",
+                json!({"status": "completed"}).to_string(),
+                None,
+            ),
+            (
+                4,
+                "αβγ",
+                Some(0),
+                Some(-1),
+                "custom_α",
+                json!({"unicode": "✓"}).to_string(),
+                Some(0),
+            ),
+            (
+                5,
+                "a\"b\\c\n\t\x01",
+                Some(i64::MIN),
+                Some(i64::MAX),
+                "kind\"\\with\x02ctrl",
+                json!({"ok": true}).to_string(),
+                Some(i64::MAX),
+            ),
+            (
+                6,
+                "Bob",
+                None,
+                None,
+                "configure_pending",
+                held_data.to_string(),
+                Some(10),
+            ),
+            (
+                7,
+                "Bob",
+                None,
+                None,
+                "configure_failed",
+                json!({"reason": "no_held_texts"}).to_string(),
+                Some(20),
+            ),
+            // Manually inserted pretty-printed JSON with raw newlines must
+            // still publish as a single compact JSONL line.
+            (
+                8,
+                "Bob",
+                Some(1),
+                None,
+                "fixture",
+                "{\n  \"a\": 1,\r\n  \"b\": \"x\"\n}".to_owned(),
+                Some(30),
+            ),
+        ];
+
+        for (cursor, bot, turn, message, kind, data, written_ms) in &cases {
+            let published = encode_stored_entry(
+                &db.conn,
+                *cursor,
+                bot,
+                *turn,
+                *message,
+                kind,
+                data,
+                *written_ms,
+            )
+            .unwrap();
+            let expected_data =
+                spelled(&db.conn, kind, serde_json::from_str(data).unwrap()).unwrap();
+            let expected = stored_entry(
+                *cursor,
+                bot,
+                *turn,
+                *message,
+                kind,
+                expected_data,
+                *written_ms,
+            );
+            let expected_frame = Frame::encode(&expected).unwrap();
+            assert_eq!(published.cursor(), *cursor);
+            assert_eq!(published.bot(), *bot);
+            assert_eq!(published.kind(), *kind);
+            assert_eq!(
+                published.line(),
+                expected_frame.bytes(),
+                "cursor={cursor} kind={kind}"
+            );
+            assert_eq!(published.parse().unwrap(), expected);
+            assert!(
+                !published.line()[..published.line().len() - 1].contains(&b'\n'),
+                "single JSONL line"
+            );
+            // Pattern-spliced frame must parse equal to inserting "following".
+            for pattern in ["shop.*", "a\"b\\c\n*"] {
+                let spliced = published.followed_frame(pattern).unwrap();
+                let mut tagged = expected.clone();
+                tagged["following"] = Value::from(pattern);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(spliced.bytes()).unwrap(),
+                    tagged
+                );
+            }
+        }
+
+        // End-to-end through SQLite `publish_since`, including held texts.
+        db.conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        for (cursor, bot, turn, message, kind, data, written_ms) in &cases {
+            db.conn
+                .execute(
+                    "INSERT INTO events(id,bot,turn,message,kind,data,written_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![cursor, bot, turn, message, kind, data, written_ms],
+                )
+                .unwrap();
+        }
+        let mut watermark = 0;
+        let mut published = Vec::new();
+        db.publish_since(&mut watermark, |p| {
+            if let Publication::Event(event) = p {
+                published.push(event);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(published.len(), cases.len());
+        assert_eq!(watermark, 8);
+        for (got, (cursor, bot, turn, message, kind, data, written_ms)) in
+            published.iter().zip(&cases)
+        {
+            let expected_data =
+                spelled(&db.conn, kind, serde_json::from_str(data).unwrap()).unwrap();
+            let expected = stored_entry(
+                *cursor,
+                bot,
+                *turn,
+                *message,
+                kind,
+                expected_data,
+                *written_ms,
+            );
+            assert_eq!(got.line(), Frame::encode(&expected).unwrap().bytes());
+            assert_eq!(got.bot(), *bot);
+            assert_eq!(got.kind(), *kind);
+        }
     }
 }

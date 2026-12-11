@@ -6,14 +6,14 @@
 use agent_runtime::{
     Error, Result, fail,
     output::{Frame, Output},
-    store::{Database, EVENT_PAGE_KINDS, Served, Store, glob},
+    store::{Database, EVENT_PAGE_KINDS, PublishedEvent, Served, Store, glob},
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -49,24 +49,55 @@ impl Subscription {
     }
 }
 pub type Sub = Arc<Mutex<Subscription>>;
+enum Source<'a> {
+    Published(&'a PublishedEvent),
+    Value(&'a Value),
+}
 /// An event on its way to the sessions that hear it, encoded when the
-/// first of them takes it and kept for the rest.
+/// first of them takes it (or wrapped zero-copy from a pre-encoded durable
+/// event) and kept for the rest.
 pub struct Encoding<'a> {
-    pub event: &'a Value,
+    source: Source<'a>,
     frame: Option<Result<Frame>>,
 }
 impl<'a> Encoding<'a> {
     pub fn of(event: &'a Value) -> Self {
-        Self { event, frame: None }
+        Self {
+            source: Source::Value(event),
+            frame: None,
+        }
     }
-    /// Its JSON line, encoded on the first call.
+    pub fn published(event: &'a PublishedEvent) -> Self {
+        Self {
+            source: Source::Published(event),
+            frame: None,
+        }
+    }
+    fn kind(&self) -> Option<&'a str> {
+        match self.source {
+            Source::Published(event) => Some(event.kind()),
+            Source::Value(event) => event["event"].as_str(),
+        }
+    }
+    /// Its JSON line, encoded on the first call or wrapped without copying
+    /// from a pre-encoded durable event.
     pub fn frame(&mut self) -> Result<&Frame> {
-        let event = self.event;
+        let source = &self.source;
         (self
             .frame
-            .get_or_insert_with(|| Frame::encode(event))
+            .get_or_insert_with(|| match source {
+                Source::Published(event) => event.frame(),
+                Source::Value(event) => Frame::encode(event),
+            })
             .as_ref())
         .map_err(Clone::clone)
+    }
+    /// Its JSON line with `"following": pattern` added, for a pattern follower.
+    fn followed_frame(&mut self, pattern: &Arc<str>) -> Result<Frame> {
+        match self.source {
+            Source::Published(event) => event.followed_frame(pattern),
+            Source::Value(event) => Frame::encode(&followed(event.clone(), Some(pattern))),
+        }
     }
 }
 /// Whether `event` is one of `kinds`, or any event when none were named,
@@ -247,6 +278,9 @@ impl Feed {
 #[derive(Clone)]
 pub struct Hub {
     inner: Arc<Mutex<HubInner>>,
+    /// Whether any firehose session is registered, so socket daemons skip
+    /// taking `inner` a second time on every published event.
+    has_firehose: Arc<AtomicBool>,
     /// The newest durable cursor delivered to every live follower.
     published: Arc<watch::Sender<i64>>,
     /// Seats for replay pages on the reader pool: all readers but one, as
@@ -292,6 +326,7 @@ impl Default for Hub {
                 next_lease: seed,
                 ..HubInner::default()
             })),
+            has_firehose: Arc::new(AtomicBool::new(false)),
             published: Arc::default(),
             pages: Arc::new(Semaphore::new(1)),
             counts: Arc::default(),
@@ -573,7 +608,9 @@ impl Hub {
         }
     }
     pub fn add_firehose(&self, session: u64, output: Output) {
-        self.inner.lock().unwrap().firehose.push((session, output));
+        let mut inner = self.inner.lock().unwrap();
+        inner.firehose.push((session, output));
+        self.has_firehose.store(true, Ordering::Release);
     }
     pub fn subscribe(
         &self,
@@ -630,6 +667,8 @@ impl Hub {
     pub fn close_session(&self, session: u64) {
         let mut inner = self.inner.lock().unwrap();
         inner.firehose.retain(|(id, _)| *id != session);
+        self.has_firehose
+            .store(!inner.firehose.is_empty(), Ordering::Release);
         for bot in inner.follows.remove(&session).unwrap_or_default() {
             Self::unfollow(&mut inner, &bot, session);
         }
@@ -687,22 +726,28 @@ impl Hub {
                     || (inner.patterns.iter())
                         .any(|pattern| glob(pattern, bot) && replaying(pattern))))
     }
-    fn firehose(&self) -> Vec<Output> {
-        self.inner
-            .lock()
-            .unwrap()
-            .firehose
-            .iter()
-            .map(|(_, o)| o.clone())
-            .collect()
+    fn firehose(&self) -> Firehose {
+        if !self.has_firehose.load(Ordering::Acquire) {
+            return Firehose::None;
+        }
+        let inner = self.inner.lock().unwrap();
+        match inner.firehose.as_slice() {
+            [] => Firehose::None,
+            [(_, output)] => Firehose::One(output.clone()),
+            many => Firehose::Many(many.iter().map(|(_, o)| o.clone()).collect()),
+        }
     }
     /// Deliver to followers; `cursor` orders durable entries after replay.
-    /// The event is encoded on its first delivery, and every follower
-    /// after queues the same bytes: an event nobody follows is never
-    /// encoded, and one many follow is encoded once.
+    /// The event is encoded on its first delivery (or wrapped zero-copy from
+    /// a pre-encoded durable event), and every follower after queues the same
+    /// bytes: an event nobody follows is never encoded, and one many follow
+    /// is encoded once.
     fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>) {
         let subs: Vec<Sub> = {
             let inner = self.inner.lock().unwrap();
+            if inner.subs.is_empty() {
+                return;
+            }
             let followers = |name: &str| {
                 inner
                     .subs
@@ -719,6 +764,10 @@ impl Hub {
                 .chain(matching)
                 .collect::<Vec<Sub>>()
         };
+        if subs.is_empty() {
+            return;
+        }
+        let kind = event.kind();
         let mut tagged: Vec<(Arc<str>, Result<Frame>)> = Vec::new();
         for sub in subs {
             let (session, output, pattern) = {
@@ -729,7 +778,9 @@ impl Hub {
                 if let Some(c) = cursor {
                     s.last_cursor = c;
                 }
-                if !wanted(s.kinds.as_ref(), None, event.event) {
+                if let Some(kinds) = &s.kinds
+                    && !kind.is_some_and(|kind| kinds.contains(kind))
+                {
                     continue;
                 }
                 (s.session, s.output.clone(), s.pattern.clone())
@@ -742,7 +793,7 @@ impl Hub {
                     let at = match tagged.iter().position(|(was, _)| was == pattern) {
                         Some(at) => at,
                         None => {
-                            let line = Frame::encode(&followed(event.event.clone(), Some(pattern)));
+                            let line = event.followed_frame(pattern);
                             tagged.push((pattern.clone(), line));
                             tagged.len() - 1
                         }
@@ -774,11 +825,11 @@ impl Hub {
             "dropped": count(&self.counts.dropped),
         })
     }
-    pub async fn durable(&self, bot: &str, entry: Value) -> Result<()> {
-        let cursor = entry["cursor"].as_i64();
+    pub async fn durable(&self, entry: &PublishedEvent) -> Result<()> {
+        let cursor = entry.cursor();
         self.counts.durable.fetch_add(1, Ordering::Relaxed);
-        let mut event = Encoding::of(&entry);
-        self.fan_out(bot, &mut event, cursor);
+        let mut event = Encoding::published(entry);
+        self.fan_out(entry.bot(), &mut event, Some(cursor));
         let mut sent = Ok(());
         for output in self.firehose() {
             sent = match event.frame() {
@@ -790,9 +841,7 @@ impl Hub {
             }
             self.counts.delivered(&output);
         }
-        if let Some(cursor) = cursor {
-            self.published_to(cursor);
-        }
+        self.published_to(cursor);
         sent
     }
     /// The newest durable cursor published: every event up to it is in its
@@ -825,6 +874,38 @@ impl Hub {
             self.counts.delivered(&output);
         }
         Ok(())
+    }
+}
+
+enum Firehose {
+    None,
+    One(Output),
+    Many(Vec<Output>),
+}
+enum FirehoseIter {
+    Empty,
+    One(Option<Output>),
+    Many(std::vec::IntoIter<Output>),
+}
+impl IntoIterator for Firehose {
+    type Item = Output;
+    type IntoIter = FirehoseIter;
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Firehose::None => FirehoseIter::Empty,
+            Firehose::One(output) => FirehoseIter::One(Some(output)),
+            Firehose::Many(outputs) => FirehoseIter::Many(outputs.into_iter()),
+        }
+    }
+}
+impl Iterator for FirehoseIter {
+    type Item = Output;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            FirehoseIter::Empty => None,
+            FirehoseIter::One(output) => output.take(),
+            FirehoseIter::Many(iter) => iter.next(),
+        }
     }
 }
 
@@ -1046,8 +1127,12 @@ mod tests {
         hub.live("B", json!({"bot": "B", "event": "text_delta"}))
             .await
             .unwrap();
-        hub.durable("B", event(1, "tool_started")).await.unwrap();
-        hub.durable("B", event(2, "turn_finished")).await.unwrap();
+        hub.durable(&PublishedEvent::from_value(&event(1, "tool_started")).unwrap())
+            .await
+            .unwrap();
+        hub.durable(&PublishedEvent::from_value(&event(2, "turn_finished")).unwrap())
+            .await
+            .unwrap();
         let mut lines = tokio::io::BufReader::new(far).lines();
         let line = lines.next_line().await.unwrap().unwrap();
         let got: Value = serde_json::from_str(&line).unwrap();
@@ -1067,8 +1152,12 @@ mod tests {
         assert_eq!(hub.deliveries("web.a", 1), 0);
         let event =
             |cursor: i64, bot: &str| json!({"cursor": cursor, "bot": bot, "event": "accepted"});
-        hub.durable("web.a", event(1, "web.a")).await.unwrap();
-        hub.durable("shop.a", event(2, "shop.a")).await.unwrap();
+        hub.durable(&PublishedEvent::from_value(&event(1, "web.a")).unwrap())
+            .await
+            .unwrap();
+        hub.durable(&PublishedEvent::from_value(&event(2, "shop.a")).unwrap())
+            .await
+            .unwrap();
         let mut lines = tokio::io::BufReader::new(far).lines();
         let line = lines.next_line().await.unwrap().unwrap();
         let got: Value = serde_json::from_str(&line).unwrap();
@@ -1524,5 +1613,90 @@ mod tests {
         assert_eq!(inner.subs["Bob"].len(), 1);
         assert_eq!(inner.subs["Bob"][0].0, 2);
         assert_eq!(inner.follows.keys().collect::<Vec<_>>(), [&2]);
+    }
+
+    #[tokio::test]
+    async fn durable_published_event_shares_bytes_across_followers_firehose_and_patterns() {
+        let hub = Hub::default();
+        let (firehose_out, mut firehose_lines) = Output::in_process();
+        hub.add_firehose(0, firehose_out);
+        let (f1_out, mut f1_lines) = Output::in_process();
+        let (f2_out, mut f2_lines) = Output::in_process();
+        let (p1_out, mut p1_lines) = Output::in_process();
+        let (p2_out, mut p2_lines) = Output::in_process();
+        let (esc_out, mut esc_lines) = Output::in_process();
+        for (target, session, out) in [
+            ("shop.a", 1, f1_out),
+            (ALL, 2, f2_out),
+            ("shop.*", 3, p1_out),
+            ("shop.*", 4, p2_out),
+            ("s?op.*", 5, esc_out),
+        ] {
+            let sub = hub.subscribe(target, session, out, 0, None);
+            sub.lock().unwrap().live = true;
+        }
+        let raw = json!({
+            "bot": "shop.a",
+            "cursor": 7,
+            "data": {"ok": true},
+            "event": "accepted",
+            "turn": 3,
+            "written_ms": 1234
+        });
+        let published = PublishedEvent::from_value(&raw).unwrap();
+        let source_ptr = published.line().as_ptr();
+        hub.durable(&published).await.unwrap();
+        assert_eq!(hub.published(), 7);
+
+        let firehose = firehose_lines.next().await.unwrap();
+        let direct = f1_lines.next().await.unwrap();
+        let all = f2_lines.next().await.unwrap();
+        assert_eq!(firehose.as_ptr(), source_ptr);
+        assert_eq!(direct.as_ptr(), source_ptr);
+        assert_eq!(all.as_ptr(), source_ptr);
+        assert_eq!(serde_json::from_slice::<Value>(&firehose).unwrap(), raw);
+
+        let pat1 = p1_lines.next().await.unwrap();
+        let pat2 = p2_lines.next().await.unwrap();
+        assert_eq!(pat1.as_ptr(), pat2.as_ptr());
+        let mut expected_pat = raw.clone();
+        expected_pat["following"] = json!("shop.*");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pat1).unwrap(),
+            expected_pat
+        );
+
+        let esc = esc_lines.next().await.unwrap();
+        let mut expected_esc = raw.clone();
+        expected_esc["following"] = json!("s?op.*");
+        assert_eq!(serde_json::from_slice::<Value>(&esc).unwrap(), expected_esc);
+
+        // Closing the firehose clears the fast-path flag.
+        assert!(hub.has_firehose.load(Ordering::Acquire));
+        hub.close_session(0);
+        assert!(!hub.has_firehose.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn oversized_durable_event_closes_followers_and_still_advances_published() {
+        let hub = Hub::default();
+        let (f_out, _f_lines) = Output::in_process();
+        let (p_out, _p_lines) = Output::in_process();
+        let sub_f = hub.subscribe("shop.a", 1, f_out, 0, None);
+        sub_f.lock().unwrap().live = true;
+        let sub_p = hub.subscribe("shop.*", 2, p_out, 0, None);
+        sub_p.lock().unwrap().live = true;
+        let huge = json!({
+            "bot": "shop.a",
+            "cursor": 11,
+            "data": {"text": "x".repeat(agent_runtime::output::MAX_EVENT)},
+            "event": "message",
+            "turn": 1
+        });
+        let published = PublishedEvent::from_value(&huge).unwrap();
+        hub.durable(&published).await.unwrap();
+        assert_eq!(hub.published(), 11);
+        assert_eq!(hub.stats()["dropped"], 2);
+        assert_eq!(hub.deliveries("shop.a", 1) + hub.deliveries("shop.a", 2), 0);
     }
 }

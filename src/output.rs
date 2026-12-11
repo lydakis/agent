@@ -59,10 +59,45 @@ impl Frame {
     }
     /// A line its caller wrote as JSON, ending in its newline.
     pub fn line(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes(bytes.into())
+    }
+    /// A line already held in [`Bytes`], ending in its newline, wrapped
+    /// without copying.
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
         if bytes.len() > MAX_EVENT || bytes.last() != Some(&b'\n') {
             return crate::fail("event_size_limit");
         }
-        Ok(Self(bytes.into()))
+        Ok(Self(bytes))
+    }
+    /// A JSON object line with `"following": pattern` spliced before its
+    /// closing `}\n`, without parsing the line into a `Value`.
+    pub fn with_following(line: &[u8], pattern: &str) -> Result<Self> {
+        let Some(body) = line.strip_suffix(b"}\n") else {
+            return crate::fail("invalid_event");
+        };
+        if !body.starts_with(b"{") {
+            return crate::fail("invalid_event");
+        }
+        // Minimum added bytes: optional ',', `"following":`, quotes around
+        // `pattern`, and `}\n`. Fail before allocating when already over.
+        let comma = usize::from(body.len() > 1);
+        let min_len = body
+            .len()
+            .saturating_add(comma)
+            .saturating_add(16)
+            .saturating_add(pattern.len());
+        if min_len > MAX_EVENT {
+            return crate::fail("event_size_limit");
+        }
+        let mut out = Vec::with_capacity(min_len);
+        out.extend_from_slice(body);
+        if comma == 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""following":"#);
+        serde_json::to_writer(&mut out, pattern)?;
+        out.extend_from_slice(b"}\n");
+        Self::line(out)
     }
     /// Its bytes, newline included.
     pub fn len(&self) -> usize {
@@ -555,5 +590,52 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+    #[test]
+    fn frame_from_bytes_is_zero_copy_and_with_following_splices_cleanly() {
+        let raw = Bytes::from_static(br#"{"bot":"shop.a","cursor":2,"event":"accepted"}"#);
+        assert_eq!(Frame::from_bytes(raw).unwrap_err().code, "event_size_limit");
+
+        let line = Bytes::from_static(br#"{"bot":"shop.a","cursor":2,"event":"accepted"}"#);
+        let mut with_nl = line.to_vec();
+        with_nl.push(b'\n');
+        let bytes = Bytes::from(with_nl);
+        let ptr = bytes.as_ptr();
+        let frame = Frame::from_bytes(bytes).unwrap();
+        assert_eq!(frame.bytes().as_ptr(), ptr);
+
+        // Normal pattern, escaped pattern, Unicode pattern, and empty object.
+        for pattern in ["shop.*", "a\"b\\c\n\t*", "α.*"] {
+            let spliced = Frame::with_following(frame.bytes(), pattern).unwrap();
+            assert!(spliced.bytes().ends_with(b"\n"));
+            let mut expected: Value = serde_json::from_slice(frame.bytes()).unwrap();
+            expected["following"] = Value::from(pattern);
+            assert_eq!(
+                serde_json::from_slice::<Value>(spliced.bytes()).unwrap(),
+                expected
+            );
+        }
+        let empty = Frame::with_following(b"{}\n", "p*").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(empty.bytes()).unwrap(),
+            serde_json::json!({"following": "p*"})
+        );
+        // Rejects lines that exceed MAX_EVENT once `"following"` is added.
+        let near_limit = format!("{{\"t\":\"{}\"}}\n", "x".repeat(MAX_EVENT - 16));
+        assert_eq!(
+            Frame::with_following(near_limit.as_bytes(), "shop.*")
+                .unwrap_err()
+                .code,
+            "event_size_limit"
+        );
+        // Rejects lines whose escaped pattern pushes them past MAX_EVENT.
+        let room_for_raw = format!("{{\"t\":\"{}\"}}\n", "x".repeat(MAX_EVENT - 29));
+        assert!(Frame::with_following(room_for_raw.as_bytes(), "aa").is_ok());
+        assert_eq!(
+            Frame::with_following(room_for_raw.as_bytes(), "\x01\x02")
+                .unwrap_err()
+                .code,
+            "event_size_limit"
+        );
     }
 }

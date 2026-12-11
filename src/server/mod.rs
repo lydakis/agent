@@ -3090,9 +3090,8 @@ pub(crate) async fn publish(
     while let Some(publication) = publications.recv().await {
         match publication {
             Publication::Event(entry) => {
-                let bot = entry["bot"].as_str().unwrap_or_default().to_owned();
                 // A closed stdio owner ends the daemon through its own signal.
-                let _ = hub.durable(&bot, entry).await;
+                let _ = hub.durable(&entry).await;
             }
             Publication::Through(cursor) => hub.published_to(cursor),
             Publication::Approval(message) => hub.approval(&message),
@@ -11366,7 +11365,7 @@ mod tests {
         let mut terminal = 0;
         while let Ok(publication) = publications.try_recv() {
             if let Publication::Event(entry) = publication {
-                terminal += usize::from(entry["event"] == "turn_finished");
+                terminal += usize::from(entry.kind() == "turn_finished");
             }
         }
         assert_eq!(terminal, turns.len(), "one terminal event per turn");
@@ -11919,9 +11918,9 @@ mod tests {
         let mut terminal = Vec::new();
         while let Ok(publication) = publications.try_recv() {
             if let Publication::Event(entry) = publication
-                && entry["event"] == "turn_finished"
+                && entry.kind() == "turn_finished"
             {
-                terminal.push(entry["bot"].as_str().unwrap().to_owned());
+                terminal.push(entry.bot().to_owned());
             }
         }
         assert_eq!(
@@ -14225,18 +14224,15 @@ mod tests {
             let event = loop {
                 // The gated creators' own events come first.
                 if let Publication::Event(entry) = publications.recv().await.unwrap()
-                    && entry["bot"] == bot.as_str()
-                    && matches!(
-                        entry["event"].as_str(),
-                        Some("created" | "accepted" | "queued")
-                    )
+                    && entry.bot() == bot.as_str()
+                    && matches!(entry.kind(), "created" | "accepted" | "queued")
                 {
                     break entry;
                 }
             };
             // Each is a line: its JSON and a newline.
             let replied = output::encoded_len(&reply).unwrap() + 1;
-            let published = output::encoded_len(&event).unwrap() + 1;
+            let published = event.line().len();
             assert!(
                 replied <= bound.reply.bytes && published <= bound.events.bytes,
                 "{replied} and {published} bytes sent, {} and {} promised",

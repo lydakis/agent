@@ -17273,3 +17273,53 @@ per turn 0.723 / 0.721 ms, written to disk per turn 62.6 / 62.6 KiB, RSS
 after a turn each 51.4 / 54.9 MiB (+6.7%, no warning; no turn's path reads
 this statement). Sonny, which this change does not touch, measured even but
 for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
+
+## Direct JSON-line framing in `publish_since`, 2026-12-11
+
+`Database::publish_since` previously parsed every committed row's `data` JSON
+column into a `serde_json::Value` tree on the storage writer thread, wrapped it
+in a `Value` envelope, and sent it to the `publish` task on the `current_thread`
+runtime, which re-serialized the whole tree back into JSON bytes via
+`Frame::encode` (and deep-cloned the `Value` tree again for pattern followers).
+It now reads `bot`, `kind`, and `data` by reference from SQLite and writes the
+JSONL frame directly into one `Bytes` buffer (`PublishedEvent`), falling back to
+`serde_json::from_str` only for `HOLDING` kinds (`configure_pending`,
+`configure_failed`) that expand held `texts` via `spelled` or if `data` contains
+a raw newline. `Hub::durable` wraps those bytes zero-copy into a `Frame` for
+untagged followers and firehose, splices `"following"` directly before `}\n` for
+pattern followers without parsing, skips the firehose lock when no firehose is
+registered, and the storage worker skips `publish_since` on failed or read-only
+groups that made no database changes and queued no announcements. No schema,
+protocol, or wire-format change.
+
+Matched two-round alternating `bench.perf_gate` screen on Linux x86_64
+(`origin/main` `7e156fb`, binary SHA-256
+`ee7de2239e49799f89213211dc02a0c6cb4868391cfc4d86f4c621d4bfe9f0e5`, against
+`perf/daemon-publish-fast-path`, binary SHA-256
+`d333a5a4906158afcbb241f8a9e4be89f9beb4bf0aac192b4c919d1ffeabb122`;
+`admission_burst --repeat 5`, `completion_burst --repeat 5`,
+`footprint --repeat 2`, `lifecycle --transport socket --agents 32 --mode echo
+--tools echo,shell,read,write,edit --repeat 1`). Store operation counts were
+identical across every phase, with 0 failures and 0 warnings:
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 73.464 | 68.602 | -6.6% |
+| admission | burst submit p99, ms | 18.820 | 21.261 | +13.0% |
+| completion | release to terminal p99, ms | 35.869 | 37.660 | +5.0% |
+| footprint | idle RSS, MiB | 19.279 | 18.105 | -6.1% |
+| footprint | per idle bot, KiB | 1.958 | 2.204 | +12.6% |
+| footprint | RSS after a turn each, MiB | 29.982 | 28.770 | -4.0% |
+| footprint | CPU per turn, ms | 1.433 | 1.397 | -2.5% |
+| footprint | written to disk per turn, KiB | 42.940 | 42.640 | -0.7% |
+| lifecycle | CPU, s | 1.050 | 1.045 | -0.5% |
+| lifecycle | p95 turn, ms | 686.495 | 689.506 | +0.4% |
+| lifecycle | peak RSS, MiB | 28.094 | 27.434 | -2.3% |
+
+Matched `bench.fan_out --followers 0,1,32,200 --slow --warmup 2 --seconds 8`
+(dominated by live `text_delta` traffic, ~200 live events per 4 durable events)
+measured even across follower counts: 0 followers 44.92 / 42.86 us/published
+(run loop 16.96 / 16.03 us/published), 1 follower 43.59 / 44.73, 32 followers
+111.91 / 113.30, and 200 followers 592.05 / 596.27. Capture under
+`.local/perf-publish-gate/`.
+

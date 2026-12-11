@@ -12420,7 +12420,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
     let kinds: Vec<&str> = seen
         .iter()
         .map(|p| match p {
-            Publication::Event(e) => e["event"].as_str().unwrap(),
+            Publication::Event(e) => e.kind(),
             Publication::Through(_) => "through",
             Publication::Approval(_) => "approval",
             Publication::Finished { .. } => "finished",
@@ -12462,7 +12462,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
     let mut cursors = Vec::new();
     db.publish_since(&mut watermark, |p| {
         if let Publication::Event(e) = p {
-            cursors.push(e["cursor"].as_i64().unwrap());
+            cursors.push(e.cursor());
         }
         true
     })
@@ -12482,7 +12482,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
     let mut order = Vec::new();
     db.publish_since(&mut watermark, |p| {
         order.push(match p {
-            Publication::Event(e) => e["event"].as_str().unwrap().to_owned(),
+            Publication::Event(e) => e.kind().to_owned(),
             Publication::Through(through) => format!("through:{through}"),
             Publication::Approval(a) => format!("approval:{}", a.cursor),
             Publication::Finished { turn, .. } => format!("finished:{turn}"),
