@@ -17273,3 +17273,66 @@ per turn 0.723 / 0.721 ms, written to disk per turn 62.6 / 62.6 KiB, RSS
 after a turn each 51.4 / 54.9 MiB (+6.7%, no warning; no turn's path reads
 this statement). Sonny, which this change does not touch, measured even but
 for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
+
+## Release 0.12.11 against 0.12.10
+
+0.12.11 is a patch release. It holds every pull request since 0.12.10
+(#1695 to #1726). The protocol moves from 123 to 125 (#1705, #1712) and the
+schema from 126 to 127 (#1712, each agent's context on its record).
+
+This measures v0.12.10 (cda5b68) against the v0.12.11 commit (cefc538),
+with the same setup as "Release 0.12.10 against 0.12.9" except the build:
+each side built with one `cargo build --release -p agent-runtime -p
+sonny` in its own worktree and target folder (the same command on both
+sides); each side its own daemon and Sonny, with its own 10,000-agent
+seed; base and head alternated, binaries copied fresh and the page cache
+dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.10 | 0.12.11 |
+| --- | ---: | ---: |
+| window start, s | 0.035 / 0.045 / 0.054 / 0.05 / 0.047 / 0.033 | 0.049 / 0.051 / 0.056 / 0.053 / 0.044 / 0.037 |
+| key p99, ms | 2.3 / 2.44 / 1.63 / 2.17 / 2.27 / 1.83 | 3.35 / 2.2 / 3.52 / 1.74 / 2.44 / 2.2 |
+| turn p50, ms | 48.17 / 47.95 / 47.92 / 47.97 / 47.97 / 48.02 | 47.83 / 48 / 47.99 / 47.98 / 47.93 / 47.82 |
+| turn p99, ms | 54.44 / 50.63 / 52.72 / 50.76 / 55.58 / 56.11 | 51.06 / 51.35 / 58.58 / 54.37 / 50.88 / 53.96 |
+| idle daemon PSS, MiB | 18.8 / 19.6 / 19.6 / 19.5 / 19.5 / 19.4 | 19.6 / 19.4 / 19.4 / 18.9 / 19.4 / 19.6 |
+| idle window PSS, MiB | 16.7 / 17.3 / 16.7 / 16.8 / 16.9 / 16.4 | 16.8 / 16.5 / 16.8 / 16.7 / 16.9 / 16.9 |
+| idle window wakeups, /s | 4.6 / 4.5 / 4.6 / 4.6 / 4.6 / 4.5 | 4.6 / 4.6 / 4.6 / 4.5 / 4.6 / 4.5 |
+
+- Even. Window start is 46 and 50 ms at the median (33 to 54 and 37 to
+  56 ms over the rounds), key p99 2.22 and
+  2.32 ms. Turn p50 is 47.97 and 47.95 ms, turn p99 53.6 and 52.7 ms.
+- Idle daemon PSS is 19.5 and 19.4 MiB, idle window PSS 16.75 and 16.8
+  MiB, wakeups 4.6 a second on both.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, three rounds a side.
+
+| Measure | 0.12.10 | 0.12.11 |
+| --- | ---: | ---: |
+| turns finished | 8018 / 8330 / 8227 | 8233 / 8219 / 8322 |
+| scripts finished | 977 / 993 / 990 | 967 / 976 / 1013 |
+| windows CPU, % | 5.44 / 5.22 / 5.48 | 5.54 / 5.28 / 5.23 |
+| windows PSS, MiB | 155.8 / 156 / 156.1 | 156.5 / 156.7 / 156.3 |
+| daemon CPU, % | 143.36 / 148.56 / 146.63 | 149.05 / 146.61 / 148.47 |
+| daemon PSS, MiB | 39.5 / 39.8 / 39.1 | 39.8 / 39.6 / 39.3 |
+| key p50, ms | 1.92 / 1.85 / 1.75 | 2.31 / 1.83 / 1.81 |
+| key p99, ms | 14.81 / 13.84 / 19.34 | 13.88 / 13.62 / 13.88 |
+| window start p50, ms | 15.33 / 17.55 / 14.08 | 14.71 / 14.63 / 16.13 |
+| window start p99, ms | 47.27 / 48.37 / 65.42 | 52.75 / 53.25 / 47.82 |
+
+- Even. Turns finished are 8,227 and 8,233 at the median, scripts 990 and
+  976, each side's rounds inside the other's range. Daemon CPU is 146.6
+  and 148.5% (0.12.10's rounds 143.4 to 148.6), windows CPU 5.44 and 5.28%.
+- Windows PSS over 32 windows is 156.0 and 156.5 MiB, daemon PSS 39.5 and
+  39.6 MiB.
+- Key p50 is 1.85 and 1.83 ms, p99 14.8 and 13.9 ms; window start p50
+  15.3 and 14.7 ms, p99 48.4 and 52.8 ms.
+
+This container ran both sides slower than the one that measured 0.12.10
+(turn p50 near 48 ms, not 44), so compare the two columns here, not with
+the section above.
