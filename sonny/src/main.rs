@@ -2189,13 +2189,20 @@ async fn read_status_of(
         let asking = (view.waiting).map(|waiting| waiting.get(name));
         // Every question it has open; this window's own agent waits on
         // what it shows open here too, its transcript read only so far
-        // back, and where the store's one follow says what waits, on
-        // nothing more. Its row says the oldest.
+        // back, as well as on what the store's one follow says waits, and
+        // where that follow says nothing does, on no more. Its row says the
+        // oldest.
         let mine: Vec<asks::Ask> = (view.asks.iter())
             .filter(|ask| ask.task.is_none() && name == view.bot)
             .cloned()
             .collect();
         let mut open = match (mine.is_empty(), asking) {
+            (false, Some(Some(asks))) => {
+                let shown = mine
+                    .iter()
+                    .filter(|ask| !asks.iter().any(|told| told.id == ask.id));
+                asks.iter().chain(shown).cloned().collect()
+            }
             (false, _) => mine,
             (true, Some(None)) => Vec::new(),
             (true, Some(Some(asks))) => asks.clone(),
@@ -33699,6 +33706,16 @@ mod tests {
         // A second question, with nothing moved in the window's listing.
         tell.send_replace(told(vec![ask("a"), ask("b")]));
         assert_eq!(counted(&mut app).await, 2);
+        // This window's own agent: the question its card shows and one
+        // asked past the history it loaded, which that follow has, each
+        // once.
+        app.asks = vec![ask("shown")];
+        let mut both = told(vec![ask("a"), ask("b")]);
+        both.agents.push((0, "calc".into(), "calc.lead".into()));
+        both.asks
+            .insert("calc.lead".into(), vec![ask("older"), ask("shown")]);
+        tell.send_replace(both);
+        assert_eq!(counted(&mut app).await, 4);
         let ops = asked.lock().unwrap().clone();
         for op in ["approvals", "flagged", "messages"] {
             assert!(!ops.iter().any(|asked| asked == op), "{op} in {ops:?}");
