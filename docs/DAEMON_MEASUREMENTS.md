@@ -17263,3 +17263,13 @@ On main the read grows with every message the store ever took, whichever
 agents the pattern names; on the branch with the messages in line. The
 store in the Dec 10 report, about 50 GB, took 9 to 28 s a read on main.
 The one-bot form's statement is unchanged.
+
+The Perf workflow's matched screen on #1717 (base `ea114fc` against
+`d07f35f`, alternating rounds on one runner) counted the same store work
+per turn and warned on nothing. Admission, completion and lifecycle came
+out within 4% (lifecycle CPU 0.380 / 0.395 s, p95 turn 578.3 / 577.5 ms;
+completion p99 7.56 / 7.46 ms). Footprint: idle RSS 19.5 / 19.4 MiB, CPU
+per turn 0.723 / 0.721 ms, written to disk per turn 62.6 / 62.6 KiB, RSS
+after a turn each 51.4 / 54.9 MiB (+6.7%, no warning; no turn's path reads
+this statement). Sonny, which this change does not touch, measured even but
+for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
