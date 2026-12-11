@@ -269,47 +269,75 @@ impl Picker {
     /// marks none. With nothing typed, every row in the list's order.
     pub fn shown(&self) -> Shown {
         let mut ranked = self.ranked.borrow_mut();
-        let left = match &*ranked {
+        let prev = match &*ranked {
             Some((typed, shown)) if *typed == self.filter => return shown.clone(),
             // What more letters match, the letters before matched too:
             // a row they left out stays out.
-            Some((typed, shown)) if self.filter.starts_with(typed.as_str()) => {
-                let mut left = vec![false; self.rows.len()];
-                for &(at, _) in shown.iter() {
-                    left[at] = true;
-                }
-                Some(left)
+            Some((typed, shown))
+                if !typed.is_empty() && self.filter.starts_with(typed.as_str()) =>
+            {
+                Some(shown.clone())
             }
             _ => None,
         };
-        let shown = Shown::new(self.rank(left));
+        let shown = Shown::new(self.rank(prev.as_deref().map(Vec::as_slice)));
         *ranked = Some((self.filter.clone(), shown.clone()));
         shown
     }
 
-    /// The rows ranked for what is typed, of those `left` keeps.
-    fn rank(&self, left: Option<Vec<bool>>) -> Vec<(usize, Vec<usize>)> {
-        use crate::fuzzy::{better, find, order};
-        let kept = |at: usize| left.as_ref().is_none_or(|left| left[at]);
-        let found = (self.rows.iter().enumerate()).map(|(at, (name, about))| {
-            if !kept(at) {
-                return None;
+    /// The rows ranked for what is typed, of those `prev` kept (or every row).
+    fn rank(&self, prev: Option<&[(usize, Vec<usize>)]>) -> Vec<(usize, Vec<usize>)> {
+        use crate::fuzzy::{Query, Tier, now_ms, order_indexed};
+        if self.filter.is_empty() {
+            return match prev {
+                Some(prev) => prev.iter().map(|&(at, _)| (at, Vec::new())).collect(),
+                None => (0..self.rows.len()).map(|at| (at, Vec::new())).collect(),
+            };
+        }
+        let query = Query::new(&self.filter);
+        let mut scratch = Vec::new();
+        let mut match_row = |at: usize| {
+            let (name, about) = &self.rows[at];
+            let named = query.find_with_scratch(name, &mut scratch);
+            if about.is_empty() {
+                return named.map(|found| (at, found));
             }
-            let named = find(name, &self.filter);
-            let best = better(named.clone(), find(about, &self.filter));
-            best.map(|mut best| {
-                if named.as_ref() != Some(&best) {
-                    best.at.clear();
+            if named
+                .as_ref()
+                .is_some_and(|found| found.tier == Tier::Whole && found.together())
+            {
+                return named.map(|found| (at, found));
+            }
+            let by_about = query.find_with_scratch(about, &mut scratch);
+            let best = match (named, by_about) {
+                (Some(n), Some(mut b)) if b.is_better_than(&n) => {
+                    b.at.clear();
+                    Some(b)
                 }
-                best
-            })
-        });
-        let typed = !self.filter.is_empty();
-        let weight = |at: usize| match (&self.picks, typed) {
-            (Some(picks), true) => picks.weight_now(&self.rows[at].0),
+                (Some(n), _) => Some(n),
+                (None, Some(mut b)) => {
+                    b.at.clear();
+                    Some(b)
+                }
+                (None, None) => None,
+            };
+            best.map(|found| (at, found))
+        };
+        let now = self
+            .picks
+            .as_ref()
+            .filter(|picks| !picks.is_empty())
+            .map(|_| now_ms());
+        let weight = |at: usize| match (&self.picks, now) {
+            (Some(picks), Some(now)) => picks.weight(&self.rows[at].0, now),
             _ => 0.0,
         };
-        (order(found, weight).into_iter())
+        let ordered = match prev {
+            Some(prev) => order_indexed(prev.iter().filter_map(|&(at, _)| match_row(at)), weight),
+            None => order_indexed((0..self.rows.len()).filter_map(match_row), weight),
+        };
+        ordered
+            .into_iter()
             .map(|(at, found)| (at, found.at))
             .collect()
     }
@@ -744,5 +772,27 @@ mod tests {
                 "{count:>6} rows: frame {frame:?}, arrow {arrow:?}, arrow narrowed {narrowed:?}, each letter of {word:?} {typed:?}"
             );
         }
+    }
+
+    #[test]
+    fn name_ties_keep_marks_while_better_about_clears_them_and_picks_rank_within_tier() {
+        let rows = vec![
+            ("alpha".to_owned(), "alpha".to_owned()),
+            ("beta-item".to_owned(), "alpha".to_owned()),
+            ("alpha-two".to_owned(), String::new()),
+            ("alpha-one".to_owned(), String::new()),
+        ];
+        let mut picks = crate::fuzzy::Picks::default();
+        picks.pick_now("alpha-one");
+        let mut list = Picker::new(rows, 0).weighed(picks);
+        list.narrow("alpha".into());
+        let shown = list.shown();
+        // Row 0 ("alpha" whole name) beats row 1 (whole about) on index, keeping marks.
+        assert_eq!(shown[0], (0, vec![0, 1, 2, 3, 4]));
+        // Row 1 matched whole in `about` (no name match): marks cleared.
+        assert_eq!(shown[1], (1, vec![]));
+        // Row 3 outranks row 2 within Tier::Start because of Picks weight.
+        assert_eq!(shown[2], (3, vec![0, 1, 2, 3, 4]));
+        assert_eq!(shown[3], (2, vec![0, 1, 2, 3, 4]));
     }
 }

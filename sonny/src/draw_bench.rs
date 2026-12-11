@@ -249,3 +249,120 @@ fn draw_bench_relay() {
         }
     }
 }
+
+/// Release-mode timing check at 5,000 and 50,000 agents for `/switch`
+/// keystroke & frame latency, `links::name_agents` + `agents_on`, and
+/// `projects::View` holders/open/pick.
+#[test]
+#[ignore]
+fn draw_bench_scale_50k() {
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::text::Line;
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    for (count, per) in [(50, 100), (500, 100)] {
+        let total = count * per;
+        let bots = bots(count, per);
+        let (agents, pick) = switch::listed(
+            &bots,
+            |_| false,
+            |_| None,
+            "p0.lead",
+            Some("p0"),
+            "/tmp/w/p0",
+            None,
+        );
+        let mut picker =
+            switch::Picker::of(agents, pick, crate::fuzzy::Picks::default(), "p0.lead");
+        // Warm initial list, then time a keystroke sequence via event() + drawn().
+        let _ = picker.drawn(30);
+        timed("switch_event_type_5keys", total, || {
+            for c in "p1.t2".chars() {
+                picker.event(&key(KeyCode::Char(c)));
+                std::hint::black_box(picker.drawn(30).2);
+            }
+            for _ in 0..5 {
+                picker.event(&key(KeyCode::Backspace));
+            }
+        });
+        timed("switch_frame_drawn", total, || {
+            picker.event(&key(KeyCode::Down));
+            std::hint::black_box(picker.drawn(30).2);
+        });
+        let asks: Vec<(String, i64)> = (0..count).map(|p| (format!("p{p}.t10"), 1)).collect();
+        timed("switch_asks_many", total, || {
+            picker.asks_many(&asks);
+        });
+    }
+
+    // `links::name_agents` + `agents_on` over 5,000 rows & 500 names.
+    let names: Vec<(String, String)> = (0..500)
+        .map(|i| (format!("t{i}"), format!("p0.t{i}")))
+        .collect();
+    let shown: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+    let card: Vec<Line<'static>> = (0..5_000)
+        .map(|i| {
+            if i % 10 == 0 {
+                Line::from(format!(
+                    "  ◌ t{}  waiting on t{}, t{}",
+                    i % 500,
+                    (i + 1) % 500,
+                    (i + 2) % 500
+                ))
+            } else {
+                Line::from(format!("  ○ t{}  idle — finished task {i}", i % 500))
+            }
+        })
+        .collect();
+    let after = |said: &str| {
+        said.ends_with("waiting on ")
+            || said.rfind("waiting on ").is_some_and(|at| {
+                let list = &said[at + "waiting on ".len()..];
+                list.ends_with(", ")
+                    && list.split(", ").filter(|s| !s.is_empty()).all(|s| {
+                        s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || ".-_ ".contains(c))
+                    })
+            })
+    };
+    timed("links_name_and_find", 5_000, || {
+        let named = crate::links::name_agents(card.clone(), &shown, after);
+        std::hint::black_box(crate::links::agents_on(&named, &names));
+    });
+
+    // `projects::View` at 1,000 nested projects.
+    let listed: Vec<projects::Project> = (0..1_000)
+        .map(|p| projects::Project {
+            lead: format!("p{p}.lead"),
+            name: format!("p{p}"),
+            title: format!("Proj {p:04}"),
+            folder: if p % 5 == 0 {
+                format!("/tmp/w/group{}", p / 5)
+            } else {
+                format!("/tmp/w/group{}/p{p}", p / 5)
+            },
+            counts: status::Counts {
+                needs_you: p % 3,
+                failed: p % 2,
+                working: 1,
+                idle: 10,
+                done: 5,
+            },
+            state: status::WORKING.to_owned(),
+            last: NOW,
+            ..Default::default()
+        })
+        .collect();
+    timed("projects_1k_open", 1_000, || {
+        let mut view = projects::View::new("p0.lead");
+        view.set(listed.clone(), NOW);
+        std::hint::black_box(view.lines(150, 40, NOW));
+    });
+    let mut view = projects::View::new("p0.lead");
+    view.set(listed, NOW);
+    let down = KeyEvent::from(KeyCode::Down);
+    timed("projects_1k_pick", 1_000, || {
+        view.key(&down, NOW);
+        std::hint::black_box(view.lines(150, 40, NOW));
+    });
+}

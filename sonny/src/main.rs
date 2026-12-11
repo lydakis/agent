@@ -1706,11 +1706,22 @@ async fn read_projects(
         if whole {
             state.shown = shown;
         }
-        let each = state.each.clone();
+        let each: HashMap<String, ProjectRead> = (state.each.iter())
+            .filter(|(_, read)| {
+                (read.project.agents.listed.iter()).all(|agent| agent.run.is_none())
+            })
+            .map(|(lead, read)| (lead.clone(), read.clone()))
+            .collect();
         let identity = identity.map(str::to_owned);
-        let found = found.clone();
+        let extra_shown: Vec<projects::Project> = (found.iter())
+            .filter(|project| {
+                each.get(&project.lead)
+                    .is_none_or(|read| read.project != **project)
+            })
+            .cloned()
+            .collect();
         state.writing = Some(tokio::task::spawn_blocking(move || {
-            keep_projects(&kept, identity.as_deref(), &each, &found);
+            keep_projects(&kept, identity.as_deref(), &each, &extra_shown);
         }));
     }
     Some((found, whole))
@@ -1787,14 +1798,26 @@ fn take_projects(
         .filter(|kept| kept.store == identity.unwrap_or(""))
         .map(|kept| {
             let this_build = kept.build == reads_build(identity);
-            (kept.each, kept.shown, this_build)
+            let mut shown = kept.shown;
+            if !kept.each.is_empty() {
+                let present: std::collections::HashSet<String> =
+                    shown.iter().map(|p| p.lead.clone()).collect();
+                for read in kept.each.values() {
+                    if !present.contains(&read.project.lead) {
+                        shown.push(read.project.clone());
+                    }
+                }
+            }
+            (kept.each, shown, this_build)
         })
         .unwrap_or_default()
 }
 
 /// Keep the projects as read for the next page, in any window: to reuse,
 /// all but those a workflow's run shows in, whose strip is read live; to
-/// show until the next read lands, every one as `shown`.
+/// show until the next read lands, only projects not already identical in
+/// `each` are written into `shown`, avoiding serializing every quiet
+/// project's agents twice.
 fn keep_projects(
     store: &std::path::Path,
     identity: Option<&str>,
@@ -1806,16 +1829,21 @@ fn keep_projects(
         build: String,
         store: &'a str,
         each: HashMap<&'a String, &'a ProjectRead>,
-        shown: &'a [projects::Project],
+        shown: Vec<&'a projects::Project>,
     }
+    let each: HashMap<&String, &ProjectRead> = (each.iter())
+        .filter(|(_, read)| (read.project.agents.listed.iter()).all(|agent| agent.run.is_none()))
+        .collect();
+    let shown: Vec<&projects::Project> = (shown.iter())
+        .filter(|project| {
+            each.get(&project.lead)
+                .is_none_or(|read| read.project != **project)
+        })
+        .collect();
     let kept = Kept {
         build: reads_build(identity),
         store: identity.unwrap_or(""),
-        each: (each.iter())
-            .filter(|(_, read)| {
-                (read.project.agents.listed.iter()).all(|agent| agent.run.is_none())
-            })
-            .collect(),
+        each,
         shown,
     };
     if let Ok(bytes) = serde_json::to_vec(&kept) {
@@ -26046,32 +26074,33 @@ impl App {
     ) {
         let mut unread = HashMap::new();
         let mut open = Vec::new();
-        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow().clone());
-        for (name, turn) in picker.ended() {
-            // Closed, it is done: no question of its is open.
-            if closed.contains(name) {
-                continue;
-            }
-            match (shared.as_ref()).and_then(|shared| shared.waits(name, false)) {
-                Some(true) => {
-                    open.push((name.to_owned(), turn));
+        {
+            let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow());
+            let lookup = shared.as_deref().map(elsewhere::Shared::waiting_lookup);
+            for (name, turn) in picker.ended() {
+                // Closed, it is done: no question of its is open.
+                if closed.contains(name) {
                     continue;
                 }
-                Some(false) => continue,
-                None => {}
-            }
-            match self.asks_seen.get(name).filter(|(at, _)| *at == turn) {
-                Some((_, seen)) => {
-                    if !seen.clone().open(false, false).is_empty() {
+                match lookup.as_ref().and_then(|lookup| lookup.waits(name, false)) {
+                    Some(true) => {
                         open.push((name.to_owned(), turn));
+                        continue;
                     }
+                    Some(false) => continue,
+                    None => {}
                 }
-                None => _ = unread.insert(name.to_owned(), turn),
+                match self.asks_seen.get(name).filter(|(at, _)| *at == turn) {
+                    Some((_, seen)) => {
+                        if !seen.clone().open(false, false).is_empty() {
+                            open.push((name.to_owned(), turn));
+                        }
+                    }
+                    None => _ = unread.insert(name.to_owned(), turn),
+                }
             }
         }
-        for (name, turn) in open {
-            picker.asks(&name, turn);
-        }
+        picker.asks_many(&open);
         // A part of the list marks what is known; the whole list reads
         // the rest.
         if !read_now {
@@ -35706,6 +35735,18 @@ mod tests {
         .unwrap();
         state.writing.take().unwrap().await.unwrap();
         // Only the quiet one is reused; every one shows.
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(projects_file(&store)).unwrap()).unwrap();
+        let disk_shown: Vec<&str> = raw["shown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["lead"].as_str())
+            .collect();
+        assert!(
+            !disk_shown.contains(&"quiet.lead"),
+            "quiet project already in `each` should not be duplicated in `shown` on disk: {disk_shown:?}"
+        );
         let (each, shown, _) = take_projects(&store, client.identity());
         assert_eq!(each.keys().collect::<Vec<_>>(), ["quiet.lead"]);
         let mut leads: Vec<&str> = shown.iter().map(|p| p.lead.as_str()).collect();

@@ -62,6 +62,12 @@ pub struct Picker {
     pub reading: Option<std::time::Instant>,
     /// Why its read failed, shown where the sign was.
     pub failed: Option<String>,
+    /// Cached max name width for the last `list.shown()` allocation so frame
+    /// redraws and arrows do not rescan every row.
+    wide: std::cell::RefCell<Option<(crate::list::Shown, usize)>>,
+    /// Lazy index of `0..agents.len()` sorted by `(name, index)` for O(log N)
+    /// [`Picker::asks`] updates when the list is large.
+    by_name: Vec<usize>,
 }
 
 /// The agents in `bots` (the daemon's `bots` rows), ordered for a window
@@ -179,6 +185,8 @@ impl Picker {
             current: current.to_owned(),
             reading: None,
             failed: None,
+            wide: std::cell::RefCell::new(None),
+            by_name: Vec::new(),
         }
     }
 
@@ -200,12 +208,13 @@ impl Picker {
         }
         let kept = self.list.refill(names(&agents), pick);
         self.agents = agents;
+        self.wide.borrow_mut().take();
+        self.by_name.clear();
         if whole {
             self.reading = None;
         }
-        let filter = self.list.filter().to_owned();
-        if !kept && !filter.is_empty() {
-            self.narrow(filter);
+        if !kept {
+            self.pick_non_current();
         }
     }
 
@@ -217,13 +226,57 @@ impl Picker {
     /// `name`'s question of its turn `turn` is open, as its history reads:
     /// it needs the person, while that turn is still its last.
     pub fn asks(&mut self, name: &str, turn: i64) {
-        let Some(agent) =
-            (self.agents.iter_mut()).find(|agent| agent.name == name && agent.ended == Some(turn))
-        else {
+        let found = if self.agents.len() < 64 {
+            (self.agents.iter()).position(|agent| agent.name == name && agent.ended == Some(turn))
+        } else {
+            if self.by_name.is_empty() {
+                let mut index: Vec<usize> = (0..self.agents.len()).collect();
+                index.sort_unstable_by(|&a, &b| {
+                    (self.agents[a].name.as_str(), a).cmp(&(self.agents[b].name.as_str(), b))
+                });
+                self.by_name = index;
+            }
+            let start = self
+                .by_name
+                .partition_point(|&i| self.agents[i].name.as_str() < name);
+            self.by_name[start..]
+                .iter()
+                .copied()
+                .take_while(|&i| self.agents[i].name == name)
+                .find(|&i| self.agents[i].ended == Some(turn))
+        };
+        let Some(at) = found else {
             return;
         };
+        let agent = &mut self.agents[at];
         agent.state = crate::status::NEEDS_YOU.to_owned();
         agent.about = Agent::about(&agent.state, agent.folder.as_deref());
+    }
+
+    /// Marks every `(name, turn)` in `asks` as needing the person in one pass
+    /// (or via the name index once built), avoiding O(K × N) scans.
+    pub fn asks_many(&mut self, asks: &[(String, i64)]) {
+        if asks.is_empty() {
+            return;
+        }
+        if !self.by_name.is_empty() || asks.len() == 1 {
+            for (name, turn) in asks {
+                self.asks(name, *turn);
+            }
+            return;
+        }
+        let want: std::collections::HashSet<(&str, i64)> = asks
+            .iter()
+            .map(|(name, turn)| (name.as_str(), *turn))
+            .collect();
+        for agent in &mut self.agents {
+            if let Some(ended) = agent.ended
+                && want.contains(&(agent.name.as_str(), ended))
+            {
+                agent.state = crate::status::NEEDS_YOU.to_owned();
+                agent.about = Agent::about(&agent.state, agent.folder.as_deref());
+            }
+        }
     }
 
     /// What is typed to narrow the list.
@@ -234,6 +287,7 @@ impl Picker {
 
     /// The agents typing leaves, best first, each with the chars of its
     /// name typed.
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<(&Agent, Vec<usize>)> {
         (self.list.shown().iter())
             .map(|(at, found)| (&self.agents[*at], found.clone()))
@@ -248,10 +302,20 @@ impl Picker {
         use unicode_width::UnicodeWidthStr;
         let shown = self.list.shown();
         let window = crate::list::window(shown.len(), self.at(), room);
-        let wide = (shown.iter())
-            .map(|(at, _)| self.agents[*at].name.width())
-            .max()
-            .unwrap_or(0);
+        let wide = {
+            let mut cached = self.wide.borrow_mut();
+            match &*cached {
+                Some((prev, wide)) if std::rc::Rc::ptr_eq(prev, &shown) => *wide,
+                _ => {
+                    let wide = (shown.iter())
+                        .map(|(at, _)| self.agents[*at].name.width())
+                        .max()
+                        .unwrap_or(0);
+                    *cached = Some((shown.clone(), wide));
+                    wide
+                }
+            }
+        };
         let first = window.start;
         let rows = (shown[window].iter())
             .map(|(at, found)| (&self.agents[*at], found.clone()))
@@ -264,15 +328,25 @@ impl Picker {
         self.list.at()
     }
 
+    /// Picks the best matching row that is not this window's own agent, when
+    /// narrowed, without cloning every match.
+    fn pick_non_current(&mut self) {
+        if !self.list.filter().is_empty() {
+            let shown = self.list.shown();
+            if let Some(at) = shown
+                .iter()
+                .position(|&(idx, _)| self.agents[idx].name != self.current)
+            {
+                self.list.pick_at(at);
+            }
+        }
+    }
+
     /// Narrowed to what is typed, the best row picked that is not this
     /// window's own agent.
     pub fn narrow(&mut self, filter: String) {
         self.list.narrow(filter);
-        if !self.list.filter().is_empty()
-            && let Some(at) = (self.rows().iter()).position(|(agent, _)| agent.name != self.current)
-        {
-            self.list.pick_at(at);
-        }
+        self.pick_non_current();
     }
 
     /// What `event` does, typing narrowing as [`Picker::narrow`] does; an
@@ -281,8 +355,7 @@ impl Picker {
         let before = self.list.filter().to_owned();
         let act = self.list.event(event);
         if self.list.filter() != before {
-            let filter = self.list.filter().to_owned();
-            self.narrow(filter);
+            self.pick_non_current();
         }
         if let crate::list::Act::Take(_) = act {
             self.list.took();
@@ -550,5 +623,102 @@ mod tests {
         let (agents, pick) = part(&every);
         picker.refill(agents, pick, None, true);
         assert_eq!(picker.chosen().as_deref(), Some("notes"));
+    }
+
+    #[test]
+    fn event_typing_matches_narrow_and_caches_width_across_redraws() {
+        use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut by_event = Picker::new(
+            &bots(),
+            |_| false,
+            |_| None,
+            "shop.lead",
+            Some("shop"),
+            "/w/shop",
+            Some("shop.fix"),
+            Picks::default(),
+        );
+        let mut by_narrow = Picker::new(
+            &bots(),
+            |_| false,
+            |_| None,
+            "shop.lead",
+            Some("shop"),
+            "/w/shop",
+            Some("shop.fix"),
+            Picks::default(),
+        );
+        // Full list widest name is "shop.lead.web" (13).
+        assert_eq!(by_event.drawn(30).2, "shop.lead.web".len());
+        // Arrow down keeps the same cached width.
+        by_event.event(&key(KeyCode::Down));
+        assert_eq!(by_event.drawn(30).2, "shop.lead.web".len());
+        // Type "notes": narrows to ["notes"], widest updates to 5.
+        for c in "notes".chars() {
+            by_event.event(&key(KeyCode::Char(c)));
+        }
+        by_narrow.narrow("notes".into());
+        assert_eq!(by_event.chosen(), by_narrow.chosen());
+        assert_eq!(by_event.drawn(30).2, "notes".len());
+        // Backspace back to empty restores full width and beside pick.
+        for _ in 0..5 {
+            by_event.event(&key(KeyCode::Backspace));
+        }
+        assert_eq!(by_event.chosen().as_deref(), Some("shop.fix"));
+        assert_eq!(by_event.drawn(30).2, "shop.lead.web".len());
+        // Typing "lead" picks first non-current match via event().
+        for c in "lead".chars() {
+            by_event.event(&key(KeyCode::Char(c)));
+        }
+        by_narrow.narrow("lead".into());
+        assert_eq!(by_event.chosen(), by_narrow.chosen());
+        assert_eq!(by_event.chosen().as_deref(), Some("shop.lead.ok"));
+    }
+
+    #[test]
+    fn asks_and_asks_many_mark_matching_turns_at_scale() {
+        let bots: Vec<Value> = (0..120)
+            .map(|n| {
+                json!({
+                    "name": format!("p{}.t{n:03}", n % 5),
+                    "workspace": format!("/w/p{}", n % 5),
+                    "running_turn": null,
+                    "last": {"turn": (n as i64) + 1, "status": "completed"},
+                })
+            })
+            .collect();
+        let (agents, pick) = listed(
+            &bots,
+            |_| false,
+            |_| None,
+            "p0.t000",
+            Some("p0"),
+            "/w/p0",
+            None,
+        );
+        let mut picker = Picker::of(agents, pick, Picks::default(), "p0.t000");
+        // Batch update via asks_many (exact turn matches; wrong turn ignored).
+        picker.asks_many(&[
+            ("p1.t001".to_owned(), 2),
+            ("p2.t002".to_owned(), 999),
+            ("p4.t119".to_owned(), 120),
+        ]);
+        // Single update via indexed asks (>= 64 agents builds sorted index).
+        picker.asks("p3.t053", 54);
+        picker.asks("p3.t053", 1); // wrong turn ignored
+        picker.asks("nonexistent.bot", 1);
+        let state_of = |name: &str| {
+            picker
+                .agents
+                .iter()
+                .find(|a| a.name == name)
+                .map(|a| (a.state.as_str(), a.about.as_str()))
+                .unwrap()
+        };
+        assert_eq!(state_of("p1.t001"), ("needs you", "needs you · /w/p1"));
+        assert_eq!(state_of("p2.t002"), ("idle", "/w/p2"));
+        assert_eq!(state_of("p4.t119"), ("needs you", "needs you · /w/p4"));
+        assert_eq!(state_of("p3.t053"), ("needs you", "needs you · /w/p3"));
     }
 }

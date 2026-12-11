@@ -209,6 +209,22 @@ pub struct View {
     /// Where each pinned agent's name was drawn as a link: its line, its
     /// columns, the agent.
     linked: Vec<(usize, std::ops::Range<usize>, String)>,
+    /// Cached folder-nesting parent per project (invalidated when `projects` changes).
+    holders_cache: std::cell::RefCell<Option<std::rc::Rc<Vec<Option<usize>>>>>,
+    /// Cached `shown(now)` rows and column widths while `projects`, `open`,
+    /// `finding`, and the idle-threshold interval stay unchanged.
+    shown_cache: std::cell::RefCell<Option<ShownCache>>,
+}
+
+#[derive(Debug)]
+struct ShownCache {
+    open: Folds,
+    finding: Option<String>,
+    valid_from: u64,
+    valid_until: Option<u64>,
+    shown: std::rc::Rc<Vec<Shown>>,
+    max_label: usize,
+    widest_counts: usize,
 }
 
 /// Which folds are open.
@@ -280,6 +296,8 @@ impl View {
     /// can start there.
     pub fn set(&mut self, projects: Vec<Project>, now: u64) {
         self.projects = projects;
+        self.holders_cache.borrow_mut().take();
+        self.shown_cache.borrow_mut().take();
         self.read = true;
         if !self.here_read
             && let Some(at) = self.at(&self.here)
@@ -318,7 +336,7 @@ impl View {
             let rows = self.rows(now);
             self.pick = (was.and_then(|at| rows.get(at.min(rows.len().saturating_sub(1)))))
                 .map(|row| self.pick_of(*row));
-            self.settle(now);
+            self.settle_in(&rows);
         }
     }
 
@@ -385,13 +403,18 @@ impl View {
     /// Every row the pick can be on, in order: the pinned agents drawn,
     /// then the projects and the fold.
     fn rows(&self, now: u64) -> Vec<Row> {
-        let mut rows: Vec<Row> = self.pins_shown().into_iter().map(Row::Pin).collect();
-        rows.extend(self.shown(now).into_iter().map(Row::Shown));
+        let pins = self.pins_shown();
+        let (shown, ..) = self.shown_cached(now);
+        let mut rows = Vec::with_capacity(pins.len() + shown.len());
+        rows.extend(pins.into_iter().map(Row::Pin));
+        rows.extend(shown.iter().copied().map(Row::Shown));
         rows
     }
 
     /// The projects as last read, taken as the page closes, to be kept.
     pub fn take_projects(&mut self) -> Vec<Project> {
+        self.holders_cache.borrow_mut().take();
+        self.shown_cache.borrow_mut().take();
         std::mem::take(&mut self.projects)
     }
 
@@ -417,18 +440,55 @@ impl View {
     /// Each project's holder: the project whose folder is the nearest
     /// one its own folder is inside of. Another lead of a folder holds
     /// nothing and is held by nothing: it is listed in its own section.
-    fn holders(&self) -> Vec<Option<usize>> {
-        let projects: Vec<usize> = (0..self.projects.len())
-            .filter(|at| self.projects[*at].is_project())
-            .collect();
+    fn holders(&self) -> std::rc::Rc<Vec<Option<usize>>> {
+        let mut cache = self.holders_cache.borrow_mut();
+        if let Some(holders) = cache.as_ref() {
+            return holders.clone();
+        }
+        let holders = std::rc::Rc::new(self.compute_holders());
+        *cache = Some(holders.clone());
+        holders
+    }
+
+    fn compute_holders(&self) -> Vec<Option<usize>> {
+        let mut by_folder: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for (at, project) in self.projects.iter().enumerate() {
+            if project.is_project() && !project.folder.is_empty() {
+                // Overwrite so ties on identical folders keep the largest
+                // index, matching `Iterator::max_by_key`.
+                by_folder.insert(project.folder.as_str(), at);
+            }
+        }
         (self.projects.iter())
             .map(|project| {
                 if !project.is_project() {
                     return None;
                 }
-                (projects.iter().copied())
-                    .filter(|at| inside(&project.folder, &self.projects[*at].folder))
-                    .max_by_key(|at| self.projects[*at].folder.len())
+                let folder = project.folder.as_str();
+                let bytes = folder.as_bytes();
+                // Every `other` satisfying `inside(folder, other)` is a strict
+                // prefix of `folder` ending at or right after a `'/'` byte.
+                // Scanning right-to-left finds the longest matching ancestor
+                // first in O(path depth).
+                let mut i = bytes.len();
+                while i > 0 {
+                    i -= 1;
+                    if bytes[i] != b'/' {
+                        continue;
+                    }
+                    if i + 1 < bytes.len()
+                        && let Some(&holder) = by_folder.get(&folder[..i + 1])
+                    {
+                        return Some(holder);
+                    }
+                    if i > 0
+                        && let Some(&holder) = by_folder.get(&folder[..i])
+                    {
+                        return Some(holder);
+                    }
+                }
+                None
             })
             .collect()
     }
@@ -436,7 +496,8 @@ impl View {
     /// Which projects fold away: none of whose agents had a turn in seven
     /// days, and that hold no project that had.
     fn idle(&self, now: u64) -> Vec<bool> {
-        self.idle_held(&self.holders(), now)
+        let holders = self.holders();
+        self.idle_held(&holders, now)
     }
 
     /// [`View::idle`], each project's holder known.
@@ -460,6 +521,62 @@ impl View {
         idle
     }
 
+    /// The `[valid_from, valid_until)` interval around `now` over which no
+    /// project's idle threshold (`last + IDLE_AFTER_MS`) is crossed.
+    fn idle_window(&self, now: u64) -> (u64, Option<u64>) {
+        let mut valid_from = 0u64;
+        let mut valid_until: Option<u64> = None;
+        for project in &self.projects {
+            if let Some(threshold) = project.last.checked_add(IDLE_AFTER_MS) {
+                if threshold <= now {
+                    valid_from = valid_from.max(threshold);
+                } else {
+                    valid_until = Some(valid_until.map_or(threshold, |u| u.min(threshold)));
+                }
+            }
+        }
+        (valid_from, valid_until)
+    }
+
+    /// Cached [`View::shown`] along with `(max_label, widest_counts)` for the
+    /// current `projects`, `open`, `finding`, and idle-threshold interval.
+    fn shown_cached(&self, now: u64) -> (std::rc::Rc<Vec<Shown>>, usize, usize) {
+        let finding_query = self.finding.as_ref().map(|find| find.query.as_str());
+        {
+            let cache = self.shown_cache.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.open == self.open
+                && entry.finding.as_deref() == finding_query
+                && now >= entry.valid_from
+                && entry.valid_until.is_none_or(|until| now < until)
+            {
+                return (entry.shown.clone(), entry.max_label, entry.widest_counts);
+            }
+        }
+        let rows = self.compute_shown(now);
+        let mut max_label = 0usize;
+        let mut widest_counts = 0usize;
+        for row in &rows {
+            if let Shown::Project(at, depth) = *row {
+                let project = &self.projects[at];
+                max_label = max_label.max(label_width(project, depth));
+                widest_counts = widest_counts.max(counts_width(&project.counts));
+            }
+        }
+        let (valid_from, valid_until) = self.idle_window(now);
+        let shown = std::rc::Rc::new(rows);
+        *self.shown_cache.borrow_mut() = Some(ShownCache {
+            open: self.open,
+            finding: finding_query.map(str::to_owned),
+            valid_from,
+            valid_until,
+            shown: shown.clone(),
+            max_label,
+            widest_counts,
+        });
+        (shown, max_label, widest_counts)
+    }
+
     /// The rows in order: the projects nested by folder, each holder's in
     /// the order of their titles; the other leads' fold, holding them in
     /// the order of their titles and their idle ones' fold; then the idle
@@ -467,6 +584,10 @@ impl View {
     /// that hold them, then the other leads that match under their fold
     /// standing open, and no other fold.
     pub fn shown(&self, now: u64) -> Vec<Shown> {
+        self.shown_cached(now).0.as_ref().clone()
+    }
+
+    fn compute_shown(&self, now: u64) -> Vec<Shown> {
         let holders = self.holders();
         let idle = self.idle_held(&holders, now);
         let project: Vec<bool> = self.projects.iter().map(Project::is_project).collect();
@@ -746,7 +867,11 @@ impl View {
     /// The pick on a row the find still shows, else its first.
     fn settle(&mut self, now: u64) {
         let rows = self.rows(now);
-        if self.picked_row(&rows).is_none() {
+        self.settle_in(&rows);
+    }
+
+    fn settle_in(&mut self, rows: &[Row]) {
+        if self.picked_row(rows).is_none() {
             self.pick = rows.first().map(|row| self.pick_of(*row));
         }
     }
@@ -776,11 +901,11 @@ impl View {
         };
         let picked = self.picked_row(&rows).map(|at| rows[at]);
         if query.is_empty() || picked.as_ref().is_some_and(matches) {
-            return self.settle(now);
+            return self.settle_in(&rows);
         }
         match rows.iter().find(|row| matches(row)) {
             Some(row) => self.pick = Some(self.pick_of(*row)),
-            None => self.settle(now),
+            None => self.settle_in(&rows),
         }
     }
 
@@ -873,9 +998,15 @@ impl View {
         ];
         self.drawn = vec![None, None, None, None];
         self.linked.clear();
-        let rows = self.rows(now);
-        let picked = self.picked_row(&rows);
         let pins = self.pins_shown();
+        let (shown_rc, max_label, widest) = self.shown_cached(now);
+        let picked = self.pick.as_ref().and_then(|pick| match pick {
+            Pick::Pin(name) => pins.iter().position(|&at| self.pins[at] == *name),
+            _ => shown_rc
+                .iter()
+                .position(|row| self.is(&Row::Shown(*row), pick))
+                .map(|at| pins.len() + at),
+        });
         // Under the head, the pinned rows and the projects scroll as one
         // list, so neither hides the other on a short screen.
         let mut body: Vec<Body> = Vec::new();
@@ -891,9 +1022,9 @@ impl View {
             }
             body.push(Body::Line(Line::default(), None, None));
         }
-        let shown = match self.read {
-            true => self.shown(now),
-            false => Vec::new(),
+        let shown: &[Shown] = match self.read {
+            true => &shown_rc,
+            false => &[],
         };
         let first = pins.len();
         let projects_at = body.len();
@@ -933,24 +1064,14 @@ impl View {
             }
         }
         self.top = self.top.min(body.len().saturating_sub(room_rows));
-        let labels: Vec<usize> = (shown.iter())
-            .map(|row| match row {
-                Shown::Project(at, depth) => label_width(&self.projects[*at], *depth),
-                Shown::Fold(..) => 0,
-            })
-            .collect();
-        let counted: Vec<usize> = (shown.iter())
-            .map(|row| match row {
-                Shown::Project(at, _) => spans_width(&counts(&self.projects[*at].counts)),
-                Shown::Fold(..) => 0,
-            })
-            .collect();
         // The counts share a column after the widest title, as narrow as
         // leaves the widest counts room.
+        let (max_label, widest) = match self.read {
+            true => (max_label, widest),
+            false => (0, 0),
+        };
         let room = width.saturating_sub(1);
-        let widest = counted.iter().copied().max().unwrap_or(0);
-        let column =
-            (labels.iter().copied().max().unwrap_or(0)).min(room.saturating_sub(2 + widest));
+        let column = max_label.min(room.saturating_sub(2 + widest));
         let top = self.top;
         for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
             let (mut line, row) = match part {
@@ -1124,6 +1245,7 @@ impl View {
 }
 
 /// Whether `folder` is inside `other`, not `other` itself.
+#[cfg(test)]
 fn inside(folder: &str, other: &str) -> bool {
     !other.is_empty()
         && folder.len() > other.len()
@@ -1139,6 +1261,23 @@ fn label_width(project: &Project, depth: usize) -> usize {
         0
     };
     2 * depth + 2 + project.called().width() + tail
+}
+
+/// Display width of [`counts`] without allocating spans or formatting strings.
+fn counts_width(counts: &Counts) -> usize {
+    let mut width = 0;
+    for group in [Group::NeedsYou, Group::Failed, Group::Working] {
+        let n = counts.of(group);
+        if n == 0 {
+            continue;
+        }
+        if width > 0 {
+            width += 2;
+        }
+        let digits = (n.checked_ilog10().unwrap_or(0) as usize) + 1;
+        width += group.state().mark.width() + 1 + digits;
+    }
+    width
 }
 
 fn spans_width(spans: &[Span]) -> usize {
@@ -2015,5 +2154,83 @@ mod tests {
                 "d.lead",
             ]
         );
+    }
+
+    #[test]
+    fn fast_holders_matches_reference_inside_scan_on_all_path_shapes() {
+        let cases = vec![
+            project("root.lead", "Root", "/", (0, 0, 0)),
+            project("a.lead", "A", "/a", (0, 0, 0)),
+            project("a_slash.lead", "ASlash", "/a/", (0, 0, 0)),
+            project("ab.lead", "AB", "/a/b", (0, 0, 0)),
+            project("ab_dup.lead", "ABDup", "/a/b", (0, 0, 0)),
+            project("abc.lead", "ABC", "/a/b/c", (0, 0, 0)),
+            project("ab2.lead", "AB2", "/a/b2", (0, 0, 0)),
+            project("other.lead.side", "Side", "/a/b", (0, 0, 0)),
+            project("empty.lead", "Empty", "", (0, 0, 0)),
+            project("rel.lead", "Rel", "rel", (0, 0, 0)),
+            project("relsub.lead", "RelSub", "rel/sub", (0, 0, 0)),
+            project("dbl.lead", "Dbl", "/a//b", (0, 0, 0)),
+        ];
+        let mut view = View::new("root.lead");
+        view.set(cases.clone(), NOW);
+        let fast = view.holders();
+        let reference: Vec<Option<usize>> = cases
+            .iter()
+            .map(|p| {
+                if !p.is_project() {
+                    return None;
+                }
+                (0..cases.len())
+                    .filter(|&at| cases[at].is_project() && inside(&p.folder, &cases[at].folder))
+                    .max_by_key(|&at| cases[at].folder.len())
+            })
+            .collect();
+        assert_eq!(*fast, reference);
+    }
+
+    #[test]
+    fn counts_width_matches_rendered_spans_width() {
+        for needs_you in [0, 1, 9, 10, 99, 100, 1234] {
+            for failed in [0, 1, 42] {
+                for working in [0, 5, 1000] {
+                    let c = Counts {
+                        needs_you,
+                        failed,
+                        working,
+                        idle: 7,
+                        done: 3,
+                    };
+                    assert_eq!(counts_width(&c), spans_width(&counts(&c)), "{c:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shown_cache_invalidates_across_idle_boundary_and_folds() {
+        let mut view = View::new("a.lead");
+        let mut a = project("a.lead", "Alpha", "/w/a", (0, 0, 0));
+        a.last = 1000;
+        let mut b = project("b.lead", "Beta", "/w/b", (0, 0, 0));
+        b.last = 2000;
+        view.set(vec![a, b], 1000 + IDLE_AFTER_MS - 1);
+        // Before either crosses idle: both active.
+        assert_eq!(view.shown(1000 + IDLE_AFTER_MS - 1).len(), 2);
+        // Crossing a's threshold folds a into idle.
+        let at_a = view.shown(1000 + IDLE_AFTER_MS);
+        assert_eq!(
+            at_a,
+            [Shown::Project(1, 0), Shown::Fold(Fold::Idle, 1, false)]
+        );
+        // Still within [1000+IDLE, 2000+IDLE): same cached result.
+        assert_eq!(view.shown(1500 + IDLE_AFTER_MS), at_a);
+        // Crossing b's threshold folds both.
+        assert_eq!(
+            view.shown(2000 + IDLE_AFTER_MS),
+            [Shown::Fold(Fold::Idle, 2, false)]
+        );
+        // Stepping back before both restores both active.
+        assert_eq!(view.shown(1000 + IDLE_AFTER_MS - 1).len(), 2);
     }
 }

@@ -8,7 +8,6 @@
 //! starts, then the letters. Within a tier, what the person picked more
 //! often and more lately comes first, then the tighter match, then the
 //! list's own order.
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -35,36 +34,152 @@ fn breaks(c: char) -> bool {
     matches!(c, '/' | '-' | '_' | '.' | ' ' | ':')
 }
 
-/// How `name` matches `typed`, ignoring case, if it does.
-pub fn find(name: &str, typed: &str) -> Option<Found> {
-    // Nothing typed: every name whole, with nothing lowered for it.
-    if typed.is_empty() {
-        return Some(Found {
-            tier: Tier::Whole,
-            spread: 0,
-            at: Vec::new(),
+/// ASCII equivalent of [`breaks`].
+fn breaks_byte(b: u8) -> bool {
+    matches!(b, b'/' | b'-' | b'_' | b'.' | b' ' | b':')
+}
+
+/// A query prepared once (pre-lowercased) to match against many names without
+/// re-lowering or allocating per row.
+pub struct Query {
+    chars: Vec<char>,
+    /// Lowercased ASCII bytes when every lowered char of the query is ASCII.
+    ascii: Option<Vec<u8>>,
+}
+
+impl Query {
+    pub fn new(typed: &str) -> Self {
+        if typed.is_empty() {
+            return Self {
+                chars: Vec::new(),
+                ascii: Some(Vec::new()),
+            };
+        }
+        if typed.is_ascii() {
+            let ascii: Vec<u8> = typed.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            let chars: Vec<char> = ascii.iter().map(|&b| b as char).collect();
+            return Self {
+                chars,
+                ascii: Some(ascii),
+            };
+        }
+        let chars: Vec<char> = typed.chars().flat_map(char::to_lowercase).collect();
+        let ascii = chars
+            .iter()
+            .all(char::is_ascii)
+            .then(|| chars.iter().map(|&c| c as u8).collect());
+        Self { chars, ascii }
+    }
+
+    /// How `name` matches this query, ignoring case, if it does.
+    pub fn find(&self, name: &str) -> Option<Found> {
+        self.find_with_scratch(name, &mut Vec::new())
+    }
+
+    /// Like [`Query::find`], reusing `runs` across rows to avoid per-row
+    /// scratch allocations.
+    pub fn find_with_scratch(&self, name: &str, runs: &mut Vec<(usize, usize)>) -> Option<Found> {
+        if self.chars.is_empty() {
+            return Some(Found {
+                tier: Tier::Whole,
+                spread: 0,
+                at: Vec::new(),
+            });
+        }
+        if name.is_ascii() {
+            let typed = self.ascii.as_deref()?;
+            return find_ascii(name.as_bytes(), typed, runs);
+        }
+        find_unicode(name, &self.chars, runs)
+    }
+}
+
+fn find_ascii(bytes: &[u8], typed: &[u8], runs: &mut Vec<(usize, usize)>) -> Option<Found> {
+    if typed.len() > bytes.len() {
+        return None;
+    }
+    runs.clear();
+    let first = typed[0];
+    let rest = &typed[1..];
+    let limit = bytes.len() - typed.len();
+    for at in 0..=limit {
+        if (at == 0 || breaks_byte(bytes[at - 1])) && bytes[at].to_ascii_lowercase() == first {
+            if bytes[at + 1..at + typed.len()]
+                .iter()
+                .zip(rest)
+                .all(|(&b, &t)| b.to_ascii_lowercase() == t)
+            {
+                let tier = match (at, bytes.len() == typed.len()) {
+                    (0, true) => Tier::Whole,
+                    (0, false) => Tier::Start,
+                    _ => Tier::Word,
+                };
+                return Some(Found {
+                    tier,
+                    spread: 0,
+                    at: (at..at + typed.len()).collect(),
+                });
+            }
+            runs.push((at, at));
+        }
+    }
+    if runs.is_empty() || rest.is_empty() {
+        return None;
+    }
+    for &c in rest {
+        let mut seen = Some(0);
+        runs.retain_mut(|(_, last)| {
+            let from = *last + 1;
+            if seen.is_some_and(|at| at < from) {
+                seen = (bytes[from..]
+                    .iter()
+                    .position(|&l| l.to_ascii_lowercase() == c))
+                .map(|at| from + at);
+            }
+            seen.map(|at| *last = at).is_some()
+        });
+        if runs.is_empty() {
+            return None;
+        }
+        runs.dedup_by(|later, earlier| {
+            let same = later.1 == earlier.1;
+            if same {
+                *earlier = *later;
+            }
+            same
         });
     }
+    let &(start, _) = runs.iter().min_by_key(|(start, last)| last - start)?;
+    let mut found = Vec::with_capacity(typed.len());
+    found.push(start);
+    for &c in rest {
+        let from = found[found.len() - 1] + 1;
+        found.push(
+            from + bytes[from..]
+                .iter()
+                .position(|&l| l.to_ascii_lowercase() == c)?,
+        );
+    }
+    Some(Found {
+        tier: Tier::Letters,
+        spread: found[found.len() - 1] - found[0] + 1 - typed.len(),
+        at: found,
+    })
+}
+
+fn find_unicode(name: &str, typed: &[char], runs: &mut Vec<(usize, usize)>) -> Option<Found> {
     // Each lowered char keeps the place of the char it came from, as some
     // lower into more than one.
     let (lowered, from): (Vec<char>, Vec<usize>) = (name.chars().enumerate())
         .flat_map(|(at, c)| c.to_lowercase().map(move |l| (l, at)))
         .unzip();
-    let typed: Vec<char> = typed.chars().flat_map(char::to_lowercase).collect();
     let places = |found: &[usize]| {
         let mut at: Vec<usize> = found.iter().map(|&i| from[i]).collect();
         at.dedup();
         at
     };
-    if typed.is_empty() {
-        return Some(Found {
-            tier: Tier::Whole,
-            spread: 0,
-            at: Vec::new(),
-        });
-    }
     let starts = |at: usize| at == 0 || breaks(lowered[at - 1]);
-    let word = (0..lowered.len()).find(|&at| starts(at) && lowered[at..].starts_with(&typed));
+    let word = (0..lowered.len()).find(|&at| starts(at) && lowered[at..].starts_with(typed));
     if let Some(start) = word {
         let tier = match (start, lowered.len() == typed.len()) {
             (0, true) => Tier::Whole,
@@ -86,10 +201,12 @@ pub fn find(name: &str, typed: &str) -> Option<Found> {
     // the same letter go on alike, so only the later, tighter one is kept.
     // That costs the name's length times the letters typed, in time, and
     // its starts in memory; the winner's letters are found again at the end.
-    let mut runs: Vec<(usize, usize)> = (0..lowered.len())
-        .filter(|&at| starts(at) && lowered[at] == typed[0])
-        .map(|at| (at, at))
-        .collect();
+    runs.clear();
+    runs.extend(
+        (0..lowered.len())
+            .filter(|&at| starts(at) && lowered[at] == typed[0])
+            .map(|at| (at, at)),
+    );
     for &c in &typed[1..] {
         let mut seen = Some(0);
         runs.retain_mut(|(_, last)| {
@@ -99,6 +216,9 @@ pub fn find(name: &str, typed: &str) -> Option<Found> {
             }
             seen.map(|at| *last = at).is_some()
         });
+        if runs.is_empty() {
+            return None;
+        }
         runs.dedup_by(|later, earlier| {
             let same = later.1 == earlier.1;
             if same {
@@ -107,8 +227,9 @@ pub fn find(name: &str, typed: &str) -> Option<Found> {
             same
         });
     }
-    let (start, _) = runs.into_iter().min_by_key(|(start, last)| last - start)?;
-    let mut found = vec![start];
+    let &(start, _) = runs.iter().min_by_key(|(start, last)| last - start)?;
+    let mut found = Vec::with_capacity(typed.len());
+    found.push(start);
     for &c in &typed[1..] {
         let from = found[found.len() - 1] + 1;
         found.push(from + lowered[from..].iter().position(|&l| l == c)?);
@@ -120,6 +241,19 @@ pub fn find(name: &str, typed: &str) -> Option<Found> {
     })
 }
 
+/// How `name` matches `typed`, ignoring case, if it does.
+pub fn find(name: &str, typed: &str) -> Option<Found> {
+    // Nothing typed: every name whole, with nothing lowered for it.
+    if typed.is_empty() {
+        return Some(Found {
+            tier: Tier::Whole,
+            spread: 0,
+            at: Vec::new(),
+        });
+    }
+    Query::new(typed).find(name)
+}
+
 /// The rows of `names` that match `typed`, best first, each with its place
 /// among `names` and its match; `weight` is how much the person has picked
 /// a row. With nothing typed, every row in the list's own order.
@@ -129,7 +263,11 @@ pub fn rank<'a>(
     weight: impl Fn(&str) -> f64,
 ) -> Vec<(usize, Found)> {
     let names: Vec<&str> = names.into_iter().collect();
-    let found = names.iter().map(|name| find(name, typed));
+    let query = Query::new(typed);
+    let mut runs = Vec::new();
+    let found = names
+        .iter()
+        .map(|name| query.find_with_scratch(name, &mut runs));
     // Nothing typed keeps the list as it reads, so its places are learnt.
     order(found, |at| match typed.is_empty() {
         true => 0.0,
@@ -143,10 +281,23 @@ pub fn order(
     found: impl IntoIterator<Item = Option<Found>>,
     weight: impl Fn(usize) -> f64,
 ) -> Vec<(usize, Found)> {
-    let mut found: Vec<(usize, Found, f64)> = (found.into_iter().enumerate())
-        .filter_map(|(at, found)| Some((at, found?, weight(at))))
+    order_indexed(
+        (found.into_iter().enumerate()).filter_map(|(at, found)| Some((at, found?))),
+        weight,
+    )
+}
+
+/// Like [`order`], from already-filtered `(row_index, Found)` pairs.
+pub fn order_indexed(
+    found: impl IntoIterator<Item = (usize, Found)>,
+    weight: impl Fn(usize) -> f64,
+) -> Vec<(usize, Found)> {
+    let mut found: Vec<(usize, Found, f64)> = found
+        .into_iter()
+        .map(|(at, found)| (at, found, weight(at)))
         .collect();
-    found.sort_by(|(a, fa, wa), (b, fb, wb)| {
+    // Row indices are distinct, so the tie-breaker makes this a total order.
+    found.sort_unstable_by(|(a, fa, wa), (b, fb, wb)| {
         (fa.tier.cmp(&fb.tier))
             .then(wb.total_cmp(wa))
             .then(fa.spread.cmp(&fb.spread))
@@ -160,6 +311,11 @@ impl Found {
     pub fn together(&self) -> bool {
         self.spread == 0
     }
+
+    /// Whether `self` strictly outranks `other` by tier and spread.
+    pub(crate) fn is_better_than(&self, other: &Self) -> bool {
+        (self.tier, self.spread) < (other.tier, other.spread)
+    }
 }
 
 /// The better of two matches of one row, as a row matched by its label
@@ -167,7 +323,7 @@ impl Found {
 pub fn better(a: Option<Found>, b: Option<Found>) -> Option<Found> {
     match (a, b) {
         (Some(a), Some(b)) => match (a.tier, a.spread).cmp(&(b.tier, b.spread)) {
-            Ordering::Greater => Some(b),
+            std::cmp::Ordering::Greater => Some(b),
             _ => Some(a),
         },
         (a, b) => a.or(b),
@@ -190,6 +346,11 @@ pub struct Picks {
 }
 
 impl Picks {
+    /// Whether no picks have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.on.is_empty()
+    }
+
     /// The person's picks from `list`, kept under `HOME`.
     pub fn load(list: &str) -> Self {
         match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
@@ -259,7 +420,7 @@ impl Picks {
     }
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -371,5 +532,59 @@ mod tests {
             "one list's picks are its own"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_unicode_path_on_edge_cases() {
+        let names = [
+            "shop.lead",
+            "shop.lead.ok",
+            "Shop.Task-12_fix",
+            "b-g-r",
+            "x-bgrx",
+            "a-ab",
+            "a-x-b",
+            "claude-opus-5-5",
+            "café-lead",
+            "Übung.task",
+            "k",
+            "",
+        ];
+        let queries = [
+            "",
+            "s",
+            "S",
+            "shop",
+            "SHOP.LEAD",
+            "slok",
+            "bgr",
+            "ab",
+            "op55",
+            "café",
+            "CAFÉ",
+            "übung",
+            "K", // Kelvin sign U+212A lowers to ASCII 'k'
+            "é",
+            "zz9",
+            "shop.lead.ok.extra",
+        ];
+        let mut scratch_a = Vec::new();
+        let mut scratch_b = Vec::new();
+        for query_str in queries {
+            let query = Query::new(query_str);
+            for name in names {
+                let fast = query.find_with_scratch(name, &mut scratch_a);
+                let slow = if query.chars.is_empty() {
+                    Some(Found {
+                        tier: Tier::Whole,
+                        spread: 0,
+                        at: Vec::new(),
+                    })
+                } else {
+                    find_unicode(name, &query.chars, &mut scratch_b)
+                };
+                assert_eq!(fast, slow, "name={name:?} query={query_str:?}");
+            }
+        }
     }
 }

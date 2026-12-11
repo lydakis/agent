@@ -224,6 +224,29 @@ pub struct Waiting {
 /// open (none while only a call of its is held for them).
 pub type Questions = HashMap<String, usize>;
 
+/// O(1) lookup over [`Shared::agents`] for checking many bots without scanning
+/// the waiting list for each.
+pub struct WaitingLookup<'a> {
+    known: bool,
+    waiting: HashSet<&'a str>,
+}
+
+impl WaitingLookup<'_> {
+    /// Whether `bot` needs the person, matching [`Shared::waits`], in O(1).
+    pub fn waits(&self, bot: &str, closed: bool) -> Option<bool> {
+        if !self.known || closed || !is_project_agent(bot) {
+            return None;
+        }
+        Some(self.waiting.contains(bot))
+    }
+}
+
+/// Whether `bot` is a project agent (not internal, has a project prefix, and
+/// is not a side chat).
+fn is_project_agent(bot: &str) -> bool {
+    !bot.starts_with('.') && bot.contains('.') && crate::side_source(bot).is_none()
+}
+
 impl Shared {
     /// Every agent waiting on the person, as [`Questions`] says it.
     pub fn questions(&self) -> Questions {
@@ -237,11 +260,27 @@ impl Shared {
         self.order.get(project_in(bot, &self.order)).copied()
     }
 
+    /// Build a borrowed O(1) lookup table over [`Self::agents`] for batch checks.
+    pub fn waiting_lookup(&self) -> WaitingLookup<'_> {
+        if self.order.is_empty() {
+            return WaitingLookup {
+                known: false,
+                waiting: HashSet::new(),
+            };
+        }
+        let waiting = self.agents.iter().map(|(_, _, bot)| bot.as_str()).collect();
+        WaitingLookup {
+            known: true,
+            waiting,
+        }
+    }
+
     /// Whether `bot` needs the person, as this follow has it; `None` for
     /// one it does not follow (`closed`, a side chat, one of no project,
     /// or any before it told anything), which its own reads tell.
+    #[cfg(test)]
     pub fn waits(&self, bot: &str, closed: bool) -> Option<bool> {
-        if self.order.is_empty() || closed || !other(bot, &HashSet::new()) {
+        if self.order.is_empty() || closed || !is_project_agent(bot) {
             return None;
         }
         Some(self.agents.iter().any(|(_, _, waiting)| waiting == bot))
@@ -666,9 +705,7 @@ async fn follow_rows(socket: &Path, book: &Book) {
                     let Ok(set) = standing::rows(&client, &names).await else {
                         return;
                     };
-                    let gone = (names.into_iter())
-                        .filter(|name| !set.iter().any(|row| row.name == *name))
-                        .collect();
+                    let gone = gone_names(names, &set);
                     book.tell(Moved {
                         set: set.into_iter().map(Arc::new).collect(),
                         gone,
@@ -691,6 +728,15 @@ async fn follow_rows(socket: &Path, book: &Book) {
             rows.whole = false;
         }
     }
+}
+
+/// Which of `names` were not returned in `set`, in `names`'s order, in O(M).
+fn gone_names(names: Vec<String>, set: &[standing::Agent]) -> Vec<String> {
+    let present: HashSet<&str> = set.iter().map(|row| row.name.as_str()).collect();
+    names
+        .into_iter()
+        .filter(|name| !present.contains(name.as_str()))
+        .collect()
 }
 
 /// The window that follows asking for every agent's row itself.
@@ -2010,17 +2056,43 @@ mod tests {
     #[test]
     fn the_follow_answers_only_for_the_open_agents_of_a_project_it_told() {
         assert_eq!(Shared::default().waits("shop.fix", false), None);
+        assert_eq!(
+            Shared::default().waiting_lookup().waits("shop.fix", false),
+            None
+        );
         let shared = Shared {
             order: HashMap::from([("shop".to_owned(), 0)]),
             agents: vec![(0, "shop".to_owned(), "shop.fix".to_owned())],
             ..Default::default()
         };
-        assert_eq!(shared.waits("shop.fix", false), Some(true));
-        assert_eq!(shared.waits("shop.lead", false), Some(false));
-        assert_eq!(shared.waits("shop.fix", true), None);
-        assert_eq!(shared.waits("calc", false), None);
-        assert_eq!(shared.waits(".sky", false), None);
-        assert_eq!(shared.waits("shop.lead.side-ab12", false), None);
+        let lookup = shared.waiting_lookup();
+        for (bot, closed, want) in [
+            ("shop.fix", false, Some(true)),
+            ("shop.lead", false, Some(false)),
+            ("shop.fix", true, None),
+            ("calc", false, None),
+            (".sky", false, None),
+            ("shop.lead.side-ab12", false, None),
+        ] {
+            assert_eq!(shared.waits(bot, closed), want, "{bot} closed={closed}");
+            assert_eq!(lookup.waits(bot, closed), want, "{bot} closed={closed}");
+        }
+    }
+
+    #[test]
+    fn gone_names_keeps_order_and_drops_present_rows() {
+        let agent = |name: &str| standing::Agent {
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        let names = vec![
+            "a.1".to_owned(),
+            "a.2".to_owned(),
+            "a.3".to_owned(),
+            "a.4".to_owned(),
+        ];
+        let set = vec![agent("a.4"), agent("a.2")];
+        assert_eq!(gone_names(names, &set), ["a.1", "a.3"]);
     }
 
     /// An approval held in another project is told the window as the

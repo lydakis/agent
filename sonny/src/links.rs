@@ -348,6 +348,11 @@ pub fn name_char(c: char) -> bool {
 /// the bot it opens.
 pub type Agents = Vec<(usize, u16, u16, String)>;
 
+/// Maximum trailing context bytes kept across rows in [`name_agents`]:
+/// enough for any `after` predicate (including wrapped `waiting on a, b, ...`
+/// lists) while keeping per-row work strictly O(1) instead of O(R²).
+const NAME_CONTEXT_MAX: usize = 1024;
+
 /// `rows` with each of `names` drawn in the agents' color where the words
 /// before it, on its row or ending the row before, are ones `after` says
 /// lead to an agent, as a link draws it: [`agents_on`] finds them there.
@@ -362,14 +367,17 @@ pub fn name_agents(
     let set: std::collections::HashSet<&str> = (names.iter().copied())
         .filter(|name| !name.is_empty())
         .collect();
+    if set.is_empty() {
+        return rows;
+    }
     let mut lengths: Vec<usize> = set.iter().map(|name| name.len()).collect();
     lengths.sort_unstable_by(|a, b| b.cmp(a));
     lengths.dedup();
-    let mut before = String::new();
-    let mut out = Vec::new();
+    let mut said = String::new();
+    let mut probe = String::new();
+    let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let mut said = before.clone();
-        let mut spans = Vec::new();
+        let mut spans = Vec::with_capacity(row.spans.len());
         let (style, alignment) = (row.style, row.alignment);
         for span in row.spans {
             // An empty span is the row's own (a wrap's lead): kept.
@@ -378,43 +386,63 @@ pub fn name_agents(
                 continue;
             }
             let style = span.style;
-            let text = span.content.into_owned();
-            let mut from = 0;
-            let mut at = 0;
-            while at < text.len() {
-                // The longest name that fits: `lead review` over `lead`.
-                let found = (!text[..at].ends_with(name_char))
-                    .then(|| {
-                        lengths.iter().find_map(|&len| {
-                            let name = *set.get(text.get(at..at + len)?)?;
-                            (!text[at + len..].starts_with(name_char)).then_some(name)
+            let matched = {
+                let text: &str = &span.content;
+                let mut from = 0;
+                let mut at = 0;
+                while at < text.len() {
+                    // The longest name that fits: `lead review` over `lead`.
+                    let found = (!text[..at].ends_with(name_char))
+                        .then(|| {
+                            lengths.iter().find_map(|&len| {
+                                let name = *set.get(text.get(at..at + len)?)?;
+                                (!text[at + len..].starts_with(name_char)).then_some(name)
+                            })
                         })
-                    })
-                    .flatten()
-                    .filter(|_| {
-                        let context = format!("{said}{}", &text[..at]);
-                        after(&format!("{} ", context.trim_end()))
-                    });
-                match found {
-                    Some(name) => {
-                        if from < at {
-                            spans.push(Span::styled(text[from..at].to_owned(), style));
+                        .flatten()
+                        .filter(|_| {
+                            probe.clear();
+                            probe.push_str(&said);
+                            probe.push_str(&text[..at]);
+                            let trimmed = probe.trim_end().len();
+                            probe.truncate(trimmed);
+                            probe.push(' ');
+                            after(&probe)
+                        });
+                    match found {
+                        Some(name) => {
+                            if from < at {
+                                spans.push(Span::styled(text[from..at].to_owned(), style));
+                            }
+                            let blue = style.fg(Color::Blue).remove_modifier(Modifier::DIM);
+                            spans.push(Span::styled(name.to_owned(), blue));
+                            at += name.len();
+                            from = at;
                         }
-                        let blue = style.fg(Color::Blue).remove_modifier(Modifier::DIM);
-                        spans.push(Span::styled(name.to_owned(), blue));
-                        at += name.len();
-                        from = at;
+                        None => at += text[at..].chars().next().map_or(1, char::len_utf8),
                     }
-                    None => at += text[at..].chars().next().map_or(1, char::len_utf8),
                 }
+                if from > 0 && from < text.len() {
+                    spans.push(Span::styled(text[from..].to_owned(), style));
+                }
+                said.push_str(text);
+                from > 0
+            };
+            if !matched {
+                spans.push(span);
             }
-            if from < text.len() {
-                spans.push(Span::styled(text[from..].to_owned(), style));
-            }
-            said.push_str(&text);
         }
         // A row's last words may lead to a name the next row starts with.
-        before = format!("{} ", said.trim_end());
+        let trimmed = said.trim_end().len();
+        said.truncate(trimmed);
+        said.push(' ');
+        if said.len() > NAME_CONTEXT_MAX {
+            let mut cut = said.len() - NAME_CONTEXT_MAX;
+            while !said.is_char_boundary(cut) {
+                cut += 1;
+            }
+            said.drain(..cut);
+        }
         let mut line = Line::from(spans).style(style);
         line.alignment = alignment;
         out.push(line);
@@ -426,6 +454,10 @@ pub fn name_agents(
 /// on `rows`.
 pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
     let mut links = Agents::new();
+    if names.is_empty() || rows.is_empty() {
+        return links;
+    }
+    let mut by_name: Option<std::collections::HashMap<&str, &str>> = None;
     for (y, row) in rows.iter().enumerate() {
         let mut column = 0;
         for span in &row.spans {
@@ -436,9 +468,25 @@ pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
             if span.style.fg == Some(Color::Blue)
                 && (!span.style.add_modifier.contains(Modifier::BOLD)
                     || span.style.sub_modifier.contains(Modifier::DIM))
-                && let Some((_, bot)) = names.iter().find(|(name, _)| *name == span.content)
             {
-                links.push((y, column as u16, (column + wide) as u16, bot.clone()));
+                let bot = if names.len() <= 8 {
+                    names
+                        .iter()
+                        .find(|(name, _)| *name == span.content)
+                        .map(|(_, bot)| bot.as_str())
+                } else {
+                    let map = by_name.get_or_insert_with(|| {
+                        let mut map = std::collections::HashMap::with_capacity(names.len());
+                        for (name, bot) in names {
+                            map.entry(name.as_str()).or_insert(bot.as_str());
+                        }
+                        map
+                    });
+                    map.get(span.content.as_ref()).copied()
+                };
+                if let Some(bot) = bot {
+                    links.push((y, column as u16, (column + wide) as u16, bot.to_owned()));
+                }
             }
             column += wide;
         }
@@ -1035,6 +1083,50 @@ mod tests {
             names.wanted(),
             ["main.rs"],
             "asked again once it was a while"
+        );
+    }
+
+    #[test]
+    fn name_agents_bounds_context_and_agents_on_indexes_large_name_lists() {
+        // Many preceding rows with multi-byte UTF-8 text exceed NAME_CONTEXT_MAX
+        // without panicking and still link names on trailing rows, including
+        // across wrapped `waiting on a, b,\nc` lines.
+        let mut rows: Vec<Line<'static>> = (0..120)
+            .map(|i| Line::from(format!("• agent-{i:03} · café — working on task {i}")))
+            .collect();
+        rows.push(Line::from("  ● fix  waiting on alpha, beta,"));
+        rows.push(Line::from("         gamma"));
+
+        let names: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("n{i}"), format!("p.n{i}")))
+            .chain([
+                ("alpha".to_owned(), "p.alpha".to_owned()),
+                ("alpha".to_owned(), "p.alpha_dup".to_owned()), // first entry must win
+                ("beta".to_owned(), "p.beta".to_owned()),
+                ("gamma".to_owned(), "p.gamma".to_owned()),
+            ])
+            .collect();
+        let shown: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+        let after = |said: &str| {
+            said.ends_with("waiting on ")
+                || said.rfind("waiting on ").is_some_and(|at| {
+                    let list = &said[at + "waiting on ".len()..];
+                    list.ends_with(", ")
+                        && list.split(", ").filter(|s| !s.is_empty()).all(|s| {
+                            s.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || ".-_ ".contains(c))
+                        })
+                })
+        };
+        let named = name_agents(rows, &shown, after);
+        let found = agents_on(&named, &names);
+        assert_eq!(
+            found,
+            [
+                (120, 20, 25, "p.alpha".to_owned()),
+                (120, 27, 31, "p.beta".to_owned()),
+                (121, 9, 14, "p.gamma".to_owned()),
+            ]
         );
     }
 }
