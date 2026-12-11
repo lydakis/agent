@@ -871,6 +871,14 @@ impl Usage {
             .last()
             .map_or(self.output_tokens, |m| m.output_tokens)
     }
+    /// What the next call reads before anything new: the input of the
+    /// attempt that answered and what it wrote, not every billed attempt's.
+    pub fn context_after(&self) -> u64 {
+        match self.models.last() {
+            Some(last) => last.input_tokens + last.output_tokens,
+            None => self.input_tokens + self.output_tokens,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelTokens {
