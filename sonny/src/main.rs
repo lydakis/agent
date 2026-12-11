@@ -744,10 +744,11 @@ struct StatusView<'a> {
     /// The calls waiting on the person, read once for many projects'
     /// reads (**Projects**); else each read lists them.
     held: Option<&'a [needs::Held]>,
-    /// The agents with a question open, as the store's one follow of every
-    /// project keeps them ([`elsewhere`]), in place of what their histories
-    /// say (**Projects**, which reads none).
-    waiting: Option<&'a std::collections::HashSet<String>>,
+    /// The agents waiting on the person and the questions each has open,
+    /// as the store's one follow of every project keeps them
+    /// ([`elsewhere`]), in place of what their histories say (**Projects**,
+    /// which reads none).
+    waiting: Option<&'a elsewhere::Questions>,
 }
 
 /// What a window's reads of its agents' histories (its count, its card,
@@ -823,10 +824,10 @@ struct ProjectsOpen {
     /// Whether the last read read all it asked for: one that did not is
     /// read again after [`STATUS_AGAIN`], though nothing moved.
     whole: bool,
-    /// The agents with a question open, as the store's follow of every
-    /// project said at the last read: once it says otherwise, every
-    /// project is counted again.
-    waiting: std::collections::HashSet<String>,
+    /// The agents waiting on the person and their questions open, as the
+    /// store's follow of every project said at the last read: once it says
+    /// otherwise, every project is counted again.
+    waiting: elsewhere::Questions,
     /// The rows' version the last read counted ([`elsewhere::Rows`]).
     version: Option<u64>,
     /// The pins the last read counted with: once they are not this
@@ -871,7 +872,7 @@ struct ProjectsKept {
     projects: Vec<projects::Project>,
     state: ProjectsState,
     whole: bool,
-    waiting: std::collections::HashSet<String>,
+    waiting: elsewhere::Questions,
     version: Option<u64>,
     pins: Vec<String>,
     /// The pins the last read did not find listed.
@@ -1253,12 +1254,11 @@ impl App {
         let Some(open) = &mut self.projects else {
             return false;
         };
-        // The agents with a question open, as the store's one follow of
-        // every project keeps them: no history is read here.
-        let waiting: std::collections::HashSet<String> = match &self.other_projects {
-            Some((shared, _)) => (shared.waiting.borrow().agents.iter())
-                .map(|(_, _, bot)| bot.clone())
-                .collect(),
+        // The agents waiting on the person and their questions open, as
+        // the store's one follow of every project keeps them: no history
+        // is read here.
+        let waiting = match &self.other_projects {
+            Some((shared, _)) => shared.waiting.borrow().questions(),
             None => Default::default(),
         };
         let mut set = false;
@@ -1487,8 +1487,9 @@ struct ProjectsRead {
     state: ProjectsState,
     /// Whether every read it asked for was read.
     whole: bool,
-    /// The agents with a question open it counted with.
-    waiting: std::collections::HashSet<String>,
+    /// The agents waiting on the person and their questions open, as it
+    /// counted them.
+    waiting: elsewhere::Questions,
     /// The rows' version it counted ([`elsewhere::Rows`]).
     version: u64,
     /// The pins it counted with.
@@ -1519,7 +1520,7 @@ async fn read_projects(
     bot: &str,
     asks: &[asks::Ask],
     approvals: &[Value],
-    waiting: &std::collections::HashSet<String>,
+    waiting: &elsewhere::Questions,
     pins: &[String],
     state: &mut ProjectsState,
 ) -> Option<(Vec<projects::Project>, bool)> {
@@ -1575,13 +1576,13 @@ async fn read_projects(
         };
         let theirs: Vec<standing::Agent> = under.remove(&lead.name).unwrap_or_default();
         // What it is counted from: its agents as listed, closed ones done,
-        // those waiting on the person and its file's title. One none of
-        // which moved is as it was counted, but while one of its agents
-        // runs, which moves with no event, or where it holds the window's
-        // own agent, whose row reads the window's own questions.
-        let asking: Vec<&str> = (theirs.iter())
-            .filter(|bot| waiting.contains(&bot.name))
-            .map(|bot| bot.name.as_str())
+        // those waiting on the person with their questions open, and its
+        // file's title. One none of which moved is as it was counted, but
+        // while one of its agents runs, which moves with no event, or where
+        // it holds the window's own agent, whose row reads the window's own
+        // questions.
+        let asking: Vec<(&str, usize)> = (theirs.iter())
+            .filter_map(|bot| Some((bot.name.as_str(), *waiting.get(&bot.name)?)))
             .collect();
         let titled = titles.named(&lead.name, lead.bot_id, lead.workspace.as_deref());
         // Its pinned agents, whose rows it keeps: one pinned or unpinned
@@ -1717,10 +1718,11 @@ async fn read_projects(
 
 /// The mark of what a project is counted from ([`ProjectRead`]): every
 /// field of its agents as listed (whether each is closed, done, among
-/// them), those waiting on the person, and its file's title.
+/// them), those waiting on the person with their questions open, and its
+/// file's title.
 fn project_mark(
     agents: &[standing::Agent],
-    asking: &[&str],
+    asking: &[(&str, usize)],
     pinned: &[&str],
     title: Option<&str>,
 ) -> u64 {
@@ -2144,7 +2146,7 @@ async fn read_status_of(
         // Whether the store's follow of every project has it waiting on
         // the person (a call held or a question open), where it is asked:
         // it says so in place of its history and the calls listed.
-        let asking = (view.waiting).map(|waiting| waiting.contains(name));
+        let asking = (view.waiting).map(|waiting| waiting.get(name).copied());
         // Every question it has open; this window's own agent waits on
         // what it shows open here too, its transcript read only so far
         // back. Its row says the oldest.
@@ -2154,7 +2156,7 @@ async fn read_status_of(
             .collect();
         let mut open = match (mine.is_empty(), asking) {
             (false, _) => mine,
-            (true, Some(false)) if name != view.bot => Vec::new(),
+            (true, Some(None)) if name != view.bot => Vec::new(),
             (true, _) => seen.asks,
         };
         // With no follow to say so, an agent's question may have an
@@ -2175,6 +2177,12 @@ async fn read_status_of(
             let calls = (view.approvals.iter()).filter_map(|call| needs::Held::listed(name, call));
             needs.held(calls.collect(), |bot| bot == name);
         }
+        // How many it has open: as many as read here, or as that follow
+        // says, whichever is more.
+        let questions = match resolved {
+            true => 0,
+            false => open.len().max(asking.flatten().unwrap_or(0)),
+        };
         needs.asked(name, if resolved { Vec::new() } else { open });
         read.push(name.to_owned());
         // One not read yet says nothing of its question.
@@ -2196,7 +2204,7 @@ async fn read_status_of(
                 last: last.map(|last| (last.status.as_str(), last.error.as_deref())),
             },
             &status::Beside {
-                needs_you: needs.waits(name) || asking == Some(true) || ask.is_some(),
+                needs_you: needs.waits(name) || matches!(asking, Some(Some(_))) || ask.is_some(),
                 listed: held.is_ok(),
                 done: resolved,
                 name: &|bot: &str| short(bot, &project, &lead),
@@ -2260,6 +2268,7 @@ async fn read_status_of(
             follows: background::icons(&behind, name, &icons),
             maker: bot.maker().to_owned(),
             group,
+            questions,
             run: None,
             line: None,
         });
@@ -7065,8 +7074,13 @@ async fn task_read(
 /// No mark when a history read failed, so the next count reads again.
 struct Counted {
     mark: Option<u64>,
-    /// The counts, and the agents counted when they changed.
-    read: Option<(status::Counts, Option<std::collections::HashSet<String>>)>,
+    /// The counts, those that need the person with their questions, and
+    /// the agents counted when they changed.
+    read: Option<(
+        status::Counts,
+        elsewhere::Questions,
+        Option<std::collections::HashSet<String>>,
+    )>,
     /// What the count read of each agent's history and question, given
     /// back whether or not it counted.
     reads: Option<Reads>,
@@ -8060,6 +8074,9 @@ struct App {
     sources_read: Option<Instant>,
     /// The agents that read gave a row, which its counts count already.
     status_bots: std::collections::HashSet<String>,
+    /// Those of them that need the person, with the questions each row
+    /// counted ([`status::open`]).
+    status_open: HashMap<String, usize>,
     /// The footer's own read of them, under way, and when the last began.
     counting: Option<tokio::task::JoinHandle<Option<Counted>>>,
     counted_at: Option<Instant>,
@@ -10275,6 +10292,7 @@ impl App {
             blanks: margin::Blanks::default(),
             sources_read: None,
             status_bots: std::collections::HashSet::new(),
+            status_open: HashMap::new(),
             counting: None,
             counted_at: None,
             counted_mark: None,
@@ -14920,8 +14938,9 @@ impl App {
             if let Some((latest, seen)) = counted.reads {
                 self.reads_came(latest, seen);
             }
-            if let Some((counts, bots)) = counted.read {
+            if let Some((counts, open, bots)) = counted.read {
                 self.counts = Some(counts);
+                self.status_open = open;
                 if let Some(bots) = bots {
                     self.status_counted(bots);
                 }
@@ -15140,6 +15159,7 @@ impl App {
             let agents = status::agents(read.title.as_ref().unwrap_or(&read.project), &all);
             // Its counts are the footer's, as `status::counts` gives them.
             let counts = agents.counts;
+            let open = status::open(&all);
             // The tasks' lines, each made once for a row kept, and handed
             // over only once they say something new.
             let tasks =
@@ -15161,7 +15181,7 @@ impl App {
             }
             Some(Counted {
                 mark: whole.then_some(mark),
-                read: Some((counts, bots)),
+                read: Some((counts, open, bots)),
                 reads: Some((latest, seen)),
                 tasks,
                 listed: Some((listed, rows)),
@@ -18615,6 +18635,7 @@ impl App {
     /// tasks, and what waits on the person.
     fn status_kept(&mut self, mut read: StatusRead) -> (String, Vec<status::Row>) {
         self.counts = Some(status::counts(&read.rows));
+        self.status_open = status::open(&read.rows);
         self.status_counted(status::bots(&read.rows));
         self.tasks_read(status::tasks(&mut read.rows));
         let project = read.title.as_ref().unwrap_or(&read.project);
@@ -28716,35 +28737,45 @@ impl App {
         // no row for: other projects' agents under the leads it follows.
         let past = self.waiting_past_status_of();
         let away = self.elsewhere_waiting();
-        // Every open question counts, not each agent once: an agent's past
-        // its first, as many as this window lists of its, or as the
-        // store's one follow read them.
-        let read: HashMap<String, usize> = (self.other_projects.as_ref())
-            .map(|(open, _)| {
-                (open.waiting.borrow().asks.iter())
-                    .map(|(bot, asks)| (bot.clone(), asks.len() - 1))
-                    .collect()
-            })
+        // Every question open counts, not each agent once, as `/status`
+        // counts its rows ([`status::needing`]): an agent's as many as its
+        // row has open, or the store's one follow has, or this window
+        // shows, whichever is more; one past the rows by the same.
+        let open = (self.other_projects.as_ref())
+            .map(|(open, _)| open.waiting.borrow().questions())
             .unwrap_or_default();
-        let mut more: HashMap<&str, usize> = HashMap::new();
+        let mut cards: HashMap<&str, usize> = HashMap::new();
         for ask in &self.asks {
             let bot = (ask.task.as_ref()).map_or(self.bot.as_str(), |task| task.bot.as_str());
-            more.entry(bot).and_modify(|more| *more += 1).or_insert(0);
+            *cards.entry(bot).or_default() += 1;
         }
-        for (bot, &read) in &read {
-            if self.status_bots.contains(bot) || past.contains(bot) {
-                let more = more.entry(bot).or_insert(0);
-                *more = read.max(*more);
-            }
-        }
+        let known = |bot: &str| {
+            let shown = cards.get(bot).copied().unwrap_or(0);
+            open.get(bot).copied().unwrap_or(0).max(shown)
+        };
+        // What the rows did not count yet of the agents they list.
+        let unrowed: usize = (self.status_bots.iter())
+            .map(|bot| match (self.status_open.get(bot), known(bot)) {
+                (Some(&row), known) => status::needing(row.max(known)) - status::needing(row),
+                (None, 0) => 0,
+                (None, known) => status::needing(known),
+            })
+            .sum();
         // None until the window's own count lands: the first number shown
         // is every question, not this agent's first and the rest after.
         let waiting = match self.counts {
-            Some(counts) => counts.needs_you + past.len() + more.values().sum::<usize>(),
+            Some(counts) => {
+                counts.needs_you
+                    + unrowed
+                    + past
+                        .iter()
+                        .map(|bot| status::needing(known(bot)))
+                        .sum::<usize>()
+            }
             None => 0,
         };
         let elsewhere: usize = (away.agents.iter())
-            .map(|(_, bot)| 1 + read.get(bot).copied().unwrap_or(0))
+            .map(|(_, bot)| status::needing(open.get(bot).copied().unwrap_or(0)))
             .sum();
         let working = counts.working;
         // Something new to answer beats the count a few times, reversed,
@@ -35483,10 +35514,12 @@ mod tests {
             store: &std::path::Path,
             asked: &std::sync::Mutex<Vec<String>>,
             listed: &[Arc<standing::Agent>],
-            waiting: &[&str],
+            waiting: &[(&str, usize)],
             state: &mut ProjectsState,
         ) -> Vec<String> {
-            let waiting = waiting.iter().map(|bot| bot.to_string()).collect();
+            let waiting = (waiting.iter())
+                .map(|(bot, questions)| (bot.to_string(), *questions))
+                .collect();
             let (found, whole) = read_projects(
                 client,
                 store,
@@ -35522,32 +35555,96 @@ mod tests {
         assert_eq!(marks(&state), before);
         // A task asks the person, as the store's follow says: its project
         // alone is counted again, and counts it.
-        page(&client, &store, &asked, &listed, &["alpha.one"], &mut state).await;
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
         assert_eq!(needs(&state, "alpha.lead"), 1);
         assert_ne!(marks(&state)[0], before[0]);
         assert_eq!(marks(&state)[1], before[1]);
+        // It asks a second while the first is open: counted again, it
+        // counts both, as the footer does; then back to one.
+        let one = marks(&state);
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 2)],
+            &mut state,
+        )
+        .await;
+        assert_eq!(needs(&state, "alpha.lead"), 2);
+        assert_ne!(marks(&state)[0], one[0]);
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
+        assert_eq!(needs(&state, "alpha.lead"), 1);
         // A task moved: its project alone is counted again.
         let before = marks(&state);
         Arc::make_mut(&mut listed[3]).head = Some(2);
-        page(&client, &store, &asked, &listed, &["alpha.one"], &mut state).await;
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
         assert_eq!(marks(&state)[0], before[0]);
         assert_ne!(marks(&state)[1], before[1]);
         // An outer lead closes a quiet project's lead: that project is
         // counted again, and counts it done.
         let done = state.each["beta.lead"].project.counts.done;
         Arc::make_mut(&mut listed[2]).closed = true;
-        page(&client, &store, &asked, &listed, &["alpha.one"], &mut state).await;
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
         assert_eq!(state.each["beta.lead"].project.counts.done, done + 1);
         assert_eq!(state.each["alpha.lead"].project.counts.done, 0);
         // Another window (a new process: nothing in memory) takes what
         // this one kept beside the store.
         let mut fresh = ProjectsState::default();
-        let found = page(&client, &store, &asked, &listed, &["alpha.one"], &mut fresh).await;
+        let found = page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut fresh,
+        )
+        .await;
         assert_eq!(found, leads);
         assert_eq!(marks(&fresh), marks(&state));
         // A project gone is let go, from memory and from the kept file.
         listed.truncate(2);
-        let found = page(&client, &store, &asked, &listed, &["alpha.one"], &mut fresh).await;
+        let found = page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut fresh,
+        )
+        .await;
         assert_eq!(found, ["alpha.lead"]);
         assert_eq!(fresh.each.keys().collect::<Vec<_>>(), ["alpha.lead"]);
         let (kept, shown, this_build) = take_projects(&store, client.identity());
@@ -44347,6 +44444,7 @@ mod tests {
             }
         });
         app.counts = Some(status::counts(&rows));
+        app.status_open = status::open(&rows);
         app.status_counted(status::bots(&rows));
         let mut watch = watch_of(project);
         watch.rows = rows;
@@ -46772,11 +46870,14 @@ mod tests {
         drawn(&mut app);
         app.pin_task_asks();
         assert_eq!(app.asks.len(), 2);
-        // Each counts, as in zen, where no follow of the store's says more.
+        // Each counts, as in zen, where no follow of the store's says more:
+        // its row read the first.
         app.counts = Some(status::Counts {
             needs_you: 1,
             ..Default::default()
         });
+        app.status_bots = ["calc.ask".to_owned()].into();
+        app.status_open = [("calc.ask".to_owned(), 1)].into();
         let footer = app.footer(100).0.to_string();
         assert!(footer.contains("? 2"), "{footer}");
         // Removed, it asks nothing.
@@ -47396,8 +47497,13 @@ mod tests {
         app.status_bots = ["calc.lead", "calc.parser", "calc.web"]
             .map(str::to_owned)
             .into();
+        // The rows read the lead's three, the task's one, and the other
+        // task's first only.
+        app.status_open = [("calc.lead", 3), ("calc.parser", 1), ("calc.web", 1)]
+            .map(|(bot, n)| (bot.to_owned(), n))
+            .into();
         app.counts = Some(status::Counts {
-            needs_you: 3,
+            needs_you: 5,
             ..Default::default()
         });
         let (open, tell) = elsewhere::Elsewhere::told("calc");

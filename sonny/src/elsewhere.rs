@@ -220,7 +220,18 @@ pub struct Waiting {
     pub agents: Vec<(usize, String)>,
 }
 
+/// The agents waiting on the person, each with how many questions it has
+/// open (none while only a call of its is held for them).
+pub type Questions = HashMap<String, usize>;
+
 impl Shared {
+    /// Every agent waiting on the person, as [`Questions`] says it.
+    pub fn questions(&self) -> Questions {
+        (self.agents.iter())
+            .map(|(_, _, bot)| (bot.clone(), self.asks.get(bot).map_or(0, Vec::len)))
+            .collect()
+    }
+
     /// The place of `bot`'s project in **Projects**, if it is listed.
     pub fn place(&self, bot: &str) -> Option<usize> {
         self.order.get(project_in(bot, &self.order)).copied()
