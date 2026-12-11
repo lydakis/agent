@@ -367,98 +367,423 @@ impl Notification {
     }
 }
 
+/// Socket reader buffer size: larger than `BufReader`'s 8 KiB default to
+/// cut `read()` syscalls on large history pages and event bursts.
+const READER_CAPACITY: usize = 64 * 1024;
+
+/// Fast dispatch for the socket reader: O(1) prefix extraction for canonical
+/// daemon replies (`{"id":<u64>,"result":...}` or `{"id":<u64>,"error":...}`)
+/// so the reader does not rescan megabyte reply payloads before the waiting
+/// request parses them; falls back to the full structural [`route_line`]
+/// scanner for events, non-canonical key order, escaped keys, and malformed lines.
+fn dispatch_line(line: &str) -> Option<Option<u64>> {
+    if let Some(id) = fast_reply_id(line) {
+        return Some(Some(id));
+    }
+    route_line(line)
+}
+
+/// Extract the top-level `id` in O(1) when `line` has the canonical daemon
+/// reply prefix `{"id":<u64>,"result":` or `{"id":<u64>,"error":` and ends
+/// with `}`.
+fn fast_reply_id(line: &str) -> Option<u64> {
+    let bytes = line.as_bytes();
+    if !bytes.starts_with(b"{\"id\":") || bytes.last() != Some(&b'}') {
+        return None;
+    }
+    let start = b"{\"id\":".len();
+    let mut i = start;
+    match *bytes.get(i)? {
+        b'0' => i += 1,
+        b'1'..=b'9' => {
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    let rest = &bytes[i..];
+    if !(rest.starts_with(b",\"result\":") || rest.starts_with(b",\"error\":")) {
+        return None;
+    }
+    line[start..i].parse::<u64>().ok()
+}
+
 /// What the reader reads of a line to route it: the id of the request it
-/// answers, when it is one. The rest is checked as JSON and skipped, not
-/// built, so a notification is built once, by whoever takes it. A line is
-/// a response when it is an object whose `id` is a whole number a request
-/// is made under; any other line is a notification.
-struct Envelope(Option<u64>);
-impl<'de> serde::Deserialize<'de> for Envelope {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Ok(Self(
-            deserializer.deserialize_any(Routing { object: true })?,
-        ))
-    }
-}
-/// Reads a line (`object`) or its `id`, building nothing.
-struct Routing {
-    object: bool,
-}
-struct Id(Option<u64>);
-impl<'de> serde::Deserialize<'de> for Id {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Ok(Self(
-            deserializer.deserialize_any(Routing { object: false })?,
-        ))
-    }
-}
-/// Whether an object's key is `id`.
-struct IsId(bool);
-impl<'de> serde::Deserialize<'de> for IsId {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Key;
-        impl serde::de::Visitor<'_> for Key {
-            type Value = IsId;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a key")
-            }
-            fn visit_str<E>(self, key: &str) -> std::result::Result<IsId, E> {
-                Ok(IsId(key == "id"))
-            }
+/// answers, when it is one. A single zero-allocation byte scan finds the
+/// top-level `id` and checks structural framing without building or decoding
+/// the payload, so each reply or notification is parsed by `serde_json` once,
+/// by whoever takes it. A line is a response when it is a JSON object whose
+/// last top-level `id` is a whole number fitting in `u64`; any other valid
+/// JSON line is a notification (`Some(None)`); structurally malformed lines
+/// return `None` and are skipped.
+fn route_line(line: &str) -> Option<Option<u64>> {
+    let mut scan = LineScanner::new(line);
+    scan.skip_ws();
+    let id = match scan.peek()? {
+        b'{' => scan.parse_root_object()?,
+        _ => {
+            scan.skip_value()?;
+            None
         }
-        deserializer.deserialize_str(Key)
-    }
+    };
+    scan.skip_ws();
+    (scan.pos == scan.bytes.len()).then_some(id)
 }
-impl<'de> serde::de::Visitor<'de> for Routing {
-    type Value = Option<u64>;
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("any JSON value")
+
+struct LineScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LineScanner<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
     }
-    fn visit_u64<E>(self, id: u64) -> std::result::Result<Option<u64>, E> {
-        Ok((!self.object).then_some(id))
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
     }
-    fn visit_i64<E>(self, id: i64) -> std::result::Result<Option<u64>, E> {
-        Ok(u64::try_from(id).ok().filter(|_| !self.object))
-    }
-    fn visit_f64<E>(self, _: f64) -> std::result::Result<Option<u64>, E> {
-        Ok(None)
-    }
-    fn visit_bool<E>(self, _: bool) -> std::result::Result<Option<u64>, E> {
-        Ok(None)
-    }
-    fn visit_str<E>(self, _: &str) -> std::result::Result<Option<u64>, E> {
-        Ok(None)
-    }
-    fn visit_unit<E>(self) -> std::result::Result<Option<u64>, E> {
-        Ok(None)
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-        self,
-        mut seq: A,
-    ) -> std::result::Result<Option<u64>, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(
-        self,
-        mut map: A,
-    ) -> std::result::Result<Option<u64>, A::Error> {
-        // As a parsed object would, the last `id` counts.
-        let mut id = None;
-        while let Some(IsId(is_id)) = map.next_key()? {
-            if is_id && self.object {
-                id = map.next_value::<Id>()?.0;
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
             } else {
-                map.next_value::<serde::de::IgnoredAny>()?;
+                break;
             }
         }
-        Ok(id)
+    }
+
+    fn parse_root_object(&mut self) -> Option<Option<u64>> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(None);
+        }
+        // As a parsed object would, the last top-level `id` counts.
+        let mut id = None;
+        loop {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            let is_id = self.scan_key_is_id()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if is_id {
+                id = self.parse_id_value()?;
+            } else {
+                self.skip_value()?;
+            }
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Some(id);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn scan_key_is_id(&mut self) -> Option<bool> {
+        let start = self.pos;
+        let (end, has_escape) = self.scan_string_end()?;
+        if !has_escape {
+            Some(&self.bytes[start + 1..end - 1] == b"id")
+        } else {
+            let key: String = serde_json::from_str(&self.text[start..end]).ok()?;
+            Some(key == "id")
+        }
+    }
+
+    fn parse_id_value(&mut self) -> Option<Option<u64>> {
+        match self.peek()? {
+            b'0'..=b'9' => {
+                let start = self.pos;
+                let is_uint = self.scan_number()?;
+                if !is_uint {
+                    return Some(None);
+                }
+                // Numbers above u64::MAX deserialize as f64 in serde_json, so
+                // `Value::as_u64()` yields `None`.
+                Some(self.text[start..self.pos].parse::<u64>().ok())
+            }
+            b'-' => {
+                self.scan_number()?;
+                Some(None)
+            }
+            _ => {
+                self.skip_value()?;
+                Some(None)
+            }
+        }
+    }
+
+    /// Scan a JSON string starting at the opening `"`. Returns `(end_pos, has_escape)`.
+    #[inline]
+    fn scan_string_end(&mut self) -> Option<(usize, bool)> {
+        let (end, has_escape) = scan_string_bytes(self.bytes, self.pos)?;
+        self.pos = end;
+        Some((end, has_escape))
+    }
+
+    /// Scan a JSON number per RFC 8259. Returns `Some(true)` if it is a
+    /// non-negative integer (no `-`, `.`, `e`/`E`), `Some(false)` for any
+    /// other valid JSON number, and `None` if malformed.
+    fn scan_number(&mut self) -> Option<bool> {
+        let negative = self.peek() == Some(b'-');
+        if negative {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        Some(!negative && !is_float)
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        match self.peek()? {
+            b'"' => {
+                self.scan_string_end()?;
+                Some(())
+            }
+            b'{' | b'[' => self.skip_container(),
+            b't' => self.bytes[self.pos..].starts_with(b"true").then(|| {
+                self.pos += 4;
+            }),
+            b'f' => self.bytes[self.pos..].starts_with(b"false").then(|| {
+                self.pos += 5;
+            }),
+            b'n' => self.bytes[self.pos..].starts_with(b"null").then(|| {
+                self.pos += 4;
+            }),
+            b'-' | b'0'..=b'9' => {
+                self.scan_number()?;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// Skip a `{...}` or `[...]` container non-recursively, verifying string
+    /// literals and balanced container delimiters. Keeps depths 1..=64 in a
+    /// single `u64` shift register (zero allocation) and spills deeper nesting
+    /// to an overflow stack.
+    fn skip_container(&mut self) -> Option<()> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        let mut stack: u64 = u64::from(bytes[i] == b'[');
+        let mut depth: usize = 1;
+        let mut overflow: Vec<u8> = Vec::new();
+        i += 1;
+
+        while i < len {
+            match bytes[i] {
+                b'"' => {
+                    let (end, _) = scan_string_bytes(bytes, i)?;
+                    i = end;
+                }
+                b'{' => {
+                    if depth < 64 {
+                        stack <<= 1;
+                    } else {
+                        overflow.push(0);
+                    }
+                    depth += 1;
+                    i += 1;
+                }
+                b'[' => {
+                    if depth < 64 {
+                        stack = (stack << 1) | 1;
+                    } else {
+                        overflow.push(1);
+                    }
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    if depth > 64 {
+                        if overflow.pop()? != 0 {
+                            return None;
+                        }
+                        depth -= 1;
+                    } else {
+                        if stack & 1 != 0 {
+                            return None;
+                        }
+                        stack >>= 1;
+                        depth -= 1;
+                        if depth == 0 {
+                            self.pos = i + 1;
+                            return Some(());
+                        }
+                    }
+                    i += 1;
+                }
+                b']' => {
+                    if depth > 64 {
+                        if overflow.pop()? != 1 {
+                            return None;
+                        }
+                        depth -= 1;
+                    } else {
+                        if stack & 1 == 0 {
+                            return None;
+                        }
+                        stack >>= 1;
+                        depth -= 1;
+                        if depth == 0 {
+                            self.pos = i + 1;
+                            return Some(());
+                        }
+                    }
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        None
+    }
+}
+
+#[inline(always)]
+fn string_special_mask(word: u64) -> u64 {
+    const ONES: u64 = u64::from_le_bytes([1; 8]);
+    const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
+    const QUOTE: u64 = ONES * b'"' as u64;
+    const SLASH: u64 = ONES * b'\\' as u64;
+    const CTRL: u64 = ONES * 0x20;
+    let q = word ^ QUOTE;
+    let s = word ^ SLASH;
+    ((word.wrapping_sub(CTRL) & !word) | (q.wrapping_sub(ONES) & !q) | (s.wrapping_sub(ONES) & !s))
+        & HIGH
+}
+
+/// Scan a JSON string starting at `bytes[open] == b'"'`, returning
+/// `(index_after_closing_quote, has_escape)`.
+#[inline]
+fn scan_string_bytes(bytes: &[u8], open: usize) -> Option<(usize, bool)> {
+    let len = bytes.len();
+    let mut i = open + 1;
+    let mut has_escape = false;
+    loop {
+        'scan: {
+            // Check one 8-byte word first so short JSON keys finish without
+            // computing a second word mask.
+            if i + 8 <= len {
+                let lo =
+                    string_special_mask(u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+                if lo != 0 {
+                    i += lo.trailing_zeros() as usize / 8;
+                    break 'scan;
+                }
+                i += 8;
+            }
+            while i + 16 <= len {
+                let lo =
+                    string_special_mask(u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+                let hi = string_special_mask(u64::from_le_bytes(
+                    bytes[i + 8..i + 16].try_into().unwrap(),
+                ));
+                if lo | hi != 0 {
+                    i += if lo != 0 {
+                        lo.trailing_zeros() as usize / 8
+                    } else {
+                        8 + hi.trailing_zeros() as usize / 8
+                    };
+                    break 'scan;
+                }
+                i += 16;
+            }
+            if i + 8 <= len {
+                let lo =
+                    string_special_mask(u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+                if lo != 0 {
+                    i += lo.trailing_zeros() as usize / 8;
+                    break 'scan;
+                }
+                i += 8;
+            }
+            while i < len {
+                let b = bytes[i];
+                if b < 0x20 || b == b'"' || b == b'\\' {
+                    break 'scan;
+                }
+                i += 1;
+            }
+            return None;
+        }
+        match bytes[i] {
+            b'"' => return Some((i + 1, has_escape)),
+            b'\\' => {
+                has_escape = true;
+                let esc = *bytes.get(i + 1)?;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 2,
+                    b'u' => {
+                        let hex = bytes.get(i + 2..i + 6)?;
+                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
+                        i += 6;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None, // unescaped control char (< 0x20)
+        }
     }
 }
 
@@ -577,7 +902,7 @@ impl Client {
                 .map_err(unavailable)?,
         };
         let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
+        let mut lines = BufReader::with_capacity(READER_CAPACITY, read).lines();
         // A daemon opening its store says it starts, every few seconds,
         // until it is ready: each line gives it the wait again.
         let ready = loop {
@@ -638,7 +963,7 @@ impl Client {
         tokio::spawn(async move {
             let mut lagged = false;
             while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(Envelope(id)) = serde_json::from_str::<Envelope>(&line) else {
+                let Some(id) = dispatch_line(&line) else {
                     continue;
                 };
                 match id {
@@ -925,31 +1250,100 @@ mod tests {
 
     #[test]
     fn a_line_is_routed_by_its_id_as_a_parsed_object_would_be() {
-        let routed = |line: &str| serde_json::from_str::<Envelope>(line).ok().map(|e| e.0);
+        let routed = route_line;
         let parsed = |line: &str| {
             serde_json::from_str::<Value>(line)
                 .ok()
                 .map(|v| v.get("id").and_then(Value::as_u64))
         };
+        let nested_ok = format!(
+            "{{\"event\":\"delta\",\"nested\":{}{},\"tail\":\"ok\"}}",
+            "[".repeat(60),
+            "]".repeat(60)
+        );
+        let nested_with_id = format!(
+            "{{\"nested\":{}1{},\"id\":42}}",
+            "{ \"id\": 99, \"a\": ".repeat(60),
+            "}".repeat(60)
+        );
+        let long_escaped_payload = format!(
+            "{{\"event\":\"text\",\"data\":\"{}\",\"nested\":{{\"id\":88}}}}",
+            r#"prefix \"id\": 123, \"result\": {\"id\": 456} \u0069d "#.repeat(40)
+        );
+        let long_reply_trailing_id = format!(
+            "{{\"result\":{{\"text\":\"{}\",\"id\":999}},\"id\":77}}",
+            "abcdefghij\\\"id\\\":12345".repeat(200)
+        );
         for line in [
             r#"{"id":7,"result":{"id":9}}"#,
             r#"{"result":{"id":9},"id":7}"#,
             r#"{"event":"text_delta","bot":"b","data":{"id":3,"text":"x"}}"#,
+            r#"{"event":"text_delta","text":"\"id\":99,\"other\":\"}\""}"#,
+            r#"{"error":"bot_busy","detail":"busy \"id\": 1","id":11,"running_turn":3}"#,
             r#"{"id":"7","error":"x"}"#,
+            r#"{"id":0}"#,
+            r#"{"id":18446744073709551615}"#,
+            r#"{"id":18446744073709551616}"#,
+            r#"{"id":-0}"#,
             r#"{"id":-1}"#,
             r#"{"id":1.5}"#,
+            r#"{"id":1.0}"#,
+            r#"{"id":1e2}"#,
             r#"{"id":null}"#,
+            r#"{"id":true}"#,
+            r#"{"id":false}"#,
             r#"{"id":[1],"x":{"y":[true,null]}}"#,
             r#"{"id":1,"id":2}"#,
+            r#"{"id":1,"id":"two"}"#,
+            r#"{"id":1,"id":null}"#,
             r#"{"\u0069d":4}"#,
+            r#"{"i\u0064":5,"other":"\"id\":6"}"#,
+            r#"{}"#,
+            r#"   { "id" : 12 , "result" : "ok" }   "#,
             r#"[{"id":1}]"#,
             r#"7"#,
             r#""id""#,
+            r#"true"#,
+            r#"false"#,
+            r#"null"#,
             r#"{"id":1"#,
             r#"{"id":1} x"#,
+            r#"{"id":1,}"#,
+            r#"{"id":01}"#,
+            r#"{"id":1,"x":[1,2}}"#,
+            r#"{"id":1,"x":"unterminated"#,
+            r#"{"id":1,"x":"\q"}"#,
+            r#"{"id":1,"x":"\u12"}"#,
+            "{\"id\":1,\"x\":\"raw\nnewline\"}",
+            r#""#,
+            nested_ok.as_str(),
+            nested_with_id.as_str(),
+            long_escaped_payload.as_str(),
+            long_reply_trailing_id.as_str(),
         ] {
             assert_eq!(routed(line), parsed(line), "{line}");
+            assert_eq!(dispatch_line(line), parsed(line), "dispatch: {line}");
         }
+        // Beyond the 256-level inline bitstack (and beyond serde_json's 128-level default
+        // recursion limit), the scanner spills to its overflow stack without losing accuracy.
+        let deep_event = format!(
+            "{{\"event\":\"delta\",\"nested\":{}{},\"tail\":\"ok\"}}",
+            "[".repeat(300),
+            "]".repeat(300)
+        );
+        let deep_reply = format!(
+            "{{\"nested\":{}1{},\"id\":42}}",
+            "{ \"id\": 99, \"a\": ".repeat(300),
+            "}".repeat(300)
+        );
+        let deep_bad = format!(
+            "{{\"nested\":{}{},\"id\":42}}",
+            "[".repeat(300),
+            "]".repeat(299)
+        );
+        assert_eq!(routed(&deep_event), Some(None));
+        assert_eq!(routed(&deep_reply), Some(Some(42)));
+        assert_eq!(routed(&deep_bad), None);
     }
 
     /// A daemon that greets, and answers a client's `stats` only after
@@ -1377,5 +1771,572 @@ mod tests {
             "daemon_disconnected"
         );
         assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn socket_dispatch_routes_replies_errors_events_and_skips_malformed_lines() {
+        let path =
+            std::env::temp_dir().join(format!("agent-route-dispatch-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let first: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let first_id = first["id"].as_u64().unwrap();
+            // Send a malformed line, an event with nested & escaped "id", and then the reply
+            // with trailing top-level "id" after a nested "id".
+            let frames = [
+                "{\"id\":999".to_owned(),
+                json!({
+                    "event": "text_delta",
+                    "data": {"id": first_id, "text": r#"quoted \"id\": 123 and } brace"#}
+                })
+                .to_string(),
+                format!(
+                    "{{\"result\":{{\"id\":9999,\"payload\":\"{}\"}},\"id\":{first_id}}}",
+                    "x".repeat(8192)
+                ),
+            ];
+            for frame in frames {
+                write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            // Second request gets an error reply with facts and escaped detail.
+            let second: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let second_id = second["id"].as_u64().unwrap();
+            let err_frame = json!({
+                "error": "bot_busy",
+                "detail": "nested \"id\": 77",
+                "running_turn": 4,
+                "id": second_id
+            });
+            write
+                .write_all(format!("{err_frame}\n").as_bytes())
+                .await
+                .unwrap();
+            let _held = lines;
+            std::future::pending::<()>().await;
+        });
+
+        let (client, mut events) = Client::connect(&path).await.unwrap();
+        let reply = client
+            .request("inspect", json!({"bot": "a"}))
+            .await
+            .unwrap();
+        assert_eq!(reply["id"], 9999);
+        assert_eq!(reply["payload"].as_str().unwrap().len(), 8192);
+
+        let event = events.recv().await.unwrap();
+        assert_eq!(event["event"], "text_delta");
+        assert!(event["data"]["text"].as_str().unwrap().contains("brace"));
+
+        let err = client
+            .request("submit", json!({"bot": "a"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "bot_busy");
+        assert_eq!(err.detail.as_deref(), Some("nested \"id\": 77"));
+        assert_eq!(err.facts.unwrap()["running_turn"], 4);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Release-mode before/after micro-benchmark on synthetic inputs:
+    /// `cargo test --release --locked -p agent-client --lib perf_bench_before_after -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_bench_before_after() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. JSON line routing & dispatch (10,000 synthetic replies/events of 4-32 KiB).
+        struct OldEnvelope(Option<u64>);
+        impl<'de> serde::Deserialize<'de> for OldEnvelope {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct OldRouting {
+                    object: bool,
+                }
+                struct OldId(Option<u64>);
+                impl<'de> serde::Deserialize<'de> for OldId {
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> std::result::Result<Self, D::Error> {
+                        Ok(Self(
+                            deserializer.deserialize_any(OldRouting { object: false })?,
+                        ))
+                    }
+                }
+                struct OldIsId(bool);
+                impl<'de> serde::Deserialize<'de> for OldIsId {
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> std::result::Result<Self, D::Error> {
+                        struct Key;
+                        impl serde::de::Visitor<'_> for Key {
+                            type Value = OldIsId;
+                            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                                f.write_str("a key")
+                            }
+                            fn visit_str<E>(self, key: &str) -> std::result::Result<OldIsId, E> {
+                                Ok(OldIsId(key == "id"))
+                            }
+                        }
+                        deserializer.deserialize_str(Key)
+                    }
+                }
+                impl<'de> serde::de::Visitor<'de> for OldRouting {
+                    type Value = Option<u64>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_u64<E>(self, id: u64) -> std::result::Result<Option<u64>, E> {
+                        Ok((!self.object).then_some(id))
+                    }
+                    fn visit_i64<E>(self, id: i64) -> std::result::Result<Option<u64>, E> {
+                        Ok(u64::try_from(id).ok().filter(|_| !self.object))
+                    }
+                    fn visit_f64<E>(self, _: f64) -> std::result::Result<Option<u64>, E> {
+                        Ok(None)
+                    }
+                    fn visit_bool<E>(self, _: bool) -> std::result::Result<Option<u64>, E> {
+                        Ok(None)
+                    }
+                    fn visit_str<E>(self, _: &str) -> std::result::Result<Option<u64>, E> {
+                        Ok(None)
+                    }
+                    fn visit_unit<E>(self) -> std::result::Result<Option<u64>, E> {
+                        Ok(None)
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> std::result::Result<Option<u64>, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(None)
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> std::result::Result<Option<u64>, A::Error> {
+                        let mut id = None;
+                        while let Some(OldIsId(is_id)) = map.next_key()? {
+                            if is_id && self.object {
+                                id = map.next_value::<OldId>()?.0;
+                            } else {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                        Ok(id)
+                    }
+                }
+                Ok(Self(
+                    deserializer.deserialize_any(OldRouting { object: true })?,
+                ))
+            }
+        }
+
+        let sizes = [4 * 1024usize, 8 * 1024, 16 * 1024, 32 * 1024];
+        let mut lines = Vec::with_capacity(sizes.len() * 2);
+        for (i, &sz) in sizes.iter().enumerate() {
+            let chunk = "alpha beta gamma delta 0123456789 ".repeat(sz / 34 + 1);
+            let body = &chunk[..sz];
+            lines.push(
+                json!({"id": (i as u64) + 1, "result": {"bot": "b", "items": [{"id": 99, "text": body}]}})
+                    .to_string(),
+            );
+            lines.push(
+                json!({"event": "text_delta", "bot": "b", "data": {"id": 5, "text": body}})
+                    .to_string(),
+            );
+        }
+        let n_lines = 10_000usize;
+        let t0 = Instant::now();
+        let mut old_ids = 0u64;
+        for i in 0..n_lines {
+            let line = &lines[i % lines.len()];
+            if let Ok(OldEnvelope(Some(id))) = serde_json::from_str::<OldEnvelope>(black_box(line))
+            {
+                old_ids += id;
+            }
+        }
+        let old_route = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut new_ids = 0u64;
+        for i in 0..n_lines {
+            let line = &lines[i % lines.len()];
+            if let Some(Some(id)) = dispatch_line(black_box(line)) {
+                new_ids += id;
+            }
+        }
+        let new_route = t0.elapsed();
+        assert_eq!(old_ids, new_ids);
+
+        // End-to-end: route + consumer JSON parse (e.g., request / Value).
+        let t0 = Instant::now();
+        let mut old_e2e_sum = 0usize;
+        for i in 0..n_lines {
+            let line = &lines[i % lines.len()];
+            let _ = serde_json::from_str::<OldEnvelope>(black_box(line)).unwrap();
+            let v: Value = serde_json::from_str(black_box(line)).unwrap();
+            old_e2e_sum += usize::from(v.is_object());
+        }
+        let old_e2e = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut new_e2e_sum = 0usize;
+        for i in 0..n_lines {
+            let line = &lines[i % lines.len()];
+            let _ = dispatch_line(black_box(line)).unwrap();
+            let v: Value = serde_json::from_str(black_box(line)).unwrap();
+            new_e2e_sum += usize::from(v.is_object());
+        }
+        let new_e2e = t0.elapsed();
+        assert_eq!(old_e2e_sum, new_e2e_sum);
+        // Structured JSON pages (nested objects, numbers, booleans, arrays — like `bots`/`history`).
+        let mut structured = Vec::with_capacity(4);
+        for (i, count) in [25usize, 50, 100, 200].into_iter().enumerate() {
+            let rows: Vec<Value> = (0..count)
+                .map(|k| {
+                    json!({
+                        "bot_id": k,
+                        "name": format!("worker-{k:03}"),
+                        "turn": k * 3 + 1,
+                        "input_tokens": 12000 + k * 7,
+                        "cached_tokens": 8000 + k * 5,
+                        "active": k % 2 == 0,
+                        "status": "idle",
+                        "tags": ["alpha", "beta", "gamma"]
+                    })
+                })
+                .collect();
+            structured.push(json!({"id": (i as u64) + 100, "result": {"bots": rows}}).to_string());
+        }
+        let t0 = Instant::now();
+        let mut old_s_ids = 0u64;
+        for i in 0..n_lines {
+            let line = &structured[i % structured.len()];
+            if let Ok(OldEnvelope(Some(id))) = serde_json::from_str::<OldEnvelope>(black_box(line))
+            {
+                old_s_ids += id;
+            }
+        }
+        let old_s_route = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut new_s_ids = 0u64;
+        for i in 0..n_lines {
+            let line = &structured[i % structured.len()];
+            if let Some(Some(id)) = dispatch_line(black_box(line)) {
+                new_s_ids += id;
+            }
+        }
+        let new_s_route = t0.elapsed();
+        assert_eq!(old_s_ids, new_s_ids);
+
+        let t0 = Instant::now();
+        let mut new_s_full = 0u64;
+        for i in 0..n_lines {
+            let line = &structured[i % structured.len()];
+            if let Some(Some(id)) = route_line(black_box(line)) {
+                new_s_full += id;
+            }
+        }
+        let new_s_full_dur = t0.elapsed();
+        assert_eq!(old_s_ids, new_s_full);
+
+        println!(
+            "[json_dispatch_replies 10k x 4-32KiB structured] old={:.2}ms new={:.2}ms (full_scan={:.2}ms) speedup={:.1}x",
+            old_s_route.as_secs_f64() * 1e3,
+            new_s_route.as_secs_f64() * 1e3,
+            new_s_full_dur.as_secs_f64() * 1e3,
+            old_s_route.as_secs_f64() / new_s_route.as_secs_f64()
+        );
+        println!(
+            "[json_dispatch_mixed 10k x 4-32KiB] old={:.2}ms new={:.2}ms speedup={:.2}x",
+            old_route.as_secs_f64() * 1e3,
+            new_route.as_secs_f64() * 1e3,
+            old_route.as_secs_f64() / new_route.as_secs_f64()
+        );
+        println!(
+            "[json_dispatch_e2e_mixed 10k x 4-32KiB] old={:.2}ms new={:.2}ms speedup={:.2}x",
+            old_e2e.as_secs_f64() * 1e3,
+            new_e2e.as_secs_f64() * 1e3,
+            old_e2e.as_secs_f64() / new_e2e.as_secs_f64()
+        );
+
+        // 2. Memory read & search across 200 synthetic memory files.
+        let bench_home =
+            std::env::temp_dir().join(format!("agent-client-perf-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bench_home);
+        let mem_dir = bench_home.join(".agents/memory");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        for i in 0..200usize {
+            let name = format!("fact-{i:03}");
+            let body = if i % 10 == 0 {
+                format!("synthetic needle release notes for item {i}\nsecond line\n")
+            } else {
+                format!(
+                    "synthetic filler content for item {i}\n{}\n",
+                    "word ".repeat(80)
+                )
+            };
+            let content = format!(
+                "---\nname: {name}\ndescription: Synthetic fact {i}\ntype: project\nsource: bench\nverified: 2026-12-01\n---\n\n{body}"
+            );
+            std::fs::write(mem_dir.join(format!("{name}.md")), content).unwrap();
+        }
+        // Baseline old memory read: flock + read .reads + parse + replace_mode (2x fsync).
+        let read_iters = 200usize;
+        let t0 = Instant::now();
+        for i in 0..read_iters {
+            let name = format!("fact-{:03}", i % 200);
+            let _text = std::fs::read_to_string(mem_dir.join(format!("{name}.md"))).unwrap();
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(mem_dir.join(".lock"))
+                .unwrap();
+            lock_file.lock().unwrap();
+            let mut map: serde_json::Map<String, Value> =
+                std::fs::read_to_string(mem_dir.join(".reads"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+            let count = map
+                .get(&name)
+                .and_then(|v| v["count"].as_u64())
+                .unwrap_or(0)
+                + 1;
+            map.insert(name, json!({"last": "2026-12-10", "count": count}));
+            files::replace_mode(
+                &mem_dir.join(".reads"),
+                Value::Object(map).to_string().as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        }
+        let old_mem_read = t0.elapsed();
+
+        let _ = std::fs::remove_file(mem_dir.join(".reads"));
+        let t0 = Instant::now();
+        for i in 0..read_iters {
+            let name = format!("fact-{:03}", i % 200);
+            let res = memory::call(
+                &bench_home,
+                &bench_home,
+                &json!({"read": name, "user": true}),
+            )
+            .unwrap();
+            black_box(res);
+        }
+        let new_mem_read = t0.elapsed();
+        println!(
+            "[memory_read 200 calls] old={:.2}ms ({:.2}us/op) new={:.2}ms ({:.2}us/op) speedup={:.2}x",
+            old_mem_read.as_secs_f64() * 1e3,
+            old_mem_read.as_secs_f64() * 1e6 / read_iters as f64,
+            new_mem_read.as_secs_f64() * 1e3,
+            new_mem_read.as_secs_f64() * 1e6 / read_iters as f64,
+            old_mem_read.as_secs_f64() / new_mem_read.as_secs_f64()
+        );
+
+        // Baseline old memory search: 2x file reads per fact across 200 files.
+        let search_iters = 50usize;
+        let t0 = Instant::now();
+        let mut old_hits = 0usize;
+        for _ in 0..search_iters {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&mem_dir).unwrap() {
+                let entry = entry.unwrap();
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if file == "MEMORY.md"
+                    || file.starts_with('.')
+                    || !file.ends_with(".md")
+                    || entry.path().is_dir()
+                {
+                    continue;
+                }
+                let f = std::fs::File::open(entry.path()).unwrap();
+                let _ = f.metadata().unwrap().modified().unwrap();
+                let mut text = String::new();
+                std::io::Read::read_to_string(
+                    &mut std::io::Read::take(f, 16 * 1024 + 1),
+                    &mut text,
+                )
+                .unwrap();
+                let _ = black_box(text.split_once("\n---\n"));
+                names.push(file);
+            }
+            names.sort();
+            for file in names {
+                let text = std::fs::read_to_string(mem_dir.join(file)).unwrap();
+                let lower = text.to_lowercase();
+                if lower.contains("needle") && lower.contains("release") {
+                    old_hits += 1;
+                }
+            }
+        }
+        let old_mem_search = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut new_hits = 0usize;
+        for _ in 0..search_iters {
+            let res = memory::call(
+                &bench_home,
+                &bench_home,
+                &json!({"search": "needle release", "user": true}),
+            )
+            .unwrap();
+            new_hits += res["found"].as_array().unwrap().len();
+        }
+        let new_mem_search = t0.elapsed();
+        assert_eq!(old_hits, new_hits);
+        println!(
+            "[memory_search 50x200 files] old={:.2}ms ({:.2}ms/search) new={:.2}ms ({:.2}ms/search) speedup={:.2}x",
+            old_mem_search.as_secs_f64() * 1e3,
+            old_mem_search.as_secs_f64() * 1e3 / search_iters as f64,
+            new_mem_search.as_secs_f64() * 1e3,
+            new_mem_search.as_secs_f64() * 1e3 / search_iters as f64,
+            old_mem_search.as_secs_f64() / new_mem_search.as_secs_f64()
+        );
+        let _ = std::fs::remove_dir_all(&bench_home);
+
+        // 3. config::matches (old Vec<char> vs new zero-alloc).
+        fn old_matches(pattern: &str, path: &str) -> bool {
+            let pattern: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let path: Vec<char> = path.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let (mut p, mut n) = (0, 0);
+            let mut star: Option<(usize, usize)> = None;
+            while n < path.len() {
+                match pattern.get(p) {
+                    Some('*') => {
+                        star = Some((p, n));
+                        p += 1;
+                    }
+                    Some(&c) if c == '?' || c == path[n] => {
+                        p += 1;
+                        n += 1;
+                    }
+                    _ => match star {
+                        Some((at, end)) => {
+                            star = Some((at, end + 1));
+                            p = at + 1;
+                            n = end + 1;
+                        }
+                        None => return false,
+                    },
+                }
+            }
+            pattern[p..].iter().all(|&c| c == '*')
+        }
+
+        let match_cases = [
+            ("bedrock/*openai.*", "bedrock/us.openai.gpt-6.1-sol"),
+            ("Anthropic/claude-*", "anthropic/claude-opus-5-5"),
+            ("*SECRET*", "MY_APP_SECRET_KEY"),
+            ("openrouter/openai/gpt-?-*", "openrouter/openai/gpt-6-luna"),
+            ("work/*grok*", "work/us.xai.grok-4.7"),
+            ("work/*grok*", "work/us.openai.gpt-6.1-sol"),
+        ];
+        let match_iters = 500_000usize;
+        let t0 = Instant::now();
+        let mut old_m = 0usize;
+        for i in 0..match_iters {
+            let (pat, path) = match_cases[i % match_cases.len()];
+            old_m += usize::from(old_matches(black_box(pat), black_box(path)));
+        }
+        let old_match_dur = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut new_m = 0usize;
+        for i in 0..match_iters {
+            let (pat, path) = match_cases[i % match_cases.len()];
+            new_m += usize::from(config::matches(black_box(pat), black_box(path)));
+        }
+        let new_match_dur = t0.elapsed();
+        assert_eq!(old_m, new_m);
+        println!(
+            "[config::matches 500k calls] old={:.2}ms ({:.1}ns/op) new={:.2}ms ({:.1}ns/op) speedup={:.2}x",
+            old_match_dur.as_secs_f64() * 1e3,
+            old_match_dur.as_secs_f64() * 1e9 / match_iters as f64,
+            new_match_dur.as_secs_f64() * 1e3,
+            new_match_dur.as_secs_f64() * 1e9 / match_iters as f64,
+            old_match_dur.as_secs_f64() / new_match_dur.as_secs_f64()
+        );
+
+        // 4. Policy::matching_words across 500 rules (linear scan vs IndexedPolicy).
+        let mut prefix_rules = Vec::with_capacity(500);
+        for i in 0..500usize {
+            prefix_rules.push(rules::PrefixRule {
+                pattern: vec![
+                    rules::Word::One(format!("cmd-{i:03}")),
+                    rules::Word::Any(vec!["run".into(), "check".into()]),
+                ],
+                decision: match i % 3 {
+                    0 => rules::Decision::Allow,
+                    1 => rules::Decision::Prompt,
+                    _ => rules::Decision::Forbidden,
+                },
+                justification: None,
+                source: None,
+            });
+        }
+        let policy = rules::Policy {
+            prefix_rules,
+            host_executables: std::collections::BTreeMap::new(),
+            invalid: None,
+        };
+        let indexed = policy.clone().into_indexed();
+        let probes: Vec<Vec<String>> = [
+            "cmd-000 run",
+            "cmd-250 check",
+            "cmd-499 run",
+            "cmd-499 miss",
+            "unknown arg",
+            "timeout 60 cmd-400 run",
+        ]
+        .into_iter()
+        .map(|s| s.split(' ').map(str::to_owned).collect())
+        .collect();
+
+        let rule_iters = 50_000usize;
+        let t0 = Instant::now();
+        let mut old_r = 0usize;
+        for i in 0..rule_iters {
+            let cmd = &probes[i % probes.len()];
+            old_r += policy.matching(black_box(cmd)).len();
+        }
+        let old_rule_dur = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut new_r = 0usize;
+        for i in 0..rule_iters {
+            let cmd = &probes[i % probes.len()];
+            new_r += indexed.matching(black_box(cmd)).len();
+        }
+        let new_rule_dur = t0.elapsed();
+        assert_eq!(old_r, new_r);
+        println!(
+            "[Policy::matching 50k x 500 rules] old={:.2}ms ({:.0}ns/op) new={:.2}ms ({:.0}ns/op) speedup={:.2}x",
+            old_rule_dur.as_secs_f64() * 1e3,
+            old_rule_dur.as_secs_f64() * 1e9 / rule_iters as f64,
+            new_rule_dur.as_secs_f64() * 1e3,
+            new_rule_dur.as_secs_f64() * 1e9 / rule_iters as f64,
+            old_rule_dur.as_secs_f64() / new_rule_dur.as_secs_f64()
+        );
     }
 }
