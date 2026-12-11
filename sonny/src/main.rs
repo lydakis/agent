@@ -7247,10 +7247,10 @@ struct Watch {
     stop: Option<String>,
     /// Whether `/status`'s rows have landed since it opened.
     listed: bool,
-    /// The card as last laid out, with what it was laid out from: a frame
-    /// that changed none of it, as a key typed into the composer, draws it
-    /// again without laying out every row.
-    drawn: std::cell::RefCell<Option<(CardFrom, Card)>>,
+    /// The card as last laid out, with what it was laid out from, and what
+    /// was last pushed to the pane: a frame that changed none of it, as a key
+    /// typed into the composer, skips both laying out and cloning the card.
+    drawn: std::cell::RefCell<WatchCache>,
     /// `ctrl+f` in `/status`: what is typed narrows its rows; `esc` puts
     /// back the pick and the helpers shown as they were.
     finding: Option<find::Find<StatusBefore>>,
@@ -7352,9 +7352,10 @@ type Card = (Vec<Line<'static>>, bool, Vec<(usize, screen::Mark)>);
 
 /// What [`watch_card`] lays the card out from, besides the rows, which
 /// are read whole at `read`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct CardFrom {
     read: Instant,
+    rows: usize,
     listed: bool,
     since: u64,
     width: usize,
@@ -7366,6 +7367,30 @@ struct CardFrom {
     pick: Option<usize>,
     find: Option<String>,
     asked: u64,
+}
+
+#[derive(Default)]
+struct WatchCache {
+    card: Option<(CardFrom, Card)>,
+    pushed: Option<WatchPushed>,
+}
+
+#[derive(PartialEq)]
+enum WatchPushed {
+    List {
+        from: CardFrom,
+        pick: Option<usize>,
+        stop: Option<String>,
+        sent: Option<(String, String)>,
+    },
+    Run {
+        read: Instant,
+        width: usize,
+        id: String,
+        by: String,
+        seconds: u64,
+        stop: Option<String>,
+    },
 }
 
 impl Watch {
@@ -18088,7 +18113,11 @@ impl App {
             audit: None,
             commons: None,
             memory: None,
-            sky: Some(sky::View::open(self.options.socket.clone(), self.store())),
+            sky: Some(sky::View::open_waking(
+                self.options.socket.clone(),
+                self.store(),
+                self.woken.clone(),
+            )),
             problems: None,
             picked: None,
             pick: None,
@@ -25046,18 +25075,33 @@ impl App {
         }
     }
 
-    /// Whether something on the screen moves with time alone, so each
-    /// tick draws it: the running turn's shimmer and clock, a shell's
-    /// clock and output, a card beside (the sky, or one read again every
-    /// few seconds), a side chat, a count's pulse on its beats. Whatever
-    /// else changes comes with an event, which draws it.
+    /// Whether something on the screen animates at sub-second speed, so
+    /// each lively tick draws it: the running turn's shimmer and clock, a
+    /// shell's clock and output, an embedded side chat, an actively
+    /// animating `/sky`, or a count/landing mark pulsing on its beats.
+    /// Static cards and 1-second clocks tick on [`IDLE_FRAME`] and wake on
+    /// events or reading signs instead.
     fn moving(&self) -> bool {
+        let now = Instant::now();
         self.running.is_some()
             || self.shell.is_some()
-            || (self.pane.as_ref()).is_some_and(|pane| pane.is_card() || pane.program.is_some())
-            || self.needs_pulse.get().moving(Instant::now())
-            || self.elsewhere_pulse.get().moving(Instant::now())
-            || self.screen.pulsing(Instant::now())
+            || self.pane_moving(now)
+            || self.needs_pulse.get().moving(now)
+            || self.elsewhere_pulse.get().moving(now)
+            || self.screen.pulsing(now)
+    }
+
+    fn pane_moving(&self, now: Instant) -> bool {
+        let Some(pane) = &self.pane else {
+            return false;
+        };
+        if pane.program.is_some() || pane.screen.pulsing(now) {
+            return true;
+        }
+        pane.is_card()
+            && (self.watch.as_ref())
+                .and_then(|watch| watch.sky.as_ref())
+                .is_some_and(|sky| sky.moving(now))
     }
 
     /// Whether only words are drawn: the person's, the agent's, its
@@ -26938,37 +26982,39 @@ impl App {
                 // kept in view under it; or the page of the thing picked,
                 // whose title's ‹ goes back from it.
                 pane.page = view.on_page();
-                let (card, at, marks) = match view.on_page() {
-                    true => view.page_lines(width),
-                    false => {
-                        let (card, at, starts, links) = view.card_linked(width);
-                        let mut marks = row_marks(&card, &starts);
-                        marks.extend(agent_marks(links));
-                        (card, at, marks)
-                    }
-                };
-                let lines: Vec<Line<'static>> = card
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = view.footer();
                 pane.find = view.field();
-                // A new pick is scrolled to, with the two rows under it; a
-                // page just opened starts at its top; a page whose link
-                // scrolled out of view, so none is picked, stays where the
-                // scroll took it.
-                if watch.picked != Some(at) {
-                    match (view.on_page(), watch.picked.is_none()) {
-                        (true, true) => pane.screen.show_row(0, 0),
-                        (true, false) if !view.link_picked() => {}
-                        _ => pane.screen.keep_in_view(at, 2),
+                if view.fresh(width) {
+                    let (card, at, marks) = match view.on_page() {
+                        true => view.page_lines(width),
+                        false => {
+                            let (card, at, starts, links) = view.card_linked(width);
+                            let mut marks = row_marks(&card, &starts);
+                            marks.extend(agent_marks(links));
+                            (card, at, marks)
+                        }
+                    };
+                    let lines: Vec<Line<'static>> = card
+                        .into_iter()
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    // A new pick is scrolled to, with the two rows under it; a
+                    // page just opened starts at its top; a page whose link
+                    // scrolled out of view, so none is picked, stays where the
+                    // scroll took it.
+                    if watch.picked != Some(at) {
+                        match (view.on_page(), watch.picked.is_none()) {
+                            (true, true) => pane.screen.show_row(0, 0),
+                            (true, false) if !view.link_picked() => {}
+                            _ => pane.screen.keep_in_view(at, 2),
+                        }
+                        watch.picked = Some(at);
                     }
-                    watch.picked = Some(at);
                 }
             } else if let Some(view) = &mut watch.memory {
                 view.drain();
@@ -27001,115 +27047,125 @@ impl App {
             } else if let Some(view) = &mut watch.commons {
                 // A page open: the title's ‹ goes back from it.
                 pane.page = view.on_page();
-                let card = view.card_rows(width);
-                let lines: Vec<Line<'static>> = (card.lines.into_iter())
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                let mut marks = row_marks(&lines, &card.starts);
-                marks.extend(agent_marks(
-                    (card.agents.into_iter())
-                        .map(|(row, from, to, bot)| (row, from as u16, to as u16, bot))
-                        .collect(),
-                ));
-                let mut links: Vec<(usize, screen::Buttons)> = Vec::new();
-                for (row, from, to, at) in card.links {
-                    let button = (
-                        from as u16 + 1,
-                        to as u16 + 1,
-                        format!("{}{}link/{at}", screen::BUTTON, commons::BUTTON),
-                    );
-                    match links.last_mut() {
-                        Some((last, buttons)) if *last == row => buttons.push(button),
-                        _ => links.push((row, vec![button])),
-                    }
-                }
-                marks.extend((links.into_iter()).map(|(row, b)| (row, screen::Mark::Buttons(b))));
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = view.footer();
                 pane.find = view.field();
-                let at = card.at;
-                if view.reading() {
-                    // A thread just opened starts at its top, after the
-                    // card's swap kept the list's scroll.
-                    if watch.picked != Some(usize::MAX) {
-                        watch.picked = Some(usize::MAX);
-                        pane.screen.show_row(0, 0);
+                if view.fresh(width) {
+                    let card = view.card_rows(width);
+                    let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let mut marks = row_marks(&lines, &card.starts);
+                    marks.extend(agent_marks(
+                        (card.agents.into_iter())
+                            .map(|(row, from, to, bot)| (row, from as u16, to as u16, bot))
+                            .collect(),
+                    ));
+                    let mut links: Vec<(usize, screen::Buttons)> = Vec::new();
+                    for (row, from, to, at) in card.links {
+                        let button = (
+                            from as u16 + 1,
+                            to as u16 + 1,
+                            format!("{}{}link/{at}", screen::BUTTON, commons::BUTTON),
+                        );
+                        match links.last_mut() {
+                            Some((last, buttons)) if *last == row => buttons.push(button),
+                            _ => links.push((row, vec![button])),
+                        }
                     }
-                } else if watch.picked != Some(at) {
-                    watch.picked = Some(at);
-                    pane.screen.keep_in_view(at, 2);
+                    marks.extend(
+                        (links.into_iter()).map(|(row, b)| (row, screen::Mark::Buttons(b))),
+                    );
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    let at = card.at;
+                    if view.reading() {
+                        // A thread just opened starts at its top, after the
+                        // card's swap kept the list's scroll.
+                        if watch.picked != Some(usize::MAX) {
+                            watch.picked = Some(usize::MAX);
+                            pane.screen.show_row(0, 0);
+                        }
+                    } else if watch.picked != Some(at) {
+                        watch.picked = Some(at);
+                        pane.screen.keep_in_view(at, 2);
+                    }
                 }
             } else if let Some(view) = &mut watch.problems {
                 view.drain();
                 // A report open: the title's ‹ goes back from it.
                 pane.page = view.on_page();
-                let now = home::now_ms() as i64;
-                let card = view.card(width, now);
-                let lines: Vec<Line<'static>> = (card.lines.into_iter())
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                let mut marks = row_marks(&lines, &card.starts);
-                marks.extend(agent_marks(card.agents));
-                // Each turn shown opens there, as `enter` on its row does.
-                marks.extend((card.turns.into_iter()).map(|(row, from, to, turn)| {
-                    let link = format!("{}turn/{turn}", screen::BUTTON);
-                    (row, screen::Mark::Buttons(vec![(from + 1, to + 1, link)]))
-                }));
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = view.footer();
                 pane.find = view.field();
-                // A new pick is scrolled to, with the two rows under it; a
-                // page just opened starts at its top.
-                if watch.picked != Some(card.at) {
-                    watch.picked = Some(card.at);
-                    match view.on_page() {
-                        true => pane.screen.show_row(0, 0),
-                        false => pane.screen.keep_in_view(card.at, 2),
+                let now = home::now_ms() as i64;
+                if view.fresh(width, now) {
+                    let card = view.card(width, now);
+                    let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let mut marks = row_marks(&lines, &card.starts);
+                    marks.extend(agent_marks(card.agents));
+                    // Each turn shown opens there, as `enter` on its row does.
+                    marks.extend((card.turns.into_iter()).map(|(row, from, to, turn)| {
+                        let link = format!("{}turn/{turn}", screen::BUTTON);
+                        (row, screen::Mark::Buttons(vec![(from + 1, to + 1, link)]))
+                    }));
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    // A new pick is scrolled to, with the two rows under it; a
+                    // page just opened starts at its top.
+                    if watch.picked != Some(card.at) {
+                        watch.picked = Some(card.at);
+                        match view.on_page() {
+                            true => pane.screen.show_row(0, 0),
+                            false => pane.screen.keep_in_view(card.at, 2),
+                        }
                     }
                 }
-            } else if let Some(view) = &watch.audit {
-                let lines: Vec<Line<'static>> = view
-                    .card(width)
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                let mut marks = row_marks(&lines, &view.starts());
-                marks.extend(agent_marks(view.agents()));
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = None;
+            } else if let Some(view) = &mut watch.audit {
                 pane.find = view.field();
-                // A new pick is scrolled to, with the two rows under it.
-                if let Some(at) = view.picked_row()
-                    && watch.picked != Some(at)
-                {
-                    watch.picked = Some(at);
-                    pane.screen.keep_in_view(at, 2);
+                if view.fresh(width) {
+                    let lines: Vec<Line<'static>> = view
+                        .card(width)
+                        .into_iter()
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let mut marks = row_marks(&lines, &view.starts());
+                    marks.extend(agent_marks(view.agents()));
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = None;
+                    // A new pick is scrolled to, with the two rows under it.
+                    if let Some(at) = view.picked_row()
+                        && watch.picked != Some(at)
+                    {
+                        watch.picked = Some(at);
+                        pane.screen.keep_in_view(at, 2);
+                    }
                 }
-            } else if let Some(view) = &watch.usage {
-                // Each agent a row is named for opens it.
-                let (card, named) = view.card_linked(width, &self.bot);
-                let lines = card
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                pane.set_card_marked(lines, agent_marks(named), &view.keys());
-                pane.foot = None;
+            } else if let Some(view) = &mut watch.usage {
+                if view.fresh(width) {
+                    // Each agent a row is named for opens it.
+                    let (card, named) = view.card_linked(width, &self.bot);
+                    let lines = card
+                        .into_iter()
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    pane.set_card_marked(lines, agent_marks(named), &view.keys());
+                    pane.foot = None;
+                }
             } else if let Some(live) = (watch.run.as_deref())
                 .and_then(|run| run_of(watch, run))
                 .cloned()
@@ -27124,40 +27180,51 @@ impl App {
                     .unwrap_or_default()
                     .as_millis() as u64;
                 let seconds = now.saturating_sub(live.started_ms) / 1000;
-                let (page, (row, start, end)) =
-                    workflow::view::page(&live, &by, seconds, width.saturating_sub(1));
-                let lines: Vec<Line<'static>> = (page.into_iter())
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                // The agent that ran it is the page's link, a column in.
-                let button = Picked::Agent(live.caller.clone()).link();
-                let marks = vec![(
-                    row,
-                    screen::Mark::Buttons(vec![(start as u16 + 1, end as u16 + 1, button)]),
-                )];
-                let keys = match watch.stop.is_some() {
-                    true => hint::Keys::new()
-                        .enter(hint::Enter::Confirm("stop"))
-                        .esc(hint::Esc::Cancel)
-                        .text(),
-                    false => hint::Keys::new()
-                        .enter(hint::Enter::Open)
-                        .key("x", "stop")
-                        .esc(hint::Esc::Close)
-                        .text(),
+                let run_state = WatchPushed::Run {
+                    read: watch.read,
+                    width,
+                    id: live.id.clone(),
+                    by: by.clone(),
+                    seconds,
+                    stop: watch.stop.clone(),
                 };
-                pane.set_card_marked(lines, marks, &keys);
-                // The question names the run it stops, whatever is shown.
-                pane.foot = (watch.stop.as_deref())
-                    .and_then(|run| run_of(watch, run))
-                    .map(workflow::view::stop_question);
-                if watch.picked.is_none() {
-                    watch.picked = Some(0);
-                    pane.screen.show_row(0, 0);
+                if watch.drawn.borrow().pushed.as_ref() != Some(&run_state) {
+                    let (page, (row, start, end)) =
+                        workflow::view::page(&live, &by, seconds, width.saturating_sub(1));
+                    let lines: Vec<Line<'static>> = (page.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    // The agent that ran it is the page's link, a column in.
+                    let button = Picked::Agent(live.caller.clone()).link();
+                    let marks = vec![(
+                        row,
+                        screen::Mark::Buttons(vec![(start as u16 + 1, end as u16 + 1, button)]),
+                    )];
+                    let keys = match watch.stop.is_some() {
+                        true => hint::Keys::new()
+                            .enter(hint::Enter::Confirm("stop"))
+                            .esc(hint::Esc::Cancel)
+                            .text(),
+                        false => hint::Keys::new()
+                            .enter(hint::Enter::Open)
+                            .key("x", "stop")
+                            .esc(hint::Esc::Close)
+                            .text(),
+                    };
+                    pane.set_card_marked(lines, marks, &keys);
+                    // The question names the run it stops, whatever is shown.
+                    pane.foot = (watch.stop.as_deref())
+                        .and_then(|run| run_of(watch, run))
+                        .map(workflow::view::stop_question);
+                    if watch.picked.is_none() {
+                        watch.picked = Some(0);
+                        pane.screen.show_row(0, 0);
+                    }
+                    watch.drawn.borrow_mut().pushed = Some(run_state);
                 }
             } else {
                 // A run's page closes once the run ends.
@@ -27165,70 +27232,105 @@ impl App {
                     watch.run = None;
                 }
                 pane.page = false;
-                let (mut lines, folding, marks) = watch_card(watch, width);
-                let mut picked = None;
-                // The agent picked from the keys is drawn as the picker
-                // draws its pick, reversed.
-                if let Some((row, mark)) = watch.pick.and_then(|pick| marks.get(pick))
-                    && let Some(line) = lines.get_mut(*row)
-                {
-                    // A question's rows are drawn picked already, reversed
-                    // only as far as its words.
-                    let question = format!("{}question/", screen::BUTTON);
-                    if !matches!(mark, screen::Mark::Link(link) if link.starts_with(&question)) {
-                        list::pick(line);
-                    }
-                    picked = Some(*row);
-                }
-                let mut keys = status_keys(watch, folding, width);
-                // A workflow's row picked can be stopped.
-                if let Some((_, screen::Mark::Link(link))) =
-                    watch.pick.and_then(|pick| marks.get(pick))
-                    && link.contains(workflow::view::MARK)
-                {
-                    keys = hint::fit(
-                        &keys.replace(" · esc close", " · x stop workflow · esc close"),
-                        usize::MAX,
-                    );
-                }
-                // The stop asked for, which only `enter` carries out.
-                let asked = (watch.stop.as_deref()).and_then(|run| run_of(watch, run));
-                if asked.is_some() {
-                    keys = hint::Keys::new()
-                        .enter(hint::Enter::Confirm("stop"))
-                        .esc(hint::Esc::Cancel)
-                        .text();
-                }
-                // After an answer from here, to whom it went, a link.
-                let sent = (watch.sent.as_ref()).map(|(name, bot)| {
-                    let from = SENT_TO.width() as u16;
-                    let link = (
-                        from..from + name.width() as u16,
-                        Picked::Agent(bot.clone()).link(),
-                    );
-                    let line = Line::from(vec![
-                        Span::raw(SENT_TO).dim(),
-                        Span::raw(name.clone()).fg(Color::Blue),
-                    ]);
-                    (line, link)
-                });
-                pane.foot_link = sent
-                    .as_ref()
-                    .filter(|_| asked.is_none())
-                    .map(|(_, link)| link.clone());
-                pane.foot = asked
-                    .map(workflow::view::stop_question)
-                    .or(sent.map(|(line, _)| line));
                 pane.find = watch.field();
-                pane.set_card_marked(lines, marks, &keys);
-                // Scrolled to once, as a new pick, so the page keys still
-                // move away from it; after the card, whose swap would
-                // drop the request.
-                if let Some(row) = picked
-                    && watch.picked != Some(row)
-                {
-                    watch.picked = Some(row);
-                    pane.screen.keep_in_view(row, 2);
+                let from = watch_card_from(watch, width);
+                let list_state = WatchPushed::List {
+                    from: from.clone(),
+                    pick: watch.pick,
+                    stop: watch.stop.clone(),
+                    sent: watch.sent.clone(),
+                };
+                if watch.drawn.borrow().pushed.as_ref() != Some(&list_state) {
+                    let from = ensure_watch_card(watch, width, from);
+                    let list_state = WatchPushed::List {
+                        from,
+                        pick: watch.pick,
+                        stop: watch.stop.clone(),
+                        sent: watch.sent.clone(),
+                    };
+                    let (mut lines, folding, marks, picked_item, workflow_picked) = {
+                        let cache = watch.drawn.borrow();
+                        let (_, (cached_lines, folding, cached_marks)) =
+                            cache.card.as_ref().expect("watch card laid out");
+                        let picked_mark = watch.pick.and_then(|pick| cached_marks.get(pick));
+                        let picked_item = picked_mark.and_then(|(_, mark)| match mark {
+                            screen::Mark::Link(link) => Picked::from_link(link),
+                            _ => None,
+                        });
+                        let workflow_picked = matches!(
+                            picked_mark,
+                            Some((_, screen::Mark::Link(link))) if link.contains(workflow::view::MARK)
+                        );
+                        (
+                            cached_lines.clone(),
+                            *folding,
+                            cached_marks.clone(),
+                            picked_item,
+                            workflow_picked,
+                        )
+                    };
+                    let mut picked = None;
+                    // The agent picked from the keys is drawn as the picker
+                    // draws its pick, reversed.
+                    if let Some((row, mark)) = watch.pick.and_then(|pick| marks.get(pick))
+                        && let Some(line) = lines.get_mut(*row)
+                    {
+                        // A question's rows are drawn picked already, reversed
+                        // only as far as its words.
+                        let question = format!("{}question/", screen::BUTTON);
+                        if !matches!(mark, screen::Mark::Link(link) if link.starts_with(&question))
+                        {
+                            list::pick(line);
+                        }
+                        picked = Some(*row);
+                    }
+                    let mut keys = status_keys_for(watch, folding, picked_item.as_ref());
+                    // A workflow's row picked can be stopped.
+                    if workflow_picked {
+                        keys = hint::fit(
+                            &keys.replace(" · esc close", " · x stop workflow · esc close"),
+                            usize::MAX,
+                        );
+                    }
+                    // The stop asked for, which only `enter` carries out.
+                    let asked = (watch.stop.as_deref()).and_then(|run| run_of(watch, run));
+                    if asked.is_some() {
+                        keys = hint::Keys::new()
+                            .enter(hint::Enter::Confirm("stop"))
+                            .esc(hint::Esc::Cancel)
+                            .text();
+                    }
+                    // After an answer from here, to whom it went, a link.
+                    let sent = (watch.sent.as_ref()).map(|(name, bot)| {
+                        let from = SENT_TO.width() as u16;
+                        let link = (
+                            from..from + name.width() as u16,
+                            Picked::Agent(bot.clone()).link(),
+                        );
+                        let line = Line::from(vec![
+                            Span::raw(SENT_TO).dim(),
+                            Span::raw(name.clone()).fg(Color::Blue),
+                        ]);
+                        (line, link)
+                    });
+                    pane.foot_link = sent
+                        .as_ref()
+                        .filter(|_| asked.is_none())
+                        .map(|(_, link)| link.clone());
+                    pane.foot = asked
+                        .map(workflow::view::stop_question)
+                        .or(sent.map(|(line, _)| line));
+                    pane.set_card_marked(lines, marks, &keys);
+                    watch.drawn.borrow_mut().pushed = Some(list_state);
+                    // Scrolled to once, as a new pick, so the page keys still
+                    // move away from it; after the card, whose swap would
+                    // drop the request.
+                    if let Some(row) = picked
+                        && watch.picked != Some(row)
+                    {
+                        watch.picked = Some(row);
+                        pane.screen.keep_in_view(row, 2);
+                    }
                 }
             }
         }
@@ -28977,10 +29079,13 @@ fn run_named(watch: &Watch, id: &str) -> String {
 }
 
 fn card_picks(watch: &Watch, width: usize) -> Vec<Picked> {
-    (watch_card(watch, width).2)
-        .into_iter()
+    let from = watch_card_from(watch, width);
+    ensure_watch_card(watch, width, from);
+    let cache = watch.drawn.borrow();
+    let (_, (_, _, marks)) = cache.card.as_ref().expect("watch card laid out");
+    (marks.iter())
         .map_while(|(_, mark)| match mark {
-            screen::Mark::Link(link) => Picked::from_link(&link),
+            screen::Mark::Link(link) => Picked::from_link(link),
             _ => None,
         })
         .collect()
@@ -29005,24 +29110,89 @@ fn status_first_match(watch: &Watch, width: usize) -> Option<usize> {
     })
 }
 
+/// Seconds elapsed to pass to `status::card_after`, or the reading-sign phase
+/// while the initial listing is in flight: 0 when no agent is running and the
+/// list has loaded, so idle `/status` never busts its cache every second.
+fn watch_since(watch: &Watch) -> u64 {
+    if watch
+        .rows
+        .iter()
+        .any(|row| row.running && row.seconds.is_some())
+    {
+        watch.read.elapsed().as_secs()
+    } else if !watch.listed && watch.rows.is_empty() {
+        reading::phase(watch.read)
+    } else {
+        0
+    }
+}
+
+/// Cache key for `/status`'s laid-out card at `width`: omits `watch.pick`
+/// whenever selection highlight alone moves without changing row layout
+/// (`!watch.more` and not picking a question).
+fn watch_card_from(watch: &Watch, width: usize) -> CardFrom {
+    let since = watch_since(watch);
+    let mut from = card_from(watch, width, since);
+    normalize_card_pick(watch, &mut from);
+    from
+}
+
+fn normalize_card_pick(watch: &Watch, from: &mut CardFrom) {
+    if watch.more {
+        return;
+    }
+    if watch.asked.here.is_empty() && watch.asked.elsewhere.is_empty() {
+        from.pick = None;
+        return;
+    }
+    let Some(at) = from.pick else {
+        return;
+    };
+    let quiet_from = CardFrom {
+        pick: None,
+        more: false,
+        ..from.clone()
+    };
+    if let Some((cached, picks)) = watch.asked.picks.borrow().as_ref()
+        && *cached == quiet_from
+        && !matches!(picks.get(at), Some(Picked::Question(_)))
+    {
+        from.pick = None;
+    }
+}
+
+/// Populate `watch.drawn.card` if stale for `from`, returning the normalized
+/// key stored in the cache without cloning the card.
+fn ensure_watch_card(watch: &Watch, width: usize, mut from: CardFrom) -> CardFrom {
+    if let Some((drawn, _)) = &watch.drawn.borrow().card
+        && *drawn == from
+    {
+        return from;
+    }
+    let card = lay_out_card(watch, width, from.since);
+    normalize_card_pick(watch, &mut from);
+    watch.drawn.borrow_mut().card = Some((from.clone(), card));
+    from
+}
+
 /// `/status`'s card at `width`, each line after a space, its times
 /// running turns counted on from when its rows were read; whether a row
 /// in it folds; and the rows the keys pick, in the order drawn: each
 /// agent, which a click opens in the pane (this window's own closes
 /// `/status`), and each folding group's heading, which a click opens or
 /// folds.
+#[cfg(test)]
 fn watch_card(watch: &Watch, width: usize) -> Card {
-    // Each running turn's time counts on from when the rows were read.
-    let since = watch.read.elapsed().as_secs();
-    let from = card_from(watch, width, since);
-    if let Some((drawn, card)) = &*watch.drawn.borrow()
-        && *drawn == from
-    {
-        return card.clone();
-    }
-    let card = lay_out_card(watch, width, since);
-    *watch.drawn.borrow_mut() = Some((from, card.clone()));
-    card
+    let from = watch_card_from(watch, width);
+    ensure_watch_card(watch, width, from);
+    watch
+        .drawn
+        .borrow()
+        .card
+        .as_ref()
+        .expect("watch card laid out")
+        .1
+        .clone()
 }
 
 /// What `/status`'s card at `width` is laid out from, its running times
@@ -29030,6 +29200,7 @@ fn watch_card(watch: &Watch, width: usize) -> Card {
 fn card_from(watch: &Watch, width: usize, since: u64) -> CardFrom {
     CardFrom {
         read: watch.read,
+        rows: watch.rows.len(),
         listed: watch.listed,
         since,
         width,
@@ -29313,8 +29484,8 @@ fn row_marks(lines: &[Line<'static>], starts: &[usize]) -> Vec<(usize, screen::M
     sorted.sort_unstable();
     let mut marks = Vec::new();
     for (at, &start) in starts.iter().enumerate() {
-        let next = (sorted.iter())
-            .find(|&&other| other > start)
+        let next = sorted
+            .get(sorted.partition_point(|&other| other <= start))
             .copied()
             .unwrap_or(lines.len());
         let link = format!("{}row/{at}", screen::BUTTON);
@@ -29407,13 +29578,12 @@ fn group_of(id: &str) -> status::Group {
 
 /// The keys `/status`'s title row names: the picks, → and ← where a row
 /// folds (`folding`), more or less.
-fn status_keys(watch: &Watch, folding: bool, width: usize) -> String {
+fn status_keys_for(watch: &Watch, folding: bool, picked: Option<&Picked>) -> String {
     let mut said = hint::Keys::new().pick().enter(hint::Enter::Open);
     // A question picked: the numbers that answer it.
-    let options = (watch.pick)
-        .and_then(|at| card_picks(watch, width).into_iter().nth(at))
+    let options = picked
         .and_then(|picked| match picked {
-            Picked::Question(key) => watch.asked.get(&key),
+            Picked::Question(key) => watch.asked.get(key),
             _ => None,
         })
         .map_or(0, |ask| ask.options.len());
@@ -29435,6 +29605,12 @@ fn status_keys(watch: &Watch, folding: bool, width: usize) -> String {
         false => "more",
     };
     said.key("m", more).esc(hint::Esc::Close).text()
+}
+
+#[cfg(test)]
+fn status_keys(watch: &Watch, folding: bool, width: usize) -> String {
+    let picked = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
+    status_keys_for(watch, folding, picked.as_ref())
 }
 
 /// Codex's sweep: a brighter band moving across the phase every two seconds.
@@ -54014,5 +54190,143 @@ mod tests {
             app.notice.as_deref(),
             Some("✗ voice stopped: sonny-voice quit")
         );
+    }
+
+    #[tokio::test]
+    async fn moving_is_false_on_idle_static_cards_and_true_when_animating() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        assert!(!app.moving());
+
+        // Static cards (/status, /shortcuts, /audit, /usage) must not pin moving().
+        app.open_pane(pane::Pane::card("shortcuts", "esc close"));
+        assert!(!app.moving());
+
+        let mut watch = watch_of("calc");
+        watch.listed = true;
+        app.watch = Some(watch);
+        app.open_pane(pane::Pane::card("status", PICK_KEYS));
+        assert!(!app.moving());
+
+        // A pulsing mark on the pane's screen animates.
+        app.pane
+            .as_mut()
+            .unwrap()
+            .screen
+            .land(screen::Tag::Eyes, "•");
+        assert!(app.moving());
+        app.pane.as_mut().unwrap().screen.clear();
+        assert!(!app.moving());
+
+        // A footer pulse animates.
+        let mut pulse = look::Pulse::default();
+        pulse.see(1, Instant::now());
+        app.needs_pulse.set(pulse);
+        assert!(app.moving());
+        app.needs_pulse.set(look::Pulse::default());
+        assert!(!app.moving());
+
+        // An opening /sky animates until settled.
+        app.sky();
+        assert!(app.moving());
+    }
+
+    #[test]
+    fn watch_status_avoids_idle_cache_bust_and_selection_relayout() {
+        let mut watch = watch_of("calc");
+        watch.listed = true;
+        watch.read = Instant::now() - Duration::from_secs(10);
+        watch.rows = vec![
+            status::Row {
+                name: "lead".into(),
+                bot: "calc.lead".into(),
+                group: status::Group::Idle,
+                running: false,
+                seconds: Some(12),
+                ..Default::default()
+            },
+            status::Row {
+                name: "fix".into(),
+                bot: "calc.fix".into(),
+                group: status::Group::Idle,
+                running: false,
+                seconds: Some(4),
+                ..Default::default()
+            },
+        ];
+        // With 0 running agents, watch_since stays 0 even 10s after watch.read.
+        assert_eq!(watch_since(&watch), 0);
+        let key0 = watch_card_from(&watch, 80);
+        let first = watch_card(&watch, 80);
+        // Moving watch.pick in default (!more, no questions) mode keeps the same cache key.
+        watch.pick = Some(1);
+        let key1 = watch_card_from(&watch, 80);
+        assert_eq!(key0, key1);
+        assert_eq!(watch_card(&watch, 80).0, first.0);
+        // With a running agent, watch_since advances with elapsed seconds.
+        watch.rows[0].running = true;
+        assert!(watch_since(&watch) >= 10);
+    }
+
+    #[test]
+    fn row_marks_partition_point_matches_linear_reference() {
+        let lines: Vec<Line<'static>> = (0..120)
+            .map(|i| {
+                if i % 7 == 0 {
+                    Line::default()
+                } else {
+                    Line::from(format!("row {i}"))
+                }
+            })
+            .collect();
+        // Include unsorted, duplicate, and trailing starts.
+        let starts: Vec<usize> = vec![15, 2, 7, 6, 6, 30, 118, 90, 45, 119, 125];
+        let reference = |lines: &[Line<'static>], starts: &[usize]| -> Vec<(usize, screen::Mark)> {
+            let mut sorted = starts.to_vec();
+            sorted.sort_unstable();
+            let mut out = Vec::new();
+            for (at, &start) in starts.iter().enumerate() {
+                let next = sorted
+                    .iter()
+                    .find(|&&other| other > start)
+                    .copied()
+                    .unwrap_or(lines.len());
+                let link = format!("{}row/{at}", screen::BUTTON);
+                let end = next.min(lines.len());
+                for (row, line) in lines.iter().enumerate().take(end).skip(start) {
+                    if row > start && line.spans.iter().all(|s| s.content.trim().is_empty()) {
+                        break;
+                    }
+                    out.push((row, screen::Mark::Link(link.clone())));
+                }
+            }
+            out
+        };
+        assert_eq!(row_marks(&lines, &starts), reference(&lines, &starts));
+    }
+
+    #[test]
+    fn static_card_views_fresh_skip_unchanged_frames() {
+        let scope = background::Scope {
+            project: "calc".into(),
+            lead: "calc.lead".into(),
+            glob: "calc.*".into(),
+        };
+        // audit::View
+        let mut audit = audit::View::new(scope.clone());
+        audit.loaded(Ok(json!({"rows": []})));
+        assert!(audit.fresh(80));
+        assert!(!audit.fresh(80));
+        assert!(audit.fresh(90));
+        assert!(!audit.fresh(90));
+
+        // usage::View
+        let mut usage = usage::View::new(scope.clone());
+        usage.loaded((0, 60_000, 1), Ok(json!({})), Vec::new());
+        assert!(usage.fresh(80));
+        assert!(!usage.fresh(80));
+        usage.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(usage.fresh(80));
+        assert!(!usage.fresh(80));
     }
 }
