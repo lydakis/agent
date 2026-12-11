@@ -6,7 +6,8 @@ and ROUND counts alternating runs. Store work per turn is counted, not
 timed, so it is the same on every run: more of it on the head fails. CPU,
 latency and memory move with the runner, so they only warn, and only when
 the head's median is 15% past the base's and its best run is worse than
-the base's worst. Prints a Markdown table; with
+the base's worst. A rise from zero is shown in the measure's own units
+and warns under the same no-overlap rule. Prints a Markdown table; with
 GITHUB_STEP_SUMMARY set, also writes it there.
 
 Usage: python -m bench.perf_gate DIR
@@ -144,10 +145,16 @@ def compare(root, benches=TIMINGS):
                              'none' if None in now_all else statistics.median(now_all), ''))
                 continue
             was, now = statistics.median(was_all), statistics.median(now_all)
-            change = (now - was) / was if was else 0.0
-            if change > WARN and min(now_all) > max(was_all):
-                warned.append(f'{name}: {label} {was:.3g} -> {now:.3g} ({change:+.0%})')
-            rows.append((name, label, round(was, 3), round(now, 3), f'{change:+.1%}'))
+            if was == 0 and now != 0:
+                display = detail = f'{now:+.3g}'
+                rose = now > 0
+            else:
+                change = (now - was) / was if was else 0.0
+                display, detail = f'{change:+.1%}', f'{change:+.0%}'
+                rose = change > WARN
+            if rose and min(now_all) > max(was_all):
+                warned.append(f'{name}: {label} {was:.3g} -> {now:.3g} ({detail})')
+            rows.append((name, label, round(was, 3), round(now, 3), display))
     return rows, failed, warned
 
 

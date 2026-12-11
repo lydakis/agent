@@ -39,6 +39,7 @@ Run `agent --help`, `agent COMMAND --help`, or `agent help COMMAND` (`-h` works 
 | `serve` | Long-running daemon (no reply) | Rejected |
 
 - `run` follows its bot live before it submits, so a turn that answers before the submit is answered still prints its text whole, and its output is that turn's events (#613). A resent `--request-id` follows the turn it made from the turn's start.
+- During replay, `follow --pretty` and a repeated `run --pretty --request-id` read saved assistant replies from the history nodes named by `message` events. After `follow_live`, they print text as it streams. JSON output keeps the original events. Thinking deltas are live only.
 - Every command prints its reply: `interrupt` the turn view, `answer` what it answered, and `shutdown` `{"stopped":true,"pid":N}` once the daemon is gone. `ps` prints `{processes: [...]}`: the commands still running for `--bot` (a name or a GLOB pattern) or every bot, each by its `proc:N` handle with its kind, the start of its command, when it started, and a detached command's pid. `stop --bot NAME proc:N` stops one with everything it started.
 - `--pretty` is rejected on commands with no output. Rendered model text and tool output keep their line breaks and tabs; any other character a terminal would act on is printed escaped, so a stream cannot hide or restyle a call waiting for approval.
 - Diagnostics and failures always go to stderr.

@@ -8345,7 +8345,7 @@ fn a_small_bot_is_deleted_in_one_piece_and_a_large_one_in_several() {
     assert_eq!(piece["done"], false, "{piece}");
     let mut pieces = 1;
     while piece["done"] != true {
-        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+        piece = db.delete_bot_piece("Bob", id, 4, false).unwrap();
         pieces += 1;
     }
     assert!(pieces >= 2, "{pieces}");
@@ -8394,7 +8394,7 @@ fn a_deletion_takes_its_switch_rows_a_page_at_a_time() {
     let (id, mut piece) = db.start_delete_bot("Bob", 4).unwrap();
     let mut pieces = 1;
     while piece["done"] != true {
-        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+        piece = db.delete_bot_piece("Bob", id, 4, false).unwrap();
         pieces += 1;
     }
     assert!(pieces >= 5, "{pieces}");
@@ -11981,6 +11981,39 @@ fn steer_batches_bound_count_and_utf8_bytes_without_losing_the_remainder() {
 }
 
 #[test]
+fn a_deletion_is_published_before_a_replacement_in_the_same_commit() {
+    use agent_runtime::store::Publication;
+    let mut db = db();
+    let (first, _) = db.create("Bob", None, binding()).unwrap();
+    let mut watermark = db.last_event_id().unwrap();
+    let through = watermark;
+    // A rolled back deletion must leave no notice behind.
+    db.begin_group().unwrap();
+    db.delete_bot("Bob").unwrap();
+    db.abandon_group().unwrap();
+    db.begin_group().unwrap();
+    let piece = db.delete_bot_piece("Bob", first.bot_id, 4, true).unwrap();
+    assert_eq!(piece["done"], true);
+    let (second, _) = db.create("Bob", None, binding()).unwrap();
+    db.commit_group().unwrap();
+    let mut seen = Vec::new();
+    db.publish_since(&mut watermark, |publication| {
+        seen.push(publication);
+        true
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            &seen[..],
+            [Publication::Deleted { bot, bot_id, expired: true, through: at }, Publication::Event(created)]
+                if bot == "Bob" && *bot_id == first.bot_id && *at == through
+                    && created["event"] == "created" && created["data"]["bot_id"] == second.bot_id
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
 fn the_worker_publishes_only_what_committed_in_commit_order() {
     use agent_runtime::store::Publication;
     let mut db = db();
@@ -11998,6 +12031,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
         .iter()
         .map(|p| match p {
             Publication::Event(e) => e["event"].as_str().unwrap(),
+            Publication::Deleted { .. } => "deleted",
             Publication::Through(_) => "through",
             Publication::Approval(_) => "approval",
             Publication::Finished { .. } => "finished",
@@ -12060,6 +12094,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
     db.publish_since(&mut watermark, |p| {
         order.push(match p {
             Publication::Event(e) => e["event"].as_str().unwrap().to_owned(),
+            Publication::Deleted { bot_id, .. } => format!("deleted:{bot_id}"),
             Publication::Through(through) => format!("through:{through}"),
             Publication::Approval(a) => format!("approval:{}", a.cursor),
             Publication::Finished { turn, .. } => format!("finished:{turn}"),
@@ -13076,7 +13111,10 @@ fn deletion_runs_in_pieces_refuses_work_and_resumes_after_interruption() {
             (taken.code.as_str(), taken.facts.unwrap()["bot_id"].as_i64()),
             ("bot_exists", Some(id))
         );
-        assert_eq!(db.delete_bot_piece("Bob", id, 16).unwrap()["done"], false);
+        assert_eq!(
+            db.delete_bot_piece("Bob", id, 16, false).unwrap()["done"],
+            false
+        );
     }
     // Reopening finishes the deletion; the branch keeps the shared prefix.
     {
@@ -13167,7 +13205,9 @@ fn stale_deletion_piece_cannot_remove_a_replacement_bot() {
     converse(&mut db, "Bob", 3);
     let history = stored(&mut db, "Bob");
     assert_eq!(
-        db.delete_bot_piece("Bob", original, 1).unwrap_err().code,
+        db.delete_bot_piece("Bob", original, 1, false)
+            .unwrap_err()
+            .code,
         "bot_not_found"
     );
     assert_eq!(db.inspect("Bob").unwrap().bot_id, replacement);
@@ -13205,7 +13245,7 @@ fn deletion_pieces_report_replay_gaps_until_the_bot_is_gone() {
                 .is_none()
         );
         assert_eq!(db.events("Other", 0, 256).unwrap(), other);
-        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+        piece = db.delete_bot_piece("Bob", id, 4, false).unwrap();
     }
     assert_eq!(db.events("Bob", 0, 256).unwrap_err().code, "bot_not_found");
 }
@@ -18730,7 +18770,7 @@ fn a_deleted_identity_is_gone_and_a_later_namesake_is_not() {
     let mut db = db();
     let (first, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     assert!(!db.gone("Bob", first.bot_id).unwrap());
-    while db.delete_bot_piece("Bob", first.bot_id, 4).unwrap()["done"] != true {}
+    while db.delete_bot_piece("Bob", first.bot_id, 4, false).unwrap()["done"] != true {}
     let (second, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let (alice, _) = db.create("Alice", Some("/synthetic"), binding()).unwrap();
     assert!(db.gone("Bob", first.bot_id).unwrap());
@@ -18754,7 +18794,7 @@ fn a_deleted_identity_is_gone_and_a_later_namesake_is_not() {
         ..binding()
     };
     let (kay, _) = db.create("Kay", Some("/synthetic"), keyed()).unwrap();
-    while db.delete_bot_piece("Kay", kay.bot_id, 4).unwrap()["done"] != true {}
+    while db.delete_bot_piece("Kay", kay.bot_id, 4, false).unwrap()["done"] != true {}
     let error = db.create("Kay", Some("/synthetic"), keyed()).unwrap_err();
     assert_eq!(error.code, "bot_deleted");
     assert_eq!(error.facts.unwrap()["bot_id"], kay.bot_id);

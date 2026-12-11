@@ -1828,6 +1828,14 @@ fn ended_as(result: &Value) -> Value {
 #[derive(Debug)]
 pub enum Publication {
     Event(Value),
+    /// A live deletion between durable events: the next event assigned
+    /// after the name was freed has a cursor greater than `through`.
+    Deleted {
+        bot: String,
+        bot_id: i64,
+        expired: bool,
+        through: i64,
+    },
     /// Every event up to this cursor was published or removed before it
     /// could be: a job that deletes events can share a group with the job
     /// that wrote them.
@@ -3144,6 +3152,8 @@ pub struct Database {
     /// events. Captured inside the job, so retention in the same job
     /// cannot remove what a waiter is owed.
     outcomes: Vec<(String, i64, Value)>,
+    /// Live notices for names freed in this group, dropped on rollback.
+    deletions: Vec<Publication>,
     /// A group was abandoned and `pending` not yet recounted from the rows;
     /// no job runs until a recount succeeds.
     pending_stale: bool,
@@ -4128,6 +4138,7 @@ impl Database {
             pending: (0, 0),
             approvals: 0,
             outcomes: Vec::new(),
+            deletions: Vec::new(),
             pending_stale: false,
             live: HashMap::new(),
             shared,
@@ -4630,6 +4641,7 @@ impl Database {
             pending: (0, 0),
             approvals: 0,
             outcomes: Vec::new(),
+            deletions: Vec::new(),
             pending_stale: false,
             live: HashMap::new(),
             shared: Arc::default(),
@@ -4779,6 +4791,7 @@ impl Database {
             self.calls_ended.len(),
         );
         let announced = self.outcomes.len();
+        let deleted = self.deletions.len();
         let done = work(self);
         if done.is_ok() {
             self.conn.execute_batch("RELEASE atomic")?;
@@ -4791,6 +4804,7 @@ impl Database {
             self.files_gone.truncate(files);
             self.calls_ended.truncate(ended);
             self.outcomes.truncate(announced);
+            self.deletions.truncate(deleted);
             self.restore_steps(gone);
             self.recount_pending()?;
         }
@@ -4873,6 +4887,7 @@ impl Database {
     pub fn abandon_group(&mut self) -> Result<()> {
         self.shared.forget_changed();
         self.outcomes.clear();
+        self.deletions.clear();
         self.served.clear();
         self.stepped.clear();
         self.calls_ended.clear();
@@ -4911,6 +4926,17 @@ impl Database {
         watermark: &mut i64,
         mut sink: impl FnMut(Publication) -> bool,
     ) -> Result<()> {
+        // A later job of the very same group can reuse a name. All of
+        // its old events are gone, so tell of the deletion before any
+        // surviving event for that name, including the new creation.
+        for deletion in self.deletions.drain(..) {
+            if !sink(deletion) {
+                self.outcomes.clear();
+                self.served.clear();
+                self.stepped.clear();
+                return Ok(());
+            }
+        }
         loop {
             let mut statement = self.conn.prepare_cached(
                 "SELECT id,bot,turn,kind,data,written_ms,message FROM events WHERE id>? ORDER BY id LIMIT 256",
@@ -17908,7 +17934,7 @@ impl Database {
                 }
                 return Ok(totals);
             }
-            piece = self.delete_bot_piece(name, id, Self::RETENTION_PIECE)?;
+            piece = self.delete_bot_piece(name, id, Self::RETENTION_PIECE, false)?;
         }
     }
     /// Bind a synchronous deletion to the current identity and commit its
@@ -17916,7 +17942,7 @@ impl Database {
     pub fn start_delete_bot(&mut self, name: &str, piece: usize) -> Result<(i64, Value)> {
         let bot = self.inspect(name)?;
         let id = bot.bot_id;
-        Ok((id, self.delete_bot_piece_for(name, bot, piece)?))
+        Ok((id, self.delete_bot_piece_for(name, bot, piece, false)?))
     }
     /// One bounded piece of a deletion. The first piece checks the bot is
     /// idle and marks it `deleting`, after which it refuses new work; each
@@ -17932,14 +17958,21 @@ impl Database {
         name: &str,
         expected_id: i64,
         piece: usize,
+        expired: bool,
     ) -> Result<Value> {
         let bot = self.inspect(name)?;
         if bot.bot_id != expected_id {
             return fail("bot_not_found");
         }
-        self.delete_bot_piece_for(name, bot, piece)
+        self.delete_bot_piece_for(name, bot, piece, expired)
     }
-    fn delete_bot_piece_for(&mut self, name: &str, bot: Bot, piece: usize) -> Result<Value> {
+    fn delete_bot_piece_for(
+        &mut self,
+        name: &str,
+        bot: Bot,
+        piece: usize,
+        expired: bool,
+    ) -> Result<Value> {
         let piece = piece.max(1) as i64;
         let tx = self.conn.savepoint()?;
         let mut out = json!({"turns":0,"events":0,"nodes":0,"done":false});
@@ -18122,7 +18155,14 @@ impl Database {
             "DELETE FROM bot_instructions WHERE id=(SELECT id FROM bots WHERE name=?)",
             [name],
         )?;
-        tx.execute("DELETE FROM bots WHERE name=?", [name])?;
+        // The assigned cursor includes events removed by this deletion.
+        // A follower past it has already replayed any replacement.
+        let through = tx.query_row(
+            "DELETE FROM bots WHERE name=? RETURNING
+             COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),0)",
+            [name],
+            |r| r.get(0),
+        )?;
         drop_list(&tx, declared.as_deref())?;
         if let Some((instructions, compaction_instructions)) = texts {
             drop_text(&tx, Some(instructions))?;
@@ -18140,6 +18180,16 @@ impl Database {
         )?;
         out["reclaim"] = json!(reclaim);
         tx.commit()?;
+        // Startup finishes interrupted deletions outside a group, before
+        // there are any live followers.
+        if self.in_group() {
+            self.deletions.push(Publication::Deleted {
+                bot: bot.name,
+                bot_id: bot.bot_id,
+                expired,
+                through,
+            });
+        }
         Ok(out)
     }
     /// Keep unfinished work and the preceding `keep_turns` turns' records.

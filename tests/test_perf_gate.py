@@ -41,6 +41,19 @@ class PerfGateTests(unittest.TestCase):
         _, failed, _ = self.screen([footprint(1.0), footprint(1.0)], [footprint(1.0), footprint(1.0, jobs=4)])
         self.assertEqual(failed, ['footprint: begin rose from 3 to 4'])
 
+    def test_new_work_from_zero_is_reported_and_warns_only_without_overlap(self):
+        for head, change, warnings in [([10, 10], '+10', 1), ([0, 10], '+5', 0), ([0, 0], '+0.0%', 0)]:
+            with self.subTest(head=head):
+                rows, failed, warned = self.screen([footprint(0), footprint(0)],
+                                                   [footprint(n) for n in head])
+                cpu = next(row for row in rows if row[1] == 'CPU per turn, ms')
+                self.assertEqual(cpu[-1], change)
+                self.assertEqual(failed, [])
+                self.assertEqual(len(warned), warnings)
+                if warnings:
+                    self.assertIn('0 -> 10', warned[0])
+                    self.assertNotIn('%', warned[0])
+
     def test_gate_requires_both_sides_and_reports_failed_lifecycle_runs(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

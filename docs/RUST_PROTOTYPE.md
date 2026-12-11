@@ -3049,7 +3049,11 @@ deleted once idle:
   `inspect` reports the status. Shutdown cancels and awaits pending retention
   tasks before closing outputs; committed pieces remain. Whether shutdown
   or a crash interrupts deletion, the next open finishes it before readiness. Live
-  followers receive a non-durable `deleted` notification. `agent rm --bot`.
+  followers receive a non-durable `deleted` notification with the old
+  identity's `bot` and `bot_id` at the top level. The publisher sends it
+  before a replacement's `created` or `forked` event, even when they share a
+  commit. A follow that already replayed the replacement skips the old
+  notice. `agent rm --bot`.
   The first piece marks the bot's original event range as a possible replay
   gap for both bot and global followers. Reads between pieces therefore
   report `pruned_before` even before every event in that range is removed.
