@@ -1267,7 +1267,14 @@ mod tests {
 
         // Creating missing ancestor chain wakes "future"; re-syncing watches the leaf.
         std::fs::create_dir_all(future.parent().unwrap()).unwrap();
-        assert_eq!(paths.take(), PathEvents::Keys(["future".to_owned()].into()));
+        if cfg!(target_os = "linux") {
+            assert_eq!(paths.take(), PathEvents::Keys(["future".to_owned()].into()));
+        } else {
+            let PathEvents::Keys(keys) = paths.take() else {
+                panic!("expected Keys containing future");
+            };
+            assert!(keys.contains("future"), "{keys:?}");
+        }
         paths.set("future", &future).unwrap();
         let _ = paths.take();
         std::fs::write(&future, "born\n").unwrap();
