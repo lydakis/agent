@@ -21050,14 +21050,15 @@ impl Database {
             high = high.min(self.first_sent(until)?);
         }
         let order = if newest { "DESC" } else { "ASC" };
-        let bots = if one { "m.bot=?1" } else { "m.bot GLOB ?1" };
-        let line = match (waiting, one) {
-            (false, _) => "",
-            (true, true) => {
-                "AND m.id IN (SELECT id FROM messages WHERE bot=?1 AND status='queued'
-                    UNION ALL SELECT id FROM messages WHERE bot=?1 AND status='ready')"
-            }
-            (true, false) => "AND m.status IN ('queued','ready')",
+        let pick = if one { "bot=?1" } else { "bot GLOB ?1" };
+        // Those still in line come from the indexes of queued and ready
+        // messages, never from a walk of every message the bots ever had.
+        let line = match waiting {
+            true => format!(
+                "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued'
+                    UNION ALL SELECT id FROM messages WHERE {pick} AND status='ready')"
+            ),
+            false => String::new(),
         };
         let kinds = senders.clause();
         let (text, text_node) = match words {
@@ -21082,7 +21083,7 @@ impl Database {
                     rel.flag,rel.raised{text}
              FROM {MESSAGE_FROM} LEFT JOIN turns r ON r.id=m.turn {PREVIEW_NODE}
                 LEFT JOIN relations rel ON rel.message=m.id{text_node}
-             WHERE {bots} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
+             WHERE m.{pick} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
         ))?;
         let mut rows = statement.query(params![bot, low, high, (limit + 1) as i64])?;
         let mut messages = Vec::new();

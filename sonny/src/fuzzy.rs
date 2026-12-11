@@ -37,6 +37,25 @@ fn breaks(c: char) -> bool {
 
 /// How `name` matches `typed`, ignoring case, if it does.
 pub fn find(name: &str, typed: &str) -> Option<Found> {
+    Query::new(typed).find(name)
+}
+
+/// What is typed, lowered once to match a whole list's names.
+pub struct Query(Vec<char>);
+
+impl Query {
+    pub fn new(typed: &str) -> Self {
+        Self(typed.chars().flat_map(char::to_lowercase).collect())
+    }
+
+    /// How `name` matches what is typed, ignoring case, if it does.
+    pub fn find(&self, name: &str) -> Option<Found> {
+        matched(name, &self.0)
+    }
+}
+
+/// How `name` matches `typed`, lowered already, if it does.
+fn matched(name: &str, typed: &[char]) -> Option<Found> {
     // Nothing typed: every name whole, with nothing lowered for it.
     if typed.is_empty() {
         return Some(Found {
@@ -50,21 +69,13 @@ pub fn find(name: &str, typed: &str) -> Option<Found> {
     let (lowered, from): (Vec<char>, Vec<usize>) = (name.chars().enumerate())
         .flat_map(|(at, c)| c.to_lowercase().map(move |l| (l, at)))
         .unzip();
-    let typed: Vec<char> = typed.chars().flat_map(char::to_lowercase).collect();
     let places = |found: &[usize]| {
         let mut at: Vec<usize> = found.iter().map(|&i| from[i]).collect();
         at.dedup();
         at
     };
-    if typed.is_empty() {
-        return Some(Found {
-            tier: Tier::Whole,
-            spread: 0,
-            at: Vec::new(),
-        });
-    }
     let starts = |at: usize| at == 0 || breaks(lowered[at - 1]);
-    let word = (0..lowered.len()).find(|&at| starts(at) && lowered[at..].starts_with(&typed));
+    let word = (0..lowered.len()).find(|&at| starts(at) && lowered[at..].starts_with(typed));
     if let Some(start) = word {
         let tier = match (start, lowered.len() == typed.len()) {
             (0, true) => Tier::Whole,
@@ -129,7 +140,8 @@ pub fn rank<'a>(
     weight: impl Fn(&str) -> f64,
 ) -> Vec<(usize, Found)> {
     let names: Vec<&str> = names.into_iter().collect();
-    let found = names.iter().map(|name| find(name, typed));
+    let query = Query::new(typed);
+    let found = names.iter().map(|name| query.find(name));
     // Nothing typed keeps the list as it reads, so its places are learnt.
     order(found, |at| match typed.is_empty() {
         true => 0.0,
@@ -259,7 +271,7 @@ impl Picks {
     }
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)

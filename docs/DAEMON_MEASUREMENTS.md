@@ -17226,3 +17226,113 @@ grew with the work. The standard switch steps measured even.
 Bringing a store to 127 fills each bot's from its newest round still kept:
 29 ms for the 5,000-agent seed (5,020 bots), by `turns(bot,id)` and
 `events(turn,kind,id)`, newest turn first.
+
+## Messages in line by pattern from their own indexes, 2026-12-11
+
+`messages` with `waiting` and a GLOB pattern in `bot` (what Sonny's
+Projects page, sky and `/status` read for every agent's messages in line)
+filtered every message from `after` up by bot and status, by rowid: with
+fewer than `limit` in line, a walk of the whole table. It now reads their
+ids from the partial indexes of queued and ready messages
+(`messages_queued`, `messages_ready_bot`), as the one-bot form already did,
+and each message by its id. Same rows and the same paging; no schema or
+protocol change. `bench/query_plans.py` plans the pattern form, and
+`tests/test_query_plans.py` checks it reads those two indexes.
+
+`bench/waiting_by_pattern.py`, release builds of main ea114fc and the
+branch, in a 4-CPU cloud container, one seeded store a size, copied for
+each side: AGENTS agents in projects of a hundred, each with one turn
+done, the store grown to MESSAGES messages taken in long ago (about 300
+bytes of words each), and 20 agents, the first of each project, holding a
+turn running with two messages queued behind it. The read is Sonny's
+(`limit` 256), for every project (`*`) and for one (`p1.*`), ten times
+each. Cold drops the store file from the page cache before each read
+(the daemon's own SQLite cache stays). Median ms, and daemon CPU ms a
+read:
+
+| Agents, messages, store | Read | main warm | main cold | branch warm | branch cold | CPU main / branch |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 50, 100,000, 48 MB | `*` (40 rows) | 11.9 | 24.4 | 0.77 | 0.75 | 12 / 0 |
+| | `p1.*` (40 rows) | 12.2 | 23.3 | 0.66 | 0.68 | 12 / 0 |
+| 5,000, 1,000,000, 484 MB | `*` (40 rows) | 134.1 | 268.3 | 1.13 | 1.07 | 136 / 0 |
+| | `p1.*` (2 rows) | 112.6 | 249.8 | 0.24 | 0.20 | 111 / 0 |
+| 10,000, 2,000,000, 971 MB | `*` (40 rows) | 264.2 | 515.7 | 0.96 | 0.79 | 261 / 1 |
+| | `p1.*` (2 rows) | 226.6 | 509.8 | 0.17 | 0.17 | 225 / 0 |
+
+On main the read grows with every message the store ever took, whichever
+agents the pattern names; on the branch with the messages in line. The
+store in the Dec 10 report, about 50 GB, took 9 to 28 s a read on main.
+The one-bot form's statement is unchanged.
+
+The Perf workflow's matched screen on #1717 (base `ea114fc` against
+`d07f35f`, alternating rounds on one runner) counted the same store work
+per turn and warned on nothing. Admission, completion and lifecycle came
+out within 4% (lifecycle CPU 0.380 / 0.395 s, p95 turn 578.3 / 577.5 ms;
+completion p99 7.56 / 7.46 ms). Footprint: idle RSS 19.5 / 19.4 MiB, CPU
+per turn 0.723 / 0.721 ms, written to disk per turn 62.6 / 62.6 KiB, RSS
+after a turn each 51.4 / 54.9 MiB (+6.7%, no warning; no turn's path reads
+this statement). Sonny, which this change does not touch, measured even but
+for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
+
+## Release 0.12.11 against 0.12.10
+
+0.12.11 is a patch release. It holds every pull request since 0.12.10
+(#1695 to #1726). The protocol moves from 123 to 125 (#1705, #1712) and the
+schema from 126 to 127 (#1712, each agent's context on its record).
+
+This measures v0.12.10 (cda5b68) against the v0.12.11 commit (cefc538),
+with the same setup as "Release 0.12.10 against 0.12.9" except the build:
+each side built with one `cargo build --release -p agent-runtime -p
+sonny` in its own worktree and target folder (the same command on both
+sides); each side its own daemon and Sonny, with its own 10,000-agent
+seed; base and head alternated, binaries copied fresh and the page cache
+dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.10 | 0.12.11 |
+| --- | ---: | ---: |
+| window start, s | 0.035 / 0.045 / 0.054 / 0.05 / 0.047 / 0.033 | 0.049 / 0.051 / 0.056 / 0.053 / 0.044 / 0.037 |
+| key p99, ms | 2.3 / 2.44 / 1.63 / 2.17 / 2.27 / 1.83 | 3.35 / 2.2 / 3.52 / 1.74 / 2.44 / 2.2 |
+| turn p50, ms | 48.17 / 47.95 / 47.92 / 47.97 / 47.97 / 48.02 | 47.83 / 48 / 47.99 / 47.98 / 47.93 / 47.82 |
+| turn p99, ms | 54.44 / 50.63 / 52.72 / 50.76 / 55.58 / 56.11 | 51.06 / 51.35 / 58.58 / 54.37 / 50.88 / 53.96 |
+| idle daemon PSS, MiB | 18.8 / 19.6 / 19.6 / 19.5 / 19.5 / 19.4 | 19.6 / 19.4 / 19.4 / 18.9 / 19.4 / 19.6 |
+| idle window PSS, MiB | 16.7 / 17.3 / 16.7 / 16.8 / 16.9 / 16.4 | 16.8 / 16.5 / 16.8 / 16.7 / 16.9 / 16.9 |
+| idle window wakeups, /s | 4.6 / 4.5 / 4.6 / 4.6 / 4.6 / 4.5 | 4.6 / 4.6 / 4.6 / 4.5 / 4.6 / 4.5 |
+
+- Even. Window start is 46 and 50 ms at the median (33 to 54 and 37 to
+  56 ms over the rounds), key p99 2.22 and
+  2.32 ms. Turn p50 is 47.97 and 47.95 ms, turn p99 53.6 and 52.7 ms.
+- Idle daemon PSS is 19.5 and 19.4 MiB, idle window PSS 16.75 and 16.8
+  MiB, wakeups 4.6 a second on both.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, three rounds a side.
+
+| Measure | 0.12.10 | 0.12.11 |
+| --- | ---: | ---: |
+| turns finished | 8018 / 8330 / 8227 | 8233 / 8219 / 8322 |
+| scripts finished | 977 / 993 / 990 | 967 / 976 / 1013 |
+| windows CPU, % | 5.44 / 5.22 / 5.48 | 5.54 / 5.28 / 5.23 |
+| windows PSS, MiB | 155.8 / 156 / 156.1 | 156.5 / 156.7 / 156.3 |
+| daemon CPU, % | 143.36 / 148.56 / 146.63 | 149.05 / 146.61 / 148.47 |
+| daemon PSS, MiB | 39.5 / 39.8 / 39.1 | 39.8 / 39.6 / 39.3 |
+| key p50, ms | 1.92 / 1.85 / 1.75 | 2.31 / 1.83 / 1.81 |
+| key p99, ms | 14.81 / 13.84 / 19.34 | 13.88 / 13.62 / 13.88 |
+| window start p50, ms | 15.33 / 17.55 / 14.08 | 14.71 / 14.63 / 16.13 |
+| window start p99, ms | 47.27 / 48.37 / 65.42 | 52.75 / 53.25 / 47.82 |
+
+- Even. Turns finished are 8,227 and 8,233 at the median, scripts 990 and
+  976, each side's rounds inside the other's range. Daemon CPU is 146.6
+  and 148.5% (0.12.10's rounds 143.4 to 148.6), windows CPU 5.44 and 5.28%.
+- Windows PSS over 32 windows is 156.0 and 156.5 MiB, daemon PSS 39.5 and
+  39.6 MiB.
+- Key p50 is 1.85 and 1.83 ms, p99 14.8 and 13.9 ms; window start p50
+  15.3 and 14.7 ms, p99 48.4 and 52.8 ms.
+
+This container ran both sides slower than the one that measured 0.12.10
+(turn p50 near 48 ms, not 44), so compare the two columns here, not with
+the section above.
