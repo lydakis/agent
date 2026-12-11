@@ -282,7 +282,7 @@ struct Leg {
 impl Leg {
     fn open(argv: &[String], opening: &Opening) -> Result<Leg, (&'static str, String)> {
         let Some((program, args)) = argv.split_first() else {
-            return Err(("protocol", "the audio command is empty".to_owned()));
+            return Err(("invalid_frame", "the audio command is empty".to_owned()));
         };
         let mut command = tokio::process::Command::new(program);
         command.args(args);

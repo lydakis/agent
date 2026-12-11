@@ -2123,8 +2123,38 @@ mod tests {
         (every, hourly)
     }
 
+    /// A timezone-specific check runs in a separate process so its clock
+    /// does not change under the other tests.
+    fn in_zone(test: &str, zone: &str) -> bool {
+        if std::env::var("TZ").as_deref() == Ok(zone) {
+            return true;
+        }
+        let me = std::env::current_exe().unwrap();
+        let out = agent_client::process::output(
+            std::process::Command::new(me)
+                .arg("--exact")
+                .arg(format!("scheduler::tests::{test}"))
+                .arg("--nocapture")
+                .env("TZ", zone),
+        )
+        .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     #[test]
     fn the_next_time_tries_no_time_of_the_day_before_the_first_it_may_be() {
+        if !in_zone(
+            "the_next_time_tries_no_time_of_the_day_before_the_first_it_may_be",
+            "UTC",
+        ) {
+            return;
+        }
         // Late in the day, every minute tried each time of the day before
         // it: 1,410 at 23:30. Now one, and one or two for a time an hour.
         let (every, hourly) = next_times_agree(clock(2026, 10, 30, 0, 0) + 11);
@@ -2134,23 +2164,10 @@ mod tests {
 
     #[test]
     fn the_next_time_agrees_across_the_nights_the_clock_changes() {
-        if std::env::var_os("AGENT_TEST_DST").is_none() {
-            let me = std::env::current_exe().unwrap();
-            let out = agent_client::process::output(std::process::Command::new(me)
-                .args([
-                    "--exact",
-                    "scheduler::tests::the_next_time_agrees_across_the_nights_the_clock_changes",
-                    "--nocapture",
-                ])
-                .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York"))
-                .unwrap();
-            assert!(
-                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !in_zone(
+            "the_next_time_agrees_across_the_nights_the_clock_changes",
+            "America/New_York",
+        ) {
             return;
         }
         // The days around 2026-11-01, when 01:00 to 02:00 comes twice, and
@@ -2716,19 +2733,10 @@ mod tests {
     /// its TZ is no other test's.
     #[test]
     fn the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute() {
-        if std::env::var_os("AGENT_TEST_DST").is_none() {
-            let me = std::env::current_exe().unwrap();
-            let out = agent_client::process::output(std::process::Command::new(me)
-                .args(["--exact", "scheduler::tests::the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute", "--nocapture"])
-                .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York"))
-                .unwrap();
-            assert!(
-                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !in_zone(
+            "the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute",
+            "America/New_York",
+        ) {
             return;
         }
         // 2026-11-01 01:00 EST, the second 01:00 of that night.

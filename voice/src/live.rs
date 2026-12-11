@@ -354,9 +354,12 @@ impl Live {
                 }
                 Some(frame) = window.recv() => {
                     let sends = match frame {
-                        FromWindow::Stop => {
+                        FromWindow::Stop | FromWindow::InputError(_) => {
                             if let Some(ws) = socket.as_mut() {
                                 close(ws, started).await;
+                            }
+                            if let FromWindow::InputError(detail) = frame {
+                                return self.fail(Failure::new("invalid_frame", detail));
                             }
                             return Outcome::Stopped;
                         }

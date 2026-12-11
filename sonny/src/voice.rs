@@ -57,7 +57,8 @@ const FOLDER: &str = "voice";
 /// and the person's first name in place of `{{ user_first_name }}`, as
 /// Codex fills its own.
 pub fn instructions(dir: &Path, name: &str) -> Result<String, String> {
-    let text = instructions_in(dir, agent_client::config::home().as_deref(), name)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let text = instructions_in(dir, home.as_deref(), name)?;
     Ok(text.replace("{{ user_first_name }}", &first_name()))
 }
 
@@ -110,7 +111,7 @@ fn instructions_in(dir: &Path, home: Option<&Path>, name: &str) -> Result<String
     let hidden = agent_client::hidden::known();
     for place in places {
         let path = place.join(".agents").join(FOLDER).join(&file);
-        match read_profile(&path, &hidden) {
+        match read_profile(&path, &hidden, true) {
             Ok(text) => {
                 return Ok(agent_client::policy::front_matter(&text)
                     .1
@@ -134,12 +135,14 @@ const PROFILE_MOST: u64 = 64 * 1024;
 /// regular file, opened without waiting, judged by the file opened and
 /// not the path, so no link reaches a folder kept from agents (`hidden`,
 /// `~/.agent/keys` among them), and at most [`PROFILE_MOST`] bytes. What
-/// it says goes to the voice model, outside any sandbox.
-fn read_profile(path: &Path, hidden: &[PathBuf]) -> std::io::Result<String> {
+/// it says goes to the voice model, outside any sandbox. While checking
+/// a file the installer may replace, even the final link is left alone.
+fn read_profile(path: &Path, hidden: &[PathBuf], follow: bool) -> std::io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
+    let link = if follow { 0 } else { libc::O_NOFOLLOW };
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | link)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("it is not a regular file"));
@@ -159,7 +162,7 @@ fn read_profile(path: &Path, hidden: &[PathBuf]) -> std::io::Result<String> {
 /// start when it is missing or still holds what Sonny last wrote there:
 /// never over the person's edits, and again once they delete it.
 pub fn install() {
-    if let Some(home) = agent_client::config::home() {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         for (name, text) in PROFILES {
             install_in(&home, name, text);
         }
@@ -169,9 +172,8 @@ pub fn install() {
 fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
     let path = home.join(".agents").join(FOLDER).join(format!("{name}.md"));
     let record = home.join(".agent/sonny/voice-profiles").join(name);
-    let now = match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => return None,
-        Ok(_) => Some(std::fs::read_to_string(&path).ok()?),
+    let now = match read_profile(&path, &[], false) {
+        Ok(now) => Some(now),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return None,
     };
@@ -179,7 +181,7 @@ fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
         return Some(());
     }
     let ours = now.is_none_or(|now| {
-        std::fs::read_to_string(&record)
+        read_profile(&record, &[], false)
             .is_ok_and(|key| key.trim() == crate::project::fingerprint(&now))
     });
     if !ours {
@@ -1080,8 +1082,7 @@ pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String 
         "refused" => format!("{model} refused: {detail}"),
         "failed" => format!("{model} failed: {detail}"),
         "unreadable" => format!("{model} sent something {HELPER} can't read"),
-        // Only the helper's checks of `start`: it was built for another
-        // window.
+        "invalid_frame" => detail.into(),
         "protocol" => format!("this {HELPER} doesn't match this sonny; install both from one release"),
         "link" if !detail.is_empty() => format!("the link lending the mic failed: {detail}"),
         "link" => "the linked machine stopped lending its microphone".into(),
@@ -1322,6 +1323,23 @@ mod tests {
     }
 
     #[test]
+    fn personal_voice_profiles_install_and_load_from_the_users_agents_directory() {
+        let home = agent_client::test_home::made().unwrap();
+        install();
+        let profiles = home.join(".agents/voice");
+        assert_eq!(
+            std::fs::read_to_string(profiles.join("gpt-live.md")).unwrap(),
+            PROFILES[1].1
+        );
+        let name = crate::unique("personal-voice");
+        std::fs::write(profiles.join(format!("{name}.md")), "Speak briefly.").unwrap();
+        assert_eq!(
+            instructions(&temp("personal-profile"), &name).unwrap(),
+            "Speak briefly."
+        );
+    }
+
+    #[test]
     fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
         let config = agent_client::config::Voice::default();
         let lines = instructions_in(&temp("start"), None, config.profile()).unwrap();
@@ -1463,7 +1481,13 @@ mod tests {
             ),
             "✗ voice passed over a message from this window sonny-voice can't read"
         );
-        // Only the helper's checks of `start` say the two don't match.
+        assert_eq!(
+            sonic(
+                "invalid_frame",
+                "the window closed in the middle of a voice frame"
+            ),
+            "✗ voice stopped: the window closed in the middle of a voice frame"
+        );
         assert_eq!(
             sonic("protocol", "the window speaks protocol 2 and this helper 1"),
             "✗ voice stopped: this sonny-voice doesn't match this sonny; install both from one release"
@@ -1518,6 +1542,48 @@ mod tests {
     }
 
     #[test]
+    fn installing_leaves_linked_profiles_and_named_pipes_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let home = temp("special-install");
+        install_in(&home, "voice", "original").unwrap();
+        let path = home.join(".agents/voice/voice.md");
+        let target = home.join("custom");
+        std::fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(install_in(&home, "voice", "replacement"), None);
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (send, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(install_in(&home, "voice", "replacement")));
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(None)
+        );
+        assert!(path.symlink_metadata().unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn installing_leaves_oversized_profiles_and_records_alone() {
+        let home = temp("large-install");
+        let path = home.join(".agents/voice/voice.md");
+        let record = home.join(".agent/sonny/voice-profiles/voice");
+        install_in(&home, "voice", "original").unwrap();
+        let oversized = " ".repeat(PROFILE_MOST as usize + 1);
+        let original_key = std::fs::read_to_string(&record).unwrap();
+        std::fs::write(&record, format!("{oversized}{original_key}")).unwrap();
+        assert_eq!(install_in(&home, "voice", "replacement"), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        std::fs::write(&path, &oversized).unwrap();
+        std::fs::write(&record, crate::project::fingerprint(&oversized)).unwrap();
+        assert_eq!(install_in(&home, "voice", "replacement"), None);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), oversized);
+    }
+
+    #[test]
     fn the_voice_profile_is_the_folder_s_else_the_person_s_else_sonny_s() {
         let home = &temp("home");
         let folder = &temp("folder");
@@ -1561,10 +1627,10 @@ mod tests {
         std::fs::write(keys.join("env"), "SECRET=1\n").unwrap();
         std::os::unix::fs::symlink(keys.join("env"), its.join("leak.md")).unwrap();
         let hidden = [std::fs::canonicalize(&keys).unwrap()];
-        let refused = read_profile(&its.join("leak.md"), &hidden).unwrap_err();
+        let refused = read_profile(&its.join("leak.md"), &hidden, true).unwrap_err();
         assert!(refused.to_string().contains("unreadable"), "{refused}");
         std::fs::write(its.join("big.md"), "x".repeat(PROFILE_MOST as usize + 1)).unwrap();
-        assert!(read_profile(&its.join("big.md"), &hidden).is_err());
+        assert!(read_profile(&its.join("big.md"), &hidden, true).is_err());
         // Sonny's own text, not edited, follows Sonny's.
         std::fs::remove_file(&theirs).unwrap();
         install_in(home, "voice", profile).unwrap();

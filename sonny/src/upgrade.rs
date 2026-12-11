@@ -52,7 +52,19 @@ impl Step {
 
 /// What this Sonny's upgrade asks agents to do. A new one is a file in
 /// `sonny/upgrades` and a row here, named in its feature's history.
-pub const STEPS: &[Step] = &[];
+pub const STEPS: &[Step] = &[
+    // Personal voice profiles were installed one .agent too deep. A profile
+    // in either directory can hold the person's edits (0.12.11).
+    Step {
+        id: "voice-profile-location",
+        text: include_str!("../upgrades/voice-profile-location.md"),
+        done: || {
+            agent_client::config::home()
+                .is_none_or(|agent| matches!(agent.join(".agents/voice").try_exists(), Ok(false)))
+        },
+        retire: "0.14.0",
+    },
+];
 
 /// Something Sonny does once itself, by [`once`], for as long as it is
 /// listed.

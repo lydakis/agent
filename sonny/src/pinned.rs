@@ -86,9 +86,15 @@ fn parse(text: &str) -> Vec<String> {
 
 /// The pins `file` keeps; none where it is missing or can't be read.
 pub fn read(file: &Path) -> Vec<String> {
-    std::fs::read_to_string(file)
-        .map(|text| parse(&text))
-        .unwrap_or_default()
+    read_names(file).unwrap_or_default()
+}
+
+fn read_names(file: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(parse(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// `names` written to `file` whole, by a rename: only the person reads it.
@@ -104,33 +110,45 @@ fn write(file: &Path, names: &[String]) -> Result<(), String> {
 /// replaced with what they came to, unless none changed it: so another
 /// window's pins made meanwhile are kept. The pins as they stand after.
 fn changed(file: &Path, changes: &[Change]) -> Vec<String> {
+    if changes.is_empty() {
+        return read(file);
+    }
     // Every window's changes reach the file one at a time, read to
     // replace, under a lock beside it that each takes in turn.
-    let _one = (!changes.is_empty()).then(|| lock(file)).flatten();
-    let mut names = read(file);
+    let Ok(_one) = lock(file) else {
+        return read(file);
+    };
+    let Ok(mut names) = read_names(file) else {
+        return Vec::new();
+    };
     let was = names.clone();
     for change in changes {
         apply(&mut names, change);
     }
-    if names != was {
-        let _ = write(file, &names);
+    if names != was && write(file, &names).is_err() {
+        return read(file);
     }
     names
 }
 
 /// The lock beside `file` (`FILE.lock`), held while it is read and
-/// replaced; none where it can't be opened, and the change goes ahead.
-pub(crate) fn lock(file: &Path) -> Option<std::fs::File> {
+/// replaced. The first writer may need to create its directory.
+pub(crate) fn lock(file: &Path) -> Result<std::fs::File, String> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let mut path = file.as_os_str().to_owned();
     path.push(".lock");
+    let path = PathBuf::from(path);
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(PathBuf::from(path))
-        .ok()?;
-    lock.lock().ok()?;
-    Some(lock)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    lock.lock()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(lock)
 }
 
 /// A window's pins: the names as it last knew them, read and written
@@ -308,6 +326,24 @@ mod tests {
         }
         assert_eq!(read(&file).len(), MOST);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_that_cannot_lock_the_pins_leaves_them_alone() {
+        let dir = std::env::temp_dir().join(crate::unique("pins-lock"));
+        let file = dir.join("state.sqlite.pinned");
+        std::fs::create_dir_all(dir.join("state.sqlite.pinned.lock")).unwrap();
+        std::fs::write(&file, "shop.lead\n").unwrap();
+        assert_eq!(
+            changed(&file, &[Change::Pin("shop.task".into())]),
+            ["shop.lead"]
+        );
+        assert_eq!(read(&file), ["shop.lead"]);
+        std::fs::remove_dir(dir.join("state.sqlite.pinned.lock")).unwrap();
+        std::fs::write(&file, [0xff]).unwrap();
+        changed(&file, &[Change::Pin("shop.task".into())]);
+        assert_eq!(std::fs::read(&file).unwrap(), [0xff]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
