@@ -744,10 +744,11 @@ struct StatusView<'a> {
     /// The calls waiting on the person, read once for many projects'
     /// reads (**Projects**); else each read lists them.
     held: Option<&'a [needs::Held]>,
-    /// The agents with a question open, as the store's one follow of every
-    /// project keeps them ([`elsewhere`]), in place of what their histories
-    /// say (**Projects**, which reads none).
-    waiting: Option<&'a std::collections::HashSet<String>>,
+    /// The agents waiting on the person and the questions each has open,
+    /// as the store's one follow of every project keeps them
+    /// ([`elsewhere`]), in place of what their histories say (**Projects**,
+    /// which reads none).
+    waiting: Option<&'a elsewhere::Questions>,
 }
 
 /// What a window's reads of its agents' histories (its count, its card,
@@ -823,10 +824,10 @@ struct ProjectsOpen {
     /// Whether the last read read all it asked for: one that did not is
     /// read again after [`STATUS_AGAIN`], though nothing moved.
     whole: bool,
-    /// The agents with a question open, as the store's follow of every
-    /// project said at the last read: once it says otherwise, every
-    /// project is counted again.
-    waiting: std::collections::HashSet<String>,
+    /// The agents waiting on the person and their questions open, as the
+    /// store's follow of every project said at the last read: once it says
+    /// otherwise, every project is counted again.
+    waiting: elsewhere::Questions,
     /// The rows' version the last read counted ([`elsewhere::Rows`]).
     version: Option<u64>,
     /// The pins the last read counted with: once they are not this
@@ -871,7 +872,7 @@ struct ProjectsKept {
     projects: Vec<projects::Project>,
     state: ProjectsState,
     whole: bool,
-    waiting: std::collections::HashSet<String>,
+    waiting: elsewhere::Questions,
     version: Option<u64>,
     pins: Vec<String>,
     /// The pins the last read did not find listed.
@@ -1090,6 +1091,37 @@ impl App {
         }
     }
 
+    /// What waits on the person among the agents `glob` names, as the
+    /// store's one follow has it, for this window's count and `/status`:
+    /// the calls held for them and each waiting agent's questions open, so
+    /// every window reads them once for all. None where it follows none of
+    /// this window's agents (one of no project, a side chat, zen) or has
+    /// told nothing yet: the window reads them itself.
+    fn followed_needs(&self, glob: &str) -> Option<(Vec<needs::Held>, elsewhere::Questions)> {
+        let (open, _) = (self.other_projects.as_ref()).filter(|(open, _)| !open.ended())?;
+        if !elsewhere::other(&self.bot, &Default::default()) {
+            return None;
+        }
+        let shared = open.waiting.borrow();
+        if !shared.told() {
+            return None;
+        }
+        let here = |bot: &str| lookout::subs::matches(glob, bot);
+        let held = (shared.held().into_iter())
+            .filter(|held| here(&held.bot))
+            .collect();
+        let waiting = (shared.agents.iter())
+            .filter(|(_, _, bot)| here(bot))
+            .map(|(_, _, bot)| {
+                (
+                    bot.clone(),
+                    shared.asks.get(bot).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        Some((held, waiting))
+    }
+
     /// The problems agents reported since last looked, as the store's one
     /// follow tells them: `/problems` open reads again, and the first new
     /// one is said on the status row (no other window reads the file for
@@ -1253,12 +1285,11 @@ impl App {
         let Some(open) = &mut self.projects else {
             return false;
         };
-        // The agents with a question open, as the store's one follow of
-        // every project keeps them: no history is read here.
-        let waiting: std::collections::HashSet<String> = match &self.other_projects {
-            Some((shared, _)) => (shared.waiting.borrow().agents.iter())
-                .map(|(_, _, bot)| bot.clone())
-                .collect(),
+        // The agents waiting on the person and their questions open, as
+        // the store's one follow of every project keeps them: no history
+        // is read here.
+        let waiting = match &self.other_projects {
+            Some((shared, _)) => shared.waiting.borrow().questions(),
             None => Default::default(),
         };
         let mut set = false;
@@ -1487,8 +1518,9 @@ struct ProjectsRead {
     state: ProjectsState,
     /// Whether every read it asked for was read.
     whole: bool,
-    /// The agents with a question open it counted with.
-    waiting: std::collections::HashSet<String>,
+    /// The agents waiting on the person and their questions open, as it
+    /// counted them.
+    waiting: elsewhere::Questions,
     /// The rows' version it counted ([`elsewhere::Rows`]).
     version: u64,
     /// The pins it counted with.
@@ -1519,7 +1551,7 @@ async fn read_projects(
     bot: &str,
     asks: &[asks::Ask],
     approvals: &[Value],
-    waiting: &std::collections::HashSet<String>,
+    waiting: &elsewhere::Questions,
     pins: &[String],
     state: &mut ProjectsState,
 ) -> Option<(Vec<projects::Project>, bool)> {
@@ -1575,13 +1607,13 @@ async fn read_projects(
         };
         let theirs: Vec<standing::Agent> = under.remove(&lead.name).unwrap_or_default();
         // What it is counted from: its agents as listed, closed ones done,
-        // those waiting on the person and its file's title. One none of
-        // which moved is as it was counted, but while one of its agents
-        // runs, which moves with no event, or where it holds the window's
-        // own agent, whose row reads the window's own questions.
-        let asking: Vec<&str> = (theirs.iter())
-            .filter(|bot| waiting.contains(&bot.name))
-            .map(|bot| bot.name.as_str())
+        // those waiting on the person with their questions open, and its
+        // file's title. One none of which moved is as it was counted, but
+        // while one of its agents runs, which moves with no event, or where
+        // it holds the window's own agent, whose row reads the window's own
+        // questions.
+        let asking: Vec<(&str, usize)> = (theirs.iter())
+            .filter_map(|bot| Some((bot.name.as_str(), waiting.get(&bot.name)?.len())))
             .collect();
         let titled = titles.named(&lead.name, lead.bot_id, lead.workspace.as_deref());
         // Its pinned agents, whose rows it keeps: one pinned or unpinned
@@ -1717,10 +1749,11 @@ async fn read_projects(
 
 /// The mark of what a project is counted from ([`ProjectRead`]): every
 /// field of its agents as listed (whether each is closed, done, among
-/// them), those waiting on the person, and its file's title.
+/// them), those waiting on the person with their questions open, and its
+/// file's title.
 fn project_mark(
     agents: &[standing::Agent],
-    asking: &[&str],
+    asking: &[(&str, usize)],
     pinned: &[&str],
     title: Option<&str>,
 ) -> u64 {
@@ -1953,18 +1986,25 @@ async fn read_status_of(
     if let Ok(held) = &held {
         needs.held(held.clone(), |_| true);
     }
-    // A card that fills reads its agents beside it, not now.
-    if !view.fill {
+    // A card that fills reads its agents beside it, not now; and where the
+    // store's one follow says who waits, none is read.
+    if !view.fill && view.waiting.is_none() {
         read_asks(client, &pattern, listed, asks_seen).await;
     }
     // The rows a count kept hold for every agent but those `again` names
-    // and those whose calls waiting on someone changed. An agent taken from
-    // them is not in `needs`, which a count does not read.
+    // and those whose calls waiting on someone, or questions as the
+    // store's one follow has them, changed. An agent taken from them is
+    // not in `needs`, which a count does not read.
     let held_marks = held.as_ref().ok().map(|held| {
         use std::hash::{Hash, Hasher};
         let mut marks: HashMap<String, std::collections::hash_map::DefaultHasher> = HashMap::new();
         for call in held {
             call.hash(marks.entry(call.bot.clone()).or_default());
+        }
+        for (bot, asks) in view.waiting.into_iter().flatten() {
+            for ask in asks {
+                ask.id.hash(marks.entry(bot.clone()).or_default());
+            }
         }
         (marks.into_iter())
             .map(|(bot, mark)| (bot, mark.finish()))
@@ -2082,13 +2122,15 @@ async fn read_status_of(
         // the card fills, beside it: a row not read yet says what the
         // listing does.
         let head = json!([bot.bot_id, bot.head]);
-        let stale = !is_read(bot, &head, status_read, asks_seen);
+        let told = view.waiting.is_some();
+        let stale = !is_read(bot, &head, status_read, asks_seen, told);
         if stale {
             match view.fill {
                 true => unread_here.push(name.to_owned()),
                 false => {
                     fresh = true;
-                    whole &= read_agent(client, bot, status_read, asks_seen, view.readers).await;
+                    whole &=
+                        read_agent(client, bot, status_read, asks_seen, view.readers, told).await;
                 }
             }
         }
@@ -2144,17 +2186,26 @@ async fn read_status_of(
         // Whether the store's follow of every project has it waiting on
         // the person (a call held or a question open), where it is asked:
         // it says so in place of its history and the calls listed.
-        let asking = (view.waiting).map(|waiting| waiting.contains(name));
+        let asking = (view.waiting).map(|waiting| waiting.get(name));
         // Every question it has open; this window's own agent waits on
         // what it shows open here too, its transcript read only so far
-        // back. Its row says the oldest.
+        // back, as well as on what the store's one follow says waits, and
+        // where that follow says nothing does, on no more. Its row says the
+        // oldest.
         let mine: Vec<asks::Ask> = (view.asks.iter())
             .filter(|ask| ask.task.is_none() && name == view.bot)
             .cloned()
             .collect();
         let mut open = match (mine.is_empty(), asking) {
+            (false, Some(Some(asks))) => {
+                let shown = mine
+                    .iter()
+                    .filter(|ask| !asks.iter().any(|told| told.id == ask.id));
+                asks.iter().chain(shown).cloned().collect()
+            }
             (false, _) => mine,
-            (true, Some(false)) if name != view.bot => Vec::new(),
+            (true, Some(None)) => Vec::new(),
+            (true, Some(Some(asks))) => asks.clone(),
             (true, _) => seen.asks,
         };
         // With no follow to say so, an agent's question may have an
@@ -2175,6 +2226,10 @@ async fn read_status_of(
             let calls = (view.approvals.iter()).filter_map(|call| needs::Held::listed(name, call));
             needs.held(calls.collect(), |bot| bot == name);
         }
+        let questions = match resolved {
+            true => 0,
+            false => open.len(),
+        };
         needs.asked(name, if resolved { Vec::new() } else { open });
         read.push(name.to_owned());
         // One not read yet says nothing of its question.
@@ -2196,7 +2251,7 @@ async fn read_status_of(
                 last: last.map(|last| (last.status.as_str(), last.error.as_deref())),
             },
             &status::Beside {
-                needs_you: needs.waits(name) || asking == Some(true) || ask.is_some(),
+                needs_you: needs.waits(name) || matches!(asking, Some(Some(_))) || ask.is_some(),
                 listed: held.is_ok(),
                 done: resolved,
                 name: &|bot: &str| short(bot, &project, &lead),
@@ -2260,6 +2315,7 @@ async fn read_status_of(
             follows: background::icons(&behind, name, &icons),
             maker: bot.maker().to_owned(),
             group,
+            questions,
             run: None,
             line: None,
         });
@@ -2437,8 +2493,9 @@ async fn fill_status(
         let screen = (std::mem::replace(&mut first, false))
             .then_some(on_screen)
             .filter(|on_screen| *on_screen > 0);
-        // Past the rows on screen, every question unread at once.
-        if screen.is_none() {
+        // Past the rows on screen, every question unread at once, unless
+        // the store's one follow says who waits.
+        if screen.is_none() && view.waiting.is_none() {
             read_asks(client, &scope.glob, &listed, asks_seen).await;
         }
         let began = Instant::now();
@@ -2454,7 +2511,8 @@ async fn fill_status(
                 continue;
             };
             fresh = true;
-            if !read_agent(client, bot, status_read, asks_seen, view.readers).await {
+            let told = view.waiting.is_some();
+            if !read_agent(client, bot, status_read, asks_seen, view.readers, told).await {
                 failed.insert(name.clone());
             }
         }
@@ -2566,16 +2624,18 @@ fn keep_for(
 
 /// Whether what `/status` read of `bot` holds as the listing has it now:
 /// its latest items as of its history's `head`, none to read while it has
-/// no history, and its question as of the turn that ended last.
+/// no history, and its question as of the turn that ended last, unless
+/// the store's one follow `told` it.
 fn is_read(
     bot: &standing::Agent,
     head: &Value,
     status_read: &HashMap<String, (Value, Latest)>,
     asks_seen: &HashMap<String, (i64, Seen)>,
+    told: bool,
 ) -> bool {
     let latest =
         bot.head.is_none() || (status_read.get(&bot.name)).is_some_and(|(seen, _)| seen == head);
-    let ended = (bot.last.as_ref()).filter(|_| bot.running_turn.is_none());
+    let ended = (bot.last.as_ref()).filter(|_| bot.running_turn.is_none() && !told);
     let asked = ended
         .is_none_or(|last| (asks_seen.get(&bot.name)).is_some_and(|(turn, _)| *turn == last.turn));
     latest && asked
@@ -2619,7 +2679,8 @@ async fn read_asks(
 /// Read what `/status` holds of `bot` that moved since: its latest items
 /// once its history moved, the same head being the same history, and an
 /// idle agent's question once per turn it ended, read on from where the
-/// last read ended, as the sky does. A read that failed is kept for none,
+/// last read ended, as the sky does; none where the store's one follow
+/// `told` them. A read that failed is kept for none,
 /// so the next refresh, or window, reads it again; whether all were read.
 /// What the window's other `readers` read is taken, and one they read now
 /// is waited for, not read again.
@@ -2629,11 +2690,12 @@ async fn read_agent(
     status_read: &mut HashMap<String, (Value, Latest)>,
     asks_seen: &mut HashMap<String, (i64, Seen)>,
     readers: Option<&Readers>,
+    told: bool,
 ) -> bool {
     let name = bot.name.as_str();
     let mut whole = true;
     let head = json!([bot.bot_id, bot.head]);
-    let ended = (bot.last.as_ref()).filter(|_| bot.running_turn.is_none());
+    let ended = (bot.last.as_ref()).filter(|_| bot.running_turn.is_none() && !told);
     let _reading = match readers {
         Some(readers) => loop {
             let landed = readers.landed.notified();
@@ -2652,7 +2714,7 @@ async fn read_agent(
                 {
                     asks_seen.insert(name.to_owned(), seen.clone());
                 }
-                if is_read(bot, &head, status_read, asks_seen) {
+                if is_read(bot, &head, status_read, asks_seen, told) {
                     return true;
                 }
                 if shared.reading.insert(name.to_owned()) {
@@ -7050,8 +7112,13 @@ async fn task_read(
 /// No mark when a history read failed, so the next count reads again.
 struct Counted {
     mark: Option<u64>,
-    /// The counts, and the agents counted when they changed.
-    read: Option<(status::Counts, Option<std::collections::HashSet<String>>)>,
+    /// The counts, those that need the person with their questions, and
+    /// the agents counted when they changed.
+    read: Option<(
+        status::Counts,
+        status::Open,
+        Option<std::collections::HashSet<String>>,
+    )>,
     /// What the count read of each agent's history and question, given
     /// back whether or not it counted.
     reads: Option<Reads>,
@@ -7074,12 +7141,38 @@ struct Counted {
 /// whether it is closed, done), and this window's own open question and
 /// calls; and the calls listed, where the daemon could list them.
 async fn standing(client: &Client, rows: u64, local: Local) -> (u64, Option<Vec<needs::Held>>) {
+    match needs::listing(client, None).await {
+        Ok(held) => (standing_mark(rows, local, &held), Some(held)),
+        Err(_) => {
+            use std::hash::{Hash, Hasher};
+            let mut mark = std::collections::hash_map::DefaultHasher::new();
+            (rows, local).hash(&mut mark);
+            (mark.finish(), None)
+        }
+    }
+}
+
+/// [`standing`]'s mark of the rows, the window's own, and the calls held.
+fn standing_mark(rows: u64, local: Local, held: &[needs::Held]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut mark = std::collections::hash_map::DefaultHasher::new();
     (rows, local).hash(&mut mark);
-    let held = needs::listing(client, None).await.ok();
+    Some(held).hash(&mut mark);
+    mark.finish()
+}
+
+/// A mark of what waits on the person as [`App::followed_needs`] has it:
+/// each call held, and each waiting agent's questions open.
+fn needs_mark((held, waiting): &(Vec<needs::Held>, elsewhere::Questions)) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut mark = std::collections::hash_map::DefaultHasher::new();
     held.hash(&mut mark);
-    (mark.finish(), held)
+    let mut asking: Vec<(&String, Vec<&str>)> = (waiting.iter())
+        .map(|(bot, asks)| (bot, asks.iter().map(|ask| ask.id.as_str()).collect()))
+        .collect();
+    asking.sort();
+    asking.hash(&mut mark);
+    mark.finish()
 }
 
 /// A window's own question and calls, and a mark of the answers it hears
@@ -8045,6 +8138,9 @@ struct App {
     sources_read: Option<Instant>,
     /// The agents that read gave a row, which its counts count already.
     status_bots: std::collections::HashSet<String>,
+    /// Those of them that need the person, with the questions each row
+    /// counted ([`status::open`]).
+    status_open: status::Open,
     /// The footer's own read of them, under way, and when the last began.
     counting: Option<tokio::task::JoinHandle<Option<Counted>>>,
     counted_at: Option<Instant>,
@@ -8054,6 +8150,8 @@ struct App {
     /// What this window holds that the count reads, when last counted:
     /// its own question and calls.
     counted_local: Option<Local>,
+    /// What the store's one follow had waiting here, when last counted.
+    counted_needs: Option<u64>,
     /// The rows this window's last count built, which its next keeps for
     /// every idle agent no event moved.
     kept_rows: Built,
@@ -10260,10 +10358,12 @@ impl App {
             blanks: margin::Blanks::default(),
             sources_read: None,
             status_bots: std::collections::HashSet::new(),
+            status_open: HashMap::new(),
             counting: None,
             counted_at: None,
             counted_mark: None,
             counted_local: None,
+            counted_needs: None,
             kept_rows: Built::default(),
             follower: None,
             projects: None,
@@ -14905,8 +15005,9 @@ impl App {
             if let Some((latest, seen)) = counted.reads {
                 self.reads_came(latest, seen);
             }
-            if let Some((counts, bots)) = counted.read {
+            if let Some((counts, open, bots)) = counted.read {
                 self.counts = Some(counts);
+                self.status_open = open;
                 if let Some(bots) = bots {
                     self.status_counted(bots);
                 }
@@ -14932,6 +15033,9 @@ impl App {
         }
         let changes = self.follower.as_ref().map(|f| f.take()).unwrap_or_default();
         let (asks, approvals) = (self.asks.clone(), self.approvals.clone());
+        // What waits on the person here, as the store's one follow has it.
+        let followed = self.followed_needs(&scope.glob);
+        let needs_at = followed.as_ref().map(needs_mark);
         // This window's own question and calls count for its own row.
         let here = (
             asks.iter().filter(|ask| ask.task.is_none()).count(),
@@ -14957,7 +15061,12 @@ impl App {
         };
         let running = listed.iter().any(|bot| bot.running_turn.is_some());
         let moved = changes.moved;
-        if !whole && moved.is_empty() && !running && self.counted_local == Some(local) {
+        if !whole
+            && moved.is_empty()
+            && !running
+            && self.counted_local == Some(local)
+            && self.counted_needs == needs_at
+        {
             self.listed = Some(listed);
             return;
         }
@@ -14970,6 +15079,7 @@ impl App {
             kept_rows = Built::default();
         }
         self.counted_local = Some(local);
+        self.counted_needs = needs_at;
         self.counted_at = Some(Instant::now());
         let client = self.client.clone();
         let (store, bot) = (self.options.store.clone(), self.bot.clone());
@@ -15048,8 +15158,16 @@ impl App {
             };
             // Counted again once the lead it lists for changes.
             // The calls waiting on someone, listed once for the mark and
-            // for the rows.
-            let (mark, held) = standing(&client, rows ^ name_key(&scope.lead), local).await;
+            // for the rows, unless the store's one follow has them.
+            let (held, waiting) = followed.unzip();
+            let (mark, held) = match held {
+                Some(held) => (
+                    standing_mark(rows ^ name_key(&scope.lead), local, &held)
+                        ^ needs_at.unwrap_or_default(),
+                    Some(held),
+                ),
+                None => standing(&client, rows ^ name_key(&scope.lead), local).await,
+            };
             if was == Some(mark) {
                 return Some(Counted {
                     mark: Some(mark),
@@ -15072,7 +15190,7 @@ impl App {
                 fill: false,
                 readers: Some(&readers),
                 held: held.as_deref(),
-                waiting: None,
+                waiting: waiting.as_ref(),
             };
             let Ok(read) = read_status_of(
                 &client,
@@ -15125,6 +15243,7 @@ impl App {
             let agents = status::agents(read.title.as_ref().unwrap_or(&read.project), &all);
             // Its counts are the footer's, as `status::counts` gives them.
             let counts = agents.counts;
+            let open = status::open(&all);
             // The tasks' lines, each made once for a row kept, and handed
             // over only once they say something new.
             let tasks =
@@ -15146,7 +15265,7 @@ impl App {
             }
             Some(Counted {
                 mark: whole.then_some(mark),
-                read: Some((counts, bots)),
+                read: Some((counts, open, bots)),
                 reads: Some((latest, seen)),
                 tasks,
                 listed: Some((listed, rows)),
@@ -18257,6 +18376,10 @@ impl App {
         };
         let logs = tilde(&format!("{}.companions", self.store().display()));
         let temp_due = (self.temp_read.as_ref()).is_none_or(|(at, _)| at.elapsed() >= TEMP_READ);
+        // Who waits on the person, as the footer counts it; the calls held
+        // are listed here, whole, as the window's agents take them from
+        // this read.
+        let waiting = self.followed_needs(&scope.glob).map(|(_, waiting)| waiting);
         tokio::spawn(async move {
             let places = match places_now {
                 Some(now) => now.await,
@@ -18273,7 +18396,7 @@ impl App {
                 fill: fill.is_some(),
                 readers: Some(&readers),
                 held: None,
-                waiting: None,
+                waiting: waiting.as_ref(),
             };
             let Some(fill) = fill else {
                 let alerts = read_alerts(&client, &logs, temp_due).await;
@@ -18600,6 +18723,7 @@ impl App {
     /// tasks, and what waits on the person.
     fn status_kept(&mut self, mut read: StatusRead) -> (String, Vec<status::Row>) {
         self.counts = Some(status::counts(&read.rows));
+        self.status_open = status::open(&read.rows);
         self.status_counted(status::bots(&read.rows));
         self.tasks_read(status::tasks(&mut read.rows));
         let project = read.title.as_ref().unwrap_or(&read.project);
@@ -26025,7 +26149,7 @@ impl App {
     ) {
         let mut unread = HashMap::new();
         let mut open = Vec::new();
-        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow().clone());
+        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow());
         for (name, turn) in picker.ended() {
             // Closed, it is done: no question of its is open.
             if closed.contains(name) {
@@ -26048,9 +26172,7 @@ impl App {
                 None => _ = unread.insert(name.to_owned(), turn),
             }
         }
-        for (name, turn) in open {
-            picker.asks(&name, turn);
-        }
+        picker.asks(&open);
         // A part of the list marks what is known; the whole list reads
         // the rest.
         if !read_now {
@@ -26084,21 +26206,25 @@ impl App {
         let Some(told) = &mut self.agents_asked else {
             return;
         };
-        loop {
+        let mut open = Vec::new();
+        let done = loop {
             match told.try_recv() {
                 Ok((name, turn, Some(seen))) => {
-                    if let Some(picker) = &mut self.agents
-                        && !seen.open(false, false).is_empty()
-                    {
-                        picker.asks(&name, turn);
+                    if !seen.open(false, false).is_empty() {
+                        open.push((name, turn));
                     }
                 }
                 Ok((_, _, None)) => {}
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break false,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break true,
             }
+        };
+        if let Some(picker) = &mut self.agents {
+            picker.asks(&open);
         }
-        self.agents_asked = None;
+        if done {
+            self.agents_asked = None;
+        }
     }
 
     /// Takes the agent picked in `/switch`'s list: it opens in this window.
@@ -28701,36 +28827,46 @@ impl App {
         // no row for: other projects' agents under the leads it follows.
         let past = self.waiting_past_status_of();
         let away = self.elsewhere_waiting();
-        // Every open question counts, not each agent once: an agent's past
-        // its first, as many as this window lists of its, or as the
-        // store's one follow read them.
-        let read: HashMap<String, usize> = (self.other_projects.as_ref())
-            .map(|(open, _)| {
-                (open.waiting.borrow().asks.iter())
-                    .map(|(bot, asks)| (bot.clone(), asks.len() - 1))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut more: HashMap<&str, usize> = HashMap::new();
+        // Every question open counts, not each agent once, as `/status`
+        // counts its rows ([`status::needing`]): an agent's as many as its
+        // row has open, or the store's one follow has, or this window
+        // shows, whichever is more; one past the rows by the same.
+        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow());
+        let followed = |bot: &str| shared.as_ref().map_or(0, |shared| shared.open(bot));
+        let mut cards: HashMap<&str, usize> = HashMap::new();
         for ask in &self.asks {
             let bot = (ask.task.as_ref()).map_or(self.bot.as_str(), |task| task.bot.as_str());
-            more.entry(bot).and_modify(|more| *more += 1).or_insert(0);
+            *cards.entry(bot).or_default() += 1;
         }
-        for (bot, &read) in &read {
-            if self.status_bots.contains(bot) || past.contains(bot) {
-                let more = more.entry(bot).or_insert(0);
-                *more = read.max(*more);
-            }
-        }
+        let known = |bot: &str| {
+            let shown = cards.get(bot).copied().unwrap_or(0);
+            followed(bot).max(shown)
+        };
+        // What the rows did not count yet of the agents they list.
+        let unrowed: usize = (self.status_bots.iter())
+            .map(|bot| match (self.status_open.get(bot), known(bot)) {
+                (Some(&row), known) => status::needing(row.max(known)) - status::needing(row),
+                (None, 0) => 0,
+                (None, known) => status::needing(known),
+            })
+            .sum();
         // None until the window's own count lands: the first number shown
         // is every question, not this agent's first and the rest after.
         let waiting = match self.counts {
-            Some(counts) => counts.needs_you + past.len() + more.values().sum::<usize>(),
+            Some(counts) => {
+                counts.needs_you
+                    + unrowed
+                    + past
+                        .iter()
+                        .map(|bot| status::needing(known(bot)))
+                        .sum::<usize>()
+            }
             None => 0,
         };
         let elsewhere: usize = (away.agents.iter())
-            .map(|(_, bot)| 1 + read.get(bot).copied().unwrap_or(0))
+            .map(|(_, bot)| status::needing(followed(bot)))
             .sum();
+        drop(shared);
         let working = counts.working;
         // Something new to answer beats the count a few times, reversed,
         // then it holds still (F12).
@@ -33508,6 +33644,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Once the store's one follow told, a window counts what waits on the
+    /// person from it, asking the daemon for no held calls or questions,
+    /// and counts again as soon as an idle agent's questions change there.
+    #[tokio::test]
+    async fn a_count_follows_the_questions_the_stores_one_follow_tells() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ops = asked.clone();
+        let snapshot = json!([
+            {"name": "calc.lead", "bot_id": 1, "last": {"turn": 1, "status": "completed"}},
+            {"name": "calc.deploy", "bot_id": 2, "last": {"turn": 1, "status": "completed"},
+                "created_by": "calc.lead"},
+        ]);
+        let client = daemon_answering(move |ask| {
+            let op = ask["op"].as_str().unwrap_or("").to_owned();
+            ops.lock().unwrap().push(op.clone());
+            match op.as_str() {
+                "bots" if ask["names"].is_null() && ask["active"].is_null() => {
+                    json!({"bots": snapshot, "cursor": 7, "next_after": null})
+                }
+                "follow" => json!({"following": ask["bot"]}),
+                "bots" => json!({"bots": [], "next_after": null}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        app.project = Some("calc".into());
+        let dir = std::env::temp_dir().join(unique("sonny-count-follow"));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.options.store = dir.join("state.sqlite");
+        let (open, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((open, Instant::now()));
+        let ask =
+            |id: &str| asks::call(&asks::id(1, id), &json!({"question": "Ship it?"})).unwrap();
+        let told = |asks: Vec<asks::Ask>| elsewhere::Shared {
+            order: [("calc".to_owned(), 0)].into(),
+            agents: vec![(0, "calc".into(), "calc.deploy".into())],
+            asks: [("calc.deploy".to_owned(), asks)].into(),
+            ..Default::default()
+        };
+        tell.send_replace(told(vec![ask("a")]));
+        // A question of its own this window read before, answered since:
+        // that follow, not what it read, says nothing waits.
+        let seen = needs::Seen {
+            asks: vec![ask("old")],
+        };
+        app.asks_seen.insert("calc.lead".into(), (1, seen));
+        async fn counted(app: &mut App) -> usize {
+            app.counted_at = None;
+            app.count_agents().await;
+            while !app.counting.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            app.counted_at = None;
+            app.count_agents().await;
+            app.counts.as_ref().unwrap().needs_you
+        }
+        app.count_agents().await;
+        snapshot_in(&mut app).await;
+        assert_eq!(counted(&mut app).await, 1);
+        // A second question, with nothing moved in the window's listing.
+        tell.send_replace(told(vec![ask("a"), ask("b")]));
+        assert_eq!(counted(&mut app).await, 2);
+        // This window's own agent: the question its card shows and one
+        // asked past the history it loaded, which that follow has, each
+        // once.
+        app.asks = vec![ask("shown")];
+        let mut both = told(vec![ask("a"), ask("b")]);
+        both.agents.push((0, "calc".into(), "calc.lead".into()));
+        both.asks
+            .insert("calc.lead".into(), vec![ask("older"), ask("shown")]);
+        tell.send_replace(both);
+        assert_eq!(counted(&mut app).await, 4);
+        let ops = asked.lock().unwrap().clone();
+        for op in ["approvals", "flagged", "messages"] {
+            assert!(!ops.iter().any(|asked| asked == op), "{op} in {ops:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_task_of_another_lead_counts_that_leads_agents_from_the_first_snapshot() {
         // Idle, so no history is read: the count is the listing alone.
@@ -35458,6 +35675,10 @@ mod tests {
             agent("beta.lead", 3, None),
             agent("beta.two", 4, Some("beta.lead")),
         ];
+        // A question `bot` has open.
+        fn ask_on(bot: &str) -> asks::Ask {
+            asks::call(&asks::id(2, bot), &json!({"question": "Ship it?"})).unwrap()
+        }
         // Each read: the projects found, and those counted again (their
         // mark moved), and no history read.
         async fn page(
@@ -35465,10 +35686,12 @@ mod tests {
             store: &std::path::Path,
             asked: &std::sync::Mutex<Vec<String>>,
             listed: &[Arc<standing::Agent>],
-            waiting: &[&str],
+            waiting: &[(&str, usize)],
             state: &mut ProjectsState,
         ) -> Vec<String> {
-            let waiting = waiting.iter().map(|bot| bot.to_string()).collect();
+            let waiting = (waiting.iter())
+                .map(|(bot, questions)| (bot.to_string(), vec![ask_on(bot); *questions]))
+                .collect();
             let (found, whole) = read_projects(
                 client,
                 store,
@@ -35504,32 +35727,96 @@ mod tests {
         assert_eq!(marks(&state), before);
         // A task asks the person, as the store's follow says: its project
         // alone is counted again, and counts it.
-        page(&client, &store, &asked, &listed, &["alpha.one"], &mut state).await;
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
         assert_eq!(needs(&state, "alpha.lead"), 1);
         assert_ne!(marks(&state)[0], before[0]);
         assert_eq!(marks(&state)[1], before[1]);
+        // It asks a second while the first is open: counted again, it
+        // counts both, as the footer does; then back to one.
+        let one = marks(&state);
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 2)],
+            &mut state,
+        )
+        .await;
+        assert_eq!(needs(&state, "alpha.lead"), 2);
+        assert_ne!(marks(&state)[0], one[0]);
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
+        assert_eq!(needs(&state, "alpha.lead"), 1);
         // A task moved: its project alone is counted again.
         let before = marks(&state);
         Arc::make_mut(&mut listed[3]).head = Some(2);
-        page(&client, &store, &asked, &listed, &["alpha.one"], &mut state).await;
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
         assert_eq!(marks(&state)[0], before[0]);
         assert_ne!(marks(&state)[1], before[1]);
         // An outer lead closes a quiet project's lead: that project is
         // counted again, and counts it done.
         let done = state.each["beta.lead"].project.counts.done;
         Arc::make_mut(&mut listed[2]).closed = true;
-        page(&client, &store, &asked, &listed, &["alpha.one"], &mut state).await;
+        page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut state,
+        )
+        .await;
         assert_eq!(state.each["beta.lead"].project.counts.done, done + 1);
         assert_eq!(state.each["alpha.lead"].project.counts.done, 0);
         // Another window (a new process: nothing in memory) takes what
         // this one kept beside the store.
         let mut fresh = ProjectsState::default();
-        let found = page(&client, &store, &asked, &listed, &["alpha.one"], &mut fresh).await;
+        let found = page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut fresh,
+        )
+        .await;
         assert_eq!(found, leads);
         assert_eq!(marks(&fresh), marks(&state));
         // A project gone is let go, from memory and from the kept file.
         listed.truncate(2);
-        let found = page(&client, &store, &asked, &listed, &["alpha.one"], &mut fresh).await;
+        let found = page(
+            &client,
+            &store,
+            &asked,
+            &listed,
+            &[("alpha.one", 1)],
+            &mut fresh,
+        )
+        .await;
         assert_eq!(found, ["alpha.lead"]);
         assert_eq!(fresh.each.keys().collect::<Vec<_>>(), ["alpha.lead"]);
         let (kept, shown, this_build) = take_projects(&store, client.identity());
@@ -44329,6 +44616,7 @@ mod tests {
             }
         });
         app.counts = Some(status::counts(&rows));
+        app.status_open = status::open(&rows);
         app.status_counted(status::bots(&rows));
         let mut watch = watch_of(project);
         watch.rows = rows;
@@ -46754,11 +47042,14 @@ mod tests {
         drawn(&mut app);
         app.pin_task_asks();
         assert_eq!(app.asks.len(), 2);
-        // Each counts, as in zen, where no follow of the store's says more.
+        // Each counts, as in zen, where no follow of the store's says more:
+        // its row read the first.
         app.counts = Some(status::Counts {
             needs_you: 1,
             ..Default::default()
         });
+        app.status_bots = ["calc.ask".to_owned()].into();
+        app.status_open = [("calc.ask".to_owned(), 1)].into();
         let footer = app.footer(100).0.to_string();
         assert!(footer.contains("? 2"), "{footer}");
         // Removed, it asks nothing.
@@ -47344,6 +47635,51 @@ mod tests {
         assert!(text.contains("? 3  ○ 2"), "{text}");
     }
 
+    /// A window's count and `/status` take what waits on the person from
+    /// the store's one follow once it told, its project's alone: no window
+    /// lists the calls held or reads the questions itself. Before it told,
+    /// and for an agent of no project, the window reads them.
+    #[tokio::test]
+    async fn the_count_takes_what_waits_from_the_stores_one_follow() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "calc.lead".into();
+        app.project = Some("calc".into());
+        let (open, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((open, Instant::now()));
+        assert!(app.followed_needs("calc.*").is_none(), "nothing told yet");
+        let ask =
+            |bot: &str| asks::call(&asks::id(2, bot), &json!({"question": "Ship it?"})).unwrap();
+        tell.send_replace(elsewhere::Shared {
+            order: [("calc".to_owned(), 0), ("shop".to_owned(), 1)].into(),
+            agents: vec![
+                (0, "calc".into(), "calc.lead".into()),
+                (0, "calc".into(), "calc.deploy".into()),
+                (1, "shop".into(), "shop.lead".into()),
+            ],
+            asks: [
+                ("calc.lead".to_owned(), vec![ask("a"), ask("b")]),
+                ("shop.lead".to_owned(), vec![ask("c")]),
+            ]
+            .into(),
+            calls: [
+                ("calc.deploy".to_owned(), 3, "c1".to_owned()),
+                ("shop.lead".to_owned(), 1, "c2".to_owned()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let (held, waiting) = app.followed_needs("calc.*").unwrap();
+        assert_eq!(held, [needs::Held::new("calc.deploy", 3, "c1")]);
+        let mut questions: Vec<(&str, usize)> = (waiting.iter())
+            .map(|(bot, asks)| (bot.as_str(), asks.len()))
+            .collect();
+        questions.sort();
+        assert_eq!(questions, [("calc.deploy", 0), ("calc.lead", 2)]);
+        // An agent of no project is no agent that follow has.
+        app.bot = "scratch".into();
+        assert!(app.followed_needs("scratch").is_none());
+    }
+
     /// Every open question counts, here and elsewhere, not each agent
     /// once: those this window lists, and as many as the store's one
     /// follow read of an agent's.
@@ -47378,8 +47714,13 @@ mod tests {
         app.status_bots = ["calc.lead", "calc.parser", "calc.web"]
             .map(str::to_owned)
             .into();
+        // The rows read the lead's three, the task's one, and the other
+        // task's first only.
+        app.status_open = [("calc.lead", 3), ("calc.parser", 1), ("calc.web", 1)]
+            .map(|(bot, n)| (bot.to_owned(), n))
+            .into();
         app.counts = Some(status::Counts {
-            needs_you: 3,
+            needs_you: 5,
             ..Default::default()
         });
         let (open, tell) = elsewhere::Elsewhere::told("calc");

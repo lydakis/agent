@@ -220,12 +220,12 @@ mod own {
         let (argv_p, envp_p) = (pointers(&argv), pointers(&envp));
         let null = c(b"/dev/null")?;
         let dir = c(dir.as_os_str().as_bytes())?;
-        let (out_r, out_w) = std::io::pipe()?;
+        let (out_r, out_w) = agent_client::process::pipe()?;
         // With input piped, errors go nowhere; else input is empty and
         // errors are kept.
         let (in_r, in_w) = match input {
             true => {
-                let (r, w) = std::io::pipe()?;
+                let (r, w) = agent_client::process::pipe()?;
                 (Some(r), Some(w))
             }
             false => (None, None),
@@ -233,7 +233,7 @@ mod own {
         let (err_r, err_w) = match input {
             true => (None, None),
             false => {
-                let (r, w) = std::io::pipe()?;
+                let (r, w) = agent_client::process::pipe()?;
                 (Some(r), Some(w))
             }
         };
@@ -299,6 +299,7 @@ mod own {
                 check(libc::posix_spawnattr_setflags(&mut attrs, flags as _))?;
                 check(responsibility_spawnattrs_setdisclaim(&mut attrs, 1))?;
                 let mut pid: libc::pid_t = 0;
+                let _held = agent_client::process::held();
                 check(libc::posix_spawn(
                     &mut pid,
                     path.as_ptr(),
@@ -463,12 +464,12 @@ mod own {
                 .unwrap();
             let pid: libc::pid_t = said.trim().parse().unwrap();
             let mut parent = None;
-            for line in std::process::Command::new("/bin/ps")
-                .args(["-axo", "pid=,ppid="])
-                .output()
-                .unwrap()
-                .stdout
-                .split(|b| *b == b'\n')
+            for line in agent_client::process::output(
+                std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid="]),
+            )
+            .unwrap()
+            .stdout
+            .split(|b| *b == b'\n')
             {
                 let line = String::from_utf8_lossy(line);
                 let words: Vec<&str> = line.split_whitespace().collect();
@@ -533,11 +534,11 @@ mod own {
             );
             // Its drop killed it: nothing under this process sleeps on.
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let listed = std::process::Command::new("/bin/ps")
-                .args(["-axo", "ppid=,command="])
-                .output()
-                .unwrap()
-                .stdout;
+            let listed = agent_client::process::output(
+                std::process::Command::new("/bin/ps").args(["-axo", "ppid=,command="]),
+            )
+            .unwrap()
+            .stdout;
             let me = std::process::id().to_string();
             assert!(
                 !String::from_utf8_lossy(&listed)

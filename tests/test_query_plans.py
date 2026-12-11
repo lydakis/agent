@@ -72,6 +72,22 @@ class QueryPlanTests(unittest.TestCase):
         self.assertEqual(steps, ['SEARCH m USING INDEX messages_persons (bot=? AND id<?)',
                                  'SEARCH o USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN'], steps)
 
+    def test_messages_in_line_by_pattern_are_read_by_their_own_indexes(self):
+        # A pattern's bots may hold millions of messages; those still in
+        # line come from the partial indexes of queued and ready ones.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        queries = [q for q in statements(source) if 'WHERE m.bot GLOB ?1 AND m.id>?2' in q and 'status=' in q]
+        self.assertEqual(len(queries), 6)
+        conn = connect(':memory:')
+        conn.executescript(ddl)
+        for query in queries:
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, ('shop.*', 0, 9, 8))]
+            self.assertIn('SEARCH m USING INTEGER PRIMARY KEY (rowid=?)', steps)
+            self.assertIn('SCAN messages USING COVERING INDEX messages_queued', steps)
+            self.assertIn('SCAN messages USING COVERING INDEX messages_ready_bot', steps)
+
     def test_current_schema_passes_and_missing_indexes_fail(self):
         root = Path(__file__).resolve().parent.parent
         source = (root / 'src/store/db.rs').read_text()

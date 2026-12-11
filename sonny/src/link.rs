@@ -2215,14 +2215,14 @@ fn own_name() -> String {
     // Asked once: `machine_of` asks as often as a link says how it stands.
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
-        std::process::Command::new("/usr/sbin/scutil")
-            .args(["--get", "LocalHostName"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(hostname)
+        agent_client::process::output(
+            std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]),
+        )
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(hostname)
     })
     .clone()
 }

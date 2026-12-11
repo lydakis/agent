@@ -4597,7 +4597,15 @@ impl View {
             false => &[State::NeedsYou, State::Working, State::Failed][..],
         };
         for &state in states {
-            let n = shown.iter().filter(|a| a.state() == Some(state)).count();
+            let agents = shown.iter().filter(|a| a.state() == Some(state));
+            // What needs the person counts every question open, as every
+            // surface counts it ([`crate::status::needing`]).
+            let n: usize = match state {
+                State::NeedsYou => agents
+                    .map(|a| crate::status::needing(a.waits.asks().count()))
+                    .sum(),
+                _ => agents.count(),
+            };
             // A state with none in it is not counted, as `/status` draws
             // no empty group.
             if n > 0 {
