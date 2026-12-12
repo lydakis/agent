@@ -362,15 +362,12 @@ mod tests {
         }
         let home = crate::test_home::made().unwrap();
         let first = take(1).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(CHILD, home)
-            .current_dir(home)
-            .args([
-                "--exact",
-                "disk::tests::different_limits_share_the_volume_and_process_exit_releases_its_slot",
-            ])
-            .status()
-            .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.env(CHILD, home).current_dir(home).args([
+            "--exact",
+            "disk::tests::different_limits_share_the_volume_and_process_exit_releases_its_slot",
+        ]);
+        let status = crate::process::status(&mut child).unwrap();
         assert!(status.success() && home.join("observed").is_file());
         assert!(take(1).is_none());
         assert!(take(2).is_some());
