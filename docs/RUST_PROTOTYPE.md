@@ -1313,7 +1313,9 @@ where it stops; ahead of each persistent turn's prompt, its budget and a
 deadline a day after the prompt was written; and after the window on each
 call of a persistent turn, the time (`<current_time_reminder>`), with a
 fresh deadline once twelve hours have passed. All but the time are
-written again the same on every call, so the cache holds. A model or
+written again the same on every call, so the cache holds. Since the time
+is never stored, a persistent turn's calls go whole rather than continued
+over a socket, which would keep each call's time on the server. A model or
 route that does not serve it, Bedrock's included, refuses it with
 `invalid_effort` at `create` or a change of model, and a turn that asks
 for it fails with that error before any call.

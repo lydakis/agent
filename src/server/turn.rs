@@ -5000,13 +5000,16 @@ impl Turn {
                     marking.persistent && provider.takes_persistent(model),
                 )
             });
+            // Each level as this call's model takes it, a fallback's
+            // included: one that does not take the bot's own effort runs
+            // the turn at the turn's, with no marks over it.
+            let levels = provider.efforts(model);
+            let marked =
+                marked && (record.own_effort.as_deref()).is_some_and(|own| levels.contains(&own));
             let own = (record.own_effort.as_deref()).filter(|_| marked && window.is_some());
             let mark = |level: &str| provider.effort_mark(level);
             let marks = match (window, marking) {
                 (Some(window), Some(marking)) => {
-                    // Each level as this call's model takes it, a
-                    // fallback's included.
-                    let levels = provider.efforts(model);
                     let own = marking.own.as_deref();
                     let mut marks: Vec<(i64, Bytes)> =
                         window_marks(window, own, levels, marked.then_some(&mark), persistent)?
@@ -5075,8 +5078,11 @@ impl Turn {
                         items,
                         // A summary beside the turn's call keeps off the
                         // bot's connection, which that call holds.
-                        chain: (!accounting.beside)
-                            .then(|| self.chain(body, strip, reasoning.as_deref(), &marks, &tail)),
+                        // A call with a tail (persistent mode's time) goes
+                        // whole: continued, the server would keep each
+                        // call's tail, which the window never holds.
+                        chain: (!accounting.beside && tail.is_empty())
+                            .then(|| self.chain(body, strip, reasoning.as_deref(), &marks)),
                         // A summary of its own goes off the turn's route; a
                         // copy follows it to the server that holds its cache.
                         route: (!matches!(body, Body::Span(..))).then_some(&accounting.route),
@@ -5473,7 +5479,6 @@ impl Turn {
         strip: Strip,
         reasoning: Option<&'a [u32]>,
         marks: &'a [(i64, Bytes)],
-        tail: &'a Bytes,
     ) -> Chain<'a> {
         match body {
             Body::Window(Context {
@@ -5499,7 +5504,7 @@ impl Turn {
                     } else {
                         *thinking
                     };
-                    self.window_items(Bytes::new(), span, strip, tail.clone())
+                    self.window_items(Bytes::new(), span, strip, Bytes::new())
                 }),
             },
             _ => Chain {

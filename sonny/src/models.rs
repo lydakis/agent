@@ -108,14 +108,27 @@ impl Picker {
             models.insert(0, current.to_owned());
         }
         let pick = models.iter().position(|m| m == current).unwrap_or(0);
-        // The lead's own effort, offered on its provider even unlisted.
-        let own = efforts
+        // The lead's own effort, offered on its model even unlisted, and on
+        // its provider's other models unless it is persistent, which only
+        // the models listed for it take.
+        let shared = efforts
             .entry(provider.to_owned())
-            .or_insert_with(|| vec![None]);
-        if let Some(effort) = effort
-            && !own.iter().any(|e| e.as_deref() == Some(effort))
-        {
-            own.push(Some(effort.to_owned()));
+            .or_insert_with(|| vec![None])
+            .clone();
+        let keys = match effort {
+            Some("persistent") => vec![current],
+            _ if efforts.contains_key(current) => vec![current, provider],
+            _ => vec![provider],
+        };
+        for key in keys {
+            let levels = efforts
+                .entry(key.to_owned())
+                .or_insert_with(|| shared.clone());
+            if let Some(effort) = effort
+                && !levels.iter().any(|e| e.as_deref() == Some(effort))
+            {
+                levels.push(Some(effort.to_owned()));
+            }
         }
         Picker {
             models,
@@ -494,6 +507,19 @@ mod tests {
             levels("bedrock-openai/openai.gpt-6.3-astra"),
             named(&["low", "max"])
         );
+        // Opened on a lead already in persistent mode, its other models
+        // still stop at max, so moving to one picks no persistent.
+        let mut open = Picker::new(
+            &listing,
+            &providers,
+            &Default::default(),
+            "openai/gpt-6.3-astra",
+            Some("persistent"),
+        );
+        assert_eq!(open.effort(), Some("persistent"));
+        open.down();
+        assert_eq!(open.levels(), named(&["low", "max"]));
+        assert_eq!(open.chosen(), Some(("openai/gpt-6.2-astra".into(), None)));
     }
 
     #[test]
