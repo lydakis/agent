@@ -2725,6 +2725,9 @@ fn planned_calls(item: &[u8]) -> Vec<Cow<'_, str>> {
         .filter_map(|block| block.id)
         .collect()
 }
+/// A turn's prompt in a [`Window`]: its index in `ids`, the effort its turn
+/// asked for, if one of its own, and when it was written, in Unix ms.
+pub type TurnStart = (usize, Option<Box<str>>, Option<i64>);
 /// The bounded request context: ordered node ids and exact item bytes.
 #[derive(Debug, Clone)]
 pub struct Window {
@@ -2740,8 +2743,9 @@ pub struct Window {
     /// sent with `sizes` plus these bytes.
     pub pictured: Vec<i32>,
     /// Where each turn's prompt sits in `ids`, in order, with the effort
-    /// its turn asked for when it asked for one of its own.
-    pub efforts: Vec<(usize, Option<Box<str>>)>,
+    /// its turn asked for when it asked for one of its own, and when its
+    /// prompt was written.
+    pub efforts: Vec<TurnStart>,
     /// Sum of item weights, without separators.
     pub item_bytes: i64,
     /// Full unsummarized span, even when the bounded window omits a backlog.
@@ -8417,6 +8421,8 @@ impl Database {
                 /// depth, whether the window still starts at the cut, its
                 /// pictures (unless it goes as its stub), and its turn effort.
                 pinned: Option<PinnedPrompt>,
+                /// The bot's own effort.
+                own: Option<String>,
             }
             // Under the bot's own floor (`e`), or an earlier one given by its
             // `through` node (`f`), whose cumulative savings are its own.
@@ -8432,7 +8438,7 @@ impl Database {
                         c.node,c.summary,c.prompts,c.covered_from,c.covered_to,
                         instr(','||b.tools||',',',history,')>0,COALESCE(e.through,f.id,0),COALESCE(e.saved,f.total_elided,0),
                         c.pinned,pn.total_bytes-COALESCE(pp.total_bytes,0),pn.turn_seq,pn.depth,
-                        c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided,pn.effort
+                        c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided,pn.effort,b.reasoning
                  FROM bots b LEFT JOIN nodes h ON h.id=b.head
                  LEFT JOIN nodes s ON s.id=b.context_start LEFT JOIN nodes p ON p.id=s.parent
                  LEFT JOIN compactions c ON c.node=b.compaction LEFT JOIN nodes cut ON cut.id=c.cut
@@ -8491,6 +8497,7 @@ impl Database {
                                 })
                             })
                             .transpose()?,
+                        own: r.get(26)?,
                     })
                 })
                 .optional()?
@@ -8723,8 +8730,8 @@ impl Database {
             // Each turn's prompt in the window, with the effort its turn asked
             // for: the pinned prompt first, then every turn start.
             let ahead = ids.len();
-            let mut efforts: Vec<(usize, Option<Box<str>>)> = pinned
-                .map(|p| (0, p.effort.as_deref().map(Box::from)))
+            let mut efforts: Vec<TurnStart> = pinned
+                .map(|p| (0, p.effort.as_deref().map(Box::from), None))
                 .into_iter()
                 .collect();
             efforts.extend(
@@ -8733,9 +8740,23 @@ impl Database {
                     .rev()
                     .enumerate()
                     .filter(|(_, r)| r.turn_seq.is_some())
-                    .map(|(index, r)| (ahead + index, r.effort.as_deref().map(Box::from))),
+                    .map(|(index, r)| (ahead + index, r.effort.as_deref().map(Box::from), None)),
             );
             ids.extend(window.iter().rev().map(|r| r.id));
+            // When each prompt was written, for persistent mode's deadlines:
+            // read only where a turn in the window may run in it, so no other
+            // window read pays for it.
+            let persistent = crate::provider::PERSISTENT;
+            if state.own.as_deref() == Some(persistent)
+                || (efforts.iter()).any(|(_, effort, _)| effort.as_deref() == Some(persistent))
+            {
+                let mut written = self
+                    .conn
+                    .prepare_cached("SELECT written_ms FROM nodes WHERE id=?")?;
+                for (index, _, at) in &mut efforts {
+                    *at = written.query_row([ids[*index]], |r| r.get(0))?;
+                }
+            }
             sizes.extend(sent[..=chosen].iter().rev().map(|&b| clamp(b)));
             thinking.extend(window.iter().rev().map(|r| clamp(r.thinking)));
             pictured.extend(window.iter().rev().map(|r| signed(r.pictured)));
