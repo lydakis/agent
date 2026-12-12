@@ -73,7 +73,8 @@ fn checkpoints(
             if was != Ok(0) {
                 return;
             }
-            let Ok(place) = pool.room.clone().try_acquire_owned() else {
+            let room = &pool.room[Priority::Bots as usize];
+            let Ok(place) = room.clone().try_acquire_owned() else {
                 state.store(0, SeqCst);
                 return;
             };
@@ -111,6 +112,7 @@ fn checkpoints(
                     }
                 }),
                 place,
+                Priority::Bots,
             );
         },
         move |started, failed| {
@@ -184,11 +186,16 @@ struct Pool {
     idle: std::time::Duration,
     state: std::sync::Mutex<Readers>,
     wake: std::sync::Condvar,
-    /// Room for queued reads; a read holds its place until a reader takes it.
-    room: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Room for each priority level's queued reads; a read holds its place
+    /// until a reader takes it, so bots' reads never crowd a person's out
+    /// of the queue.
+    room: [std::sync::Arc<tokio::sync::Semaphore>; 2],
 }
 struct Readers {
-    jobs: std::collections::VecDeque<(ReadJob, tokio::sync::OwnedSemaphorePermit)>,
+    jobs: std::collections::VecDeque<(ReadJob, tokio::sync::OwnedSemaphorePermit, Priority)>,
+    /// Bots' reads running: at most `most`, so a person's read always
+    /// finds a reader.
+    bots: usize,
     /// Readers open, and of them those free for a read: not running one,
     /// including any still opening, which comes to take the read that
     /// opened it.
@@ -205,11 +212,18 @@ impl Pool {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Queue a read; open a reader for it if none is free for it.
-    fn push(self: &std::sync::Arc<Self>, job: ReadJob, place: tokio::sync::OwnedSemaphorePermit) {
+    fn push(
+        self: &std::sync::Arc<Self>,
+        job: ReadJob,
+        place: tokio::sync::OwnedSemaphorePermit,
+        priority: Priority,
+    ) {
         let mut state = self.state();
-        state.jobs.push_back((job, place));
+        state.jobs.push_back((job, place, priority));
         let unclaimed = state.jobs.len() > state.free;
-        if unclaimed && state.open < self.most {
+        // A person's read may open one reader past bots' most.
+        let most = self.most + (priority == Priority::Person) as usize;
+        if unclaimed && state.open < most {
             state.open += 1;
             state.free += 1;
             state.generation += 1;
@@ -261,18 +275,34 @@ impl Pool {
         let mut sized = None;
         let mut mine = 0;
         let mut idle_until = None;
-        let mut ran = false;
+        let mut ran = None;
         loop {
             let (job, generation, kib) = {
                 let mut state = self.state();
-                if ran {
+                if let Some(priority) = ran {
                     state.free += 1;
+                    if priority == Priority::Bots {
+                        state.bots -= 1;
+                        // A bot's read held back may run now, on another
+                        // reader if this one takes a person's.
+                        if state.jobs.iter().any(|(_, _, queued)| *queued == priority) {
+                            self.wake.notify_one();
+                        }
+                    }
                 }
                 loop {
                     let kib = READER_CACHE_KIB / state.open.max(1);
-                    if let Some((job, place)) = state.jobs.pop_front() {
+                    // The first read with a reader to spare: a person's,
+                    // or a bot's while bots hold fewer than their most.
+                    let spare = state.bots < self.most;
+                    let next = (state.jobs.iter())
+                        .position(|(_, _, priority)| spare || *priority == Priority::Person)
+                        .and_then(|at| state.jobs.remove(at));
+                    if let Some((job, place, priority)) = next {
                         drop(place);
                         state.free -= 1;
+                        state.bots += (priority == Priority::Bots) as usize;
+                        ran = Some(priority);
                         idle_until = None;
                         break (job, state.generation, kib);
                     }
@@ -319,7 +349,6 @@ impl Pool {
                 sized = Some(generation);
             }
             job(&db);
-            ran = true;
         }
     }
     fn close(&self) {
@@ -341,6 +370,7 @@ impl ReadQueue {
             idle: READER_IDLE,
             state: std::sync::Mutex::new(Readers {
                 jobs: std::collections::VecDeque::new(),
+                bots: 0,
                 open: 1,
                 free: 0,
                 generation: 0,
@@ -348,7 +378,7 @@ impl ReadQueue {
                 closed: false,
             }),
             wake: std::sync::Condvar::new(),
-            room: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            room: [(); 2].map(|_| std::sync::Arc::new(tokio::sync::Semaphore::new(1))),
         }))
     }
 }
@@ -478,12 +508,34 @@ struct Slow {
     ns: u64,
 }
 /// Who asked for a store job: the bot its request names, when it names
-/// one, and the program of the session that sent it. It goes with the job
-/// and is read only when the job is slow, for its entry in `stats`.
+/// one, the program of the session that sent it, and whose reads that
+/// session's are. The bot and program are read only when the job is slow,
+/// for its entry in `stats`.
 #[derive(Debug, Default)]
 pub struct Who {
     pub bot: Option<Box<str>>,
     pub program: Option<std::sync::Arc<str>>,
+    pub priority: Priority,
+}
+/// Whose reads the reader pool runs, as Kubernetes' API Priority and
+/// Fairness keeps a priority level for each kind of work: a person's, such
+/// as a window's, or bots', which are every other read, a turn's own
+/// among them. Bots' reads hold at most the pool's readers, and a
+/// person's may open one more, so a person's read never waits for bots'
+/// reads to end, and bots keep every reader they had.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    #[default]
+    Person,
+    Bots,
+}
+impl Priority {
+    /// The level of the reads queued now: the session's that asked, or
+    /// bots' when no session did.
+    pub fn current() -> Self {
+        asking().map_or(Priority::Bots, |who| who.priority)
+    }
 }
 tokio::task_local! {
     /// Who asked for the jobs queued in this scope: a request, around its
@@ -1135,6 +1187,7 @@ impl Store {
             idle,
             state: std::sync::Mutex::new(Readers {
                 jobs: std::collections::VecDeque::new(),
+                bots: 0,
                 open: 1,
                 free: 1,
                 generation: 0,
@@ -1142,7 +1195,8 @@ impl Store {
                 closed: false,
             }),
             wake: std::sync::Condvar::new(),
-            room: std::sync::Arc::new(tokio::sync::Semaphore::new(READ_JOBS.max(2 * most))),
+            room: [(); 2]
+                .map(|_| std::sync::Arc::new(tokio::sync::Semaphore::new(READ_JOBS.max(2 * most)))),
         });
         let (ready, opened) = oneshot::channel();
         let serving = pool.clone();
@@ -1600,9 +1654,10 @@ impl Reader {
         let (sender, receiver) = oneshot::channel();
         let counters = self.counters.clone();
         let who = asking();
+        let priority = Priority::current();
         let queued = std::time::Instant::now();
         let pool = &self.reader.0;
-        let place = (pool.room.clone().acquire_owned().await)
+        let place = (pool.room[priority as usize].clone().acquire_owned().await)
             .map_err(|_| Error::new("storage_worker_failed"))?;
         pool.push(
             Box::new(move |db| {
@@ -1618,6 +1673,7 @@ impl Reader {
                 let _ = sender.send(outcome);
             }),
             place,
+            priority,
         );
         receiver
             .await
@@ -2528,6 +2584,51 @@ mod tests {
         tokio::time::sleep(idle * 3).await;
         assert_eq!(open(&store), 1);
         assert_eq!(share(&store).await, -(READER_CACHE_KIB as i64));
+    }
+
+    #[tokio::test]
+    async fn a_person_s_read_never_waits_for_bots_reads() {
+        let path = scratch_path("levels");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let (store, _publications) = Store::open_with(&path, 2).await.unwrap();
+        // Three bots' reads, each held until let go: two take both
+        // readers, the third waits for one.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let held: Vec<_> = (0..3)
+            .map(|_| {
+                let (store, gate) = (store.clone(), gate.clone());
+                tokio::spawn(async move {
+                    store
+                        .read("held", move |_| {
+                            let _ = gate.lock().unwrap().recv();
+                            Ok(())
+                        })
+                        .await
+                })
+            })
+            .collect();
+        let bots = || store.reader.0.state().bots;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while bots() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("bots' reads run");
+        // A window's read, queued behind them, opens a reader of its own.
+        let window = asked_by(Who::default(), store.read("window", |_| Ok(())));
+        tokio::time::timeout(std::time::Duration::from_secs(10), window)
+            .await
+            .expect("a person's read waited for bots' reads")
+            .unwrap();
+        assert_eq!(bots(), 2, "the third bot's read took the person's reader");
+        for _ in 0..3 {
+            release.send(()).unwrap();
+        }
+        for read in held {
+            read.await.unwrap().unwrap();
+        }
     }
 
     /// Until every open reader is back from its last read: a read is

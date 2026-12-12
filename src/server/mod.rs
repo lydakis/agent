@@ -1123,12 +1123,16 @@ enum Command {
     Stats,
     /// The program this session is, such as a client's window or its
     /// reviewer, so `stats` counts its requests under it, and, with
-    /// `label`, which one, such as the agent a window shows. A bot's own
-    /// socket is named `agent` by the daemon and keeps that name. Said
-    /// again, it names the session anew.
+    /// `label`, which one, such as the agent a window shows. With
+    /// `priority` `bots`, its reads are bots' and take their seats, not
+    /// a person's. A bot's own socket is named `agent` by the daemon, and
+    /// keeps that name and bots' seats. Said again, it names the session
+    /// anew.
     Hello {
         program: String,
         label: Option<String>,
+        #[serde(default)]
+        priority: agent_runtime::store::Priority,
     },
     /// Each provider's own model listing, for a client writing its model
     /// list. Asked when requested and kept five minutes; nothing runs on it.
@@ -3543,8 +3547,8 @@ pub async fn run(config: Configuration) -> Result<()> {
         .with_process_budget(limits.processes)
         .with_lasting_budget(limits.lasting)
         .with_load_gate(limits.load);
-    // Observation reads and replay pages share all but one reader, so turns'
-    // own reads always find one.
+    // Bots' observation reads and replay pages share all but one reader,
+    // so turns' own reads always find one; a person's take one seat more.
     let lane = lane::Lane::new(limits.readers.saturating_sub(1), deliver);
     let hub = Hub::default().with_page_seats(lane.seats());
     let lineage = store.op("store_identity", |db| db.store_identity()).await?;
@@ -4231,7 +4235,10 @@ pub async fn run(config: Configuration) -> Result<()> {
                             let mut ready = ready.clone();
                             ready["paused"] = json!(service.paused);
                             let _ = output.try_send(ready);
-                            if caller.is_some() { output.name_program(AGENT); }
+                            if caller.is_some() {
+                                output.name_program(AGENT);
+                                output.set_priority(agent_runtime::store::Priority::Bots);
+                            }
                             service.commands.open(id, &output);
                             sessions.insert(id, output);
                             if let Some(caller) = caller { callers.insert(id, caller); }
@@ -7131,7 +7138,7 @@ impl Service {
                 output,
                 id,
             },
-            carry(read),
+            read,
         );
         Err(Error::new("deferred"))
     }
@@ -7377,6 +7384,7 @@ impl Service {
         agent_runtime::store::Who {
             bot: command.bot().map(Into::into),
             program: Some(self.commands.shared_name(output.program())),
+            priority: output.priority(),
         }
     }
 
@@ -8226,7 +8234,11 @@ impl Service {
                 }
                 (None, None) => Ok(json!({"companions": self.companions.listed()})),
             },
-            Command::Hello { program, label } => {
+            Command::Hello {
+                program,
+                label,
+                priority,
+            } => {
                 // A short name of its own; the daemon's are its own.
                 let fits = (1..=32).contains(&program.len())
                     && (program.bytes())
@@ -8249,6 +8261,7 @@ impl Service {
                 // A bot's own socket keeps the daemon's name for it.
                 if output.program() != AGENT {
                     output.name_program(self.commands.place(&program));
+                    output.set_priority(priority);
                     self.commands.label(session, output, label);
                 }
                 Ok(json!({}))
@@ -13037,9 +13050,14 @@ mod tests {
                 .as_u64()
                 .unwrap_or(0)
         };
-        // Every reader seat the lane has, taken.
+        // Every reader seat the lane has, taken: bots' and the person's.
         let seats = service.lane.seats();
-        let taken = seats.clone().acquire_many_owned(2).await.unwrap();
+        let window = agent_runtime::store::Who::default();
+        let taken = (
+            seats.take().await,
+            seats.take().await,
+            agent_runtime::store::asked_by(window, seats.take()).await,
+        );
         let (daemon, client) = tokio::io::duplex(1 << 16);
         let asker = Output::writer(daemon);
         // More handles than one batch; any of them answers the wait.
@@ -13067,7 +13085,7 @@ mod tests {
         // the seat went back with the batch.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(lookups(), 1);
-        assert_eq!(seats.available_permits(), 2);
+        assert_eq!(seats.free(), 3);
         drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -13082,6 +13100,7 @@ mod tests {
         let hello = Command::Hello {
             program: "window".into(),
             label: None,
+            priority: Default::default(),
         };
         let named = service.dispatch(hello, 1, &output, json!(1), Bound::default());
         named.await.unwrap();
@@ -13145,6 +13164,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hello_says_whose_reads_its_session_s_are() {
+        use agent_runtime::store::Priority;
+        let dir = scratch("hello-priority");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        let hello = |request: Value| serde_json::from_value::<Command>(request).unwrap();
+        assert_eq!(output.priority(), Priority::Person);
+        let bots = hello(json!({"op": "hello", "program": "tool_host", "priority": "bots"}));
+        let said = service.dispatch(bots, 1, &output, json!(1), Bound::default());
+        said.await.unwrap();
+        assert_eq!(output.priority(), Priority::Bots);
+        // Said again, it names the session anew.
+        let again = hello(json!({"op": "hello", "program": "tool_host"}));
+        let said = service.dispatch(again, 1, &output, json!(2), Bound::default());
+        said.await.unwrap();
+        assert_eq!(output.priority(), Priority::Person);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stats_name_each_programs_requests_and_keep_slow_holds() {
         let dir = scratch("programs");
         let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
@@ -13153,6 +13193,7 @@ mod tests {
         let hello = |program: &str| Command::Hello {
             program: program.into(),
             label: None,
+            priority: Default::default(),
         };
         let named = service.dispatch(hello("window"), 1, &output, json!(1), Bound::default());
         named.await.unwrap();
@@ -13169,6 +13210,7 @@ mod tests {
         let labeled = |label: &str| Command::Hello {
             program: "window".into(),
             label: Some(label.into()),
+            priority: Default::default(),
         };
         let named = service.dispatch(labeled("shop.lead"), 1, &output, json!(5), Bound::default());
         named.await.unwrap();
@@ -13842,8 +13884,9 @@ mod tests {
         let (store, _publications) = Store::open_with(&dir.join("state.sqlite"), 1)
             .await
             .unwrap();
-        let seats = Arc::new(tokio::sync::Semaphore::new(1));
+        let seats = Arc::new(lane::Seats::new(1));
         let hub = Hub::default().with_page_seats(seats.clone());
+        let free = seats.free();
         // The one reader is busy, so the replay's page waits in its queue.
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let busy = tokio::spawn({
@@ -13859,17 +13902,17 @@ mod tests {
         });
         let sub = hub.subscribe(hub::ALL, 1, Output::writer(tokio::io::sink()), 0, None);
         let paging = tokio::spawn(replay(store.clone(), hub.clone(), hub::ALL.to_owned(), sub));
-        while seats.available_permits() > 0 {
+        while seats.free() == free {
             tokio::task::yield_now().await;
         }
         paging.abort();
         let _ = paging.await;
         // The read it queued still runs on the reader: its seat is still held.
-        assert_eq!(seats.available_permits(), 0);
+        assert_eq!(seats.free(), free - 1);
         release.send(()).unwrap();
         busy.await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while seats.available_permits() == 0 {
+            while seats.free() < free {
                 tokio::task::yield_now().await;
             }
         })

@@ -628,6 +628,43 @@ the Python interpreter's SQLite version, which can differ from the daemon's
 bundled SQLite. This is a plan check, not a runtime timing benchmark. Open a
 copy of a store once with the current binary to migrate it before auditing.
 
+## Store growth
+
+A plan check cannot see a read that is indexed and still walks more rows as
+the store grows. `bench.store_growth` counts instead: a real Sonny window
+on a store at N and at 4 times N takes the same steps (open a lead,
+Projects, switch lead, `/status`, scroll back, type, sit idle), and for each
+step it records the requests the window made by op, the bytes it was sent,
+and the SQLite virtual machine steps of every statement the daemon ran
+(`src/counted.rs`, a test in the daemon's binary that serves with each
+statement's steps counted). It fails when a measure grows from N to 4N that
+`KNOWN` does not name, when a known one grows past its recorded ratio by a
+quarter or stops growing (so the list stays true), and when the window asks
+for an op `DECLARED` does not hold. Counts do not move with the machine,
+so it has no millisecond threshold. The Perf workflow runs it on every
+pull request that touches `src/` or `sonny/`.
+
+The stores come from `bench.store_gen`: a seed grown by the daemon itself
+(projects with a lead and tasks, the synthetic model's replies, asks
+answered and closed), then copied in SQL with every id moved, along one
+axis at a time: each lead's history stacked onto its own end (depths,
+running totals and skip pointers carried on), each project's agents
+copied, or the whole store copied as more projects. The same check grows
+N with the daemon alone and fails where its counts differ from the
+generated N's, so the generator stays honest as the schema moves.
+`bench/load_profile.json` holds the shape of a heavy box (counts and
+distributions only).
+
+`bench.large_store` runs the same steps timed, on a store the profile's
+size and on one 3 times it (`--deep` makes each lead's history 3 times as
+long too; `--scale` shrinks everything to try it). It warns and never
+fails, and runs only by hand: the full size needs tens of gigabytes.
+
+The window's key-to-paint under the profile's busiest event rate is
+`cargo test --release -p sonny --bin sonny key_to_paint -- --ignored --nocapture`:
+per key, the milliseconds to its paint, the events told between, the
+frames drawn and the cells they changed.
+
 ## Long history probe
 
 `bench.long_history` seeds one bot with N stored items through a stdio daemon

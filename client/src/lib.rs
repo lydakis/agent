@@ -158,6 +158,14 @@ static PROGRAM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 pub fn name_program(program: &'static str) {
     let _ = PROGRAM.set(program);
 }
+static BOTS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+/// Say this process's reads are bots', as a tool host's are, not a
+/// person's: each later [`Client::connect`] says so in its first line, and
+/// the daemon gives them bots' reader seats, so a window's reads never
+/// wait for them, however long they run.
+pub fn serve_bots() {
+    let _ = BOTS.set(());
+}
 static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The id of a connection's `hello`, whose answer no one waits for.
 const HELLO: u64 = u64::MAX;
@@ -168,6 +176,9 @@ fn hello() -> Option<Vec<u8>> {
     let mut hello = json!({"id": HELLO, "op": "hello", "program": program});
     if let Some(label) = LABEL.get() {
         hello["label"] = json!(label);
+    }
+    if BOTS.get().is_some() {
+        hello["priority"] = json!("bots");
     }
     let mut line = hello.to_string().into_bytes();
     line.push(b'\n');
