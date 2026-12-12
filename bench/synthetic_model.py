@@ -24,6 +24,10 @@ import zlib
 
 class Model(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    # Headers and chunks go in separate writes; without TCP_NODELAY a
+    # second write on a keep-alive connection waits ~40 ms on Linux's
+    # delayed ACK, swamping the daemon latency local screens measure.
+    disable_nagle_algorithm = True
 
     def log_message(self, *_):
         pass

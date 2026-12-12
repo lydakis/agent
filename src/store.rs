@@ -22,17 +22,18 @@ pub use context::{
     ContextPrefix, ContextUsage, STOPPED, pinned_item, thinking_bytes, without_thinking,
 };
 pub use db::{
-    Absorbed, AfterTurn, Answered, ApprovalPolicy, ArtifactLines, Binding, Blocked, Bot, CacheTtl,
-    CallAnswer, Capture, CatchUp, Charge, Closing, CompactionPlan, CompactionView, CopiedCall,
-    Counts, DENIAL_WINDOW, Database, Decision, Delivery, DetachedRow, Durability, ENV_JSON,
-    EVENT_PAGE_KINDS, ElisionPlan, FOLDERS_JSON, Flag, Fork, Gate, Gated, HOLD_MAX_MS, Halt,
-    Halted, Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, LostRow, MAX_GATES, Messages,
-    NEVER_ASKS, NextReady, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Placed, Plan, Planning,
-    ProcessKind, ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim,
-    RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable,
-    Spend, Started, Step, StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER,
-    TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions, Unproven, UsageQuery,
-    Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, share, unserved,
+    Absorbed, AfterTurn, Answered, AppendedAndFinished, ApprovalPolicy, ArtifactLines, Binding,
+    Blocked, Bot, CacheTtl, CallAnswer, Capture, CatchUp, Charge, Closing, CompactionPlan,
+    CompactionView, CopiedCall, Counts, DENIAL_WINDOW, Database, Decision, Delivery, DetachedRow,
+    Durability, ENV_JSON, EVENT_PAGE_KINDS, ElisionPlan, FOLDERS_JSON, Flag, Fork, Gate, Gated,
+    HOLD_MAX_MS, Halt, Halted, Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, LostRow,
+    MAX_GATES, Messages, NEVER_ASKS, NextReady, PROCESSES_PAGE, Pack, Packing, ParkedFallback,
+    Placed, Plan, Planning, ProcessKind, ProcessesPage, Publication, QuoteRef, RESTART_LIMIT,
+    RULES_JSON, Reclaim, RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings,
+    Shared, Shrinkable, Spend, Started, Step, StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch,
+    TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions, Unproven,
+    UsageQuery, Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, share,
+    unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;
@@ -768,6 +769,15 @@ impl Slot<'_> {
         operation: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
         self.send(label, None, operation)
+    }
+    /// Queue a pruning job, counted under `label` as `Store::op_pruning` counts it.
+    pub fn op_pruning<T: Send + 'static>(
+        self,
+        label: &'static str,
+        bot: String,
+        operation: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
+    ) -> Answer<T> {
+        self.send(label, Some(bot), operation)
     }
     fn send<T: Send + 'static>(
         self,

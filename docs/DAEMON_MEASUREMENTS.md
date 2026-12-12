@@ -17700,3 +17700,70 @@ Counted store work was unchanged. The daemon screen reported no failures
 or warnings. Burst submission p99 rose 0.39 ms and RSS after one turn
 per bot rose 1.26 MiB. The lower peak under concurrent replay does not
 extend to every memory measurement.
+
+## Fused terminal commit, turn-start context+window read, and deferred context_start (2026-12-12)
+
+Observed 2026-12-12 on Linux x86_64 (two CPUs, Rust 1.100.0, Python 3.12.16,
+psutil 7.2.2, synthetic local provider, no credentials or paid calls). The
+change fuses terminal single-round `append` + `finish` into one pruning writer
+commit (`Database::append_and_finish`), fuses turn-start `running_context` +
+`window_read` into one reader snapshot (`Database::running_context_window`),
+defers `set_context_start` onto the round's append commit unless pre-call
+elision or compaction runs, and sets `disable_nagle_algorithm = True` on
+`bench/synthetic_model.py`.
+
+Compared release builds of baseline `e471695` (`23bde63e2215`) and the rebased
+branch `9ab1a74` on `8b9e194` (`a393d5717b11`). Both sides ran against the same
+updated `bench/synthetic_model.py` (`TCP_NODELAY` enabled) so the comparison
+isolates daemon changes.
+
+### Daemon performance screen
+
+Two alternating rounds reversing build order in round 2: ten 32-bot admission
+and completion bursts each, four 1,000-bot footprint runs, and two 32-bot
+socket echo lifecycle runs (`echo,shell,read,write,edit`), excluding warmups.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 72.54 | 75.721 | +4.4% |
+| admission | burst submit p99, ms | 22.899 | 21.933 | -4.2% |
+| completion | finish (count) | 32 | 0 | |
+| completion | release to terminal p99, ms | 41.719 | 33.541 | -19.6% |
+| footprint | finish (count) | 1000 | 0 | |
+| footprint | note_pacing (count) | 1 | 0 | |
+| footprint | window (count) | 1000 | 0 | |
+| footprint | idle RSS, MiB | 16.369 | 18.547 | +13.3% |
+| footprint | per idle bot, KiB | 2.514 | 2.048 | -18.5% |
+| footprint | RSS after a turn each, MiB | 28.211 | 29.656 | +5.1% |
+| footprint | CPU per turn, ms | 1.344 | 1.258 | -6.4% |
+| footprint | written to disk per turn, KiB | 30.446 | 24.964 | -18.0% |
+| lifecycle | CPU, s | 1.155 | 1.095 | -5.2% |
+| lifecycle | p95 turn, ms | 686.789 | 645.309 | -6.0% |
+| lifecycle | peak RSS, MiB | 26.887 | 28.127 | +4.6% |
+
+The gate reported 0 failures and 0 warnings. In `footprint`, counted store jobs
+per turn fell from 6.007 to 4.006 (-33.3%), commits per turn fell from 0.124
+to 0.090 (-27.4%), and WAL bytes written per turn fell 18.0%. In `completion`,
+32-bot burst commits fell from a median of 4 to 3 and release-to-terminal p99
+fell 19.6%. The +2.18 MiB idle RSS difference reflects intermediate commits
+between `e471695` and `8b9e194` (not per-bot state, which stayed flat at 2.05
+KiB/idle bot).
+
+### 5-agent local turn latency screen
+
+Three alternating rounds over 5 bots × 20 sequential turns each (100 measured
+turns per run after 1 warmup turn per bot) against the local synthetic model:
+
+| Condition | Commits/turn | p50, ms | p95, ms | p99, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Base (`synthetic_model` Nagle on) | 3.01 | 65.456 | 74.549 | 78.840 |
+| Base (`TCP_NODELAY`, median of 3) | 3.01 | 23.089 | 29.570 | 33.094 |
+| Head (`TCP_NODELAY`, median of 3) | 2.01 | 16.949 | 24.780 | 28.458 |
+
+Enabling `disable_nagle_algorithm = True` removed ~42 ms of Linux TCP delayed
+ACK from local loopback runs. With `TCP_NODELAY` matched on both sides, fusing
+terminal `append`+`finish` and turn-start `context`+`window` eliminated 1 full
+fsync commit per turn (301 -> 201 commits over 100 turns, -33.2%) and reduced
+median single-round turn latency from 23.09 ms to 16.95 ms (-26.6%), with p95
+down 16.2% and p99 down 14.0%.
+

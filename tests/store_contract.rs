@@ -10665,6 +10665,249 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
 }
 
 #[test]
+fn append_and_finish_commits_reply_and_completion_and_falls_back_on_steer() {
+    let (mut writer, path) = file_db("append-and-finish");
+    let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+    let mut binding = binding_for(Family::Responses);
+    binding.settings.keep_turns = Some(2);
+    writer.create("Bob", Some("/synthetic"), binding).unwrap();
+
+    let turn1 = writer
+        .begin(
+            "Bob",
+            "r1",
+            "first prompt",
+            true,
+            &TurnOptions::default(),
+            |_, _| Ok(()),
+        )
+        .unwrap()
+        .turn;
+    // Queue a follow-up message while turn 1 runs so completion promotes it.
+    let queue_opts = TurnOptions {
+        delivery: Delivery::Queue,
+        ..Default::default()
+    };
+    let turn2_msg = writer
+        .begin("Bob", "r2", "second prompt", true, &queue_opts, |_, _| {
+            Ok(())
+        })
+        .unwrap()
+        .turn;
+    assert_ne!(turn1, turn2_msg);
+
+    // Fused running_context_window matches separate running_context + window_read.
+    let (sep_bot, sep_ctx) = reader.running_context("Bob", turn1).unwrap();
+    let sep_win = reader
+        .window_read(
+            "Bob",
+            sep_bot.settings.context_bytes() as i64,
+            sep_bot.settings.context_items() as i64,
+            None,
+        )
+        .unwrap();
+    let (fused_bot, fused_ctx, fused_win) =
+        reader.running_context_window("Bob", turn1, true).unwrap();
+    assert_eq!(fused_bot.head, sep_bot.head);
+    assert_eq!(fused_bot.running_turn, sep_bot.running_turn);
+    assert_eq!(fused_ctx.model, sep_ctx.model);
+    assert_eq!(fused_ctx.model_rounds, sep_ctx.model_rounds);
+    let (fw, fnext) = fused_win.unwrap().unwrap().unwrap();
+    let (sw, snext) = sep_win.unwrap();
+    assert_eq!(fw.ids, sw.ids);
+    assert_eq!(fnext, snext);
+    let (_, _, skipped_win) = reader.running_context_window("Bob", turn1, false).unwrap();
+    assert!(skipped_win.is_none());
+
+    // Advance watermark past turn_accepted so publish_since shows only the fused commit.
+    let mut watermark = writer.last_event_id().unwrap();
+    let mut u = usage(120, 30, "gpt-5.4");
+    u.context_window = 200_000;
+    let rules = agent_runtime::rules::Rules::default();
+    writer.begin_group().unwrap();
+    let res = writer
+        .append_and_finish(
+            "Bob",
+            turn1,
+            vec![assistant("first reply")],
+            Some(&u),
+            &rules,
+            None,
+            120,
+            Some((480, 120)),
+            None,
+            (0, 0, 0),
+            true,
+        )
+        .unwrap();
+    writer.commit_group().unwrap();
+    assert_eq!(res.finished, Some(true), "queued turn 2 became ready");
+    assert!(!res.steered);
+    assert_eq!(writer.turn_status("Bob", turn1).unwrap(), "completed");
+    let bot = writer.inspect("Bob").unwrap();
+    assert_eq!(bot.running_turn, None);
+    assert_eq!(bot.sent, Some((480, 120)));
+
+    // Verify exact event ordering and Publication::Finished from the single commit.
+    let mut kinds = Vec::new();
+    let mut usage_ev = None;
+    let mut finished_outcomes = Vec::new();
+    writer
+        .publish_since(&mut watermark, |p| {
+            match p {
+                agent_runtime::store::Publication::Event(ev) => {
+                    let kind = ev["event"].as_str().unwrap().to_owned();
+                    if kind == "usage" {
+                        usage_ev = Some(ev);
+                    }
+                    kinds.push(kind);
+                }
+                agent_runtime::store::Publication::Finished { turn, outcome, .. } => {
+                    finished_outcomes.push((turn, outcome));
+                }
+                _ => {}
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(kinds, vec!["message", "usage", "turn_finished"]);
+    let usage_ev = usage_ev.expect("usage event published");
+    assert_eq!(usage_ev["data"]["input_tokens"], 120);
+    assert_eq!(usage_ev["data"]["output_tokens"], 30);
+    assert_eq!(usage_ev["data"]["context_window"], 200_000);
+    assert_eq!(finished_outcomes.len(), 1);
+    assert_eq!(finished_outcomes[0].0, turn1);
+    assert_eq!(finished_outcomes[0].1["status"], "completed");
+    assert_eq!(finished_outcomes[0].1["input_tokens"], 120);
+    assert_eq!(finished_outcomes[0].1["output_tokens"], 30);
+
+    // Start turn 2, slide window to plan a deferred WindowStart, and enqueue a
+    // concurrent steer before append_and_finish runs.
+    let started = writer.start_next_ready(|_, _| Ok(())).unwrap();
+    assert!(matches!(
+        started,
+        agent_runtime::store::NextReady::Started { turn, .. } if turn == turn2_msg
+    ));
+    let (_, planned_start) = reader
+        .window_read("Bob", 64 << 10, 2, None)
+        .unwrap()
+        .unwrap();
+    let planned_start = planned_start.expect("shrinking item limit plans a slide");
+    let steer_opts = TurnOptions {
+        delivery: Delivery::Steer,
+        ..Default::default()
+    };
+    writer
+        .begin(
+            "Bob",
+            "r-steer",
+            "hold on",
+            true,
+            &steer_opts,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+    writer.begin_group().unwrap();
+    let steered_res = writer
+        .append_and_finish(
+            "Bob",
+            turn2_msg,
+            vec![assistant("draft reply")],
+            Some(&u),
+            &rules,
+            None,
+            80,
+            Some((600, 120)),
+            Some(planned_start),
+            (0, 0, 0),
+            true,
+        )
+        .unwrap();
+    writer.commit_group().unwrap();
+    assert_eq!(
+        steered_res.finished, None,
+        "concurrent steer prevents finish"
+    );
+    assert!(steered_res.steered);
+    assert_eq!(writer.turn_status("Bob", turn2_msg).unwrap(), "running");
+    assert_eq!(
+        reader.context_start("Bob").unwrap(),
+        Some(planned_start.start),
+        "deferred context_start committed before append_under moved head"
+    );
+
+    // Absorb the steer and complete turn 2 in a fused commit.
+    let absorbed = writer
+        .absorb(
+            turn2_msg,
+            None,
+            64 << 10,
+            256,
+            agent_runtime::store::ContextUsage::default(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(absorbed.outcomes.len(), 1);
+    writer.begin_group().unwrap();
+    let final_res = writer
+        .append_and_finish(
+            "Bob",
+            turn2_msg,
+            vec![assistant("final reply")],
+            Some(&u),
+            &rules,
+            None,
+            40,
+            Some((700, 120)),
+            None,
+            (1, 15, 5),
+            true,
+        )
+        .unwrap();
+    writer.commit_group().unwrap();
+    assert_eq!(final_res.finished, Some(false));
+    assert!(!final_res.steered);
+    assert_eq!(writer.turn_status("Bob", turn2_msg).unwrap(), "completed");
+    let view = writer.turn_view("Bob", turn2_msg).unwrap();
+    assert_eq!(view["retries"], 1);
+    assert_eq!(view["paced_ms"], 15);
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn running_context_window_preserves_context_limit_error() {
+    let (mut writer, path) = file_db("context-window-limit");
+    let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+    let mut binding = binding_for(Family::Responses);
+    binding.settings.context_bytes = Some(1024);
+    writer.create("Bob", Some("/synthetic"), binding).unwrap();
+
+    let huge = "x".repeat(2048);
+    let turn = writer
+        .begin("Bob", "r1", &huge, true, &TurnOptions::default(), |_, _| {
+            Ok(())
+        })
+        .unwrap()
+        .turn;
+    let (bot, ctx, window) = reader.running_context_window("Bob", turn, true).unwrap();
+    assert_eq!(bot.running_turn, Some(turn));
+    assert_eq!(ctx.model_rounds, 0);
+    let err = window
+        .expect("window requested")
+        .expect_err("oversized prompt surfaces context_limit inside window slot");
+    assert_eq!(err.code, "context_limit");
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn context_windows_start_at_turn_boundaries_and_move_with_hysteresis() {
     let mut db = db();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();

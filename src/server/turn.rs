@@ -19,10 +19,10 @@ use agent_runtime::{
     rules::Ruling,
     sandbox::Policy,
     store::{
-        AfterTurn, Answer, ArtifactLines, Bot, CallAnswer, Charge, ContextPrefix, ContextUsage,
-        Database, DetachedRow, ElisionPlan, Gated, Halt, Halted, Joined, Lifted, LiftedRun, Limit,
-        LostRow, ProcessKind, Retained, Settings, Slot, Spend, Store, Strip, TURN_VIEW_ACCOUNTING,
-        Waiting, Window, listed_command, unserved,
+        AfterTurn, Answer, AppendedAndFinished, ArtifactLines, Bot, CallAnswer, Charge,
+        ContextPrefix, ContextUsage, Database, DetachedRow, ElisionPlan, Gated, Halt, Halted,
+        Joined, Lifted, LiftedRun, Limit, LostRow, ProcessKind, Retained, Settings, Slot, Spend,
+        Store, Strip, TURN_VIEW_ACCOUNTING, Waiting, Window, WindowStart, listed_command, unserved,
     },
     tools::{
         Agents, Cord, Files, HISTORY_PAGE_BYTES, Outcome, POLL_YIELD_MS, Place, Prepared,
@@ -661,6 +661,11 @@ enum RoundEnd {
 
 enum Round {
     Finished,
+    /// The terminal reply and turn completion already committed together in one
+    /// storage job; `next_ready` says whether a successor message is ready.
+    AlreadyFinished {
+        next_ready: bool,
+    },
     /// The turn is parked or was ended elsewhere; nothing to finish here.
     Parked,
     /// Parked on a closed pool until the given time.
@@ -705,6 +710,10 @@ enum Approval {
 
 pub enum Exit {
     Finished(Option<Error>),
+    /// Completion already committed alongside the terminal reply.
+    AlreadyFinished {
+        next_ready: bool,
+    },
     Parked,
     /// Parked on a rate-limited pool, or on a verdict whose gate lapses;
     /// the service resumes it at this time unless something resumes it first.
@@ -804,6 +813,10 @@ impl Turn {
         };
         let mut accounting = Accounting::default();
         let mut landed = None;
+        // A fused terminal append+finish job already queued on the writer; if
+        // cancellation races with it, await the worker's answer before deciding
+        // whether the turn still needs to be suspended or finished.
+        let mut pending_finish: Option<(String, Answer<AppendedAndFinished>)> = None;
         // Cancelling mid-job loses nothing: a job the worker has taken runs
         // to its commit, and the worker publishes whatever committed.
         // The pull cord parks the turn rather than ending it, and so does
@@ -819,8 +832,28 @@ impl Turn {
                 };
                 fail(code)
             }
-            result = self.rounds(&mut accounting, &mut landed) => result,
+            result = self.rounds(&mut accounting, &mut landed, &mut pending_finish) => result,
         };
+        if let Some((provider_name, answer)) = pending_finish.take()
+            && let Ok(AppendedAndFinished {
+                entries,
+                finished: Some(next_ready),
+                ..
+            }) = answer.await
+        {
+            let nodes: Vec<i64> = entries
+                .iter()
+                .filter(|entry| entry["event"] == "message")
+                .filter_map(|entry| entry["data"]["node"].as_i64())
+                .collect();
+            if let Some(provider) = self.providers.get(&provider_name) {
+                provider.recorded(&self.bot, &nodes);
+            }
+            return Exit::AlreadyFinished { next_ready };
+        }
+        if let Ok(Round::AlreadyFinished { next_ready }) = result {
+            return Exit::AlreadyFinished { next_ready };
+        }
         // Drained at a boundary, or before a model call's retry: parked as
         // a stop parks it, with nothing left uncertain.
         if matches!(&result, Ok(Round::Drained))
@@ -950,6 +983,9 @@ impl Turn {
             Ok(Round::Paced(resume_at_ms)) => return Exit::Paced(resume_at_ms),
             // The park is committed; the service only keeps its wake-up.
             Ok(Round::Lapses(at)) => return Exit::Paced(at),
+            Ok(Round::AlreadyFinished { next_ready }) => {
+                return Exit::AlreadyFinished { next_ready };
+            }
             Ok(Round::Finished) => None,
             // Drained became a stop's park above; this is never reached.
             Ok(Round::Drained) => Some(Error::new(SHUTDOWN)),
@@ -1000,6 +1036,61 @@ impl Turn {
         self.context_under(bytes, count, prefix_budget, None).await
     }
 
+    /// Build a [`Context`] from an already-read window, returning any planned
+    /// `bots.context_start` update so the caller can fold it into the round's
+    /// append commit instead of taking a separate pre-call fsync.
+    async fn context_from(
+        &self,
+        read: Option<(Window, Option<WindowStart>)>,
+        prefix_budget: usize,
+    ) -> Result<(Context, Option<WindowStart>)> {
+        let Some((window, next_start)) = read else {
+            return Ok((Context::empty(), None));
+        };
+        let prefix = self.prefix(&window, prefix_budget).await?;
+        Ok((
+            Context {
+                marks: self.marks_room(&window),
+                window: Some(window),
+                prefix,
+                thinking: Strip::default(),
+            },
+            next_start,
+        ))
+    }
+
+    /// Persist a deferred `bots.context_start` update before a boundary step
+    /// (elision or compaction) that reads `bots.context_start` from SQLite.
+    async fn flush_context_start(&self, pending: &mut Option<WindowStart>) -> Result<()> {
+        if let Some(next_start) = pending.take() {
+            let bot = self.bot.clone();
+            self.store
+                .op("set_context_start", move |db| {
+                    db.set_context_start(&bot, next_start)
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Read the context view, returning any deferred `context_start` update
+    /// alongside it so the caller can fold it into the round's append commit.
+    async fn context_deferred(
+        &self,
+        bytes: usize,
+        count: usize,
+        prefix_budget: usize,
+    ) -> Result<(Context, Option<WindowStart>)> {
+        let bot = self.bot.clone();
+        let read = self
+            .store
+            .read("window", move |db| {
+                db.window_read(&bot, bytes as i64, count as i64, None)
+            })
+            .await?;
+        self.context_from(read, prefix_budget).await
+    }
+
     /// `context`, under an earlier elision floor when one is given.
     async fn context_under(
         &self,
@@ -1009,30 +1100,15 @@ impl Turn {
         floor: Option<i64>,
     ) -> Result<Context> {
         let bot = self.bot.clone();
-        let Some((window, next_start)) = self
+        let read = self
             .store
             .read("window", move |db| {
                 db.window_read(&bot, bytes as i64, count as i64, floor)
             })
-            .await?
-        else {
-            return Ok(Context::empty());
-        };
-        if let Some(next_start) = next_start {
-            let bot = self.bot.clone();
-            self.store
-                .op("set_context_start", move |db| {
-                    db.set_context_start(&bot, next_start)
-                })
-                .await?;
-        }
-        let prefix = self.prefix(&window, prefix_budget).await?;
-        Ok(Context {
-            marks: self.marks_room(&window),
-            window: Some(window),
-            prefix,
-            thinking: Strip::default(),
-        })
+            .await?;
+        let (context, mut next_start) = self.context_from(read, prefix_budget).await?;
+        self.flush_context_start(&mut next_start).await?;
+        Ok(context)
     }
 
     /// Where the window's effort marks go, by index, on the turn's model.
@@ -1703,6 +1779,7 @@ impl Turn {
         output_bytes: Option<usize>,
         beside: Option<&mut Option<Beside<'a>>>,
         (requested, full): (bool, bool),
+        pending_start: &mut Option<WindowStart>,
     ) -> Result<Compaction> {
         let Some(Due {
             keeps: (keep, keep_items),
@@ -1748,6 +1825,7 @@ impl Turn {
         if fits && !requested && self.refused_before(record).await? {
             return Ok(Compaction::Skipped);
         }
+        self.flush_context_start(pending_start).await?;
         let _held = Held::from_now(&self.side.summary_ms);
         // Beside the call, a summary holds a copy's call and a request of
         // its own against the round limit. One a client asked for goes
@@ -1952,6 +2030,44 @@ impl Turn {
         })
     }
 
+    /// Whether [`Turn::plan_after`] might plan a post-turn summary given the
+    /// reply's size. Pure in-memory check used both as `plan_after`'s fast exit
+    /// and to decide whether a terminal round can fuse `append` + `finish`.
+    fn after_may_plan(
+        &self,
+        record: &agent_runtime::store::Bot,
+        tools: &Arc<serde_json::value::RawValue>,
+        sent: &Context,
+        output_bytes: Option<usize>,
+        reply: ContextUsage,
+        retry_at: u64,
+    ) -> bool {
+        // Its copy's call and its summary's call take two rounds of their
+        // own; a bot allowed fewer summarizes at its next boundary.
+        if record.compaction_instructions.is_none()
+            || self.stopping.load(Relaxed)
+            || now_ms() < retry_at
+            || self.settings().max_rounds() <= 2
+        {
+            return false;
+        }
+        // Below the threshold with the reply added, the view is not read
+        // again: the turn ends on one comparison.
+        let grown = ContextUsage {
+            bytes: sent.pressure().bytes + reply.bytes,
+            items: sent.pressure().items + reply.items,
+        };
+        let ahead = sent.prefix_usage();
+        self.due(
+            record,
+            tools,
+            (grown, ahead),
+            output_bytes,
+            (false, true, false),
+        )
+        .is_some()
+    }
+
     /// As the turn ends on its reply: when the view, with that reply, is
     /// past the compaction threshold, plan to summarize it now, while the
     /// last call's cache is warm, rather than before the bot's next call.
@@ -1972,32 +2088,7 @@ impl Turn {
         reply: ContextUsage,
         (retry_at, route): (u64, &std::sync::OnceLock<String>),
     ) -> Result<()> {
-        // Its copy's call and its summary's call take two rounds of their
-        // own; a bot allowed fewer summarizes at its next boundary.
-        if record.compaction_instructions.is_none()
-            || self.stopping.load(Relaxed)
-            || now_ms() < retry_at
-            || self.settings().max_rounds() <= 2
-        {
-            return Ok(());
-        }
-        // Below the threshold with the reply added, the view is not read
-        // again: the turn ends on one comparison.
-        let grown = ContextUsage {
-            bytes: sent.pressure().bytes + reply.bytes,
-            items: sent.pressure().items + reply.items,
-        };
-        let ahead = sent.prefix_usage();
-        if self
-            .due(
-                record,
-                tools,
-                (grown, ahead),
-                output_bytes,
-                (false, true, false),
-            )
-            .is_none()
-        {
+        if !self.after_may_plan(record, tools, sent, output_bytes, reply, retry_at) {
             return Ok(());
         }
         let now = match self
@@ -3416,12 +3507,15 @@ impl Turn {
         &self,
         accounting: &mut Accounting,
         landed: &mut Option<Landed>,
+        pending_finish: &mut Option<(String, Answer<AppendedAndFinished>)>,
     ) -> Result<Round> {
         accounting.restart(self.side.summary_ms.load(Relaxed));
-        let (bot, turn) = (self.bot.clone(), self.turn);
-        let (mut record, context) = self
+        let (bot, turn, with_window) = (self.bot.clone(), self.turn, self.resumed.is_none());
+        let (mut record, context, mut initial_window) = self
             .store
-            .read("context", move |db| db.running_context(&bot, turn))
+            .read("context", move |db| {
+                db.running_context_window(&bot, turn, with_window)
+            })
             .await?;
         // A bot that names no fallback takes the person's for this turn's
         // model, as the daemon held them when the turn started.
@@ -3451,9 +3545,9 @@ impl Turn {
             .map(serde_json::value::RawValue::from_string)
             .transpose()
             .map_err(|_| Error::new("store_corrupt"))?;
-        let (provider, model) = split_model(&context.model)?;
-        let Some(provider) = self.providers.get(provider) else {
-            let error = Error::with("provider_unavailable", provider);
+        let (provider_name, model) = split_model(&context.model)?;
+        let Some(provider) = self.providers.get(provider_name) else {
+            let error = Error::with("provider_unavailable", provider_name);
             // A turn this daemon resumed at a model call without its
             // provider, set up again only by a restart, which tries it at
             // once: held there, keeping what its park kept. A park on a
@@ -3877,15 +3971,21 @@ impl Turn {
             let budget = self.soft_bytes(&record, record.instructions.len() + tools.get().len());
             self.estimate_from(&record, tools.get().len());
             let mut made_room = false;
-            let mut context = match self
-                .context(
-                    self.settings().context_bytes(),
-                    self.settings().context_items(),
-                    self.settings().context_bytes() * 2 / 3,
-                )
-                .await
-            {
-                Ok(context) => context,
+            let (context_bytes, context_items, prefix_budget) = (
+                self.settings().context_bytes(),
+                self.settings().context_items(),
+                self.settings().context_bytes() * 2 / 3,
+            );
+            let loaded = match initial_window.take() {
+                Some(Ok(read)) => self.context_from(read, prefix_budget).await,
+                Some(Err(error)) => Err(error),
+                None => {
+                    self.context_deferred(context_bytes, context_items, prefix_budget)
+                        .await
+                }
+            };
+            let (mut context, mut pending_start) = match loaded {
+                Ok(pair) => pair,
                 // A summary on its way is what makes room.
                 Err(error)
                     if error.code == "context_limit"
@@ -3908,7 +4008,7 @@ impl Turn {
                 {
                     Overflow::Fits(context) => {
                         (made_room, inherited) = (true, false);
-                        *context
+                        (*context, None)
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
                     Overflow::Stuck => return Err(self.unsent(error).await?),
@@ -3970,40 +4070,43 @@ impl Turn {
             }
             // A summary copies the view a call sent, from before this
             // boundary's stubs.
-            if elides
-                && !resuming
-                && self.elision_due(&context, output_bytes, budget)
-                && self
+            if elides && !resuming && self.elision_due(&context, output_bytes, budget) {
+                self.flush_context_start(&mut pending_start).await?;
+                if self
                     .elide(context.prefix.bytes.len(), false, budget)
                     .await?
-            {
-                made_room = true;
-                let elided = self
-                    .context(
-                        self.settings().context_bytes(),
-                        self.settings().context_items(),
-                        self.settings().context_bytes() * 2 / 3,
-                    )
-                    .await?;
-                let sent = std::mem::replace(&mut context, elided);
-                if std::mem::take(&mut inherited) && last.is_none() {
-                    last = LastCall::of(&sent, false);
+                {
+                    made_room = true;
+                    let elided = self
+                        .context(
+                            self.settings().context_bytes(),
+                            self.settings().context_items(),
+                            self.settings().context_bytes() * 2 / 3,
+                        )
+                        .await?;
+                    let sent = std::mem::replace(&mut context, elided);
+                    if std::mem::take(&mut inherited) && last.is_none() {
+                        last = LastCall::of(&sent, false);
+                    }
                 }
             }
             // So do pictures past what a request takes, for any bot: their
             // stubs name no tool.
-            if !resuming && context.overpictured() && self.elide_pictures().await? {
-                made_room = true;
-                let elided = self
-                    .context(
-                        self.settings().context_bytes(),
-                        self.settings().context_items(),
-                        self.settings().context_bytes() * 2 / 3,
-                    )
-                    .await?;
-                let sent = std::mem::replace(&mut context, elided);
-                if std::mem::take(&mut inherited) && last.is_none() {
-                    last = LastCall::of(&sent, false);
+            if !resuming && context.overpictured() {
+                self.flush_context_start(&mut pending_start).await?;
+                if self.elide_pictures().await? {
+                    made_room = true;
+                    let elided = self
+                        .context(
+                            self.settings().context_bytes(),
+                            self.settings().context_items(),
+                            self.settings().context_bytes() * 2 / 3,
+                        )
+                        .await?;
+                    let sent = std::mem::replace(&mut context, elided);
+                    if std::mem::take(&mut inherited) && last.is_none() {
+                        last = LastCall::of(&sent, false);
+                    }
                 }
             }
             if !resuming && !std::mem::take(&mut steer_first) && !self.ahead_pending() {
@@ -4028,6 +4131,7 @@ impl Turn {
                         output_bytes,
                         sent_here.then_some(&mut beside),
                         (requested, pending),
+                        &mut pending_start,
                     )
                     .await?
                 {
@@ -4249,8 +4353,12 @@ impl Turn {
                         "delay_ms":0,"parked":false,"compact":true})
                 });
                 let name = self.bot.clone();
+                let start = pending_start.take();
                 self.store
                     .op("context_full", move |db| {
+                        if let Some(next_start) = start {
+                            db.set_context_start(&name, next_start)?;
+                        }
                         if !unaccepted {
                             db.record_sent(&name, bytes as u64, window)?;
                         }
@@ -4371,77 +4479,165 @@ impl Turn {
                     note
                 });
             let noted = note.is_some();
-            let append = self.store.op("append", move |db| {
-                let append = |db: &mut Database| {
-                    db.append_under(
+            let start = pending_start.take();
+            let can_finish = calls.is_empty()
+                && !response.paused
+                && cut.is_none()
+                && running.is_none()
+                && landed.is_none()
+                && !self.steers.load(Relaxed)
+                && capped.is_none()
+                && !self.after_may_plan(
+                    &record,
+                    &tools,
+                    &context,
+                    output_bytes,
+                    reply,
+                    accounting.summary_retry_at,
+                );
+            let (announced, running) = if can_finish {
+                let check_steers = calls_left(&record, model_rounds);
+                let (retries, paced_ms) = accounting.totals();
+                let pacing = (
+                    retries + self.side.retries.load(Relaxed),
+                    paced_ms + self.side.paced_ms.load(Relaxed),
+                    self.side.summary_ms.load(Relaxed),
+                );
+                let slot = self.store.slot().await?;
+                let answer = slot.op_pruning("append", name.clone(), move |db| {
+                    db.append_and_finish(
+                        &name,
                         turn,
                         items,
-                        &calls,
                         usage.as_ref(),
                         &rules,
                         limit,
                         added,
-                        appended_facts.as_ref(),
+                        sent,
+                        start,
+                        pacing,
+                        check_steers,
                     )
-                };
-                let entries = match &note {
-                    None => append(db)?,
-                    Some(note) => db.atomic(|db| {
-                        let entries = append(db)?;
-                        db.cut_note(turn, note)?;
-                        Ok(entries)
-                    })?,
-                };
-                if let Some((bytes, tokens)) = sent {
-                    db.record_sent(&name, bytes, tokens)?;
+                });
+                *pending_finish = Some((provider_name.to_owned(), answer));
+                let appended = (&mut pending_finish.as_mut().unwrap().1).await;
+                pending_finish.take();
+                match appended {
+                    Ok(AppendedAndFinished {
+                        entries,
+                        finished,
+                        steered,
+                    }) => {
+                        let nodes: Vec<i64> = entries
+                            .iter()
+                            .filter(|entry| entry["event"] == "message")
+                            .filter_map(|entry| entry["data"]["node"].as_i64())
+                            .collect();
+                        if response.usage.is_some() {
+                            record.work.read = nodes
+                                .iter()
+                                .copied()
+                                .max()
+                                .or(read_through)
+                                .or(record.work.read);
+                        }
+                        provider.recorded(&self.bot, &nodes);
+                        if let Some(next_ready) = finished {
+                            return Ok(Round::AlreadyFinished { next_ready });
+                        }
+                        if steered {
+                            self.steers.store(true, Relaxed);
+                        }
+                        (None, None)
+                    }
+                    Err(error) => {
+                        let charge = response.usage.as_ref().map_or(Charge::Aside, |usage| {
+                            let (added, read) = added_input(&record, &context, &tools, usage);
+                            Charge::Failed { added, read }
+                        });
+                        self.failed_usage(response.usage.clone(), charge).await?;
+                        return Err(error);
+                    }
                 }
-                Ok((entries, gated.then(|| (db.verdicts_for(turn), planned))))
-            });
-            // A summary still running keeps streaming while the call's
-            // items commit; one that lands waits outside the rounds.
-            let (appended, running) = match running {
-                None => (append.await, None),
-                Some(mut summary) => {
-                    tokio::pin!(append);
-                    tokio::select! {
-                        biased;
-                        appended = &mut append => (appended, Some(summary)),
-                        done = summary.as_mut() => {
-                            *landed = Some(done);
-                            (append.await, None)
+            } else {
+                let append = self.store.op("append", move |db| {
+                    let append = |db: &mut Database| {
+                        db.append_under(
+                            turn,
+                            items,
+                            &calls,
+                            usage.as_ref(),
+                            &rules,
+                            limit,
+                            added,
+                            appended_facts.as_ref(),
+                        )
+                    };
+                    let entries = match (start, &note) {
+                        (None, None) => append(db)?,
+                        (start, note) => db.atomic(|db| {
+                            if let Some(next_start) = start {
+                                db.set_context_start(&name, next_start)?;
+                            }
+                            let entries = append(db)?;
+                            if let Some(note) = note {
+                                db.cut_note(turn, note)?;
+                            }
+                            Ok(entries)
+                        })?,
+                    };
+                    if let Some((bytes, tokens)) = sent {
+                        db.record_sent(&name, bytes, tokens)?;
+                    }
+                    Ok((entries, gated.then(|| (db.verdicts_for(turn), planned))))
+                });
+                // A summary still running keeps streaming while the call's
+                // items commit; one that lands waits outside the rounds.
+                let (appended, running) = match running {
+                    None => (append.await, None),
+                    Some(mut summary) => {
+                        tokio::pin!(append);
+                        tokio::select! {
+                            biased;
+                            appended = &mut append => (appended, Some(summary)),
+                            done = summary.as_mut() => {
+                                *landed = Some(done);
+                                (append.await, None)
+                            }
                         }
                     }
-                }
-            };
-            let announced = match appended {
-                Ok((entries, verdicts)) => {
-                    let nodes: Vec<i64> = entries
-                        .iter()
-                        .filter(|entry| entry["event"] == "message")
-                        .filter_map(|entry| entry["data"]["node"].as_i64())
-                        .collect();
-                    // Its history is read through its own items, or with
-                    // none through what it sent, the head then: as the store
-                    // recorded with its usage.
-                    if response.usage.is_some() {
-                        record.work.read = nodes
+                };
+                let announced = match appended {
+                    Ok((entries, verdicts)) => {
+                        let nodes: Vec<i64> = entries
                             .iter()
-                            .copied()
-                            .max()
-                            .or(read_through)
-                            .or(record.work.read);
+                            .filter(|entry| entry["event"] == "message")
+                            .filter_map(|entry| entry["data"]["node"].as_i64())
+                            .collect();
+                        // Its history is read through its own items, or with
+                        // none through what it sent, the head then: as the store
+                        // recorded with its usage.
+                        if response.usage.is_some() {
+                            record.work.read = nodes
+                                .iter()
+                                .copied()
+                                .max()
+                                .or(read_through)
+                                .or(record.work.read);
+                        }
+                        provider.recorded(&self.bot, &nodes);
+                        verdicts
                     }
-                    provider.recorded(&self.bot, &nodes);
-                    verdicts
-                }
-                Err(error) => {
-                    let charge = response.usage.as_ref().map_or(Charge::Aside, |usage| {
-                        let (added, read) = added_input(&record, &context, &tools, usage);
-                        Charge::Failed { added, read }
-                    });
-                    self.failed_usage(response.usage.clone(), charge).await?;
-                    return Err(error);
-                }
+                    Err(error) => {
+                        let charge = response.usage.as_ref().map_or(Charge::Aside, |usage| {
+                            let (added, read) = added_input(&record, &context, &tools, usage);
+                            Charge::Failed { added, read }
+                        });
+                        self.failed_usage(response.usage.clone(), charge).await?;
+                        return Err(error);
+                    }
+                };
+                (announced, running)
             };
             // The summary beside the call is installed after the call's
             // items and before its tools run. Its view replaces the one the

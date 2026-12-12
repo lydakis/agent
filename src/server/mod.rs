@@ -6293,12 +6293,21 @@ impl Service {
             task.leave_ahead().await;
             // An interrupt that came as the turn parked, after it last
             // looked, still ends it: its requester was told it would.
-            if !matches!(exit, turn::Exit::Finished(_))
-                && *cancelled.borrow() == Some(turn::INTERRUPTED)
+            if !matches!(
+                exit,
+                turn::Exit::Finished(_) | turn::Exit::AlreadyFinished { .. }
+            ) && *cancelled.borrow() == Some(turn::INTERRUPTED)
             {
                 exit = turn::Exit::Finished(Some(Error::new(turn::INTERRUPTED)));
             }
             let result = match &exit {
+                turn::Exit::AlreadyFinished { next_ready } => {
+                    slot.release();
+                    task.drop_after();
+                    Ok(Reaped::Finished {
+                        next_ready: *next_ready,
+                    })
+                }
                 turn::Exit::Finished(error) => {
                     slot.release();
                     // Its end says whether the summary it planned follows.

@@ -187,12 +187,14 @@ class DaemonTests(ModelFixture):
         # latency histogram whose buckets sum to the count.
         operations = stats['store']['operations']
         self.assertEqual(len(stats['store']['buckets_us']), 13)
-        for label in ('create', 'begin', 'append', 'finish'):
+        for label in ('create', 'begin', 'context', 'append'):
             self.assertIn(label, operations, sorted(operations))
             self.assertEqual(sum(operations[label]['ran']), operations[label]['count'])
             self.assertEqual(sum(operations[label]['queued']), operations[label]['count'])
             self.assertEqual(sum(operations[label]['answered']), operations[label]['count'])
             self.assertGreaterEqual(operations[label]['slowest_answered_ms'], operations[label]['slowest_ms'])
+        self.assertNotIn('finish', operations)
+        self.assertNotIn('window', operations)
         self.assertEqual(sum(o['count'] for o in operations.values()), stats['store']['jobs'])
         self.assertEqual(stats['store']['storage_errors'], 0)
         # Every write group is counted once, by size and by its oldest job's

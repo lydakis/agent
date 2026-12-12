@@ -2772,6 +2772,17 @@ pub struct WindowStart {
     pub expected_head: i64,
     pub expected_start: Option<i64>,
 }
+/// Outcome of [`Database::append_and_finish`]: either the reply and turn
+/// completion committed together in one transaction, or only the reply
+/// committed because a steer arrived (or completion hit a recoverable
+/// storage error and was rolled back to its savepoint).
+pub struct AppendedAndFinished {
+    pub entries: Vec<Value>,
+    /// `Some(next_ready)` when the turn finished in the same transaction.
+    pub finished: Option<bool>,
+    /// `true` when completion was skipped because a steer is waiting.
+    pub steered: bool,
+}
 /// Result of claiming and starting the oldest due ready message in one
 /// storage job ([`Database::start_next_ready`]).
 pub enum NextReady {
@@ -12583,6 +12594,76 @@ impl Database {
             .execute(params![bytes as i64, tokens as i64, name])?;
         Ok(())
     }
+    /// Commit a terminal model reply (no tool calls, not paused, not cut) and,
+    /// when no steer is waiting, finish the turn in the same SQLite transaction
+    /// and fsync. Falls back cleanly to append-only when a steer arrived
+    /// concurrently before this job ran.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_and_finish(
+        &mut self,
+        name: &str,
+        turn: i64,
+        items: Vec<Bytes>,
+        usage: Option<&Usage>,
+        rules: &Rules,
+        limit: Option<Limit>,
+        added: u64,
+        sent: Option<(u64, u64)>,
+        context_start: Option<WindowStart>,
+        pacing: (u64, u64, u64),
+        check_steers: bool,
+    ) -> Result<AppendedAndFinished> {
+        let entries = self.atomic(|db| {
+            if let Some(next_start) = context_start {
+                db.set_context_start(name, next_start)?;
+            }
+            let entries = db.append_under(turn, items, &[], usage, rules, limit, added, None)?;
+            if let Some((bytes, tokens)) = sent {
+                db.record_sent(name, bytes, tokens)?;
+            }
+            Ok(entries)
+        })?;
+        if check_steers && self.steers_waiting(name)? {
+            return Ok(AppendedAndFinished {
+                entries,
+                finished: None,
+                steered: true,
+            });
+        }
+        let (retries, paced_ms, summary_ms) = pacing;
+        let finish = self.atomic(|db| {
+            if retries > 0 || paced_ms > 0 || summary_ms > 0 {
+                db.note_pacing(turn, retries, paced_ms, summary_ms)?;
+            }
+            db.finish_noting(turn, None, false)?;
+            let outcome = db
+                .turn_outcome(name, turn)?
+                .ok_or_else(|| Error::new("stale_turn"))?;
+            db.retain(name, Some(turn))?;
+            Ok((outcome, db.has_ready_turn(name)?))
+        });
+        match finish {
+            Ok((outcome, next_ready)) => {
+                self.announce(name, turn, outcome);
+                Ok(AppendedAndFinished {
+                    entries,
+                    finished: Some(next_ready),
+                    steered: false,
+                })
+            }
+            Err(error) if error.code == "storage_error" && self.in_group() => {
+                // Append already succeeded inside the group transaction; roll
+                // back only the finish savepoint so `commit_finish` can retry
+                // completion without losing the model's reply.
+                Ok(AppendedAndFinished {
+                    entries,
+                    finished: None,
+                    steered: false,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
     /// Ask for a summary before the bot's next model call, or clear the
     /// request once one ran; whether the bot's record changed.
     pub fn request_compaction(
@@ -16643,6 +16724,34 @@ impl Database {
             }
             let context = self.context_for(turn, &bot)?;
             Ok((self.pinned(turn, bot)?, context))
+        })
+    }
+    /// The running bot, its turn's overrides, and optionally its current
+    /// context window, all from one snapshot. Window read errors (such as
+    /// `context_limit`) are returned in the third element rather than failing
+    /// the context lookup, so the caller can run its normal overflow recovery.
+    #[allow(clippy::type_complexity)]
+    pub fn running_context_window(
+        &self,
+        name: &str,
+        turn: i64,
+        with_window: bool,
+    ) -> Result<(
+        Bot,
+        TurnContext,
+        Option<Result<Option<(Window, Option<WindowStart>)>>>,
+    )> {
+        self.snapshot(|| {
+            let (bot, context) = self.running_context(name, turn)?;
+            let window = with_window.then(|| {
+                self.window_read(
+                    name,
+                    bot.settings.context_bytes() as i64,
+                    bot.settings.context_items() as i64,
+                    None,
+                )
+            });
+            Ok((bot, context, window))
         })
     }
     fn context_for(&self, turn: i64, bot: &Bot) -> Result<TurnContext> {
