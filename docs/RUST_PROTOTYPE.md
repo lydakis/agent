@@ -394,7 +394,7 @@ any past those as `other`. A `hello` may add a `label` (1 to 128 bytes, no
 control characters) saying which one of its program the session is, as
 Sonny's window gives the agent it shows; a client library gives it on each
 connection once it has one, and a `hello` said again names the session
-anew. From protocol 127 a `hello` may say `"priority":"agents"`: the
+anew. From protocol 128 a `hello` may say `"priority":"agents"`: the
 session's reads are agents' and take agents' reader seats (see
 [observation reads](#observation-reads)), as Sonny's tool host says;
 without it they are a person's. A bot's own socket's are agents' however

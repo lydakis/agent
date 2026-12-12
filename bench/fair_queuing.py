@@ -147,7 +147,7 @@ def main():
     # The daemon binary; the repo's release build when left out.
     parser.add_argument('--agent')
     # The flooders say their reads are agents', as Sonny's tool host does.
-    # A daemon before protocol 127 refuses the hello, and their reads stay
+    # A daemon before protocol 128 refuses the hello, and their reads stay
     # a person's, as every session's were.
     parser.add_argument('--flooders-agents', action='store_true')
     # The daemon's store reader connections; its default when left out.
