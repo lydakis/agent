@@ -14,7 +14,7 @@ All named bots use the same flat verbs. There is no parent/child command hierarc
 | **Inspect & audit** | `ls`, `inspect`, `turns`, `messages`, `usage`, `audit`, `ps`, `stop`, `held`, `retry`, `models`, `stats` |
 | **Approvals** | `approvals`, `answer` |
 | **Bot lifecycle & storage** | `close`, `rm`, `compact`, `prune`, `store` |
-| **Daemon & tools** | `companion`, `start`, `shutdown`, `pause`, `resume`, `pauses`, `serve`, `sandbox`, `tool`, `login` |
+| **Daemon & tools** | `companion`, `start`, `shutdown`, `pause`, `resume`, `pauses`, `serve`, `sandbox`, `tool`, `login`, [`probe`](#check-chatgpt-effort-receipts) |
 
 Run `agent --help`, `agent COMMAND --help`, or `agent help COMMAND` (`-h` works too). `agent --help` gives each command in one line; a command's own help lists its flags, and `run --help` lists a new bot's settings apart, after the everyday flags. Help writes to stdout and exits `0` without opening a store or connecting to a daemon.
 
@@ -30,6 +30,39 @@ Run `agent --help`, `agent COMMAND --help`, or `agent help COMMAND` (`-h` works 
 - `--after` is an exclusive event cursor for `follow` and an exclusive turn ID for `turns`. `--checkpoint` is a history node ID.
 - Unknown flags, flags belonging to another command, unexpected operands, and repeated singleton flags are usage errors (exit `2`). `--provider`, `--image`, `--writable`, `--unix-socket`, `--domain`, `--quote`, `--env` and `--env-var` are repeatable. The daemon also accepts repeated `--shell-exclude`, `--protect`, `--protect-existing`, `--protect-path`, `--wall`, `--unreadable`, `--own-copy`, `--own-copy-file` and `--fallbacks` options.
 - Listings read only what they print: `--limit N` stops `ls`, `turns`, and `approvals` after N entries, and every filter runs in the daemon.
+
+## Check ChatGPT effort receipts
+
+With an installed Sonny release, run this **only when you want to spend up to
+three short requests on the default ChatGPT plan**:
+
+```sh
+sonny agent probe chatgpt/persistent
+```
+
+`sonny agent` runs Sonny's Agent, not an unrelated `agent` on your PATH.
+`sonny agent help probe` checks that the release has this command without
+sending anything. There are no options, prompts, tools, user files, bot,
+daemon or store involved. It reads the existing [ChatGPT plan login](RUST_PROTOTYPE.md#providers-and-models)
+only; it never signs in, refreshes it, changes settings, or uses API keys.
+A missing or nearly expired login stops the check before it sends a request.
+
+The check asks `gpt-6.3-astra` for one word over public Sign in with ChatGPT
+Responses (`stream: true`, `store: false`). It sends `high`, then `disabled`
+with a short local deadline reminder, then `high` without that reminder.
+It replays prior replies and opaque reasoning in order in memory, then
+discards them. The middle request uses [Codex's wire spelling](https://github.com/openai/codex/blob/2db65292e416822c5f97283139556e4fd69fd070/codex-rs/protocol/src/openai_models/reasoning_effort.rs)
+(checked 2026-12-12). It does not enable Persistent, run a clock tool or
+use the hosted Persistent beta.
+
+A successful step prints one JSON line, for example
+`{"received":"disabled","requested":"disabled","step":2}`. Exit 0 means
+the three completed responses reported the requested effort. **This does
+not prove long-running behavior.** A refusal, unexpected output, timeout
+(20 seconds per request), missing or different effort stops immediately
+(exit 1, JSON error on stderr). Unknown effort names appear as `other`.
+No redirects, retries or fallback. The check never prints sign-in details,
+response IDs, model text, reasoning or provider error messages.
 
 ## Output and status
 

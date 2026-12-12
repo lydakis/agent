@@ -3,6 +3,7 @@ mod client;
 mod client_path;
 #[cfg(test)]
 mod doubling;
+mod probe;
 mod server;
 mod sign_in;
 use agent_runtime::{Error, Result, fail_with};
@@ -144,6 +145,9 @@ fn run() -> Result<i32> {
         }
         Err(error) => return Err(error),
     };
+    if args[0] == "probe" {
+        return probe::main();
+    }
     if args[0] == "login" {
         return sign_in::main(&args[1..]);
     }

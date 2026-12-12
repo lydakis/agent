@@ -186,6 +186,14 @@ const COMMANDS: &[Command] = &[
         startup: true,
     },
     Command {
+        name: "probe",
+        about: "Check Astra effort receipts with up to three calls on your ChatGPT plan",
+        usage: "probe chatgpt/persistent",
+        flags: "",
+        settings: "",
+        startup: false,
+    },
+    Command {
         name: "login",
         about: "Sign in with ChatGPT so the chatgpt provider spends your plan",
         usage: "login chatgpt [--as ACCOUNT] [--port N]",
@@ -300,13 +308,24 @@ fn command(name: &str) -> Result<&'static Command> {
 
 impl Command {
     fn connection_flags(&self) -> &'static str {
-        if self.name == "tool" { "" } else { CONNECTION }
+        if matches!(self.name, "tool" | "probe") {
+            ""
+        } else {
+            CONNECTION
+        }
     }
 }
 
 pub fn help(name: Option<&str>) -> Result<()> {
     if let Some(name) = name {
         let c = command(name)?;
+        if c.name == "probe" {
+            println!(
+                "Usage: agent {}\n\n{}.\nReports the returned efforts only. Does not enable Persistent.",
+                c.usage, c.about
+            );
+            return Ok(());
+        }
         println!("Usage: agent {}\n\nOptions:", c.usage);
         print_flags(c.connection_flags());
         print_flags(c.flags);
@@ -1024,6 +1043,10 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
     if c.name == "answer" {
         if positional != 1 {
             return fail_with("usage", "answer needs one decision: allow or deny");
+        }
+    } else if c.name == "probe" {
+        if out != ["probe", "chatgpt/persistent"] {
+            return fail_with("usage", "expected probe chatgpt/persistent");
         }
     } else if c.name == "login" {
         if positional != 1 {
