@@ -333,7 +333,8 @@ pub struct Turn {
 /// or yields on its own time, as Codex's do, and the steer joins at the
 /// next model request. What waits on someone rather than on work goes at
 /// once: a `wait` ends with what resolved, and a call waiting on its
-/// verdict, or one whose step does, moves to the background.
+/// verdict, or one whose step does, moves to the background, or is
+/// yielded by its client when its tool yields.
 #[derive(Default)]
 pub struct Lift {
     armed: AtomicBool,
@@ -362,6 +363,17 @@ impl Lift {
             notified.await;
         }
     }
+}
+
+/// What a message that joins the turn did to a call waiting on someone.
+enum Lifting {
+    /// Moved to background command `proc:N`, with when its wait lapses.
+    Lifted(i64, Option<u64>),
+    /// Its client is asked to yield it ([`agent_runtime::store::Database::ask_yield`]).
+    YieldAsked,
+    /// Neither: it is decided or answered by now, and the next check takes
+    /// it.
+    Taken,
 }
 
 /// A running foreground command's time to yield, when its call names one:
@@ -3582,18 +3594,22 @@ impl Turn {
                         // Woken by a message for the turn while a step of
                         // the call waits on a gate: the call is lifted to
                         // the background, unless its answer came or its
-                        // time ran out meanwhile.
+                        // time ran out meanwhile, or its client is asked to
+                        // yield it, which the wait below takes.
                         CallAnswer::Pending { gated: true, .. }
                             if self.lift.is_armed()
-                                && self.lift_call(&waiting.call_id, None, Vec::new()).await? =>
+                                && matches!(
+                                    self.lift_call(&waiting.call_id, None, Vec::new()).await?,
+                                    Lifting::Lifted(..)
+                                ) =>
                         {
                             None
                         }
                         // A message for the turn with no later gated call
                         // lapsed: the call runs, its step past its gate by
-                        // now, so the turn waits on for its answer and
-                        // takes the message after, as a running call is
-                        // never moved.
+                        // now, so the turn waits on for its answer, or its
+                        // yield, and takes the message after, as a running
+                        // call is never moved.
                         CallAnswer::Pending { .. }
                             if self.lift.is_armed() && !self.lapsed().await? =>
                         {
@@ -6404,8 +6420,8 @@ impl Turn {
                         .map(|gate| gate.tag.as_str()),
                 );
                 match self.lift_call(&call.call_id, Some(call), served).await? {
-                    true => return Ok(Approval::Lifted),
-                    false => continue,
+                    Lifting::Lifted(..) => return Ok(Approval::Lifted),
+                    _ => continue,
                 }
             }
             let wake = lapse.map_or(hold, |lapse| lapse.min(hold));
@@ -6550,8 +6566,8 @@ impl Turn {
     }
 
     /// Lift `call_id`, waiting on its verdict or its client's answer, to
-    /// the background for a message that joins the turn. False when it is
-    /// decided or answered by now: the next check takes it.
+    /// the background for a message that joins the turn; a client's call
+    /// its client yields is asked to yield instead ([`agent_runtime::store::Database::ask_yield`]).
     /// `served`: the tags of its gates a reviewer serves, which say who
     /// holds a call waiting on its verdict.
     async fn lift_call(
@@ -6559,31 +6575,40 @@ impl Turn {
         call_id: &str,
         call: Option<&ToolCall>,
         served: Vec<String>,
-    ) -> Result<bool> {
+    ) -> Result<Lifting> {
         let (turn, id, call) = (self.turn, call_id.to_owned(), call.cloned());
-        let lifted = self
+        let lifting = self
             .store
             .op("lift", move |db| {
-                db.lift(turn, &id, call.as_ref(), None, &served, now_ms())
+                if call.is_none() && db.ask_yield(turn, &id)? {
+                    return Ok(Lifting::YieldAsked);
+                }
+                let lifted = db.lift(turn, &id, call.as_ref(), None, &served, now_ms())?;
+                Ok(lifted.map_or(Lifting::Taken, |(process, lapse)| {
+                    Lifting::Lifted(process, lapse)
+                }))
             })
             .await?;
         // Its time goes on the schedule now: the turn's own no longer
         // covers it.
-        if let Some((process, lapse)) = lifted {
+        if let Lifting::Lifted(process, lapse) = lifting {
             self.handles.lifted_lapses(process, lapse);
         }
-        Ok(lifted.is_some())
+        Ok(lifting)
     }
 
     /// Wait for an answered call's answer: live for the hold, then parked
     /// like `wait`, holding no task and no slot, until the answer comes,
     /// its client yields it, or the call's time runs out. Answers wake the
     /// task through the worker, so each check is one job and no commit. A
-    /// message for the turn lifts the call only while one of its steps
-    /// waits on a gate (at once, as a gated call is lifted), since it then
-    /// waits on someone, not on work; a running call is answered first,
-    /// and the turn takes the message at its next boundary, as Codex takes
-    /// one once the running tool returns.
+    /// message for the turn moves the call only while one of its steps
+    /// waits on a gate, since it then waits on someone, not on work: its
+    /// client is asked to yield it, as Codex's `exec` yields once a
+    /// message comes, and the turn waits for that as for its answer; a
+    /// call its client does not yield is lifted at once, as a gated call
+    /// is. A running call is answered first, and the turn takes the
+    /// message at its next boundary, as Codex takes one once the running
+    /// tool returns.
     async fn await_answer(
         &self,
         call_id: &str,
@@ -6597,6 +6622,7 @@ impl Turn {
         let started = tokio::time::Instant::now();
         let hold =
             started + Duration::from_millis(self.settings().approval_hold_ms().min(ANSWER_HOLD_MS));
+        let mut yield_asked = false;
         loop {
             let id = call_id.to_owned();
             let (notify, expires_ms, gated) = match self
@@ -6617,12 +6643,16 @@ impl Turn {
             };
             // A message for the turn lifts the call to the background: its
             // answer comes later, as the command's result.
-            if gated && self.lift.is_armed() {
+            if gated && !yield_asked && self.lift.is_armed() {
                 match self.lift_call(call_id, None, Vec::new()).await? {
-                    true => return Ok(ControlFlow::Continue(None)),
-                    false => continue,
+                    Lifting::Lifted(..) => return Ok(ControlFlow::Continue(None)),
+                    Lifting::YieldAsked => yield_asked = true,
+                    Lifting::Taken => continue,
                 }
             }
+            // Its client asked to yield it, the call is waited on as one
+            // that runs.
+            let gated = gated && !yield_asked;
             let lapse = expires_ms.map(|at| {
                 tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()))
             });

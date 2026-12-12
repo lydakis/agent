@@ -1712,6 +1712,9 @@ impl Server {
             {
                 self.serving.lock().unwrap().stop(&key());
             }
+            // A script one of whose steps waits on a gate yields for a
+            // message that joined its turn.
+            Some("yield_asked") => crate::exec::yield_now(&key()),
             // A call of Sonny's a message lifted waits on past its turn.
             Some("call_lifted") if event["data"]["waits_for"] == "answer" => {
                 self.serving.lock().unwrap().lifted.insert(key());
