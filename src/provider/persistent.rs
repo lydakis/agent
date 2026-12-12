@@ -33,6 +33,17 @@ pub enum Step {
     Stop,
 }
 
+impl Step {
+    /// How many developer messages [`items`] sends for it.
+    pub fn count(self) -> usize {
+        match self {
+            Step::Start(at) => 1 + usize::from(at.is_some()),
+            Step::Turn(at) => usize::from(at.is_some()),
+            Step::Stop => 2,
+        }
+    }
+}
+
 /// The developer messages `step` sends, comma-joined.
 pub fn items(step: Step) -> Vec<u8> {
     let budget = |at: Option<i64>| {
@@ -142,6 +153,15 @@ mod tests {
         ));
         assert_eq!(texts(&items(Step::Turn(Some(AT)))), [start[1].clone()]);
         assert_eq!(items(Step::Turn(None)), b"");
+        for step in [
+            Step::Start(Some(AT)),
+            Step::Start(None),
+            Step::Turn(Some(AT)),
+            Step::Turn(None),
+            Step::Stop,
+        ] {
+            assert_eq!(texts(&items(step)).len(), step.count(), "{step:?}");
+        }
         assert_eq!(
             texts(&items(Step::Stop)),
             [

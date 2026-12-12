@@ -196,40 +196,43 @@ fn persistent_steps(
 /// What says a change of effort as an item, on the turn's model.
 type MarkFn<'a> = dyn Fn(&str) -> agent_runtime::Result<Bytes> + 'a;
 
-/// The items that go ahead of a window's prompts, by index: each change of
-/// effort, where `mark` says them, then persistent mode's step, where
-/// `persistent`. Indexes ascend.
+/// The items that go ahead of a window's prompts, by index, with how many
+/// there are: each change of effort among `levels`, the model's, where
+/// `mark` says them, then persistent mode's step, where `persistent`.
+/// Indexes ascend.
 fn window_marks(
     window: &agent_runtime::store::Window,
-    marking: &Marking,
+    own: Option<&str>,
+    levels: &[&str],
     mark: Option<&MarkFn<'_>>,
     persistent: bool,
-) -> agent_runtime::Result<Vec<(usize, Bytes)>> {
-    let mut marks: Vec<(usize, Vec<u8>)> = match (mark, marking.own.as_deref()) {
-        (Some(mark), Some(own)) => mark_levels(window, own, marking.levels)
+) -> agent_runtime::Result<Vec<(usize, Bytes, usize)>> {
+    let mut marks: Vec<(usize, Vec<u8>, usize)> = match (mark, own) {
+        (Some(mark), Some(own)) => mark_levels(window, own, levels)
             .into_iter()
-            .map(|(index, level)| Ok((index, mark(level)?.to_vec())))
+            .map(|(index, level)| Ok((index, mark(level)?.to_vec(), 1)))
             .collect::<agent_runtime::Result<_>>()?,
         _ => Vec::new(),
     };
     if persistent {
-        for (index, step) in persistent_steps(window, marking.own.as_deref(), marking.levels) {
+        for (index, step) in persistent_steps(window, own, levels) {
             let items = persistent::items(step);
             if items.is_empty() {
                 continue;
             }
-            match marks.binary_search_by_key(&index, |(at, _)| *at) {
+            match marks.binary_search_by_key(&index, |(at, ..)| *at) {
                 Ok(at) => {
                     marks[at].1.push(b',');
                     marks[at].1.extend_from_slice(&items);
+                    marks[at].2 += step.count();
                 }
-                Err(at) => marks.insert(at, (index, items)),
+                Err(at) => marks.insert(at, (index, items, step.count())),
             }
         }
     }
     Ok(marks
         .into_iter()
-        .map(|(index, mark)| (index, mark.into()))
+        .map(|(index, mark, count)| (index, mark.into(), count))
         .collect())
 }
 
@@ -1105,23 +1108,24 @@ impl Turn {
         })
     }
 
-    /// The bytes of each of the window's marks on the turn's model, by
-    /// index, an effort mark at the longest one's size.
-    fn mark_sizes(&self, window: &agent_runtime::store::Window) -> Vec<(usize, usize)> {
+    /// The bytes and items of each of the window's marks on the turn's
+    /// model, by index, an effort mark at the longest one's size.
+    fn mark_sizes(&self, window: &agent_runtime::store::Window) -> Vec<(usize, usize, usize)> {
         let Some(Some(marking)) = self.marking.get() else {
             return Vec::new();
         };
         let most: &MarkFn<'_> = &|_| Ok(Bytes::from(vec![b' '; Provider::EFFORT_MARK_MOST]));
         (window_marks(
             window,
-            marking,
+            marking.own.as_deref(),
+            marking.levels,
             marking.efforts.then_some(most),
             marking.persistent,
         ))
         .map(|marks| {
             marks
                 .into_iter()
-                .map(|(at, mark)| (at, mark.len()))
+                .map(|(at, mark, count)| (at, mark.len(), count))
                 .collect()
         })
         .unwrap_or_default()
@@ -1133,8 +1137,8 @@ impl Turn {
     fn marks_room(&self, window: &agent_runtime::store::Window) -> ContextUsage {
         let sizes = self.mark_sizes(window);
         let mut room = ContextUsage {
-            bytes: sizes.iter().map(|(_, bytes)| bytes).sum(),
-            items: sizes.len(),
+            bytes: sizes.iter().map(|(_, bytes, _)| bytes).sum(),
+            items: sizes.iter().map(|(.., count)| count).sum(),
         };
         if let Some(Some(marking)) = self.marking.get()
             && marking.persistent
@@ -5000,10 +5004,14 @@ impl Turn {
             let mark = |level: &str| provider.effort_mark(level);
             let marks = match (window, marking) {
                 (Some(window), Some(marking)) => {
+                    // Each level as this call's model takes it, a
+                    // fallback's included.
+                    let levels = provider.efforts(model);
+                    let own = marking.own.as_deref();
                     let mut marks: Vec<(i64, Bytes)> =
-                        window_marks(window, marking, marked.then_some(&mark), persistent)?
+                        window_marks(window, own, levels, marked.then_some(&mark), persistent)?
                             .into_iter()
-                            .map(|(index, mark)| (window.ids[index], mark))
+                            .map(|(index, mark, _)| (window.ids[index], mark))
                             .collect();
                     marks.sort_unstable_by_key(|(id, _)| *id);
                     marks
@@ -9888,8 +9896,9 @@ impl Choice {
 /// goes ahead of the window and after it, and a request of its own.
 struct Shape<'a> {
     family: agent_runtime::codec::Family,
-    /// Where the window's marks go, by index, ascending, with their bytes.
-    marks: &'a [(usize, usize)],
+    /// Where the window's marks go, by index, ascending, with their bytes
+    /// and items.
+    marks: &'a [(usize, usize, usize)],
     ids: &'a [i64],
     sizes: &'a [u32],
     thinking: &'a [u32],
@@ -9931,7 +9940,7 @@ fn choose(shape: &Shape<'_>) -> Choice {
             .sum()
     };
     // Marks go with the items they go ahead of.
-    let marks = |len: usize| shape.marks.partition_point(|&(index, _)| index < len);
+    let marks = |len: usize| shape.marks.partition_point(|&(index, ..)| index < len);
     let items = |len: usize| -> usize {
         let marks = marks(len);
         shape.sizes[..len]
@@ -9940,7 +9949,7 @@ fn choose(shape: &Shape<'_>) -> Choice {
             .sum::<usize>()
             + shape.marks[..marks]
                 .iter()
-                .map(|(_, bytes)| bytes)
+                .map(|(_, bytes, _)| bytes)
                 .sum::<usize>()
             + (len + marks).saturating_sub(1)
     };
@@ -9952,7 +9961,12 @@ fn choose(shape: &Shape<'_>) -> Choice {
     for len in lens {
         let usage = ContextUsage {
             bytes: shape.ahead.bytes + items(len) + shape.request,
-            items: shape.ahead.items + len + marks(len) + 1,
+            items: shape.ahead.items
+                + len
+                + (shape.marks[..marks(len)].iter())
+                    .map(|(.., count)| count)
+                    .sum::<usize>()
+                + 1,
         };
         if !usage.fits(shape.limit) {
             continue;
@@ -10252,7 +10266,8 @@ mod tests {
             persistent: true,
         };
         let mark = |level: &str| Ok(bytes::Bytes::from(format!("<{level}>")));
-        let marks = window_marks(&window, &marking, Some(&mark), true).unwrap();
+        let own = marking.own.as_deref();
+        let marks = window_marks(&window, own, levels, Some(&mark), true).unwrap();
         let expected = |index: usize, effort: &str, step: Step| {
             (
                 index,
@@ -10262,11 +10277,12 @@ mod tests {
                     persistent::items(step),
                 ]
                 .concat(),
+                1 + step.count(),
             )
         };
         assert_eq!(
             (marks.iter())
-                .map(|(index, mark)| (*index, mark.to_vec()))
+                .map(|(index, mark, count)| (*index, mark.to_vec(), *count))
                 .collect::<Vec<_>>(),
             [
                 expected(1, PERSISTENT, Step::Start(Some(2))),
@@ -10276,9 +10292,13 @@ mod tests {
         );
         // Without effort marks, the mode's steps alone; without the mode,
         // the effort marks alone.
-        let alone = window_marks(&window, &marking, None, true).unwrap();
-        assert_eq!(alone[1], (2, persistent::items(Step::Stop).into()));
-        let efforts = window_marks(&window, &marking, Some(&mark), false).unwrap();
+        let alone = window_marks(&window, own, levels, None, true).unwrap();
+        assert_eq!(alone[1], (2, persistent::items(Step::Stop).into(), 2));
+        // On a model that does not serve the mode, a turn that ran in it
+        // reads as one at the bot's own effort: no mark says `persistent`.
+        let fallback = window_marks(&window, own, &levels[..5], Some(&mark), false).unwrap();
+        assert!(fallback.is_empty(), "{fallback:?}");
+        let efforts = window_marks(&window, own, levels, Some(&mark), false).unwrap();
         assert_eq!(efforts.len(), 3);
         assert_eq!(&efforts[1].1[..], b"<high>");
     }
