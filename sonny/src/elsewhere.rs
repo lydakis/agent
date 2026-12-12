@@ -198,6 +198,8 @@ struct Asked {
 pub struct Shared {
     /// Each project's place in **Projects**, by name.
     pub order: HashMap<String, usize>,
+    /// Unknown, not an assertion that these agents have nothing open.
+    pub unread: HashSet<String>,
     /// Each agent with its project's place and its project.
     pub agents: Vec<(usize, String, String)>,
     /// Each agent of `agents`, with the agents above it ([`above`]).
@@ -259,7 +261,11 @@ impl Shared {
     /// one it does not follow (`closed`, a side chat, one of no project,
     /// or any before it told anything), which its own reads tell.
     pub fn waits(&self, bot: &str, closed: bool) -> Option<bool> {
-        if self.order.is_empty() || closed || !other(bot, &HashSet::new()) {
+        if self.order.is_empty()
+            || closed
+            || self.unread.contains(bot)
+            || !other(bot, &HashSet::new())
+        {
             return None;
         }
         Some(self.agents.iter().any(|(_, _, waiting)| waiting == bot))
@@ -328,18 +334,25 @@ impl Elsewhere {
         let task = tokio::spawn(async move {
             let wake = async {
                 let mut was = Waiting::default();
-                let mut asked = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+                let mut asked = (
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                    HashSet::new(),
+                );
                 while seen.changed().await.is_ok() {
                     let shared = seen.borrow_and_update();
                     let now = shared.outside(&outside);
                     let moved = shared.asks != asked.0
                         || shared.above != asked.1
-                        || shared.calls != asked.2;
+                        || shared.calls != asked.2
+                        || shared.unread != asked.3;
                     if moved {
                         asked = (
                             shared.asks.clone(),
                             shared.above.clone(),
                             shared.calls.clone(),
+                            shared.unread.clone(),
                         );
                     }
                     if now != was || moved {
@@ -989,6 +1002,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     // Those whose questions are answered in line wait on their line.
     let waiting: Vec<String> = (needs.waiting())
         .chain(needs.answered_in_line())
+        .chain(needs.unread().map(String::as_str))
         .map(str::to_owned)
         .collect();
     for (bot, waited) in (waiting.into_iter().map(|bot| (bot, true)))
@@ -1008,14 +1022,38 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     // aside once their turn ends, until a message opens them again. A call
     // one holds for the person waits on them all the same.
     tell_waiting(&needs, &order, &made_by, tell);
+    // At most one repair in flight. Dropping this follow cancels it.
+    let mut repairing = tokio::task::JoinSet::new();
     loop {
         // The next event in the order of the cursors, once every follow
         // that still replays has passed it.
         let Some(event) = lanes.next() else {
-            let Some(event) = events.recv().await else {
-                return;
-            };
-            lanes.heard(event);
+            tokio::select! {
+                event = events.recv() => {
+                    let Some(event) = event else { return; };
+                    lanes.heard(event);
+                }
+                () = needs.retry_due(), if repairing.is_empty() => {
+                    let bots = needs.retrying();
+                    let client = client.clone();
+                    repairing.spawn(async move {
+                        let pattern = match bots.len() {
+                            1 => bots.keys().next().unwrap().as_str(),
+                            _ => "*.*",
+                        };
+                        let reads = needs::scan_all(&client, pattern, |bot| bots.contains_key(bot)).await;
+                        (bots, reads)
+                    });
+                }
+                result = repairing.join_next(), if !repairing.is_empty() => {
+                    let Some(Ok((bots, mut reads))) = result else { return; };
+                    for (bot, started) in bots {
+                        let read = reads.as_mut().and_then(|reads| reads.take(&bot));
+                        needs.repair(&bot, started, read, closed.contains(&bot));
+                    }
+                    tell_waiting(&needs, &order, &made_by, tell);
+                }
+            }
             continue;
         };
         let cursor = event["cursor"].clone();
@@ -1086,6 +1124,10 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
                 forked =
                     needs.read(&bot, &seen, closed.contains(&bot), false) || needs.answering(&bot);
                 read = forked;
+            } else {
+                needs.failed(&bot);
+                forked = true;
+                read = true;
             }
         }
         // A call held for the person, or a question asked or kept: its
@@ -1096,7 +1138,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             if !lanes.follow(&client, asked).await {
                 return;
             }
-            narrow.insert(bot.clone(), false);
+            narrow.insert(bot.clone(), forked);
         }
         // A turn ending that would let go a step of a call lifted before
         // the follow started: what the daemon holds of it, read again.
@@ -1123,6 +1165,15 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         for (due, turn) in needs.due() {
             let stirred = needs.stirred(&due);
             let Some(seen) = needs::scan(&client, &due).await else {
+                needs.failed(&due);
+                read = true;
+                if !narrow.contains_key(&due) {
+                    let asked = json!({"bot": due, "after": cursor, "kinds": NARROW});
+                    if !lanes.follow(&client, asked).await {
+                        return;
+                    }
+                    narrow.insert(due.clone(), true);
+                }
                 continue;
             };
             // An event since changed its question: read again.
@@ -1153,7 +1204,11 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         // the daemon has no unfollow. A new connection follows every agent
         // on from where its follow had reached, with nothing read again,
         // once every event heard is applied.
-        if lanes.is_empty() && done_with(&narrow, &needs) {
+        if repairing.is_empty()
+            && needs.unread().next().is_none()
+            && lanes.is_empty()
+            && done_with(&narrow, &needs)
+        {
             drop((client, events));
             let Some(again) = follow_wide(socket, wide_from.clone()).await else {
                 return;
@@ -1338,13 +1393,15 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     };
     let mut reads = match listed.iter().any(wanted) {
         true => needs::scan_all(client, "*.*", read).await?,
-        false => HashMap::new(),
+        false => needs::Batch::default(),
     };
     let mut running = Vec::new();
     for bot in listed.iter().filter(|bot| wanted(bot)) {
         let runs = bot.running_turn.is_some();
-        if let Some(read) = reads.remove(&bot.name).flatten() {
-            needs.seen(&bot.name, read, false, runs);
+        match reads.take(&bot.name) {
+            Some(read) if !read.asks.is_empty() => needs.seen(&bot.name, read, false, runs),
+            Some(_) => {}
+            None => needs.failed(&bot.name),
         }
         // Its turn runs: read again once the turn ends.
         if runs {
@@ -1483,6 +1540,7 @@ fn tell_waiting(
         .collect();
     let shared = Shared {
         order: order.clone(),
+        unread: needs.unread().cloned().collect(),
         agents,
         above,
         asks,
@@ -2030,12 +2088,14 @@ mod tests {
     fn the_follow_answers_only_for_the_open_agents_of_a_project_it_told() {
         assert_eq!(Shared::default().waits("shop.fix", false), None);
         let shared = Shared {
+            unread: HashSet::from(["shop.unread".to_owned()]),
             order: HashMap::from([("shop".to_owned(), 0)]),
             agents: vec![(0, "shop".to_owned(), "shop.fix".to_owned())],
             ..Default::default()
         };
         assert_eq!(shared.waits("shop.fix", false), Some(true));
         assert_eq!(shared.waits("shop.lead", false), Some(false));
+        assert_eq!(shared.waits("shop.unread", false), None);
         assert_eq!(shared.waits("shop.fix", true), None);
         assert_eq!(shared.waits("calc", false), None);
         assert_eq!(shared.waits(".sky", false), None);

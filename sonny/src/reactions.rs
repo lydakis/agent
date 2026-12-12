@@ -551,10 +551,12 @@ pub fn said_by_person(entry: &Value) -> Option<i64> {
 
 /// Whether a call's kept result is the daemon refusing it.
 pub fn refused(output: &Value) -> bool {
-    output["output"]
-        .as_str()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .is_some_and(|result| result.get("error").is_some())
+    output["output"].as_str().is_some_and(refused_text)
+}
+
+/// Whether a call's result, as its text, is the daemon refusing it.
+pub fn refused_text(output: &str) -> bool {
+    serde_json::from_str::<Value>(output).is_ok_and(|result| result.get("error").is_some())
 }
 
 /// `on` after a call: the emoji added, or taken off.

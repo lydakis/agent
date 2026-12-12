@@ -422,7 +422,9 @@ pub struct Declared {
     /// Codex's exec yields: for a tool whose calls may run long, a script
     /// say. A steer never moves a running call; it is taken once the call
     /// is answered or yielded, as Codex takes a message once the running
-    /// tool returns.
+    /// tool returns. While a step of the call waits on a gate, a steer
+    /// asks its client to yield it (`yield_asked`), as Codex's exec yields
+    /// once a message comes; a call of any other tool is lifted then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yields: bool,
     /// What kind of tool it is, one of the audit trail's kinds, which its

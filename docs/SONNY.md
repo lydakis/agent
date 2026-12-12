@@ -1937,7 +1937,7 @@ writable = ["~/code/shop"]     # folders the host's agents' shell and file tools
 network = false                # whether their commands here reach the network, with writable folders (default: false)
 ```
 
-Error codes: `not_connected` (asleep/offline), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak link protocol 1.
+Error codes: `not_connected` (asleep/offline, with why its link is down when the host knows), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak the same link protocol (2); a machine on another is never connected, and its refusal says so, for example `mac is not connected: it runs an older Sonny (link protocol 1, here 2): run the same Sonny on both`.
 
 ### Upgrading linked machines
 
