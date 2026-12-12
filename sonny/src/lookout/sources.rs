@@ -133,9 +133,11 @@ pub fn names() -> Vec<String> {
 pub fn configured() -> Result<Vec<Source>, String> {
     let config = crate::kept::config()?.sonny;
     let commons = config.commons;
+    let disk = config.own_source(crate::disk::SOURCE);
     let mut sources = config.sources;
     sources.extend(crate::mcp::sources(&config.mcp_servers));
     let own = (config.own_sources.into_iter())
+        .chain([disk])
         .filter(|source| commons || source.name != agent_client::config::COMMONS_SOURCE)
         .map(|source| Source {
             every: Some(OWN_EVERY.into()),
@@ -1052,7 +1054,7 @@ fn own_news(source: &str, home: &Path, cursor: &Path) -> News {
         agent_client::config::COMMONS_SOURCE => crate::commons::news(home, cursor),
         agent_client::config::MEMORY_SOURCE => super::memory::news(home, cursor),
         agent_client::config::LINKS_SOURCE => crate::link::news(cursor),
-        agent_client::config::DISK_SOURCE => crate::disk::news(cursor),
+        crate::disk::SOURCE => crate::disk::news(cursor),
         _ => News::default(),
     }
 }

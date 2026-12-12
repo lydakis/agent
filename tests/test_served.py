@@ -428,7 +428,7 @@ class ServedToolTests(ServedFixture):
         home.mkdir(exist_ok=True)
         config = home / 'config.toml'
         # Force critical and then healthy without filling the test machine.
-        config.write_text('[disk]\ncritical_bytes=8000000000000000000\nresume_bytes=9000000000000000000\n')
+        config.write_text('[sonny.disk]\ncritical_bytes=8000000000000000000\nresume_bytes=9000000000000000000\n')
         bot = 'calc.lead'
         self.daemon.request('create', bot=bot, workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[declared('follows'), declared('live')])
@@ -459,7 +459,7 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(follows(read='store')['now'][0]['topics'][0]['topic'], topic)
         live = self.call(bot, 'live', {'markdown': "{{ source('" + device + "').latest.fields.pressure }}"})
         self.assertTrue(live.endswith('critical'), live)
-        config.write_text('[disk]\ncritical_bytes=1\nresume_bytes=2\n')
+        config.write_text('[sonny.disk]\ncritical_bytes=1\nresume_bytes=2\n')
         self.assertEqual(read('normal')['event'], 'recovered')
         by_topic = {'name': 'normal', 'sources': [device], 'filter': {'available': [True]}}
         self.assertEqual(follows(add=by_topic, test=True)['test']['heard'], 1)

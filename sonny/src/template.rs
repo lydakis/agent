@@ -114,9 +114,7 @@ pub fn configured_sources() -> Arc<Vec<String>> {
         (crate::lookout::sources::configured()
             .unwrap_or_default()
             .into_iter())
-        .filter(|source| {
-            !source.command.is_empty() || source.name == agent_client::config::DISK_SOURCE
-        })
+        .filter(|source| !source.command.is_empty() || source.name == crate::disk::SOURCE)
         .map(|source| source.name)
         .collect(),
     )

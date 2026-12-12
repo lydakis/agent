@@ -890,7 +890,7 @@ pub async fn open(
     let lead = open_in(client, dir, model, pick, home.as_deref()).await?;
     let folder = dir.to_owned();
     drop(tokio::task::spawn_blocking(move || {
-        agent_client::disk::observe(&folder)
+        crate::disk::observe(&folder)
     }));
     Ok(lead)
 }

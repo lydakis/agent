@@ -1,14 +1,130 @@
 //! The native disk source. One observation per device, no per-agent
 //! timers. Its cursor advances only on the lookout's ordinary receipt.
 use crate::{lookout::sources::News, status::Alert};
-use agent_client::disk::{self, GIB, Policy, Reading};
+use agent_client::disk::Reading;
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     fs::File,
+    io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+
+pub const SOURCE: &str = "resources.disk";
+
+const GIB: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Policy {
+    watermarks: Option<(u64, u64)>,
+}
+
+impl Policy {
+    fn read(config: &agent_client::config::Sonny) -> Result<Self, String> {
+        match &config.disk {
+            None => Ok(Self::default()),
+            Some(value) => Self::parse(value.as_table().ok_or("sonny.disk must be a table")?),
+        }
+    }
+
+    fn parse(section: &toml::Table) -> Result<Self, String> {
+        for key in section.keys() {
+            if !matches!(key.as_str(), "critical_bytes" | "resume_bytes") {
+                return Err(format!("unknown key sonny.disk.{key}"));
+            }
+        }
+        if section.is_empty() {
+            return Ok(Self::default());
+        }
+        let number = |key| section.get(key).and_then(toml::Value::as_integer);
+        match (number("critical_bytes"), number("resume_bytes")) {
+            (Some(low), Some(high)) if low > 0 && high > low => Ok(Self {
+                watermarks: Some((low as u64, high as u64)),
+            }),
+            _ => Err(
+                "sonny.disk needs both watermarks in bytes: 0 < critical_bytes < resume_bytes"
+                    .into(),
+            ),
+        }
+    }
+
+    fn watermarks(self, capacity: u64) -> (u64, u64) {
+        self.watermarks.unwrap_or_else(|| {
+            let floor = (capacity / 40).min(5 * GIB);
+            (floor, (capacity / 25).min(9 * GIB).max(floor + 1))
+        })
+    }
+    fn pressure(self, room: Reading, critical: bool) -> &'static str {
+        let (low, high) = self.watermarks(room.capacity);
+        if room.available >= high {
+            "normal"
+        } else if critical || room.available < low {
+            "critical"
+        } else {
+            "low"
+        }
+    }
+}
+
+/// One representative per workspace device, not a history of every
+/// folder. A new workspace on the same device costs no write. A missing
+/// or remounted folder never stands in for the device we registered.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Workspace {
+    dev: u64,
+    folder: PathBuf,
+}
+
+fn registered(file: &Path) -> Vec<Workspace> {
+    std::fs::read(file)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+fn workspaces() -> Vec<PathBuf> {
+    let Some(run) = agent_client::config::run() else {
+        return Vec::new();
+    };
+    registered(&run.join("volumes.json"))
+        .into_iter()
+        .filter(|v| v.folder.metadata().is_ok_and(|m| m.dev() == v.dev))
+        .map(|v| v.folder)
+        .collect()
+}
+
+pub fn observe(folder: &Path) -> io::Result<()> {
+    let run = agent_client::config::run().ok_or(io::ErrorKind::NotFound)?;
+    let dev = folder.metadata()?.dev();
+    std::fs::create_dir_all(&run)?;
+    let file = run.join("volumes.json");
+    let lock = File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(run.join("volumes.lock"))?;
+    lock.lock()?;
+    let mut known = registered(&file);
+    if known
+        .iter()
+        .any(|v| v.dev == dev && v.folder.metadata().is_ok_and(|m| m.dev() == dev))
+    {
+        return Ok(());
+    }
+    known.retain(|v| v.dev != dev);
+    known.insert(
+        0,
+        Workspace {
+            dev,
+            folder: folder.canonicalize()?,
+        },
+    );
+    known.truncate(32);
+    agent_client::files::replace_mode(&file, &serde_json::to_vec(&known)?, 0o600)
+        .map_err(io::Error::other)
+}
 
 #[derive(Default)]
 struct Volume {
@@ -50,7 +166,7 @@ fn sample(store_dir: &Path) -> BTreeMap<String, Volume> {
     if let Some(home) = agent_client::config::home() {
         roots.push(("worktrees", home.join("worktrees")));
     }
-    roots.extend(disk::workspaces().into_iter().map(|dir| ("workspace", dir)));
+    roots.extend(workspaces().into_iter().map(|dir| ("workspace", dir)));
     volumes(roots)
 }
 
@@ -73,7 +189,10 @@ pub fn news(cursor: &Path) -> News {
     let Ok(config) = crate::kept::config() else {
         return News::default();
     };
-    transitions(cursor.join("read.json"), sample(store_dir), config.disk)
+    let Ok(policy) = Policy::read(&config.sonny) else {
+        return News::default();
+    };
+    transitions(cursor.join("read.json"), sample(store_dir), policy)
 }
 
 fn transitions(path: PathBuf, volumes: BTreeMap<String, Volume>, policy: Policy) -> News {
@@ -86,7 +205,7 @@ fn transitions(path: PathBuf, volumes: BTreeMap<String, Volume>, policy: Policy)
         let latched = was["critical"] == true;
         let pressure = volume
             .reading
-            .map_or("unknown", |r| r.pressure(policy, latched));
+            .map_or("unknown", |r| policy.pressure(r, latched));
         let critical = pressure == "critical" || (pressure == "unknown" && latched);
         let state = json!({"pressure":pressure, "critical":critical});
         if was != &state {
@@ -131,22 +250,38 @@ fn transitions(path: PathBuf, volumes: BTreeMap<String, Volume>, policy: Policy)
 /// Read only while /status is open, on its off-thread temp refresh. No
 /// timer or I/O on the drawing path. The newest event's byte count is a
 /// reading at a transition, not a replacement for a fresh measurement.
-pub fn alerts(store: &Path, mut temp: Value) -> Vec<Alert> {
-    let Some(dir) = store.parent() else {
-        return crate::status::temp_alerts(&temp);
-    };
+pub fn alerts(store: &Path, temp: Value) -> Vec<Alert> {
     let Ok(config) = crate::kept::config() else {
         return crate::status::temp_alerts(&temp);
     };
+    alerts_for(store, temp, &config.sonny)
+}
+
+fn alerts_for(store: &Path, mut temp: Value, settings: &agent_client::config::Sonny) -> Vec<Alert> {
+    let Some(dir) = store.parent() else {
+        return crate::status::temp_alerts(&temp);
+    };
+    let policy = match Policy::read(settings) {
+        Ok(policy) => policy,
+        Err(detail) => {
+            let mut alerts = crate::status::temp_alerts(&temp);
+            alerts.push(Alert {
+                said: "invalid disk settings".to_owned(),
+                detail,
+                opens: None,
+            });
+            return alerts;
+        }
+    };
     let prior = previous(
         &crate::lookout::beside(store, ".sources")
-            .join(agent_client::config::DISK_SOURCE)
+            .join(SOURCE)
             .join("read.json"),
     );
     let mut alerts = Vec::new();
     for (topic, volume) in sample(dir) {
         let critical = prior.get(&topic).is_some_and(|v| v["critical"] == true);
-        let Some(alert) = alert(&volume, config.disk, critical) else {
+        let Some(alert) = alert(&volume, policy, critical) else {
             continue;
         };
         alerts.push(alert);
@@ -169,7 +304,7 @@ fn alert(volume: &Volume, policy: Policy, critical: bool) -> Option<Alert> {
     let role = volume.roles.first()?;
     let said = match volume.reading {
         Some(room) => {
-            let pressure = room.pressure(policy, critical);
+            let pressure = policy.pressure(room, critical);
             if pressure == "normal" {
                 return None;
             }
@@ -187,6 +322,53 @@ fn alert(volume: &Volume, policy: Policy, critical: bool) -> Option<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_thresholds_and_latched_recovery() {
+        let policy = Policy::default();
+        assert_eq!(policy.watermarks(228 * GIB), (5 * GIB, 9 * GIB));
+        assert_eq!(policy.watermarks(10 * GIB), (GIB / 4, 10 * GIB / 25));
+        let read = |available| Reading {
+            available,
+            capacity: 228 * GIB,
+        };
+        assert_eq!(policy.pressure(read(5 * GIB), false), "low");
+        assert_eq!(policy.pressure(read(5 * GIB - 1), false), "critical");
+        assert_eq!(policy.pressure(read(9 * GIB - 1), true), "critical");
+        assert_eq!(policy.pressure(read(9 * GIB), true), "normal");
+    }
+    #[test]
+    fn invalid_policy_is_a_status_warning_not_an_agent_config_error() {
+        let path = std::env::temp_dir().join(crate::unique("disk-settings"));
+        for bad in [
+            "[sonny.disk]\ncritical_bytes = 10\nresume_bytes = 5",
+            "[sonny]\ndisk = false",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let config = agent_client::config::read(&path).unwrap();
+            let alerts = alerts_for(&path, Value::Null, &config.sonny);
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].said, "invalid disk settings");
+            assert!(alerts[0].detail.contains("sonny.disk"));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn config_takes_an_ordered_pair_only() {
+        let parse = |text: &str| Policy::parse(&text.parse().unwrap());
+        let custom = parse("critical_bytes=10\nresume_bytes=20").unwrap();
+        assert_eq!(custom.watermarks(100), (10, 20));
+        for text in [
+            "critical_bytes=10",
+            "resume_bytes=10",
+            "critical_bytes=10\nresume_bytes=10",
+            "critical_bytes=-1\nresume_bytes=2",
+            "critical=3",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
     fn volume(available: u64) -> Volume {
         Volume {
             roles: vec!["workspace"],
@@ -249,7 +431,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let store = folder.join("state.sqlite");
         let dir = crate::lookout::beside(&store, ".sources");
-        let source = agent_client::config::DISK_SOURCE;
+        let source = SOURCE;
         let names = sources::names();
         assert!(names.iter().any(|name| name == source));
         let file = sources::recent_file(&dir, source);

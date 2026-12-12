@@ -211,8 +211,6 @@ pub struct Config {
     pub reviewer: ReviewerModel,
     pub shell_environment_policy: ShellEnvironmentPolicy,
     pub sonny: Sonny,
-    /// Machine-wide disk pressure watermarks.
-    pub disk: crate::disk::Policy,
     /// `[sandbox] unreadable`: folders, from `/` or `~/`, that no sandboxed
     /// command reads, writes, links or renames, and the `read` tool
     /// refuses, besides `~/.agent/keys`, which is always one. Empty by
@@ -704,6 +702,9 @@ pub struct ReviewerModel {
 /// What Sonny starts its agents with, and how it shows them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sonny {
+    /// Client-owned settings, carried verbatim. A disk policy is not a
+    /// prerequisite for other clients to use the shared settings file.
+    pub disk: Option<toml::Value>,
     pub lead_effort: Option<String>,
     /// `standard`, `fast` or `ultrafast`: a new lead's speed.
     pub lead_speed: Option<String>,
@@ -1180,12 +1181,8 @@ pub const MEMORY_SOURCE: &str = "memory";
 /// here: each one that comes or goes.
 pub const LINKS_SOURCE: &str = "links";
 
-/// Built-in disk pressure. A dot keeps this name out of the namespace
-/// of commands the person can configure (as for mcp.NAME).
-pub const DISK_SOURCE: &str = "resources.disk";
-
 /// The sources Sonny's lookout makes itself, which no command prints.
-pub const OWN_SOURCES: [&str; 4] = [COMMONS_SOURCE, MEMORY_SOURCE, LINKS_SOURCE, DISK_SOURCE];
+pub const OWN_SOURCES: [&str; 3] = [COMMONS_SOURCE, MEMORY_SOURCE, LINKS_SOURCE];
 
 /// The name of the lookout's own source of what happens in the tasks a
 /// subscriber watches: no source in the settings takes it.
@@ -1222,6 +1219,7 @@ impl Sonny {
 impl Default for Sonny {
     fn default() -> Self {
         Sonny {
+            disk: None,
             lead_effort: None,
             lead_speed: None,
             task_effort: None,
@@ -2074,10 +2072,6 @@ fn parse(text: &str) -> Result<Config, String> {
         let section = value
             .as_table()
             .ok_or_else(|| format!("unknown key {name}"))?;
-        if name == "disk" {
-            config.disk = crate::disk::Policy::parse(section)?;
-            continue;
-        }
         if name == "daemon" {
             for (key, value) in section {
                 if let Some((_, _, least, most)) =
@@ -2216,6 +2210,10 @@ fn parse(text: &str) -> Result<Config, String> {
                         .and_then(|n| u64::try_from(n).ok())
                         .ok_or("reviewer.timeout_ms must be a whole number, 0 or more")?,
                 );
+                continue;
+            }
+            if (name.as_str(), key.as_str()) == ("sonny", "disk") {
+                config.sonny.disk = Some(value.clone());
                 continue;
             }
             if (name.as_str(), key.as_str()) == ("sonny", "mcp_servers") {
@@ -2626,10 +2624,9 @@ fn sources(value: &toml::Value) -> Result<(Vec<Source>, Vec<Source>), String> {
     let mut owns: Vec<Source> = OWN_SOURCES.iter().map(|name| own_source(name)).collect();
     for (name, source) in table {
         let key = |field: &str| format!("sonny.sources.{name}.{field}");
-        if name != DISK_SOURCE
-            && (name.is_empty()
-                || name.len() > 64
-                || !(name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+        if name.is_empty()
+            || name.len() > 64
+            || !(name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         {
             return Err(format!(
                 "sonny.sources.{name}: a source's name is 1 to 64 of A-Z a-z 0-9 _ -"
@@ -4208,17 +4205,6 @@ mod tests {
         assert!(parse("[sonny.notes.a]\nmarkdown = \"t\"\nfile = \"x\"\n").is_err());
         assert!(parse("[sonny.notes.a]\nmarkdown = \"t\"\nlive = \"yes\"\n").is_err());
         assert!(parse("[sonny.notes.\"a b\"]\nmarkdown = \"t\"\n").is_err());
-    }
-
-    #[test]
-    fn disk_thresholds_and_the_dotted_source_are_file_settings() {
-        let config = parse("[disk]\ncritical_bytes=5\nresume_bytes=9\n[sonny.sources.\"resources.disk\"]\ndigest='1h'").unwrap();
-        assert_eq!(config.disk.watermarks(100), (5, 9));
-        assert_eq!(
-            config.sonny.own_source(DISK_SOURCE).digest.as_deref(),
-            Some("1h")
-        );
-        assert!(parse("[sonny.sources.\"resources.disk\"]\ncommand='echo wrong'").is_err());
     }
 
     #[test]

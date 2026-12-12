@@ -175,9 +175,8 @@ events, not a replay. To hear just one volume, copy its topic, for example
 `{"add":{"name":"space","sources":["resources.disk:dev-a"]}}`. Equivalently
 use `"sources":["resources.disk"],"filter":{"topic":["dev-a"]}`. Add
 `"test":true` beside `add` to preview without subscribing. Live templates read
-`{{ source('resources.disk:dev-a').latest.fields.pressure }}`. For a digest use
-`[sonny.sources."resources.disk"]` (the quotes matter); `steer` and `icon`
-work there too. No agent follows this by default.
+`{{ source('resources.disk:dev-a').latest.fields.pressure }}`. Set `digest` or
+`steer` on the follow. No agent follows this by default.
 
 One blocking worker samples the store, temp, worktrees and observed project
 volumes. Project open records one representative path per device, up to 32
@@ -194,7 +193,7 @@ measurement failed). Critical stays latched until normal, even across a
 restart. Override both thresholds together in `~/.agent/config.toml`:
 
 ```toml
-[disk]
+[sonny.disk]
 critical_bytes = 5368709120
 resume_bytes = 9663676416
 ```

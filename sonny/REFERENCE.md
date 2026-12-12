@@ -1859,7 +1859,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   once per affected volume, refreshing available bytes every 30 seconds
   while open. Rows arrive independently. The last warning stays visible
   until the current scan finishes. A disk warning replaces the same temporary space warning,
-  never an inode warning. Nothing is removed.
+  never an inode warning. Only Sonny reads `[sonny.disk]` watermarks;
+  invalid settings show up here, without affecting Agent. Nothing is removed.
 
   ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
 
