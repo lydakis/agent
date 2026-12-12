@@ -18129,3 +18129,31 @@ reply 5.4 and 5.0, 5.8 and 5.2.
   side bots alike, on both builds (up to 20 s here, 6.7 s on main). With
   `sync` and 5 s between runs, none showed on either; the 400-agent rows
   above are those settled runs.
+
+## Workspace reservations: hosted comparison contract (2026-12-12)
+
+The predecessor is the open-bot index schema (129) and the candidate adds
+workspace reservations (130). No measurements from an earlier store or
+prototype stand in for this comparison. The existing Perf screen compares
+ordinary unreserved work, including store jobs per turn. Its separate
+`bench.workspace_admission` observation reuses those two binaries:
+
+- Clone the same closed synthetic seed before timing. Use zero or 320
+  explicit, non-lapsing attachments. Report process launch to stdio ready
+  for reopening 129 vs upgrading to 130 (one observation per shape, not a
+  stable latency estimate). Report allocated bytes of the workspace
+  structures via SQLite dbstat. Separately count logical SQLite changes
+  for 320 synthetic process registrations and ends including trigger writes,
+  in a transaction rolled back before daemon open. These counts are not
+  index writes, physical I/O, or an OS-process benchmark.
+- Compare 128 queued socket submissions per build behind a turn held at
+  the synthetic provider. On the candidate only, also time 128 eligibility
+  checks with the owner idle, and a further 128 submissions paired with
+  eligibility checks from another connection. Paired submissions follow
+  the first queue, not an identical starting backlog. Report request
+  p50/p95/p99 and operation counts. A reservation must keep a message
+  queued without an active slot or model request until release.
+- This diagnostic is not a new gate. Check that **all four** version and
+  backlog records are present before quoting any timing. A green Perf
+  status alone is not evidence of this diagnostic completing. No checkout
+  is moved or reclaimed. No local results or speedup claim.

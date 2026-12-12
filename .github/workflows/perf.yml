@@ -24,6 +24,7 @@ on:
       - "Cargo.toml"
       - ".github/workflows/perf.yml"
       - "bench/admission_burst.py"
+      - "bench/workspace_admission.py"
       - "bench/completion_burst.py"
       - "bench/footprint.py"
       - "bench/lifecycle.py"
@@ -92,6 +93,15 @@ jobs:
           done
       - name: Compare
         run: .local/venv/bin/python -m bench.perf_gate .local/perf
+      - name: Observe workspace reservation migration and admission
+        # The 129 -> 130 change only. No new build, service, or gate.
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          if [[ ! -f .local/base/src/store/db/workspace.rs && -f src/store/db/workspace.rs ]]; then
+            .local/venv/bin/python -m bench.workspace_admission \
+              --base .local/perf/agent-base --head .local/perf/agent-head
+          fi
 
   growth:
     runs-on: ubuntu-24.04

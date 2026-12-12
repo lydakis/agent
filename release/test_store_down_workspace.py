@@ -19,6 +19,15 @@ class BackFromWorkspaces(unittest.TestCase):
             CREATE INDEX bots_open ON bots(id);
             CREATE INDEX workspace_owners ON bots(workspace,id);
             CREATE TABLE workspace_holds(bot_id INTEGER PRIMARY KEY);
+            CREATE TABLE messages(workspace TEXT);
+            CREATE TABLE turns(workspace TEXT);
+            CREATE TABLE processes(id INTEGER PRIMARY KEY);
+            CREATE TABLE workspace_processes(process INTEGER PRIMARY KEY, workspace TEXT);
+            CREATE INDEX workspace_messages ON messages(workspace);
+            CREATE INDEX workspace_turns ON turns(workspace);
+            CREATE INDEX workspace_paths ON workspace_processes(workspace);
+            CREATE TRIGGER workspace_started AFTER INSERT ON processes BEGIN SELECT 1; END;
+            CREATE TRIGGER workspace_ended AFTER UPDATE ON processes BEGIN SELECT 1; END;
             PRAGMA user_version=130;
         """)
         db.close()

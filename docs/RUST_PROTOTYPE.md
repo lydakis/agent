@@ -177,6 +177,50 @@ a submission that names none with `workspace_required`. The conversation does no
 filesystem state; the caller is responsible for the workspace matching what the
 history assumes, exactly as with forks.
 
+A trusted controller can reserve an idle bot's exclusive workspace before
+taking it offline (preliminary socket protocol 141, schema 130). This is opt-in, not a
+filesystem check or a lock on writes by other programs.
+
+* `workspace_hold` takes `bot`, `bot_id`, the exact stored `workspace`, its
+  real absolute `root` (itself or a parent other than `/`; paths up to 4096 bytes)
+  and a fresh `request_id`. Success returns a `generation`. The same request
+  recovers it *while held*. Never resend a hold after releasing it. The
+  writer orders this against submissions. A busy, expiring, translating or
+  shared binding is refused. The check uses indexes on owners, pending
+  overrides, unfinished turns and live commands, including lifted calls.
+  It checks every ancestor and the subtree, regardless of unrelated work.
+  An older store may lack the original path of a live command after the
+  turn's events were pruned. In that case `workspace_unknown` refuses new
+  reservations until the command ends. A lifted call missing that evidence
+  cannot start new effects in the bot's later folder. An allowed command
+  with no provable path ends with `workspace_unknown`. Ordinary work continues.
+  A failed or ambiguous request is never permission.
+  For selection only, `workspace_check` takes the same fields and runs the
+  same checks without reserving. A null generation there means eligible now,
+  not permission to act.
+* The bot stays open. Queue and steer to it without a workspace override:
+  the durable `queued` event gives `data.workspace_needed` (the generation).
+  No turn opens, no model runs, no active slot remains allocated. Attach
+  still waits for a turn unless it lapses. A reject submission does not queue.
+  The writer refuses overlapping creations, moves and forks by canonical
+  binding and refuses deleting the reserved owner.
+* Follow first, then call `workspace_holds` on connect or reconnect. The
+  response's `holds` is a page of up to 16 claim records plus `generation`
+  and `needed`; send `next_after` as `after` while present. Optional `bot_id`
+  narrows it. Neither retrying held provider turns nor restarting the daemon
+  clears the reservation. After independently verifying all workspace
+  contents and the binding, attest with `workspace_ready`: the five original
+  fields plus `generation`. Only the matching claim releases the line;
+  reconcile an ambiguous reply by reading the holds. To downgrade, first
+  restore and release every workspace.
+* A bot socket cannot control reservations. The controller must coordinate
+  **all** other writers, aliases, writable paths and stores independently.
+  The guard compares registered paths, not physical objects; processes
+  outside its store, an overridden working directory, a changed symlink or
+  another path to the same storage are outside its contract. An ordinary
+  background command marked lost on restart might still be running outside
+  the daemon. A hold alone never makes removal safe.
+
 The same CLI create, submit, resume, fork, inspect, and interrupt operations
 apply to all named bots. A bot can use `close_agent` on a peer it created.
 Closing a bot preserves its history, and a later message reopens it.

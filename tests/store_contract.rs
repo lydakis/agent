@@ -14285,7 +14285,7 @@ fn identity_migration_seeds_allocation_after_sparse_and_empty_stores() {
             let conn = Connection::open(&path).unwrap();
             conn.older(
                 "DROP TABLE workspace_holds; DROP INDEX workspace_owners;
-             DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;
+                 DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;
                  PRAGMA user_version=20;",
             )
             .unwrap();
@@ -29863,6 +29863,10 @@ fn workspace_hold_sees_a_background_command_after_its_bot_moves() {
     db.workspace_hold(&claim).unwrap();
 }
 
+const BEFORE_WORKSPACES: &str = "DROP TRIGGER workspace_started; DROP TRIGGER workspace_ended;
+     DROP TABLE workspace_processes; DROP INDEX workspace_turns; DROP INDEX workspace_messages;
+     DROP TABLE workspace_holds; DROP INDEX workspace_owners; PRAGMA user_version=129;";
+
 #[test]
 fn schema_130_keeps_the_binding_across_migration_and_restart() {
     let path = std::env::temp_dir().join(format!("agent-workspace-{}.sqlite", std::process::id()));
@@ -29875,9 +29879,7 @@ fn schema_130_keeps_the_binding_across_migration_and_restart() {
     };
     Connection::open(&path)
         .unwrap()
-        .execute_batch(
-            "DROP TABLE workspace_holds; DROP INDEX workspace_owners; PRAGMA user_version=129;",
-        )
+        .execute_batch(BEFORE_WORKSPACES)
         .unwrap();
     let generation = open().workspace_hold(&claim).unwrap();
     let mut db = open();
@@ -29949,10 +29951,7 @@ fn a_live_detached_command_survives_the_upgrade_even_when_its_turn_lost_its_even
         // Recreate schema 129: a move did not freeze a finished turn's
         // inherited folder, although its detached process still runs.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "DROP TABLE workspace_holds; DROP INDEX workspace_owners; PRAGMA user_version=129;",
-        )
-        .unwrap();
+        conn.execute_batch(BEFORE_WORKSPACES).unwrap();
         conn.execute("UPDATE turns SET workspace=NULL WHERE id=?", [first])
             .unwrap();
         let retained: bool = conn
@@ -29968,7 +29967,14 @@ fn a_live_detached_command_survives_the_upgrade_even_when_its_turn_lost_its_even
         let another = workspace_claim(&db, "another");
         // An accepted event can still prove that /another is safe.
         // No proof: hold no new roots until the unknown command ends.
-        assert!(db.workspace_hold(&owner).is_err());
+        assert_eq!(
+            db.workspace_hold(&owner).unwrap_err().code,
+            if pruned {
+                "workspace_unknown"
+            } else {
+                "workspace_in_use"
+            }
+        );
         assert_eq!(db.workspace_check(&another).is_err(), pruned);
         let ordinary = begun(&mut db, "another", "ordinary");
         db.finish(ordinary, None).unwrap();
@@ -29979,4 +29985,177 @@ fn a_live_detached_command_survives_the_upgrade_even_when_its_turn_lost_its_even
         let _ = std::fs::remove_file(history_index::path(&path));
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[test]
+fn lifted_step_protects_the_original_path_until_its_answer_ends() {
+    let mut db = db();
+    stepping_bot(&mut db, false, None);
+    let turn = running_call(&mut db);
+    let now = epoch_now();
+    let step = db
+        .step_announce(
+            "Lead",
+            turn,
+            "c1",
+            "0",
+            "send",
+            json!({}),
+            false,
+            None,
+            Default::default(),
+            now,
+        )
+        .unwrap();
+    assert!(matches!(
+        step.step,
+        agent_runtime::store::Step::Pending { .. }
+    ));
+    let (process, _) = db.lift(turn, "c1", None, None, &[], now).unwrap().unwrap();
+    db.finish(turn, Some(&Error::new("cancelled"))).unwrap();
+    let moved = db
+        .begin(
+            "Lead",
+            "move",
+            "move",
+            true,
+            &TurnOptions {
+                workspace: Some("/other".to_owned()),
+                ..Default::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(moved, None).unwrap();
+    db.create("owner", Some("/synthetic"), binding()).unwrap();
+    let claim = workspace_claim(&db, "owner");
+    assert_eq!(
+        db.workspace_hold(&claim).unwrap_err().code,
+        "workspace_in_use"
+    );
+    db.begin_group().unwrap();
+    assert!(db.lifted_stop("Lead", process).unwrap().is_some());
+    assert_eq!(db.workspace_check(&claim).unwrap(), None);
+    db.abandon_group().unwrap();
+    assert_eq!(
+        db.workspace_hold(&claim).unwrap_err().code,
+        "workspace_in_use"
+    );
+    assert!(db.lifted_stop("Lead", process).unwrap().is_some());
+    db.workspace_hold(&claim).unwrap();
+}
+
+#[test]
+fn a_late_registration_cannot_launch_after_a_hold_wins() {
+    let mut db = db();
+    db.create("owner", Some("/owned"), binding()).unwrap();
+    let turn = begun(&mut db, "owner", "work");
+    db.finish(turn, None).unwrap();
+    let claim = workspace_claim(&db, "owner");
+    let generation = db.workspace_hold(&claim).unwrap();
+    for kind in [
+        ProcessKind::Background,
+        ProcessKind::Terminal,
+        ProcessKind::Detached,
+    ] {
+        assert!(db.process_start(turn, "late", kind, "worker").is_err());
+        assert!(
+            db.step_process_start(turn, "c1", "c1:late", kind, "worker")
+                .is_err()
+        );
+    }
+    assert_eq!(db.workspace_hold(&claim).unwrap(), generation);
+    assert_eq!(db.running_processes().unwrap(), 0);
+}
+
+#[test]
+fn a_step_registration_after_finish_needs_its_own_live_lift() {
+    let mut db = db();
+    stepping_bot(&mut db, false, None);
+    let turn = running_call(&mut db);
+    let (lift, _) = db
+        .lift(turn, "c1", None, Some(&result("yield")), &[], epoch_now())
+        .unwrap()
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    let moved = db
+        .begin(
+            "Lead",
+            "move",
+            "move",
+            true,
+            &TurnOptions {
+                workspace: Some("/other".to_owned()),
+                ..Default::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(moved, None).unwrap();
+    db.create("owner", Some("/synthetic"), binding()).unwrap();
+    let claim = workspace_claim(&db, "owner");
+    // A display name must never prove which call still owns the step.
+    let start = |db: &mut Database, call: &str| {
+        db.step_process_start(turn, call, "c1:0", ProcessKind::Terminal, "worker")
+    };
+    assert!(start(&mut db, "different").is_err());
+    let command = start(&mut db, "c1").unwrap();
+    assert!(db.lifted_stop("Lead", lift).unwrap().is_some());
+    assert!(start(&mut db, "c1").is_err());
+    assert_eq!(
+        db.workspace_hold(&claim).unwrap_err().code,
+        "workspace_in_use"
+    );
+    db.process_finish(command, &json!({"exit_code":0}), false, &[], &[])
+        .unwrap();
+    db.workspace_hold(&claim).unwrap();
+    assert!(start(&mut db, "c1").is_err());
+}
+
+#[test]
+fn a_lift_without_a_recoverable_folder_never_runs_in_the_new_binding() {
+    let (mut db, path) = file_db("work-unknown-lift");
+    let turn = gated_turn(&mut db, None);
+    let (item, call) = shell_call("fc_1", "s1", "true");
+    db.append(turn, vec![item], std::slice::from_ref(&call), None)
+        .unwrap();
+    let now = epoch_now();
+    let (process, _) = db
+        .lift(turn, "s1", Some(&call), None, &[], now)
+        .unwrap()
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(BEFORE_WORKSPACES).unwrap();
+    conn.execute("UPDATE bots SET workspace='/new' WHERE name='Bob'", [])
+        .unwrap();
+    conn.execute("UPDATE turns SET workspace=NULL WHERE id=?", [turn])
+        .unwrap();
+    conn.execute(
+        "UPDATE messages SET delivery='steer', workspace=NULL WHERE id=?",
+        [turn],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM events WHERE turn=? AND kind='accepted'",
+        [turn],
+    )
+    .unwrap();
+    let mut db = Database::initialize(conn).unwrap();
+    assert_eq!(allow(&mut db, turn, "s1").unwrap().lifted, Some(process));
+    let Lifted::Ended { result, .. } = db.lifted_check(process, now, false).unwrap() else {
+        panic!("missing original folder must fail the call, not launch it");
+    };
+    assert_eq!(result["error"], "workspace_unknown");
+    assert!(db.lifted_waiting().unwrap().is_empty());
+    assert!(matches!(
+        db.lifted_check(process, now, false).unwrap(),
+        Lifted::Gone
+    ));
+    drop(db);
+    let _ = std::fs::remove_file(history_index::path(&path));
+    let _ = std::fs::remove_file(path);
 }

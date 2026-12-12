@@ -60,6 +60,7 @@ class WorkspaceReadiness(ModelFixture):
         self.assertEqual(record, self.claim | dict(generation=seq, needed=True))
         self.assertIn('error', self.c.request('workspace_ready', **self.claim, generation=seq + 1))
         self.assertTrue(self.model.requests.empty())
+        self.assertEqual(self.ok('stats')['active_turns'], 0)
         self.release(seq)
         for entry in [first, second]:
             self.completed(entry['message'])

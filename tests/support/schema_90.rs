@@ -113,6 +113,9 @@ pub const UNSPLIT: &str = concat!(
             END)) FROM json_each(senders.quotes) q)
         WHERE quotes IS NOT NULL;
     INSERT OR IGNORE INTO retained_turns(turn,bot) SELECT id,bot FROM messages WHERE turn IS NULL OR turn<>id;
+    DROP TRIGGER workspace_started;
+    DROP TRIGGER workspace_ended;
+    DROP TABLE workspace_processes;
     DROP TABLE turns;
     DROP TABLE messages;
     ALTER TABLE turns_whole RENAME TO turns;

@@ -36,6 +36,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
                        ' AND t.bot IN (SELECT value FROM json_each(:names)) AND +t.started_ms < :until'),
             '{from}': ('name > ?1', "name >= max(?1 || char(1), ?5) AND name < ?5 || CAST(x'ff' AS TEXT) AND name GLOB ?3",
                        'name > ?1 AND name IN (SELECT value FROM json_each(?6))'),
+            '{filter}': ('', 'AND h.bot_id=?2'),
             '{maker}': ('', ' AND created_by_id = ?4'),
             '{activity}': ('', ' AND closed_ms IS NULL', ' AND running_turn IS NOT NULL',
                            ' AND running_turn IS NOT NULL AND +closed_ms IS NULL'),
@@ -128,7 +129,8 @@ def main():
         print(__doc__)
         return 2
     root = Path(__file__).resolve().parent.parent
-    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/db/relations.rs', 'src/store/artifact.rs')
+    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/db/relations.rs',
+               'src/store/db/workspace.rs', 'src/store/artifact.rs')
     source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in modules)
     # One-time migrations may read a whole table by design; audit the runtime
     # paths. Every `fn migrate*` is one, including the backfills it calls.

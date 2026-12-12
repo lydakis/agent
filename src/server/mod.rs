@@ -24,7 +24,7 @@ use agent_runtime::{
     store::{
         Answer, Binding, Bot, Decision, Delivery, ENV_JSON, FOLDERS_JSON, Fork, Gate, MAX_GATES,
         Publication, RULES_JSON, Replaced, Settings, Started, Step, Stepped, Store, TurnOptions,
-        Waiting, Wake, carry,
+        Waiting, Wake, WorkspaceClaim, carry,
     },
     tools::{
         ANSWERED_ARGUMENTS, Choice, DECLARED_BYTES, Declare, MAX_DECLARED, Outcome, Prepared,
@@ -1229,6 +1229,25 @@ enum Command {
         #[serde(default)]
         bot: Option<String>,
     },
+    /// Reserve an idle, exclusive workspace before taking it offline.
+    WorkspaceHold(WorkspaceClaim),
+    /// Only a hint for a controller choosing a candidate. Never a reservation.
+    WorkspaceCheck(WorkspaceClaim),
+    /// Holds in generation order, for a controller reconnecting.
+    WorkspaceHolds {
+        #[serde(default)]
+        after: i64,
+        bot_id: Option<i64>,
+    },
+    /// A controller's attestation that this exact binding is ready.
+    WorkspaceReady {
+        bot: String,
+        bot_id: i64,
+        workspace: String,
+        root: String,
+        request_id: String,
+        generation: i64,
+    },
     /// What runs for the bots `bot` names, a name or a GLOB pattern, or
     /// for every bot: each background, terminal and detached command still
     /// running and each call a message lifted that waits on, by bot and
@@ -1521,6 +1540,7 @@ impl Command {
                 | Command::ToolCalls { .. }
                 | Command::Pauses { .. }
                 | Command::Held { .. }
+                | Command::WorkspaceHolds { .. }
                 | Command::Processes { .. }
         )
     }
@@ -1604,6 +1624,9 @@ impl Command {
             | Command::Relations { bot, .. }
             | Command::Flagged { bot, .. }
             | Command::StopProcess { bot, .. }
+            | Command::WorkspaceCheck(WorkspaceClaim { bot, .. })
+            | Command::WorkspaceHold(WorkspaceClaim { bot, .. })
+            | Command::WorkspaceReady { bot, .. }
             | Command::ProcessOutput { bot, .. } => Some(bot),
             Command::Close { bot, .. }
             | Command::Audit { bot, .. }
@@ -1612,6 +1635,7 @@ impl Command {
             | Command::RetryHeld { bot, .. }
             | Command::Processes { bot, .. } => bot.as_deref(),
             Command::MessagePairs { .. }
+            | Command::WorkspaceHolds { .. }
             | Command::AuditTrim { .. }
             | Command::StoreShrink { .. }
             | Command::Usage { .. }
@@ -1709,6 +1733,10 @@ impl Command {
             Command::Resume { .. } => "resume",
             Command::Held { .. } => "held",
             Command::RetryHeld { .. } => "retry_held",
+            Command::WorkspaceHold(_) => "workspace_hold",
+            Command::WorkspaceCheck(_) => "workspace_check",
+            Command::WorkspaceHolds { .. } => "workspace_holds",
+            Command::WorkspaceReady { .. } => "workspace_ready",
             Command::Processes { .. } => "processes",
             Command::StopProcess { .. } => "stop_process",
             Command::ProcessOutput { .. } => "process_output",
@@ -2173,6 +2201,8 @@ struct Write {
 enum Then {
     /// Answer with what the write returned.
     Reply,
+    /// A successful release may have promoted a message to ready.
+    WorkspaceReady,
     /// A call taken: refused if the daemon began stopping meanwhile.
     Taken,
     /// An answer to a call or a gate: wake what waits on it, then reply.
@@ -4832,6 +4862,10 @@ impl Service {
             Command::Resume { .. } => return refuse("resume a pause"),
             // What held a turn is the person's to fix, outside any sandbox.
             Command::RetryHeld { .. } => return refuse("retry held turns"),
+            Command::WorkspaceHold(_)
+            | Command::WorkspaceCheck(_)
+            | Command::WorkspaceReady { .. }
+            | Command::WorkspaceHolds { .. } => return refuse("manage workspace holds"),
             // A companion runs as the daemon does, outside any sandbox.
             Command::Companions { .. } => return refuse("manage the daemon's companions"),
             // Its socket's name is the daemon's: nothing to hold.
@@ -7284,6 +7318,10 @@ impl Service {
     fn written(&mut self, then: Then, done: Option<Written>) -> Option<Result<Value>> {
         match (then, done) {
             (Then::Reply, Some(Written::Value(result))) => Some(result),
+            (Then::WorkspaceReady, Some(Written::Value(result))) => {
+                self.ready_hint |= result.is_ok();
+                Some(result)
+            }
             (Then::Taken, Some(Written::Value(Ok(reply)))) => Some(self.release(reply)),
             (Then::Taken, Some(Written::Value(Err(error)))) => Some(Err(error)),
             // Held by the worker or durable by now; only then does the turn
@@ -8196,6 +8234,71 @@ impl Service {
                         format!("{handle} is not a command of {bot}'s that runs with output kept"),
                     ),
                 }
+            }
+            Command::WorkspaceCheck(claim) => {
+                name("request_id", &claim.request_id)?;
+                let store = store.clone();
+                self.write(session, output, id, Then::Reply, async move {
+                    Written::Value(
+                        store
+                            .op("workspace_check", move |db| {
+                                db.workspace_check(&claim)
+                                    .map(|generation| json!({"generation":generation}))
+                            })
+                            .await,
+                    )
+                })
+            }
+            Command::WorkspaceHold(claim) => {
+                name("request_id", &claim.request_id)?;
+                let store = store.clone();
+                self.write(session, output, id, Then::Reply, async move {
+                    Written::Value(
+                        store
+                            .op("workspace_hold", move |db| {
+                                db.workspace_hold(&claim)
+                                    .map(|generation| json!({"generation":generation}))
+                            })
+                            .await,
+                    )
+                })
+            }
+            Command::WorkspaceHolds { after, bot_id } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("workspace_holds", move |db| {
+                            db.workspace_holds(after, bot_id)
+                        })
+                        .await
+                })
+            }
+            Command::WorkspaceReady {
+                bot,
+                bot_id,
+                workspace,
+                root,
+                request_id,
+                generation,
+            } => {
+                let claim = WorkspaceClaim {
+                    bot,
+                    bot_id,
+                    workspace,
+                    root,
+                    request_id,
+                };
+                let store = store.clone();
+                self.write(session, output, id, Then::WorkspaceReady, async move {
+                    Written::Value(
+                        store
+                            .op("workspace_ready", move |db| {
+                                db.workspace_ready(&claim, generation)
+                                    .map(|()| json!({"released":true}))
+                            })
+                            .await,
+                    )
+                })
             }
             Command::RetryHeld { bot } => {
                 let retried = self.retry_held(bot).await?;

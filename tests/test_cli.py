@@ -4,6 +4,7 @@ import fcntl
 import functools
 import hashlib
 import http.server
+import itertools
 import shutil
 import sys
 import json
@@ -2104,8 +2105,12 @@ class CliTests(ModelFixture):
     def test_cli_refuses_a_daemon_of_another_protocol(self):
         # `start` and `run` would otherwise start a daemon of their own
         # beside the one that answered.
-        for command in (['ls'], ['start', '--provider', 'openai=responses,http://127.0.0.1:9/v1']):
-            with self.subTest(command=command[0]), tempfile.TemporaryDirectory(dir='/tmp') as directory:
+        commands = (['ls'], ['start', '--provider', 'openai=responses,http://127.0.0.1:9/v1'])
+        # This stack's preliminary 141 must reject its base (133), the
+        # integrated workspace protocol (138), and the adjacent wire.
+        self.assertEqual(PROTOCOL, 141)
+        for command, protocol in itertools.product(commands, (133, 138, PROTOCOL - 1)):
+            with self.subTest(command=command[0], protocol=protocol), tempfile.TemporaryDirectory(dir='/tmp') as directory:
                 path = Path(directory)/'daemon.sock'
                 with socket.socket(socket.AF_UNIX) as listener:
                     listener.bind(str(path))
@@ -2116,7 +2121,7 @@ class CliTests(ModelFixture):
                                                env=clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     try:
                         with listener.accept()[0] as peer:
-                            peer.sendall((json.dumps(dict(event='ready', protocol=PROTOCOL - 1))+'\n').encode())
+                            peer.sendall((json.dumps(dict(event='ready', protocol=protocol))+'\n').encode())
                             stdout, stderr = process.communicate(timeout=5)
                         self.assertEqual(process.returncode, 1)
                         self.assertIn(b'daemon_protocol_mismatch', stderr)
@@ -2124,7 +2129,7 @@ class CliTests(ModelFixture):
                         if command[0] == 'start':
                             # Which daemon holds the socket, so a caller can tell an older one from a newer.
                             held = json.loads(stdout)
-                            self.assertEqual((held['protocol'], held['socket']), (PROTOCOL - 1, str(path)))
+                            self.assertEqual((held['protocol'], held['socket']), (protocol, str(path)))
                         else:
                             self.assertEqual(stdout, b'')
                     finally:
