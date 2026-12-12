@@ -752,10 +752,21 @@ folder (`agent run --workspace`) comes back with the next message Sonny sends it
 its own, history and all. When Sonny runs in a Rex block (`rex` found as
 `$REX`, on the PATH, or in the Mac app), a Herdr pane (`herdr` found as
 `$HERDR` or on the PATH) or a cmux tab (`cmux` found as the tab's own CLI,
-on the PATH, or in the Mac app), the project gets one home there: in Rex a
-session (the one Sonny was opened in, else the one the lead is in, else one
-labelled with the project's name), in Herdr or cmux a workspace, chosen the
-same way. A task the lead (or one of its tasks) starts gets a window there
+on the PATH, or in the Mac app), the project gets one home there: in Rex
+the terminal's session, in Herdr or cmux a workspace.
+
+In [Rex 1.x](https://www.superlogical.com/rex/docs/automate/cli#command-targets),
+Sonny keeps the terminal's full `REX_BLOCK` ID. Move its tab to another
+session and `sonny where`, new task tabs and splits follow the block.
+If Rex can't find that block, Sonny doesn't pick another session or
+create one. You can still read the agent in Sonny. SSH alone doesn't
+select Rex. An explicit `--rex-host HOST` asks for the project's home
+on that server instead: the session with its lead, else one labelled
+with the project's name, created if missing. New Rex tabs use automatic
+titles. Sonny does not rename an existing tab or overwrite a custom
+name on the terminal pane you opened it in.
+
+A task the lead (or one of its tasks) starts gets a window there
 (a Herdr tab; in cmux a tab in the lead's pane) running Sonny on that task,
 without taking focus, its block (pane, cmux tab) labelled with the task's
 name, when someone asks for one: an agent that shows it (`show_agent`),
@@ -809,12 +820,12 @@ window used last of those showing it is, that Herdr or cmux workspace or
 Rex session; a task no window shows goes where the agent that made it is
 spoken to; and only a lead's own window, or one in the same home, opens
 tabs for its new tasks. An agent no window shows, made by none that is,
-goes by the project's window used last. A task's window keeps the home it
-opened in. This is tmux's rule for a command that names no client, the one
+goes by the project's window used last. This is tmux's rule for a command that names no client, the one
 used most recently, taken per agent. So with the lead in a bare terminal and
 another lead of the project in Rex, each acts where it is spoken to: the
 first's calls open nothing anywhere and say nothing opened would be seen,
-while the Rex lead opens its tasks' tabs as before. With every window closed, the last one used still names the place. A
+while the Rex lead opens its tasks' tabs as before. With every window closed,
+the last one used still names the place; a Rex block must still exist. A
 project whose lead is in no multiplexer gets none, and its agents get no
 layout skill. A tab asked for stays until you or an agent close it, or the
 task is closed, done. With `task_tabs = "every"`, a task's window
