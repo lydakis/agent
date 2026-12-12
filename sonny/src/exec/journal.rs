@@ -19,6 +19,7 @@
 //! call runs as, written before it is asked for, so a script run again
 //! takes up the step it was running), `result` (what a call returned,
 //! written before the script sees it), `load` (what `load()` read),
+//! `cut` (a torn record prevented proving a serial tail),
 //! `yielded` (the call was handed back to the model) and `end` (the answer,
 //! once the script ended). Each is written whole by one `write`, which a
 //! process that dies leaves in the file: only a stop of the machine itself
@@ -124,6 +125,10 @@ pub struct Replay {
     pub answered: HashSet<u64>,
     /// The daemon step each call that runs as one runs as, by its number.
     pub steps: HashMap<u64, String>,
+    /// A lone last call made after every earlier result was delivered,
+    /// immediately followed by its step ID and nothing else. Derived from
+    /// the locked file, never an assertion supplied by the script.
+    pub sequential_tail: Option<u64>,
     pub loads: VecDeque<Option<String>>,
     pub yielded: bool,
     pub end: Option<Value>,
@@ -189,7 +194,7 @@ impl Journal {
     pub fn claim(path: &Path) -> Claim {
         let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .open(path)
         else {
             return Claim::None;
@@ -197,14 +202,9 @@ impl Journal {
         if !lock(&file) {
             return Claim::Held;
         }
-        let Some((replay, whole)) = read(&file) else {
+        let Some(replay) = read(&file) else {
             return Claim::None;
         };
-        // A record cut short goes, so the next is written on a line of its
-        // own.
-        if file.set_len(whole).is_err() {
-            return Claim::None;
-        }
         if replay
             .start
             .as_ref()
@@ -302,30 +302,46 @@ impl Journal {
     }
 }
 
-/// Read a journal, and how many of its bytes are whole records. A last
-/// line cut short, as a process that died while writing it leaves, is no
-/// record; any other line that does not read makes the journal
-/// unreadable.
-fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
+/// Read to EOF, where the locked descriptor will next write. A torn
+/// last record is not a result. Keep evidence that something followed
+/// even across another crash before the replay delivers anything.
+fn read(file: &std::fs::File) -> Option<Replay> {
     let mut replay = Replay::default();
     let mut reader = std::io::BufReader::new(file);
     let (mut whole, mut line) = (0u64, Vec::new());
+    let mut sequential = None;
     loop {
         line.clear();
         let read = reader.read_until(b'\n', &mut line).ok()?;
         // Every record is written whole with its newline: a line without
         // one is the last, cut short.
-        if read == 0 || line.last() != Some(&b'\n') {
+        if read == 0 {
             break;
         }
+        replay.sequential_tail = None;
+        if line.last() != Some(&b'\n') {
+            use std::io::{Seek, SeekFrom};
+            // Never truncate to a complete step alone, even transiently:
+            // another stop then could manufacture a clean serial tail.
+            let mut end = file;
+            file.set_len(whole + 1).ok()?;
+            end.seek(SeekFrom::Start(whole)).ok()?;
+            end.write_all(b"{\"t\":\"cut\"}\n").ok()?;
+            break;
+        }
+        let previous = sequential.take();
         let record: Value = serde_json::from_slice(&line).ok()?;
         let at = whole;
         whole += read as u64;
         match record["t"].as_str()? {
+            "cut" => (),
             "start" => replay.start = Some(record),
             "call" => {
                 if record["n"].as_u64()? != replay.calls.len() as u64 + 1 {
                     return None;
+                }
+                if replay.answered.len() == replay.calls.len() {
+                    sequential = Some(replay.calls.len() as u64 + 1);
                 }
                 let tool = record["tool"].as_str()?.to_owned();
                 replay
@@ -334,7 +350,7 @@ fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
             }
             "result" => {
                 let call = record["n"].as_u64()?;
-                if call > replay.calls.len() as u64 || !replay.answered.insert(call) {
+                if call == 0 || call > replay.calls.len() as u64 || !replay.answered.insert(call) {
                     return None;
                 }
                 record["now_ms"].as_u64()?;
@@ -347,11 +363,13 @@ fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
             }
             "step" => {
                 let call = record["n"].as_u64()?;
-                if call > replay.calls.len() as u64 {
+                if call == 0 || call > replay.calls.len() as u64 {
                     return None;
                 }
                 let step = record["step"].as_str()?.to_owned();
-                replay.steps.insert(call, step);
+                if replay.steps.insert(call, step).is_none() && previous == Some(call) {
+                    replay.sequential_tail = Some(call);
+                }
             }
             "load" => replay
                 .loads
@@ -362,7 +380,7 @@ fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
             _ => return None,
         }
     }
-    Some((replay, whole))
+    Some(replay)
 }
 
 /// Remove the journal of a call that is answered or let go.
@@ -508,6 +526,48 @@ mod tests {
         go.write_all(&[0]).unwrap();
         assert!(started.join().unwrap().unwrap().success());
         assert!(taken, "the journal let go is still held");
+    }
+
+    #[test]
+    fn a_torn_or_concurrent_frontier_never_proves_a_serial_tail() {
+        let dir = scratch("serial");
+        let at = path(&dir, 1, "c");
+        for (answer_first, extra, tail) in [
+            (true, "", Some(2)),
+            (false, "", None),
+            (true, "partial", None),
+            (true, "{\"t\":\"yielded\"}\n", None),
+        ] {
+            let journal = Journal::begin(at.clone()).unwrap();
+            journal.start(json!({"t":"start","v":VERSION}));
+            journal.calls(&[(1, "a".into(), "h1".into())]);
+            if answer_first {
+                journal.result(&Given {
+                    call: 1,
+                    now_ms: 4,
+                    raw: "yes".into(),
+                    counted: None,
+                });
+            }
+            journal.calls(&[(2, "b".into(), "h2".into())]);
+            journal.step(2, "original");
+            drop(journal);
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&at)
+                .unwrap()
+                .write_all(extra.as_bytes())
+                .unwrap();
+            let Claim::Taken(journal) = Journal::claim(&at) else {
+                panic!("unclaimed")
+            };
+            assert_eq!(journal.replay.lock().unwrap().sequential_tail, tail);
+            drop(journal);
+            let Claim::Taken(again) = Journal::claim(&at) else {
+                panic!("unclaimed")
+            };
+            assert_eq!(again.replay.lock().unwrap().sequential_tail, tail);
+        }
     }
 
     #[test]

@@ -1179,30 +1179,44 @@ impl Steps {
         else {
             return Err(format!("tools.{name} runs only on this machine"));
         };
-        let Issue { n, replay, sent } = issue;
+        let Issue {
+            n,
+            replay,
+            tail,
+            mut sent,
+        } = issue;
         let began = Instant::now();
-        if let Some(step) = replay {
+        let step = if let Some(step) = replay {
             let asked = json!({"bot":bot,"turn":turn,"call_id":call_id,"step":step});
-            return match self.answer("rejoin_step", client, asked, sent).await {
-                Ok(reply) => Ok(step_ended(name, &reply, began)),
-                // Even a known absent effect cannot be inserted after
-                // later siblings that may already have run.
-                Err(error) if error.code == "step_not_started" => Err(format!(
-                    "tools.{name} was interrupted before it ran; later operations may already have run"
-                )),
-                Err(error) => Err(format!(
-                    "tools.{name} could not rejoin its step: {error}; it may have run"
-                )),
-            };
-        }
-        let step = format!(
-            "{}.{}",
-            self.run,
-            self.next.fetch_add(1, Ordering::SeqCst) + 1
-        );
-        if let Some(journal) = &self.journal {
-            journal.step(n, &step);
-        }
+            // Only a proved serial tail can be sent for the first time.
+            // Keep its place through the lookup, and reuse the very same
+            // ID so a racing original submission cannot duplicate it.
+            let receipt = if tail { None } else { sent.take() };
+            match self.answer("rejoin_step", client, asked, receipt).await {
+                Ok(reply) => return Ok(step_ended(name, &reply, began)),
+                Err(error) if error.code == "step_not_started" && tail => step,
+                Err(error) if error.code == "step_not_started" => {
+                    return Err(format!(
+                        "tools.{name} was interrupted before it ran; later operations may already have run"
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "tools.{name} could not rejoin its step: {error}; it may have run"
+                    ));
+                }
+            }
+        } else {
+            let step = format!(
+                "{}.{}",
+                self.run,
+                self.next.fetch_add(1, Ordering::SeqCst) + 1
+            );
+            if let Some(journal) = &self.journal {
+                journal.step(n, &step);
+            }
+            step
+        };
         let asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
             "step": step, "name": name, "arguments": arguments});
         let reply = self
@@ -3354,6 +3368,10 @@ impl Run {
         let mut flying: HashMap<u64, (Abort<()>, usize, usize)> = HashMap::new();
         let mut pending = VecDeque::new();
         let mut after: Option<oneshot::Receiver<()>> = None;
+        let tail = self
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.replay.lock().unwrap().sequential_tail);
         let mut reserved = 0usize;
         // The calls running when the host stopped, to be told so once the
         // journal is used up.
@@ -3462,12 +3480,18 @@ impl Run {
                     } else {
                         (None, None)
                     };
+                    let tail = tail == Some(n) && self.shared.count.load(Ordering::SeqCst) == n;
                     let (caller, given) = (self.caller(), given.clone());
                     let call = self.host.spawn(async move {
                         if let Some(previous) = previous {
                             let _ = previous.await;
                         }
-                        let issue = Issue { n, replay, sent };
+                        let issue = Issue {
+                            n,
+                            replay,
+                            tail,
+                            sent,
+                        };
                         let (raw, counted, place) = caller.call(issue, tool, arguments).await;
                         let _ = given.send((n, raw, counted, place));
                     });
@@ -3717,6 +3741,7 @@ fn pending_cost(tool: &str, arguments: &str) -> usize {
 struct Issue {
     n: u64,
     replay: Option<String>,
+    tail: bool,
     sent: Option<oneshot::Sender<()>>,
 }
 
@@ -6392,6 +6417,66 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
     /// What a script printed, past its head.
     fn printed(said: &str) -> &str {
         said.split_once("Output:\n").unwrap().1
+    }
+
+    #[tokio::test]
+    async fn only_a_proven_not_started_tail_is_submitted_with_its_original_id() {
+        let dir = scratch("replay-tail");
+        let hub = hub(&dir).await;
+        let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
+        let path = journal::path(&dir.join("journals"), 7, "c1");
+        let run = |journal| {
+            let (client, dir, hub) = (client.clone(), dir.clone(), hub.clone());
+            async move {
+                let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+                run_keeping(
+                    &hub, Some(&dir), &Whole::Saved(Some(&dir)), "shop.lead",
+                    r#"await tools.shell({command:"a"}); text((await tools.shell({command:"b"})).content[0].text);"#,
+                    Duration::from_secs(30), Some(steps), Some(journal),
+                ).await.unwrap()
+            }
+        };
+        for id in ["absent", "lost", "finished"] {
+            let first = run(Journal::begin(path.clone()).unwrap()).await;
+            assert!(first.as_str().unwrap().ends_with("ran b"));
+            while asked.try_recv().is_ok() {}
+            rewrite(&path, |line| match line["t"].as_str() {
+                Some("end") => None,
+                Some("result") if line["n"] == 2 => None,
+                Some("step") if line["n"] == 2 => Some(json!({"t":"step","n":2,"step":id})),
+                _ => Some(line.clone()),
+            });
+            let Claim::Taken(journal) = Journal::claim(&path) else {
+                panic!("unclaimed")
+            };
+            assert_eq!(journal.replay.lock().unwrap().sequential_tail, Some(2));
+            let second = run(*journal).await;
+            let mut ops = vec![];
+            while let Ok(ask) = asked.try_recv() {
+                if matches!(ask["op"].as_str(), Some("run_step" | "rejoin_step")) {
+                    assert_eq!(ask["step"], id);
+                    if ask["op"] == "run_step" {
+                        assert_eq!(ask["arguments"]["command"], "b");
+                    }
+                    ops.push(ask["op"].clone());
+                }
+            }
+            let said = second.as_str().unwrap();
+            if id == "absent" {
+                assert_eq!(ops, ["rejoin_step", "run_step"]);
+                assert!(said.ends_with("ran b"), "{said}");
+            } else {
+                assert_eq!(ops, ["rejoin_step"]);
+                assert!(
+                    if id == "lost" {
+                        said.contains("may have run")
+                    } else {
+                        said.ends_with("kept")
+                    },
+                    "{said}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

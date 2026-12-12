@@ -4764,7 +4764,12 @@ call keeps it, a command's stream kept apart null and named
 `step_not_started` says the daemon never
 started that step, as for one sent as the daemon stopped. A client
 must not splice a new effect after siblings that depended on it;
-Sonny reports an interruption instead of retrying it.
+Sonny reports an interruption unless the locked journal ends in
+one call after every earlier result, immediately followed by its
+step ID, with no trailing record or bytes, and replay issued no
+later call. Only that serial tail, and only on `step_not_started`,
+may be submitted with its original ID. A duplicate ID cannot start
+again. An uncertain outcome is never retried.
 `tool_outcome_unknown` says it started and its end was lost, as
 for one a crashed daemon was running. It is admitted as
 `run_step` is. Rejoining one child neither replaces the reply sink of
