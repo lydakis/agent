@@ -563,14 +563,25 @@ the pacer, as Bedrock does.
 one daemon against a real provider, resubmitting each bot as soon as its turn
 finishes whatever the outcome. It records completed and failed turns by error
 code per 30 s window with latency percentiles, daemon RSS, threads, and open
-files every 10 s, store growth, and token totals from the retained turn records.
-The reader timestamps completions, so time spent processing earlier replies
-does not affect the window or latency. The last window uses its actual
-duration. A refused submission ends the run because it has no completion
-event. Fleet, sustained and soak runs use nearest-rank percentiles.
+files every 10 s, and store growth. The reader timestamps completions, so
+time spent processing earlier replies does not affect the window or latency.
+The last window uses its actual duration. A refused submission ends the run
+because it has no completion event. Fleet, sustained and soak runs use
+nearest-rank percentiles.
+
+At the end of `--minutes` the driver shuts down the daemon without waiting
+for outstanding turns to finish. Only finishes received before the cutoff
+count. The `unfinished` object maps each remaining bot to its message number.
+These turns do not count as failures. The store keeps their history, and
+reopening it can resume work and incur provider charges. After shutdown the
+driver reads `totals` from turns that finished within the window.
+`--keep-turns` prunes older events and tool records. The turn rows used for
+these totals stay in the store.
+
 `--context-items` (default 8) keeps requests the same size as histories grow.
-Paid and explicitly invoked; results are `sustained_v1` records with the
-binary hash. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
+This paid check runs only when invoked. Results use `sustained_v2` and
+include the binary hash. The older `sustained_v1` runs waited for outstanding
+turns and could include later finishes. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
 
 ```sh
 .local/venv/bin/python -m bench.sustained --bots 64 --minutes 5 \
