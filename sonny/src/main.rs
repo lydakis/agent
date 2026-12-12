@@ -7941,6 +7941,10 @@ struct App {
     /// The Sonny installed while this window was open, which it reopens on
     /// once it quits ([`update::installed_since`]).
     reopen_on: Option<PathBuf>,
+    /// Survives transient notices and a busy window's status row. The
+    /// complete recovery location must be readable even on a narrow screen.
+    upgrade_problem: Option<String>,
+    key_reader: Option<tokio::task::JoinHandle<()>>,
     /// Auto update's check and what it found, for the footer; none while
     /// it is off or does not update this Sonny.
     auto_update: Option<auto_update::Watch>,
@@ -10381,6 +10385,8 @@ impl App {
             told_keeps: false,
             heard: false,
             reopen_on: None,
+            upgrade_problem: None,
+            key_reader: None,
             auto_update: None,
             started: Instant::now(),
             fleet: None,
@@ -10707,10 +10713,13 @@ impl App {
         // frame is typed ahead ([`App::typed_ahead`]), as is what was
         // typed while the window before went to this agent, first.
         let keys = match self.arriving.as_mut() {
-            Some(arriving) => arriving.keys.take().expect("one key reader"),
+            Some(arriving) => {
+                self.key_reader = arriving.reader.take();
+                arriving.keys.take().expect("one key reader")
+            }
             None => {
                 let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
-                tokio::spawn(read_keys(keys_tx));
+                self.key_reader = Some(tokio::spawn(read_keys(keys_tx)));
                 keys
             }
         };
@@ -10773,6 +10782,9 @@ impl App {
         if let Some(lane) = self.lane.take() {
             let _ = lane.await;
         }
+        // A refusal can land as the lane closes. Restore its words,
+        // quotes and pictures before checking capacity or saving them.
+        self.wrote();
         for siding in std::mem::take(&mut self.siding) {
             let _ = siding.await;
         }
@@ -10912,7 +10924,7 @@ impl App {
                 match self.restore_upgrade(&path) {
                     Ok(ready) => installed = Some(ready),
                     Err(why) => {
-                        self.notice = Some(format!(
+                        self.upgrade_problem = Some(format!(
                             "draft not restored: {why}{}",
                             recovery(Some(&path))
                         ))
@@ -10942,7 +10954,7 @@ impl App {
                         if let Some(ready) = installed.take()
                             && let Err(why) = ready.finish()
                         {
-                            self.notice = Some(why);
+                            self.upgrade_problem = Some(why);
                             changed = true;
                         }
                     }
@@ -10952,6 +10964,13 @@ impl App {
                         failed_draws += 1;
                         self.stale = true;
                         changed = true;
+                        if restoring {
+                            // No key can enter the ordinary loop between
+                            // attempts at the first restored frame.
+                            tokio::time::sleep(DRAW_EVERY).await;
+                            keyed = true;
+                            continue;
+                        }
                     }
                     Err(error) => {
                         let path = installed.as_ref().map(|ready| ready.path());
@@ -10989,6 +11008,17 @@ impl App {
                     self.finish_writes().await;
                     if self.reopen_on.is_some() {
                         self.all_ready().await;
+                        // The upgrade owns the terminal now. Stop and join
+                        // the only reader *before* draining, so a slow save
+                        // cannot swallow input into a discarded receiver.
+                        // The terminal buffers further input for the next
+                        // reader (or this window again if saving fails).
+                        let reader = self.key_reader.take();
+                        let restart = reader.is_some();
+                        if let Some(reader) = reader {
+                            reader.abort();
+                            let _ = reader.await;
+                        }
                         if let Some(event) = held.take() {
                             self.typed_ahead.push(event);
                         }
@@ -11001,8 +11031,13 @@ impl App {
                                 self.quit = false;
                                 self.upgraded = true;
                                 self.retry = None;
-                                self.notice =
-                                    Some(format!("upgrade paused; keep this window open: {why}"));
+                                self.upgrade_problem = Some(format!("upgrade paused: {why}"));
+                                if restart {
+                                    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+                                    keys = receive;
+                                    self.key_reader = Some(tokio::spawn(read_keys(send)));
+                                }
+                                restoring = true;
                                 keyed = true;
                                 continue;
                             }
@@ -21642,6 +21677,14 @@ impl App {
             }
             return;
         }
+        // A failed handoff has no live connection on which a key
+        // could act. Keep text for recovery but never submit it.
+        if self.upgraded
+            && self.upgrade_problem.is_some()
+            && matches!(&event, Event::Key(pressed) if pressed.code == KeyCode::Enter)
+        {
+            return;
+        }
         // Going to another agent: Esc stays here, and no other key reaches
         // the window left behind, nor counts as acted on it (a list it
         // reads for still shows). What is typed is kept for where the
@@ -27721,6 +27764,12 @@ impl App {
         let mut headings = self.quoting_over(heading);
         let answering_row = self.answering_over(heading);
         let answered = answering_row.is_some() && !self.new_brief();
+        if let Some(why) = &self.upgrade_problem {
+            headings.extend(transcript::wrap_cell(
+                Line::from(why.clone()),
+                heading.saturating_sub(2),
+            ));
+        }
         headings.extend(answering_row);
         // The newest over the words, the room kept for one row of them.
         let heading_room = room.saturating_sub(1);
@@ -29178,6 +29227,13 @@ impl App {
     /// The status row as [`App::status_row`] says, its parts given way
     /// to `width` but not yet cut to it.
     fn status_parts(&self, width: usize) -> Line<'static> {
+        if self.upgrade_problem.is_some() {
+            return Line::from(if self.upgraded {
+                "keep this window open · drafts not saved"
+            } else {
+                "check the private draft file above"
+            });
+        }
         // Upgraded under it, the window reconnects no more: reopening it
         // is all there is to do, and the row says so alone.
         if self.upgraded {

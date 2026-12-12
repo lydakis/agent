@@ -396,6 +396,7 @@ pub(super) fn mute_key(event: &Event) -> bool {
 }
 
 pub(super) struct Arriving {
+    pub(super) reader: Option<tokio::task::JoinHandle<()>>,
     pub(super) keys: Option<UnboundedReceiver<Event>>,
     pending: Box<Pending>,
 }
@@ -547,7 +548,7 @@ impl Drafts {
         for event in std::mem::take(&mut self.next.as_mut().expect("switch target").ahead) {
             let _ = send.send(event);
         }
-        tokio::spawn(read_keys(send));
+        let reader = tokio::spawn(read_keys(send));
         let mut screen = None;
         let paint = |opening: &Opening| {
             let first = screen.is_none();
@@ -564,8 +565,10 @@ impl Drafts {
             })
             .map_err(|e| e.to_string())
         };
-        let result = self.during(load, keys, paint, mute_left).await?;
-        if result.is_none() {
+        let mut result = self.during(load, keys, paint, mute_left).await?;
+        if let Some((_, arriving)) = &mut result {
+            arriving.reader = Some(reader);
+        } else {
             self.go_back();
         }
         Ok(result)
@@ -654,7 +657,7 @@ impl Drafts {
                 biased;
                 event = keys.recv() => event.ok_or("the terminal closed")?,
                 result = &mut load, if opening.failed.is_none() => match result {
-                    Ok(loaded) => return Ok(Some((loaded, Arriving {keys: Some(keys), pending}))),
+                    Ok(loaded) => return Ok(Some((loaded, Arriving {reader:None,keys: Some(keys), pending}))),
                     Err(why) => {
                         opening.failed = Some(why);
                         paint(opening)?;
