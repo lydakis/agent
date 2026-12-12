@@ -498,7 +498,11 @@ mod tests {
         .unwrap();
         assert!(landed() > before);
         assert!(take(key).unwrap().is_ok());
-        for (row, text) in [(&first, "  first"), (&late, "  second"), (&again, "  first")] {
+        for (row, text) in [
+            (&first, "  first"),
+            (&late, "  second"),
+            (&again, "  first"),
+        ] {
             assert_eq!(ready(&row[0]).unwrap()[0].to_string(), text);
         }
         assert_eq!(ask("  after")[0].to_string(), "  after");
