@@ -16929,6 +16929,19 @@ impl App {
                 }
             }
             "steered" => {
+                // A message sent as nothing ran, taken as a turn of its
+                // own, joined one this window had not heard start: the
+                // person's turn is the one it joined.
+                let joined = data["message"].as_i64().filter(|_| turn.is_some());
+                if joined.is_some() && self.yours == joined {
+                    self.yours = turn;
+                }
+                if let Some(voice) = &mut self.voice
+                    && joined.is_some()
+                    && voice.speaks == joined
+                {
+                    voice.speaks = turn;
+                }
                 // A reply that called nothing would have ended the turn but
                 // for this steer: it is the answer, told now, not once the
                 // turn the steer keeps going ends.
@@ -55596,6 +55609,34 @@ mod tests {
         app.beside_done().await;
         assert_eq!(app.yours, Some(5));
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(5));
+    }
+
+    #[tokio::test]
+    async fn a_spoken_message_that_joined_a_turn_not_yet_heard_is_told_that_turn() {
+        // Nothing ran as far as the window knew, but another client had
+        // started a turn: the words joined it, opening none.
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        let (voice, _hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        app.daemon(turn_event("steered", 3, json!({"message": 5})))
+            .await;
+        assert_eq!(app.yours, Some(3));
+        assert_eq!(app.voice.as_ref().unwrap().speaks, Some(3));
     }
 
     #[tokio::test]
