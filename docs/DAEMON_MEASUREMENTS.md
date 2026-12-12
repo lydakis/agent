@@ -17701,69 +17701,93 @@ or warnings. Burst submission p99 rose 0.39 ms and RSS after one turn
 per bot rose 1.26 MiB. The lower peak under concurrent replay does not
 extend to every memory measurement.
 
-## Fused terminal commit, turn-start context+window read, and deferred context_start (2026-12-12)
+## Fused terminal commit and turn-start reads (2026-12-12, #1764)
 
-Observed 2026-12-12 on Linux x86_64 (two CPUs, Rust 1.100.0, Python 3.12.16,
-psutil 7.2.2, synthetic local provider, no credentials or paid calls). The
-change fuses terminal single-round `append` + `finish` into one pruning writer
-commit (`Database::append_and_finish`), fuses turn-start `running_context` +
-`window_read` into one reader snapshot (`Database::running_context_window`),
-defers `set_context_start` onto the round's append commit unless pre-call
-elision or compaction runs, and sets `disable_nagle_algorithm = True` on
-`bench/synthetic_model.py`.
+The earlier comparison against `e471695` used different SQLite and replay
+code on the two sides. It cannot establish the latency or RSS cost of this
+patch. This rerun holds those changes fixed. It measures the combined
+effect of committing a terminal reply with its finish, reading context and
+window together, and deferring the context start update.
 
-Compared release builds of baseline `e471695` (`23bde63e2215`) and the rebased
-branch `9ab1a74` on `8b9e194` (`a393d5717b11`). Both sides ran against the same
-updated `bench/synthetic_model.py` (`TCP_NODELAY` enabled) so the comparison
-isolates daemon changes.
+Both binaries were built with `cargo build --locked --release --bin agent`
+on Linux x86-64 (four CPUs of quota, Rust 1.100.0, Python 3.12.14,
+psutil 7.2.2). The second build is a local cherry-pick of
+`96fcbcc716d930c9ba2e5d322d60f4f0bb1b64d1` onto the first. Its tree is
+`067d0c1c127e395e86e763caceec4374efe4e7ac`. Both used that tree's
+benchmarks and local synthetic provider with TCP_NODELAY enabled
+(`bench/synthetic_model.py` SHA-256 prefix `ef09d3ce2102`). No paid calls.
 
-### Daemon performance screen
+| Build | Tested commit | Binary SHA-256 prefix |
+| --- | --- | --- |
+| Main | `d0d023fcbdcc72e2838dc79bc82826c543abecbb` | `ae713f7d7d3c` |
+| Main + #1764 | `c3be8efc8dd3513a53e8ad3c77484cda65811dec` | `c282f379f0cb` |
 
-Two alternating rounds reversing build order in round 2: ten 32-bot admission
-and completion bursts each, four 1,000-bot footprint runs, and two 32-bot
-socket echo lifecycle runs (`echo,shell,read,write,edit`), excluding warmups.
+### Daemon screen
 
-| Bench | Measure | Base | Head | Change |
-| --- | --- | ---: | ---: | ---: |
-| admission | lone submit CPU, ms | 72.54 | 75.721 | +4.4% |
-| admission | burst submit p99, ms | 22.899 | 21.933 | -4.2% |
-| completion | finish (count) | 32 | 0 | |
-| completion | release to terminal p99, ms | 41.719 | 33.541 | -19.6% |
-| footprint | finish (count) | 1000 | 0 | |
-| footprint | note_pacing (count) | 1 | 0 | |
-| footprint | window (count) | 1000 | 0 | |
-| footprint | idle RSS, MiB | 16.369 | 18.547 | +13.3% |
-| footprint | per idle bot, KiB | 2.514 | 2.048 | -18.5% |
-| footprint | RSS after a turn each, MiB | 28.211 | 29.656 | +5.1% |
-| footprint | CPU per turn, ms | 1.344 | 1.258 | -6.4% |
-| footprint | written to disk per turn, KiB | 30.446 | 24.964 | -18.0% |
-| lifecycle | CPU, s | 1.155 | 1.095 | -5.2% |
-| lifecycle | p95 turn, ms | 686.789 | 645.309 | -6.0% |
-| lifecycle | peak RSS, MiB | 26.887 | 28.127 | +4.6% |
+The four daemon workloads from the Perf workflow ran in two rounds,
+main first and then patch first. Values are medians of measured runs per
+build, excluding warmups. Each side ran ten 32-bot admission bursts,
+ten 32-bot completion bursts, four 1,000-bot footprint runs and two
+32-bot socket echo lifecycle runs. The runner has no battery sensor,
+so lifecycle recorded external power as unknown on both sides.
 
-The gate reported 0 failures and 0 warnings. In `footprint`, counted store jobs
-per turn fell from 6.007 to 4.006 (-33.3%), commits per turn fell from 0.124
-to 0.090 (-27.4%), and WAL bytes written per turn fell 18.0%. In `completion`,
-32-bot burst commits fell from a median of 4 to 3 and release-to-terminal p99
-fell 19.6%. The +2.18 MiB idle RSS difference reflects intermediate commits
-between `e471695` and `8b9e194` (not per-bot state, which stayed flat at 2.05
-KiB/idle bot).
+| Workload | Measure | Main | Main + #1764 |
+| --- | --- | ---: | ---: |
+| Admission | Lone submit CPU, ms | 57.748 | 54.533 |
+| Admission | Burst submit p99, ms | 4.998 | 4.798 |
+| Completion | Release to terminal p99, ms | 11.621 | 10.921 |
+| Completion | Commits per burst | 4 | 2 |
+| Footprint | Store jobs per turn | 6.009 | 4.008 |
+| Footprint | Commits per turn | 0.236 | 0.157 |
+| Footprint | Written per turn, KiB | 39.758 | 32.650 |
+| Footprint | CPU per completed turn, ms | 0.821 | 0.786 |
+| Footprint | Idle RSS, MiB | 17.443 | 17.170 |
+| Footprint | Idle KiB per bot | 2.278 | 2.432 |
+| Footprint | RSS after a turn each, MiB | 32.035 | 34.252 |
+| Lifecycle | CPU, s | 0.495 | 0.670 |
+| Lifecycle | p95 turn, ms | 712.091 | 585.799 |
+| Lifecycle | Peak daemon RSS, MiB | 28.102 | 29.531 |
 
-### 5-agent local turn latency screen
+`bench.perf_gate.compare` on these four workloads reported zero count
+failures and **one warning**. Lifecycle CPU rose 35.4% across the same
+96 completed turns and restart, replay and fork checks. Both patch runs
+(0.65 and 0.69 s) exceeded both main runs (0.51 and 0.48 s). By the idle
+phase after turns, cumulative CPU was already 0.50 and 0.55 s on the
+patch versus 0.42 and 0.39 s on main. The cause remains open.
 
-Three alternating rounds over 5 bots × 20 sequential turns each (100 measured
-turns per run after 1 warmup turn per bot) against the local synthetic model:
+In the 32-bot completion screen the p99 moved in opposite directions
+between rounds (10.26 to 11.39 ms, then 12.83 to 10.45 ms). The patch
+removed 32 separate finish jobs per burst, and 1,000 each of finish and
+window jobs per footprint run. RSS after the footprint workload rose
+2.22 MiB. The earlier idle RSS increase did not repeat here.
 
-| Condition | Commits/turn | p50, ms | p95, ms | p99, ms |
-| --- | ---: | ---: | ---: | ---: |
-| Base (`synthetic_model` Nagle on) | 3.01 | 65.456 | 74.549 | 78.840 |
-| Base (`TCP_NODELAY`, median of 3) | 3.01 | 23.089 | 29.570 | 33.094 |
-| Head (`TCP_NODELAY`, median of 3) | 2.01 | 16.949 | 24.780 | 28.458 |
+### Turn latency and stored fleet
 
-Enabling `disable_nagle_algorithm = True` removed ~42 ms of Linux TCP delayed
-ACK from local loopback runs. With `TCP_NODELAY` matched on both sides, fusing
-terminal `append`+`finish` and turn-start `context`+`window` eliminated 1 full
-fsync commit per turn (301 -> 201 commits over 100 turns, -33.2%) and reduced
-median single-round turn latency from 23.09 ms to 16.95 ms (-26.6%), with p95
-down 16.2% and p99 down 14.0%.
+Four paired rounds alternated which binary ran first. The five-bot run
+used the stdio client, one warmup text turn per bot, then 20 rounds of
+`hi` in round-robin order, one turn in flight at a time. Latency runs
+from submit to receipt of the terminal event. For the larger store, both
+sides opened copies of the same SQLite snapshot containing 10,000 bots
+created in batches of 64. In each copy, 32 bots reached the synthetic
+provider's hold barrier together. Timing and CPU for this case start
+at release, excluding admission. Idle RSS was sampled after one second
+before any turns and peak RSS is the daemon's Linux VmHWM. Values are
+medians of the four runs on each side.
 
+| Workload | Measure | Main | Main + #1764 |
+| --- | --- | ---: | ---: |
+| 5 bots | Commits per completed turn | 3.01 | 2.01 |
+| 5 bots | CPU per completed turn, ms | 2.029 | 1.694 |
+| 5 bots | Submit to terminal p50 / p95 / p99, ms | 2.905 / 4.813 / 9.009 | 2.379 / 4.891 / 6.868 |
+| 5 bots | Idle / peak RSS, MiB | 18.65 / 22.00 | 19.16 / 22.83 |
+| 10,000 stored, 32 active | Release to terminal p95 / p99, ms | 12.697 / 12.700 | 13.130 / 13.140 |
+| 10,000 stored, 32 active | Completion CPU per turn, ms | 0.401 | 0.405 |
+| 10,000 stored, 32 active | Idle / peak RSS, MiB | 18.70 / 24.96 | 19.55 / 25.87 |
+
+All runs completed every turn. Each five-bot run counted 301 commits on
+main and 201 on the patch for 100 turns, including the stats read. The
+patch lowered p50 in all four pairs, but p95 and p99 each improved in
+only two. Main p99 ranged from 5.19 to 69.38 ms. With 10,000 stored
+bots the patch also lowered p99 in only two pairs. These runs show a
+repeatable reduction in store work. They leave the tail latency benefit
+uncertain and the lifecycle CPU regression unexplained.
