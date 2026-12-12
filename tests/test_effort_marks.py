@@ -126,7 +126,7 @@ class ResponsesEffortMarkTests(Turns, ModelFixture):
         self.model.history_reasoning = None
         for name, refusal in [
                 ('param', b'{"error":{"param":"reasoning.effort","message":"Unsupported value: max"}}'),
-                ('detail', b'{"message":"Unsupported reasoning effort: max"}')]:
+                ('root', b'{"param":"effort","message":"Unsupported value"}')]:
             self.model.effort_refusal = refusal
             turn = client.request('submit', bot='Bob', request_id=name, prompt=name, effort='max')['result']['message']
             end = client.finished(turn)['data']

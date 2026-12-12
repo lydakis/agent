@@ -1286,9 +1286,10 @@ stay as they are.
 `reasoning.effort` with summaries requested, and to Anthropic adaptive thinking
 (`thinking.type: adaptive` with summarized display) plus `output_config.effort`.
 Both families offer these levels; the model decides which it accepts.
-On Responses, a refusal identifying the effort (HTTP 400 or 422, or an
-in-stream validation error) is final as `provider_effort_refused`: no retry
-without replayed reasoning or at a different level.
+A Responses validation error (HTTP 400 or 422 or in-stream) naming
+`reasoning.effort` or `effort` in `param` is final as `provider_effort_refused`.
+A generic 400 may retry without replayed reasoning; it keeps the requested
+level. Message wording never identifies an effort refusal.
 
 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
 (checked 2026-12-12) is `openai/gpt-6.3-astra`, `chatgpt/gpt-6.3-astra`

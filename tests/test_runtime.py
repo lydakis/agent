@@ -4194,7 +4194,7 @@ class RuntimeTests(ModelFixture):
 
     def test_a_400_on_replayed_reasoning_resends_without_it_and_later_turns_leave_it_out(self):
         client = self.client()
-        client.request('create', bot='Bob', workspace=str(self.path))
+        client.request('create', bot='Bob', workspace=str(self.path), effort='max')
         reasoning = {'type': 'reasoning', 'id': 'rs_old', 'summary': [], 'encrypted_content': 'old-state'}
         turn = lambda n, text: client.finished(client.request(
             'submit', bot='Bob', request_id=str(n), prompt=text)['result']['message'])['data']
@@ -4209,6 +4209,8 @@ class RuntimeTests(ModelFixture):
         self.model.refused_reasoning = 'old-state'
         self.assertEqual(turn(2, 'third')['status'], 'completed')
         refused, resent = (self.model.requests.get(timeout=1) for _ in range(2))
+        for request in (refused, resent):
+            self.assertEqual(request['reasoning']['effort'], 'max')
         self.assertIn(reasoning, refused['input'])
         self.assertNotIn('reasoning', [i.get('type') for i in resent['input']])
         self.assertIn('reply:second', json.dumps(resent['input']))

@@ -2258,9 +2258,7 @@ impl Provider {
                 "provider_quota_exhausted".to_owned()
             } else if status == 413 || (status == 400 && body.context_full) {
                 CONTEXT_FULL.to_owned()
-            } else if self.family == Family::Responses
-                && matches!(status, 400 | 422)
-                && (body.effort || names_effort(body.detail.as_deref()))
+            } else if self.family == Family::Responses && matches!(status, 400 | 422) && body.effort
             {
                 "provider_effort_refused".to_owned()
             } else {
@@ -3379,21 +3377,6 @@ fn parse_error_body(body: &[u8], expects_json: bool) -> Option<ErrorBody> {
 // not a generic 400 to try again without the history's encrypted items.
 fn effort_param(error: &Value) -> bool {
     matches!(error["param"].as_str(), Some("reasoning.effort" | "effort"))
-}
-
-fn names_effort(detail: Option<&str>) -> bool {
-    detail.is_some_and(|s| {
-        let lower = s.to_ascii_lowercase();
-        [
-            "reasoning.effort",
-            "reasoning_effort",
-            "reasoning effort",
-            "'effort'",
-            "\"effort\"",
-        ]
-        .iter()
-        .any(|field| lower.contains(field))
-    })
 }
 
 pub(crate) fn detail_of(value: &Value) -> Option<String> {

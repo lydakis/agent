@@ -615,7 +615,8 @@ mod tests {
     fn effort_refusals_are_final_with_or_without_an_http_status() {
         for text in [
             r#"{"type":"error","status":400,"error":{"param":"reasoning.effort","message":"Unsupported value: max"}}"#,
-            r#"{"type":"response.failed","response":{"error":{"message":"Unsupported reasoning effort: max"}}}"#,
+            r#"{"type":"error","status_code":422,"param":"effort","message":"Unsupported value"}"#,
+            r#"{"type":"response.failed","response":{"error":{"param":"reasoning.effort","message":"Unsupported value"}}}"#,
         ] {
             let error = super::super::responses::State::default()
                 .frame(text.as_bytes())
