@@ -584,6 +584,15 @@ pub fn context(entries: &[Value]) -> String {
 }
 
 /// `text`'s tokens as Codex counts them: four bytes each.
+/// The longest answer the voice is told to say, in tokens, as Codex's
+/// `MAX_SPEAKABLE_FINAL_TOKENS`: a longer one is left to be read.
+const SPEAKABLE_TOKENS: usize = 990;
+
+/// Whether `reply` is short enough for the voice to say.
+pub fn speakable(reply: &str) -> bool {
+    tokens(reply) <= SPEAKABLE_TOKENS
+}
+
 fn tokens(text: &str) -> usize {
     text.len().div_ceil(BYTES_PER_TOKEN)
 }
@@ -691,12 +700,9 @@ pub struct Voice {
     /// to another agent, each with what it is to send: kept, as what is
     /// typed meanwhile is, for the agent the window lands on.
     held: Vec<(String, String)>,
-    /// What the person typed to the agent, by the turn that takes it in
-    /// and its message, told with that turn's reply.
-    pub typed: Vec<(i64, i64, String)>,
-    /// The turn the person's latest typed message went to: the replies
-    /// of turns before it are not told, as typing supersedes them.
-    pub since: i64,
+    /// The turn the person's latest message went to, when they said it
+    /// rather than typed it: the only turn whose answer is told.
+    pub speaks: Option<i64>,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
@@ -838,8 +844,7 @@ impl Voice {
             called: false,
             waiting: Vec::new(),
             held: Vec::new(),
-            typed: Vec::new(),
-            since: 0,
+            speaks: None,
             renewing: false,
             starting: None,
         }
@@ -889,10 +894,11 @@ impl Voice {
     }
 
     /// The person typed to the agent: the voice stops talking at once, and
-    /// the reply written before goes untold, as Codex's typing silences
-    /// its voice.
+    /// no answer is told until they next speak, as Codex's typing
+    /// silences its voice.
     pub fn hush(&mut self) {
         self.reply = None;
+        self.speaks = None;
         self.write(json!({"type": "typed"}));
     }
 
