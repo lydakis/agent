@@ -26795,6 +26795,126 @@ fn close_all_closes_names_or_a_patterns_quiet_bots_the_asker_made() {
 }
 
 #[test]
+fn a_close_cursor_belongs_to_one_lifetime_and_one_reopening_turn() {
+    use agent_runtime::store::Closing;
+    let mut db = db();
+    let name = "shop.job";
+    let mut settings = binding();
+    settings.settings.trailer = Some(Vec::new());
+    let id = db
+        .create(name, Some("/synthetic"), settings)
+        .unwrap()
+        .0
+        .bot_id;
+    let cursor = |db: &Database| {
+        db.list(None, 1, Some(name), false, None, false, None)
+            .unwrap()["bots"][0]["last_close_cursor"]
+            .as_i64()
+    };
+    let seen = |db: &Database, node| read_item(db, name, node).unwrap()["content"].clone();
+    assert_eq!(cursor(&db), None);
+    let running = db
+        .begin(name, "work", "first", true, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    let queued = db
+        .begin(name, "next", "second", true, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    // The next message is already in line when the bot closes. A turn
+    // that is still running must not see its own reopening.
+    db.close(name, 123).unwrap();
+    let first = cursor(&db).unwrap();
+    let recorded = db.records(None, 1, Some(name), false, false).unwrap();
+    assert_eq!(recorded["bots"][0]["last_close_cursor"], first);
+    assert_eq!(db.inspect(name).unwrap().running_turn, Some(running));
+    assert_eq!(
+        seen(&db, db.inspect(name).unwrap().head.unwrap())
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    db.finish(running, None).unwrap();
+    let (opened, steers) = db.start(queued, allow_provider).unwrap();
+    assert!(!steers);
+    let node = opened["data"]["node"].as_i64().unwrap();
+    assert_eq!(
+        seen(&db, node),
+        json!([
+            {"type":"input_text","text":"second"},
+            {"type":"input_text","text":"[Agent lifecycle: this turn reopened the agent.]"}
+        ])
+    );
+    assert_eq!(db.inspect(name).unwrap().closed_ms, None);
+    assert_eq!(cursor(&db), Some(first));
+    db.finish(queued, None).unwrap();
+    let later = db
+        .begin(name, "later", "third", true, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    assert_eq!(
+        seen(&db, db.inspect(name).unwrap().head.unwrap())
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    db.finish(later, None).unwrap();
+    db.prune(name, 1).unwrap();
+    assert_eq!(cursor(&db), Some(first));
+    let event = &db.events(name, first - 1, 1).unwrap()["events"][0];
+    assert_eq!(event["event"], "closed");
+    assert_eq!(event["data"]["bot_id"], id);
+    assert!(event["data"]["previous_close_cursor"].is_null());
+    // Two closes can have the same time. Repeating one never advances it.
+    let names = [name.to_owned(), name.to_owned()];
+    let reply = db.close_all(&Closing::Names(&names), None, 123).unwrap();
+    assert_eq!(reply["closed"][0]["was_open"], true);
+    assert_eq!(reply["closed"][1]["was_open"], false);
+    let second = cursor(&db).unwrap();
+    assert!(second > first);
+    db.close(name, 456).unwrap();
+    assert_eq!(cursor(&db), Some(second));
+    let event = &db.events(name, second - 1, 1).unwrap()["events"][0];
+    assert_eq!(event["data"]["previous_close_cursor"], first);
+    db.delete_bot(name).unwrap();
+    let other = db
+        .create(name, Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    assert_ne!(id, other);
+    assert_eq!(cursor(&db), None);
+}
+
+#[test]
+fn a_store_from_before_close_cursors_does_not_guess_one() {
+    let dir = std::env::temp_dir().join(format!("agent-reopen-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.sqlite");
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("job", Some("/synthetic"), binding()).unwrap();
+        db.close("job", 123).unwrap();
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE bots DROP COLUMN last_close_cursor;
+         PRAGMA user_version=130;",
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let page = db.list(None, 1, None, false, None, false, None).unwrap();
+        assert_eq!(page["bots"][0]["closed_ms"], 123);
+        assert!(page["bots"][0].get("last_close_cursor").is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_closed_bot_is_listed_only_when_asked_until_a_turn_of_its_starts() {
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
     for name in ["shop.lead", "shop.fix", "shop.look"] {

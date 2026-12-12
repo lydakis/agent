@@ -3709,6 +3709,21 @@ again. Both arrive in protocol version 84 (the `close` request, the
 `bots` request's `open` filter); a store from before schema 105 gives the
 two to every bot that has `send_message`.
 
+Preliminary protocol 142 (schema 131) records a close's generation, including after a
+turn reopens the bot. `bots` gives `last_close_cursor` when known: the cursor
+of this identity's most recent `closed` event. A new event includes `bot_id`
+and `previous_close_cursor` (null if unknown). Read it with `events` after
+the cursor minus one, limit one, checking the exact cursor and identity.
+A repeat close emits nothing; equal clock times need not mean the same
+close. Earlier stores get no inferred cursor. Reusing a name starts with
+no pointer to the previous bot's history.
+
+The first turn that actually opens a closed bot carries a separate text
+part after its prompt and quotes: `[Agent lifecycle: this turn reopened the
+agent.]` This is a fact, not part of what the sender wrote. A turn already
+in line can open the bot; the closing turn cannot. No additional message
+or wake is scheduled, and no pending note holds the retention boundary.
+
 Protocol 89 lets `close` take the selector `messages` and `follow` take,
 as Kubernetes deletes a collection by the selector it lists by: `bot` is a
 name, or a GLOB pattern naming every open bot it matches (a page in name
