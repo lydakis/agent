@@ -8,6 +8,8 @@
 //! `~/.agent/config.toml`, and keys in `~/.agent/keys/env`, which Sonny applies
 //! to the daemon and everything else it starts, so no shell profile needs
 //! them.
+pub mod first;
+
 use crate::picker::{self, Picked, Row};
 use agent_client::Client;
 use ratatui::crossterm::{
@@ -795,7 +797,7 @@ fn aws_profile(found: &[Profile]) -> Result<Option<String>, String> {
 
 /// Asks for the default model of new projects from what the daemon's
 /// providers list, ranked, and keeps it as the config's `model`.
-pub async fn model(client: &Client) -> Result<String, String> {
+pub async fn model(client: &Client, destination_chosen: bool) -> Result<String, String> {
     let file = agent_client::config::path().ok_or("set HOME")?;
     if !WELCOMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         println!("Welcome to Sonny. A question or two and it's set up.\n");
@@ -833,7 +835,9 @@ pub async fn model(client: &Client) -> Result<String, String> {
         }
     };
     save(&file, Some(("model", &model)))?;
-    opens(client, &file).await?;
+    if !destination_chosen {
+        opens(client, &file).await?;
+    }
     // Servers the person's other agents reach, offered once a model can
     // use them; a refusal leaves setup done.
     crate::skills::note_offered("mcp-import");
@@ -859,7 +863,7 @@ pub async fn model(client: &Client) -> Result<String, String> {
     {
         println!("{DIM}Browser profile not set: {error}{RESET}");
     }
-    summary(&model, &file, &brought, backed);
+    summary(&model, &file, &brought, backed, destination_chosen);
     Ok(model)
 }
 
@@ -1055,7 +1059,7 @@ fn whole(text: &str) -> bool {
 }
 
 /// What setup chose, and where to change it.
-fn summary(model: &str, file: &Path, brought: &[String], backed: bool) {
+fn summary(model: &str, file: &Path, brought: &[String], backed: bool, destination_chosen: bool) {
     let sonny = agent_client::config::read(file).map(|c| c.sonny).ok();
     let effort = |effort: Option<String>| effort.unwrap_or_else(|| "the model's own".into());
     let opens = match sonny.as_ref().map(|s| &s.opens) {
@@ -1066,7 +1070,9 @@ fn summary(model: &str, file: &Path, brought: &[String], backed: bool) {
     let file = crate::tilde(&file.display().to_string());
     println!("\n{BOLD}Sonny is set up.{RESET}");
     println!("  Model       {model}");
-    println!("  Opens       {opens}");
+    if !destination_chosen {
+        println!("  Opens       {opens}");
+    }
     println!(
         "  Effort      leads {}, tasks {}",
         effort(lead),
@@ -1201,7 +1207,7 @@ pub async fn again(store: &Path, socket: &Path) -> Result<(), String> {
         crate::start_daemon(store, socket, false).map_err(|e| e.to_string())?;
     }
     let (client, _events) = Client::connect(socket).await.map_err(|e| e.to_string())?;
-    model(&client).await.map(|_| ())
+    model(&client, false).await.map(|_| ())
 }
 
 /// What decides how the daemon reaches a model, as setup leaves it.

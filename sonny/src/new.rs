@@ -369,6 +369,7 @@ mod tests {
         for want in [
             ("lead", true),
             ("my-lead", true),
+            ("superfan", true),
             ("superlead", true),
             ("careful", false),
             ("reviewer", false),

@@ -65,6 +65,11 @@ N = {'projects': 4, 'agents': 128, 'lead_turns': 96}
 GROWS = (1.5, 200)
 REQUESTS_GROW = (1.5, 4)
 BYTES_GROW = (1.5, 16 * 1024)
+# A step's SQLite steps per request mix every read it made, and which reads
+# land in a step moves with timing (at start, 1.07x to 1.52x across runs
+# with no change), so only twice as many fails; one statement that grows
+# is caught by its most steps in one run, at GROWS.
+STEPS_GROW = (2.0, 200)
 # A known growth under this has been fixed.
 BOUNDED = 1.2
 
@@ -111,7 +116,6 @@ KNOWN = {
     'agents lead one run 4dd443db': (4.02, KIN),
     'agents start requests bots': (2.14, FLEET),
     'agents start bytes per request': (2.75, FLEET),
-    'agents start steps per request': (1.5, FLEET),
     'agents projects requests bots': (4.0, FLEET),
     'agents projects bytes per request': (1.6, FLEET),
     'agents projects steps per request': (1.55, FLEET),
@@ -256,7 +260,7 @@ def growth(axis, small, big):
                 'bytes per request')
         steps = [sum(s[1] for s in side['statements'].values()) for side in (a, b)]
         top = sorted(b['statements'], key=lambda sql: a['statements'].get(sql, (0, 0, 0))[1] - b['statements'][sql][1])
-        measure(f'{step} steps per request', steps[0] / ra, steps[1] / rb, GROWS,
+        measure(f'{step} steps per request', steps[0] / ra, steps[1] / rb, STEPS_GROW,
                 'SQLite steps per request, most from '
                 + '; '.join(f'{sql[:120]} ({a["statements"].get(sql, (0, 0))[1]} -> {b["statements"][sql][1]})'
                             for sql in top[:2]) + ':')

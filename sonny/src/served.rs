@@ -1650,8 +1650,24 @@ impl Server {
 
     /// The connection that reads the events was lost: a pause while it is
     /// down reaches no event, so what the calls run stops, and nothing
-    /// starts until the next connection's greeting says work goes on.
+    /// starts until the next connection's greeting says work goes on. A
+    /// script is let go unanswered, as at a restart: once work goes on,
+    /// the call is taken again and the script runs on from its journal,
+    /// rejoining the step its daemon kept.
     pub fn disconnected(&self) {
+        self.serving
+            .lock()
+            .unwrap()
+            .jobs
+            .retain(|_, job| match job {
+                Job::Running {
+                    job, again: true, ..
+                } => {
+                    job.abort();
+                    false
+                }
+                _ => true,
+            });
         hold(&self.serving, true, UNSEEN);
         {
             let mut calls = self.serving.lock().unwrap();
@@ -1751,6 +1767,9 @@ impl Server {
             {
                 self.serving.lock().unwrap().stop(&key());
             }
+            // A script one of whose steps waits on a gate yields for a
+            // message that joined its turn.
+            Some("yield_asked") => crate::exec::yield_now(&key()),
             // A call of Sonny's a message lifted waits on past its turn.
             Some("call_lifted") if event["data"]["waits_for"] == "answer" => {
                 self.serving.lock().unwrap().lifted.insert(key());
@@ -1815,9 +1834,12 @@ fn started_call(event: &Value) -> Option<Value> {
 /// it is told rather than its call run again.
 enum Job {
     /// The call's `bot`, `turn` and `call_id` in `asked`, to answer it.
+    /// `again` when it is a script this host runs again from its journal,
+    /// should its connection to the daemon be lost.
     Running {
         job: tokio::task::AbortHandle,
         asked: Value,
+        again: bool,
     },
     Answered(Value),
 }
@@ -1881,6 +1903,7 @@ impl Calls {
         self.jobs.remove(key);
         self.lifted.remove(key);
         self.retired.insert(key.clone(), self.looks);
+        crate::exec::unask(key);
     }
 
     /// The turn `turn` ended: what its calls run stops, and no call of it
@@ -1944,6 +1967,7 @@ fn hold(serving: &Serving, paused: bool, why: (&str, &str)) {
             let Job::Running {
                 job: running,
                 asked,
+                ..
             } = job
             else {
                 continue;
@@ -2522,6 +2546,7 @@ fn take<Run, Ran>(
         let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
         let take = base.clone();
         let journals = calls.journals.clone();
+        let again = call["name"] == EXEC && journals.is_some();
         let job = tokio::spawn(async move {
             // Its place goes with the job, whichever way it ends, and only
             // then is the next look woken: locals drop in reverse.
@@ -2627,7 +2652,14 @@ fn take<Run, Ran>(
             }
         });
         let job = job.abort_handle();
-        calls.jobs.insert(held, Job::Running { job, asked: base });
+        calls.jobs.insert(
+            held,
+            Job::Running {
+                job,
+                asked: base,
+                again,
+            },
+        );
     }
 }
 
@@ -2758,7 +2790,8 @@ async fn script(
             .flatten();
         let lent = json!({"input": input, "bot": bot, "timeout_ms": running(call).as_millis() as u64,
             "whole": whole, "store": client.store().unwrap_or_default()});
-        let answer = crate::link::call(&machine, EXEC, lent, Some(&steps)).await?;
+        let called = crate::link::call(&machine, EXEC, lent, Some(&steps));
+        let answer = crate::exec::yield_lent(&steps, called).await?;
         // Up to megabytes, so off the runtime; its owner's alone, as a
         // file saved here is.
         if let (Some(file), Some(text)) = (whole, answer["whole"].as_str()) {
@@ -4259,6 +4292,26 @@ mod tests {
         assert_eq!(effects.load(Ordering::SeqCst), 1);
         // Once a listing begun after it has been read, it is forgotten.
         assert!(serving.lock().unwrap().retired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ask_to_yield_a_script_not_yet_listening_goes_with_its_turn() {
+        let mut calls = Calls::default();
+        let key = (41, "setup".to_owned());
+        let job = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        calls.jobs.insert(
+            key.clone(),
+            Job::Running {
+                job,
+                asked: json!({}),
+                again: true,
+            },
+        );
+        // Asked while its script sets up, which the turn's end then stops.
+        crate::exec::yield_now(&key);
+        assert!(crate::exec::asked_early(&key));
+        calls.finish(41);
+        assert!(!crate::exec::asked_early(&key));
     }
 
     #[tokio::test]

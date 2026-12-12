@@ -879,6 +879,22 @@ fn mcp_access(annotations: &Value) -> Option<&'static str> {
     }
 }
 
+/// How a step of `name` the daemon answered with `reply` ended, as the
+/// MCP `CallToolResult` a script reads: refused, by its gates or by what
+/// ended it first, says how and after how long, as a step put to the gate
+/// first says.
+fn step_ended(name: &str, reply: &Value, began: Instant) -> crate::mcp::Called {
+    if reply["decision"] != "deny" {
+        return stepped(reply);
+    }
+    let text = not_approved(&format!("tools.{name}"), reply, began);
+    let json = json!({"content": [{"type": "text", "text": text}], "isError": true});
+    crate::mcp::Called {
+        json: json.to_string(),
+        is_error: true,
+    }
+}
+
 /// A step's reply, `{"output", "failed", "parts"?}`, as the MCP
 /// `CallToolResult` a script reads.
 fn stepped(reply: &Value) -> crate::mcp::Called {
@@ -960,6 +976,10 @@ pub struct Steps {
     commanded: bool,
     /// Sonny's own tools the agent has, which its script calls as steps.
     own: Option<Own>,
+    /// Its script's journal, which keeps the id of each step a call runs
+    /// as: the host runs the script again when the daemon goes away or
+    /// holds its work, and a step cut short so is rejoined, or run, then.
+    journal: Option<Arc<Journal>>,
 }
 
 /// What Sonny answers a call of one of its tools with: the call's output,
@@ -1068,6 +1088,7 @@ impl Steps {
             one: Default::default(),
             commanded: false,
             own: None,
+            journal: None,
         }
     }
 
@@ -1143,8 +1164,15 @@ impl Steps {
     /// Run the agent's own tool `name` as a step of this call: its daemon
     /// decides it as the same call from the model, runs it and records it,
     /// and the result comes back as an MCP `CallToolResult`. Steps of one
-    /// call go one at a time, as the daemon takes them.
-    pub async fn run(&self, name: &str, arguments: Value) -> Result<crate::mcp::Called, String> {
+    /// call go one at a time, as the daemon takes them. The journal keeps
+    /// the step's id as the script's call `n` before it is sent, so a host
+    /// that runs the script again can rejoin it ([`Steps::rejoin`]).
+    pub async fn run(
+        &self,
+        n: u64,
+        name: &str,
+        arguments: Value,
+    ) -> Result<crate::mcp::Called, String> {
         let Via::Daemon {
             client,
             bot,
@@ -1160,22 +1188,67 @@ impl Steps {
             self.run,
             self.next.fetch_add(1, Ordering::SeqCst) + 1
         );
+        if let Some(journal) = &self.journal {
+            journal.step(n, &step);
+        }
         let asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
             "step": step, "name": name, "arguments": arguments});
         let began = Instant::now();
-        let reply = (client.request("run_step", asked).await)
+        let reply = (self.answer("run_step", client, asked).await)
             .map_err(|error| format!("tools.{name} did not run {}: {error}", after(began)))?;
-        // Refused, by its gates or by what ended it first: how, and after
-        // how long, as a step put to the gate first says.
-        if reply["decision"] == "deny" {
-            let text = not_approved(&format!("tools.{name}"), &reply, began);
-            let json = json!({"content": [{"type": "text", "text": text}], "isError": true});
-            return Ok(crate::mcp::Called {
-                json: json.to_string(),
-                is_error: true,
-            });
+        Ok(step_ended(name, &reply, began))
+    }
+
+    /// The daemon's answer to step request `op`: none at all, for a script
+    /// kept in a journal, when the daemon went away, stops or is paused, as
+    /// its host then stops the script and runs it again later.
+    async fn answer(
+        &self,
+        op: &str,
+        client: &Client,
+        asked: Value,
+    ) -> Result<Value, agent_client::Error> {
+        match client.request(op, asked).await {
+            Err(error)
+                if self.journal.is_some()
+                    && matches!(
+                        error.code.as_str(),
+                        "daemon_disconnected" | "daemon_draining" | "daemon_paused"
+                    ) =>
+            {
+                std::future::pending().await
+            }
+            answered => answered,
         }
-        Ok(stepped(&reply))
+    }
+
+    /// Rejoin `step`, which ran `name` for this call when the host that
+    /// answered it before this one stopped: the daemon keeps a step
+    /// running while its call waits, or keeps its end, and tells it here
+    /// as [`Steps::run`] would have. None when the daemon never started
+    /// it, which may run now; an error when it started and its end is lost.
+    pub async fn rejoin(
+        &self,
+        step: &str,
+        name: &str,
+    ) -> Result<Option<crate::mcp::Called>, String> {
+        let Via::Daemon {
+            client,
+            bot,
+            turn,
+            call_id,
+        } = &self.via
+        else {
+            return Err(format!("tools.{name} runs only on this machine"));
+        };
+        let _one = self.one.lock().await;
+        let asked = json!({"bot": bot, "turn": turn, "call_id": call_id, "step": step});
+        let began = Instant::now();
+        let reply = match self.answer("rejoin_step", client, asked).await {
+            Err(error) if error.code == "step_not_started" => return Ok(None),
+            reply => reply.map_err(|e| e.to_string())?,
+        };
+        Ok(Some(step_ended(name, &reply, began)))
     }
 
     /// Why the agent's daemon refuses `name` as a step of this call, in
@@ -1337,6 +1410,15 @@ impl Steps {
     /// Whether a script answering this call can yield it.
     fn yields(&self) -> bool {
         matches!(self.via, Via::Daemon { .. }) && !self.commanded
+    }
+
+    /// The call these steps are of, by its turn and ID, on this machine's
+    /// daemon.
+    fn call(&self) -> Option<(i64, String)> {
+        match &self.via {
+            Via::Daemon { turn, call_id, .. } => Some((*turn, call_id.clone())),
+            Via::Link(_) => None,
+        }
     }
 
     /// Tell the agent how an allowed step ended, so its judge counts it
@@ -1743,7 +1825,10 @@ async fn run_keeping(
         pictures: Arc::default(),
         calls: Arc::default(),
         halt: Arc::default(),
-        steps: steps.map(Arc::new),
+        steps: steps.map(|mut steps| {
+            steps.journal = journal.clone();
+            Arc::new(steps)
+        }),
         clock: Clock::new(started + timeout, started + left.min(CALL_BOUND)),
         yielding: Arc::default(),
         at_once: Arc::new(tokio::sync::Semaphore::new(CALLS)),
@@ -1771,18 +1856,16 @@ async fn run_keeping(
             let (said, pictures) = (Arc::clone(&run.said), Arc::clone(&run.pictures));
             let (clock, now) = (Arc::clone(&run.clock), Arc::clone(&run.yielding));
             let journal = journal.clone();
+            let asked = steps.call().map(|call| Asked::new(call, &now));
             Abort(tokio::spawn(async move {
+                let _asked = asked;
                 tokio::select! {
                     // Tokio holds a time too far for an instant to hold
                     // (macOS's ends sooner than Linux's) as far off.
                     _ = tokio::time::sleep(wait.saturating_sub(started.elapsed())) => {}
                     _ = now.notified() => {}
                 }
-                let head = format!(
-                    "Script running\nWall time {:.1} seconds\nOutput:\n",
-                    started.elapsed().as_secs_f64()
-                );
-                let text = head + &said.lock().unwrap().so_far();
+                let text = running(started) + &said.lock().unwrap().so_far();
                 let pictures = pictures.lock().unwrap().clone();
                 if steps.yield_call(parts(text, pictures)).await {
                     clock.yielded();
@@ -1875,6 +1958,102 @@ pub enum Again {
     Replay,
     Elsewhere,
     Unknown,
+}
+
+/// What makes each script that may yield yield now, by its call (turn and
+/// ID), for its daemon to ask it; none for a call asked before a script
+/// of it listened, which yields as soon as one does.
+static ASKED: std::sync::LazyLock<Mutex<Asks>> = std::sync::LazyLock::new(Mutex::default);
+
+/// [`ASKED`]'s map.
+type Asks = HashMap<(i64, String), Option<Yielding>>;
+
+/// What a script waits on to yield now.
+type Yielding = Arc<tokio::sync::Notify>;
+
+/// A script's place in [`ASKED`], held while it may yield.
+struct Asked((i64, String), Yielding);
+
+impl Asked {
+    fn new(call: (i64, String), now: &Yielding) -> Self {
+        let early = ASKED
+            .lock()
+            .unwrap()
+            .insert(call.clone(), Some(Arc::clone(now)));
+        // Asked while it started: it yields once it can.
+        if matches!(early, Some(None)) {
+            now.notify_one();
+        }
+        Self(call, Arc::clone(now))
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        // Its call run again by a later script is that one's now.
+        if let Some(Some(now)) = asked.get(&self.0)
+            && Arc::ptr_eq(now, &self.1)
+        {
+            asked.remove(&self.0);
+        }
+    }
+}
+
+/// Have the script answering `call` yield now, as `yield_control()` does:
+/// its daemon asks once a message joins the turn, as Codex's `exec` yields
+/// once a message comes. A script of the call not listening yet, as it
+/// starts, yields once it does.
+pub fn yield_now(call: &(i64, String)) {
+    match ASKED.lock().unwrap().entry(call.clone()) {
+        std::collections::hash_map::Entry::Occupied(asked) => {
+            if let Some(now) = asked.get() {
+                now.notify_one();
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(early) => {
+            early.insert(None);
+        }
+    }
+}
+
+/// Let go of an ask for `call` that no script of it took, once the call
+/// is let go: answered, stopped, or its turn ended.
+pub fn unask(call: &(i64, String)) {
+    let mut asked = ASKED.lock().unwrap();
+    if asked.get(call).is_some_and(Option::is_none) {
+        asked.remove(call);
+    }
+}
+
+/// Whether `call` was asked to yield before a script of it listened.
+#[cfg(test)]
+pub fn asked_early(call: &(i64, String)) -> bool {
+    ASKED.lock().unwrap().get(call).is_some_and(Option::is_none)
+}
+
+/// Await `answer`, that of a script `steps` lent to another machine,
+/// yielding its call once its daemon asks ([`yield_now`]) with what this
+/// machine has of its output so far: none, as the script's output comes
+/// back with its answer. Its answer, once it ends, is the call's result,
+/// as a script yielded here has.
+pub async fn yield_lent<T>(steps: &Steps, answer: impl std::future::Future<Output = T>) -> T {
+    let (now, started) = (Arc::new(tokio::sync::Notify::new()), Instant::now());
+    let _asked = steps.call().map(|call| Asked::new(call, &now));
+    tokio::pin!(answer);
+    tokio::select! {
+        answer = &mut answer => return answer,
+        () = now.notified() => {}
+    }
+    steps.yield_call(Value::String(running(started))).await;
+    answer.await
+}
+
+/// How a script yielded `started` on says it runs on, ahead of its output
+/// so far.
+fn running(started: Instant) -> String {
+    let wall = started.elapsed().as_secs_f64();
+    format!("Script running\nWall time {wall:.1} seconds\nOutput:\n")
 }
 
 /// The journals taken to run their scripts again, until the call's answer
@@ -3166,7 +3345,8 @@ impl Run {
     /// depends only on what it is given and in what order. An earlier
     /// run's results come first, from the journal, checked against the
     /// calls it makes again; then those of the calls a restart cut off,
-    /// as errors; then the live ones as they come.
+    /// as errors; then the live ones as they come, among them those of
+    /// the daemon steps a restart cut off, rejoined.
     async fn drive(&self, context: &Context, code: &str) -> Ended {
         let begun = context.with(|ctx| {
             self.globals(&ctx)
@@ -3204,7 +3384,7 @@ impl Run {
                 };
             }
             let made = std::mem::take(&mut *self.shared.made.lock().unwrap());
-            let mut fresh = Vec::new();
+            let (mut fresh, mut rejoined) = (Vec::new(), Vec::new());
             {
                 let replay = self
                     .journal
@@ -3218,8 +3398,11 @@ impl Run {
                     });
                     match before {
                         Some(((was, hashed), answered)) if *was == tool && *hashed == hash => {
-                            if !answered {
-                                cut.push_back((n, tool));
+                            let step = replay.as_ref().and_then(|replay| replay.steps.get(&n));
+                            match step {
+                                _ if answered => {}
+                                Some(step) => rejoined.push((n, tool, arguments, step.clone())),
+                                None => cut.push_back((n, tool)),
                             }
                         }
                         Some(_) => return diverged(&format!("tools.{tool}")),
@@ -3242,11 +3425,19 @@ impl Run {
                 for (n, tool, arguments, _) in fresh {
                     let (caller, given) = (self.caller(), given.clone());
                     let call = self.host.spawn(async move {
-                        let (raw, counted, place) = caller.call(tool, arguments).await;
+                        let (raw, counted, place) = caller.call(n, tool, arguments).await;
                         let _ = given.send((n, raw, counted, place));
                     });
                     flying.insert(n, Abort(call));
                 }
+            }
+            for (n, tool, arguments, step) in rejoined {
+                let (caller, given) = (self.caller(), given.clone());
+                let call = self.host.spawn(async move {
+                    let (raw, counted, place) = caller.rejoin(n, tool, arguments, step).await;
+                    let _ = given.send((n, raw, counted, place));
+                });
+                flying.insert(n, Abort(call));
             }
             let replayed = (self.journal.as_ref()).and_then(|journal| journal.next_result());
             let next = match replayed {
@@ -3487,13 +3678,61 @@ impl Caller {
     /// Call the tool `id` names: `{"ok": CallToolResult}` or `{"error"}`,
     /// as JSON for the script, and what the call counts under among its
     /// calls, if it reached a tool.
-    async fn call(&self, id: String, arguments: String) -> (String, Option<String>, Option<Place>) {
+    async fn call(
+        &self,
+        n: u64,
+        id: String,
+        arguments: String,
+    ) -> (String, Option<String>, Option<Place>) {
         let (mut counted, mut place) = (None, None);
-        let raw = match self.called(id, arguments, &mut counted, &mut place).await {
+        let raw = match self
+            .called(n, id, arguments, &mut counted, &mut place)
+            .await
+        {
             Ok(called) => format!("{{\"ok\":{}}}", called.json),
             Err(error) => json!({"error": error}).to_string(),
         };
         (raw, counted, place)
+    }
+
+    /// Rejoin daemon `step`, which ran call `n` of `tool` when the host
+    /// that ran the script before stopped: its result as [`Caller::call`]
+    /// gives it. One the daemon never started runs now, with `arguments`;
+    /// one whose end it lost is told the line a call cut off by the
+    /// restart is.
+    async fn rejoin(
+        &self,
+        n: u64,
+        tool: String,
+        arguments: String,
+        step: String,
+    ) -> (String, Option<String>, Option<Place>) {
+        let Some(steps) = self.steps.clone() else {
+            return (cut_off(&tool), None, None);
+        };
+        let place = self.place().await.ok();
+        let stopped = self.clock.stop();
+        let name = tool.clone();
+        let rejoined = Abort(
+            self.host
+                .spawn(async move { steps.rejoin(&step, &name).await }),
+        )
+        .await;
+        drop(stopped);
+        match rejoined
+            .map_err(|e| e.to_string())
+            .and_then(|rejoined| rejoined)
+        {
+            Ok(Some(called)) => {
+                *self.calls.lock().unwrap().entry(tool.clone()).or_default() += 1;
+                (format!("{{\"ok\":{}}}", called.json), Some(tool), place)
+            }
+            Ok(None) => {
+                drop(place);
+                self.call(n, tool, arguments).await
+            }
+            Err(_) => (cut_off(&tool), None, place),
+        }
     }
 
     /// A place among the script's calls in flight.
@@ -3503,6 +3742,7 @@ impl Caller {
 
     async fn called(
         &self,
+        n: u64,
         id: String,
         arguments: String,
         counted: &mut Option<String>,
@@ -3544,7 +3784,7 @@ impl Caller {
                     Some(machine) => {
                         (steps.run_on(&machine, &id, arguments, schema.as_deref())).await
                     }
-                    None => steps.run(&id, arguments).await,
+                    None => steps.run(n, &id, arguments).await,
                 }
             }))
             .await;
@@ -4462,6 +4702,88 @@ mod tests {
         };
         assert!(error.contains("runs only here"), "{error}");
         assert!(asked.try_recv().is_err());
+    }
+
+    /// Asked by its daemon, as once a message joins its turn while a step
+    /// of it waits on a gate, a script yields with what it said so far, as
+    /// Codex's `exec` yields once a message comes, and its step waits on.
+    #[tokio::test]
+    async fn a_script_its_daemon_asks_to_yield_yields_with_what_it_said_so_far() {
+        let dir = scratch("asked");
+        let hub = hub(&dir).await;
+        let mut servers = hub.servers();
+        let test = servers.get_mut("test").unwrap();
+        test.tools
+            .insert("echo".into(), agent_client::config::ApprovalMode::Prompt);
+        hub.configure(&servers).await;
+        hub.tools("test").await.unwrap();
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, mut asked) = gate(&dir, Duration::ZERO, Some(go)).await;
+        let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        let script = r#"text("sent 1 of 3");
+await tools.mcp__test__echo({text: "hi"});
+text("sent 2 of 3");"#;
+        let running = tokio::spawn({
+            let (hub, dir) = (hub.clone(), dir.clone());
+            async move {
+                let left = Duration::from_secs(30);
+                run(&hub, Some(&dir), "shop.lead", script, left, Some(steps)).await
+            }
+        });
+        let next = async |asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, op: &str| loop {
+            let request = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                .await
+                .expect("asked in time")
+                .expect("the script runs on");
+            if request["op"] == op && request["record"] != true {
+                return request;
+            }
+        };
+        next(&mut asked, "approve_step").await;
+        // A call no script here answers is not this one.
+        yield_now(&(7, "c2".into()));
+        unask(&(7, "c2".into()));
+        yield_now(&(7, "c1".into()));
+        let yielded = next(&mut asked, "yield_call").await;
+        let said = yielded["output"].to_string();
+        assert!(said.contains("Script running"), "{said}");
+        assert!(
+            said.contains("sent 1 of 3") && !said.contains("sent 2"),
+            "{said}"
+        );
+        assert!(!running.is_finished());
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_script_lent_to_another_machine_yields_once_its_daemon_asks() {
+        let dir = scratch("lent");
+        let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
+        // Asked as it starts, before it listens: it yields once it does.
+        let call = (8, "lent".to_owned());
+        yield_now(&call);
+        let steps = Steps::new(client, "shop.lead".into(), call.0, call.1.clone());
+        let (end, ended) = tokio::sync::oneshot::channel::<&str>();
+        let answering =
+            tokio::spawn(async move { yield_lent(&steps, async { ended.await.unwrap() }).await });
+        let yielded = loop {
+            let request = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                .await
+                .expect("yielded in time")
+                .expect("the call runs on");
+            if request["op"] == "yield_call" {
+                break request;
+            }
+        };
+        let said = yielded["output"].as_str().unwrap();
+        assert!(
+            said.starts_with("Script running") && said.ends_with("Output:\n"),
+            "{said}"
+        );
+        // Its answer, once the other machine sends it, is the call's.
+        assert!(!answering.is_finished());
+        end.send("done").unwrap();
+        assert_eq!(answering.await.unwrap(), "done");
     }
 
     #[tokio::test]

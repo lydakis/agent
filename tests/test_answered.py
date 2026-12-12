@@ -149,6 +149,7 @@ class AnsweredToolTests(ModelFixture):
         client.receive(lambda m: m.get('event') == 'turn_waiting' and m.get('turn') == turn)
         time.sleep(.5)
         self.assertEqual(self.events(client, turn, 'call_lifted'), [])
+        self.assertEqual(self.events(client, turn, 'yield_asked'), [])
         [call] = client.request('tool_calls', tag='sonny')['result']['calls']
         self.assertNotIn('handle', call)
         self.assertIn('result', self.answer(client, turn, output='started fix'))
@@ -161,10 +162,11 @@ class AnsweredToolTests(ModelFixture):
                      and i['content'][0]['text'].startswith('steer:'))
         self.assertLess(answered, steer)
 
-    def test_a_message_waits_for_a_call_its_client_may_yield(self):
-        # A tool whose client may yield its calls runs on as any other:
-        # live or parked, a steer never moves it, and the turn takes the
-        # steer once the call is answered.
+    def test_a_message_asks_once_for_a_call_its_client_may_yield(self):
+        # A tool whose client may yield its calls has its client asked to
+        # yield, once, live or parked, as Codex's exec yields once a message
+        # comes; nothing else moves it, and a client that answers instead
+        # has the turn take the steer once the call is answered.
         tool = dict(START, yields=True)
         for hold in (60_000, 0):
             with self.subTest(hold=hold):
@@ -177,8 +179,11 @@ class AnsweredToolTests(ModelFixture):
                 self.started(client, turn)
                 if not hold:
                     client.receive(lambda m: m.get('event') == 'turn_waiting' and m.get('turn') == turn)
-                client.request('submit', bot='Lead', request_id='s', prompt='steer:look', delivery='steer')
+                for steer in ('s1', 's2'):
+                    client.request('submit', bot='Lead', request_id=steer, prompt='steer:look', delivery='steer')
+                client.receive(lambda m: m.get('event') == 'yield_asked' and m.get('turn') == turn)
                 time.sleep(1)
+                self.assertEqual(self.events(client, turn, 'yield_asked'), [{'call_id': 'script-0'}])
                 self.assertEqual(self.events(client, turn, 'call_lifted'), [])
                 self.assertIn('result', self.answer(client, turn, output='started fix'))
                 self.assertEqual(client.finished(turn)['data']['status'], 'completed')

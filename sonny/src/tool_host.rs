@@ -23,15 +23,17 @@ const USAGE: &str = "usage: sonny tool-host [--store PATH] [--socket PATH]";
 const GONE_AFTER: Duration = Duration::from_secs(30);
 
 /// The events that tell the host a call waits, that a turn whose calls
-/// it runs ended, that a turn started, whose task's worktree it makes
-/// again if it was removed, or that an agent was closed, whose open
-/// questions it withdraws. The calls themselves it reads from the daemon.
-const KINDS: [&str; 6] = [
+/// it runs ended, that a script it runs is asked to yield, that a turn
+/// started, whose task's worktree it makes again if it was removed, or
+/// that an agent was closed, whose open questions it withdraws. The calls
+/// themselves it reads from the daemon.
+const KINDS: [&str; 7] = [
     "accepted",
     "tool_started",
     "turn_finished",
     "call_lifted",
     "lifted_ended",
+    "yield_asked",
     "closed",
 ];
 

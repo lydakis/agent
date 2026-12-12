@@ -109,6 +109,12 @@ def connect(path):
     a bound value, and with foreign keys on, to include the daemon's
     constraint-check plans."""
     conn = sqlite3.connect(path)
+    # The history index beside the store, as the daemon's readers attach
+    # it, made from its own statements in src/store/history_index.rs.
+    conn.execute("ATTACH DATABASE ':memory:' AS history_index")
+    index = (Path(__file__).resolve().parent.parent / 'src/store/history_index.rs').read_text()
+    for table in re.findall(r'CREATE (?:VIRTUAL )?TABLE history_index\.\w+.*?\);', index, re.S):
+        conn.execute(table)
     # The daemon's `unpack`, for planning: what it returns does not matter.
     conn.create_function('unpack', 2, lambda item, _: item, deterministic=True)
     conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_QPSG, True)

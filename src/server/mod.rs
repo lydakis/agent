@@ -1012,6 +1012,21 @@ enum Command {
         name: String,
         arguments: Value,
     },
+    /// Take up step `step` of a declared call this client answers, which
+    /// the client that asked for it (`run_step`) left: a script its tool
+    /// host runs again after it restarted asks for the step it was running.
+    /// A step whose asker left runs on for as long as its call waits;
+    /// rejoined, it is this client's, answered once it ends (a client
+    /// still waiting on it is answered `step_rejoined`), or at once with
+    /// how it ended, as its call keeps it (`step_not_started` when
+    /// the daemon never started it, `tool_outcome_unknown` when it started
+    /// and its end was lost).
+    RejoinStep {
+        bot: String,
+        turn: i64,
+        call_id: String,
+        step: String,
+    },
     /// A sandboxed command's call of one of its bot's declared tools,
     /// accepted only on a session the command's broker opened while the
     /// command runs in the foreground of the call or step that launched
@@ -1542,6 +1557,7 @@ impl Command {
             | Command::Follow { bot, .. }
             | Command::Artifact { bot, .. }
             | Command::RunStep { bot, .. }
+            | Command::RejoinStep { bot, .. }
             | Command::ProcessOutput { bot, .. } => Some(vec![bot]),
             _ => None,
         }
@@ -1576,6 +1592,7 @@ impl Command {
             | Command::TakeCall { bot, .. }
             | Command::ApproveStep { bot, .. }
             | Command::RunStep { bot, .. }
+            | Command::RejoinStep { bot, .. }
             | Command::CallOutput { bot, .. }
             | Command::StepResult { bot, .. }
             | Command::Relate { bot, .. }
@@ -1668,6 +1685,7 @@ impl Command {
             Command::Call { .. } => "call",
             Command::CallOutput { .. } => "call_output",
             Command::RunStep { .. } => "run_step",
+            Command::RejoinStep { .. } => "rejoin_step",
             Command::ToolCalls { .. } => "tool_calls",
             Command::Approvals { .. } => "approvals",
             Command::ServeApprovals { .. } => "serve_approvals",
@@ -3219,7 +3237,7 @@ impl Binder {
         let (searches, speeds) = (provider.searches(), provider.speeds());
         let mut binding = json!({"family":spec.family.name(),"url":spec.url,
             "transport":spec.transport(),"efforts":spec.family.efforts(),
-            "speeds":speeds,
+            "persistent":provider.persistent(),"speeds":speeds,
             "web_search":searches});
         if let Some(Value::Object(auth)) = auth {
             binding.as_object_mut().expect("object").extend(auth);
@@ -4419,7 +4437,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                         let until = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
                         drain_until = Some(drain_until.map_or(until, |current| current.min(until)));
                         service.draining.store(true, std::sync::atomic::Ordering::Relaxed);
-                        service.steps_held("the daemon is stopping");
+                        service.stop_steps("the daemon is stopping", false);
                         if grace_ms == 0 || service.active.is_empty() {
                             // The socket writer is a task on this runtime. Give
                             // it time to acknowledge shutdown before exiting.
@@ -4794,7 +4812,9 @@ impl Service {
             Command::TakeCall { .. } => return refuse("take a declared tool call"),
             Command::YieldCall { .. } => return refuse("yield a declared tool call"),
             Command::ApproveStep { .. } => return refuse("put a declared call's step to a gate"),
-            Command::RunStep { .. } => return refuse("run a declared call's step"),
+            Command::RunStep { .. } | Command::RejoinStep { .. } => {
+                return refuse("run a declared call's step");
+            }
             Command::StepResult { .. } => return refuse("record a declared call's step"),
             Command::CallOutput { .. } => return refuse("write a declared call's output"),
             // The trail is the person's record of what bots did.
@@ -5908,10 +5928,11 @@ impl Service {
         };
         lifts.check(processes, self.held().is_some());
     }
-    /// Drop the steps a closed session's client put.
+    /// Drop the steps a closed session's client put. A daemon step on its
+    /// gate waits on, as one running runs on ([`Service::steps_session_closed`]).
     fn abandon_steps(&mut self, session: u64) {
         let gone: Vec<i64> = (self.stepping.iter())
-            .filter(|(_, stepping)| stepping.session == session)
+            .filter(|(_, stepping)| stepping.session == session && stepping.daemon.is_none())
             .map(|(approval, _)| *approval)
             .collect();
         self.check_steps(gone, true);
@@ -6677,7 +6698,7 @@ impl Service {
                 }
                 turn::shaped(served, given.as_ref().unwrap_or(&record.settings))?;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(name, level)?;
                 }
                 for reference in others.into_iter().flatten().flatten() {
                     let (other, _) = split_model(reference)?;
@@ -6900,7 +6921,7 @@ impl Service {
         effort: Option<&str>,
         settings: Option<&serde_json::Map<String, Value>>,
     ) -> Result<Option<agent_runtime::store::Translation>> {
-        let (provider, _) = split_model(reference)?;
+        let (provider, model) = split_model(reference)?;
         let Some(served) = self.providers.get(provider) else {
             return Ok(None);
         };
@@ -6915,7 +6936,7 @@ impl Service {
         }
         // Refused before anything is written, as it would be after.
         if let Some(level) = effort {
-            to.check_effort(level)?;
+            served.check_effort(model, level)?;
         }
         let custom = custom_tools(served, &record);
         // Its window as the settings the same change gives will have it,
@@ -7483,7 +7504,7 @@ impl Service {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))??;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(model, level)?;
                 }
                 let instructions = instructions.ok_or(Error::new("instructions_required"))?;
                 if instructions.len() > 64 * 1024 {
@@ -8732,6 +8753,31 @@ impl Service {
                     links: Default::default(),
                 };
                 self.run_step(session, output, id, ask, prepared)
+            }
+            Command::RejoinStep {
+                bot,
+                turn,
+                call_id,
+                step,
+            } => {
+                name("bot", &bot)?;
+                if call_id.is_empty() {
+                    return fail_with("invalid_call_id", "call_id may not be empty");
+                }
+                name("step", &step).map_err(|e| Error {
+                    code: "invalid_step".into(),
+                    ..e
+                })?;
+                let ask = agent_runtime::store::StepAsk {
+                    bot,
+                    turn,
+                    call_id,
+                    step,
+                    tool: String::new(),
+                    arguments: String::new(),
+                    links: Default::default(),
+                };
+                self.rejoin_step(session, output, id, ask)
             }
             Command::Call { tool, arguments } => {
                 let Some(launch) = self.called.launch(session).filter(|l| l.in_foreground()) else {
@@ -10216,6 +10262,7 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
             let family = provider.family();
             entry.insert("family".into(), json!(family.name()));
             entry.insert("efforts".into(), json!(family.efforts()));
+            entry.insert("persistent".into(), json!(provider.persistent()));
         }
     }
     Ok(json!({"providers": answer}))

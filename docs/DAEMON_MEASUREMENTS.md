@@ -17515,6 +17515,109 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## Persistent effort and window marks by size (2026-12-12)
+
+The `persistent` effort adds no store job to a turn. Room for marks is
+counted by their real bytes, which are computed in memory from the window.
+Persistent mode is off in every bench, so these runs measure the cost on the
+ordinary path.
+
+A later revision keeps the window walk's SQL as on main. The screen below
+was taken with the walk carrying each node's `written_ms`. That added about
+6% SQLite steps to the walk (21,925 to 23,273 at N in the store-growth
+check), enough to push a lead start's steps per request past the growth
+gate. Now the window read looks up a prompt's `written_ms` by id only when
+the bot's own effort or a turn in the window is `persistent`, so no other
+read pays for it.
+
+Matched screen: base `f8d26b7` (Responses max, #1756's head) against this
+change on it. Three rounds, alternating base and head. Per build and round:
+five admission and five completion bursts, two footprint runs, and one 32-bot
+socket echo lifecycle. Run in a 4-CPU Linux cloud container.
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 30.665 | 30.639 | -0.1% |
+| admission | burst submit p99, ms | 3.49 | 3.656 | +4.7% |
+| completion | release to terminal p99, ms | 8.154 | 8.68 | +6.5% |
+| footprint | idle RSS, MiB | 22.803 | 23.18 | +1.7% |
+| footprint | per idle bot, KiB | 1.636 | 1.286 | -21.4% |
+| footprint | RSS after a turn each, MiB | 46.26 | 50.693 | +9.6% |
+| footprint | CPU per turn, ms | 0.705 | 0.724 | +2.7% |
+| footprint | written to disk per turn, KiB | 42.632 | 47.926 | +12.4% |
+| lifecycle | CPU, s | 0.45 | 0.44 | -2.2% |
+| lifecycle | p95 turn, ms | 574.109 | 573.337 | -0.1% |
+| lifecycle | peak RSS, MiB | 31.488 | 32.082 | +1.9% |
+
+Counted store work was unchanged: 6.01 store jobs per footprint turn on both
+builds. The gate raised no warning. Disk written per turn follows how turns
+fell into group commits: the six footprint runs on each side ranged
+38.9–45.8 KiB (base) and 37.2–50.1 KiB (change), at 0.22–0.33 and
+0.21–0.37 commits per turn. RSS after a turn moves the same way
+(39.2–49.3 MiB base, 38.1–52.7 MiB change). The ranges overlap, so neither
+is a change of this pull request.
+
+## A steer yields a script waiting on a gate (2026-12-12)
+
+Matched daemon screen of `f5b90d0` (PR #1792, protocol 129) against main
+`29d3957` (release binaries SHA-256 prefixes `03fa7f776137` head and
+`df79d539c0ad` base, Rust 1.100.0, 4-core x86_64 Linux container). Two
+alternating base/head rounds of the Perf workflow's daemon workloads;
+medians exclude warmups. Lifecycle: 32-bot socket echo. The Sonny screen
+was not run (no Sonny build beside each daemon here); the Perf workflow
+runs it on the pull request.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 32.663 | 35.578 | +8.9% |
+| admission | burst submit p99, ms | 4.054 | 3.767 | -7.1% |
+| completion | release to terminal p99, ms | 9.523 | 9.47 | -0.6% |
+| footprint | idle RSS, MiB | 23.301 | 23.035 | -1.1% |
+| footprint | per idle bot, KiB | 1.484 | 1.544 | +4.0% |
+| footprint | RSS after a turn each, MiB | 50.496 | 54.492 | +7.9% |
+| footprint | CPU per turn, ms | 0.775 | 0.874 | +12.9% |
+| footprint | written to disk per turn, KiB | 49.818 | 53.196 | +6.8% |
+| lifecycle | CPU, s | 0.5 | 0.51 | +2.0% |
+| lifecycle | p95 turn, ms | 574.566 | 573.005 | -0.3% |
+| lifecycle | peak RSS, MiB | 31.732 | 31.807 | +0.2% |
+
+No store work added: peak counted store operations were identical
+(`bench.perf_gate`, no failures or warnings), and store jobs per turn were
+6.010 to 6.014 on both sides. The new code runs only when a steer meets a
+client's call whose step waits on a gate, which none of these workloads
+do; it adds no job there either (the ask runs inside the `lift` job it
+replaces). The CPU rows overlap run by run (footprint CPU per turn
+0.665 to 0.824 ms base, 0.756 to 0.946 ms head; admission lone submit
+26.4 to 44.8 ms base, 27.7 to 45.6 ms head), so no change is inferred.
+
+## A steer yields any running script (2026-12-12)
+
+A steer now asks a client to yield its call of a `yields` tool while the
+call runs, not only while a step of it waits on a gate. The ask is the
+same one store job; `wake` adds one indexed read only when a waiting turn
+has a steer joining it.
+
+Screen: base `6ddd91a` (sha256 `491b1ea2d691`) against head `87af1db`
+(`ae0d17eb28bc`), both built in one fresh target folder, two alternating
+rounds on a quiet 4-core box. `bench.perf_gate` reported no counted-op
+failure and no warning (the Sonny screen was not run).
+
+| Bench | Measure | Base | Head |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 37.6 | 32.8 |
+| admission | burst submit p99, ms | 5.16 | 3.61 |
+| completion | release to terminal p99, ms | 11.8 | 9.47 |
+| footprint | idle RSS, MiB | 23.4 | 23.1 |
+| footprint | CPU per turn, ms (runs) | 0.74-1.16 | 0.63-0.82 |
+| footprint | store jobs per turn | 6.008-6.013 | 6.009-6.011 |
+| lifecycle | CPU, s | 0.52 | 0.48 |
+| lifecycle | p95 turn, ms | 574 | 576 |
+| lifecycle | peak RSS, MiB | 31.6 | 32.0 |
+
+Even within noise: no ordinary turn runs the new code. Two earlier runs
+taken while a Rust build shared the box swung the same base binary's idle
+RSS between 16.8 and 23.4 MiB, so they are not counted.
+
 ## Responses max and explicit effort refusals (2026-12-12)
 
 Matched `8b9e1943` and `b3d26f3a` (release SHA-256 prefixes
@@ -17863,3 +17966,166 @@ The base's first round read 17.4 MiB on both runs and its second 22.6 and
 second round matches the change; its first, the screen's first runs,
 reads low, as which binary file was written last has moved RSS here
 before.
+
+## History search through a trigram index (schema 128), 2026-12-12
+
+`history_search` read a bot's history newest first until it had 20
+matches or had read 64 MiB, so an old or rare phrase cost a read of the
+whole history, page after page. The daemon now keeps a trigram index of
+every node's view in a file beside the store (`STORE-index`), written by a
+thread of its own that the store wakes after its commits. A search reads
+the nodes the index has not reached yet as before, and asks the index for
+the rest. Matches stay exact: the index only names candidates, and each
+one's view decides as the walk decides. Queries under three characters,
+and searches across a pattern of bots, still walk. Freed node IDs are no
+longer used again, so an indexed row never stands for a newer node. Turns
+never write the index and never wait on it.
+
+### Search on a grown store
+
+`bench.history_search`, release builds of main 611388d and the branch, in a
+4-CPU cloud container. One store grown by `bench.grow_store` to 5,000
+agents (50 leads of 4,000 turns, the rest coding-shaped tasks): 116,000
+turns, 945,000 nodes, 3.25 GB, copied for the branch, which brought it to
+schema 128 and built the index in the background. The search is the
+longest history's (`lead-00100`, 4,000 turns) through the daemon, as the
+history tool asks. Cold drops the store and index files from the page cache
+and starts the daemon again before each query; warm is the median of three
+after that. Every query here is one page. Milliseconds:
+
+| Query | Matches | main cold | main warm | branch cold | branch warm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One turn's own words, newest turn | 1 | 1,223.9 | 180.4 | 30.9 | 1.2 |
+| Same, 10% back | 1 | 1,262.3 | 180.2 | 36.3 | 1.7 |
+| Same, 50% back | 1 | 1,173.7 | 173.2 | 30.7 | 1.6 |
+| Same, 99% back | 1 | 1,286.4 | 178.4 | 40.4 | 2.0 |
+| Text in no turn | 0 | 1,312.7 | 179.5 | 35.1 | 1.6 |
+| Common word (`store`) | 20 | 26.0 | 1.4 | 30.5 | 1.5 |
+| Common phrase (`the migration must`) | 20 | 215.9 | 31.2 | 115.7 | 23.5 |
+| Inside words (`igratio`) | 20 | 29.8 | 1.4 | 31.7 | 2.2 |
+
+A rare phrase now costs the same at any depth. A common word, found in the
+newest few turns, costs up to 0.8 ms more warm and up to 5 ms more cold: the
+index is asked before the newest turns are read. The same store at
+2,000 agents (92,889 turns, 2.4 GB) took 0.9 to 1.2 s cold on main for the
+rare phrases and 22 to 27 ms on the branch.
+
+The index took 127 s to build on one core from nothing, including a final
+merge into one part, and is 423 MB beside the 3.25 GB store (13%). The
+store's searches read as before while it builds.
+
+### Turns
+
+`bench.disk_writes`, 10 bots taking one-reply turns one at a time, fresh
+and with 3,000 turns before, two rounds alternating builds:
+
+| Store | Measure | main | branch |
+| --- | --- | ---: | ---: |
+| Fresh | Turn p50 / p99, ms | 45.7, 48.0 / 50.1, 52.0 | 44.7, 44.2 / 49.3, 49.4 |
+| | Written per turn, KiB | 258.9, 259.0 | 259.7, 260.2 |
+| 3,000 turns | Turn p50 / p99, ms | 50.9, 48.3 / 60.5, 57.0 | 48.2, 48.2 / 53.5, 54.6 |
+| | Written per turn, KiB | 297.0, 294.4 | 297.2, 299.1 |
+
+That bench's text repeats one letter, which the index stores in a few
+bytes, so the same turns were also run with coding-shaped text: 300 agents
+(three leads of 120 turns, the rest a few turns each), 2,091 turns with
+shell rounds against `bench.coding_model`, 16 at a time, two runs a build,
+counting what the index thread wrote in the five seconds after the last
+turn:
+
+| Measure | main | branch |
+| --- | ---: | ---: |
+| Turn p50, ms | 162.3, 168.5 | 164.2, 166.7 |
+| Turn p95, ms | 367.0, 371.4 | 370.3, 374.9 |
+| Turn p99, ms | 390.1, 411.0 | 393.9, 394.8 |
+| Written per turn, KiB | 670.8, 681.6 | 705.2, 705.5 |
+| Daemon CPU, s | 19.3, 22.9 | 23.0, 23.8 |
+
+Turn latency is even. Bytes written per turn rose 4%, all of it the index
+thread's own writes after the turns' commits, and daemon CPU rose 0.9 to
+3.7 s over the run, the indexing itself. The Dec 3 prototype measured
+21-29% more bytes a turn on other text; George accepted up to that.
+
+### Memory and an idle daemon
+
+The index thread holds about 1.5 MiB of heap once it has run: started ten
+times on an empty store, the daemon's anonymous memory two seconds after
+start was 2.65 MiB on main and 4.11 to 4.25 MiB on the branch, with the
+same reading six seconds after start. Total RSS moves by up to 3 MiB
+between two builds of the same code here (the binary's own pages), so the
+anonymous count is the one to compare. An idle daemon does nothing for the
+index: the thread sleeps until a commit wakes it, and lets its connection
+go one second after its last round.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), two rounds reversing build
+order, base main 611388d, same container:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.325 | 37.197 | +8.4% |
+| admission | burst submit p99, ms | 4.045 | 3.858 | -4.6% |
+| completion | release to terminal p99, ms | 10.07 | 9.821 | -2.5% |
+| footprint | idle RSS, MiB | 23.334 | 25.127 | +7.7% |
+| footprint | per idle bot, KiB | 1.544 | 1.254 | -18.8% |
+| footprint | RSS after a turn each, MiB | 42.982 | 50.748 | +18.1% |
+| footprint | CPU per turn, ms | 0.987 | 1.144 | +15.9% |
+| footprint | written to disk per turn, KiB | 44.548 | 46.768 | +5.0% |
+| lifecycle | CPU, s | 0.67 | 0.705 | +5.2% |
+| lifecycle | p95 turn, ms | 580.184 | 589.74 | +1.6% |
+| lifecycle | peak RSS, MiB | 31.818 | 34.127 | +7.3% |
+
+Counted store work per turn was the same, and the screen warned on
+nothing. Footprint's CPU per turn includes the index thread indexing those
+turns. Its RSS after a turn each moves more between runs than between
+builds here: six more single runs gave 48.0 to 50.3 MiB on main and 50.8
+to 51.6 MiB on the branch.
+
+## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
+
+Linux container (4 cores), release builds of main dd542b2 and this branch
+in one fresh target directory, run alternately. Objective: a script's step
+survives its tool host restarting (it runs on while its call waits, and the
+host that runs the script again rejoins it), and a command step the
+daemon's stop ends keeps what it wrote. Guardrail: nothing on a step's own
+path costs more. A step admitted now builds its flight through the same
+checks as before; the reply checks one more flag; a command step's run
+selects on the daemon's pause alone, where it selected on its stop too.
+
+`bench.steps_fleet`, 5 echo steps an agent (medians, per-run range):
+
+| Agents | Measure | Main | This change |
+| ---: | --- | ---: | ---: |
+| 5,000 (4 runs) | step p50, ms | 673 (633 to 754) | 684 (631 to 698) |
+| 5,000 | step p99, ms | 882 (781 to 949) | 866 (763 to 952) |
+| 5,000 | steps/s | 6,815 (6,261 to 7,396) | 6,660 (6,583 to 7,281) |
+| 5,000 | daemon RSS, MiB | 334 (287 to 341) | 315 (302 to 336) |
+| 10,000 (2 runs) | step p50, ms | 1,228 and 1,514 | 1,318 and 1,475 |
+| 10,000 | step p99, ms | 1,559 and 1,826 | 1,452 and 1,636 |
+| 10,000 | steps/s | 7,329 and 6,202 | 7,043 and 6,300 |
+
+Store jobs a step: 2.0 on both, at every size.
+
+`bench.code_mode_vs_direct`, `MODE=steps STEPS_ONLY=1`, 5 steps a turn:
+
+| Agents | Measure | Main | This change |
+| ---: | --- | ---: | ---: |
+| 400 (5 runs) | turn p50, ms | 1,387 (1,260 to 1,582) | 1,335 (1,178 to 1,353) |
+| 400 | turn p99, ms | 1,762 (1,645 to 1,931) | 1,754 (1,529 to 1,850) |
+| 400 | daemon CPU a turn, ms | 5.18 (4.55 to 5.45) | 4.85 (4.33 to 5.29) |
+| 2,000 (5 runs) | turn p50, ms | 6,482 (6,100 to 7,139) | 6,671 (6,116 to 7,306) |
+| 2,000 | turn p99, ms | 9,012 (8,223 to 9,402) | 8,892 (8,438 to 9,565) |
+| 2,000 | daemon CPU a turn, ms | 5.90 (5.51 to 6.06) | 5.76 (5.27 to 6.15) |
+| 2,000 | peak above idle a bot, KiB | 59.3 (58.0 to 63.0) | 61.0 (58.5 to 62.4) |
+
+`bench.step_stages`, 30 command steps a case, two runs each: first byte of
+a 349 KB reply 12.5 and 11.1 ms on main, 11.6 and 11.5 here; of a 10 KB
+reply 5.4 and 5.0, 5.8 and 5.2.
+
+- Every range overlaps main's.
+- Runs started straight after the 10,000-agent fleets, with their stores
+  still being written back, showed stalls of the whole daemon, fleet and
+  side bots alike, on both builds (up to 20 s here, 6.7 s on main). With
+  `sync` and 5 s between runs, none showed on either; the 400-agent rows
+  above are those settled runs.

@@ -420,9 +420,12 @@ pub struct Declared {
     /// Whether its client may hand a call still waiting for its answer
     /// back to the model, with its output so far (`yield_call`), as
     /// Codex's exec yields: for a tool whose calls may run long, a script
-    /// say. A steer never moves a running call; it is taken once the call
-    /// is answered or yielded, as Codex takes a message once the running
-    /// tool returns.
+    /// say. A steer asks its client to yield a call still waiting for its
+    /// answer (`yield_asked`), as Codex's exec yields once a message comes,
+    /// and is taken once the call is answered or yielded. A steer never
+    /// moves a running call of any other tool, as Codex takes a message
+    /// once the running tool returns; it lifts one while a step of it
+    /// waits on a gate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yields: bool,
     /// What kind of tool it is, one of the audit trail's kinds, which its
@@ -4066,6 +4069,20 @@ impl Cord {
             biased;
             Ok(()) = self.0.changed() => Err(stopped_by_pause()),
             Ok(_) = self.1.wait_for(|stopping| *stopping) => Err(stopped_by_shutdown()),
+            result = run => result,
+        }
+    }
+
+    /// [`until_pulled`](Self::until_pulled), but the daemon's stop, once
+    /// begun, is `run`'s to end: a command ends itself with what it wrote.
+    pub async fn until_paused<T, F>(mut self, run: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.check()?;
+        tokio::select! {
+            biased;
+            Ok(()) = self.0.changed() => Err(stopped_by_pause()),
             result = run => result,
         }
     }

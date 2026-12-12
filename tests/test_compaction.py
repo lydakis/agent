@@ -1380,6 +1380,21 @@ class SummaryCopyTests(ModelFixture):
         items = text[lead + 1:end] if text[lead] == ',' else text[lead:end]
         return len(summary['instructions']) + len(json.dumps(summary['tools'])) + len(items.encode()) - 1
 
+    def test_a_summary_by_a_model_without_persistent_mode_asks_at_its_default(self):
+        self.model.models = ('gpt-6.3-astra', 'gpt-6.2-astra')
+        # Room for the mode's instructions, which go ahead of each turn.
+        client = self.start(budget=20480, model='openai/gpt-6.3-astra', effort='persistent',
+                            compaction_model='openai/gpt-6.2-astra')
+        for n in range(3):
+            self.turn(client, str(n), str(n) * 2500)
+        client.summarized('Bob')
+        requests = self.requests()
+        summary, = [r for r in requests if is_summary(r)]
+        self.assertEqual(summary['model'], 'gpt-6.2-astra')
+        self.assertNotIn('reasoning', summary)
+        self.assertEqual({r['reasoning']['effort'] for r in requests if not is_summary(r)}, {'disabled'})
+        self.assertIsNotNone(client.request('inspect', bot='Bob')['result']['compaction'])
+
     def test_a_summary_by_another_model_is_a_request_of_its_own(self):
         self.model.bodies = []
         self.model.models = ('synthetic-model', 'synthetic-small')
