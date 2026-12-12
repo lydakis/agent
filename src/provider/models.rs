@@ -263,6 +263,11 @@ impl Provider {
                 false => page["nextToken"].as_str().map(Some),
             };
             if next.is_none() {
+                // OpenRouter includes separate batch-only SKUs. Only
+                // trust this endpoint list on the gateway that defines it.
+                if self.url.as_str() == super::OPENROUTER_RESPONSES {
+                    entries.retain(openrouter_responses);
+                }
                 let listed = json!({"data": entries});
                 let mut tiers = tiers(&listed);
                 let mut models = parse(&listed)?;
@@ -432,6 +437,12 @@ fn profiles(summaries: Value) -> Value {
             }))
         })
         .collect()
+}
+
+fn openrouter_responses(entry: &Value) -> bool {
+    entry["endpoints"]
+        .as_array()
+        .is_none_or(|routes| routes.iter().any(|route| route == "/api/v1/responses"))
 }
 
 /// The shapes providers answer with: `data` (OpenAI, Anthropic, OpenRouter,
@@ -723,6 +734,19 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_separates_responses_and_batch_astra() {
+        assert!(super::openrouter_responses(
+            &json!({"id":"openai/gpt-6.3-astra",
+            "endpoints":["/api/v1/chat/completions","/api/v1/responses"]})
+        ));
+        assert!(!super::openrouter_responses(
+            &json!({"id":"openai/gpt-6.3-astra:batch",
+            "endpoints":["/api/v1/batches"]})
+        ));
+        assert!(super::openrouter_responses(&json!({"id":"no-route-info"})));
+    }
+
+    #[test]
     fn openai_offers_only_models_a_turn_can_run() {
         use super::openai_text;
         for id in [
@@ -766,6 +790,8 @@ mod tests {
         ));
         assert!(!mantle(Family::Anthropic, "openai.gpt-6-luna"));
         assert!(mantle(Family::Responses, "openai.gpt-6-luna"));
+        assert!(mantle(Family::Responses, "openai.gpt-6.3-astra"));
+        assert!(!mantle(Family::Anthropic, "openai.gpt-6.3-astra"));
         assert!(mantle(Family::Responses, "qwen.qwen3-coder-480b"));
         assert!(!mantle(Family::Responses, "anthropic.claude-sonnet-5"));
         assert!(!mantle(Family::Responses, "openai.gpt-oss-20b"));
@@ -792,6 +818,8 @@ mod tests {
             {"inferenceProfileId": "global.anthropic.claude-sonnet-5", "inferenceProfileName": "Global Claude Sonnet 5", "status": "ACTIVE", "createdAt": "2026-06-01T00:00:00Z"},
             {"inferenceProfileId": "global.anthropic.claude-opus-5-5", "inferenceProfileName": "Global Claude Opus 5.5", "status": "ACTIVE", "createdAt": "2026-09-01T00:00:00Z"},
             {"inferenceProfileId": "us.anthropic.claude-old", "status": "INACTIVE"},
+            {"inferenceProfileId":"us.openai.gpt-6.3-astra","status":"ACTIVE"},
+            {"inferenceProfileId":"global.openai.gpt-6.3-astra","status":"ACTIVE"},
             {"inferenceProfileName": "no id"}
         ]);
         let models = parse(&json!({"data": profiles(page)})).unwrap();
@@ -800,6 +828,8 @@ mod tests {
             [
                 json!({"id": "global.anthropic.claude-opus-5-5", "name": "Global Claude Opus 5.5"}),
                 json!({"id": "global.anthropic.claude-sonnet-5", "name": "Global Claude Sonnet 5"}),
+                json!({"id":"us.openai.gpt-6.3-astra"}),
+                json!({"id":"global.openai.gpt-6.3-astra"}),
             ]
         );
     }

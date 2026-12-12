@@ -17515,6 +17515,39 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## GPT-6.3 Astra model options (2026-12-12)
+
+Matched daemon screen of `8c6f029e` against its model-specific effort and
+tier changes (release binaries SHA-256 prefixes `b72bcfcbff41` and
+`98741efd2c5d`, Rust 1.100.0, arm64 macOS). Two alternating base/head
+rounds of the Perf workflow's daemon workloads. Medians below exclude
+warmups (10 admission, 10 completion, 4 footprint, 2 lifecycle runs per
+side). The synthetic provider exercises the ordinary path, not Astra's
+inference time. Lifecycle: 32-bot socket echo, all 96 turns per run;
+process enumeration was unavailable in the sandbox, so both observers
+sampled only the fixture and daemon root PIDs, with the same counters and
+limits. This workload calls no child tools. No lifecycle quality warnings.
+Disk-write bytes were unavailable.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 24.219 | 25.077 | +3.5% |
+| admission | burst submit p99, ms | 2.12 | 2.279 | +7.5% |
+| completion | release to terminal p99, ms | 4.502 | 3.57 | -20.7% |
+| footprint | idle RSS, MiB | 14.641 | 14.656 | +0.1% |
+| footprint | per idle bot, KiB | 2.624 | 2.76 | +5.2% |
+| footprint | RSS after a turn each, MiB | 46.781 | 49.867 | +6.6% |
+| footprint | CPU per turn, ms | 0.472 | 0.466 | -1.1% |
+| lifecycle | CPU, s | 0.369 | 0.368 | -0.2% |
+| lifecycle | p95 turn, ms | 603.733 | 601.741 | -0.3% |
+| lifecycle | peak RSS, MiB | 34.305 | 33.594 | -2.1% |
+
+No store jobs added: the existing admission/start validations use the
+loaded bot and the provider's precomputed endpoint options; listing work
+stays off the turn path. Peak counted store operations were identical
+(`bench.perf_gate`, no failures or warnings). The completion p99 ranges
+overlap (3.06–6.49 vs 3.01–5.20 ms); no speedup inferred.
+
 ## Replay and deletion ordering (2026-12-11)
 
 Compared release builds of `365c37f0b` and the changes in `5ff72913`
@@ -17553,6 +17586,121 @@ The largest median increase was lone submit CPU (+13.7%). Runs ranged
 from 27.3 to 58.7 ms on the base and 34.1 to 47.8 ms on the updated build.
 The gate reported no failures or warnings.
 
+## Move event payloads into live events and replay pages
+
+December 11, 2026 (New York). Compared main `8c6f029e` with the change
+in `src/store/db.rs`. Both were built with Rust 1.100.0,
+`cargo build --release --locked --bin agent`, on Linux x86_64 with a
+four-CPU quota. Binary SHA-256 prefixes were `290304f21df5` and
+`565cffffd8d4`.
+
+The store used to build a second JSON tree for the data in each event,
+then another for every event on the page. It now moves both into place.
+Publication and replay borrow the row's text while decoding it on the
+storage thread. The number of readers, page sizes, SQLite cache budgets,
+output limits and handoff to live events are unchanged.
+
+### Socket replay
+
+Two fresh daemon starts per build, in base, change, change, base order.
+Each used eight readers and a fresh copy of the same 10,000-bot synthetic
+store from the short-burst workload below. On each start a local socket
+client followed all bots from cursor zero seven times, then did the same
+with the kinds Sky requests (`accepted`, `steered`, `turn_finished`).
+Each follow used a fresh connection. The timer ran from sending the
+request through receiving `follow_live`. Event counts matched SQLite
+and the SHA-256 of the event lines matched across every run of each
+filter. These times cover the daemon and socket client, excluding UI
+rendering.
+
+| History | Events | Median warm time, ms (base / change) | Daemon CPU per warm replay, ms (base / change) |
+| --- | ---: | ---: | ---: |
+| All | 51,024 | 245.1 / 164.0 | 260.8 / 168.3 |
+| Sky kinds | 20,512 | 98.7 / 76.0 | 115.0 / 107.5 |
+
+Each median covers 12 follows after excluding the first per filter per
+start. CPU is total process CPU over the same 12 follows divided by 12.
+
+### Concurrent reads and turns
+
+Two runs per build per reader count in the same order, using
+`bench.store_load --point team --bots 10000 --live 32 --turns 4 --prompt-bytes 4096 --idle-s 3`
+with `--readers 4` (this host's default) or `--readers 8`. Each run used
+a fresh store. Eight short-read clients and two search clients ran
+alongside both bursts. Peak RSS sampled every 50 ms covers the whole
+daemon. The table gives medians across runs, across four burst p95s
+for turns, short reads and searches, and across six full replays.
+
+| Measure | 4 readers, base / change | 8 readers, base / change |
+| --- | ---: | ---: |
+| Peak RSS, MiB | 41.92 / 39.17 | 52.20 / 47.38 |
+| Daemon CPU, s | 16.12 / 16.26 | 16.49 / 16.80 |
+| Sky open, ms | 201.40 / 211.35 | 192.55 / 181.35 |
+| Second Sky during turns, ms | 327.80 / 334.55 | 350.00 / 342.55 |
+| Full replay beside short reads, ms | 447.90 / 479.80 | 494.20 / 467.50 |
+| Total time in events_after jobs, ms | 733 / 433 | 839 / 426.5 |
+| Short read p95 beside replay, ms | 4.99 / 4.25 | 6.67 / 4.67 |
+| Turn p95, ms | 136.57 / 143.26 | 161.34 / 201.95 |
+| Short read p95 in bursts, ms | 4.50 / 4.05 | 4.36 / 3.40 |
+| Search p95 in bursts, ms | 5.61 / 4.88 | 5.61 / 4.14 |
+
+The store spent less time reading pages, but client time also includes
+Python decoding, concurrent reads and scheduling. At four readers a full
+replay took 7% longer here. At eight readers the four burst p95s ranged
+from 130 to 218 ms on the base and 157 to 502 ms on the change.
+
+### Repeated bursts on the same history
+
+To check the turn timings, each run started a fresh daemon on its own
+copy of the first eight-reader baseline store after the load test.
+32 pairs per reader count, reversing build order each pair. Each
+opened one Sky, ran one `bench.store_load.burst` with 32 bots taking
+four turns each (4,098-byte prompts), eight observers and two searchers,
+and opened a second Sky halfway through. The timings are medians over
+the 32 runs per build and reader count.
+
+| Measure | 4 readers, base / change | 8 readers, base / change |
+| --- | ---: | ---: |
+| Turn p50, ms | 91.93 / 86.50 | 108.76 / 110.34 |
+| Turn p95, ms | 141.16 / 130.89 | 194.27 / 190.31 |
+| Short read p95, ms | 6.00 / 5.63 | 5.72 / 5.41 |
+| Search p95, ms | 7.30 / 7.16 | 7.98 / 7.99 |
+| Sky open, ms | 126.45 / 123.55 | 129.10 / 128.85 |
+| Second Sky during turns, ms | 259.65 / 257.55 | 304.50 / 279.75 |
+| Daemon CPU during burst and second open, s | 1.07 / 0.99 | 1.33 / 1.27 |
+
+Turn p95 fell in 22 of 32 pairs at four readers and 17 of 32 at eight.
+At eight readers the timings varied widely (111–484 ms on the base,
+114–496 ms on the change). The evidence is strongest for faster
+standalone replay and lower peak memory under load. It does not
+establish a consistent turn latency change at eight readers.
+
+### Daemon performance screen
+
+Two rounds, reversing build order in the second. Per build per round,
+five measured admission and completion bursts each, two footprint runs
+and one 32-bot socket echo lifecycle. The host exposed no battery sensor,
+so the lifecycle runner recorded external power as unknown on both sides.
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 40.585 | 37.21 | -8.3% |
+| admission | burst submit p99, ms | 3.826 | 4.217 | +10.2% |
+| completion | release to terminal p99, ms | 8.764 | 8.585 | -2.0% |
+| footprint | idle RSS, MiB | 18.105 | 18.393 | +1.6% |
+| footprint | per idle bot, KiB | 2.29 | 2.15 | -6.1% |
+| footprint | RSS after a turn each, MiB | 36.703 | 37.965 | +3.4% |
+| footprint | CPU per turn, ms | 0.746 | 0.715 | -4.2% |
+| footprint | written to disk per turn, KiB | 38.658 | 38.43 | -0.6% |
+| lifecycle | CPU, s | 0.53 | 0.495 | -6.6% |
+| lifecycle | p95 turn, ms | 581.356 | 586.092 | +0.8% |
+| lifecycle | peak RSS, MiB | 28.74 | 29.098 | +1.2% |
+
+Counted store work was unchanged. The daemon screen reported no failures
+or warnings. Burst submission p99 rose 0.39 ms and RSS after one turn
+per bot rose 1.26 MiB. The lower peak under concurrent replay does not
+extend to every memory measurement.
+
 ## Steers queued behind a full daemon (2026-12-12 UTC)
 
 With two active slots, Alice holds one while Bob parks on Alice's handle.
@@ -17560,9 +17708,8 @@ Carol takes the other slot. Send Bob one, two or three steers, then let
 Carol finish. Bob takes all the steers and waits for Alice again. On
 `8c6f029e`, before Alice finished, Bob resumed **0, 1 or 2 extra times**,
 respectively, each time making an extra model call. With the fix there
-were **0 extra resumptions** in each case. The [two-steer event trace](steer-wake-trace.png)
-shows only waiting, resumption and steer events. A separate regression
-test checks that a fresh steer still ends the second wait.
+were **0 extra resumptions** in each case. A separate regression test
+checks that a fresh steer still ends the second wait.
 
 Matched release builds (SHA-256 prefixes `b72bcfcbff41` and `697e17fb39f6`)
 on macOS arm64, Rust 1.100.0, Python 3.15.3, psutil 7.2.2. Medians over

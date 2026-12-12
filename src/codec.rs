@@ -144,19 +144,18 @@ impl Family {
             _ => None,
         }
     }
-    /// The effort levels a bot of this family may be created with: the
-    /// Responses `reasoning.effort` values and Anthropic's
-    /// `output_config.effort` ones. Which of them a model takes is the
-    /// provider's to say.
+    /// Fixed levels through max on Claude and selected Responses routes.
+    pub const THROUGH_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+    /// Default levels for this family. Provider::efforts resolves exceptions.
     pub fn efforts(self) -> &'static [&'static str] {
         match self {
             Family::Responses => &["low", "medium", "high", "xhigh"],
-            Family::Anthropic => &["low", "medium", "high", "xhigh", "max"],
+            Family::Anthropic => Self::THROUGH_MAX,
         }
     }
-    /// Refuse a level this family does not take, naming the ones it does.
-    pub fn check_effort(self, level: &str) -> Result<()> {
-        let efforts = self.efforts();
+    /// Refuse a level the selected model does not take, naming the ones it does.
+    pub fn check_effort(efforts: &[&str], level: &str) -> Result<()> {
         if efforts.contains(&level) {
             return Ok(());
         }

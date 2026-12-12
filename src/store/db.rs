@@ -4800,7 +4800,11 @@ fn conflict(name: &str, field: &str) -> Error {
 }
 /// Durable events and their live copies share one shape.
 fn entry(cursor: i64, bot: &str, turn: Option<i64>, kind: &str, data: Value) -> Value {
-    json!({"cursor":cursor,"bot":bot,"turn":turn,"event":kind,"data":data})
+    // Move the payload in. Putting it inside json! serializes the tree
+    // into a second Value, including every string in it.
+    let mut event = json!({"cursor":cursor,"bot":bot,"turn":turn,"event":kind});
+    event["data"] = data;
+    event
 }
 /// An entry about a message: the message it names, and the turn that took
 /// it in once one did.
@@ -4868,15 +4872,17 @@ fn re_spaced(sql: &str) -> String {
 /// A stored event as read back: its entry with `written_ms`, the Unix ms
 /// it joined the store, when it has one (events from before the column
 /// existed have none).
-fn stored_entry(
-    cursor: i64,
-    bot: &str,
-    turn: Option<i64>,
-    message: Option<i64>,
-    kind: &str,
-    data: Value,
-    written_ms: Option<i64>,
-) -> Value {
+fn stored_entry(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<(i64, Value)> {
+    // Publication and replay select the same columns. Borrow the text
+    // until the next row, so only the event owns a copy of its strings.
+    let text = |i: usize| -> rusqlite::Result<&str> { Ok(row.get_ref(i)?.as_str()?) };
+    let cursor = row.get(0)?;
+    let turn = row.get(1)?;
+    let kind = text(2)?;
+    let data = spelled(conn, kind, serde_json::from_str(text(3)?)?)?;
+    let bot = text(4)?;
+    let written_ms: Option<i64> = row.get(5)?;
+    let message = row.get(6)?;
     let mut event = match message {
         Some(message) => message_entry(cursor, bot, turn, message, kind, data),
         None => entry(cursor, bot, turn, kind, data),
@@ -4884,7 +4890,7 @@ fn stored_entry(
     if let Some(written_ms) = written_ms {
         event["written_ms"] = json!(written_ms);
     }
-    event
+    Ok((cursor, event))
 }
 
 /// What packing does next (see [`Database::to_pack`]).
@@ -5989,27 +5995,12 @@ impl Database {
         }
         loop {
             let mut statement = self.conn.prepare_cached(
-                "SELECT id,bot,turn,kind,data,written_ms,message FROM events WHERE id>? ORDER BY id LIMIT 256",
+                "SELECT id,turn,kind,data,bot,written_ms,message FROM events WHERE id>? ORDER BY id LIMIT 256",
             )?;
             let mut rows = statement.query([*watermark])?;
             let mut delivered = 0;
             while let Some(row) = rows.next()? {
-                let cursor: i64 = row.get(0)?;
-                let kind: String = row.get(3)?;
-                let data = spelled(
-                    &self.conn,
-                    &kind,
-                    serde_json::from_str(&row.get::<_, String>(4)?)?,
-                )?;
-                let event = stored_entry(
-                    cursor,
-                    &row.get::<_, String>(1)?,
-                    row.get(2)?,
-                    row.get(6)?,
-                    &kind,
-                    data,
-                    row.get(5)?,
-                );
+                let (cursor, event) = stored_entry(&self.conn, row)?;
                 *watermark = cursor;
                 delivered += 1;
                 if !sink(Publication::Event(event)) {
@@ -11133,8 +11124,8 @@ impl Database {
         }
         fail_with("bot_not_found", format!("{name} is not identity {id}"))
     }
-    /// Reconcile duplicates first, then validate the effective provider using
-    /// the bot already loaded for admission, before any durable mutation.
+    /// Reconcile duplicates first, then validate the model and effort against
+    /// the effective provider using the bot already loaded for admission.
     pub fn begin(
         &mut self,
         name: &str,
@@ -11142,7 +11133,7 @@ impl Database {
         prompt: &str,
         capacity: bool,
         options: &TurnOptions,
-        validate: impl Fn(&Bot, Option<&str>) -> Result<()>,
+        validate: impl Fn(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
     ) -> Result<Started> {
         // A bot being deleted refuses work before its turn rows are gone,
         // so a retry cannot be answered from records about to vanish.
@@ -11366,9 +11357,6 @@ impl Database {
                 return fail_with("invalid_from", format!("{from} has no turn {turn}"));
             }
         }
-        if let Some(level) = &options.effort {
-            bot.family()?.check_effort(level)?;
-        }
         let quotes = match &options.kept {
             Some(kept) => kept.quotes.clone(),
             None => self.quote(&options.quotes, prompt.len())?,
@@ -11379,7 +11367,8 @@ impl Database {
         }
         // An attached message runs on no model of its own: it joins
         // whichever call the bot makes next.
-        if !attach && let Err(error) = validate(&bot, options.model.as_deref()) {
+        let effort = options.effort.as_deref().or(bot.effort.as_deref());
+        if !attach && let Err(error) = validate(&bot, (options.model.as_deref(), effort)) {
             // An omitted steer model inherits the active turn for absorption.
             // Only look it up when the default fails validation: ordinary
             // submissions and steers with valid defaults pay no extra query.
@@ -11400,7 +11389,7 @@ impl Database {
                 None
             };
             match inherited {
-                Some(model) => validate(&bot, Some(&model))?,
+                Some(model) => validate(&bot, (Some(&model), effort))?,
                 None => return Err(error),
             }
             // Keep the submitted model unset. If it misses absorption, start()
@@ -11649,7 +11638,7 @@ impl Database {
     pub fn start(
         &mut self,
         turn: i64,
-        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
+        validate: impl FnOnce(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
     ) -> Result<(Value, bool)> {
         let queued = self
             .conn
@@ -11669,7 +11658,7 @@ impl Database {
     /// that must be taken before the turn begins.
     pub fn start_next_ready(
         &mut self,
-        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
+        validate: impl FnOnce(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
     ) -> Result<NextReady> {
         let Some((turn, queued)) = self
             .conn
@@ -11699,7 +11688,7 @@ impl Database {
         turn: i64,
         queued: QueuedStart,
         defer_configure: bool,
-        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
+        validate: impl FnOnce(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
     ) -> Result<Option<(Value, bool)>> {
         let QueuedStart {
             name,
@@ -11742,7 +11731,13 @@ impl Database {
         {
             return Err(budget_exhausted(&bot, budget));
         }
-        validate(&bot, model.as_deref())?;
+        validate(
+            &bot,
+            (
+                model.as_deref(),
+                reasoning.as_deref().or(bot.effort.as_deref()),
+            ),
+        )?;
         let workspace = workspace
             .or(bot.workspace.clone())
             .ok_or(Error::new("workspace_required"))?;
@@ -19962,19 +19957,7 @@ impl Database {
         let byte_limit = crate::output::MAX_EVENT / 2;
         // Takes one stored event onto the page, or says the page is full.
         let mut take = |row: &rusqlite::Row| -> Result<bool> {
-            let next: i64 = row.get(0)?;
-            let data: String = row.get(3)?;
-            let bot: String = row.get(4)?;
-            let kind: String = row.get(2)?;
-            let item = stored_entry(
-                next,
-                &bot,
-                row.get::<_, Option<i64>>(1)?,
-                row.get(6)?,
-                &kind,
-                spelled(&self.conn, &kind, serde_json::from_str::<Value>(&data)?)?,
-                row.get(5)?,
-            );
+            let (next, item) = stored_entry(&self.conn, row)?;
             let size = crate::output::encoded_len(&item)? + 1;
             if bytes + size > byte_limit {
                 if events.is_empty() {
@@ -20058,7 +20041,9 @@ impl Database {
                 |r| r.get(0),
             )?,
         };
-        let mut page = json!({"events":events,"next_cursor":cursor});
+        // Transfer the entire page without rebuilding every payload.
+        let mut page = json!({"next_cursor":cursor});
+        page["events"] = Value::Array(events);
         if after < pruned {
             // The caller asked for events that retention removed; say so
             // instead of replaying a silent gap.
@@ -28527,6 +28512,37 @@ mod tests {
         let refused = db.events_of_kinds(&common, 0, 1).unwrap_err();
         assert_eq!(refused.code, "invalid_event_page");
         assert!(db.events_of_kinds(&[], 0, 1).is_err());
+    }
+
+    #[test]
+    fn published_and_replayed_events_keep_the_same_payload_and_optional_fields() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let data = json!({"nested":[null, true, {"text":"line one\n雪"}]});
+        db.conn
+            .execute(
+                "INSERT INTO events(bot,turn,kind,data,written_ms,message) VALUES
+                 ('one',NULL,'created','{}',NULL,NULL),('two',17,'accepted',?1,42,23)",
+                [data.to_string()],
+            )
+            .unwrap();
+        let expected = json!([
+            {"cursor":1,"bot":"one","turn":null,"event":"created","data":{}},
+            {"cursor":2,"bot":"two","turn":17,"event":"accepted","data":data,
+             "written_ms":42,"message":23}
+        ]);
+        let mut published = Vec::new();
+        let mut cursor = 0;
+        db.publish_since(&mut cursor, |publication| {
+            if let Publication::Event(event) = publication {
+                published.push(event);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(cursor, 2);
+        assert_eq!(Value::Array(published), expected);
+        assert_eq!(db.events_after(0, 256).unwrap()["events"], expected);
     }
 
     #[test]

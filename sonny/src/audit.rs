@@ -419,7 +419,7 @@ const NAME_AT: u16 = 10;
 
 fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) -> Line<'static> {
     let word = |field: &str| row[field].as_str().unwrap_or("-").to_owned();
-    let at = crate::usage::local(row["at_ms"].as_i64().unwrap_or(0) / 1000);
+    let at = agent_client::clock::local(row["at_ms"].as_i64().unwrap_or(0) / 1000);
     // How the call ended in this book's words, never the daemon's: a
     // failure is `✗` and words.
     let (outcome, color) = match word("outcome").as_str() {
@@ -438,7 +438,7 @@ fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) 
     }
     let lead = format!(
         " {:02}:{:02}:{:02} {name:<name_width$} ",
-        at.hour, at.minute, at.second,
+        at.tm_hour, at.tm_min, at.tm_sec,
     );
     let facts = format!(
         " {}/{} {} ",
