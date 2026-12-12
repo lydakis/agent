@@ -1331,7 +1331,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -2414,6 +2414,18 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   switches between the clean view and every tool call; `/quit`
   leaves the agents working. An HTML page a reply shows has its file's
   path under it, which opens it in a browser on a click.
+- `/parts` lists local files and fenced code in the last completed reply.
+  Type to narrow, pick with ↑↓, and press Enter to open the file in the pane
+  or copy the block. The footer says which. Esc closes the list. A new reply
+  does not change what you are picking from.
+  Code keeps its original indentation and line endings, without the fences.
+  Sonny never runs it. Empty or unfinished blocks, fences inside quotes or
+  lists, and missing files are skipped. The picker checks up to 512 distinct
+  path candidates and lists up to 512 parts; above either limit use `/copy`.
+  A remote terminal may not honor clipboard requests.
+
+  ![Opening a file or picking a block to copy](../docs/sonny/parts.gif)
+
 - Project colors (experimental, `[sonny] project_colors`) color a busy
   lead's window by project: when
   the lead follows other projects' leads, a reply it writes because one

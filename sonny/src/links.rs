@@ -528,7 +528,7 @@ pub fn file(workspace: &Path, word: &str) -> Option<String> {
 /// escapes read back as the path's own characters (an escaped `#` or
 /// `:12` is part of the name, not a line), its `#L…` line kept. An
 /// address on another host opens nothing.
-fn file_address(url: &str) -> Option<String> {
+pub(crate) fn file_address(url: &str) -> Option<String> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if !rest.starts_with('/') {
@@ -637,7 +637,7 @@ fn run(row: &[&str], start: usize) -> usize {
 
 /// The address without what ends its sentence: trailing punctuation, and
 /// a closing bracket it does not open.
-fn trim(url: &str) -> String {
+pub(crate) fn trim(url: &str) -> String {
     let mut url = url.to_owned();
     while let Some(last) = url.chars().last() {
         let opens = |open| url.matches(open).count() >= url.matches(last).count();
