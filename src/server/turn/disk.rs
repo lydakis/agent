@@ -32,6 +32,8 @@ fn environment_key(registry: &Registry) -> Vec<u8> {
     digest.finish().as_ref().to_vec()
 }
 
+type Grant = (DiskLaunch, Option<Arc<Policy>>);
+
 /// No process slot while opening or sampling; claim only once.
 fn sample(
     root: &DiskDirectory,
@@ -39,15 +41,25 @@ fn sample(
     limits: agent_client::disk::Limits,
     expires: Option<i64>,
     approval: bool,
-    sandbox: Option<&Policy>,
-) -> std::result::Result<Option<DiskLaunch>, &'static str> {
-    let held = sandbox.map(agent_runtime::sandbox::Hold::prepare);
-    let root = root.reopen().map_err(|_| "disk_workspace_changed")?;
-    let folder = folder.reopen().map_err(|_| "disk_workspace_changed")?;
+    prepare: impl FnOnce() -> Result<Option<Arc<Policy>>>,
+) -> std::result::Result<Option<Grant>, &'static str> {
+    // Even a probe that never starts a command may make placeholders.
+    // Verify both paths before setup; never operate on a known replacement.
+    let workspace = root.reopen().map_err(|_| "disk_workspace_changed")?;
+    let workdir = folder.reopen().map_err(|_| "disk_workspace_changed")?;
+    let sandbox = prepare().map_err(|_| "sandbox_unavailable")?;
+    let held = sandbox
+        .as_deref()
+        .map(agent_runtime::sandbox::Hold::prepare);
+    if held.is_some() {
+        // Setup itself can wait on a lock. Fence another replacement.
+        root.reopen().map_err(|_| "disk_workspace_changed")?;
+        folder.reopen().map_err(|_| "disk_workspace_changed")?;
+    }
     let checked = std::time::Instant::now();
     let run = agent_client::config::run().ok_or("disk_unavailable")?;
     let permit =
-        agent_client::disk::claim(&run, &folder, limits).map_err(|_| "disk_unavailable")?;
+        agent_client::disk::claim(&run, &workdir, limits).map_err(|_| "disk_unavailable")?;
     let Some(permit) = permit else {
         // Already off-thread; do not start a cleanup thread for every
         // unsuccessful reading of a confined volume.
@@ -56,15 +68,18 @@ fn sample(
         }
         return Ok(None);
     };
-    Ok(Some(DiskLaunch {
-        root,
-        folder,
-        permit,
-        checked,
-        expires,
-        approval,
-        held,
-    }))
+    Ok(Some((
+        DiskLaunch {
+            root: workspace,
+            folder: workdir,
+            permit,
+            checked,
+            expires,
+            approval,
+            held,
+        },
+        sandbox,
+    )))
 }
 
 fn not_started() -> Outcome {
@@ -134,31 +149,35 @@ impl Lifts {
                 authority,
                 environment: environment_key(&registry),
             };
-            let sandbox = if expected_hold == 0 && confined {
-                Some(Arc::new(
-                    bot_sandbox(
-                        &capture.bot.settings,
-                        &root.path,
-                        capture.bot.bot_id,
-                        registry.daemon(),
-                    )?
-                    .ok_or_else(|| Error::new("sandbox_unavailable"))?,
-                ))
-            } else {
-                None
-            };
-            let grant = if expected_hold == 0 {
+            let measured = if expected_hold == 0 {
                 sample(
                     &root,
                     &folder,
                     limits,
                     launch_until.map(|at| at as i64),
                     true,
-                    sandbox.as_deref(),
+                    || {
+                        if confined {
+                            let policy = bot_sandbox(
+                                &capture.bot.settings,
+                                &root.path,
+                                capture.bot.bot_id,
+                                registry.daemon(),
+                            )?
+                            .ok_or_else(|| Error::new("sandbox_unavailable"))?;
+                            Ok(Some(Arc::new(policy)))
+                        } else {
+                            Ok(None)
+                        }
+                    },
                 )
                 .map_err(Error::new)?
             } else {
                 None
+            };
+            let (grant, sandbox) = match measured {
+                Some((disk, sandbox)) => (Some(disk), sandbox),
+                None => (None, None),
             };
             Ok::<_, Error>((root, folder, request, grant, sandbox))
         });
@@ -313,12 +332,19 @@ impl Lifts {
         });
     }
 
-    async fn reject_disk(&self, process: i64, why: &'static str) -> Result<()> {
+    async fn reject_disk(
+        &self,
+        process: i64,
+        why: &'static str,
+        cord: &Cord,
+        draining: &Arc<AtomicBool>,
+    ) -> Result<()> {
         let ended = self
-            .store
-            .op("disk_end", move |db| db.disk_end(process, None, why))
+            .decide_disk("disk_end", cord.clone(), draining.clone(), move |db| {
+                db.disk_end(process, None, why)
+            })
             .await?;
-        if let Some(Lifted::Ended { result, ready }) = ended {
+        if let Some((Lifted::Ended { result, ready }, _recording)) = ended {
             self.handles.process_finished(process, result);
             if ready {
                 self.handles.turn_ready();
@@ -329,8 +355,9 @@ impl Lifts {
 
     /// Register the hand-off before submitting the writer job. Until a
     /// collector takes over, the daemon waits for this registration too.
-    pub(in crate::server) async fn claim_disk<T: Send + 'static>(
+    pub(in crate::server) async fn decide_disk<T: Send + 'static>(
         &self,
+        label: &'static str,
         cord: Cord,
         draining: Arc<AtomicBool>,
         claim: impl FnOnce(&mut Database) -> Result<Option<T>> + Send + 'static,
@@ -338,7 +365,7 @@ impl Lifts {
         let recording = self.registry.recording();
         let run = self
             .store
-            .op("disk_claim", move |db| {
+            .op(label, move |db| {
                 if cord.check().is_err() || draining.load(Relaxed) {
                     return Ok(None);
                 }
@@ -439,7 +466,8 @@ impl Lifts {
                                 "disk_authority_changed" | "bot_not_found"
                             ) =>
                         {
-                            self.reject_disk(process, "disk_authority_changed").await?;
+                            self.reject_disk(process, "disk_authority_changed", &cord, &draining)
+                                .await?;
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -450,26 +478,29 @@ impl Lifts {
                 let sample = tokio::task::spawn_blocking(move || {
                     // Finish all potentially blocking sandbox work before
                     // acquiring either the shared lease or a process slot.
-                    let sandbox = match policy {
-                        Some((settings, id)) => {
-                            let policy =
-                                bot_sandbox(&settings, &candidate.root.path, id, registry.daemon())
-                                    .ok()
-                                    .flatten()
-                                    .ok_or("sandbox_unavailable")?;
-                            Some(Arc::new(policy))
-                        }
-                        None => None,
-                    };
                     sample(
                         &candidate.root,
                         &candidate.folder,
                         candidate.limits,
                         Some(candidate.expires),
                         candidate.approval,
-                        sandbox.as_deref(),
+                        || match policy {
+                            Some((settings, id)) => {
+                                let policy = bot_sandbox(
+                                    &settings,
+                                    &candidate.root.path,
+                                    id,
+                                    registry.daemon(),
+                                )?
+                                .ok_or_else(|| Error::new("sandbox_unavailable"))?;
+                                Ok(Some(Arc::new(policy)))
+                            }
+                            None => Ok(None),
+                        },
                     )
-                    .map(|grant| grant.map(|disk| (environment_key(&registry), disk, sandbox)))
+                    .map(|grant| {
+                        grant.map(|(disk, sandbox)| (environment_key(&registry), disk, sandbox))
+                    })
                 })
                 .await
                 .unwrap_or(Err("disk_unavailable"));
@@ -482,7 +513,7 @@ impl Lifts {
                     Ok(Some(disk)) => disk,
                     Ok(None) => continue,
                     Err(why) => {
-                        self.reject_disk(process, why).await?;
+                        self.reject_disk(process, why, &cord, &draining).await?;
                         progress = true;
                         continue;
                     }
@@ -490,7 +521,7 @@ impl Lifts {
                 let registry = self.registry.clone();
                 let confined = sandbox.is_some();
                 let claim = self
-                    .claim_disk(cord.clone(), draining.clone(), move |db| {
+                    .decide_disk("disk_claim", cord.clone(), draining.clone(), move |db| {
                         if disk.checked.elapsed() >= Duration::from_secs(2) {
                             return Ok(None);
                         }
@@ -523,6 +554,8 @@ impl Lifts {
                                 "disk_hold_expired" => "disk_hold_expired",
                                 _ => "disk_authority_changed",
                             },
+                            &cord,
+                            &draining,
                         )
                         .await?;
                         progress = true;
