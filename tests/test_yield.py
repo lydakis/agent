@@ -1,6 +1,6 @@
 """A call its client yields (`yield_call`) becomes `proc:N`, which wait
 collects, a steer ends a wait on at once, and wait with terminate or
-write_stdin with kill stops. A steer never moves a running call itself."""
+write_stdin with kill stops. A steer asks the client to yield a call."""
 import json
 import os
 import time
@@ -290,11 +290,12 @@ class YieldedCalls(Calls):
         again = client.request('yield_call', bot='Lead', turn=turn, call_id='script-0', output='x')
         self.assertIn('error', again)
 
-    def test_a_steer_asks_a_script_waiting_on_a_gate_to_yield_with_its_output_so_far(self):
+    def test_a_steer_asks_a_script_to_yield_with_its_output_so_far(self):
         # As Codex's exec yields once a message comes: the script yields
-        # with what it said so far, and its step keeps its place at the gate.
-        for hold in (0, 5_000):
-            with self.subTest(hold=hold):
+        # with what it said so far, running or with a step at a gate, which
+        # keeps its place there.
+        for hold, gated in ((0, True), (5_000, True), (0, False), (5_000, False)):
+            with self.subTest(hold=hold, gated=gated):
                 self.setUp()
                 client = self.client(','.join(TOOLS), settings={'approval_hold_ms': hold})
                 client.request('create', bot='Lead', workspace=str(self.path), declare=[YIELDING],
@@ -302,13 +303,16 @@ class YieldedCalls(Calls):
                 self.model.call_script = [('exec', {'code': 'run()'})]
                 turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
                 client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
-                client.next_id += 1
-                step = client.next_id
-                client.process.stdin.write(json.dumps(dict(
-                    id=step, op='approve_step', bot='Lead', turn=turn, call_id='script-0', step='1',
-                    name='mcp__chat__send', arguments={'text': 'hi'})) + '\n')
-                client.process.stdin.flush()
-                client.receive(lambda m: m.get('event') == 'approval_requested' and m.get('turn') == turn)
+                if gated:
+                    client.next_id += 1
+                    step = client.next_id
+                    client.process.stdin.write(json.dumps(dict(
+                        id=step, op='approve_step', bot='Lead', turn=turn, call_id='script-0', step='1',
+                        name='mcp__chat__send', arguments={'text': 'hi'})) + '\n')
+                    client.process.stdin.flush()
+                    client.receive(lambda m: m.get('event') == 'approval_requested' and m.get('turn') == turn)
+                elif not hold:
+                    client.receive(lambda m: m.get('event') == 'turn_waiting' and m.get('turn') == turn)
                 for steer in ('s1', 's2'):
                     client.request('submit', bot='Lead', request_id=steer, prompt='steer:look', delivery='steer')
                 asked = client.receive(lambda m: m.get('event') == 'yield_asked' and m.get('turn') == turn)
@@ -324,6 +328,9 @@ class YieldedCalls(Calls):
                 self.assertEqual(said, {'handle': handle, 'background': True, 'yielded': True,
                                         'output': 'sent 1 of 3'})
                 self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+                if not gated:
+                    client.close(kill=True)
+                    continue
                 # The step still waits on its verdict, which reaches the script.
                 self.assertEqual(client.request('answer', bot='Lead', turn=turn, call_id='script-0/1',
                                                 request=1, decision='allow', by='test')['result']['decision'],

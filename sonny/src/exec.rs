@@ -1885,19 +1885,29 @@ pub enum Again {
 }
 
 /// What makes each script that may yield yield now, by its call (turn and
-/// ID), for its daemon to ask it.
-static ASKED: std::sync::LazyLock<Mutex<HashMap<(i64, String), Yielding>>> =
-    std::sync::LazyLock::new(Mutex::default);
+/// ID), for its daemon to ask it; none for a call asked before a script
+/// of it listened, which yields as soon as one does.
+static ASKED: std::sync::LazyLock<Mutex<Asks>> = std::sync::LazyLock::new(Mutex::default);
+
+/// [`ASKED`]'s map.
+type Asks = HashMap<(i64, String), Option<Yielding>>;
 
 /// What a script waits on to yield now.
 type Yielding = Arc<tokio::sync::Notify>;
 
 /// A script's place in [`ASKED`], held while it may yield.
-struct Asked((i64, String), Arc<tokio::sync::Notify>);
+struct Asked((i64, String), Yielding);
 
 impl Asked {
-    fn new(call: (i64, String), now: &Arc<tokio::sync::Notify>) -> Self {
-        ASKED.lock().unwrap().insert(call.clone(), Arc::clone(now));
+    fn new(call: (i64, String), now: &Yielding) -> Self {
+        let early = ASKED
+            .lock()
+            .unwrap()
+            .insert(call.clone(), Some(Arc::clone(now)));
+        // Asked while it started: it yields once it can.
+        if matches!(early, Some(None)) {
+            now.notify_one();
+        }
         Self(call, Arc::clone(now))
     }
 }
@@ -1906,9 +1916,8 @@ impl Drop for Asked {
     fn drop(&mut self) {
         let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
         // Its call run again by a later script is that one's now.
-        if asked
-            .get(&self.0)
-            .is_some_and(|now| Arc::ptr_eq(now, &self.1))
+        if let Some(Some(now)) = asked.get(&self.0)
+            && Arc::ptr_eq(now, &self.1)
         {
             asked.remove(&self.0);
         }
@@ -1916,12 +1925,35 @@ impl Drop for Asked {
 }
 
 /// Have the script answering `call` yield now, as `yield_control()` does:
-/// its daemon asks once a message joins the turn while a step of it waits
-/// on a gate, as Codex's `exec` yields once a message comes.
+/// its daemon asks once a message joins the turn, as Codex's `exec` yields
+/// once a message comes. A script of the call not listening yet, as it
+/// starts, yields once it does.
 pub fn yield_now(call: &(i64, String)) {
-    if let Some(now) = ASKED.lock().unwrap().get(call) {
-        now.notify_one();
+    match ASKED.lock().unwrap().entry(call.clone()) {
+        std::collections::hash_map::Entry::Occupied(asked) => {
+            if let Some(now) = asked.get() {
+                now.notify_one();
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(early) => {
+            early.insert(None);
+        }
     }
+}
+
+/// Let go of an ask for `call` that no script of it took, once the call
+/// is let go: answered, stopped, or its turn ended.
+pub fn unask(call: &(i64, String)) {
+    let mut asked = ASKED.lock().unwrap();
+    if asked.get(call).is_some_and(Option::is_none) {
+        asked.remove(call);
+    }
+}
+
+/// Whether `call` was asked to yield before a script of it listened.
+#[cfg(test)]
+pub fn asked_early(call: &(i64, String)) -> bool {
+    ASKED.lock().unwrap().get(call).is_some_and(Option::is_none)
 }
 
 /// Await `answer`, that of a script `steps` lent to another machine,
@@ -4573,6 +4605,7 @@ text("sent 2 of 3");"#;
         next(&mut asked, "approve_step").await;
         // A call no script here answers is not this one.
         yield_now(&(7, "c2".into()));
+        unask(&(7, "c2".into()));
         yield_now(&(7, "c1".into()));
         let yielded = next(&mut asked, "yield_call").await;
         let said = yielded["output"].to_string();
@@ -4589,16 +4622,19 @@ text("sent 2 of 3");"#;
     async fn a_script_lent_to_another_machine_yields_once_its_daemon_asks() {
         let dir = scratch("lent");
         let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
-        let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        // Asked as it starts, before it listens: it yields once it does.
+        let call = (8, "lent".to_owned());
+        yield_now(&call);
+        let steps = Steps::new(client, "shop.lead".into(), call.0, call.1.clone());
         let (end, ended) = tokio::sync::oneshot::channel::<&str>();
         let answering =
             tokio::spawn(async move { yield_lent(&steps, async { ended.await.unwrap() }).await });
         let yielded = loop {
-            yield_now(&(7, "c1".into()));
-            if let Ok(Some(request)) =
-                tokio::time::timeout(Duration::from_millis(50), asked.recv()).await
-                && request["op"] == "yield_call"
-            {
+            let request = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                .await
+                .expect("yielded in time")
+                .expect("the call runs on");
+            if request["op"] == "yield_call" {
                 break request;
             }
         };

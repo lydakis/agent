@@ -17590,6 +17590,34 @@ replaces). The CPU rows overlap run by run (footprint CPU per turn
 0.665 to 0.824 ms base, 0.756 to 0.946 ms head; admission lone submit
 26.4 to 44.8 ms base, 27.7 to 45.6 ms head), so no change is inferred.
 
+## A steer yields any running script (2026-12-12)
+
+A steer now asks a client to yield its call of a `yields` tool while the
+call runs, not only while a step of it waits on a gate. The ask is the
+same one store job; `wake` adds one indexed read only when a waiting turn
+has a steer joining it.
+
+Screen: base `6ddd91a` (sha256 `491b1ea2d691`) against head `87af1db`
+(`ae0d17eb28bc`), both built in one fresh target folder, two alternating
+rounds on a quiet 4-core box. `bench.perf_gate` reported no counted-op
+failure and no warning (the Sonny screen was not run).
+
+| Bench | Measure | Base | Head |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 37.6 | 32.8 |
+| admission | burst submit p99, ms | 5.16 | 3.61 |
+| completion | release to terminal p99, ms | 11.8 | 9.47 |
+| footprint | idle RSS, MiB | 23.4 | 23.1 |
+| footprint | CPU per turn, ms (runs) | 0.74-1.16 | 0.63-0.82 |
+| footprint | store jobs per turn | 6.008-6.013 | 6.009-6.011 |
+| lifecycle | CPU, s | 0.52 | 0.48 |
+| lifecycle | p95 turn, ms | 574 | 576 |
+| lifecycle | peak RSS, MiB | 31.6 | 32.0 |
+
+Even within noise: no ordinary turn runs the new code. Two earlier runs
+taken while a Rust build shared the box swung the same base binary's idle
+RSS between 16.8 and 23.4 MiB, so they are not counted.
+
 ## Responses max and explicit effort refusals (2026-12-12)
 
 Matched `8b9e1943` and `b3d26f3a` (release SHA-256 prefixes

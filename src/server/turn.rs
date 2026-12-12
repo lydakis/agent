@@ -401,13 +401,14 @@ pub struct Turn {
 }
 
 /// A steer waiting for the running turn's next boundary. Armed by `steer`
-/// delivery alone and cleared where the boundary reads steers. It never
-/// moves a running call: a command or a client's call runs until it ends
-/// or yields on its own time, as Codex's do, and the steer joins at the
-/// next model request. What waits on someone rather than on work goes at
-/// once: a `wait` ends with what resolved, and a call waiting on its
-/// verdict, or one whose step does, moves to the background, or is
-/// yielded by its client when its tool yields.
+/// delivery alone and cleared where the boundary reads steers. A client's
+/// call of a tool that yields is yielded by its client, asked once, as
+/// Codex's `exec` yields once a message comes. It never moves any other
+/// running call: a command or a client's call runs until it ends or
+/// yields on its own time, as Codex's do, and the steer joins at the next
+/// model request. What waits on someone rather than on work goes at once:
+/// a `wait` ends with what resolved, and a call waiting on its verdict, or
+/// one whose step does, moves to the background.
 #[derive(Default)]
 pub struct Lift {
     armed: AtomicBool,
@@ -3713,10 +3714,10 @@ impl Turn {
                             None
                         }
                         // A message for the turn with no later gated call
-                        // lapsed: the call runs, its step past its gate by
-                        // now, so the turn waits on for its answer, or its
-                        // yield, and takes the message after, as a running
-                        // call is never moved.
+                        // lapsed: the wait below has the call's client asked
+                        // to yield it, or the call runs, its step past its
+                        // gate by now, so the turn waits on for its answer
+                        // and takes the message after.
                         CallAnswer::Pending { .. }
                             if self.lift.is_armed() && !self.lapsed().await? =>
                         {
@@ -6746,14 +6747,13 @@ impl Turn {
     /// like `wait`, holding no task and no slot, until the answer comes,
     /// its client yields it, or the call's time runs out. Answers wake the
     /// task through the worker, so each check is one job and no commit. A
-    /// message for the turn moves the call only while one of its steps
-    /// waits on a gate, since it then waits on someone, not on work: its
-    /// client is asked to yield it, as Codex's `exec` yields once a
-    /// message comes, and the turn waits for that as for its answer; a
-    /// call its client does not yield is lifted at once, as a gated call
-    /// is. A running call is answered first, and the turn takes the
-    /// message at its next boundary, as Codex takes one once the running
-    /// tool returns.
+    /// message for the turn has its client asked to yield the call, as
+    /// Codex's `exec` yields a running script once a message comes, and
+    /// the turn waits for that as for its answer. A call its client does
+    /// not yield is lifted while one of its steps waits on a gate, as a
+    /// gated call is, since it then waits on someone, not on work; while
+    /// it runs it is answered first, and the turn takes the message at its
+    /// next boundary, as Codex takes one once the running tool returns.
     async fn await_answer(
         &self,
         call_id: &str,
@@ -6767,7 +6767,9 @@ impl Turn {
         let started = tokio::time::Instant::now();
         let hold =
             started + Duration::from_millis(self.settings().approval_hold_ms().min(ANSWER_HOLD_MS));
-        let mut yield_asked = false;
+        // Its client asked to yield it, or found running with a client that
+        // does not yield it: a message for the turn does nothing more.
+        let (mut yield_asked, mut runs_on) = (false, false);
         loop {
             let id = call_id.to_owned();
             let (notify, expires_ms, gated) = match self
@@ -6786,24 +6788,25 @@ impl Turn {
                     gated,
                 } => (notify, expires_ms, gated),
             };
-            // A message for the turn lifts the call to the background: its
-            // answer comes later, as the command's result.
-            if gated && !yield_asked && self.lift.is_armed() {
+            // A message for the turn has its client asked to yield the
+            // call, or lifts it to the background while a step of it waits
+            // on a gate: its answer comes later, as the command's result.
+            let movable = !yield_asked && (gated || !runs_on);
+            if movable && self.lift.is_armed() {
                 match self.lift_call(call_id, None, Vec::new()).await? {
                     Lifting::Lifted(..) => return Ok(ControlFlow::Continue(None)),
                     Lifting::YieldAsked => yield_asked = true,
-                    Lifting::Taken => continue,
+                    Lifting::Taken if gated => continue,
+                    Lifting::Taken => runs_on = true,
                 }
             }
-            // Its client asked to yield it, the call is waited on as one
-            // that runs.
-            let gated = gated && !yield_asked;
+            let movable = !yield_asked && (gated || !runs_on);
             let lapse = expires_ms.map(|at| {
                 tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()))
             });
             let wake = lapse.map_or(hold, |lapse| lapse.min(hold));
             let lifted = async {
-                match gated {
+                match movable {
                     true => self.lift.armed().await,
                     false => std::future::pending().await,
                 }
@@ -6815,10 +6818,10 @@ impl Turn {
                     () = lifted => continue,
                 }
             }
-            // A call out of time is answered by the next check, and a gated
-            // one a message came for is lifted by it.
+            // A call out of time is answered by the next check, and one a
+            // message came for is moved by it.
             if lapse.is_some_and(|lapse| tokio::time::Instant::now() >= lapse)
-                || (gated && self.lift.is_armed())
+                || (movable && self.lift.is_armed())
             {
                 continue;
             }
