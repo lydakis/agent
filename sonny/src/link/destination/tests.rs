@@ -10,8 +10,9 @@ fn linked(dir: &Path, id: &str) -> String {
     let mut offered = json!({"id": id, "voice": true});
     let pin = pair(&mut offered, std::fs::read_to_string(&file).ok().as_deref()).unwrap();
     std::fs::write(file, offered.to_string()).unwrap();
-    std::fs::write(dir.join("travel.seen"), super::super::now_ms().to_string()).unwrap();
+    // A new session only counts as up after its socket has heard from the peer.
     std::fs::write(dir.join("travel.sock"), "").unwrap();
+    std::fs::write(dir.join("travel.seen"), super::super::now_ms().to_string()).unwrap();
     pin
 }
 
@@ -35,6 +36,8 @@ fn saved_link_follows_reconnect_not_replacement_forget_or_another_window() {
     let current = Options::read(&state, &dir).unwrap();
     assert_eq!(current.resolve().unwrap(), Some(book.clone()));
     assert_eq!(pin, linked(&dir, LAPTOP));
+    std::fs::write(dir.join("travel.seen"), "0").unwrap();
+    assert!(Options::read(&state, &dir).unwrap().resolve().is_err());
     std::fs::remove_file(dir.join("travel.sock")).unwrap();
     assert!(Options::read(&state, &dir).unwrap().resolve().is_err());
     assert_eq!(pin, linked(&dir, LAPTOP));
@@ -162,6 +165,7 @@ fn no_selection_of_a_duplicate_missing_or_unreadable_link() {
     let dir = folder();
     let state = dir.join("state");
     linked(&dir, LAPTOP);
+    assert_eq!(Options::read(&state, &dir).unwrap().links.len(), 1);
     std::fs::copy(dir.join("travel.json"), dir.join("double.json")).unwrap();
     assert!(Options::read(&state, &dir).unwrap().links.is_empty());
     std::fs::create_dir(&state).unwrap();

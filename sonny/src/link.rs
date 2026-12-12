@@ -4358,10 +4358,6 @@ mod tests {
     impl Lab {
         /// One whose machine reads what is sent it, or reads nothing.
         fn new(reads: bool) -> Self {
-            Self::with_pin(reads, None)
-        }
-
-        fn with_pin(reads: bool, pin: Option<String>) -> Self {
             let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
             private(&dir).unwrap();
             std::fs::write(dir.join("m.json"), "{}").unwrap();
@@ -4383,7 +4379,7 @@ mod tests {
                     calls: Arc::new(AtomicU64::new(8)),
                     refused: Arc::default(),
                 };
-                let _ = borrow(stream, link, pin).await;
+                let _ = borrow(stream, link, None).await;
             });
             let machine = match reads {
                 true => lines(BufReader::new(read), LINE_BYTES, None),
@@ -4485,15 +4481,26 @@ mod tests {
     #[tokio::test]
     async fn a_pinned_voice_checks_the_serving_session_even_if_the_cached_name_matches() {
         let expected = nonce();
-        for actual in [None, Some(nonce()), Some(expected.clone())] {
-            let matches = actual.as_ref() == Some(&expected);
-            let mut lab = Lab::with_pin(true, actual);
-            let dir = lab.dir.clone();
-            std::fs::write(
-                dir.join("m.json"),
-                json!({"voice_pair":expected,"voice":true}).to_string(),
-            )
-            .unwrap();
+        let id = nonce();
+        for actual in [None, Some(nonce()), Some(id.clone())] {
+            let dir = scratch("rex-pin");
+            let file = dir.join("m.json");
+            let prior = json!({"id":id,"voice_pair":expected,"voice":true}).to_string();
+            std::fs::write(&file, &prior).unwrap();
+            let (session, writes, mut reads) = dialed(&dir);
+            let (out, writing) = Out::to(writes);
+            reads.recv().await.unwrap().unwrap();
+            let matches = actual.as_ref() == Some(&id);
+            if let Some(actual) = actual {
+                out.tell(&json!({"hello":{"protocol":PROTOCOL,"lends":{"voice":true,"id":actual,"calls":1}}}));
+                until(|| std::fs::read_to_string(&file).unwrap() != prior).await;
+                // A stale cache must not override the actual serving session.
+                std::fs::write(&file, &prior).unwrap();
+            } else {
+                // The first ping can count as up, but it cannot open the mic.
+                out.tell(&json!({"ping":true,"protocol":PROTOCOL}));
+                until(|| up_in(&dir, "m")).await;
+            }
             let payload = json!({"pin":expected,"speaker":"Desk"});
             let (_held, stdin) = tokio::io::duplex(4096);
             let (stdout, mut speaker) = tokio::io::duplex(4096);
@@ -4501,7 +4508,7 @@ mod tests {
                 voice::borrow_in(&dir, "m", payload, stdin, stdout).await;
             });
             if matches {
-                let sent = tokio::time::timeout(Duration::from_secs(3), lab.machine.recv())
+                let sent = tokio::time::timeout(Duration::from_secs(3), reads.recv())
                     .await
                     .unwrap()
                     .unwrap()
@@ -4525,8 +4532,14 @@ mod tests {
                         .contains("Rex audio link changed")
                 );
                 job.await.unwrap();
-                assert!(lab.machine.try_recv().is_err());
+                assert!(reads.try_recv().is_err());
             }
+            drop((out, writing));
+            tokio::time::timeout(Duration::from_secs(10), session)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         }
     }
 
