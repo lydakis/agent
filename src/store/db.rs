@@ -13777,30 +13777,47 @@ impl Database {
             called: None,
         })
     }
-    /// For a message that joins `turn` while a step of `call_id` waits on
-    /// a gate, ask the call's client to yield it ([`Database::yield_call`])
-    /// with what it wrote so far, as Codex's `exec` yields once a message
-    /// comes. `yield_asked` asks, once a call; the step keeps its place at
-    /// its gate. Whether its client is asked, now or before: false for a
-    /// call its client does not yield (a tool not declared `yields`, a
-    /// command's call), or one no step of which waits on a gate now.
+    /// For a message that joins `turn` while `call_id`, a client's call,
+    /// waits on its answer, ask the client to yield it
+    /// ([`Database::yield_call`]) with what it wrote so far, as Codex's
+    /// `exec` yields a running script once a message comes. `yield_asked`
+    /// asks, once a call; a step of it waiting on a gate keeps its place
+    /// there. Whether its client is asked, now or before: false for a call
+    /// its client does not yield (a tool not declared `yields`, a
+    /// command's call).
     pub fn ask_yield(&mut self, turn: i64, call_id: &str) -> Result<bool> {
+        let Some((bot, asked)) = self.yields_asked(turn, call_id)? else {
+            return Ok(false);
+        };
+        if !asked {
+            event(
+                &self.conn,
+                &bot,
+                Some(turn),
+                "yield_asked",
+                json!({"call_id": call_id}),
+            )?;
+        }
+        Ok(true)
+    }
+    /// For `call_id`, a client's call of `turn` still waiting on its
+    /// answer that its client may yield, its bot and whether its client
+    /// was asked to yield it ([`Database::ask_yield`]).
+    fn yields_asked(&self, turn: i64, call_id: &str) -> Result<Option<(String, bool)>> {
         let name: Option<String> = self
             .conn
             .prepare_cached(
                 "SELECT name FROM answers WHERE turn=? AND call_id=? AND output IS NULL
-                 AND process IS NULL AND paused_ms IS NOT NULL AND parent IS NULL",
+                 AND process IS NULL AND parent IS NULL",
             )?
             .query_row(params![turn, call_id], |r| r.get(0))
             .optional()?;
         let Some(name) = name else {
-            return Ok(false);
+            return Ok(None);
         };
         let bot = self.active(turn)?;
-        if !bot.declared(&name).is_some_and(|tool| tool.yields)
-            || !self.step_gated(turn, call_id)?
-        {
-            return Ok(false);
+        if !bot.declared(&name).is_some_and(|tool| tool.yields) {
+            return Ok(None);
         }
         let asked: bool = self
             .conn
@@ -13809,16 +13826,7 @@ impl Database {
                  AND json_extract(data,'$.call_id')=?)",
             )?
             .query_row(params![turn, call_id], |r| r.get(0))?;
-        if !asked {
-            event(
-                &self.conn,
-                &bot.name,
-                Some(turn),
-                "yield_asked",
-                json!({"call_id": call_id}),
-            )?;
-        }
-        Ok(true)
+        Ok(Some((bot.name, asked)))
     }
     fn record_answer(
         &mut self,
@@ -17985,17 +17993,19 @@ impl Database {
             let Some((answered, expires_ms, paused)) = answer else {
                 return Ok(Wake::Resume);
             };
-            // A message that joins the turn lifts the call it waits on, as
-            // it ends a `wait`, while a step of the call waits on a gate:
-            // the turn resumes to take it. A running call is answered or
-            // yielded first, never moved.
-            if status == "waiting"
-                && !answered
-                && paused
-                && self.step_gated(turn, &call_id)?
-                && self.joining_steer(name)?
-            {
-                return Ok(Wake::Resume);
+            // A message that joins the turn has the call's client asked to
+            // yield it, once, or lifts one its client does not yield while
+            // a step of it waits on a gate, as it ends a `wait`: the turn
+            // resumes to do it. Any other running call is answered first,
+            // never moved.
+            if status == "waiting" && !answered && self.joining_steer(name)? {
+                let moves = match self.yields_asked(turn, &call_id)? {
+                    Some((_, asked)) => !asked,
+                    None => paused && self.step_gated(turn, &call_id)?,
+                };
+                if moves {
+                    return Ok(Wake::Resume);
+                }
             }
             // A step waiting on a gate stops the call's time.
             let deadline = (!paused).then_some(expires_ms.max(0) as u64);

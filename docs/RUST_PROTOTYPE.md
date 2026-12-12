@@ -4417,8 +4417,8 @@ a client's call when its client yields it (`yield_call`, below; Sonny's
 on someone rather than on work still ends on a steer at once: a `wait`
 (`steered: true`, its handles pending), a call waiting for its approval,
 and a client's call one of whose steps waits on a gate, each lifted to
-the background as before (one its client yields is yielded, protocol
-128); parked, a steer resumes the turn only for
+the background as before (one its client yields is yielded, running or
+not, protocol 128); parked, a steer resumes the turn only for
 those, and a step that starts waiting on a gate while a steer waits wakes
 it (or the live turn) then. What a client may yield is declared
 `"yields": true` in place of `lift`.
@@ -4443,26 +4443,29 @@ call of a tool declared `yields` (protocol 92; `lift` before) yields: any
 other tool's is `call_not_yieldable`, and one answered, lifted or out of time already is
 `no_pending_call`.
 
-Protocol version 128 has a steer yield such a call where it lifted it:
-a call of a tool declared `yields`, one of whose steps waits on a gate,
-is no longer answered with the bare `{"handle","background":true,
+Protocol version 128 has a steer yield such a call: a call of a tool
+declared `yields` still waiting for its answer, running or with a step
+waiting on a gate, has its client asked to yield it. Before, a steer left
+a running script alone until its `yield_time_ms`, and lifted one whose
+step waited on a gate with the bare `{"handle","background":true,
 "steered":true,"waits_for":"answer"}`, which told the model nothing of
 what the script had done, so it learned which of a script's sends had
 gone only from a later `wait`. The daemon writes `yield_asked`
 `{call_id}`, once a call, for its client to yield it with `yield_call`
 and its output so far, as a time-slice yield does, and the turn waits for
-that, live or parked, as for the call's answer. Codex's code mode does
-the same: a message arriving mid-turn cancels the turn's `preempt`
-token, and a running cell watching it yields early with the ordinary
-yield result (checked 2026-12-12: `core/src/session/turn.rs`
-`watch_user_input`, `code-mode/src/grpc_session/operations.rs`
-`watch_yield`). The step keeps its place at its gate, as a lifted call's
-does. A call of any other tool, with no output of its own to yield, is
-lifted as before. The daemon asks over the event stream its client
-already reads (`call_lifted`, `lifted_ended`) rather than through the
-step's own `approve_step` reply, which must stay open for the verdict;
-a client that never yields leaves the call to yield on its own time, as
-Codex's older code-mode hosts do.
+that, live or parked (a steer resumes a turn parked on such a call to
+ask), as for the call's answer. Codex's code mode does the same: a
+message arriving mid-turn cancels the turn's `preempt` token, and a
+running cell watching it yields early with the ordinary yield result
+(checked 2026-12-12: `core/src/session/turn.rs` `watch_user_input`,
+`code-mode/src/grpc_session/operations.rs` `watch_yield`). A step waiting
+on a gate keeps its place there, as a lifted call's does. A call of any
+other tool, with no output of its own to yield, is lifted as before while
+a step of it waits on a gate, and otherwise answered first. The daemon
+asks over the event stream its client already reads (`call_lifted`,
+`lifted_ended`) rather than through a step's own `approve_step` reply,
+which must stay open for the verdict; a client that never yields leaves
+the call to yield on its own time, as Codex's older code-mode hosts do.
 
 Protocol version 85 also gives `wait` `terminate: true`: each handle,
 every one a `proc:N` (a `BOT/N` is `invalid_handle`), is stopped first as
