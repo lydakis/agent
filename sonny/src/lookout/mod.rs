@@ -1368,7 +1368,23 @@ impl Service {
             .filter_map(subs::Sub::ends_at)
             .min();
         for bot in &bots {
+            let name = bot["name"].as_str().unwrap_or_default();
+            let fresh = self
+                .lookouts
+                .get(name)
+                .is_none_or(|l| replaced(&l.record, bot));
             self.seat(bot);
+            // The held file is checkpointed, not committed together
+            // with submit. Do not infer a remaining limit for a follow
+            // that could have an uncheckpointed charge after a crash.
+            if fresh && let Some(l) = self.lookouts.get_mut(name) {
+                l.uncertain = l
+                    .subs
+                    .iter()
+                    .filter(|s| s.runs.is_some())
+                    .map(subs::Sub::counter)
+                    .collect();
+            }
         }
         // What the checkpoint held for a subscriber not listed now is no
         // one's: a bot seated later starts afresh.
@@ -1541,6 +1557,11 @@ impl Service {
                     if event["event"] == "deleted"
                         && let Some(name) = event["bot"].as_str()
                     {
+                        if event["bot_id"].is_i64()
+                            && self.records.get(name).is_some_and(|r| r["bot_id"] != event["bot_id"])
+                        {
+                            continue;
+                        }
                         self.in_flight.retain(|(bot, _), _| bot != name);
                         let had = self.records.remove(name);
                         if let Some(had) = &had {
@@ -1553,7 +1574,7 @@ impl Service {
                         // Only as news: what the replay shows from before the
                         // lookout last watched it saw then.
                         if news {
-                            let id = had.as_ref().and_then(|had| had["bot_id"].as_i64());
+                            let id = event["bot_id"].as_i64();
                             // In force at once: a bot made again under the
                             // name is never heard by what ended.
                             if self.ended_with(name, id) {
@@ -2304,7 +2325,10 @@ impl Service {
             if lookout.ended.contains(sub) {
                 return sub.runs;
             }
-            if lookout.charged.contains(&counter) || !lookout.resend.is_empty() {
+            if lookout.charged.contains(&counter)
+                || lookout.uncertain.contains(&counter)
+                || !lookout.resend.is_empty()
+            {
                 return None;
             }
             Some(
@@ -3120,6 +3144,9 @@ struct Lookout {
     /// tells, by `Sub::counter` as they were when it went: one replaced
     /// meanwhile is not charged for it.
     charged: Vec<String>,
+    /// Run counters present on startup; a crash could have interrupted
+    /// the last checkpoint. Only a fully observed budget is reported.
+    uncertain: Vec<String>,
     /// Subscriptions whose notes ran out, for the service to end, as they
     /// were read: one put in its place since stays.
     ended: Vec<subs::Sub>,
@@ -3191,6 +3218,7 @@ impl Lookout {
             told_subs: HashMap::new(),
             runs_told: HashMap::new(),
             charged: Vec::new(),
+            uncertain: Vec::new(),
             ended: Vec::new(),
             over: Vec::new(),
             counts: subs::Counts::default(),
@@ -3417,6 +3445,10 @@ impl Lookout {
     /// has, as they are, for this bot.
     fn counting(&mut self) {
         let subs = &self.subs;
+        self.uncertain.retain(|counter| {
+            subs.iter()
+                .any(|s| s.runs.is_some() && &s.counter() == counter)
+        });
         self.runs_told.retain(|counter, _| {
             subs.iter()
                 .any(|sub| sub.runs.is_some() && &sub.counter() == counter)
@@ -3533,11 +3565,20 @@ impl Lookout {
     /// naming its source, or its source and topic. Of those, the ones
     /// whose filter, if any, matches it. What the subscriber itself said
     /// is no news to it.
+    #[cfg(test)]
     fn hearing(&self, event: &sources::Event) -> Vec<String> {
+        self.hearing_at(event, 0)
+    }
+
+    fn hearing_at(&self, event: &sources::Event, order: i64) -> Vec<String> {
         if event.from.as_deref() == Some(self.lead.as_str()) {
             return Vec::new();
         }
+        // A task read may finish after a close even when its event
+        // came before it. Only the subscriptions that survived hear it.
+        let before_close = order > 0 && self.record["last_close_cursor"].as_i64() >= Some(order);
         (self.hearers(event).into_iter())
+            .filter(|sub| !before_close || sub.outlives_close)
             .map(|sub| sub.name.clone())
             .collect()
     }
@@ -3724,7 +3765,7 @@ impl Lookout {
             self.sampled.push(event.clone());
         }
         self.not_quiet(&event);
-        let subs = self.hearing(&event);
+        let subs = self.hearing_at(&event, order);
         if subs.is_empty() || self.holds(&event) {
             return;
         }
@@ -4016,6 +4057,9 @@ impl Lookout {
         let Some((sent, key)) = self.sending.take() else {
             return;
         };
+        if sent.is_empty() {
+            return;
+        }
         match submitted {
             // Its connection dropped: nothing says the daemon refused it.
             // It waits again, as at a reconnect, which comes at once.
@@ -4235,7 +4279,27 @@ impl Lookout {
     fn keep_survivors(&mut self) {
         let next = std::mem::take(&mut self.subs);
         self.subs = next.iter().filter(|s| s.outlives_close).cloned().collect();
+        let resent = self.resend.len();
         self.rehear();
+        if self.resend.len() != resent {
+            self.resend.clear();
+        }
+        // A refused note may return to the queue on an answer or a
+        // disconnect. Never carry a partial old batch under a new key:
+        // delivery may have succeeded and the daemon deduplicates the
+        // whole batch. Discard an ambiguous mixed batch.
+        if let Some((sent, _)) = &self.sending
+            && sent
+                .iter()
+                .any(|h| self.hearing_at(&h.event, h.order).is_empty())
+        {
+            // Keep its slot until the matching answer; a late answer
+            // cannot then be mistaken for the next note's.
+            self.sending = Some((Vec::new(), Vec::new()));
+            self.charged.clear();
+            self.sourced(false);
+            self.unkept_sent = Unkept::default();
+        }
         self.counting();
         self.watch_quiet();
         self.told_subs
@@ -4251,7 +4315,7 @@ impl Lookout {
         let mut changed = false;
         let mut rehear = |held: &mut Vec<sources::Heard>, lookout: &Self| {
             held.retain_mut(|heard| {
-                let subs = lookout.hearing(&heard.event);
+                let subs = lookout.hearing_at(&heard.event, heard.order);
                 // Dropped is a change too, though it was read back from
                 // the file with no subscriptions named.
                 let kept = !subs.is_empty();
@@ -8215,11 +8279,15 @@ mod tests {
         assert_eq!(live.heard.len(), 1);
         live.flush();
         held::written();
+        live.sending = Some((live.heard.clone(), vec!["old".into()]));
         let mut again = make();
         again.record["last_close_cursor"] = json!(83);
         again.restore(path.clone());
         assert!(again.heard.is_empty());
         assert!(live.crossed(7, 83));
+        live.answered(Err("quote_gone".into()));
+        assert!(live.heard.is_empty());
+        live.hear(slack("earlier read", false), 79);
         assert!(live.heard.is_empty());
         live.heard_from(&slack("after", false));
         assert!(!live.crossed(7, 83));

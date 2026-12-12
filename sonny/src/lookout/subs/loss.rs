@@ -132,7 +132,7 @@ pub(crate) async fn reconcile(
     owner: &Owner,
     cursor: i64,
 ) -> Result<bool, String> {
-    if client.store() != Some(owner.store.as_str()) {
+    if cursor <= 0 || client.store() != Some(owner.store.as_str()) {
         return Err(STALE.into());
     }
     if read_whole(store, bot)?
@@ -164,6 +164,13 @@ pub(crate) fn advance(
 ) -> Result<bool, String> {
     let _lock = held(store)?;
     let mut book = read_whole(store, bot)?;
+    if book
+        .active
+        .iter()
+        .any(|s| s.owner.is_some_and(|id| id > owner.id))
+    {
+        return Err(STALE.into());
+    }
     let previous = match &book.last {
         Some(last) if last.owner == *owner && last.cursor >= close.cursor => return Ok(false),
         Some(last) if last.owner == *owner => Some(last.cursor),
@@ -362,6 +369,11 @@ mod tests {
             )
         };
         assert!(write(7).is_err());
+        let old = crate::board::post_follow("work", Some(7), crate::board::HOLDS);
+        let posted = crate::board::post_follow("work", Some(7), crate::board::POSTED);
+        assert!(subs::put_at(&store, BOT, old.clone(), Some(&now(7))).is_err());
+        assert!(subs::ensure_at(&store, BOT, old.clone(), Some(&now(7))).is_err());
+        assert!(!subs::replace_if(&store, BOT, old, posted).unwrap());
         assert!(subs::read(&store, BOT).is_empty());
         let new = Owner::new("first", 9);
         assert_eq!(lost(&store, BOT, &new, None, 0).unwrap()["lost"], json!([]));

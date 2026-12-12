@@ -932,8 +932,26 @@ pub fn all(store: &Path) -> Vec<(String, Vec<Sub>)> {
 /// Add `sub` to the subscriber's file unless one by its name is there,
 /// which is kept as it is: whether it was added.
 pub fn ensure(store: &Path, subscriber: &str, sub: Sub) -> Result<bool, String> {
+    ensure_at(store, subscriber, sub, None)
+}
+
+pub fn ensure_at(
+    store: &Path,
+    subscriber: &str,
+    sub: Sub,
+    fence: Option<&loss::Fence>,
+) -> Result<bool, String> {
     let _held = held(store)?;
     let mut book = read_whole(store, subscriber)?;
+    if let Some(fence) = fence {
+        fence.check(book.last.as_ref())?;
+    }
+    if sub
+        .owner
+        .is_some_and(|id| book.active.iter().any(|s| s.owner.is_some_and(|o| o > id)))
+    {
+        return Err(loss::STALE.into());
+    }
     let subs = &mut book.active;
     // One made for another bot of the name gives way to this bot's own.
     let theirs = |s: &Sub| {
@@ -962,9 +980,28 @@ pub fn sonnys(sub: &Sub) -> bool {
 /// is: whether the file changed. What Sonny sets as an agent's part in
 /// work changes, as taking work changes why its thread reaches the agent;
 /// what the agent set for itself wins.
+#[cfg(test)]
 pub fn put(store: &Path, subscriber: &str, sub: Sub) -> Result<bool, String> {
+    put_at(store, subscriber, sub, None)
+}
+
+pub fn put_at(
+    store: &Path,
+    subscriber: &str,
+    sub: Sub,
+    fence: Option<&loss::Fence>,
+) -> Result<bool, String> {
     let _held = held(store)?;
     let mut book = read_whole(store, subscriber)?;
+    if let Some(fence) = fence {
+        fence.check(book.last.as_ref())?;
+    }
+    if sub
+        .owner
+        .is_some_and(|id| book.active.iter().any(|s| s.owner.is_some_and(|o| o > id)))
+    {
+        return Err(loss::STALE.into());
+    }
     let subs = &mut book.active;
     // One made for another bot of the name gives way to this bot's own.
     let theirs = |s: &Sub| {
@@ -996,6 +1033,19 @@ const BOT_NAME_MAX: usize = 128;
 /// person's words, so it holds nothing that reads as more.
 fn named_plainly(name: &str) -> bool {
     plain(name, NAME_MAX)
+}
+
+/// A change on another agent's behalf may only revise what it still
+/// holds. Never recreate a dropped or retired follow.
+pub fn replace_if(store: &Path, subscriber: &str, old: Sub, new: Sub) -> Result<bool, String> {
+    let _held = held(store)?;
+    let mut book = read_whole(store, subscriber)?;
+    let Some(found) = book.active.iter_mut().find(|s| **s == old) else {
+        return Ok(false);
+    };
+    *found = new;
+    write(store, subscriber, &book)?;
+    Ok(true)
 }
 
 /// The most of a follow's `about`.

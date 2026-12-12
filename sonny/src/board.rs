@@ -176,8 +176,14 @@ pub fn post_follow(thread: &str, owner: Option<i64>, about: &str) -> Sub {
 /// `caller`, known as `id`, follows `board`, unless it follows it
 /// already: a follow it has, its task's or one it changed with its
 /// follows tool, stays as it is.
-pub fn follow_kept(store: &Path, caller: &str, board: &str, id: Option<i64>) {
-    let _ = crate::lookout::subs::ensure(store, caller, follow(board, id));
+pub fn follow_kept(
+    store: &Path,
+    caller: &str,
+    board: &str,
+    id: Option<i64>,
+    fence: Option<&crate::lookout::subs::loss::Fence>,
+) {
+    let _ = crate::lookout::subs::ensure_at(store, caller, follow(board, id), fence);
 }
 
 /// What a call to the commons tool that `said` this follows for the
@@ -195,6 +201,7 @@ pub fn follows(
     id: Option<i64>,
     arguments: &Value,
     said: &Value,
+    fence: Option<&crate::lookout::subs::loss::Fence>,
 ) -> Option<Sub> {
     let thread = said["thread"].as_str()?;
     let work = &said["work"];
@@ -203,11 +210,16 @@ pub fn follows(
     if work.is_object()
         && (arguments["post"]["work"] == true || matches!(step, Some("open" | "take")))
     {
-        follow_kept(store, caller, board, id);
+        follow_kept(store, caller, board, id, fence);
     }
     if let Some(name) = said["dropped_from"]["name"].as_str() {
         let held_by = said["dropped_from"]["id"].as_i64();
-        let _ = crate::lookout::subs::put(store, name, post_follow(thread, held_by, POSTED));
+        let _ = crate::lookout::subs::replace_if(
+            store,
+            name,
+            post_follow(thread, held_by, HOLDS),
+            post_follow(thread, held_by, POSTED),
+        );
     }
     let holds = work["state"] == "taken" && work["holder"] == caller;
     // A plain thread on a board is followed as one on no board.
@@ -1202,8 +1214,8 @@ mod tests {
         let store = home.join("store");
         let said = send(home, agent, "shop", None, false, arguments.clone()).unwrap();
         let thread = said["thread"].as_str().unwrap().to_owned();
-        let on_board = follows(&store, agent, Some(id), &arguments, &said);
-        commons::subscribed(&store, agent, Some(id), &thread, on_board).unwrap();
+        let on_board = follows(&store, agent, Some(id), &arguments, &said, None);
+        commons::subscribed(&store, agent, Some(id), &thread, on_board, None).unwrap();
         thread_follow(&store, agent, &thread)
     }
 
@@ -2327,11 +2339,11 @@ mod tests {
         for thread in ["shop-b", "shop-a"] {
             let take = act(thread, "take");
             let said = send(&home, "shop.w1", "shop", None, false, take.clone()).unwrap();
-            follows(&store, "shop.w1", Some(2), &take, &said).unwrap();
+            follows(&store, "shop.w1", Some(2), &take, &said, None).unwrap();
             assert_eq!(followed(&store, "shop.w1").as_deref(), Some("shop/a"));
         }
         // Starting a helper there keeps it marked too.
-        follow_kept(&store, "shop.w1", "shop/a", Some(2));
+        follow_kept(&store, "shop.w1", "shop/a", Some(2), None);
         assert_eq!(followed(&store, "shop.w1").as_deref(), Some("shop/a"));
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -2348,7 +2360,7 @@ mod tests {
         // A task's agent starts on work opening or dropped; its lead hears
         // every step.
         crate::lookout::subs::put(&store, "shop.w1", works_from("shop/a", Some(2))).unwrap();
-        follow_kept(&store, "shop.lead", "shop/a", Some(1));
+        follow_kept(&store, "shop.lead", "shop/a", Some(1), None);
         assert_eq!(
             board("shop.w1").filter,
             Some(json!({"board": ["shop/a"], "event": ["opened", "dropped"]}))
@@ -2367,10 +2379,10 @@ mod tests {
             opened["post"]["board"] = json!("shop/a");
             opened["post"]["title"] = json!(format!("Do it {id}"));
             let said = send(&home, agent, "shop", None, false, opened.clone()).unwrap();
-            follows(&store, agent, Some(id), &opened, &said).unwrap();
+            follows(&store, agent, Some(id), &opened, &said, None).unwrap();
             let take = act(&format!("a-{id}"), "take");
             let said = send(&home, agent, "shop", None, false, take.clone()).unwrap();
-            follows(&store, agent, Some(id), &take, &said).unwrap();
+            follows(&store, agent, Some(id), &take, &said, None).unwrap();
             assert_eq!(board(agent), own, "{agent}");
         }
         let _ = std::fs::remove_dir_all(&home);
@@ -2435,7 +2447,7 @@ mod tests {
         let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
         let opened = work("store", "Type the store errors", json!({}));
         let said = lead(opened.clone()).unwrap();
-        let mine = follows(&store, "shop.lead", Some(1), &opened, &said).unwrap();
+        let mine = follows(&store, "shop.lead", Some(1), &opened, &said, None).unwrap();
         assert_eq!(mine.about.as_deref(), Some(POSTED));
         assert_eq!(mine.steer, Some(every()));
         assert_eq!(
@@ -2444,13 +2456,13 @@ mod tests {
         );
         let take = act("store", "take");
         let said = send(&home, "shop.w1", "shop", None, false, take.clone()).unwrap();
-        let held = follows(&store, "shop.w1", Some(2), &take, &said).unwrap();
+        let held = follows(&store, "shop.w1", Some(2), &take, &said, None).unwrap();
         assert_eq!(held.about.as_deref(), Some(HOLDS));
         assert_eq!(held.quiet, None);
         // A reply that moves nothing keeps its holder following as one.
         let talk = json!({"reply": {"thread": "store", "text": "halfway"}});
         let said = send(&home, "shop.w1", "shop", None, false, talk.clone()).unwrap();
-        let still = follows(&store, "shop.w1", Some(2), &talk, &said).unwrap();
+        let still = follows(&store, "shop.w1", Some(2), &talk, &said, None).unwrap();
         assert_eq!(still.about.as_deref(), Some(HOLDS));
         assert_eq!(still.quiet, None);
         assert_eq!(followed(&store, "shop.w1").as_deref(), Some("shop/errors"));
@@ -2459,7 +2471,7 @@ mod tests {
         let drop = act("store", "drop");
         let said = lead(drop.clone()).unwrap();
         assert_eq!(said["dropped_from"]["name"], "shop.w1");
-        follows(&store, "shop.lead", Some(1), &drop, &said).unwrap();
+        follows(&store, "shop.lead", Some(1), &drop, &said, None).unwrap();
         let after = crate::lookout::subs::read(&store, "shop.w1");
         let thread = after
             .iter()
@@ -2470,7 +2482,7 @@ mod tests {
         // A plain thread on no board follows as any commons thread.
         let plain = json!({"post": {"name": "q", "title": "A question", "text": "x"}});
         let said = lead(plain.clone()).unwrap();
-        assert!(follows(&store, "shop.lead", Some(1), &plain, &said).is_none());
+        assert!(follows(&store, "shop.lead", Some(1), &plain, &said, None).is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -2702,19 +2714,19 @@ mod tests {
         let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
         let opened = work("store", "Type the store errors", json!({}));
         let said = lead(opened.clone()).unwrap();
-        let work_follow = follows(&store, "shop.lead", Some(1), &opened, &said).unwrap();
+        let work_follow = follows(&store, "shop.lead", Some(1), &opened, &said, None).unwrap();
         assert!(!work_follow.outlives_close);
         let plain = json!({"post": {"name": "idea", "title": "An idea",
             "text": "x", "board": "shop/errors"}});
         let said = lead(plain.clone()).unwrap();
-        assert!(follows(&store, "shop.lead", Some(1), &plain, &said).is_none());
+        assert!(follows(&store, "shop.lead", Some(1), &plain, &said, None).is_none());
         assert!(
             !Sub::from_json(&work_follow.to_json())
                 .unwrap()
                 .outlives_close
         );
         crate::lookout::subs::put(&store, "shop.lead", work_follow).unwrap();
-        commons::subscribed(&store, "shop.lead", Some(1), "idea", None).unwrap();
+        commons::subscribed(&store, "shop.lead", Some(1), "idea", None, None).unwrap();
         assert_eq!(
             crate::lookout::subs::closed(&store, "shop.lead", Some(1)),
             Ok(2)
@@ -2755,7 +2767,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(said["dropped_from"]["name"], "shop.w1");
-        follows(&store, "shop.lead", Some(1), &act("store", "drop"), &said);
+        follows(
+            &store,
+            "shop.lead",
+            Some(1),
+            &act("store", "drop"),
+            &said,
+            None,
+        );
         assert_eq!(thread_follow(&store, "shop.w1", "store"), Some(own.clone()));
         // Asked to take work, an agent keeps the follow it set too.
         let mut asked = work("api", "Type the api errors", json!({}));
@@ -2793,7 +2812,14 @@ mod tests {
         );
         // Dropped, its follow says it posted there.
         let said = send(&home, "shop.lead", "shop", None, false, act("idea", "drop")).unwrap();
-        follows(&store, "shop.lead", Some(1), &act("idea", "drop"), &said);
+        follows(
+            &store,
+            "shop.lead",
+            Some(1),
+            &act("idea", "drop"),
+            &said,
+            None,
+        );
         let dropped = thread_follow(&store, "shop.w1", "idea").unwrap();
         assert_eq!(dropped.about.as_deref(), Some(POSTED));
         assert_eq!(dropped.steer, Some(every()));

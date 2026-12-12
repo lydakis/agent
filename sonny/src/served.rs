@@ -1121,7 +1121,13 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 && let Ok((store, _)) = invocation.daemon()
             {
                 let caller_id = invocation.bot_id;
-                crate::board::follow_kept(&store, &caller, board, caller_id);
+                crate::board::follow_kept(
+                    &store,
+                    &caller,
+                    board,
+                    caller_id,
+                    invocation.follows.as_ref(),
+                );
             }
             // What the lead's gone tasks left, which only it can clear.
             let left = match line.lead {
@@ -1364,11 +1370,25 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 // Work's thread is followed for why the agent is there,
                 // and work opened or taken follows its board.
                 let on_board = (crate::board::on())
-                    .then(|| crate::board::follows(&store, &caller, caller_id, arguments, &said))
+                    .then(|| {
+                        crate::board::follows(
+                            &store,
+                            &caller,
+                            caller_id,
+                            arguments,
+                            &said,
+                            invocation.follows.as_ref(),
+                        )
+                    })
                     .flatten();
-                if let Some(subscribed) =
-                    crate::commons::subscribed(&store, &caller, caller_id, &thread, on_board)
-                {
+                if let Some(subscribed) = crate::commons::subscribed(
+                    &store,
+                    &caller,
+                    caller_id,
+                    &thread,
+                    on_board,
+                    invocation.follows.as_ref(),
+                ) {
                     said["follow"] = subscribed;
                 }
                 said.as_object_mut().map(|said| said.remove("dropped_from"));
