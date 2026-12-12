@@ -19,7 +19,7 @@ use rquickjs::{Context, Function, Runtime};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,11 +47,11 @@ pub const TIMEOUT: Duration = Duration::from_secs(600);
 const YIELD_TIME: Duration = Duration::from_secs(30);
 /// Past any call's own time: a bound on one that has none.
 const CALL_BOUND: Duration = Duration::from_secs(24 * 3600);
-/// Scripts alive at once in the tool host, running or waiting, each on
-/// its own thread: Codex's `MAX_ACTIVE_CELLS`, its host's one bound,
-/// shared by every agent. One past it is refused at once, as Codex's is,
+/// Scripts alive at once in the tool host, running or waiting, sharing
+/// the fixed QuickJS worker pool instead of holding one OS thread and
+/// Tokio runtime each. One past it is refused at once, as Codex's is,
 /// never kept waiting.
-const LIVE: usize = 2_048;
+const LIVE: usize = 50_000;
 static ALIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LIVE);
 /// What a script past [`LIVE`] answers: Codex's words, of its cells.
 const TOO_MANY: &str = "code-mode host has too many active scripts";
@@ -1154,6 +1154,10 @@ impl Steps {
         else {
             return Err(format!("tools.{name} runs only on this machine"));
         };
+        // Keep one daemon step in flight per call: `src/server/steps.rs` keys
+        // in-flight `run_step` requests by `(turn, call_id)` and rejects any
+        // concurrent step on the same call with `step_in_flight`, including
+        // read-only tools.
         let _one = self.one.lock().await;
         let step = format!(
             "{}.{}",
@@ -1798,25 +1802,20 @@ async fn run_keeping(
         Arc::clone(&run.calls),
         Arc::clone(&run.pictures),
     );
-    let clock = Arc::clone(&run.clock);
-    // Each script on a thread of its own, as each of Codex's cells is, so
-    // none waits behind another for a thread.
-    let (done, ran) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("exec".into())
-        .spawn(move || {
-            let _ = done.send(script_thread(
-                run,
-                script.code,
-                (clock, alive),
-                started,
-                calls,
-                output,
-            ));
-        })
-        .map_err(|e| e.to_string())?;
-    let (text, sent) = ran.await.map_err(|e| e.to_string())??;
+    let ended = run.drive(script.code, alive).await?;
     drop(yielder);
+    let calls = calls.lock().unwrap().clone();
+    let output = std::mem::replace(
+        &mut *output.lock().unwrap(),
+        Output::new(0, &Whole::Saved(None)),
+    );
+    let (text, sent) = if output.needs_io() {
+        tokio::task::spawn_blocking(move || said(&ended, started, &calls, output))
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        said(&ended, started, &calls, output)
+    };
     if let (Whole::Sent(_, cut), Some(sent)) = (whole, sent) {
         *cut.lock().unwrap() = Some(sent);
     }
@@ -1951,33 +1950,6 @@ pub fn sweep(journals: PathBuf, waiting: std::collections::HashSet<(i64, String)
 /// A place among a script's calls in flight, held until its result is the
 /// script's.
 type Place = tokio::sync::OwnedSemaphorePermit;
-
-/// A script's whole run on its thread: what it said once it ended.
-fn script_thread(
-    run: Run,
-    code: String,
-    held: (Arc<Clock>, tokio::sync::SemaphorePermit<'static>),
-    started: Instant,
-    calls: Arc<Mutex<BTreeMap<String, usize>>>,
-    output: Arc<Mutex<Output>>,
-) -> Result<(String, Option<String>), String> {
-    // Its place is held until the script's runtime is gone, so an
-    // interrupted turn frees it only once its script has stopped.
-    let _alive = held;
-    let ended = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .map_err(|e| e.to_string())?
-        .block_on(run.script(code))?;
-    // Here, off the runtime: the end of a saved output is written and
-    // its file closed.
-    let calls = calls.lock().unwrap().clone();
-    let output = std::mem::replace(
-        &mut *output.lock().unwrap(),
-        Output::new(0, &Whole::Saved(None)),
-    );
-    Ok(said(&ended, started, &calls, output))
-}
 
 /// Mark where an `image()` call's picture goes in the output, opening and
 /// closing its number: characters of the private use area, taken out of
@@ -2617,6 +2589,12 @@ impl Output {
         format!("{}\n…{cut} tokens truncated…\n{tail}", self.head)
     }
 
+    /// Whether [`Output::finish`] needs blocking file I/O to flush and close a
+    /// spilled output file.
+    fn needs_io(&self) -> bool {
+        self.total as usize != self.head.len() && matches!(self.sink, Sink::File(_, Some(Ok(_))))
+    }
+
     /// What the model is shown, the bytes cut from between its halves
     /// counted and where the whole of it is named, and the whole to hand
     /// back over a link, once it passed the window.
@@ -3133,45 +3111,584 @@ fn told(thrown: rquickjs::Value<'_>, error: rquickjs::Error) -> Ended {
     Ended::Failed(text)
 }
 
-impl Run {
-    async fn script(self, code: String) -> Result<Ended, String> {
-        let runtime = Runtime::new().map_err(|e| e.to_string())?;
-        runtime.set_memory_limit(MEMORY);
-        let (halt, clock) = (Arc::clone(&self.halt), Arc::clone(&self.clock));
-        runtime.set_interrupt_handler(Some(Box::new(move || halt.is_stopped() || clock.check())));
-        let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-        let ended = self.drive(&context, &code).await;
-        Ok(match ended {
-            // An interrupt ends the evaluation as an uncatchable error.
-            Ended::Failed(_) if self.halt.is_stopped() => {
-                Ended::Terminated("its turn ended".into())
-            }
-            Ended::Failed(_) if self.clock.out() => Ended::Terminated("it ran out of time".into()),
-            ended => ended,
-        })
+/// Fixed pool of QuickJS worker threads shared across all `exec` scripts.
+/// Each script's `Runtime` and `Context` stay single-threaded on one shard
+/// thread while its async `drive()` loop runs as a lightweight task on the
+/// tool host's Tokio runtime.
+struct JsPool {
+    shards: Vec<Shard>,
+    next_id: AtomicU64,
+}
+
+#[cfg(test)]
+static LIVE_CELLS: AtomicUsize = AtomicUsize::new(0);
+
+struct Shard {
+    tx: std::sync::mpsc::Sender<Work>,
+    /// True while the shard's OS thread is running QuickJS bytecode.
+    busy: Arc<AtomicBool>,
+    /// Number of Init/Deliver turns queued or executing on this shard.
+    pending: Arc<AtomicUsize>,
+}
+
+/// Everything a shard needs to create and initialize one script's QuickJS cell.
+struct CellInit {
+    listed: Arc<str>,
+    shown: Arc<BTreeMap<String, Nested>>,
+    store: Option<PathBuf>,
+    said: Arc<Mutex<Output>>,
+    pictures: Arc<Mutex<Vec<Picture>>>,
+    halt: Arc<Halt>,
+    clock: Arc<Clock>,
+    yielding: Arc<tokio::sync::Notify>,
+    journal: Option<Arc<Journal>>,
+    shared: Arc<Shared>,
+    alive: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// A live suspended script cell owned exclusively by its shard worker thread.
+struct JsCell {
+    // Drop `context` before `_runtime`, and `_alive` last so the `ALIVE`
+    // permit is released only once QuickJS memory is freed.
+    context: Context,
+    _runtime: Runtime,
+    shared: Arc<Shared>,
+    halt: Arc<Halt>,
+    clock: Arc<Clock>,
+    _alive: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// Outcome of one synchronous QuickJS turn (`Init` or `Deliver`).
+enum Turn {
+    /// Script yielded to the host waiting on tool results; cell remains on shard.
+    Suspended,
+    /// Script completed, failed, or was interrupted; cell has already been dropped.
+    Ended(Ended),
+}
+
+enum Work {
+    Init {
+        id: u64,
+        init: Box<CellInit>,
+        code: String,
+        queued: Stopped,
+        reply: tokio::sync::oneshot::Sender<Result<Turn, String>>,
+    },
+    Deliver {
+        id: u64,
+        call: u64,
+        raw: String,
+        queued: Stopped,
+        reply: tokio::sync::oneshot::Sender<Turn>,
+    },
+    Drop {
+        id: u64,
+        ack: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+}
+
+static JS_POOL: std::sync::LazyLock<JsPool> = std::sync::LazyLock::new(JsPool::new);
+
+impl JsPool {
+    fn new() -> Self {
+        let count = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 8);
+        let mut shards = Vec::with_capacity(count);
+        for idx in 0..count {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let busy = Arc::new(AtomicBool::new(false));
+            let pending = Arc::new(AtomicUsize::new(0));
+            let (worker_busy, worker_pending) = (Arc::clone(&busy), Arc::clone(&pending));
+            std::thread::Builder::new()
+                .name(format!("exec-js-{idx}"))
+                .spawn(move || shard_loop(rx, worker_busy, worker_pending))
+                .expect("spawn exec QuickJS worker");
+            shards.push(Shard { tx, busy, pending });
+        }
+        Self {
+            shards,
+            next_id: AtomicU64::new(1),
+        }
     }
 
-    /// Run the script: its JavaScript until it waits on a call, then the
-    /// next result given to it, one at a time, so that what it does
-    /// depends only on what it is given and in what order. An earlier
-    /// run's results come first, from the journal, checked against the
-    /// calls it makes again; then those of the calls a restart cut off,
-    /// as errors; then the live ones as they come.
-    async fn drive(&self, context: &Context, code: &str) -> Ended {
-        let begun = context.with(|ctx| {
-            self.globals(&ctx)
-                .and_then(|()| ctx.eval::<(), _>(PRELUDE))
-                .map_err(|error| caught(&ctx, error))?;
-            // The script on the wrapper's first line, so its line numbers
-            // hold.
-            let wrapped = format!(
-                "(async () => {{{code}\n}})().then(() => __ended_with(null), (e) => __ended_with(__ended(e)))"
+    /// Assign a unique script id and a shard, preferring an idle shard with
+    /// the shortest queue so a spinning script on one shard does not delay
+    /// newly arriving scripts.
+    fn allocate(&self) -> (u64, usize) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let n = self.shards.len();
+        let start = (id as usize) % n;
+        let mut best = start;
+        let mut best_key = (true, usize::MAX);
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let shard = &self.shards[idx];
+            let key = (
+                shard.busy.load(Ordering::Relaxed),
+                shard.pending.load(Ordering::Relaxed),
             );
-            ctx.eval::<(), _>(wrapped)
-                .map_err(|error| caught(&ctx, error))
+            if key < best_key {
+                best_key = key;
+                best = idx;
+                if !key.0 && key.1 == 0 {
+                    break;
+                }
+            }
+        }
+        (id, best)
+    }
+
+    async fn init(
+        &self,
+        id: u64,
+        shard: usize,
+        init: Box<CellInit>,
+        code: String,
+    ) -> Result<Turn, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let queued = init.clock.wait();
+        let target = &self.shards[shard];
+        target.pending.fetch_add(1, Ordering::AcqRel);
+        if target
+            .tx
+            .send(Work::Init {
+                id,
+                init,
+                code,
+                queued,
+                reply,
+            })
+            .is_err()
+        {
+            target.pending.fetch_sub(1, Ordering::AcqRel);
+            return Err("script worker pool stopped".into());
+        }
+        rx.await.map_err(|_| "script worker exited".to_owned())?
+    }
+
+    async fn deliver(
+        &self,
+        id: u64,
+        shard: usize,
+        call: u64,
+        raw: String,
+        clock: &Arc<Clock>,
+    ) -> Result<Turn, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let queued = clock.wait();
+        let target = &self.shards[shard];
+        target.pending.fetch_add(1, Ordering::AcqRel);
+        if target
+            .tx
+            .send(Work::Deliver {
+                id,
+                call,
+                raw,
+                queued,
+                reply,
+            })
+            .is_err()
+        {
+            target.pending.fetch_sub(1, Ordering::AcqRel);
+            return Err("script worker pool stopped".into());
+        }
+        rx.await.map_err(|_| "script worker exited".to_owned())
+    }
+
+    fn drop_cell_async(&self, id: u64, shard: usize) {
+        let _ = self.shards[shard].tx.send(Work::Drop { id, ack: None });
+    }
+
+    async fn drop_cell_wait(&self, id: u64, shard: usize) {
+        let (ack, rx) = tokio::sync::oneshot::channel();
+        if self.shards[shard]
+            .tx
+            .send(Work::Drop { id, ack: Some(ack) })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[cfg(test)]
+    fn live_cells(&self) -> usize {
+        LIVE_CELLS.load(Ordering::Acquire)
+    }
+}
+
+/// Ensures a suspended [`JsCell`] is always removed from its worker shard
+/// even when the driving future is cancelled/dropped mid-await.
+struct CellGuard {
+    id: u64,
+    shard: usize,
+    halt: Arc<Halt>,
+    active: bool,
+}
+
+impl CellGuard {
+    fn new(id: u64, shard: usize, halt: Arc<Halt>) -> Self {
+        Self {
+            id,
+            shard,
+            halt,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    async fn close(mut self) {
+        if self.active {
+            self.active = false;
+            JS_POOL.drop_cell_wait(self.id, self.shard).await;
+        }
+    }
+}
+
+impl Drop for CellGuard {
+    fn drop(&mut self) {
+        self.halt.stop();
+        if self.active {
+            self.active = false;
+            JS_POOL.drop_cell_async(self.id, self.shard);
+        }
+    }
+}
+
+fn remove_cell(cells: &mut HashMap<u64, JsCell>, id: u64) {
+    let removed = cells.remove(&id).is_some();
+    #[cfg(test)]
+    if removed {
+        LIVE_CELLS.fetch_sub(1, Ordering::AcqRel);
+    }
+    #[cfg(not(test))]
+    let _ = removed;
+}
+
+fn shard_loop(
+    rx: std::sync::mpsc::Receiver<Work>,
+    busy: Arc<AtomicBool>,
+    pending: Arc<AtomicUsize>,
+) {
+    let mut cells: HashMap<u64, JsCell> = HashMap::new();
+    while let Ok(work) = rx.recv() {
+        match work {
+            Work::Init {
+                id,
+                init,
+                code,
+                queued,
+                reply,
+            } => {
+                drop(queued);
+                busy.store(true, Ordering::Release);
+                let result = run_init(&mut cells, id, *init, &code);
+                busy.store(false, Ordering::Release);
+                pending.fetch_sub(1, Ordering::AcqRel);
+                let _ = reply.send(result);
+            }
+            Work::Deliver {
+                id,
+                call,
+                raw,
+                queued,
+                reply,
+            } => {
+                drop(queued);
+                busy.store(true, Ordering::Release);
+                let turn = run_deliver(&mut cells, id, call, raw);
+                busy.store(false, Ordering::Release);
+                pending.fetch_sub(1, Ordering::AcqRel);
+                let _ = reply.send(turn);
+            }
+            Work::Drop { id, ack } => {
+                remove_cell(&mut cells, id);
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
+                }
+            }
+        }
+    }
+}
+
+fn finish_turn(
+    step: Result<(), Ended>,
+    shared: &Shared,
+    halt: &Halt,
+    clock: &Clock,
+) -> Option<Ended> {
+    let ended = match step {
+        Err(ended) => ended,
+        Ok(()) => match shared.ended.lock().unwrap().take() {
+            Some(None) => Ended::Completed,
+            Some(Some(error)) => Ended::Failed(error),
+            None => return None,
+        },
+    };
+    Some(match ended {
+        // An interrupt ends the evaluation as an uncatchable error.
+        Ended::Failed(_) if halt.is_stopped() => Ended::Terminated("its turn ended".into()),
+        Ended::Failed(_) if clock.out() => Ended::Terminated("it ran out of time".into()),
+        ended => ended,
+    })
+}
+
+fn run_init(
+    cells: &mut HashMap<u64, JsCell>,
+    id: u64,
+    init: CellInit,
+    code: &str,
+) -> Result<Turn, String> {
+    if init.halt.is_stopped() {
+        return Ok(Turn::Ended(Ended::Terminated("its turn ended".into())));
+    }
+    if init.clock.out() {
+        return Ok(Turn::Ended(Ended::Terminated("it ran out of time".into())));
+    }
+    let runtime = Runtime::new().map_err(|e| e.to_string())?;
+    runtime.set_memory_limit(MEMORY);
+    let (halt, clock) = (Arc::clone(&init.halt), Arc::clone(&init.clock));
+    runtime.set_interrupt_handler(Some(Box::new(move || halt.is_stopped() || clock.check())));
+    let context = Context::full(&runtime).map_err(|e| e.to_string())?;
+    let begun = context.with(|ctx| {
+        install_globals(&init, &ctx)
+            .and_then(|()| ctx.eval::<(), _>(PRELUDE))
+            .map_err(|error| caught(&ctx, error))?;
+        // The script on the wrapper's first line, so its line numbers hold.
+        let wrapped = format!(
+            "(async () => {{{code}\n}})().then(() => __ended_with(null), (e) => __ended_with(__ended(e)))"
+        );
+        ctx.eval::<(), _>(wrapped)
+            .map_err(|error| caught(&ctx, error))?;
+        ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed))
+    });
+    match finish_turn(begun, &init.shared, &init.halt, &init.clock) {
+        Some(ended) => {
+            drop(context);
+            drop(runtime);
+            Ok(Turn::Ended(ended))
+        }
+        None => {
+            cells.insert(
+                id,
+                JsCell {
+                    context,
+                    _runtime: runtime,
+                    shared: init.shared,
+                    halt: init.halt,
+                    clock: init.clock,
+                    _alive: init.alive,
+                },
+            );
+            #[cfg(test)]
+            LIVE_CELLS.fetch_add(1, Ordering::AcqRel);
+            Ok(Turn::Suspended)
+        }
+    }
+}
+
+fn run_deliver(cells: &mut HashMap<u64, JsCell>, id: u64, call: u64, raw: String) -> Turn {
+    let Some(cell) = cells.get(&id) else {
+        return Turn::Ended(Ended::Terminated("its turn ended".into()));
+    };
+    if cell.halt.is_stopped() {
+        remove_cell(cells, id);
+        return Turn::Ended(Ended::Terminated("its turn ended".into()));
+    }
+    if cell.clock.out() {
+        remove_cell(cells, id);
+        return Turn::Ended(Ended::Terminated("it ran out of time".into()));
+    }
+    let step = cell.context.with(|ctx| {
+        let deliver: Function = ctx
+            .globals()
+            .get("__deliver")
+            .map_err(|error| caught(&ctx, error))?;
+        deliver
+            .call::<_, ()>((call as f64, raw))
+            .map_err(|error| caught(&ctx, error))?;
+        ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed))
+    });
+    match finish_turn(step, &cell.shared, &cell.halt, &cell.clock) {
+        Some(ended) => {
+            remove_cell(cells, id);
+            Turn::Ended(ended)
+        }
+        None => Turn::Suspended,
+    }
+}
+
+fn install_globals<'js>(init: &CellInit, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    let exit = rquickjs::Object::new(ctx.clone())?;
+    globals.set("__exit", exit)?;
+    let listed = Arc::clone(&init.listed);
+    globals.set(
+        "__tools",
+        Function::new(ctx.clone(), move || listed.to_string())?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__ended_with",
+        Function::new(ctx.clone(), move |error: Option<String>| {
+            *shared.ended.lock().unwrap() = Some(error);
+        })?,
+    )?;
+    let said = Arc::clone(&init.said);
+    globals.set(
+        "__text",
+        Function::new(ctx.clone(), move |text: String| {
+            let mut said = said.lock().unwrap();
+            said.push(&text.replace([OPEN, CLOSE], ""));
+            // Said where it cannot go: the script stops on it.
+            said.broken.clone()
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__start",
+        Function::new(ctx.clone(), move |id: String, arguments: String| -> f64 {
+            let n = shared.count.fetch_add(1, Ordering::SeqCst) + 1;
+            shared.made.lock().unwrap().push((n, id, arguments));
+            n as f64
+        })?,
+    )?;
+    let shown = Arc::clone(&init.shown);
+    globals.set(
+        "__search",
+        Function::new(ctx.clone(), move |arguments: String| {
+            search(&shown, &arguments).to_string()
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__now",
+        Function::new(ctx.clone(), move || {
+            shared.now_ms.load(Ordering::SeqCst) as f64
+        })?,
+    )?;
+    let seed = init.shared.seed;
+    globals.set("__seed", Function::new(ctx.clone(), move || seed as f64)?)?;
+    let (said, pictures) = (Arc::clone(&init.said), Arc::clone(&init.pictures));
+    globals.set(
+        "__image",
+        Function::new(ctx.clone(), move |item: String| {
+            said_of(image(&item).and_then(|picture| {
+                let mut pictures = pictures.lock().unwrap();
+                let bytes: usize = pictures.iter().map(|p| p.bytes).sum();
+                if pictures.len() == PICTURES || bytes + picture.bytes > PICTURE_BYTES {
+                    return Err(format!(
+                        "image() refused: a result holds up to {PICTURES} images, {} MB together",
+                        PICTURE_BYTES >> 20
+                    ));
+                }
+                let mark = format!("{OPEN}{}{CLOSE}", pictures.len());
+                pictures.push(picture);
+                said.lock().unwrap().push(&mark);
+                Ok("shown".to_owned())
+            }))
+        })?,
+    )?;
+    // What `store()` said is recorded, and a script run again is told
+    // it without writing again: a later script may have changed the key.
+    let (store, halt, journal) = (
+        init.store.clone(),
+        Arc::clone(&init.halt),
+        init.journal.clone(),
+    );
+    globals.set(
+        "__store",
+        Function::new(ctx.clone(), move |key: String, value: String| {
+            if let Some(journal) = &journal
+                && let Some(said) = journal.replay.lock().unwrap().stores.pop_front()
+            {
+                return said;
+            }
+            let said = said_of(
+                (halt.refuse("store()"))
+                    .and_then(|()| store.as_deref().ok_or("no HOME".into()))
+                    .and_then(|file| keep(file, &key, &value))
+                    .map(|()| "stored".to_owned()),
+            );
+            if let Some(journal) = &journal {
+                journal.stored(&said);
+            }
+            said
+        })?,
+    )?;
+    let yielding = Arc::clone(&init.yielding);
+    globals.set(
+        "__yield",
+        Function::new(ctx.clone(), move || yielding.notify_one())?,
+    )?;
+    // What `load()` read is recorded, as nothing else keeps it: a script
+    // run again reads what it read the first time.
+    let (store, journal) = (init.store.clone(), init.journal.clone());
+    globals.set(
+        "__load",
+        Function::new(ctx.clone(), move |key: String| -> Option<String> {
+            if let Some(journal) = &journal
+                && let Some(read) = journal.replay.lock().unwrap().loads.pop_front()
+            {
+                return read;
+            }
+            let read = store
+                .as_deref()
+                .and_then(|store| kept(store).get(&key).map(Value::to_string));
+            if let Some(journal) = &journal {
+                journal.load(&read);
+            }
+            read
+        })?,
+    )?;
+    Ok(())
+}
+
+impl Run {
+    /// Run the script: its JavaScript runs on the shared [`JsPool`] until it
+    /// waits on a call, then this async loop on `self.host` delivers the next
+    /// result one at a time, so what it does depends only on what it is given
+    /// and in what order. An earlier run's results come first, from the
+    /// journal, checked against the calls it makes again; then those of the
+    /// calls a restart cut off, as errors; then the live ones as they come.
+    async fn drive(
+        self,
+        code: String,
+        alive: tokio::sync::SemaphorePermit<'static>,
+    ) -> Result<Ended, String> {
+        let (id, shard) = JS_POOL.allocate();
+        let mut cell = CellGuard::new(id, shard, Arc::clone(&self.halt));
+        let init = Box::new(CellInit {
+            listed: Arc::clone(&self.listed),
+            shown: Arc::clone(&self.shown),
+            store: self.store.clone(),
+            said: Arc::clone(&self.said),
+            pictures: Arc::clone(&self.pictures),
+            halt: Arc::clone(&self.halt),
+            clock: Arc::clone(&self.clock),
+            yielding: Arc::clone(&self.yielding),
+            journal: self.journal.clone(),
+            shared: Arc::clone(&self.shared),
+            alive,
         });
-        if let Err(ended) = begun {
-            return ended;
+        match JS_POOL.init(id, shard, init, code).await {
+            Ok(Turn::Ended(ended)) => {
+                cell.disarm();
+                return Ok(ended);
+            }
+            Ok(Turn::Suspended) => {}
+            Err(error) => {
+                cell.disarm();
+                return Err(error);
+            }
         }
         let (given, mut results) = tokio::sync::mpsc::unbounded_channel();
         let mut flying: HashMap<u64, Abort<()>> = HashMap::new();
@@ -3181,20 +3698,10 @@ impl Run {
         // The place of the call whose result is being handed over, so no
         // more results wait outside the script than calls may fly.
         let mut held: Option<Place> = None;
-        loop {
-            let drained =
-                context.with(|ctx| ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed)));
-            if let Err(ended) = drained {
-                return ended;
-            }
-            if let Some(ended) = self.shared.ended.lock().unwrap().take() {
-                return match ended {
-                    None => Ended::Completed,
-                    Some(error) => Ended::Failed(error),
-                };
-            }
+        let ended = loop {
             let made = std::mem::take(&mut *self.shared.made.lock().unwrap());
             let mut fresh = Vec::new();
+            let mut diverged_at = None;
             {
                 let replay = self
                     .journal
@@ -3212,13 +3719,20 @@ impl Run {
                                 cut.push_back((n, tool));
                             }
                         }
-                        Some(_) => return diverged(&format!("tools.{tool}")),
+                        Some(_) => {
+                            diverged_at = Some(format!("tools.{tool}"));
+                            break;
+                        }
                         None if replay.as_ref().is_some_and(|r| !r.results.is_empty()) => {
-                            return diverged(&format!("tools.{tool}"));
+                            diverged_at = Some(format!("tools.{tool}"));
+                            break;
                         }
                         None => fresh.push((n, tool, arguments, hash)),
                     }
                 }
+            }
+            if let Some(at) = diverged_at {
+                break diverged(&at);
             }
             if !fresh.is_empty() {
                 // Recorded before they start, so a host that runs the
@@ -3241,7 +3755,7 @@ impl Run {
             let replayed = (self.journal.as_ref()).and_then(|journal| journal.next_result());
             let next = match replayed {
                 Some(None) => {
-                    return Ended::Terminated(
+                    break Ended::Terminated(
                         "it ran again after Sonny's tool host restarted, and a result it was given \
                          could not be read back from its journal; each call before that ran once"
                             .into(),
@@ -3249,7 +3763,7 @@ impl Run {
                 }
                 Some(Some(given)) => {
                     if given.call > self.shared.count.load(Ordering::SeqCst) {
-                        return diverged(&format!("its call {}", given.call));
+                        break diverged(&format!("its call {}", given.call));
                     }
                     if let Some(counted) = &given.counted {
                         *self
@@ -3273,8 +3787,8 @@ impl Run {
                             let (halt, clock) = (&self.halt, &self.clock);
                             let (call, raw, counted, place) = tokio::select! {
                                 Some(result) = results.recv(), if !flying.is_empty() => result,
-                                _ = clock.run_out() => return Ended::Terminated("it ran out of time".into()),
-                                _ = halt.stopped() => return Ended::Terminated("its turn ended".into()),
+                                _ = clock.run_out() => break Ended::Terminated("it ran out of time".into()),
+                                _ = halt.stopped() => break Ended::Terminated("its turn ended".into()),
                             };
                             flying.remove(&call);
                             held = place;
@@ -3294,16 +3808,30 @@ impl Run {
                 }
             };
             self.shared.now_ms.fetch_max(next.now_ms, Ordering::SeqCst);
-            let handed = context.with(|ctx| {
-                let deliver: Function = ctx.globals().get("__deliver")?;
-                deliver.call::<_, ()>((next.call as f64, next.raw))
-            });
-            if let Err(error) = handed {
-                return context.with(|ctx| caught(&ctx, error));
+            match JS_POOL
+                .deliver(id, shard, next.call, next.raw, &self.clock)
+                .await
+            {
+                Ok(Turn::Ended(ended)) => {
+                    cell.disarm();
+                    drop(held.take());
+                    return Ok(ended);
+                }
+                Ok(Turn::Suspended) => {
+                    // The script has the result: its place goes to the next call.
+                    drop(held.take());
+                }
+                Err(error) => {
+                    cell.disarm();
+                    drop(held.take());
+                    return Err(error);
+                }
             }
-            // The script has the result: its place goes to the next call.
-            drop(held.take());
-        }
+        };
+        drop(flying);
+        drop(held);
+        cell.close().await;
+        Ok(ended)
     }
 
     fn caller(&self) -> Caller {
@@ -3319,132 +3847,6 @@ impl Run {
             at_once: Arc::clone(&self.at_once),
             halt: Arc::clone(&self.halt),
         }
-    }
-
-    fn globals<'js>(&self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<()> {
-        let globals = ctx.globals();
-        let exit = rquickjs::Object::new(ctx.clone())?;
-        globals.set("__exit", exit)?;
-        let listed = Arc::clone(&self.listed);
-        globals.set(
-            "__tools",
-            Function::new(ctx.clone(), move || listed.to_string())?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__ended_with",
-            Function::new(ctx.clone(), move |error: Option<String>| {
-                *shared.ended.lock().unwrap() = Some(error);
-            })?,
-        )?;
-        let said = Arc::clone(&self.said);
-        globals.set(
-            "__text",
-            Function::new(ctx.clone(), move |text: String| {
-                let mut said = said.lock().unwrap();
-                said.push(&text.replace([OPEN, CLOSE], ""));
-                // Said where it cannot go: the script stops on it.
-                said.broken.clone()
-            })?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__start",
-            Function::new(ctx.clone(), move |id: String, arguments: String| -> f64 {
-                let n = shared.count.fetch_add(1, Ordering::SeqCst) + 1;
-                shared.made.lock().unwrap().push((n, id, arguments));
-                n as f64
-            })?,
-        )?;
-        let shown = Arc::clone(&self.shown);
-        globals.set(
-            "__search",
-            Function::new(ctx.clone(), move |arguments: String| {
-                search(&shown, &arguments).to_string()
-            })?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__now",
-            Function::new(ctx.clone(), move || {
-                shared.now_ms.load(Ordering::SeqCst) as f64
-            })?,
-        )?;
-        let seed = self.shared.seed;
-        globals.set("__seed", Function::new(ctx.clone(), move || seed as f64)?)?;
-        let (said, pictures) = (Arc::clone(&self.said), Arc::clone(&self.pictures));
-        globals.set(
-            "__image",
-            Function::new(ctx.clone(), move |item: String| {
-                said_of(image(&item).and_then(|picture| {
-                    let mut pictures = pictures.lock().unwrap();
-                    let bytes: usize = pictures.iter().map(|p| p.bytes).sum();
-                    if pictures.len() == PICTURES || bytes + picture.bytes > PICTURE_BYTES {
-                        return Err(format!(
-                            "image() refused: a result holds up to {PICTURES} images, {} MB together",
-                            PICTURE_BYTES >> 20
-                        ));
-                    }
-                    let mark = format!("{OPEN}{}{CLOSE}", pictures.len());
-                    pictures.push(picture);
-                    said.lock().unwrap().push(&mark);
-                    Ok("shown".to_owned())
-                }))
-            })?,
-        )?;
-        // What `store()` said is recorded, and a script run again is told
-        // it without writing again: a later script may have changed the key.
-        let (store, halt, journal) = (
-            self.store.clone(),
-            Arc::clone(&self.halt),
-            self.journal.clone(),
-        );
-        globals.set(
-            "__store",
-            Function::new(ctx.clone(), move |key: String, value: String| {
-                if let Some(journal) = &journal
-                    && let Some(said) = journal.replay.lock().unwrap().stores.pop_front()
-                {
-                    return said;
-                }
-                let said = said_of(
-                    (halt.refuse("store()"))
-                        .and_then(|()| store.as_deref().ok_or("no HOME".into()))
-                        .and_then(|file| keep(file, &key, &value))
-                        .map(|()| "stored".to_owned()),
-                );
-                if let Some(journal) = &journal {
-                    journal.stored(&said);
-                }
-                said
-            })?,
-        )?;
-        let yielding = Arc::clone(&self.yielding);
-        globals.set(
-            "__yield",
-            Function::new(ctx.clone(), move || yielding.notify_one())?,
-        )?;
-        // What `load()` read is recorded, as nothing else keeps it: a script
-        // run again reads what it read the first time.
-        let (store, journal) = (self.store.clone(), self.journal.clone());
-        globals.set(
-            "__load",
-            Function::new(ctx.clone(), move |key: String| -> Option<String> {
-                if let Some(journal) = &journal
-                    && let Some(read) = journal.replay.lock().unwrap().loads.pop_front()
-                {
-                    return read;
-                }
-                let read = store
-                    .as_deref()
-                    .and_then(|store| kept(store).get(&key).map(Value::to_string));
-                if let Some(journal) = &journal {
-                    journal.load(&read);
-                }
-                read
-            })?,
-        )?;
-        Ok(())
     }
 }
 
@@ -5068,7 +5470,7 @@ text(ALL_TOOLS.some(t => t.name === "wait"));"#;
 
     #[test]
     fn a_script_past_those_alive_is_refused_at_once() {
-        assert_eq!(LIVE, 2_048);
+        assert_eq!(LIVE, 50_000);
         let alive: &'static tokio::sync::Semaphore =
             Box::leak(Box::new(tokio::sync::Semaphore::new(2)));
         let held = (admit(alive).unwrap(), admit(alive).unwrap());
@@ -6179,5 +6581,219 @@ text(pages.join(","));"#;
         assert_eq!(sessions.lines().count(), 1, "{sessions}");
         hub.stop().await;
         let _ = child.kill();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_threads() -> Option<usize> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            line.strip_prefix("Threads:")
+                .and_then(|rest| rest.trim().parse().ok())
+        })
+    }
+
+    #[tokio::test]
+    async fn five_hundred_concurrent_yielded_scripts_share_fixed_worker_pool_and_clean_up() {
+        let dir = scratch("pool-500");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        let (client, _steps) = gate(&dir, Duration::ZERO, None).await;
+        let parked = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (parked_cb, release_cb) = (Arc::clone(&parked), Arc::clone(&release));
+        let park_tool = json!({
+            "name": "park",
+            "description": "Wait until released.",
+            "parameters": {"type": "object", "properties": {"id": {"type": "number"}}},
+            "answered_by": crate::served::TAG,
+            "steps": true,
+        });
+        let own = Own {
+            digest: Some("pool-500".into()),
+            tools: vec![park_tool].into(),
+            held: Vec::new().into(),
+            run: Arc::new(move |call: Value| {
+                let (parked, release) = (Arc::clone(&parked_cb), Arc::clone(&release_cb));
+                Box::pin(async move {
+                    let wait = release.notified();
+                    tokio::pin!(wait);
+                    wait.as_mut().enable();
+                    parked.fetch_add(1, Ordering::AcqRel);
+                    wait.await;
+                    Ok(Value::String(format!(
+                        "ok-{}",
+                        call["arguments"]["id"].as_u64().unwrap_or(0)
+                    )))
+                })
+            }),
+        };
+
+        // Warm the pool once so we measure steady-state thread delta.
+        let warmup = ran(&hub, &dir, "text('warm');").await;
+        assert!(warmup.ends_with("Output:\nwarm"), "{warmup}");
+        assert!(
+            (2..=8).contains(&JS_POOL.worker_count()),
+            "workers={}",
+            JS_POOL.worker_count()
+        );
+        #[cfg(target_os = "linux")]
+        let threads_before = process_threads().unwrap();
+
+        const N: usize = 512;
+        let mut running = Vec::with_capacity(N);
+        for i in 0..N {
+            let hub = hub.clone();
+            let dir = dir.clone();
+            let steps = Steps::new(client.clone(), "shop.lead".into(), 1, format!("p{i}"))
+                .with_own(own.clone());
+            let script = format!(
+                "yield_control();\nconst r = await tools.park({{id: {i}}});\ntext(r.content[0].text);"
+            );
+            running.push(tokio::spawn(async move {
+                run(
+                    &hub,
+                    Some(&dir),
+                    "shop.lead",
+                    &script,
+                    Duration::from_secs(30),
+                    Some(steps),
+                )
+                .await
+            }));
+        }
+
+        // Also run 8 scripts that time out and 8 scripts that are cancelled mid-wait.
+        let mut timed_out = Vec::new();
+        for _ in 0..8 {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            timed_out.push(tokio::spawn(async move {
+                ran(
+                    &hub,
+                    &dir,
+                    "// @exec: {\"timeout_ms\": 150}\nawait new Promise(() => {});",
+                )
+                .await
+            }));
+        }
+        let mut cancelled = Vec::new();
+        for _ in 0..8 {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            cancelled.push(tokio::spawn(async move {
+                let _ = ran(&hub, &dir, "await new Promise(() => {});").await;
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while parked.load(Ordering::Acquire) < N {
+            assert!(
+                Instant::now() < deadline,
+                "only {}/{} parked",
+                parked.load(Ordering::Acquire),
+                N
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // All 512 scripts are concurrently live/suspended on the fixed worker pool.
+        assert!(
+            JS_POOL.live_cells() >= N,
+            "live_cells={}",
+            JS_POOL.live_cells()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let threads_now = process_threads().unwrap();
+            assert!(
+                threads_now.saturating_sub(threads_before) < 64,
+                "threads grew from {threads_before} to {threads_now} for {N} concurrent scripts"
+            );
+        }
+
+        // Cancel the 8 suspended tasks and wait for the 8 timed-out tasks.
+        for handle in &cancelled {
+            handle.abort();
+        }
+        for handle in cancelled {
+            let _ = handle.await;
+        }
+        for handle in timed_out {
+            let said = handle.await.unwrap();
+            assert!(
+                said.starts_with("Script terminated: it ran out of time"),
+                "{said}"
+            );
+        }
+
+        // Release all 512 parked scripts and confirm every one finishes cleanly.
+        release.notify_waiters();
+        for (i, handle) in running.into_iter().enumerate() {
+            let said = handle.await.unwrap().unwrap();
+            let said = said.as_str().unwrap();
+            assert!(
+                said.starts_with("Script completed") && said.ends_with(&format!("Output:\nok-{i}")),
+                "script {i}: {said}"
+            );
+        }
+
+        // Fire-and-forget Work::Drop from aborted tasks drains promptly.
+        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+        while JS_POOL.live_cells() >= N && Instant::now() < cleanup_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            JS_POOL.live_cells() < 16,
+            "cells leaked: {}",
+            JS_POOL.live_cells()
+        );
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn infinite_loop_script_hits_timeout_without_hanging_other_scripts() {
+        let dir = scratch("pool-spin");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        // Warm the pool first.
+        assert!(
+            ran(&hub, &dir, "text('ready');")
+                .await
+                .ends_with("Output:\nready")
+        );
+
+        let (hub_spin, dir_spin) = (hub.clone(), dir.clone());
+        let spinner = tokio::spawn(async move {
+            ran(
+                &hub_spin,
+                &dir_spin,
+                "// @exec: {\"timeout_ms\": 400}\nwhile (true) {}",
+            )
+            .await
+        });
+
+        // Give the spinning script a moment to occupy its shard.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // While the spinning script is still running, other scripts route to
+        // idle shard(s) and finish well before the spinner's timeout.
+        let fast_start = Instant::now();
+        let mut fast = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            fast.spawn(async move { ran(&hub, &dir, &format!("text('fast-{i}');")).await });
+        }
+        let fast_results = fast.join_all().await;
+        let fast_elapsed = fast_start.elapsed();
+        assert!(
+            fast_elapsed < Duration::from_millis(350),
+            "fast scripts waited behind spinner: {fast_elapsed:?}"
+        );
+        for said in fast_results {
+            assert!(said.starts_with("Script completed"), "{said}");
+        }
+
+        let spun = spinner.await.unwrap();
+        assert!(
+            spun.starts_with("Script terminated: it ran out of time"),
+            "{spun}"
+        );
+        hub.stop().await;
     }
 }

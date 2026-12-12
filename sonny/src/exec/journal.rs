@@ -31,7 +31,8 @@ use std::io::{BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard};
 
 /// The version of everything that turns a journal into what a script
 /// sees: the prelude, its globals, how results are handed over. Bump it
@@ -157,13 +158,13 @@ impl Journal {
     /// A journal for a script that starts afresh, or none when the file
     /// cannot be made: the script runs without one, as before journals.
     pub fn begin(path: PathBuf) -> Option<Journal> {
-        let _sweeping = sweeping();
         // The person's alone, as the store is: it holds every result.
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(path.parent()?)
             .ok()?;
+        let _sweeping = sweeping();
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -353,28 +354,103 @@ pub fn forget(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Held while the folder is swept, and while a script's journal begins
-/// and records the tools it is shown, so a sweep never takes a journal
-/// just made or the tools a new one names.
-static SWEEPING: Mutex<()> = Mutex::new(());
+/// Shared lock for concurrent script starts (`Journal::begin` and recording
+/// shown tools + `start`) versus brief exclusive sections in `sweep`, so
+/// concurrent script starts never block each other and a sweep never deletes a
+/// journal just made or the tools a new script names.
+static SWEEPING: RwLock<()> = RwLock::new(());
 
-pub fn sweeping() -> std::sync::MutexGuard<'static, ()> {
+/// Number of active `sweep()` calls and the `tools-{hash}.json` filenames kept
+/// while any sweep is in progress, so `sweep` can run `read_dir` and first-line
+/// reads without holding the write lock.
+static SWEEPS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static KEPT_DURING_SWEEP: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// Per-call suffix so concurrent `keep_tools` calls in the same process never
+/// collide on their temporary `.tools-*` file.
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn sweeping() -> RwLockReadGuard<'static, ()> {
     SWEEPING
-        .lock()
+        .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn sweeping_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SWEEPING
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn record_kept_if_sweeping(hash: &str) {
+    if SWEEPS_ACTIVE.load(Ordering::Acquire) > 0 {
+        KEPT_DURING_SWEEP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(format!("tools-{hash}.json"));
+    }
+}
+
+struct ActiveSweep(bool);
+
+impl ActiveSweep {
+    fn enter() -> Self {
+        let _guard = sweeping_write();
+        if SWEEPS_ACTIVE.fetch_add(1, Ordering::SeqCst) == 0 {
+            KEPT_DURING_SWEEP
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        Self(true)
+    }
+
+    fn leave_locked(&mut self) {
+        if self.0 {
+            self.0 = false;
+            if SWEEPS_ACTIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
+                KEPT_DURING_SWEEP
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear();
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSweep {
+    fn drop(&mut self) {
+        if self.0 {
+            let _guard = sweeping_write();
+            self.leave_locked();
+        }
+    }
+}
+
+fn read_named_tools(file: &std::fs::File, named: &mut HashSet<String>) {
+    let mut first = String::new();
+    if std::io::BufReader::new(file).read_line(&mut first).is_ok()
+        && let Ok(start) = serde_json::from_str::<Value>(&first)
+        && let Some(hash) = start["tools"].as_str()
+    {
+        named.insert(format!("tools-{hash}.json"));
+    }
 }
 
 /// Remove from `folder` the journals of calls no longer waiting, those
 /// `waiting` does not hold, that no host has open; and the tools no
 /// journal left names.
 pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
-    // No script begins, nor keeps its tools, while the folder is swept.
-    let _sweeping = sweeping();
+    // Announce the sweep under a brief write lock so any script that began
+    // before this point has already written its `start` record, and any script
+    // keeping tools after this point records its hash in `KEPT_DURING_SWEEP`.
+    let mut active = ActiveSweep::enter();
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
     let mut named = HashSet::new();
     let mut tools = Vec::new();
+    let mut journals = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -382,29 +458,49 @@ pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
             tools.push((name, path));
             continue;
         }
-        let Some(call) = call_of(&name) else {
-            continue;
-        };
-        let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
-            continue;
-        };
-        if !waiting.contains(&call) && lock(&file) {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let mut first = String::new();
-        if std::io::BufReader::new(&file).read_line(&mut first).is_ok()
-            && let Ok(start) = serde_json::from_str::<Value>(&first)
-            && let Some(hash) = start["tools"].as_str()
-        {
-            named.insert(format!("tools-{hash}.json"));
+        if let Some(call) = call_of(&name) {
+            journals.push((call, path));
         }
     }
-    for (name, path) in tools {
-        if !named.contains(&name) {
-            let _ = std::fs::remove_file(path);
+    for (call, path) in journals {
+        let file = if waiting.contains(&call) {
+            let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
+                continue;
+            };
+            file
+        } else {
+            // Take the write lock only around open+lock+remove of a single
+            // candidate stale journal so `Journal::begin` never races between
+            // open and flock, while never holding the lock across `read_dir`
+            // or reading surviving journals.
+            let _guard = sweeping_write();
+            let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
+                continue;
+            };
+            if lock(&file) {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            file
+        };
+        read_named_tools(&file, &mut named);
+    }
+    let stale_tools: Vec<(String, PathBuf)> = tools
+        .into_iter()
+        .filter(|(name, _)| !named.contains(name))
+        .collect();
+    let _guard = sweeping_write();
+    if !stale_tools.is_empty() {
+        let kept = KEPT_DURING_SWEEP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (name, path) in stale_tools {
+            if !kept.contains(&name) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
+    active.leave_locked();
 }
 
 /// Keep the tools a script was shown under their hash, unless kept
@@ -413,9 +509,11 @@ pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
 pub fn keep_tools(folder: &Path, hash: &str, tools: &str) -> bool {
     let path = folder.join(format!("tools-{hash}.json"));
     if path.exists() {
+        record_kept_if_sweeping(hash);
         return true;
     }
-    let partial = folder.join(format!(".tools-{hash}-{}", std::process::id()));
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial = folder.join(format!(".tools-{hash}-{}-{seq}", std::process::id()));
     let written = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -432,8 +530,10 @@ pub fn keep_tools(folder: &Path, hash: &str, tools: &str) -> bool {
         .and_then(|()| std::fs::rename(&partial, &path));
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
+        return false;
     }
-    written.is_ok()
+    record_kept_if_sweeping(hash);
+    true
 }
 
 /// The tools a script was shown, by their hash.
@@ -578,5 +678,81 @@ mod tests {
         assert!(waiting.exists() && !gone.exists() && open.path().exists());
         assert!(kept_tools(&dir, "aa").is_some() && kept_tools(&dir, "cc").is_some());
         assert!(kept_tools(&dir, "bb").is_none());
+    }
+
+    #[test]
+    fn concurrent_begin_and_sweep_do_not_deadlock_or_lose_open_journals_and_tools() {
+        let dir = scratch("concurrent-sweep");
+        // Seed stale journals and tools for the sweeper threads to clean up.
+        for i in 0..64 {
+            let at = path(&dir, i, "stale");
+            std::fs::write(
+                &at,
+                format!("{{\"t\":\"start\",\"v\":{VERSION},\"tools\":\"stale-{i}\"}}\n"),
+            )
+            .unwrap();
+            assert!(keep_tools(&dir, &format!("stale-{i}"), "[]"));
+        }
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut sweepers = Vec::new();
+        for _ in 0..2 {
+            let dir = dir.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            sweepers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    sweep(&dir, &HashSet::new());
+                }
+            }));
+        }
+
+        let mut writers = Vec::new();
+        for worker in 0..8 {
+            let dir = dir.clone();
+            writers.push(std::thread::spawn(move || {
+                let mut open = Vec::new();
+                for iter in 0..25 {
+                    let turn = 1000 + worker * 100 + iter;
+                    let at = path(&dir, turn, &format!("c-{worker}-{iter}"));
+                    let journal = Journal::begin(at.clone()).expect("begin journal");
+                    let hash = format!("shared-{}", iter % 4);
+                    {
+                        let _sweeping = sweeping();
+                        assert!(keep_tools(&dir, &hash, "[]"));
+                        journal.start(json!({
+                            "t": "start",
+                            "v": VERSION,
+                            "tools": hash,
+                        }));
+                    }
+                    open.push((journal, hash));
+                }
+                // While held open, neither the journal nor its kept tools may be swept away.
+                for (journal, hash) in &open {
+                    assert!(journal.path().exists(), "open journal swept");
+                    assert!(
+                        kept_tools(&dir, hash).is_some(),
+                        "tools {hash} swept while journal open"
+                    );
+                }
+            }));
+        }
+
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for sweeper in sweepers {
+            sweeper.join().unwrap();
+        }
+
+        // Once all open journals are dropped, a final sweep removes everything unreferenced.
+        sweep(&dir, &HashSet::new());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "leftover files after sweep: {left:?}");
     }
 }
