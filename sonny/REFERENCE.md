@@ -1175,9 +1175,16 @@ deleted once it answers. That is one small model call per turn of yours
 (a steer counts for the turn it joins): none follows a turn the lead, the
 lookout or another window started, one that failed or was stopped, or one
 that ended on a question, so watching a task costs nothing.
-`[sonny] suggest = false` turns it off. Typing hides the guess, a new turn
-drops it, and Tab does what it does otherwise while none shows. Every Sonny
-has it, so a side chat or a task opened in the pane does too.
+`[sonny] suggest = false` turns it off. Background turns and steers leave
+suggestions alone, even ones still being made. Typing hides one; erase the
+draft and it comes back. A question or approval takes precedence. A new
+visible reply retires a prediction, but not an idea or tip. Sending a message
+or changing zen clears all three. Esc dismisses a suggestion when idle with
+nothing else to close. Tab takes it even while the agent works; with a draft,
+Tab still queues it. Every Sonny has this, including a side chat or a task
+opened in the pane.
+
+![A suggestion survives a silent turn and returns when the draft is erased](../docs/sonny/suggest-working.gif)
 
 A busy lead holds more than its last reply, so a guess may come from news
 you missed: another agent, the margin, the commons, or a reply of its own

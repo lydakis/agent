@@ -17701,6 +17701,46 @@ or warnings. Burst submission p99 rose 0.39 ms and RSS after one turn
 per bot rose 1.26 MiB. The lower peak under concurrent replay does not
 extend to every memory measurement.
 
+## Steers queued behind a full daemon (2026-12-12 UTC)
+
+With two active slots, Alice holds one while Bob parks on Alice's handle.
+Carol takes the other slot. Send Bob one, two or three steers, then let
+Carol finish. Bob takes all the steers and waits for Alice again. On
+`8c6f029e`, before Alice finished, Bob resumed **0, 1 or 2 extra times**,
+respectively, each time making an extra model call. With the fix there
+were **0 extra resumptions** in each case. A separate regression test
+checks that a fresh steer still ends the second wait.
+
+Matched release builds (SHA-256 prefixes `b72bcfcbff41` and `697e17fb39f6`)
+on macOS arm64, Rust 1.100.0, Python 3.15.3, psutil 7.2.2. Medians over
+two alternating base/head rounds, excluding warmups: ten 32-bot admission
+and completion bursts each, four 1,000-bot footprint runs and two 32-bot
+socket echo lifecycle runs per build. The host denied PID enumeration,
+so the lifecycle observer sampled only the known daemon and synthetic
+provider PIDs, not descendants. Echo launches no tool subprocesses.
+Both builds reached 32 concurrent requests, with all 96 turns and
+follower/replay checks passing in every lifecycle run. Disk write
+counters were unavailable.
+
+| Benchmark | Measure | Base | Updated |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 21.835 | 23.714 |
+| admission | burst submit p99, ms | 2.056 | 2.068 |
+| completion | release to terminal p99, ms | 4.294 | 4.215 |
+| footprint | idle RSS, MiB | 14.633 | 14.695 |
+| footprint | per idle bot, KiB | 2.712 | 2.792 |
+| footprint | RSS after a turn each, MiB | 48.461 | 46.094 |
+| footprint | CPU per turn, ms | 0.490 | 0.496 |
+| lifecycle | daemon CPU, s | 0.413 | 0.419 |
+| lifecycle | p95 turn, ms | 606.640 | 606.896 |
+| lifecycle | peak daemon RSS, MiB | 34.367 | 34.133 |
+
+These are general cost screens, not a measurement of steer latency.
+The gate reported no failures or warnings and unchanged counted store
+operations. A steer rechecks the queued messages inside the existing
+resume job. Multiple steers in line for the same turn share a wake;
+a stale handle wake is dropped before submitting a job.
+
 ## Agents' reads get their own seats (2026-12-12)
 
 December 12, 2026 (New York). Compared main `d0d023f` with the change.

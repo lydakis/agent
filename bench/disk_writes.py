@@ -17,6 +17,7 @@ from pathlib import Path
 
 import psutil
 
+from .events import nearest_rank
 from .long_history import Model
 from .runtime_client import Client
 
@@ -65,7 +66,7 @@ def run(binary, out, bots, prefill, turns):
     return dict(bots=bots, prefill_turns=prefill * bots, measured_turns=measured,
                 written_kib_per_turn=round(written / measured / 1024, 1),
                 store_growth_kib_per_turn=round(stored / measured / 1024, 2),
-                turn_ms=dict(p50=round(took[measured // 2], 1), p99=round(took[int(measured * .99)], 1)))
+                turn_ms=dict(p50=round(nearest_rank(took, 50), 1), p99=round(nearest_rank(took, 99), 1)))
 
 
 def main():

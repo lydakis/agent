@@ -22,6 +22,17 @@ adapter dependencies are pinned in `bench/adapters/package.json` and its pnpm
 lockfile. These are benchmark dependencies, not a selection of the product runtime.
 No profiler is installed globally and no model credentials are needed.
 
+## Reading nearest-rank percentiles
+
+For a field labeled p50, p90, p95 or p99, sort the samples from smallest to
+largest and take rank `ceil(count × percent / 100)`, counting from one.
+For example, with 99 reads at 10 ms and one at 1,000 ms, p99 is 10 ms and
+the maximum is 1,000 ms. With two samples, p50 is the lower one. A median
+across runs still averages the two middle values for an even count.
+
+Earlier reports used different percentile rules. For comparisons, measure
+both builds with the same version of the benchmark driver.
+
 ## Run and compare
 
 Run from the repository root on macOS or Linux with Python 3.11 or later

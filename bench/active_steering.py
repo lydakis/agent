@@ -8,7 +8,6 @@ import argparse
 import hashlib
 import http.server
 import json
-import math
 import platform
 import queue
 import tempfile
@@ -18,6 +17,7 @@ from pathlib import Path
 
 import psutil
 
+from .events import percentiles
 from .runtime_client import Client
 from .targets import file_hash
 
@@ -65,10 +65,6 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
-
-
-def percentile(values, fraction):
-    return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)]
 
 
 def run(binary, *, bots=8, rounds=20, steers=40, output_items=1):
@@ -167,10 +163,11 @@ def run(binary, *, bots=8, rounds=20, steers=40, output_items=1):
                                     for k in ('count', 'queued_ms', 'ran_ms')}
             assert operations['absorb']['count'] == bots * rounds * (steers // 32 + 1)
             assert server.arrivals.empty(), 'unexpected extra model call'
+            boundary = percentiles(latency)
             return {'daemon_cpu_s': cpu1.user + cpu1.system - cpu0.user - cpu0.system,
                     'daemon_peak_rss_mib': max(samples) / 2**20, 'wall_s': elapsed,
-                    'boundary_p50_ms': percentile(latency, .5),
-                    'boundary_p95_ms': percentile(latency, .95),
+                    'boundary_p50_ms': boundary['p50'],
+                    'boundary_p95_ms': boundary['p95'],
                     'provider_calls': bots * (rounds + 1), 'request_bytes': byte_count,
                     'absorbed_steers': absorbed_count, 'history_sha256': digest.hexdigest(),
                     'operations': operations}

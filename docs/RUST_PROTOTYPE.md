@@ -2501,7 +2501,10 @@ the message's number and handle at once, and `wait`, `messages`, and
   going unheard; one that arrives after the last boundary starts as an
   ordinary turn when its place in the line comes, as does a steer on an idle
   bot. Waiting on a steer's handle resolves at absorption; wait on its `turn`
-  for the answer. Rounds spent on steers count toward the turn's round limit.
+  for the answer. Steers taken together wake a parked wait once. Neither
+  their wake-ups nor a result collected as the turn resumed can end a
+  later wait in that turn. Rounds spent on steers count toward the turn's
+  round limit.
   A steer joins whatever workspace, model, effort or speed it names, as Codex
   steers any input into its running turn: the turn goes on with its own,
   and each message records the effort it ran at. What the steer named

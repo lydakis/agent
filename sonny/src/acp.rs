@@ -3961,7 +3961,7 @@ async fn send_pick(
         Some(person) => {
             submitted["person"] = json!(person);
             let key = format!("{} {person}", ask.id);
-            asks::relate_answer(client, bot, &ask.id, ask.node, &mut submitted).await;
+            asks::relate_answer(client, bot, &ask.id, ask.node, &mut submitted).await?;
             (crate::submit_once(client, &key, submitted).await).map_err(|e| e.to_string())?;
         }
         None => {
@@ -4969,6 +4969,26 @@ mod tests {
             assert_ne!(ids[2], ids[0]);
             assert_eq!(ids[3], ids[2]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_pick_cannot_go_without_a_relation_even_for_a_named_person() {
+        let ask = asks::call("ask:4/c1", &json!({"question":"Ship it?"})).unwrap();
+        let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = submitted.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["op"] == "submit" {
+                sent.store(true, std::sync::atomic::Ordering::Relaxed);
+                return json!({"message": 9});
+            }
+            json!({"error":"store_busy","detail":"busy"})
+        })
+        .await;
+        for person in [None, Some("ana")] {
+            let result = send_pick(&client, ("shop.lead", Some(1)), &ask, "Yes", person).await;
+            assert!(result.unwrap_err().contains("answer not sent"));
+        }
+        assert!(!submitted.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// A named person's pick withdrawn from the queue before the agent
