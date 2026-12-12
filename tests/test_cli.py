@@ -2121,10 +2121,10 @@ class CliTests(ModelFixture):
         # `start` and `run` would otherwise start a daemon of their own
         # beside the one that answered.
         commands = (['ls'], ['start', '--provider', 'openai=responses,http://127.0.0.1:9/v1'])
-        # Preliminary reopen protocol: refuse base, planned integrated
-        # workspace and reopen wires, and the parent workspace build.
-        self.assertEqual(PROTOCOL, 142)
-        for command, protocol in itertools.product(commands, (133, 138, 139, 141)):
+        # Preliminary disk protocol: neither the other preliminary builds
+        # nor a future integrated stack speaks this wire.
+        self.assertEqual(PROTOCOL, 143)
+        for command, protocol in itertools.product(commands, (133, 138, 139, 140, 141, 142)):
             with self.subTest(command=command[0], protocol=protocol), tempfile.TemporaryDirectory(dir='/tmp') as directory:
                 path = Path(directory)/'daemon.sock'
                 with socket.socket(socket.AF_UNIX) as listener:
