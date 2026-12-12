@@ -1578,17 +1578,18 @@ async fn session(
     // When it was last heard, which a session ended by its silence is not,
     // and why it ended, said first, so it is there once it is not connected.
     // A refused one said so as it was refused.
+    let owned = std::fs::metadata(&path).map(|m| m.ino()).ok() == ours;
     if !refused.load(Ordering::Relaxed) {
         let last = heard.load(Ordering::Relaxed).min(now_ms());
         let ended = json!({"at": now_ms(), "heard": last, "why": why});
         let _ = replace(&dir.join(format!("{machine}.ended")), &ended.to_string());
-        // Never back: a session that took this one's place may have heard
-        // it since.
-        if seen_in(dir, machine) < Some(last) {
+        // A session that took this one's place may have heard it since:
+        // when it was last heard is never put back past that.
+        if owned || seen_in(dir, machine) < Some(last) {
             let _ = replace(&dir.join(format!("{machine}.seen")), &last.to_string());
         }
     }
-    if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
+    if owned {
         let _ = std::fs::remove_file(&path);
     }
     Ok(())
@@ -3858,6 +3859,9 @@ mod tests {
             (&json!("connected"), &json!("up"))
         );
         assert!(came.mark_read());
+        // Its last word marked heard in a later millisecond than the
+        // session read it: the session still serving says when it heard.
+        std::fs::write(dir.join("m.seen"), (now_ms() + 5000).to_string()).unwrap();
         drop((out, writing));
         let ended = tokio::time::timeout(Duration::from_secs(10), session).await;
         ended.unwrap().unwrap().unwrap();
