@@ -401,7 +401,15 @@ class LookoutTests(ModelFixture):
         self.assertTrue(call({'add': prior})['added'])
         second = call({'lost': True})
         self.assertGreater(second['close_cursor'], first['close_cursor'])
+        # Replay begins before the second close. Wait for the saved
+        # offset to pass it, not merely for process startup.
+        mark = self.path / 'state.sqlite.lookout.cursor'
+        mark.write_text(f"{first['close_cursor']}\n")
         self.start()
+        deadline = time.monotonic() + 20
+        while int(mark.read_text().split()[0]) <= second['close_cursor']:
+            self.assertLess(time.monotonic(), deadline, mark.read_text()[:80])
+            time.sleep(.05)
         self.assertEqual([r['name'] for r in call({})['follows']], ['deploys'])
         self.daemon.request('submit', bot='ops.deploy', request_id='d', prompt='new work')
         self.assertIsNotNone(self.note_for('reviewer', having='reply:new work'))

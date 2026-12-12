@@ -1330,54 +1330,27 @@ impl Service {
             self.files.1 = client.store().map(str::to_owned);
             self.lookouts.clear();
         }
-        self.subscribers = subs::all_for(&self.store, client.store())
-            .into_iter()
-            .collect();
-        // Bots deleted while it was away: their subscriptions end now, as
-        // ones it hears deleted do.
-        if self.unheld(listed_at, &revisions) {
-            self.subscribers = subs::all_for(&self.store, client.store())
-                .into_iter()
-                .collect();
-        }
-        // And bots closed while it was away, or before it first watched.
+        self.unheld(listed_at, &revisions);
+        // Resolve only files known to be behind the listing. The first
+        // file read may itself be newer than the listing.
+        let behind = self.snapshot(&revisions);
         if self.closed_unheard() {
-            self.subscribers = subs::all_for(&self.store, client.store())
-                .into_iter()
-                .collect();
+            let _ = self.snapshot(&revisions);
         }
-        // A turn may already have reopened it. Resolve an unprocessed
-        // generation before seating any subscriber, not during fanout.
-        for (name, active) in &mut self.subscribers {
-            let Some(record) = self.records.get_mut(name) else {
+        for (name, id, cursor) in behind {
+            let Some(lineage) = client.store() else {
                 continue;
             };
-            if let (Some(cursor), Some(id), Some(lineage)) = (
-                record["last_close_cursor"].as_i64(),
-                record["bot_id"].as_i64(),
-                client.store(),
-            ) {
-                let owner = subs::loss::Owner::new(lineage, id);
-                if let Err(error) =
-                    subs::loss::reconcile(&client, &self.store, name, &owner, cursor).await
-                {
-                    say(json!({"event":"close_unread","bot":name,"error":error}));
-                }
-                // Even if the event was already consumed, a tool could
-                // have consumed it *after* we read the active definitions.
-                let (mut read, close) = subs::active(&self.store, name, Some(lineage));
-                if let Some((who, at)) = close
-                    && who == id
-                    && at >= cursor
-                {
-                    record["last_close_cursor"] = json!(at);
-                } else {
-                    read.retain(|s| s.outlives_close);
-                }
-                *active = read;
+            let owner = subs::loss::Owner::new(lineage, id);
+            if let Err(error) =
+                subs::loss::reconcile(&client, &self.store, &name, &owner, cursor).await
+            {
+                say(json!({"event":"close_unread","bot":name,"error":error}));
             }
+            // A tool could win after the first read. Always take its
+            // result, whether or not our own writer changed anything.
+            self.snapshot_one(&name);
         }
-        self.subscribers.retain(|_, subs| !subs.is_empty());
         self.read_at.clear();
         subs::take(&mut self.read_at, &revisions, epoch_ms());
         subs::took(&self.store, &self.read_at);
@@ -1385,23 +1358,7 @@ impl Service {
             .filter_map(subs::Sub::ends_at)
             .min();
         for bot in &bots {
-            let name = bot["name"].as_str().unwrap_or_default();
-            let fresh = self
-                .lookouts
-                .get(name)
-                .is_none_or(|l| replaced(&l.record, bot));
-            self.seat(bot);
-            // The held file is checkpointed, not committed together
-            // with submit. Do not infer a remaining limit for a follow
-            // that could have an uncheckpointed charge after a crash.
-            if fresh && let Some(l) = self.lookouts.get_mut(name) {
-                l.uncertain = l
-                    .subs
-                    .iter()
-                    .filter(|s| s.runs.is_some())
-                    .map(subs::Sub::counter)
-                    .collect();
-            }
+            self.setup_seat(bot);
         }
         // What the checkpoint held for a subscriber not listed now is no
         // one's: a bot seated later starts afresh.
@@ -2271,6 +2228,75 @@ impl Service {
             &json!({"at_ms": epoch_ms(), "lead": subscriber, "ended": sub.name, "why": why,
             "removed": removed.as_ref().is_ok_and(|r| *r), "error": removed.err()}),
         );
+    }
+
+    /// An active snapshot and its own close generation, taken from
+    /// the same atomic file read. Identities and generations never mix.
+    fn snapshot(&mut self, files: &subs::Revisions) -> Vec<(String, i64, i64)> {
+        self.subscribers.clear();
+        files
+            .keys()
+            .filter_map(|name| {
+                let (id, cursor) = self.snapshot_one(name)?;
+                Some((name.clone(), id, cursor))
+            })
+            .collect()
+    }
+
+    fn snapshot_one(&mut self, name: &str) -> Option<(i64, i64)> {
+        let (_, mut read, close) = self.files.one(&self.store, name);
+        let mut behind = None;
+        if let Some((id, cursor)) = close {
+            self.crossed(name, id, cursor);
+        }
+        if !read.is_empty()
+            && let Some(record) = self.records.get(name)
+            && let (Some(id), Some(cursor)) = (
+                record["bot_id"].as_i64(),
+                record["last_close_cursor"].as_i64(),
+            )
+            && close != Some((id, cursor))
+        {
+            read.retain(|s| s.outlives_close);
+            behind = Some((id, cursor));
+        }
+        if read.is_empty() {
+            self.subscribers.remove(name);
+        } else {
+            self.subscribers.insert(name.to_owned(), read);
+        }
+        behind
+    }
+
+    fn setup_seat(&mut self, bot: &Value) {
+        let name = bot["name"].as_str().unwrap_or_default();
+        if !self.subscribers.contains_key(name) {
+            return;
+        }
+        let latest = self
+            .records
+            .get(name)
+            .filter(|r| {
+                r["bot_id"] == bot["bot_id"] && r["last_close_cursor"] != bot["last_close_cursor"]
+            })
+            .cloned();
+        let bot = latest.as_ref().unwrap_or(bot);
+        let fresh = self
+            .lookouts
+            .get(name)
+            .is_none_or(|l| replaced(&l.record, bot));
+        self.seat(bot);
+        // The held file is checkpointed, not committed together
+        // with submit. Do not infer a remaining limit for a follow
+        // that could have an uncheckpointed charge after a crash.
+        if fresh && let Some(l) = self.lookouts.get_mut(name) {
+            l.uncertain = l
+                .subs
+                .iter()
+                .filter(|s| s.runs.is_some())
+                .map(subs::Sub::counter)
+                .collect();
+        }
     }
 
     /// Subscribers no bot now listed holds, as after deletes the lookout
@@ -8349,6 +8375,43 @@ mod tests {
         lookout.dirty = false;
         lookout.rehear();
         assert!(lookout.dirty && lookout.heard.is_empty());
+    }
+
+    #[test]
+    fn a_first_close_between_listing_and_seating_fences_the_old_held_file() {
+        let dir = std::env::temp_dir().join(format!("sonny-first-close-{}", std::process::id()));
+        let store = dir.join("store");
+        let name = "calc.lead";
+        let mut chat = hears("chat");
+        chat.owner = Some(7);
+        let listed = json!({"name":name,"bot_id":7});
+        let mut service = service(store.clone(), std::slice::from_ref(&listed));
+        let mut before = seated();
+        before.lead_id = Some(7);
+        before.subs = vec![chat.clone()];
+        before.restore(held_file(&store, name));
+        before.heard_from(&slack("before", false));
+        before.flush();
+        held::written();
+        let held: Value =
+            serde_json::from_str(&std::fs::read_to_string(held_file(&store, name)).unwrap())
+                .unwrap();
+        assert_eq!(held["events"].as_array().unwrap().len(), 1);
+        let event = json!({"event":"closed","bot":name,"cursor":83,
+            "data":{"bot_id":7,"closed_ms":110,"previous_close_cursor":null}});
+        let owner = subs::loss::Owner::new("first", 7);
+        let close = subs::loss::Close::of(&event, name, &owner, 83).unwrap();
+        subs::loss::advance(&store, name, &owner, close, None).unwrap();
+        subs::ensure(&store, name, chat).unwrap();
+        // A tool won after the listing, before the initial files.
+        service.files.1 = Some("first".into());
+        assert!(service.snapshot(&subs::revisions(&store)).is_empty());
+        service.setup_seat(&listed);
+        let seated = &service.lookouts[name];
+        assert_eq!(seated.record["last_close_cursor"], 83);
+        assert!(seated.heard.is_empty());
+        assert_eq!(seated.subs[0].name, "chat");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
