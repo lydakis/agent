@@ -4944,7 +4944,7 @@ impl Database {
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
         conn.execute_batch(&format!(
-            "PRAGMA query_only=ON; PRAGMA cache_size=-4096; PRAGMA synchronous=FULL;
+            "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;
             PRAGMA journal_size_limit={WAL_KEPT};"
         ))?;
@@ -5150,7 +5150,7 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             PRAGMA fullfsync=OFF; PRAGMA checkpoint_fullfsync=ON;
-            PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;",
+            PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;",
         )?;
         conn.execute_batch(&format!("PRAGMA journal_size_limit={WAL_KEPT};"))?;
         // An older store is copied and the copy checked before migrating,

@@ -164,14 +164,14 @@ pub fn default_readers() -> usize {
 /// readers are gone soon after it, long enough that a steady trickle of
 /// overlapping reads keeps its readers.
 const READER_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
-/// SQLite page cache for every open reader together, in KiB, with a
-/// per-reader floor (`READER_CACHE_MIN_KIB`) so wide multi-core pools do not
-/// starve each reader below a single B-tree traversal's working set. Each
-/// takes an equal share above the floor: an idle reader takes its new share
-/// as soon as a reader opens or closes, a busy one when its read ends, since
-/// only the reader's own thread may touch its connection.
-const READER_CACHE_KIB: usize = 4096;
-const READER_CACHE_MIN_KIB: usize = 1024;
+/// SQLite page cache for every open reader together, in KiB: what one
+/// reader had alone. Each takes an equal share, so a wide pool holds no
+/// more than a narrow one: an idle reader takes its new share as soon as a
+/// reader opens or closes, a busy one when its read ends, since only the
+/// reader's own thread may touch its connection. A write clears a WAL
+/// reader's cache anyway, so under load each reader's share outlives little
+/// more than one read.
+const READER_CACHE_KIB: usize = 2048;
 
 /// The reader connections, on threads of their own: the first opens with
 /// the store and stays; another opens when a read is queued with no reader
@@ -269,7 +269,7 @@ impl Pool {
                     state.free += 1;
                 }
                 loop {
-                    let kib = (READER_CACHE_KIB / state.open.max(1)).max(READER_CACHE_MIN_KIB);
+                    let kib = READER_CACHE_KIB / state.open.max(1);
                     if let Some((job, place)) = state.jobs.pop_front() {
                         drop(place);
                         state.free -= 1;
@@ -2467,11 +2467,12 @@ mod tests {
 
     #[tokio::test]
     async fn readers_open_while_reads_wait_and_close_once_idle() {
+        const READERS: usize = 8;
         let path = scratch_path("readers");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let idle = std::time::Duration::from_millis(500);
         let (store, _publications) =
-            Store::open_pooled(&path, 4, idle, Durability::Full, None, None)
+            Store::open_pooled(&path, READERS, idle, Durability::Full, None, None)
                 .await
                 .unwrap();
         let open = |store: &Store| store.stats()["readers"]["open"].as_u64().unwrap();
@@ -2487,11 +2488,11 @@ mod tests {
             }
         };
         assert_eq!(share(&store).await, -(READER_CACHE_KIB as i64));
-        // Four reads that each hold a reader until all four run at once:
-        // the pool opens a reader for each, and they split the budget.
+        // Hold eight reads until they all run at once, so a minimum cache
+        // per reader that exceeds the shared budget would show up.
         let together = |store: &Store| {
-            let gate = Arc::new(Barrier::new(4));
-            let reads: Vec<_> = (0..4)
+            let gate = Arc::new(Barrier::new(READERS));
+            let reads: Vec<_> = (0..READERS)
                 .map(|_| {
                     let (gate, store) = (gate.clone(), store.clone());
                     tokio::spawn(async move {
@@ -2516,58 +2517,17 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), together(&store))
             .await
             .expect("each waiting read gets a reader");
-        assert_eq!(open(&store), 4);
+        assert_eq!(open(&store), READERS as u64);
         let shares = tokio::time::timeout(std::time::Duration::from_secs(10), together(&store))
             .await
             .unwrap();
-        assert_eq!(shares, vec![-(READER_CACHE_KIB as i64) / 4; 4]);
+        let each = (READER_CACHE_KIB / READERS) as i64;
+        assert_eq!(shares, vec![-each; READERS]);
         // Idle past the timeout, the readers past the first close, and the
         // first takes the whole budget back.
         tokio::time::sleep(idle * 3).await;
         assert_eq!(open(&store), 1);
         assert_eq!(share(&store).await, -(READER_CACHE_KIB as i64));
-    }
-
-    #[tokio::test]
-    async fn wide_reader_pool_respects_cache_floor() {
-        let path = scratch_path("reader-cache-floor");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let idle = std::time::Duration::from_millis(500);
-        let (store, _publications) =
-            Store::open_pooled(&path, 8, idle, Durability::Full, None, None)
-                .await
-                .unwrap();
-        let together = |store: &Store| {
-            let gate = Arc::new(Barrier::new(8));
-            let reads: Vec<_> = (0..8)
-                .map(|_| {
-                    let (gate, store) = (gate.clone(), store.clone());
-                    tokio::spawn(async move {
-                        store
-                            .read("held", move |db| {
-                                gate.wait();
-                                Ok(db.pragma("cache_size"))
-                            })
-                            .await
-                            .unwrap()
-                    })
-                })
-                .collect();
-            async move {
-                let mut shares = Vec::new();
-                for read in reads {
-                    shares.push(read.await.unwrap());
-                }
-                shares
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), together(&store))
-            .await
-            .expect("all 8 readers open");
-        let shares = tokio::time::timeout(std::time::Duration::from_secs(10), together(&store))
-            .await
-            .unwrap();
-        assert_eq!(shares, vec![-(READER_CACHE_MIN_KIB as i64); 8]);
     }
 
     /// Until every open reader is back from its last read: a read is
