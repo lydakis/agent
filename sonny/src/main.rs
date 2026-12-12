@@ -3052,7 +3052,7 @@ pub(crate) async fn answer_once(
     mut submitted: Value,
 ) -> Result<Value, String> {
     let bot = submitted["bot"].as_str().unwrap_or_default().to_owned();
-    asks::relate_answer(client, &bot, ask, node, &mut submitted).await;
+    asks::relate_answer(client, &bot, ask, node, &mut submitted).await?;
     let reply = submit_once(client, ask, submitted).await;
     // Answered, it has nothing left to remind of: its deadline goes
     // now, beside the window, rather than wait in `/background` for a
@@ -23000,10 +23000,13 @@ impl App {
                         Some((**whole).clone()),
                     )
                 }
-                _ => (
-                    answer_once(&client, &ask.id, ask.node, submitted).await,
-                    None,
-                ),
+                _ => {
+                    let node = match &verdict {
+                        Some(repick::Verdict::Send(whole)) => whole.node.or(ask.node),
+                        _ => ask.node,
+                    };
+                    (answer_once(&client, &ask.id, node, submitted).await, None)
+                }
             };
             let answered = match verdict {
                 Some(repick::Verdict::Answered(answer)) => Some(answer),
@@ -34770,6 +34773,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(answer) = answer_target(asked, 1, &["c0", "c1", "c2", "c7"]) {
+                return answer;
+            }
             if asked["op"] == "submit" {
                 seen.lock()
                     .unwrap()
@@ -37371,6 +37377,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 1, &["c1"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock().unwrap().push(asked.clone());
             }
@@ -37515,7 +37524,7 @@ mod tests {
         assert_eq!(app.asks.len(), 1);
         assert!(app.asking().is_none());
         // With nothing typed, the next one asked is answered as ever.
-        app.asked("c1", Some(3), &question);
+        app.asked_at("c1", Some(3), Some(7), &question);
         assert_eq!(app.asking().unwrap().id, "ask:3/c1");
         // One asked while another is being answered takes neither its
         // focus nor what is typed for it.
@@ -37631,7 +37640,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.asked("c0", Some(1), &json!({"question": "Bump it?"}));
+        app.asked_at("c0", Some(1), Some(7), &json!({"question": "Bump it?"}));
         app.quote("Keep the old one.");
         // The row over the composer says it answers, as words would.
         assert!(app.answering_over(80).is_some());
@@ -42682,6 +42691,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 4, &["a4"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock().unwrap().push(json!(words_sent(asked)));
             }
@@ -42770,7 +42782,7 @@ mod tests {
                     "status": "withdrawn"}]}),
                 _ => json!({"messages": [{"message": 9, "turn": 9, "status": "completed"}]}),
             },
-            _ => json!({}),
+            _ => answer_target(asked, 4, &["a4"]).unwrap_or_else(|| json!({})),
         })
         .await;
         let mut app = app(client);
@@ -44754,9 +44766,11 @@ mod tests {
 
     /// A question asked in turn `turn` as call `call`, with two options.
     fn two_way(turn: i64, call: &str, question: &str) -> asks::Ask {
-        asks::call(&asks::id(turn, call), &json!({"question": question, "why": "w",
+        let mut ask = asks::call(&asks::id(turn, call), &json!({"question": question, "why": "w",
             "options": [{"label": "Yes", "explanation": "e"}, {"label": "No", "explanation": "e"}]}))
-        .unwrap()
+        .unwrap();
+        ask.node = Some(turn);
+        ask
     }
 
     /// A window on `bot` of `project`, following `leads`, with `/status`
@@ -46334,6 +46348,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 1, &["c1"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock()
                     .unwrap()
@@ -46565,6 +46582,61 @@ mod tests {
         json!({"question": "Ship it?", "why": "w",
             "options": [{"label": "Now", "explanation": "e"},
                         {"label": "Later", "explanation": "e"}]})
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_target_does_not_spend_its_request_id() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = daemon_answering(move |q| match q["op"].as_str() {
+            Some("history_nodes") => json!({"error":"store_busy","detail":"busy"}),
+            Some("submit") => {
+                seen.lock().unwrap().push(q.clone());
+                json!({"message": 9, "status": "queued"})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.width = 80;
+        app.asked("c1", Some(4), &ship_it());
+        app.input.set("Wait until Friday.");
+        app.submit().await;
+        app.beside_done().await;
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(app.input.trim(), "Wait until Friday.");
+        assert!(app.notice.as_deref().unwrap().contains("answer not sent"));
+        assert!(app.asking().is_none(), "draft answers no other card");
+        let ask = &app.asks[0];
+        let submitted = json!({"bot":app.bot,"prompt":asks::answer(ask,"Now")});
+        answer_once(&app.client, &ask.id, Some(16), submitted)
+            .await
+            .unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["request_id"], asks::request_id(&ask.id, 0));
+        assert_eq!(
+            sent[0]["relates_to"]["target"],
+            json!({"node":16,"call_id":"c1"})
+        );
+    }
+
+    /// A live question has no node on its card. Its call in the
+    /// daemon's history is the target of the answer.
+    fn answer_target(asked: &Value, turn: i64, calls: &[&str]) -> Option<Value> {
+        let history: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| {
+                (
+                    i as i64 + 1,
+                    turn,
+                    json!({"type":"function_call","name":"ask","call_id":call,
+                "arguments":ship_it().to_string()}),
+                )
+            })
+            .collect();
+        history_read(&history, asked)
     }
 
     /// Words for a card answered already come back as the person's own:
@@ -49310,7 +49382,10 @@ mod tests {
     /// returns there too.
     #[tokio::test]
     async fn alt_n_in_the_window_of_the_one_agent_that_needs_you_lands_on_its_card() {
-        let client = daemon_answering(|_| json!({"message": 2, "turn": 2})).await;
+        let client = daemon_answering(|q| {
+            answer_target(q, 1, &["c1"]).unwrap_or_else(|| json!({"message": 2, "turn": 2}))
+        })
+        .await;
         let (mut app, mut terminal, _tell) = asked_and_went_on(client, &["Ship it?"], 40).await;
         assert_eq!(drawn_at(&terminal, "? Ship it?"), None);
         app.key(alt_n()).await;
@@ -53912,7 +53987,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
-            node: None,
+            node: Some(7),
         }];
         let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
