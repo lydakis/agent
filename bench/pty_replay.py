@@ -102,12 +102,32 @@ def stop(fleet):
     fleet.control.close()
 
 
+class PrivateFleet(Fleet):
+    def serve(self):
+        # Before the first process, including seed creation. Historical
+        # Sonny finds systemctl by absolute path, then checks the runtime
+        # directory for a user manager. Never let it default to /run/user.
+        if sys.platform != 'linux' or self.url != f'http://127.0.0.1:{self.server.server_port}/v1':
+            raise ValueError('requires the Linux loopback fixture')
+        runtime, tools = self.work / 'runtime', self.work / 'tools'
+        if not runtime.exists():
+            runtime.mkdir(mode=0o700)
+            tools.mkdir(mode=0o700)
+            for program in ('sh', 'bash', 'git', 'env', 'echo', 'ps'):
+                (tools / program).symlink_to('/usr/bin/' + program)
+            with (self.home / '.agent/config.toml').open('a') as settings:
+                settings.write('auto_update = false\n')
+        self.env = dict(HOME=str(self.home), PATH=str(tools), XDG_RUNTIME_DIR=str(runtime),
+                        TERM='xterm-256color', LANG='en_US.UTF-8', GIT_CONFIG_NOSYSTEM='1')
+        super().serve()
+
+
 @contextmanager
 def isolated(root, agent, seeds, name):
     # Seeds embed this exact absolute path. Recreate it inside one private
     # temporary directory. No glob, process-name matching or shared seed.
     work = root / 'run'
-    fleet = Fleet(agent, 50, seeds, work)
+    fleet = PrivateFleet(agent, 50, seeds, work)
     try:
         yield fleet
     finally:

@@ -1,10 +1,37 @@
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from bench.pty_frames import BEGIN, END, Updates, Frame, measure
-from bench.pty_replay import destination, entering, expected, project, summary, witness
+from bench.pty_replay import PrivateFleet, destination, entering, expected, project, summary, witness
+from bench.ui_loads import Fleet
 
 
 class ReplayTests(unittest.TestCase):
+    @patch('bench.pty_replay.sys.platform', 'linux')
+    @patch.object(Fleet, 'serve')
+    def test_service_manager_and_real_providers_are_unavailable_before_launch(self, serve):
+        with tempfile.TemporaryDirectory() as temp:
+            fleet = PrivateFleet.__new__(PrivateFleet)
+            fleet.work = Path(temp)
+            fleet.home = fleet.work / 'home'
+            (fleet.home / '.agent').mkdir(parents=True)
+            fleet.server = SimpleNamespace(server_port=1234)
+            fleet.url = 'https://provider.invalid'
+            with self.assertRaises(ValueError):
+                fleet.serve()
+            serve.assert_not_called()
+            fleet.url = 'http://127.0.0.1:1234/v1'
+            fleet.serve()
+            fleet.serve()
+            self.assertEqual(serve.call_count, 2)
+            self.assertEqual(Path(fleet.env['XDG_RUNTIME_DIR']), fleet.work / 'runtime')
+            self.assertEqual(list((fleet.work / 'runtime').iterdir()), [])
+            self.assertFalse((Path(fleet.env['PATH']) / 'systemctl').exists())
+            self.assertEqual((fleet.home / '.agent/config.toml').read_text(), 'auto_update = false\n')
+
     def test_only_complete_synchronized_updates_count(self):
         frames = Updates()
         self.assertEqual(list(frames.push(b'other' + BEGIN[:4], 1)), [])

@@ -16,7 +16,6 @@ jobs:
     timeout-minutes: 70
     env:
       HARNESS_COMMIT: ${{ github.event.pull_request.head.sha }}
-      CARGO_TARGET_DIR: ${{ github.workspace }}/.local/pty-target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,14 +42,17 @@ jobs:
           ref: 6850d93b7d9ae683e580341fec982329fc46da55
           path: .local/fixed
           persist-credentials: false
-      - name: Build matched daemon and Sonny pairs
+      - name: Build matched daemon and Sonny pairs in independent targets
         run: |
           for arm in good bad fixed; do
             bin="$RUNNER_TEMP/bins/$arm"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$arm"
             mkdir -p "$bin"
             (
               cd ".local/$arm"
               git rev-parse HEAD | tee "$bin/sha"
+              rustc --version --verbose
+              sha256sum Cargo.lock
               cargo build --locked --release --bin agent
               cargo build --locked --release -p sonny --bin sonny
               cp "$CARGO_TARGET_DIR/release/"{agent,sonny} "$bin/"
