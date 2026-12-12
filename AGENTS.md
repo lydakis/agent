@@ -25,14 +25,19 @@ and continuation features from this project.
 
 ## No compatibility branches
 
-This is an experiment with no users. Optimize for the current design,
-correctness, and performance; earlier Agent revisions impose no requirements.
+Optimize for the current design, correctness, and performance, not compatibility
+with earlier Agent revisions. Releases must install and upgrade cleanly.
 
 - Breaking protocols, CLI defaults, or configuration formats between revisions
   is acceptable. Do not report those breaks as review findings.
 - The runtime has one behavior. Do not add or retain legacy modes, fallback
   branches, or shims that keep earlier Agent behavior alive alongside the
   current one. Delete them when found.
+- An upgrade may interrupt a turn or cause it to fail if the next turn works
+  automatically or the agent can use durable state to reconcile what happened
+  and safely unblock itself. If the outcome is unknown, don’t risk duplicating
+  a side effect. Never strand an agent or leave the person to repair the
+  upgrade. Test recovery, not uninterrupted execution.
 - A one-way store migration is not a compatibility branch: it converts old data
   once at open and the rest of the code knows only the current format. Keep
   migrations small and tested; reject what cannot be converted clearly rather
