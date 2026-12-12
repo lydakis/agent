@@ -11,8 +11,7 @@ with daemon RSS, threads, and open files sampled from outside:
    the anchor is released and the parked turns drain through the bound;
 4. restart: submit a bounded wave held open by the synthetic provider, kill
    the daemon, confirm its exit, and time recovery on the same store: until
-   it is ready, and until every turn the kill cut off has settled (continued
-   to its end, or ended at once by a daemon that does not continue them).
+   it is ready, and until every turn the kill cut off has completed.
 
 Synthetic by default (no spend). With --model PROVIDER/MODEL it runs phase 2
 against a real provider with the key from the environment; the shell-tool
@@ -28,27 +27,28 @@ import queue
 import signal
 import sys
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
 
-from .runtime_client import Client, number
+from .events import percentiles
+from .runtime_client import Client
 from .synthetic_model import start
-from .targets import file_hash
+from .targets import clean_env, file_hash
 
 LIVE_PROMPT = 'Run wc -l notes.txt with the shell tool and report just the number.'
 ENDPOINTS = {'openai': ('responses', 'https://api.openai.com/v1', 'OPENAI_API_KEY'),
              'anthropic': ('anthropic', 'https://api.anthropic.com/v1', 'ANTHROPIC_API_KEY')}
 
 
-def percentile(values, p):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, int(len(ordered) * p) - 1))] if ordered else None
-
-
 class Screen:
     def __init__(self, binary, out, bots, max_active, model, parked, delay_ms, restart=True):
+        if max_active < 0 or delay_ms < 0 or parked < 0:
+            raise ValueError('--max-active, --delay-ms and --parked must be nonnegative')
+        if not model and parked >= bots:
+            raise ValueError('--parked must be below --bots')
         if not model and parked > 0 and max_active == 1:
             raise ValueError('parking requires --max-active of at least 2 (or 0 for unbounded)')
         self.binary, self.out, self.bots, self.max_active, self.parked = binary, out, bots, max_active, parked
@@ -58,7 +58,7 @@ class Screen:
         self.workspace.mkdir(parents=True)
         (self.workspace / 'notes.txt').write_text('alpha\nbeta\ngamma\n')
         self.model = model
-        self.env = os.environ.copy()
+        self.env = os.environ.copy() if model else clean_env()
         if model:
             provider, name = model.split('/', 1)
             self.family, self.url, key_env = ENDPOINTS[provider]
@@ -67,6 +67,8 @@ class Screen:
                 raise SystemExit(f'{key_env} is not set')
             self.key_env, self.server = key_env, None
         else:
+            if 'AGENT_HEAP_PROFILE' in os.environ:
+                self.env['AGENT_HEAP_PROFILE'] = os.environ['AGENT_HEAP_PROFILE']
             self.server, self.url = start()
             self.provider, self.family, self.name, self.key_env = 'openai', 'responses', 'synthetic-model', None
         self.client = None
@@ -125,7 +127,8 @@ class Screen:
 
     def run_all(self, label, prompt):
         """Submit every bot once, retrying refusals as turns finish."""
-        pending = list(range(self.bots))
+        pending = deque(range(self.bots))
+        peak = 0
         in_flight, done, completed, refused, latency, samples = {}, 0, 0, {}, [], []
         started = time.monotonic()
         next_sample = started
@@ -135,20 +138,24 @@ class Screen:
             submitted_at = time.monotonic()
             response = self.client.request('submit', bot=f'b{index}', request_id=f'{label}', prompt=prompt)
             if 'error' in response:
+                if response['error'] != 'active_agent_limit':
+                    raise RuntimeError(f"submission failed: {response['error']}")
                 refused[response['error']] = refused.get(response['error'], 0) + 1
                 pending.append(index)
                 return False
-            in_flight[number(response['result'])] = submitted_at
+            in_flight[response['result']['message']] = submitted_at
             return True
 
         # Fill to the bound, then keep it full as turns finish. A refusal
         # just means the bound is full; the bot goes back to the end of the line.
         while pending or in_flight:
             while pending and len(in_flight) < submission_limit:
-                if not submit(pending.pop(0)):
+                if not submit(pending.popleft()):
                     break  # the bound is full; wait for a finish before trying again
+            # Count accepted submissions before draining even a fast batch.
+            peak = max(peak, len(in_flight))
             self.pump()
-            for turn in [t for t in in_flight if t in self.finished]:
+            for turn in self.finished.keys() & in_flight.keys():
                 event = self.finished.pop(turn)
                 latency.append((event['_received_at'] - in_flight.pop(turn)) * 1000)
                 done += 1
@@ -164,28 +171,37 @@ class Screen:
                                     **self.sample('run')))
                 next_sample = now + 2
         seconds = time.monotonic() - started
+        times = percentiles(latency)
         return dict(seconds=round(seconds, 2), finished=done, completed=completed, failed=done - completed,
                     turns_per_second=round(completed / seconds, 1) if seconds else None,
                     finished_per_second=round(done / seconds, 1) if seconds else None,
-                    refusals=refused, p50_ms=round(percentile(latency, .5) or 0), p95_ms=round(percentile(latency, .95) or 0),
-                    max_ms=round(max(latency) if latency else 0), peak_in_flight=max((s['in_flight'] for s in samples), default=0),
+                    refusals=refused, p50_ms=round(times['p50'] or 0), p95_ms=round(times['p95'] or 0),
+                    max_ms=round(max(latency) if latency else 0), peak_in_flight=peak,
                     samples=samples)
 
     def park(self):
-        anchor = number(self.client.request('submit', bot='b0', request_id='anchor', prompt='hold:')['result'])
+        response = self.client.request('submit', bot='b0', request_id='anchor', prompt='hold:')
+        if 'error' in response:
+            raise RuntimeError(f"anchor submission failed: {response['error']}")
+        anchor = response['result']['message']
         started = time.monotonic()
         turns, refused = set(), {}
-        pending = list(range(1, self.parked + 1))
+        pending = deque(range(1, self.parked + 1))
         # A parked turn needs an active slot for the model call that parks
         # it, so refusals at the bound are retried as earlier ones park.
+        deadline = started + 300
         while pending:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'{len(pending)} parking submissions still waiting for capacity')
             response = self.client.request('submit', bot=f'b{pending[0]}', request_id='park', prompt=f'wait:b0/{anchor}')
             if 'error' in response:
+                if response['error'] != 'active_agent_limit':
+                    raise RuntimeError(f"submission failed: {response['error']}")
                 refused[response['error']] = refused.get(response['error'], 0) + 1
                 self.pump(.02)
                 continue
-            pending.pop(0)
-            turns.add(number(response['result']))
+            pending.popleft()
+            turns.add(response['result']['message'])
         deadline = time.monotonic() + 300
         while not turns <= self.waiting and time.monotonic() < deadline:
             self.pump(.1)
@@ -195,9 +211,9 @@ class Screen:
         self.server.release.set()
         released = time.monotonic()
         wanted = turns | {anchor}
-        while not wanted <= set(self.finished) and time.monotonic() - released < 600:
+        while not wanted <= self.finished.keys() and time.monotonic() - released < 600:
             self.pump(.1)
-        finished = len(wanted & set(self.finished))
+        finished = len(wanted & self.finished.keys())
         for turn in wanted:
             self.finished.pop(turn, None)
         drain_seconds = time.monotonic() - released
@@ -224,9 +240,7 @@ class Screen:
         client = self.daemon()
         ready_seconds = time.monotonic() - started
         after_ready = self.sample('after restart')
-        # The turns the kill cut off settle: a daemon that continues them (as
-        # Pi Durable does) asks the model again and completes them; one that
-        # ends them has them interrupted already.
+        # Every turn held open at the kill should continue to completion.
         unsettled, deadline = set(range(active)), time.monotonic() + 600
         while unsettled:
             for index in sorted(unsettled):
@@ -243,9 +257,9 @@ class Screen:
             statuses[state['status']] = statuses.get(state['status'], 0) + 1
         cut_off = {}
         for index in range(active):
-            status = client.request('turns', bot=f'b{index}')['result']['turns'][-1]['status']
+            status = client.request('turns', bot=f'b{index}', newest=True, limit=1)['result']['turns'][0]['status']
             cut_off[status] = cut_off.get(status, 0) + 1
-        if set(cut_off) - {'completed', 'interrupted'}:
+        if cut_off != {'completed': active}:
             raise RuntimeError(f'restart left the turns it cut off {cut_off}')
         self.phases['restart'] = dict(in_flight_at_kill=active,
                                       before_kill=before_kill, ready_seconds=round(ready_seconds, 3),
@@ -254,6 +268,17 @@ class Screen:
                                       settled_sample=self.sample('settled'))
 
     def run(self):
+        try:
+            return self.measure()
+        finally:
+            if self.server:
+                self.server.release.set()
+                self.server.shutdown()
+                self.server.server_close()
+            if self.client:
+                self.client.close(kill=True)
+
+    def measure(self):
         self.daemon()
         self.phases['start'] = self.sample('ready')
         self.create_all()
@@ -276,6 +301,7 @@ class Screen:
                       host=dict(system=os.uname().sysname, machine=os.uname().machine))
         self.client.request('shutdown')
         self.client.close()
+        self.client = None
         return result
 
 
@@ -294,8 +320,8 @@ def main():
     out = args.out.resolve()
     if Path.cwd() != root or not out.is_relative_to(root / '.local') or out.exists():
         parser.error('run from the repository root with a new output directory under .local')
-    if not (1 <= args.bots <= 100000) or args.parked >= args.bots:
-        parser.error('--bots must be 1 to 100000 and --parked below it')
+    if not 1 <= args.bots <= 100000:
+        parser.error('--bots must be 1 to 100000')
     try:
         screen = Screen(args.binary.resolve(), out, args.bots, args.max_active, args.model, args.parked, args.delay_ms,
                         restart=not args.no_restart)
