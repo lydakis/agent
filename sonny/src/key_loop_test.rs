@@ -1691,3 +1691,161 @@ async fn a_window_draws_its_conversation_before_what_it_reads_beside_and_an_even
     let whole = &frames.last().unwrap().2;
     assert_eq!(whole.matches("One more tally").count(), 1, "{whole}");
 }
+
+/// Key to paint in the window itself, under the event rate of a heavy box
+/// (bench/load_profile.json): the busiest sampled hour's events, at its
+/// 99th-percentile second, reach the window as its lead streams a reply,
+/// while the person types. Per key: the time to the frame that shows it,
+/// the daemon's events the window took meanwhile, and the frames and
+/// screen cells it drew meanwhile. Ignored, so `cargo test` passes it by;
+/// run it on a release build before and after a change to the key path:
+///
+///     cargo test --release -p sonny key_to_paint -- --ignored --nocapture
+///
+/// Prints `key_to_paint keys N events_per_s E`, then one line per measure
+/// with its p50, p90, p99 and worst.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn key_to_paint() {
+    let profile: Value =
+        serde_json::from_str(include_str!("../../bench/load_profile.json")).unwrap();
+    let hours = profile["writes_sample_hours"].as_object().unwrap();
+    let busiest = (hours.values())
+        .max_by_key(|hour| hour["events"].as_u64().unwrap())
+        .unwrap();
+    let per_s = &busiest["rows_per_s"];
+    let rate = busiest["events"].as_f64().unwrap() / 3600.0 * per_s["p99"].as_f64().unwrap()
+        / per_s["mean"].as_f64().unwrap();
+    let every = Duration::from_secs_f64(1.0 / rate);
+    let (client, mut events, tell, _, socket) = held_daemon_for(
+        Duration::ZERO,
+        kept("The earlier reply"),
+        json!([{"node": 0, "turn": 0}]),
+        |_| false,
+    )
+    .await;
+    let mut app = window(client, socket);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        screen: ratatui::backend::TestBackend::new(150, 40),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let told = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The lead's turns: each starts, streams its reply a piece at a time,
+    // runs a tool and ends, one event every `every`; the rest of the box's
+    // events reach the window as other bots'.
+    let stream = {
+        let (told, stop) = (told.clone(), stop.clone());
+        async move {
+            let mut turn = 1;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let lead = [
+                    json!({"event": "accepted", "bot": "b", "turn": turn, "data": {"node": turn * 10}}),
+                    json!({"event": "tool_started", "bot": "b", "turn": turn,
+                        "data": {"call_id": "c", "name": "shell", "arguments": "{}"}}),
+                    json!({"event": "tool_completed", "bot": "b", "turn": turn,
+                        "data": {"call_id": "c", "failed": false}}),
+                ];
+                for k in 0..40 {
+                    let event = match k {
+                        _ if let Some(event) = lead.get(k) => event.clone(),
+                        39 => json!({"event": "turn_finished", "bot": "b", "turn": turn,
+                            "data": {"status": "completed"}}),
+                        k if k % 2 == 0 => json!({"event": "text_delta", "bot": "b", "turn": turn,
+                            "item": 0, "text": format!("Line {k} of turn {turn} goes on a while.\n")}),
+                        k => json!({"event": "usage", "bot": format!("other{k}"), "turn": turn,
+                            "data": {"input_tokens": 1, "output_tokens": 1}}),
+                    };
+                    let _ = tell.send(event);
+                    told.lock().unwrap().push(Instant::now());
+                    tokio::time::sleep(every).await;
+                }
+                turn += 1;
+            }
+        }
+    };
+    let drive = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut sent: Vec<(Instant, String)> = Vec::new();
+        for round in 0..10 {
+            let mut typed = String::new();
+            for c in "the tallies look right".chars() {
+                typed.push(c);
+                sent.push((press(&keys, key(KeyCode::Char(c))), typed.clone()));
+                tokio::time::sleep(Duration::from_millis(30 + round)).await;
+            }
+            for _ in 0..typed.len() {
+                keys.send(key(KeyCode::Backspace)).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+        sent
+    };
+    let (ran, sent, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(app.run(&mut terminal, &mut events, taken), drive, stream)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let frames = frames.lock().unwrap().clone();
+    let told = told.lock().unwrap().clone();
+    let waited = latencies(&sent, &frames);
+    // What the window did between each key and its paint.
+    let between = |at: Instant, took: Duration| {
+        let until = at + took;
+        let drawn: Vec<&(Instant, String, String)> = (frames.iter())
+            .filter(|(drawn, ..)| *drawn >= at && *drawn <= until)
+            .collect();
+        // Cells each frame changed, from the one on screen at the key.
+        let before = frames.iter().rfind(|(drawn, ..)| *drawn < at);
+        let shown: Vec<_> = before.into_iter().chain(drawn.iter().copied()).collect();
+        let cells: usize = (shown.windows(2))
+            .map(|pair| {
+                (pair[0].2.chars().zip(pair[1].2.chars()))
+                    .filter(|(a, b)| a != b)
+                    .count()
+            })
+            .sum();
+        let events = told.iter().filter(|t| **t >= at && **t <= until).count();
+        (events, drawn.len(), cells)
+    };
+    let per_key: Vec<(Duration, usize, usize, usize)> = (sent.iter().zip(&waited))
+        .filter(|(_, took)| **took != Duration::MAX)
+        .map(|((at, _), took)| {
+            let (events, drawn, cells) = between(*at, *took);
+            (*took, events, drawn, cells)
+        })
+        .collect();
+    eprintln!(
+        "key_to_paint keys {} shown {} events_per_s {rate:.0}",
+        sent.len(),
+        per_key.len()
+    );
+    let line = |name: &str, mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        let at = |p: f64| values[((values.len() - 1) as f64 * p).round() as usize];
+        eprintln!(
+            "key_to_paint {name} p50 {:.2} p90 {:.2} p99 {:.2} worst {:.2}",
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            values[values.len() - 1]
+        );
+    };
+    line(
+        "ms",
+        per_key.iter().map(|k| k.0.as_secs_f64() * 1000.0).collect(),
+    );
+    line("events", per_key.iter().map(|k| k.1 as f64).collect());
+    line("frames", per_key.iter().map(|k| k.2 as f64).collect());
+    line("cells", per_key.iter().map(|k| k.3 as f64).collect());
+    assert_eq!(per_key.len(), sent.len(), "every key showed");
+}
