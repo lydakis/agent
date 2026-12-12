@@ -417,6 +417,62 @@ class DaemonStepTests(ModelFixture):
         # Nothing was recorded for a step refused at once.
         self.assertEqual([d['call_id'] for d in self.events(client, turn, 'step_decided')], ['script-0/1'])
 
+    def test_outstanding_foreground_steps_overlap_and_a_writer_cannot_be_bypassed(self):
+        # Neither shell can succeed unless the other handler has entered.
+        # The wire has no flag and the host need not be Sonny.
+        client = self.client('echo,shell,write,read', extra=('--max-processes', '4'))
+        client, turn = self.script(client=client, tool=EXEC | {'answered_by': 'independent'})
+        def barrier(me, other):
+            command = (f'touch {me}; i=0; while [ ! -f {other} ]; do '
+                       'i=$((i+1)); [ "$i" -lt 150 ] || exit 42; sleep .02; done; '
+                       f'echo {me}')
+            return self.ask(client, turn, step=me, arguments={'command': command})
+        a, b = barrier('a', 'b'), barrier('b', 'a')
+        write = self.ask(client, turn, step='writer', name='write', arguments={'path': 'value', 'content': 'now'})
+        readers = [self.ask(client, turn, step=f'r{i}', name='read', arguments={'path': 'value'})
+                   for i in range(20)]
+        for who, request in [('a', a), ('b', b)]:
+            ran = self.reply(client, request, timeout=8)['result']
+            self.assertFalse(ran['failed'], ran)
+            self.assertEqual(json.loads(ran['output'])['stdout'].strip(), who)
+        self.assertFalse(self.reply(client, write)['result']['failed'])
+        for request in readers:
+            self.assertIn('now', self.reply(client, request)['result']['output'])
+        completed = [e['call_id'] for e in self.events(client, turn, 'step_completed')]
+        self.assertCountEqual(completed[:2], ['script-0/a', 'script-0/b'])
+        self.assertEqual(completed[2], 'script-0/writer')
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+
+    def test_rejoin_takes_only_the_requested_running_child(self):
+        daemon, turn = self.script_for_others('echo,shell')
+        asker = Connection(daemon.socket_path)
+        self.addCleanup(asker.close)
+        for n in (1, 2):
+            command = (f'echo {n} >> once; i=0; while [ ! -f release ]; do '
+                       'i=$((i+1)); [ "$i" -lt 300 ] || exit 42; sleep .02; done; '
+                       f'echo {n}')
+            asker.socket.sendall((json.dumps(dict(op='run_step', id=n, bot='Lead', turn=turn,
+                                                  call_id='script-0', step=str(n), name='shell',
+                                                  arguments={'command': command})) + '\n').encode())
+        deadline = time.monotonic() + 4
+        while daemon.request('stats')['result']['steps']['commands'] != 2:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        taker = Connection(daemon.socket_path)
+        self.addCleanup(taker.close)
+        rejoin = dict(op='rejoin_step', bot='Lead', turn=turn, call_id='script-0', step='2')
+        taker.socket.sendall((json.dumps(dict(id=3, **rejoin)) + '\n').encode())
+        self.assertEqual(asker.receive(lambda m: m.get('id') == 2)['error'], 'step_rejoined')
+        (self.path / 'release').touch()
+        for socket, request, expected in [(asker, 1, '1'), (taker, 3, '2')]:
+            result = socket.receive(lambda m: m.get('id') == request)['result']
+            self.assertEqual(json.loads(result['output'])['stdout'].strip(), expected)
+        self.assertCountEqual((self.path / 'once').read_text().splitlines(), ['1', '2'])
+        self.assertEqual(daemon.request('stats')['result']['steps']['in_flight'], 0)
+        self.answer(daemon, turn)
+        self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
+
     def test_a_pending_write_fences_file_reads_but_not_history(self):
         # A third-party answerer using only the daemon's steps protocol.
         client, turn = self.script(tools='echo,write,read,history', approve=['write'], approver='manual')
