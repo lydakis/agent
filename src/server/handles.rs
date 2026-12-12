@@ -186,6 +186,7 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct Handles {
+    pub(super) admission: super::schedule::Admission,
     inner: Arc<Mutex<Inner>>,
     resume: mpsc::UnboundedSender<(String, i64, WakeFor)>,
     /// Told when the schedule's first entry comes sooner, or a step is
@@ -204,6 +205,7 @@ impl Handles {
             ..Inner::default()
         };
         Self {
+            admission: Default::default(),
             inner: Arc::new(Mutex::new(inner)),
             resume,
             sooner,

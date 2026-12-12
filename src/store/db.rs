@@ -3684,7 +3684,8 @@ impl HeldSteps {
         else {
             return;
         };
-        // Most often the newest: a call runs one daemon step at a time.
+        // Overlapping siblings can finish out of order. Match by full
+        // child ID, starting from the recent wave, never by position.
         let Some(step) = steps.iter_mut().rev().find(|step| step.id() == id) else {
             return;
         };

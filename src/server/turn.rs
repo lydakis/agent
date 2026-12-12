@@ -6350,6 +6350,12 @@ impl Turn {
         environment: &[(String, String)],
         sandbox: Result<Option<Arc<Policy>>>,
     ) -> (String, Result<Outcome>) {
+        let class = Class::of(&prepared);
+        let _credit = self
+            .handles
+            .admission
+            .request(class, &self.bot, class.width(&self.store, &self.registry))
+            .await;
         // A batch wider than its width starts its later calls as earlier
         // ones finish; once the daemon is stopping, those do not run.
         if self.stopping.load(Relaxed) {
@@ -6969,6 +6975,11 @@ impl Turn {
             else {
                 unreachable!()
             };
+            let _credit = self
+                .handles
+                .admission
+                .request(Class::History, &self.bot, width)
+                .await;
             let read = if self.stopping.load(Relaxed) {
                 Err(Error::with(
                     SHUTDOWN,

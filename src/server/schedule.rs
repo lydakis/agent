@@ -67,6 +67,176 @@ impl Class {
     }
 }
 
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+use tokio::sync::oneshot;
+
+/// One scheduler per daemon. Every direct group and every submitting
+/// client draws from the same three lines. No index for an idle bot.
+#[derive(Clone, Default)]
+pub(super) struct Admission(Arc<Mutex<[Line; 3]>>);
+
+#[derive(Default)]
+struct Line {
+    owners: HashMap<Arc<str>, Owner>,
+    /// One entry per ready owner, whatever its fan-out.
+    ready: VecDeque<Arc<str>>,
+    busy: usize,
+    waiting: usize,
+    serial: u64,
+}
+
+#[derive(Default)]
+struct Owner {
+    busy: usize,
+    waiting: BTreeMap<u64, oneshot::Sender<()>>,
+}
+
+/// A reservation of admission headroom only. The registry owns process
+/// slots, the store owns actual readers. On cancellation the same guard
+/// removes a queued ticket or returns an already handed-off credit.
+pub(super) struct Credit {
+    admission: Admission,
+    resource: usize,
+    owner: Arc<str>,
+    ticket: u64,
+}
+
+pub(super) struct Request {
+    credit: Option<Credit>,
+    waiting: Option<oneshot::Receiver<()>>,
+}
+
+impl Future for Request {
+    type Output = Credit;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Credit> {
+        if let Some(waiting) = &mut self.waiting {
+            std::task::ready!(Pin::new(waiting).poll(cx)).expect("queued request");
+        }
+        Poll::Ready(self.credit.take().expect("unclaimed credit"))
+    }
+}
+
+impl Request {
+    pub(super) fn immediate(&mut self) -> Option<Credit> {
+        if self.waiting.is_some() {
+            None
+        } else {
+            self.credit.take()
+        }
+    }
+}
+
+impl Admission {
+    /// Reading has a real shared ceiling. For commands only bound a
+    /// single bot's share across its parents: actual admission remains
+    /// with the registry, shared with background work and load holds.
+    pub(super) fn request(&self, class: Class, bot: &str, width: usize) -> Request {
+        debug_assert_ne!(width, 0);
+        let resource = match class {
+            Class::Read => 0,
+            Class::History => 1,
+            Class::Command => 2,
+            _ => unreachable!("exclusive tools do not join a group"),
+        };
+        let mut lines = self.0.lock().unwrap();
+        let line = &mut lines[resource];
+        let id = line
+            .owners
+            .get_key_value(bot)
+            .map_or_else(|| Arc::from(bot), |(name, _)| name.clone());
+        let owner = line.owners.entry(id.clone()).or_default();
+        let available = if class == Class::Command {
+            owner.busy < width
+        } else {
+            line.busy < width
+        };
+        line.serial += 1;
+        let ticket = line.serial;
+        let waiting = if available {
+            owner.busy += 1;
+            line.busy += 1;
+            None
+        } else {
+            let (tx, rx) = oneshot::channel();
+            if owner.waiting.is_empty() && class != Class::Command {
+                line.ready.push_back(id.clone());
+            }
+            owner.waiting.insert(ticket, tx);
+            line.waiting += 1;
+            Some(rx)
+        };
+        Request {
+            credit: Some(Credit {
+                admission: self.clone(),
+                resource,
+                owner: id,
+                ticket,
+            }),
+            waiting,
+        }
+    }
+
+    /// Busy and eligible-but-waiting per resource. No history walk.
+    pub(super) fn counts(&self) -> [[usize; 2]; 3] {
+        self.0
+            .lock()
+            .unwrap()
+            .each_ref()
+            .map(|line| [line.busy, line.waiting])
+    }
+}
+
+impl Drop for Credit {
+    fn drop(&mut self) {
+        let mut lines = self.admission.0.lock().unwrap();
+        let line = &mut lines[self.resource];
+        let owner = line.owners.get_mut(&self.owner).expect("active owner");
+        let cancelled = owner.waiting.remove(&self.ticket).is_some();
+        if cancelled {
+            line.waiting -= 1;
+            if owner.waiting.is_empty() && self.resource != 2 {
+                line.ready.retain(|name| name != &self.owner);
+            }
+        } else {
+            line.busy -= 1;
+            owner.busy -= 1;
+        }
+        let more = !owner.waiting.is_empty();
+        if owner.busy == 0 && !more {
+            line.owners.remove(&self.owner);
+        }
+        if cancelled {
+            return;
+        }
+        let next = if self.resource == 2 {
+            more.then(|| self.owner.clone())
+        } else {
+            line.ready.pop_front()
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let owner = line.owners.get_mut(&next).expect("ready owner");
+        let (_, grant) = owner.waiting.pop_first().expect("queued ticket");
+        if !owner.waiting.is_empty() && self.resource != 2 {
+            line.ready.push_back(next);
+        }
+        owner.busy += 1;
+        line.busy += 1;
+        line.waiting -= 1;
+        drop(lines);
+        // A cancelled request drops its credit, even if this races it.
+        let _ = grant.send(());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,16 +263,21 @@ mod tests {
         let read = |owner: &str| admission.request(Class::History, owner, 2);
         let a = read("a").await;
         let b = read("a").await;
-        let mut c = Box::pin(read("a"));
-        let mut d = Box::pin(read("a"));
-        let mut side = Box::pin(read("side"));
-        assert!(futures_util::poll!(&mut c).is_pending());
-        assert!(futures_util::poll!(&mut d).is_pending());
-        assert!(futures_util::poll!(&mut side).is_pending());
+        let mut c = read("a");
+        let mut d = read("a");
+        let mut side = read("side");
+        let pending = |request: &mut Request| {
+            Pin::new(request)
+                .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        };
+        assert!(pending(&mut c));
+        assert!(pending(&mut d));
+        assert!(pending(&mut side));
         drop(a);
         let c = c.await;
         drop(b);
-        assert!(futures_util::poll!(&mut d).is_pending());
+        assert!(pending(&mut d));
         let side = side.await;
         drop(d);
         drop((side, c));
@@ -124,5 +299,4 @@ mod tests {
         drop((other, read, next));
         assert_eq!(admission.counts(), [[0, 0]; 3]);
     }
-
 }

@@ -4138,6 +4138,9 @@ pub async fn run(config: Configuration) -> Result<()> {
                     service.calls_ended();
                     service.steps_polled();
                 }
+                Some(next) = futures_util::StreamExt::next(&mut service.steps.admissions), if !service.steps.admissions.is_empty() => {
+                    service.step_admitted(next);
+                }
                 Some(done) = service.steps.jobs.join_next(), if !service.steps.jobs.is_empty() => {
                     let (key, serial, done) = done.map_err(|_| Error::new("step_task_failed"))?;
                     service.step_done(key, serial, done);
@@ -8305,6 +8308,8 @@ impl Service {
                     .await?;
                 let (waiters, retained) = self.handles.stats();
                 let mut steps = self.steps.counts();
+                let [files, history, commands] = self.handles.admission.counts();
+                steps["admission"] = json!({"files":files,"history":history,"commands":commands});
                 // Ended steps of calls still running, held till they end.
                 steps["held"] = json!({"steps": held.0, "bytes": held.1});
                 // A folder read, the process's own record, a statvfs on each

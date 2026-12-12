@@ -17,7 +17,7 @@
 use super::{
     Service, Stepping,
     handles::{Completion, Handle, Waiter},
-    schedule::{Class, STEP_BYTES as MAX_STEP_BYTES},
+    schedule::{Class, Credit, STEP_BYTES as MAX_STEP_BYTES},
     turn,
 };
 use agent_runtime::{
@@ -62,22 +62,12 @@ struct Family {
     lanes: [Wave; 3],
 }
 
-/// The bot's share across *all* its calls, including lifted ones. No
-/// capacity is charged to a gate, a parked wait or an idle parent.
-#[derive(Default)]
-struct Owner {
-    children: usize,
-    resources: [Share; 3],
-}
+/// A capacity wait is polled by the run loop, without a task or timer.
+type Waiting = futures_util::future::BoxFuture<'static, Option<(Key, u64, bool, Credit)>>;
 
-#[derive(Default)]
-struct Share {
-    busy: usize,
-    waiting: VecDeque<(Key, u64, bool)>,
-}
-
-/// One outstanding decision per lane. Once approved, a sibling can
-/// start beside it *only* if both plans agree. The queue stops exactly
+/// Commands get one outstanding decision per lane. Reads of the same
+/// class share decision commits after the first ungated verdict; every
+/// child still requires its own allowance. The queue stops exactly
 /// at a writer; a stream of later readers cannot push one back.
 #[derive(Default)]
 struct Wave {
@@ -122,8 +112,8 @@ pub(super) struct Steps {
     /// What each call captured at its first step, kept while it may ask
     /// for more: until it ends.
     captured: HashMap<Parent, Arc<Capture>>,
-    /// Each bot's steps in flight.
-    by_bot: HashMap<Box<str>, Owner>,
+    /// Untimed reservations on the same resource lines direct rounds use.
+    pub(super) admissions: futures_util::stream::FuturesUnordered<Waiting>,
     /// The live children of each call. No scan of other turns at stop.
     families: HashMap<Parent, Family>,
     waiting: usize,
@@ -170,7 +160,7 @@ struct Flight {
     width: usize,
     /// Admitted into a wave; a rejoin lookup has no effect and never is.
     admitted: bool,
-    charged: bool,
+    credit: Option<Credit>,
     session: u64,
     output: Output,
     request: Value,
@@ -208,7 +198,7 @@ impl Flight {
             class: prepared.as_ref().map_or(Class::Exclusive, Class::of),
             width: 1,
             admitted: false,
-            charged: false,
+            credit: None,
             session,
             output: output.clone(),
             request,
@@ -228,12 +218,17 @@ enum State {
     Waiting,
     /// Decided but unable to overlap the preceding wave.
     Fenced,
+    Capacity(futures_util::future::AbortHandle),
+    /// A completed rejoin lookup waits for room in the store window.
+    Lookup,
     /// Waiting for room for its decision's store job.
     Asked,
     /// Its store job decides it.
     Deciding,
     /// On a gate, to run confined when `confined` once allowed.
-    Gated { confined: bool },
+    Gated {
+        confined: bool,
+    },
     /// Allowed and waiting for a place: a command when `command`, and
     /// one that runs with a process slot when `slot`.
     Lined {
@@ -250,7 +245,10 @@ enum State {
     /// A poll of a terminal past its hold, or a wait, parked as a turn's
     /// is: no task, no timer of its own, its deadline and its handles'
     /// ends on the handles' schedule under `waiter`.
-    Parked { waiter: Waiter, parks: Parks },
+    Parked {
+        waiter: Waiter,
+        parks: Parks,
+    },
     /// Its end is with the store.
     Ending,
 }
@@ -390,27 +388,6 @@ impl Steps {
             }
         }
         self.bytes -= flight.bytes;
-        if let Some(owner) = self.by_bot.get_mut(flight.ask.bot.as_str()) {
-            if flight.charged {
-                let share = &mut owner.resources[flight.class.lane()];
-                share.busy -= 1;
-                while let Some((next, serial, confined)) = share.waiting.pop_front() {
-                    if let Some(next_flight) = self.flights.get_mut(&next)
-                        && next_flight.serial == serial
-                        && matches!(next_flight.state, State::Fenced)
-                    {
-                        share.busy += 1;
-                        next_flight.charged = true;
-                        self.unblocked.push_back((next, serial, confined));
-                        break;
-                    }
-                }
-            }
-            owner.children -= 1;
-            if owner.children == 0 {
-                self.by_bot.remove(flight.ask.bot.as_str());
-            }
-        }
         Some(flight)
     }
 
@@ -441,10 +418,6 @@ impl Steps {
         self.serial += 1;
         flight.serial = self.serial;
         self.bytes += flight.bytes;
-        self.by_bot
-            .entry(ask.bot.as_str().into())
-            .or_default()
-            .children += 1;
         self.by_session
             .entry(flight.session)
             .or_default()
@@ -473,7 +446,7 @@ impl Steps {
     fn asked(flights: &HashMap<Key, Flight>, (key, serial): &(Key, u64)) -> bool {
         flights
             .get(key)
-            .is_some_and(|f| f.serial == *serial && matches!(f.state, State::Asked))
+            .is_some_and(|f| f.serial == *serial && matches!(f.state, State::Asked | State::Lookup))
     }
 
     /// Whether a line's entry is the flight there now, still `Lined`.
@@ -584,7 +557,6 @@ impl Service {
         request: Value,
         ask: StepAsk,
     ) -> Result<Value> {
-        let store = self.store.clone();
         let key: Key = (
             ask.turn,
             ask.call_id.as_str().into(),
@@ -592,7 +564,6 @@ impl Service {
         );
         let steps = &mut self.steps;
         if let Some(flight) = steps.flights.get_mut(&key)
-            && flight.ask.step == ask.step
             && flight.ask.bot == ask.bot
         {
             // Taken from whoever asked for it last, as one owner at a time
@@ -604,6 +575,9 @@ impl Service {
                     .try_respond(flight.request.clone(), Err(taken));
                 if let Some(keys) = steps.by_session.get_mut(&flight.session) {
                     keys.remove(&key);
+                    if keys.is_empty() {
+                        steps.by_session.remove(&flight.session);
+                    }
                 }
             }
             flight.orphaned = false;
@@ -614,19 +588,15 @@ impl Service {
             steps.by_session.entry(session).or_default().insert(key);
             return Err(Error::new("deferred"));
         }
-        let (bot, turn, id) = (ask.bot.clone(), ask.turn, ask.id());
+        // Looking up a completed sibling takes no execution share, but it
+        // does take a store seat. A wave of reconnects cannot spawn more
+        // work than the normal shared decision window.
         let (key, serial) = steps.fly(
-            Flight::new(session, output, request, ask, None, State::Ending),
+            Flight::new(session, output, request, ask, None, State::Lookup),
             1,
         )?;
-        steps.storing += 1;
-        steps.jobs.spawn(async move {
-            let ended = store
-                .op("step_end", move |db| db.step_end(&bot, turn, &id))
-                .await
-                .map(Answer::Value);
-            (key, serial, Done::Closed(ended, None))
-        });
+        steps.asking.push(key, serial);
+        self.ask_steps();
         Err(Error::new("deferred"))
     }
 
@@ -643,8 +613,26 @@ impl Service {
             steps.asking.live -= 1;
             let key = entry.0;
             let flight = steps.flights.get_mut(&key).expect("a flight");
-            flight.state = State::Deciding;
             steps.storing += 1;
+            if matches!(flight.state, State::Lookup) {
+                flight.state = State::Ending;
+                let (bot, turn, id, serial) = (
+                    flight.ask.bot.clone(),
+                    key.0,
+                    flight.ask.id(),
+                    flight.serial,
+                );
+                let store = self.store.clone();
+                steps.jobs.spawn(async move {
+                    let ended = store
+                        .op("step_end", move |db| db.step_end(&bot, turn, &id))
+                        .await
+                        .map(Answer::Value);
+                    (key, serial, Done::Closed(ended, None))
+                });
+                continue;
+            }
+            flight.state = State::Deciding;
             let (asked, serial) = (flight.ask.clone(), flight.serial);
             let captured = steps.captured.get(&parent(&key)).cloned();
             let store = self.store.clone();
@@ -917,21 +905,45 @@ impl Service {
 
     fn share_step(&mut self, key: Key, capture: Arc<Capture>, confined: bool) {
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
-        if flight.stopped.is_none() && flight.class.shared() && !flight.charged {
-            let owner = self
-                .steps
-                .by_bot
-                .get_mut(flight.ask.bot.as_str())
-                .expect("indexed bot");
-            let share = &mut owner.resources[flight.class.lane()];
-            if share.busy >= flight.width {
-                flight.state = State::Fenced;
-                share.waiting.push_back((key, flight.serial, confined));
-                return;
+        if flight.stopped.is_none() && flight.class.shared() {
+            let mut request =
+                self.handles
+                    .admission
+                    .request(flight.class, &flight.ask.bot, flight.width);
+            match request.immediate() {
+                Some(credit) => flight.credit = Some(credit),
+                None => {
+                    let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+                    flight.state = State::Capacity(abort);
+                    let serial = flight.serial;
+                    self.steps.admissions.push(Box::pin(async move {
+                        let credit = futures_util::future::Abortable::new(request, registration)
+                            .await
+                            .ok()?;
+                        Some((key, serial, confined, credit))
+                    }));
+                    return;
+                }
             }
-            share.busy += 1;
-            flight.charged = true;
         }
+        self.line_step(key, capture, confined);
+    }
+
+    pub(super) fn step_admitted(&mut self, ready: Option<(Key, u64, bool, Credit)>) {
+        let Some((key, serial, confined, credit)) = ready else {
+            return;
+        };
+        let Some(flight) = self.steps.flights.get_mut(&key) else {
+            return;
+        };
+        if flight.serial != serial || !matches!(flight.state, State::Capacity(_)) {
+            return;
+        }
+        let Some(capture) = self.steps.captured.get(&parent(&key)).cloned() else {
+            self.stop_step(&key, "its call ended");
+            return;
+        };
+        flight.credit = Some(credit);
         self.line_step(key, capture, confined);
     }
 
@@ -1202,6 +1214,7 @@ impl Service {
 
     fn step_ran(&mut self, key: Key, ran: Result<Outcome>) {
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
+        flight.credit = None;
         if let State::Running { command: true, .. } = flight.state {
             self.steps.commands -= 1;
         }
@@ -1343,13 +1356,16 @@ impl Service {
                 let flight = self.steps.take(key).expect("waiting flight");
                 reply(&mut self.steps, &flight, Err(stopped(why)));
             }
-            State::Fenced => {
+            state @ (State::Fenced | State::Capacity(_)) => {
+                if let State::Capacity(wait) = state {
+                    wait.abort();
+                }
                 flight.state = State::Ending;
                 self.close_step(key.clone(), Err(stopped(why)));
             }
             // Nothing of it was recorded: dropped, and answered so.
             // Its entry in `asking` is passed over where it stands.
-            State::Asked => {
+            State::Asked | State::Lookup => {
                 let flight = self.steps.take(key).expect("a flight");
                 let flights = &self.steps.flights;
                 (self.steps.asking).left(|entry| Steps::asked(flights, entry));
@@ -1411,6 +1427,12 @@ impl Service {
                 self.stop_step(&key, why);
             }
         }
+        // A refused answer for a different bot cannot strand an honest
+        // request queued behind that bot's not-yet-decided request.
+        if bot.is_some() {
+            self.steps.release(&id);
+            self.ask_steps();
+        }
     }
 
     /// The answered calls the store ended since the last look: each one's
@@ -1439,7 +1461,7 @@ impl Service {
             .iter()
             .filter(|(_, flight)| match flight.state {
                 State::Running { command, .. } => commands || !command,
-                State::Parked { .. } | State::Waiting | State::Fenced => true,
+                State::Parked { .. } | State::Waiting | State::Fenced | State::Capacity(_) => true,
                 _ => false,
             })
             .map(|(key, _)| key.clone());
@@ -2459,7 +2481,7 @@ mod tests {
                 class: Class::Exclusive,
                 width: 1,
                 admitted: true,
-                charged: false,
+                credit: None,
                 session: 1,
                 output,
                 request: json!(7),
@@ -2484,7 +2506,7 @@ mod tests {
         family.children.insert(key.2.clone());
         family.lanes[0].active = 1;
         (steps.by_session.entry(1).or_default()).insert(key.clone());
-        steps.by_bot.entry("Bob".into()).or_default().children += 1;
+
         match phase {
             Phase::Asked => steps.asking.push(key.clone(), serial),
             Phase::Lined => steps.line.push(key.clone(), serial),
@@ -2692,7 +2714,9 @@ mod tests {
                 if !matches!(got, Asking | Started) {
                     let steps = &bench.service.steps;
                     assert!(steps.flights.is_empty(), "{phase:?} {cause:?}");
-                    assert!(steps.by_bot.is_empty() && steps.by_session.is_empty());
+                    assert!(steps.families.is_empty() && steps.by_session.is_empty());
+                    assert!(steps.admissions.is_empty());
+                    assert_eq!(bench.service.handles.admission.counts(), [[0, 0]; 3]);
                     assert_eq!((steps.asking.live, steps.line.live), (0, 0));
                 }
             }

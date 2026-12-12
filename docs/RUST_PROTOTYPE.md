@@ -4718,7 +4718,11 @@ process budget (at least one); file groups follow available CPUs and
 history groups follow configured readers. Each group also fits the
 number of full frames in the step byte budget. Waiting steps hold queue
 entries, not a timer or task. The shared decision window admits up to
-64 concurrent store jobs; step completions make progress separately.
+64 concurrent store jobs, including completed rejoin lookups; step
+completions make progress separately. `stats.steps.admission` reports
+`files`, `history` and `commands` as [granted, waiting] across direct
+groups and daemon steps. A command grant is a bot's share, not a running
+process: the registry still owns its process slot and load gate.
 A step that needs a process slot takes one from the semaphore the
 turns' commands share before its task exists; while none is free, one
 waiter for the whole line stands in that semaphore's fair line, and a
