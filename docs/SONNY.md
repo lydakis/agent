@@ -1361,7 +1361,11 @@ back too. Only for this replacement, Sonny writes an owner-only file
 beside its store (`STORE.draft-PID-TIME`), checks it before leaving, and
 removes it after the replacement draws the restored window. No pending
 send, approval, or switch comes with it. If Sonny cannot save all the
-drafts, the old window stays open and says why. If the store or agent
+drafts, the old window stays open and says why. Copy or edit the words
+there. Once the cause is fixed, use `ctrl+l` when the status row offers
+`retry upgrade`. Enter and Tab do not send in recovery. A partial file
+that Sonny cannot remove is named instead of creating a second copy.
+If the store or agent
 changed, a draft has no verified owner, or reopening fails, recover the
 words from the private file named in the notice instead: each line is
 JSON with the words under `text`, the pictures and the quotes. Copy the

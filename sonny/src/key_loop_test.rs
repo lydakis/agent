@@ -1489,14 +1489,39 @@ async fn recovery_has_priority_over_busy_or_reopen_status_and_names_the_whole_fi
         frames: frames.clone(),
     })
     .unwrap();
+    app.send_waiting = Some(true);
+    app.prepare_upgrade_input();
+    assert!(app.send_waiting.is_none());
     app.upgraded = true;
     app.upgrade_problem = Some("upgrade paused: not enough room".into());
+    app.retry_upgrade = Some("updated-program".into());
+    let refresh = || Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+    app.key(refresh()).await;
+    assert!(!app.quit && app.reopen_on.is_none());
+    app.input.set("/margin");
+    app.key(key(KeyCode::Tab)).await;
+    app.key(key(KeyCode::Enter)).await;
+    app.send_waiting = Some(true);
+    app.prepared().await;
+    assert_eq!(&*app.input, "/margin");
+    assert!(app.send_waiting.is_none() && app.lane.is_none() && app.writes.is_empty());
     app.draw(&mut terminal).unwrap();
     let paused = screen_now(&frames);
     assert!(
         paused.contains("keep this window open") && !paused.contains("reopen this window"),
         "{paused}"
     );
+    assert!(paused.contains("ctrl+l retry upgrade"));
+    app.upgrade_visible = true;
+    app.key(Event::FocusLost).await;
+    app.key(Event::FocusGained).await;
+    app.key(Event::Resize(81, 24)).await;
+    assert!(!app.quit);
+    app.key(refresh()).await;
+    assert!(app.quit && app.retry_upgrade.is_none());
+    assert_eq!(app.reopen_on.take(), Some(PathBuf::from("updated-program")));
+    assert_eq!(&*app.input, "/margin");
+    app.quit = false;
     app.upgraded = false;
     let path = format!("/tmp/{}/state.draft-148-12345678", "a".repeat(110));
     app.upgrade_problem = Some(format!("unbound draft: recover unsent words from {path}"));
@@ -1507,6 +1532,70 @@ async fn recovery_has_priority_over_busy_or_reopen_status_and_names_the_whole_fi
         shown.split_whitespace().collect::<String>().contains(&path),
         "{shown}"
     );
+}
+
+#[tokio::test]
+async fn a_retry_needs_a_new_refresh_after_each_failed_save_and_never_sends() {
+    let (client, mut events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut app = window(client, socket.clone());
+    app.options.store = socket.join("missing/state");
+    app.recipient = switch_draft::Identity::new(app.client.identity(), Some(12));
+    app.input.set("unsent");
+    app.reopen_on = Some("updated-program".into());
+    app.quit = true;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        fail_once: false,
+        screen: ratatui::backend::TestBackend::new(80, 24),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    send.send(ctrl('l')).unwrap();
+    let wait = async {
+        while !screen_now(&frames).contains("ctrl+l retry upgrade") {
+            tokio::task::yield_now().await;
+        }
+        send.send(key(KeyCode::Tab)).unwrap();
+        send.send(key(KeyCode::Enter)).unwrap();
+        send.send(key(KeyCode::Char('x'))).unwrap();
+        send.send(ctrl('l')).unwrap();
+        loop {
+            let retried = {
+                let kept = frames.lock().unwrap();
+                kept.iter()
+                    .any(|(_, _, whole)| whole.contains("retrying upgrade"))
+                    && kept.last().is_some_and(|(_, _, whole)| {
+                        whole.contains("unsentx") && whole.contains("ctrl+l retry upgrade")
+                    })
+            };
+            if retried {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5),async {
+        tokio::select!{
+            result=app.run(&mut terminal,&mut events,receive)=>panic!("lost drafts instead of retrying: {result:?}"),
+            ()=wait=>{}
+        }
+    }).await.unwrap();
+    assert_eq!(&*app.input, "unsentx");
+    assert!(app.reopen_on.is_none() && app.retry_upgrade.is_some() && !app.quit);
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, q)| q["op"] != "submit")
+    );
+    app.key(ctrl('c')).await;
+    assert!(app.input.is_empty() && !app.quit);
+    app.key(ctrl('c')).await;
+    assert!(app.quit);
 }
 
 #[tokio::test]

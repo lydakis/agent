@@ -7944,6 +7944,8 @@ struct App {
     /// Survives transient notices and a busy window's status row. The
     /// complete recovery location must be readable even on a narrow screen.
     upgrade_problem: Option<String>,
+    retry_upgrade: Option<PathBuf>,
+    upgrade_visible: bool,
     key_reader: Option<tokio::task::JoinHandle<()>>,
     /// Auto update's check and what it found, for the footer; none while
     /// it is off or does not update this Sonny.
@@ -10386,6 +10388,8 @@ impl App {
             heard: false,
             reopen_on: None,
             upgrade_problem: None,
+            retry_upgrade: None,
+            upgrade_visible: false,
             key_reader: None,
             auto_update: None,
             started: Instant::now(),
@@ -10950,6 +10954,7 @@ impl App {
                             self.typed_ahead.retain(|event| {
                                 is_letter(event) || matches!(event, Event::Paste(_))
                             });
+                            self.upgrade_visible = self.retry_upgrade.is_some();
                         }
                         if let Some(ready) = installed.take()
                             && let Err(why) = ready.finish()
@@ -11027,7 +11032,8 @@ impl App {
                         match self.save_upgrade() {
                             Ok(path) => self.options.draft = path,
                             Err(why) => {
-                                self.reopen_on = None;
+                                self.retry_upgrade = self.reopen_on.take();
+                                self.upgrade_visible = false;
                                 self.quit = false;
                                 self.upgraded = true;
                                 self.retry = None;
@@ -12743,6 +12749,7 @@ impl App {
         // its own older build. It reopens on the new one, in place.
         if let Some(program) = update::installed_since() {
             self.reopen_on = Some(program);
+            self.send_waiting = None;
             self.quit = true;
             self.retry = None;
             return;
@@ -21677,12 +21684,10 @@ impl App {
             }
             return;
         }
-        // A failed handoff has no live connection on which a key
-        // could act. Keep text for recovery but never submit it.
-        if self.upgraded
-            && self.upgrade_problem.is_some()
-            && matches!(&event, Event::Key(pressed) if pressed.code == KeyCode::Enter)
-        {
+        // Offline draft recovery, not an ordinary command surface.
+        // A fresh redraw retries only while that choice is visible.
+        if self.upgraded && self.upgrade_problem.is_some() {
+            self.recovery_key(event);
             return;
         }
         // Going to another agent: Esc stays here, and no other key reaches
@@ -22565,6 +22570,12 @@ impl App {
     /// Send what is written: a message to a busy bot joins its running
     /// turn, or with `queue` runs after it.
     async fn submit_as(&mut self, queue: bool) {
+        // Includes Tab, a deferred send when an attachment finishes
+        // and local commands, none of which requires a new Enter.
+        if self.reopen_on.is_some() || (self.upgraded && self.upgrade_problem.is_some()) {
+            self.send_waiting = None;
+            return;
+        }
         // The pictures and files still on their way go with it: what is
         // sent is what the composer shows. It goes once they are here,
         // the keys going on meanwhile, as a file over a link may take a
@@ -29228,10 +29239,14 @@ impl App {
     /// to `width` but not yet cut to it.
     fn status_parts(&self, width: usize) -> Line<'static> {
         if self.upgrade_problem.is_some() {
-            return Line::from(if self.upgraded {
-                "keep this window open · drafts not saved"
-            } else {
+            return Line::from(if !self.upgraded {
                 "check the private draft file above"
+            } else if self.reopen_on.is_some() {
+                "retrying upgrade"
+            } else if self.retry_upgrade.is_some() {
+                "ctrl+l retry upgrade · keep this window open"
+            } else {
+                "keep this window open · drafts not saved"
             });
         }
         // Upgraded under it, the window reconnects no more: reopening it

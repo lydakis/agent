@@ -279,6 +279,7 @@ impl App {
     /// Cancel the operation, not the words. In particular a held
     /// /switch must not turn the following Enter into a source send.
     pub(crate) fn prepare_upgrade_input(&mut self) {
+        self.send_waiting = None;
         for event in std::mem::take(&mut self.typed_ahead) {
             if let Some(lookup) = self.lookup.as_mut() {
                 lookup.edit(event);
@@ -298,7 +299,63 @@ impl App {
         }
     }
 
-    pub(crate) fn save_upgrade(&self) -> Result<Option<PathBuf>, String> {
+    pub(crate) fn recovery_key(&mut self, event: crate::Event) {
+        use crate::{Event, KeyCode, KeyEventKind, KeyModifiers};
+        match &event {
+            Event::Mouse(mouse) => {
+                self.composer_mouse(mouse);
+            }
+            Event::Resize(_, _) | Event::FocusGained => self.stale = true,
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && key.code == KeyCode::Char('l') =>
+            {
+                self.stale = true;
+                if self.upgrade_visible
+                    && let Some(program) = self.retry_upgrade.take()
+                {
+                    self.upgrade_visible = false;
+                    self.reopen_on = Some(program);
+                    self.quit = true;
+                }
+            }
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && key.code == KeyCode::Char('c') =>
+            {
+                if self.blank() {
+                    self.quit = true;
+                } else {
+                    self.discard();
+                }
+            }
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && key.code == KeyCode::Char('d')
+                    && self.blank() =>
+            {
+                self.quit = true
+            }
+            Event::Key(_) | Event::Paste(_) => {
+                let mut editor = super::Opening::new(
+                    String::new(),
+                    Draft {
+                        input: std::mem::take(&mut self.input),
+                        ..Draft::default()
+                    },
+                );
+                editor.limit = SAVED_BYTES;
+                editor.edit(event);
+                self.input = editor.draft.input;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn save_upgrade(&mut self) -> Result<Option<PathBuf>, String> {
         let more = self.drafts.saved.len() + self.drafts.unresolved.len();
         if self.input.is_empty() && self.quotes.is_empty() && more == 0 {
             return Ok(None);
@@ -371,6 +428,9 @@ impl App {
         };
         if let Err(error) = write() {
             if let Err(cleanup) = remove(&path, &file) {
+                // Do not offer a second file until we know the first
+                // one was removed. Keep all words in the old window.
+                self.reopen_on = None;
                 return Err(format!("{error}; check {}: {cleanup}", path.display()));
             }
             return Err(error);
