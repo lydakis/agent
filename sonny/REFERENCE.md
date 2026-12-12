@@ -446,7 +446,16 @@ recommended so Enter takes it: models no agent runs on (embeddings, speech,
 images, realtime) and dated snapshots of a listed name are left out, and
 Bedrock's global inference profiles come first. A provider that will not
 list says how to fix it (`aws sso login --profile NAME` for an expired AWS
-session), and Enter lists again. The pick is kept as `model`, and a new
+session). Only the exact saved model is marked current. If it isn’t listed,
+or no model remains after filtering, Enter reads again instead of switching
+models. Pick a listed row or type a full `PROVIDER/MODEL` to use that exact
+ID. Esc clears typed text first, then cancels. Keeping the provider and
+cancelling the model picker leaves the config unchanged; changes already
+confirmed for a provider are kept.
+
+![Setup with a saved model missing from the list](../docs/sonny/setup-model-missing.png)
+
+The pick is kept as `model`, and a new
 `config.toml` starts with comments saying what each setting does. Setup
 ends with what it chose and with any tool agents need that is missing
 (bubblewrap for the sandbox on Linux, ripgrep, agent-browser, and

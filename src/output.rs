@@ -106,10 +106,11 @@ pub struct Output {
 /// What `stats` counts of a session as others write to it: the program it
 /// names itself as, by its place among the names the daemon has heard
 /// ([`PROGRAMS`]), 0, unnamed, until it says; and the events delivered to
-/// it.
+/// it. With them, whether its reads are bots'.
 #[derive(Default)]
 pub struct Tally {
     program: std::sync::atomic::AtomicU8,
+    bots: std::sync::atomic::AtomicBool,
     delivered: std::sync::atomic::AtomicU64,
 }
 impl Tally {
@@ -168,6 +169,17 @@ impl Output {
     /// daemon has heard.
     pub fn name_program(&self, program: usize) {
         (self.tally.program).store(program as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whose reads the session's are: a person's until it says.
+    pub fn priority(&self) -> crate::store::Priority {
+        match self.tally.bots.load(std::sync::atomic::Ordering::Relaxed) {
+            true => crate::store::Priority::Bots,
+            false => crate::store::Priority::Person,
+        }
+    }
+    pub fn set_priority(&self, priority: crate::store::Priority) {
+        let bots = priority == crate::store::Priority::Bots;
+        (self.tally.bots).store(bots, std::sync::atomic::Ordering::Relaxed);
     }
     /// One event delivered to the session.
     pub fn delivered(&self) {

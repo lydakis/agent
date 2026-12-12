@@ -17802,3 +17802,97 @@ The gate reported no failures or warnings and unchanged counted store
 operations. A steer rechecks the queued messages inside the existing
 resume job. Multiple steers in line for the same turn share a wake;
 a stale handle wake is dropped before submitting a job.
+
+## Bots' reads get their own seats (2026-12-12)
+
+December 12, 2026 (New York). Compared main `d0d023f` with the change.
+Both were built with Rust 1.100.0, `cargo build --release --bin agent`, on Linux x86_64
+with a four-CPU quota, so four readers by default. Binary SHA-256
+prefixes were `f4532aac4023` (base) and `12bc148c92c1` (change).
+
+Every store read is now a person's or bots', as Kubernetes' API
+Priority and Fairness keeps a priority level for each kind of work.
+Bots' reads are a turn's own, a bot's own socket's, a session whose
+`hello` says `"priority":"bots"` (Sonny's tool host) and the daemon's
+chores. Bots' observation reads and replay pages keep the seats every
+observation read had (all readers but one), and bots' reads together
+keep every reader. A person's reads may take one seat and one reader
+more, so they never wait for bots' reads to end. Nothing was taken from
+bots, and no new number was chosen: the person's one is the same one
+turns already keep.
+
+The 60 s `history_search` entries in the heavy box's slow list name no
+program. They are turns' own `history` tool reads, which go to the reader
+pool without a lane seat. So the pool needed the levels too, not only the
+lane.
+
+### A window's read while bots search every history
+
+`bench.fair_queuing --kinds long_search --flooders 4 --flooders-bots
+--flood 10000 --probe history`, 210 bots each with 20 finished turns of
+64 KiB prompts. Four sessions that say their reads are bots' each run
+20 searches across every bot for words in none of them, one at a time.
+A fifth session, the window, reads one bot's newest 64 history entries
+every 5 ms. On main the flooders' `hello` is refused, and their reads
+share the window's level, as every session's did. Runs in base, change,
+change, base order.
+
+| Run | Window read alone p50 / p95 / max, ms | Window read during searches p50 / p95 / max, ms | Window reads during searches | Searches, s |
+| --- | ---: | ---: | ---: | ---: |
+| base 1 | 0.6 / 0.9 / 2.5 | 0.8 / 136.8 / 152.6 | 88 | 3.72 |
+| change 1 | 0.6 / 0.8 / 2.2 | 0.5 / 1.2 / 7.1 | 687 | 3.76 |
+| change 2 | 0.7 / 0.9 / 2.8 | 0.5 / 0.9 / 7.2 | 703 | 3.85 |
+| base 2 | 0.6 / 0.8 / 1.7 | 0.7 / 138.0 / 331.7 | 128 | 4.01 |
+
+On main the window's read waited for a search to end, about one search's
+length here, up to 60 s on the heavy box. On the change it did not wait.
+The searches took as long as on main.
+
+### Concurrent reads and turns
+
+`bench.store_load --point team --bots 10000 --live 32 --turns 4
+--prompt-bytes 4096 --idle-s 3 --readers 4`, one run per build in base,
+change, change, base order. The short reads and searches come from
+sessions that say nothing, so they are a person's here.
+
+| Measure | Base 1 | Change 1 | Change 2 | Base 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Peak RSS, MiB | 41.90 | 43.82 | 43.96 | 42.62 |
+| Peak threads | 7 | 7 | 7 | 7 |
+| Sky open, ms | 170.8 | 150.8 | 149.3 | 142.8 |
+| Second Sky during turns, ms | 290.2 | 270.3 | 302.2 | 258.3 |
+| Turn p95, first / second burst, ms | 144.2 / 95.0 | 125.7 / 120.3 | 150.0 / 113.1 | 107.3 / 125.8 |
+| Short read p95, first / second burst, ms | 5.42 / 4.42 | 4.36 / 4.80 | 4.86 / 3.92 | 4.36 / 4.63 |
+| Search p95, first / second burst, ms | 6.66 / 4.64 | 5.01 / 5.15 | 5.54 / 4.16 | 4.83 / 4.69 |
+| Short read p95 beside a full replay, ms | 2.43 | 3.28 | 2.44 | 2.64 |
+
+The ranges overlap. Peak RSS was about 1.5 MiB higher on the change,
+inside what one run moves here but on both of its runs; a person's reads
+may open one more reader while every other reader is busy.
+
+### Daemon performance screen
+
+`bench.perf_gate` over two rounds, the second in reverse order: five
+admission and completion bursts, two footprint runs and one 32-bot
+socket echo lifecycle per build per round.
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.008 | 32.793 | -3.6% |
+| admission | burst submit p99, ms | 5.398 | 5.317 | -1.5% |
+| completion | release to terminal p99, ms | 10.561 | 10.565 | +0.0% |
+| footprint | idle RSS, MiB | 20.012 | 22.342 | +11.6% |
+| footprint | per idle bot, KiB | 1.946 | 1.736 | -10.8% |
+| footprint | RSS after a turn each, MiB | 41.027 | 42.461 | +3.5% |
+| footprint | CPU per turn, ms | 0.841 | 0.818 | -2.8% |
+| footprint | written to disk per turn, KiB | 45.646 | 40.408 | -11.5% |
+| lifecycle | CPU, s | 0.545 | 0.53 | -2.8% |
+| lifecycle | p95 turn, ms | 580.827 | 577.976 | -0.5% |
+| lifecycle | peak RSS, MiB | 30.756 | 31.195 | +1.4% |
+
+Counted store work was unchanged. Idle RSS is measured before any read.
+The base's first round read 17.4 MiB on both runs and its second 22.6 and
+23.4 MiB, against 22.3 to 23.2 MiB on all four of the change's. The base's
+second round matches the change; its first, the screen's first runs,
+reads low, as which binary file was written last has moved RSS here
+before.
