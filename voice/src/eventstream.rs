@@ -66,6 +66,7 @@ impl Message {
 }
 
 /// The encoding of headers alone, as a signature takes `:date`.
+#[cfg(test)]
 pub fn encode_headers(headers: &[(String, Value)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in headers {
@@ -130,38 +131,56 @@ pub enum Broken {
 #[derive(Default)]
 pub struct Decoder {
     held: Vec<u8>,
+    cursor: usize,
 }
 
 impl Decoder {
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.cursor > 0 && (self.cursor >= 4096 || self.cursor * 2 >= self.held.len()) {
+            self.held.drain(..self.cursor);
+            self.cursor = 0;
+        }
         self.held.extend_from_slice(bytes);
     }
 
     /// The next whole message, if one has come.
     pub fn next(&mut self) -> Result<Option<Message>, Broken> {
-        if self.held.len() < PRELUDE {
+        let buf = &self.held[self.cursor..];
+        if buf.len() < PRELUDE {
             return Ok(None);
         }
-        let total = u32::from_be_bytes(self.held[0..4].try_into().unwrap()) as usize;
-        let headers_len = u32::from_be_bytes(self.held[4..8].try_into().unwrap()) as usize;
-        let prelude_crc = u32::from_be_bytes(self.held[8..12].try_into().unwrap());
-        if crc32fast::hash(&self.held[..8]) != prelude_crc {
+        let total = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let headers_len = u32::from_be_bytes(buf[4..8].try_into().unwrap()) as usize;
+        let prelude_crc = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+        if crc32fast::hash(&buf[..8]) != prelude_crc {
             return Err(Broken::PreludeCrc);
         }
         if total > MAX_MESSAGE || total < PRELUDE + 4 + headers_len {
             return Err(Broken::Length);
         }
-        if self.held.len() < total {
+        if buf.len() < total {
             return Ok(None);
         }
-        let whole: Vec<u8> = self.held.drain(..total).collect();
+        let whole = &buf[..total];
         let crc = u32::from_be_bytes(whole[total - 4..].try_into().unwrap());
-        if crc32fast::hash(&whole[..total - 4]) != crc {
-            return Err(Broken::MessageCrc);
+        let valid_crc = crc32fast::hash(&whole[..total - 4]) == crc;
+        let parsed = if valid_crc {
+            match read_headers(&whole[PRELUDE..PRELUDE + headers_len]) {
+                Ok(headers) => Ok(Message {
+                    headers,
+                    payload: whole[PRELUDE + headers_len..total - 4].to_vec(),
+                }),
+                Err(e) => Err(e),
+            }
+        } else {
+            Err(Broken::MessageCrc)
+        };
+        self.cursor += total;
+        if self.cursor == self.held.len() {
+            self.held.clear();
+            self.cursor = 0;
         }
-        let headers = read_headers(&whole[PRELUDE..PRELUDE + headers_len])?;
-        let payload = whole[PRELUDE + headers_len..total - 4].to_vec();
-        Ok(Some(Message { headers, payload }))
+        parsed.map(Some)
     }
 }
 
@@ -224,32 +243,67 @@ impl Signer {
     ) -> Vec<u8> {
         let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let whole = UNIX_EPOCH + std::time::Duration::from_secs(secs);
-        let date = vec![(":date".to_owned(), Value::Timestamp(secs as i64 * 1000))];
+        let ms = (secs as i64 * 1000).to_be_bytes();
+        // Encoded `:date` header: 1-byte name len (5) + ":date" + type 8 (Timestamp) + i64 ms.
+        let mut date_hdr = [0u8; 15];
+        date_hdr[0] = 5;
+        date_hdr[1..6].copy_from_slice(b":date");
+        date_hdr[6] = 8;
+        date_hdr[7..15].copy_from_slice(&ms);
         let payload = inner.unwrap_or_default();
-        let signature = aws.sign_event(keys, whole, &self.prior, &encode_headers(&date), payload);
-        let bytes = hex_bytes(&signature);
+        let signature = aws.sign_event(keys, whole, &self.prior, &date_hdr, payload);
+        let sig_bytes = hex_bytes_32(&signature);
         self.prior = signature;
-        let mut headers = vec![(":chunk-signature".to_owned(), Value::Bytes(bytes))];
-        headers.extend(date);
-        Message {
-            headers,
-            payload: payload.to_vec(),
-        }
-        .encode()
+        // Headers: `:chunk-signature` (1 + 16 + 1 + 2 + 32 = 52 bytes) + `:date` (15 bytes) = 67 bytes.
+        const HEADERS_LEN: usize = 52 + 15;
+        let total = PRELUDE + HEADERS_LEN + payload.len() + 4;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&(total as u32).to_be_bytes());
+        out.extend_from_slice(&(HEADERS_LEN as u32).to_be_bytes());
+        let prelude_crc = crc32fast::hash(&out);
+        out.extend_from_slice(&prelude_crc.to_be_bytes());
+        out.push(16);
+        out.extend_from_slice(b":chunk-signature");
+        out.push(6);
+        out.extend_from_slice(&32u16.to_be_bytes());
+        out.extend_from_slice(&sig_bytes);
+        out.extend_from_slice(&date_hdr);
+        out.extend_from_slice(payload);
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
     }
 }
 
-fn hex_bytes(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0))
-        .collect()
+fn hex_bytes_32(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    };
+    for (i, slot) in out.iter_mut().enumerate() {
+        if 2 * i + 1 < bytes.len() {
+            *slot = (nibble(bytes[2 * i]) << 4) | nibble(bytes[2 * i + 1]);
+        }
+    }
+    out
 }
 
 /// The message one event goes up in, before it is signed: its JSON as
 /// Bedrock's `chunk` shape (`{"bytes": base64}`).
 pub fn chunk(event_json: &[u8]) -> Message {
     use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD.encode(event_json);
+    let encoded_len = base64::encoded_len(event_json.len(), true).unwrap_or(0);
+    let mut payload = vec![0u8; 10 + encoded_len + 2];
+    payload[..10].copy_from_slice(br#"{"bytes":""#);
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(event_json, &mut payload[10..10 + encoded_len])
+        .unwrap_or(0);
+    payload[10 + written..10 + written + 2].copy_from_slice(br#""}"#);
+    payload.truncate(10 + written + 2);
     Message {
         headers: vec![
             (":message-type".into(), Value::String("event".into())),
@@ -259,7 +313,7 @@ pub fn chunk(event_json: &[u8]) -> Message {
                 Value::String("application/json".into()),
             ),
         ],
-        payload: serde_json::to_vec(&serde_json::json!({ "bytes": bytes })).unwrap_or_default(),
+        payload,
     }
 }
 

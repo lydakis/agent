@@ -316,6 +316,13 @@ impl Session {
     /// the answer then being said and the agent the window went to
     /// included: Sonic takes history only before audio starts.
     fn open(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
+        self.open_with(None)
+    }
+
+    fn open_with(
+        &mut self,
+        prefetched: Option<oneshot::Receiver<agent_client::aws::Result<()>>>,
+    ) -> oneshot::Receiver<Result<Opened, Failure>> {
         let prompt = self.name("prompt");
         let audio = self.name("audio");
         let system = self.name("system");
@@ -344,7 +351,10 @@ impl Session {
         let model = self.start.model.clone();
         tokio::spawn(async move {
             let since = Instant::now();
-            let opened = tokio::time::timeout(crate::live::CONNECT, endpoint.open(&model, &setup));
+            let opened = tokio::time::timeout(
+                crate::live::CONNECT,
+                endpoint.open(&model, &setup, prefetched),
+            );
             let opened = (opened.await)
                 .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")));
             match &opened {
@@ -458,8 +468,17 @@ impl Session {
     }
 
     async fn serve(&mut self, window: &mut mpsc::UnboundedReceiver<FromWindow>) -> Outcome {
-        // Sonic is asked for nothing until the mic is heard from, so a
-        // machine with no mic never opens a session there.
+        // Warm AWS credentials in the background while the audio device opens
+        // so CLI credential export overlaps with the first mic frame; keep the
+        // result so any failure is surfaced intact without re-running the CLI.
+        // Sonic itself is still asked for nothing until the mic is heard from,
+        // so a machine with no mic never opens a session there.
+        let (creds_tx, creds_rx) = oneshot::channel();
+        let aws = Arc::clone(&self.endpoint.aws);
+        tokio::spawn(async move {
+            let _ = creds_tx.send(aws.current().await.map(|_| ()));
+        });
+        let mut prefetch = Some(creds_rx);
         let mut opening = None;
         let mut heard_mic = false;
         // The system asking the person for the mic: the voice waits on
@@ -579,7 +598,7 @@ impl Session {
                         }
                         if !heard_mic {
                             heard_mic = true;
-                            opening = Some(self.open());
+                            opening = Some(self.open_with(prefetch.take()));
                         }
                         let frame = match self.muted {
                             // Sonic needs audio all along: silence while muted.
