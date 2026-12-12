@@ -164,6 +164,29 @@ for many active bots. The digest runs under admission, which already covers
 sending the body, so `--max-connecting` bounds the extra reads and hashing as
 it bounds the sends, and a fleet cannot start every pre-read at once.
 
+## GPT-6.3 Astra
+
+[AWS announced availability on 2026-12-11](https://aws.amazon.com/about-aws/whats-new/2026/12/openai-gpt-6-3-astra-on-amazon-bedrock/).
+As checked 2026-12-12, the linked [AWS model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html)
+had no 6.3 entry. The following are **client route examples**, not live
+observations or a region matrix. They follow OpenAI's Codex
+[model id](https://github.com/openai/codex/blob/90404dfbbcb0f7e4f277a34cf47c63aa71b6f60b/codex-rs/model-provider-info/src/lib.rs#L102)
+and [Bedrock catalogs](https://github.com/openai/codex/tree/90404dfbbcb0f7e4f277a34cf47c63aa71b6f60b/codex-rs/model-provider/src/amazon_bedrock).
+Use the **exact** id listed for the binding, account and source region:
+
+- Mantle: `bedrock-openai/openai.gpt-6.3-astra` from its model listing.
+- Runtime: `bedrock-openai-runtime/us.openai.gpt-6.3-astra` or
+  `bedrock-openai-runtime/global.openai.gpt-6.3-astra` from its active
+  system-defined inference profiles. The AWS credential profile in
+  `bedrock-openai-runtime@NAME` identifies an account, not a destination.
+  Agent does not switch a US profile to global or change regions on error.
+
+These take the existing Responses SSE path, not the Claude `bedrock`
+binding. No automatic Fast or Ultrafast (unlike 6.2), no `max`,
+configuration updates, Persistent, native audio or video. Do not infer
+those from a model's availability or from [persisted reasoning](https://developers.openai.com/api/docs/guides/amazon-bedrock).
+A provider can still refuse a model, an effort or a tool it does not serve.
+
 ## Features, carried over or not
 
 | Feature | First-party | Bedrock | Status |

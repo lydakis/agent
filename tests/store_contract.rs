@@ -19,7 +19,10 @@ mod schema_90;
 use schema_90::Older;
 
 // These tests isolate store contracts; runtime tests cover provider admission.
-fn allow_provider(_: &Bot, _: Option<&str>) -> Result<()> {
+fn allow_provider(bot: &Bot, (_, effort): (Option<&str>, Option<&str>)) -> Result<()> {
+    if let Some(level) = effort {
+        Family::check_effort(bot.family()?.efforts(), level)?;
+    }
     Ok(())
 }
 
@@ -7092,6 +7095,37 @@ fn artifacts_are_scoped_to_the_owning_bot_and_lineage_checks_use_depth() {
             .code,
         "artifact_not_found"
     );
+}
+
+#[test]
+fn queued_effort_is_checked_again_against_the_current_binding() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let queue = TurnOptions {
+        model: Some("alias/gpt-6.3-astra".into()),
+        effort: Some("max".into()),
+        delivery: Delivery::Queue,
+        ..Default::default()
+    };
+    let submitted = db
+        .begin("Bob", "r1", "work", false, &queue, |_, (model, effort)| {
+            assert_eq!(model, queue.model.as_deref());
+            assert_eq!(effort, Some("max"));
+            Ok(())
+        })
+        .unwrap();
+    // A reload took away this route's exception. A retry still sees
+    // its original admission; starting it does not use stale options.
+    let retry = db
+        .begin("Bob", "r1", "work", false, &queue, allow_provider)
+        .unwrap();
+    assert_eq!(retry.turn, submitted.turn);
+    assert!(!retry.fresh);
+    assert_eq!(
+        db.start(submitted.turn, allow_provider).unwrap_err().code,
+        "invalid_effort"
+    );
+    assert!(db.inspect("Bob").unwrap().head.is_none());
 }
 
 #[test]
