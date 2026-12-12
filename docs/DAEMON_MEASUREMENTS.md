@@ -17515,6 +17515,39 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## A steer yields a script waiting on a gate (2026-12-12)
+
+Matched daemon screen of `f5b90d0` (PR #1792, protocol 129) against main
+`29d3957` (release binaries SHA-256 prefixes `03fa7f776137` head and
+`df79d539c0ad` base, Rust 1.100.0, 4-core x86_64 Linux container). Two
+alternating base/head rounds of the Perf workflow's daemon workloads;
+medians exclude warmups. Lifecycle: 32-bot socket echo. The Sonny screen
+was not run (no Sonny build beside each daemon here); the Perf workflow
+runs it on the pull request.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 32.663 | 35.578 | +8.9% |
+| admission | burst submit p99, ms | 4.054 | 3.767 | -7.1% |
+| completion | release to terminal p99, ms | 9.523 | 9.47 | -0.6% |
+| footprint | idle RSS, MiB | 23.301 | 23.035 | -1.1% |
+| footprint | per idle bot, KiB | 1.484 | 1.544 | +4.0% |
+| footprint | RSS after a turn each, MiB | 50.496 | 54.492 | +7.9% |
+| footprint | CPU per turn, ms | 0.775 | 0.874 | +12.9% |
+| footprint | written to disk per turn, KiB | 49.818 | 53.196 | +6.8% |
+| lifecycle | CPU, s | 0.5 | 0.51 | +2.0% |
+| lifecycle | p95 turn, ms | 574.566 | 573.005 | -0.3% |
+| lifecycle | peak RSS, MiB | 31.732 | 31.807 | +0.2% |
+
+No store work added: peak counted store operations were identical
+(`bench.perf_gate`, no failures or warnings), and store jobs per turn were
+6.010 to 6.014 on both sides. The new code runs only when a steer meets a
+client's call whose step waits on a gate, which none of these workloads
+do; it adds no job there either (the ask runs inside the `lift` job it
+replaces). The CPU rows overlap run by run (footprint CPU per turn
+0.665 to 0.824 ms base, 0.756 to 0.946 ms head; admission lone submit
+26.4 to 44.8 ms base, 27.7 to 45.6 ms head), so no change is inferred.
+
 ## Responses max and explicit effort refusals (2026-12-12)
 
 Matched `8b9e1943` and `b3d26f3a` (release SHA-256 prefixes
