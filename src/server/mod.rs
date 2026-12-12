@@ -1124,9 +1124,9 @@ enum Command {
     /// The program this session is, such as a client's window or its
     /// reviewer, so `stats` counts its requests under it, and, with
     /// `label`, which one, such as the agent a window shows. With
-    /// `priority` `agents`, its reads are agents' and take their seats, not
+    /// `priority` `bots`, its reads are bots' and take their seats, not
     /// a person's. A bot's own socket is named `agent` by the daemon, and
-    /// keeps that name and agents' seats. Said again, it names the session
+    /// keeps that name and bots' seats. Said again, it names the session
     /// anew.
     Hello {
         program: String,
@@ -3547,7 +3547,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         .with_process_budget(limits.processes)
         .with_lasting_budget(limits.lasting)
         .with_load_gate(limits.load);
-    // Agents' observation reads and replay pages share all but one reader,
+    // Bots' observation reads and replay pages share all but one reader,
     // so turns' own reads always find one; a person's take one seat more.
     let lane = lane::Lane::new(limits.readers.saturating_sub(1), deliver);
     let hub = Hub::default().with_page_seats(lane.seats());
@@ -4237,7 +4237,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                             let _ = output.try_send(ready);
                             if caller.is_some() {
                                 output.name_program(AGENT);
-                                output.set_priority(agent_runtime::store::Priority::Agents);
+                                output.set_priority(agent_runtime::store::Priority::Bots);
                             }
                             service.commands.open(id, &output);
                             sessions.insert(id, output);
@@ -13049,7 +13049,7 @@ mod tests {
                 .as_u64()
                 .unwrap_or(0)
         };
-        // Every reader seat the lane has, taken: agents' and the person's.
+        // Every reader seat the lane has, taken: bots' and the person's.
         let seats = service.lane.seats();
         let window = agent_runtime::store::Who::default();
         let taken = (
@@ -13171,10 +13171,10 @@ mod tests {
         let (output, _writer) = Output::stdout();
         let hello = |request: Value| serde_json::from_value::<Command>(request).unwrap();
         assert_eq!(output.priority(), Priority::Person);
-        let agents = hello(json!({"op": "hello", "program": "tool_host", "priority": "agents"}));
-        let said = service.dispatch(agents, 1, &output, json!(1), Bound::default());
+        let bots = hello(json!({"op": "hello", "program": "tool_host", "priority": "bots"}));
+        let said = service.dispatch(bots, 1, &output, json!(1), Bound::default());
         said.await.unwrap();
-        assert_eq!(output.priority(), Priority::Agents);
+        assert_eq!(output.priority(), Priority::Bots);
         // Said again, it names the session anew.
         let again = hello(json!({"op": "hello", "program": "tool_host"}));
         let said = service.dispatch(again, 1, &output, json!(2), Bound::default());

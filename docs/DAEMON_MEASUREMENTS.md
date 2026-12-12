@@ -17770,22 +17770,22 @@ operations. A steer rechecks the queued messages inside the existing
 resume job. Multiple steers in line for the same turn share a wake;
 a stale handle wake is dropped before submitting a job.
 
-## Agents' reads get their own seats (2026-12-12)
+## Bots' reads get their own seats (2026-12-12)
 
 December 12, 2026 (New York). Compared main `d0d023f` with the change.
 Both were built with Rust 1.100.0, `cargo build --release --bin agent`, on Linux x86_64
 with a four-CPU quota, so four readers by default. Binary SHA-256
 prefixes were `f4532aac4023` (base) and `12bc148c92c1` (change).
 
-Every store read is now a person's or agents', as Kubernetes' API
+Every store read is now a person's or bots', as Kubernetes' API
 Priority and Fairness keeps a priority level for each kind of work.
-Agents' reads are a turn's own, a bot's own socket's, a session whose
-`hello` says `"priority":"agents"` (Sonny's tool host) and the daemon's
-chores. Agents' observation reads and replay pages keep the seats every
-observation read had (all readers but one), and agents' reads together
+Bots' reads are a turn's own, a bot's own socket's, a session whose
+`hello` says `"priority":"bots"` (Sonny's tool host) and the daemon's
+chores. Bots' observation reads and replay pages keep the seats every
+observation read had (all readers but one), and bots' reads together
 keep every reader. A person's reads may take one seat and one reader
-more, so they never wait for agents' reads to end. Nothing was taken from
-agents, and no new number was chosen: the person's one is the same one
+more, so they never wait for bots' reads to end. Nothing was taken from
+bots, and no new number was chosen: the person's one is the same one
 turns already keep.
 
 The 60 s `history_search` entries in the heavy box's slow list name no
@@ -17793,11 +17793,11 @@ program. They are turns' own `history` tool reads, which go to the reader
 pool without a lane seat. So the pool needed the levels too, not only the
 lane.
 
-### A window's read while agents search every history
+### A window's read while bots search every history
 
-`bench.fair_queuing --kinds long_search --flooders 4 --flooders-agents
+`bench.fair_queuing --kinds long_search --flooders 4 --flooders-bots
 --flood 10000 --probe history`, 210 bots each with 20 finished turns of
-64 KiB prompts. Four sessions that say their reads are agents' each run
+64 KiB prompts. Four sessions that say their reads are bots' each run
 20 searches across every bot for words in none of them, one at a time.
 A fifth session, the window, reads one bot's newest 64 history entries
 every 5 ms. On main the flooders' `hello` is refused, and their reads

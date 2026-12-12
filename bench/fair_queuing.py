@@ -36,7 +36,7 @@ def probing(path, ask, gap_s, stop, ready, times):
 class Probe:
     """Times one request at a time on its own session until stopped: an
     `inspect`, a page of `bots`, or the newest page of a bot's history, as
-    a window reads an agent it switches to. It runs in a process of its
+    a window reads a bot it switches to. It runs in a process of its
     own, so parsing the flood's replies here never holds it up."""
 
     def __init__(self, path, bot, gap_s, kind='inspect'):
@@ -116,7 +116,7 @@ def floods(bench, count, flooder=0):
         'search': [('history_search', {'bot': '*', 'query': 'Bench'})
                    for _ in range(count // 25)],
         # A search across every bot's history for words in none of them,
-        # so each reads every history to its start, as an agent's search
+        # so each reads every history to its start, as a bot's search
         # over a long history does.
         'long_search': [('history_search', {'bot': '*', 'query': 'zebra quokka'})
                         for _ in range(max(1, count // 500))],
@@ -146,10 +146,10 @@ def main():
     parser.add_argument('--probe-bots', action='store_const', const='bots', dest='probe')
     # The daemon binary; the repo's release build when left out.
     parser.add_argument('--agent')
-    # The flooders say their reads are agents', as Sonny's tool host does.
+    # The flooders say their reads are bots', as Sonny's tool host does.
     # A daemon before protocol 128 refuses the hello, and their reads stay
     # a person's, as every session's were.
-    parser.add_argument('--flooders-agents', action='store_true')
+    parser.add_argument('--flooders-bots', action='store_true')
     # The daemon's store reader connections; its default when left out.
     parser.add_argument('--readers', type=int)
     # Finished turns each task gets first, and each prompt's bytes.
@@ -173,9 +173,9 @@ def main():
         time.sleep(args.quiet_s)
         results['alone'] = probe.done()
         flooders = [Conn(bench.socket) for _ in range(args.flooders)]
-        if args.flooders_agents:
+        if args.flooders_bots:
             for flooder in flooders:
-                flooder.many([('hello', {'program': 'bench', 'priority': 'agents'})])
+                flooder.many([('hello', {'program': 'bench', 'priority': 'bots'})])
         plans = [floods(bench, args.flood, index) for index in range(len(flooders))]
         for kind in plans[0]:
             if kind not in args.kinds.split(','):

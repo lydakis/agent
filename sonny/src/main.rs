@@ -4070,7 +4070,7 @@ fn main() -> std::process::ExitCode {
         // The tool host runs this for each call of a tool Sonny answers.
         Some((tool, rest)) if tool == "tool" => {
             agent_client::name_program("tool_host");
-            agent_client::serve_agents();
+            agent_client::serve_bots();
             served::answer_here(rest)
         }
         // `~/.agent/memory` runs this, from agents' shells.
@@ -4139,7 +4139,7 @@ fn main() -> std::process::ExitCode {
         }
         Some((verb, rest)) if verb == tool_host::NAME => {
             agent_client::name_program("tool_host");
-            agent_client::serve_agents();
+            agent_client::serve_bots();
             tool_host::run(rest)
         }
         Some((verb, rest)) if verb == "reviewer" => {

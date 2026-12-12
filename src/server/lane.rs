@@ -2,10 +2,10 @@
 //! listings, usage) run beside the service loop instead of inside it, so a
 //! deep history read never holds another session's submit, interrupt or
 //! pause behind it. As Kubernetes' API Priority and Fairness does, reads
-//! take seats by priority level ([`Priority`]): agents' reads take at most
+//! take seats by priority level ([`Priority`]): bots' reads take at most
 //! all of the store's readers but one, so turns' own reads always find
 //! one, and a person's reads, such as a window's, may take one seat more,
-//! so they never wait for agents' reads to end. Reads wait for a seat in
+//! so they never wait for bots' reads to end. Reads wait for a seat in
 //! the order they came. A session waits for its own read before its next
 //! request is taken (the run loop parks it), so each session's requests
 //! keep their order and every session has at most one read here.
@@ -35,37 +35,37 @@ pub type Deliver = fn(u64, Output, Value, Result<Reply>) -> BoxFuture<'static, b
 
 /// Reader seats, shared by the lane's reads and follows' replay pages: a
 /// read holds one while it reads, never while it delivers. There is one
-/// seat more than agents' reads may take, so a person's read always finds
+/// seat more than bots' reads may take, so a person's read always finds
 /// one.
 pub struct Seats {
     all: Arc<Semaphore>,
-    agents: Arc<Semaphore>,
+    bots: Arc<Semaphore>,
 }
 
 /// A seat, given back as it drops.
 pub struct Seat {
-    _agents: Option<OwnedSemaphorePermit>,
+    _bots: Option<OwnedSemaphorePermit>,
     _all: OwnedSemaphorePermit,
 }
 
 impl Seats {
-    pub fn new(agents: usize) -> Self {
-        let agents = agents.max(1);
+    pub fn new(bots: usize) -> Self {
+        let bots = bots.max(1);
         Seats {
-            all: Arc::new(Semaphore::new(agents + 1)),
-            agents: Arc::new(Semaphore::new(agents)),
+            all: Arc::new(Semaphore::new(bots + 1)),
+            bots: Arc::new(Semaphore::new(bots)),
         }
     }
 
     /// A seat at the level of the reads queued now.
     pub async fn take(&self) -> Seat {
-        let agents = match Priority::current() {
-            Priority::Agents => Some(self.agents.clone().acquire_owned().await),
+        let bots = match Priority::current() {
+            Priority::Bots => Some(self.bots.clone().acquire_owned().await),
             Priority::Person => None,
         };
         let all = self.all.clone().acquire_owned().await;
         Seat {
-            _agents: agents.map(|seat| seat.expect("seats are never closed")),
+            _bots: bots.map(|seat| seat.expect("seats are never closed")),
             _all: all.expect("seats are never closed"),
         }
     }
@@ -87,10 +87,10 @@ pub struct Lane {
 }
 
 impl Lane {
-    /// A lane whose agents' reads take at most `agents` seats.
-    pub fn new(agents: usize, deliver: Deliver) -> Self {
+    /// A lane whose bots' reads take at most `bots` seats.
+    pub fn new(bots: usize, deliver: Deliver) -> Self {
         Lane {
-            seats: Arc::new(Seats::new(agents)),
+            seats: Arc::new(Seats::new(bots)),
             running: JoinSet::new(),
             askers: HashMap::new(),
             parked: Vec::new(),
@@ -229,8 +229,8 @@ mod tests {
     async fn a_seat_another_observer_holds_is_not_the_lane_s_to_take() {
         let mut lane = Lane::new(2, noted);
         let seats = lane.seats();
-        // Replay pages hold both seats agents' reads may take: the lane's
-        // read, an agent's too, waits for one.
+        // Replay pages hold both seats bots' reads may take: the lane's
+        // read, a bot's too, waits for one.
         let held = (seats.take().await, seats.take().await);
         lane.observe(asker(31), async { Ok(Value::from("read")) });
         let early = tokio::time::timeout(Duration::from_millis(20), lane.next()).await;
@@ -242,20 +242,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_person_s_read_never_waits_for_agents_reads() {
+    async fn a_person_s_read_never_waits_for_bots_reads() {
         let mut lane = Lane::new(2, noted);
         let (first, held) = oneshot::channel::<()>();
         let (second, also_held) = oneshot::channel::<()>();
-        // Agents' reads hold every seat they may.
+        // Bots' reads hold every seat they may.
         lane.observe(asker(41), async move {
             let _ = held.await;
-            Ok(Value::from("agents"))
+            Ok(Value::from("bots"))
         });
         lane.observe(asker(42), async move {
             let _ = also_held.await;
-            Ok(Value::from("agents"))
+            Ok(Value::from("bots"))
         });
-        lane.observe(asker(43), async { Ok(Value::from("agents waiting")) });
+        lane.observe(asker(43), async { Ok(Value::from("bots waiting")) });
         // A window's read takes the seat kept for a person.
         let window = agent_runtime::store::Who::default();
         agent_runtime::store::asked_by(window, async {
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!((asker.session, sent), (44, true));
         assert!(
             answered(43).is_empty(),
-            "an agent's read took the person's seat"
+            "a bot's read took the person's seat"
         );
         first.send(()).unwrap();
         second.send(()).unwrap();
