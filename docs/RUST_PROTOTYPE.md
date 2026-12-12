@@ -394,7 +394,11 @@ any past those as `other`. A `hello` may add a `label` (1 to 128 bytes, no
 control characters) saying which one of its program the session is, as
 Sonny's window gives the agent it shows; a client library gives it on each
 connection once it has one, and a `hello` said again names the session
-anew. `connections` lists each open session, in the order they opened,
+anew. From protocol 128 a `hello` may say `"priority":"bots"`: the
+session's reads are bots' and take bots' reader seats (see
+[observation reads](#observation-reads)), as Sonny's tool host says;
+without it they are a person's. A bot's own socket's are bots' however
+it says hello. `connections` lists each open session, in the order they opened,
 with its `session` id, `program`, `label` when it gave one, and its own
 `count`, `held_ms`, `waited_ms` and `delivered`; a session's row goes as it
 closes, and `programs` keeps counting every session's requests, open or
@@ -700,7 +704,7 @@ keeps what it started with; the next start takes a change.
 | `--max-pending` | Submissions waiting to start: queued behind a bot's own work or ready for a slot, daemon-wide. A submission that would wait past the bound answers `pending_limit` and writes nothing; one that starts at once is never refused by it. | none |
 | `--max-pending-bytes` | UTF-8 bytes of those waiting submissions: their prompts and the words they quote, which wait with them. | none |
 | `--max-input-bytes` | Bytes of request lines every session together has read and the daemon has not yet taken up. A line is read on credit for its first 4 KiB, and one that goes on waits for credit for the longest line (8 MiB) at once and gives back what it did not use, so readers never each hold part of what they need; an eighth of the bound is kept for lines that end within 4 KiB, so interrupts, renewals and status reads get in while long submits wait. At least one longest line and its reserve. Zero is unbounded. | a sixteenth of physical memory, at least 64 MiB |
-| `--max-readers` | Most store reader connections, each on its own thread and opened as reads wait for one, for the reads clients ask for that decide nothing ([observation reads](#observation-reads)), which take all but one, and for turns' own reads. At least 1. | one per logical CPU |
+| `--max-readers` | Most store reader connections, each on its own thread and opened as reads wait for one, for the reads clients ask for that decide nothing ([observation reads](#observation-reads)), whose bots' reads take all but one, and for turns' own reads; a person's reads may open one more. At least 1. | one per logical CPU |
 | `--max-load` | The 1-minute load average at which new foreground and background commands wait while one of the daemon's is running, as make's `-l`: never while none is, so a loaded machine slows the fleet and never stops it, and `--max-processes` stays the bound behind it. One thread reads the load each second; waiters hold no slot, go in the order they came, and take a freed slot only if the gate still admits them. A call that would be refused (forbidden, asked about with no gate, an escape no gate allows) is answered at once, never held; a gated one waits for its verdict instead, so a denial comes back as soon as it is given, and one allowed starts then. A round's calls that run together are let in or held whole. A foreground command held past 1.5 s parks its turn before the call (or the batch it starts with) starts: one commit, `turn_waiting` with `{call_id, load: true, deadline_ms}` (also its view's `waiting_on`), no task, no active slot, and it survives restart. The gate's next admitting reading wakes every parked turn once the load falls, or the oldest alone on a loaded machine where none of the daemon's commands runs; a turn whose round has a later gated call is woken at that call's lapse too. A fraction is kept. Zero is no gate. Reported in `ready` as `limits.load`, `null` for none (protocol 44). | none (the agent CLI passes `cpus * 2`) |
 | `--max-connecting` | Provider requests awaiting response headers, a Bedrock Runtime call's body digest included. Established streams are not capped. Both providers hold headers until the first token, so a permit is held for the whole time to first token; a bound of N caps throughput at N calls per first-token latency. | none |
 | `--stall-timeout` | How long an established provider stream may go without a content frame before the attempt fails as `provider_stream_stalled` and is retried. Keepalives do not count; a connection that sends no bytes at all, keepalives included, fails sooner, after 2 minutes. Whole seconds, `1s` to `24h`. `[daemon] stall_timeout` in `~/.agent/config.toml` sets it, as a duration such as `"15m"`. | `10m` |
@@ -1360,7 +1364,8 @@ One process uses a Tokio I/O runtime with one scheduler thread, one shared reqwe
 client, and asynchronous agent tasks. Each client session drains its output
 independently (a thread for stdio, a task per socket). Durable mode adds one
 storage worker for all bots, a pool of storage readers (one open when
-quiet, at most `--max-readers`), and one reader per session.
+quiet, at most `--max-readers` and one more for a person's reads), and one
+reader per session.
 These are threads and tasks, not one process per bot. A storage reader is a
 SQLite connection of its own in query-only mode on its own thread; it serves
 reads whose result is bytes for a caller, today the batches of context items
@@ -1499,17 +1504,27 @@ operations.
 Reads that decide nothing run beside the service loop, not in it:
 `history_nodes`, `history_items`, `history_search`, `turns`, `bots`,
 `events`, `message_pairs`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
-connections (at most `--max-readers`, one per logical CPU by default; WAL
+connections (at most `--max-readers`, one per logical CPU by default, and
+one more for a person's reads, below; WAL
 readers do not block each other or the writer). One reader opens with the
 store; another opens when a read is queued with no reader free to take
 it, and one past the first closes after 30 seconds without a read, so a
 quiet daemon holds one and a busy one widens on its own. The readers that
 are open share one 2 MiB page cache budget equally: an idle reader takes
 its new share as soon as one opens or closes, a busy one as its read ends
-(`stats` shows the shares held as `readers.cache_kib`). They take at most all but one of
-the connections, the rest waiting in the order they came, so a turn's own
-reads (its context, a compaction plan) always find one free, as Kubernetes'
-API Priority and Fairness keeps seats for each priority level. Meanwhile the loop serves every other
+(`stats` shows the shares held as `readers.cache_kib`). As Kubernetes'
+API Priority and Fairness keeps seats for each priority level, every read
+is a person's or bots': a person's when the session that asked for it
+is (a window's, a command line's), bots' otherwise (a turn's own, a bot's
+own socket's, a session whose `hello` said `"priority":"bots"`, and the
+daemon's own chores). Bots' observation reads and follows' replay pages
+take at most all of the connections but one, the rest waiting in the order
+they came, so a turn's own reads (its context, a compaction plan) always
+find one free, and bots' reads together take at most all of them. A
+person's reads may take one seat and one connection more, a reader opening
+for them if need be, so a window's read never waits for bots' reads to
+end, however long a history search runs, and bots keep every reader they
+had. Meanwhile the loop serves every other
 session, so one client's deep history read or search across every bot
 holds up no other client's submit, interrupt or pause. The session that
 asked waits for its read's answer before its next request is taken, so its
@@ -4418,7 +4433,7 @@ on someone rather than on work still ends on a steer at once: a `wait`
 (`steered: true`, its handles pending), a call waiting for its approval,
 and a client's call one of whose steps waits on a gate, each lifted to
 the background as before (one its client yields is yielded, running or
-not, protocol 128); parked, a steer resumes the turn only for
+not, protocol 129); parked, a steer resumes the turn only for
 those, and a step that starts waiting on a gate while a steer waits wakes
 it (or the live turn) then. What a client may yield is declared
 `"yields": true` in place of `lift`.
@@ -4443,7 +4458,7 @@ call of a tool declared `yields` (protocol 92; `lift` before) yields: any
 other tool's is `call_not_yieldable`, and one answered, lifted or out of time already is
 `no_pending_call`.
 
-Protocol version 128 has a steer yield such a call: a call of a tool
+Protocol version 129 has a steer yield such a call: a call of a tool
 declared `yields` still waiting for its answer, running or with a step
 waiting on a gate, has its client asked to yield it. Before, a steer left
 a running script alone until its `yield_time_ms`, and lifted one whose
