@@ -224,9 +224,9 @@ pub fn ring() -> Result<(), String> {
     crate::scheduler::ring()
 }
 
-/// Wake the scheduler of `places` when it runs: a byte on its doorbell.
-/// Whether one was listening.
-pub(crate) fn poke(places: &Places) -> bool {
+/// Wake the scheduler of `places` when it runs, writing `bytes` on its
+/// doorbell. Whether one was listening.
+fn poke_bytes(places: &Places, bytes: &[u8]) -> bool {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     // No reader is ENXIO at once, never a wait.
@@ -234,12 +234,28 @@ pub(crate) fn poke(places: &Places) -> bool {
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(places.doorbell())
-        .and_then(|mut fifo| match fifo.write(&[1]) {
-            // A full pipe already has the scheduler's attention.
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(1),
+        .and_then(|mut fifo| match fifo.write(bytes) {
+            // A named ring may not fit even when a general ring does.
+            // A completely full pipe already gets a full pass.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => match fifo.write(&[1]) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(1),
+                done => done,
+            },
             done => done,
         })
         .is_ok()
+}
+
+/// Wake the scheduler of `places` when it runs: a byte on its doorbell.
+/// Whether one was listening.
+pub(crate) fn poke(places: &Places) -> bool {
+    poke_bytes(places, &[1])
+}
+
+/// Wake the scheduler of `places` for an ask queued on trigger `name`:
+/// atomic under `PIPE_BUF` (a valid name is at most 128 ASCII bytes).
+fn poke_ask(places: &Places, name: &str) -> bool {
+    poke_bytes(places, format!("?{name}\n").as_bytes())
 }
 
 /// Which daemon a trigger reaches: its store, which a fire may start the
@@ -1712,10 +1728,12 @@ pub fn on_store(places: &Places, store_id: &str) -> Vec<(Value, Vec<String>)> {
 pub fn on_store_until(places: &Places, store_id: &str) -> (Vec<(Value, Vec<String>)>, Option<i64>) {
     let now = now();
     let mut until: Option<i64> = None;
+    let mut live = std::collections::HashSet::new();
     let mut found: Vec<(Value, Vec<String>)> = triggers(places)
         .into_iter()
         .filter(|(t, _)| t.store_id == store_id)
         .map(|(t, job)| {
+            live.insert(t.name.clone());
             let mut row = t.json(&state(places, &t));
             t.say_gate_cannot_run(&job, &mut row);
             match t.at.map(|at| at + SLACK) {
@@ -1742,10 +1760,7 @@ pub fn on_store_until(places: &Places, store_id: &str) -> (Vec<(Value, Vec<Strin
         let Some(name) = file.to_str().and_then(|f| f.strip_suffix(".json")) else {
             continue;
         };
-        if valid_name(name).is_err()
-            || places.job(name).exists()
-            || found.iter().any(|(row, _)| row["name"] == name)
-        {
+        if valid_name(name).is_err() || live.contains(name) || places.job(name).exists() {
             continue;
         }
         let Some(mut row) = read_json(&places.last(name))
@@ -2056,7 +2071,7 @@ fn fire_as(
     reviewed: Option<&Reviewed>,
 ) -> Result<String, String> {
     valid_name(name)?;
-    let file = {
+    let (file, listening) = {
         let _lock = Lock::take(places)?;
         as_reviewed(places, name, reviewed)?;
         if !stored(&places.job(name)) {
@@ -2064,8 +2079,11 @@ fn fire_as(
         }
         ask(places, name, Ask::Fire)?
     };
-    // A scheduler not running yet is started, and finds the ask.
-    ring()?;
+    // Only start a missing scheduler. A second, general ring would
+    // have a running one read every definition and queue again.
+    if !listening {
+        ring()?;
+    }
     Ok(file)
 }
 
@@ -2153,13 +2171,13 @@ const AGAIN: &str = "again.";
 
 /// Ask for a fire: a file in the trigger's queue, written whole beside it
 /// first, so launchd never starts the job for half of one. Called under the
-/// lock, with the plist there.
-fn ask(places: &Places, name: &str, kind: Ask) -> Result<String, String> {
+/// lock, with the plist there. Its file name and whether a scheduler listened.
+fn ask(places: &Places, name: &str, kind: Ask) -> Result<(String, bool), String> {
     ask_as(places, name, kind.prefix(), "")
 }
 
 /// [`ask`], its file's name starting with `prefix`, holding `body`.
-fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<String, String> {
+fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<(String, bool), String> {
     static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file = format!(
         "{}{}.{}.{}",
@@ -2178,8 +2196,7 @@ fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<Strin
             let _ = std::fs::remove_file(&beside);
             format!("{}: {e}", asks.display())
         })?;
-    poke(places);
-    Ok(file)
+    Ok((file, poke_ask(places, name)))
 }
 
 /// An ask a fire took: out of the queue launchd watches, in the trigger's
@@ -3796,26 +3813,24 @@ fn gate(
     let end_group = || unsafe {
         libc::kill(-group, libc::SIGKILL);
     };
-    let until = std::time::Instant::now() + limit;
-    let said = loop {
-        match child.try_wait() {
-            Err(e) => break Err(format!("--if: {e}")),
-            Ok(Some(status)) if status.success() => break Ok(Ok(())),
-            Ok(Some(status)) if status.code() == Some(1) => {
-                break Ok(Err(format!("--if: {status}")));
-            }
-            Ok(Some(status)) => break Err(format!("--if: {status}")),
-            Ok(None) if std::time::Instant::now() > until => {
-                end_group();
-                let _ = child.wait();
-                break Err(format!("--if: ran past {}s", limit.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = done_tx.send(child.wait());
+    });
+    let said = match done_rx.recv_timeout(limit) {
+        Ok(Err(e)) => Err(format!("--if: {e}")),
+        Ok(Ok(status)) if status.success() => Ok(Ok(())),
+        Ok(Ok(status)) if status.code() == Some(1) => Ok(Err(format!("--if: {status}"))),
+        Ok(Ok(status)) => Err(format!("--if: {status}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("--if: ran past {}s", limit.as_secs()))
         }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("--if: wait ended".into()),
     };
     // With the group gone its stderr closes, unless something it started
     // left the group; what was read by then is what it said.
     end_group();
+    let _ = waiter.join();
     let _ = all_read.recv_timeout(Duration::from_millis(200));
     let wrote = wrote.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let wrote = String::from_utf8_lossy(&wrote);
@@ -4591,7 +4606,7 @@ fn again(
                 }
                 let to = places.asks(name).join(format!("{AGAIN}{}", ask.name()));
                 moved_ask(&ask.path, &to)?;
-                poke(places);
+                poke_ask(places, name);
                 Ok(())
             }
             None => {
@@ -6710,7 +6725,7 @@ pub(crate) mod tests {
         );
         // A `fire NAME` the new Sonny runs first sends, its row written.
         protocol.store(agent_client::PROTOCOL, SeqCst);
-        let first = ask(&w.places, &s.name, Ask::Fire).unwrap();
+        let (first, _) = ask(&w.places, &s.name, Ask::Fire).unwrap();
         assert_eq!(fire_next().unwrap().name(), first);
         assert_eq!(submits.load(SeqCst), 1);
         let row = &w.rows()[0];
@@ -6741,7 +6756,7 @@ pub(crate) mod tests {
         assert!(queued().is_empty());
         // A `fire NAME` keeps its ask through it: the same ask, its result
         // where that `fire` waits for it.
-        let file = ask(&w.places, &s.name, Ask::Fire).unwrap();
+        let (file, _) = ask(&w.places, &s.name, Ask::Fire).unwrap();
         fire_next();
         assert_eq!(queued(), [format!("{AGAIN}{file}")]);
         assert!(!w.places.taking(&s.name).join(&file).exists());
@@ -7973,5 +7988,21 @@ pub(crate) mod tests {
         // No automations: the scheduler is not asked.
         let none = with_read(json!({"automations": []}), || panic!("asked"));
         assert!(none.get(NOT_RUNNING).is_none() && none.get(STATE_UNKNOWN).is_none());
+    }
+
+    #[test]
+    fn running_an_automation_sends_only_its_named_ring() {
+        let w = World::new("ask-ring");
+        let s = trigger();
+        w.install(&s).unwrap();
+        // Capture every write without installing the scheduler's signal handler.
+        let bell = w.places.doorbell();
+        std::fs::File::create(&bell).unwrap();
+        let file = fire_now(&w.places, &s.name, &|| panic!("general ring")).unwrap();
+        assert!(w.places.asks(&s.name).join(file).exists());
+        assert_eq!(
+            std::fs::read_to_string(bell).unwrap(),
+            format!("?{}\n", s.name)
+        );
     }
 }
