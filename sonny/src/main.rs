@@ -22737,11 +22737,34 @@ impl App {
         self.write(async move {
             let mut sent = Vec::new();
             let mut refused = false;
+            let mut waiting: Option<(Value, Value)> = None;
             for mut message in messages {
+                // The first held command was to start a turn for the rest
+                // to join. If it queued instead, steers would overtake it
+                // and go to an unrelated turn. Queue behind it, as on Tab.
+                if message.steer
+                    && let Some((model, workspace)) = &waiting
+                {
+                    message.steer = false;
+                    message.queue = true;
+                    message.submitted["delivery"] = json!("queue");
+                    message.submitted["model"] = model.clone();
+                    message.submitted["workspace"] = workspace.clone();
+                }
                 let reply = match refused {
                     true => Err(String::new()),
                     false => submit_message(&client, &mut message).await,
                 };
+                if sent.is_empty()
+                    && matches!(message.then, Then::Held)
+                    && message.queue
+                    && reply.as_ref().is_ok_and(|r| r["turn"].is_null())
+                {
+                    waiting = Some((
+                        message.submitted["model"].clone(),
+                        message.submitted["workspace"].clone(),
+                    ));
+                }
                 refused |= reply.is_err();
                 sent.push((message, reply));
             }
@@ -37705,6 +37728,45 @@ mod tests {
             *sent.lock().unwrap(),
             ["You asked (ask:1/c0): Bump it?\n\n> Keep the old one."]
         );
+    }
+
+    #[tokio::test]
+    async fn held_commands_and_the_prompt_cannot_overtake_the_first_queued_command() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = daemon_answering(move |asked| {
+            if asked["op"] != "submit" {
+                return json!({});
+            }
+            let mut sent = seen.lock().unwrap();
+            sent.push(asked.clone());
+            json!({"message":sent.len()+1, "status":"queued"})
+        })
+        .await;
+        let mut app = app(client);
+        app.turn_model = Some("other/large".into());
+        app.move_to = Some("/moved".into());
+        for name in ["first", "second"] {
+            app.unsent.push(user_shell::record(&user_shell::Ran {
+                command: name.into(),
+                exit: 0,
+                output: String::new(),
+                seconds: 0.0,
+            }));
+        }
+        app.input.set("Compare them");
+        app.submit().await;
+        app.beside_done().await;
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(app.queued, [2, 3, 4]);
+        for (i, request) in sent.iter().enumerate() {
+            assert_eq!(request["delivery"], "queue");
+            assert_eq!(request["model"], "other/large");
+            assert_eq!(request["workspace"], "/moved");
+            assert_eq!(request["origin"].as_str(), (i < 2).then_some("shell"));
+        }
+        assert_eq!(words_sent(&sent[2]), "Compare them");
     }
 
     #[tokio::test]
