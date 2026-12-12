@@ -27183,11 +27183,22 @@ impl App {
         self.height = size.height as usize;
         // A short pane keeps the rows around the cursor, where typing goes on.
         let room = (size.height as usize).saturating_sub(VIEWPORT as usize - 1);
-        // A streamed first line can show before its newline or message.
-        let mut open_rows = self.open_last_rows(width.min(measure()), room + 1);
+        // The open reply belongs at the end of the conversation, not
+        // under whatever older rows the person has scrolled to. Even
+        // there its first visible words retire a composer prediction.
+        let hidden_reply = self.live.is_some() && self.screen.reading();
+        let mut open_rows = if hidden_reply && self.prediction_stale {
+            Vec::new()
+        } else {
+            self.open_last_rows(width.min(measure()), room + 1)
+        };
         if !self.prediction_stale && !transcript::shows_nothing(&open_rows) {
             self.new_reply();
         }
+        if hidden_reply {
+            open_rows.clear();
+        }
+        let reply_rows = open_rows.len();
         let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
@@ -27816,6 +27827,7 @@ impl App {
                 self.screen
                     .spare_row(open_rows.first().is_none_or(|row| row.width() == 0));
                 self.screen.render(history, frame.buffer_mut(), file);
+                self.screen.live_below(hidden_reply, reply_rows);
                 // The conversation read again, or read back to its first
                 // row while older rows are read: the sign, muted, on the
                 // row above the first if there is room, else on the first
@@ -32068,6 +32080,133 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         (app, notch)
+    }
+
+    #[tokio::test]
+    async fn reading_back_keeps_the_whole_view_while_a_reply_streams() {
+        let reply = "Both totals match. The last entry includes the delivery charge.";
+        let mut app = app(daemon_with(json!({
+            "2": {"role":"assistant","content":[{"type":"output_text","text":reply}]}
+        }))
+        .await);
+        app.verbose = true;
+        app.commit((1..=50).map(|n| Line::from(format!("Entry {n}"))).collect());
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(40, 20))).unwrap();
+        let read = |app: &mut App, terminal: &mut Terminal<Shot>| {
+            app.draw(terminal).unwrap();
+            // Include the open row, but not the status or composer.
+            let area = terminal.backend().0.buffer().area;
+            (0..area.height - VIEWPORT + 1)
+                .map(|y| drawn_row(terminal, area, y).0.trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let latest = read(&mut app, &mut terminal);
+        app.key(Event::Key(KeyCode::PageUp.into())).await;
+        let older = read(&mut app, &mut terminal);
+        assert_ne!(older, latest);
+        let mut page = screen::Screen::default();
+        page.push(vec![Line::from("Previous page")]);
+        app.screen.prepend(1, page);
+        assert_eq!(read(&mut app, &mut terminal), older);
+        use event::{MouseButton::Left, MouseEventKind};
+        for (column, kind) in [
+            (2, MouseEventKind::Down(Left)),
+            (9, MouseEventKind::Drag(Left)),
+        ] {
+            app.screen.mouse(event::MouseEvent {
+                kind,
+                column,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        let selected = app.screen.selected().unwrap();
+        let said = |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"text":text});
+        for event in [
+            said("Checking"),
+            said(" the totals against the delivery notes.\nNext line."),
+            turn_event(
+                "tool_started",
+                1,
+                json!({"call_id":"c","name":"shell","arguments":r#"{"command":"ls"}"#}),
+            ),
+            turn_event("tool_completed", 1, json!({"call_id":"c"})),
+            said("Both totals"),
+            turn_event("message", 1, json!({"node":2})),
+            turn_event("turn_finished", 1, json!({"status":"completed"})),
+        ] {
+            app.daemon(event).await;
+            assert_eq!(read(&mut app, &mut terminal), older);
+            assert_eq!(app.screen.selected().as_ref(), Some(&selected));
+        }
+        app.key(Event::Key(KeyCode::End.into())).await;
+        let latest = read(&mut app, &mut terminal).join("\n");
+        assert_eq!(latest.matches("Both totals match.").count(), 1);
+        assert!(latest.contains("delivery charge."), "{latest}");
+    }
+
+    #[tokio::test]
+    async fn reading_back_during_a_tall_stream_stays_detached_until_the_wheel_returns() {
+        let (mut app, notch) = wheel_app().await;
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        let said = |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"text":text});
+        app.daemon(said("One\nTwo\nThree\nFour\nFive\nSix")).await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Six").is_some());
+        app.key(notch).await;
+        app.draw(&mut terminal).unwrap();
+        let reading = app.screen.in_view();
+        app.daemon(said("\nSeven")).await;
+        app.draw(&mut terminal).unwrap();
+        assert_eq!(app.screen.in_view(), reading);
+        assert!(drawn_at(&terminal, "Seven").is_none());
+        app.screen.scroll(-1);
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Seven").is_none());
+        // A reply longer than half the window spills into history.
+        let reading = app.screen.in_view();
+        app.daemon(said("\nEight\nNine\nTen\nEleven\nTwelve\nThirteen"))
+            .await;
+        app.draw(&mut terminal).unwrap();
+        assert_eq!(app.screen.in_view(), reading);
+        app.screen.scroll(-100);
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Thirteen").is_some());
+        app.daemon(said("\nFourteen")).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Fourteen").is_some());
+    }
+
+    #[tokio::test]
+    async fn reading_back_to_a_short_history_does_not_bounce_back_to_a_tall_reply() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.commit((1..=8).map(|n| Line::from(format!("Entry {n}"))).collect());
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(40, 20))).unwrap();
+        let said = |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"text":text});
+        app.daemon(said("One\nTwo\nThree\nFour\nFive\nSix\nSeven"))
+            .await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_none());
+        app.key(Event::Key(KeyCode::PageUp.into())).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_some());
+        app.daemon(said("\nEight")).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_some());
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status":"completed"}),
+        ))
+        .await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_some());
+        app.key(Event::Key(KeyCode::PageDown.into())).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Eight").is_some());
     }
 
     #[tokio::test]
