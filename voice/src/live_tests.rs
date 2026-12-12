@@ -8,13 +8,79 @@ use crate::session::Outcome;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+/// Said to the stand-in, a ping.
+const PING: &str = "ping";
+
+/// Holds a connection's writes while closed: a writer stuck on a slow
+/// network, its reads going on.
+#[derive(Default)]
+pub(super) struct Gate {
+    closed: std::sync::atomic::AtomicBool,
+    held: std::sync::atomic::AtomicBool,
+    waker: futures_util::task::AtomicWaker,
+}
+
+impl Gate {
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.closed.store(false, Ordering::SeqCst);
+        self.waker.wake();
+    }
+
+    /// Whether a write has waited on it since it closed.
+    fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+}
+
+pub(super) struct Gated<T>(pub T, pub Arc<Gate>);
+
+impl<T: AsyncRead + Unpin> AsyncRead for Gated<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Gated<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.1.waker.register(cx.waker());
+        if self.1.closed.load(Ordering::SeqCst) {
+            self.1.held.store(true, Ordering::SeqCst);
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 
 /// One session the stand-in took.
 struct Taken {
@@ -84,19 +150,31 @@ async fn mock(refuse: Option<u16>) -> (u16, mpsc::UnboundedReceiver<Taken>) {
                     .unwrap();
                 tokio::spawn(async move {
                     while let Some(event) = said.recv().await {
-                        // A string is sent as it is, read or not.
-                        let text = match event {
-                            Value::String(text) => text,
-                            event => event.to_string(),
+                        // A string is sent as it is, read or not; `PING`
+                        // goes as a ping.
+                        let message = match event {
+                            Value::String(text) if text == PING => {
+                                Message::Ping(PING.as_bytes().into())
+                            }
+                            Value::String(text) => Message::text(text),
+                            event => Message::text(event.to_string()),
                         };
-                        if up.send(Message::text(text)).await.is_err() {
+                        if up.send(message).await.is_err() {
                             return;
                         }
                     }
                 });
                 while let Some(Ok(message)) = down.next().await {
-                    if let Message::Text(text) = message {
-                        let _ = events_tx.send(serde_json::from_str(text.as_str()).unwrap());
+                    match message {
+                        Message::Text(text) => {
+                            let _ = events_tx.send(serde_json::from_str(text.as_str()).unwrap());
+                        }
+                        Message::Pong(data) => {
+                            let _ = events_tx.send(
+                                json!({"type": "pong", "data": String::from_utf8_lossy(&data)}),
+                            );
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -167,8 +245,13 @@ impl Run {
 }
 
 fn run(port: u16) -> Run {
+    run_gated(port, None)
+}
+
+fn run_gated(port: u16, gate: Option<Arc<Gate>>) -> Run {
     let url = url::Url::parse(&format!("ws://127.0.0.1:{port}/v1/live/sessions")).unwrap();
-    let endpoint = Endpoint::at(url, "sk-test".into()).unwrap();
+    let mut endpoint = Endpoint::at(url, "sk-test".into()).unwrap();
+    endpoint.gate = gate;
     let (link, audio): (AudioLink, AudioEnd) = AudioLink::pair(64);
     let (seen_tx, seen) = mpsc::unbounded_channel();
     let (window, window_rx) = mpsc::unbounded_channel();
@@ -678,31 +761,145 @@ async fn split_send_and_recv_delivers_downlink_speech_during_large_uplink_burst(
     assert_eq!(received, big);
 }
 
-#[tokio::test]
-async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
-    let (up, mut pending) = mpsc::channel(1);
+fn stalled(seats: usize) -> (live::LiveConn, mpsc::UnboundedReceiver<live::LiveUp>) {
+    let (up, pending) = mpsc::unbounded_channel();
     let (_down, down) = mpsc::unbounded_channel();
     let conn = live::LiveConn {
         up,
+        mic: Arc::new(tokio::sync::Semaphore::new(seats)),
         down,
         tasks: [tokio::spawn(async {}), tokio::spawn(async {})],
     };
+    (conn, pending)
+}
+
+/// What the writer takes next, written (its mic seat freed) as it is taken.
+fn written(pending: &mut mpsc::UnboundedReceiver<live::LiveUp>) -> String {
+    match pending.try_recv() {
+        Ok(live::LiveUp::Event { text, .. }) => text,
+        _ => panic!("expected an event"),
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
+    let (conn, mut pending) = stalled(1);
     assert!(conn.send_mic(&[1]));
     for _ in 0..100 {
         assert!(conn.send_mic(&[2]));
     }
-    let Some(live::LiveUp::Text(first)) = pending.recv().await else {
-        panic!("expected a microphone event")
-    };
-    assert_eq!(first, live::mic_event(&[1]).to_string());
+    assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
     assert!(pending.is_empty());
     assert!(conn.send_mic(&[3]));
-    let Some(live::LiveUp::Text(next)) = pending.recv().await else {
-        panic!("expected a microphone event")
-    };
-    assert_eq!(next, live::mic_event(&[3]).to_string());
+    assert_eq!(written(&mut pending), live::mic_event(&[3]).to_string());
     drop(pending);
     assert!(!conn.send_mic(&[4]));
+}
+
+/// The window's events queue in order among the mic frames, never
+/// dropped, the mic frames past their seats dropped.
+#[tokio::test]
+async fn a_stalled_writer_keeps_the_window_s_events_in_order() {
+    let (conn, mut pending) = stalled(1);
+    assert!(conn.send_mic(&[1]));
+    let first = json!({"type": "session.commentary.append", "content": "one"});
+    let second = json!({"type": "session.commentary.append", "content": "two"});
+    assert!(conn.send(&first));
+    assert!(conn.send_mic(&[2]));
+    assert!(conn.send(&second));
+    assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
+    assert_eq!(written(&mut pending), first.to_string());
+    assert_eq!(written(&mut pending), second.to_string());
+    assert!(pending.is_empty());
+}
+
+/// The real session with its writer held and speech playing: the window's
+/// append waits, a ping is read, and the person's first words flush the
+/// speaker before the writer moves; once it does, everything goes, in order.
+#[tokio::test]
+async fn a_held_writer_never_holds_the_person_s_words() {
+    let (port, mut taken) = mock(None).await;
+    let gate = Arc::new(Gate::default());
+    let mut run = run_gated(port, Some(gate.clone()));
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    let speech: Vec<u8> = std::iter::repeat_n(8192i16.to_le_bytes(), SPEAK_RATE as usize * 3)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_transcript.delta", "delta": "A long answer."}));
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    assert!(matches!(run.heard_by_audio().await, ToAudio::Speak(_)));
+
+    gate.close();
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] one".into(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.held() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the writer held");
+    session.say(json!(PING));
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Wait, stop.", "start_ms": 100}),
+    );
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    assert!(gate.held() && gate.closed.load(Ordering::SeqCst));
+
+    gate.open();
+    let mut told = Vec::new();
+    while told.len() < 2 {
+        told.push(session.next_not_audio().await);
+    }
+    let append = told
+        .iter()
+        .find(|e| e["type"] == "session.commentary.append")
+        .expect("the append");
+    assert!(
+        append["content"].as_str().unwrap().contains("[agent] one"),
+        "{append}"
+    );
+    assert!(told.iter().any(|e| e["type"] == "pong"), "{told:?}");
+}
+
+/// Stopping with the writer held ends in the time a stop has.
+#[tokio::test]
+async fn a_held_writer_never_holds_a_stop() {
+    let (port, mut taken) = mock(None).await;
+    let gate = Arc::new(Gate::default());
+    let mut run = run_gated(port, Some(gate.clone()));
+    let (_session, _) = started(&mut run, &mut taken).await;
+    gate.close();
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] one".into(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.held() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the writer held");
+    let stop = tokio::time::Instant::now();
+    run.window.send(FromWindow::Stop).unwrap();
+    let (_, outcome) = run.ended().await;
+    assert!(matches!(outcome, Outcome::Stopped));
+    assert!(
+        stop.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        stop.elapsed()
+    );
 }
 
 /// End-to-end synthetic GPT-Live latency from 48 kHz mic capture through the
