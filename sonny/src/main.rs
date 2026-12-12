@@ -847,6 +847,10 @@ impl Drop for ProjectsOpen {
     }
 }
 
+/// Minimum gap between `.projects.json` writes while **Projects** stays open
+/// and agents churn, so running turns do not rewrite the file every two seconds.
+const PROJECTS_WRITE_EVERY: Duration = Duration::from_secs(10);
+
 /// What **Projects** counted, for its next read, as an informer's cache
 /// keeps what it listed: each project as counted.
 #[derive(Default)]
@@ -861,6 +865,13 @@ struct ProjectsState {
     /// The mark of every project as last kept beside the store, those
     /// counted again at each read among them: kept again once it moves.
     shown: u64,
+    /// Minimum interval between `.projects.json` disk writes while open
+    /// (`Duration::ZERO` flushes every change).
+    write_after: Duration,
+    /// When `.projects.json` was last scheduled to be written.
+    written_at: Option<Instant>,
+    /// Whether a change happened since `.projects.json` was last written.
+    dirty: bool,
 }
 
 /// What **Projects** counted, kept by the window once the page closes: the
@@ -959,7 +970,7 @@ impl App {
         self.pins.read_again(&self.woken);
         // What it read when last open shows at once, and is read again
         // from a new snapshot: only what moved since is.
-        let kept = match self.projects_kept.take() {
+        let mut kept = match self.projects_kept.take() {
             Some(mut kept) => {
                 kept.landed();
                 if !kept.projects.is_empty() {
@@ -995,6 +1006,7 @@ impl App {
                 }
             }
         };
+        kept.state.write_after = PROJECTS_WRITE_EVERY;
         self.projects = Some(Box::new(ProjectsOpen {
             view,
             job: kept.job,
@@ -1035,6 +1047,17 @@ impl App {
             picked: None,
         };
         kept.landed();
+        if kept.state.dirty && !kept.projects.is_empty() {
+            kept.state.dirty = false;
+            kept.state.written_at = Some(Instant::now());
+            let store = self.store();
+            let identity = self.client.identity().map(str::to_owned);
+            let each = kept.state.each.clone();
+            let shown = kept.projects.clone();
+            kept.state.writing = Some(tokio::task::spawn_blocking(move || {
+                keep_projects(&store, identity.as_deref(), &each, &shown);
+            }));
+        }
         self.projects_kept = Some(Box::new(kept));
     }
 
@@ -1340,6 +1363,16 @@ impl App {
         let pins = self.pins.names().to_vec();
         let mut state = std::mem::take(&mut open.state);
         open.job = Some(tokio::spawn(async move {
+            let mut listed = listed;
+            let missing: Vec<String> = (pins.iter())
+                .filter(|pin| !listed.iter().any(|agent| agent.name == **pin))
+                .cloned()
+                .collect();
+            if !missing.is_empty()
+                && let Ok(extra) = standing::rows(&client, &missing).await
+            {
+                listed.extend(extra.into_iter().map(Arc::new));
+            }
             let read = read_projects(
                 &client, &store, &listed, &bot, &asks, &approvals, &waiting, &pins, &mut state,
             )
@@ -1594,35 +1627,26 @@ async fn read_projects(
     let makers: HashMap<&str, &str> = (listed.iter())
         .map(|agent| (agent.name.as_str(), agent.maker()))
         .collect();
-    let mut under: HashMap<String, Vec<standing::Agent>> = HashMap::new();
+    let mut under: HashMap<String, Vec<&standing::Agent>> = HashMap::new();
     for bot in listed {
         under
             .entry(lead_of(&bot.name, &makers))
             .or_default()
-            .push((**bot).clone());
+            .push(&**bot);
     }
     for lead in leads {
         let Some(name) = project::lead_project(&lead.name) else {
             continue;
         };
-        let theirs: Vec<standing::Agent> = under.remove(&lead.name).unwrap_or_default();
+        let theirs: Vec<&standing::Agent> = under.remove(&lead.name).unwrap_or_default();
         // What it is counted from: its agents as listed, closed ones done,
         // those waiting on the person with their questions open, and its
         // file's title. One none of which moved is as it was counted, but
         // while one of its agents runs, which moves with no event, or where
         // it holds the window's own agent, whose row reads the window's own
         // questions.
-        let asking: Vec<(&str, usize)> = (theirs.iter())
-            .filter_map(|bot| Some((bot.name.as_str(), waiting.get(&bot.name)?.len())))
-            .collect();
         let titled = titles.named(&lead.name, lead.bot_id, lead.workspace.as_deref());
-        // Its pinned agents, whose rows it keeps: one pinned or unpinned
-        // since counts it again.
-        let pinned: Vec<&str> = (theirs.iter())
-            .filter(|bot| pins.contains(&bot.name))
-            .map(|bot| bot.name.as_str())
-            .collect();
-        let mark = project_mark(&theirs, &asking, &pinned, titled.as_deref());
+        let mark = project_mark(&theirs, waiting, pins, titled.as_deref());
         std::hash::Hash::hash(&(&lead.name, mark), &mut shown);
         let keeps = !theirs
             .iter()
@@ -1640,6 +1664,7 @@ async fn read_projects(
                 state.each.insert(lead.name.clone(), read);
             }
         }
+        let owned: Vec<standing::Agent> = theirs.iter().map(|agent| (*agent).clone()).collect();
         let scope = background::Scope {
             project: name.to_owned(),
             lead: lead.name.clone(),
@@ -1662,7 +1687,7 @@ async fn read_projects(
             client,
             store,
             scope,
-            &theirs,
+            &owned,
             &turns,
             &mut HashMap::new(),
             &mut HashMap::new(),
@@ -1700,7 +1725,7 @@ async fn read_projects(
         let agents = status::agents(if title.is_empty() { &called } else { &title }, &read.rows);
         // Each pinned agent's row as counted: its mark and its title.
         let pinned = (read.rows.iter())
-            .filter(|row| row.run.is_none() && pinned.contains(&row.bot.as_str()))
+            .filter(|row| row.run.is_none() && pins.iter().any(|pin| pin == &row.bot))
             .map(|row| projects::Pin {
                 bot: row.bot.clone(),
                 title: row.title.clone(),
@@ -1737,6 +1762,15 @@ async fn read_projects(
         if whole {
             state.shown = shown;
         }
+        state.dirty = true;
+    }
+    let writing_busy = state.writing.as_ref().is_some_and(|job| !job.is_finished());
+    let write_due = state
+        .written_at
+        .is_none_or(|at| at.elapsed() >= state.write_after);
+    if state.dirty && !writing_busy && write_due {
+        state.dirty = false;
+        state.written_at = Some(Instant::now());
         let each = state.each.clone();
         let identity = identity.map(str::to_owned);
         let found = found.clone();
@@ -1747,14 +1781,47 @@ async fn read_projects(
     Some((found, whole))
 }
 
+/// Hash a JSON value directly without heap-allocating a formatted string.
+fn hash_value(value: &Value, state: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(value).hash(state);
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(state),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                (0u8, u).hash(state);
+            } else if let Some(i) = n.as_i64() {
+                (1u8, i).hash(state);
+            } else if let Some(f) = n.as_f64() {
+                (2u8, f.to_bits()).hash(state);
+            }
+        }
+        Value::String(s) => s.hash(state),
+        Value::Array(items) => {
+            items.len().hash(state);
+            for item in items {
+                hash_value(item, state);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(state);
+            for (k, v) in map {
+                k.hash(state);
+                hash_value(v, state);
+            }
+        }
+    }
+}
+
 /// The mark of what a project is counted from ([`ProjectRead`]): every
 /// field of its agents as listed (whether each is closed, done, among
 /// them), those waiting on the person with their questions open, and its
 /// file's title.
 fn project_mark(
-    agents: &[standing::Agent],
-    asking: &[(&str, usize)],
-    pinned: &[&str],
+    agents: &[&standing::Agent],
+    waiting: &elsewhere::Questions,
+    pins: &[String],
     title: Option<&str>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -1777,14 +1844,28 @@ fn project_mark(
             workspace,
             profile,
             closed,
-        } = agent;
+        } = *agent;
         (name, bot_id, head, running_turn, status).hash(&mut mark);
-        waiting_on.to_string().hash(&mut mark);
+        hash_value(waiting_on, &mut mark);
         (last, started_ms, expire_ms, created_by, created_by_id).hash(&mut mark);
         (model, provider, workspace, profile, closed).hash(&mut mark);
     }
-    asking.hash(&mut mark);
-    pinned.hash(&mut mark);
+    let mut asking_count = 0usize;
+    for agent in agents {
+        if let Some(asks) = waiting.get(&agent.name) {
+            (agent.name.as_str(), asks.len()).hash(&mut mark);
+            asking_count += 1;
+        }
+    }
+    asking_count.hash(&mut mark);
+    let mut pinned_count = 0usize;
+    for agent in agents {
+        if pins.contains(&agent.name) {
+            agent.name.as_str().hash(&mut mark);
+            pinned_count += 1;
+        }
+    }
+    pinned_count.hash(&mut mark);
     title.hash(&mut mark);
     mark.finish()
 }
@@ -3185,10 +3266,53 @@ struct Passed {
     sandboxes: approvals::Sandboxes,
 }
 
-/// Every bot the daemon has, page by page; `None` when a page could not
-/// be read.
-async fn every_bot(client: &Client) -> Option<Vec<Value>> {
-    every_row(client, json!({})).await.ok()
+/// `lead` and every agent it made (and those they made), read via indexed
+/// `bots` queries (`names` for `lead`, then BFS over `created_by_id`), so
+/// `/permissions` never scans unrelated bots in the store; `None` when a
+/// page could not be read.
+async fn descendants_of(client: &Arc<Client>, lead: &str) -> Option<Vec<Value>> {
+    let root = every_row(client, json!({"names": [lead]})).await.ok()?;
+    let Some(lead_row) = root.into_iter().find(|bot| bot["name"] == lead) else {
+        return Some(Vec::new());
+    };
+    let lead_id = lead_row["bot_id"].as_i64();
+    let mut bots = vec![lead_row];
+    let Some(lead_id) = lead_id else {
+        return Some(bots);
+    };
+    let mut seen = std::collections::HashSet::from([lead_id]);
+    let mut frontier = vec![lead_id];
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for chunk in frontier.chunks(16) {
+            let mut set = tokio::task::JoinSet::new();
+            for &maker in chunk {
+                let client = client.clone();
+                set.spawn(async move {
+                    let rows = every_row(&client, json!({"created_by_id": maker})).await;
+                    (maker, rows)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                let (maker, Ok(rows)) = joined.ok()? else {
+                    return None;
+                };
+                for child in rows {
+                    if child["created_by_id"].as_i64() != Some(maker) {
+                        continue;
+                    }
+                    if let Some(id) = child["bot_id"].as_i64()
+                        && seen.insert(id)
+                    {
+                        next.push(id);
+                        bots.push(child);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    Some(bots)
 }
 
 /// One pass of a `/permissions` pick over the agents `lead` made and
@@ -3220,7 +3344,7 @@ async fn spread_pass(
     let lead_set = lead_set
         && (client.request("inspect", json!({"bot": lead})).await)
             .is_ok_and(|record| record["configure_pending"].is_null());
-    let listing = every_bot(&client).await;
+    let listing = descendants_of(&client, &lead).await;
     let listed = listing.is_some();
     let bots = listing.unwrap_or_default();
     let made: Vec<Value> = match listed {
@@ -6952,6 +7076,11 @@ enum Switching {
         picks: Option<Box<fuzzy::Picks>>,
         whole: bool,
     },
+    /// Matching closed agents loaded lazily once typing finds no open match.
+    Closed {
+        query: String,
+        agents: Vec<switch::Agent>,
+    },
     /// What the window says instead.
     Failed(String),
 }
@@ -7199,11 +7328,7 @@ fn row_mark(bot: &standing::Agent) -> u64 {
         bot.closed,
     )
         .hash(&mut mark);
-    match &bot.waiting_on {
-        Value::Null => None,
-        on => Some(on.to_string()),
-    }
-    .hash(&mut mark);
+    hash_value(&bot.waiting_on, &mut mark);
     if bot.running_turn.is_some() {
         bot.head.hash(&mut mark);
     }
@@ -9037,6 +9162,32 @@ async fn every_row(client: &Client, ask: Value) -> agent_client::Result<Vec<Valu
 
 async fn bots_named(client: &Client, pattern: &str) -> Option<Vec<Value>> {
     every_row(client, json!({"name": pattern})).await.ok()
+}
+
+/// A SQLite `GLOB` pattern matching a superset of every bot name
+/// [`fuzzy::find`] can match for `query`, staying within the daemon's
+/// 256-byte `name` filter bound so closed bots are filtered in SQLite.
+fn fuzzy_glob(query: &str) -> Option<String> {
+    let mut glob = String::from("*");
+    for ch in query.chars() {
+        if ch.is_ascii_alphabetic() {
+            if glob.len() + 5 > 256 {
+                break;
+            }
+            glob.push('[');
+            glob.push(ch.to_ascii_lowercase());
+            glob.push(ch.to_ascii_uppercase());
+            glob.push(']');
+            glob.push('*');
+        } else if ch.is_ascii() && !matches!(ch, '*' | '?' | '[' | ']') {
+            if glob.len() + 2 > 256 {
+                break;
+            }
+            glob.push(ch);
+            glob.push('*');
+        }
+    }
+    (glob.len() > 1).then_some(glob)
 }
 
 /// What a lead's windows are named from: its project, the lead, what
@@ -21582,16 +21733,31 @@ impl App {
                 self.width = width as usize;
                 return;
             }
-            match agents.event(&event) {
-                list::Act::Close => self.agents = None,
+            let search = match agents.event(&event) {
+                list::Act::Close => {
+                    self.agents = None;
+                    None
+                }
                 list::Act::Take(_) => {
                     let chosen = agents.chosen();
                     self.agents = None;
                     if let Some(bot) = chosen {
                         self.switch_picked(bot);
                     }
+                    None
                 }
-                list::Act::Stay | list::Act::Other => {}
+                list::Act::Stay | list::Act::Other => {
+                    let filter = agents.filter();
+                    (agents.reading.is_none()
+                        && !filter.is_empty()
+                        && agents.chosen().is_none()
+                        && !agents.closed_searched(filter)
+                        && self.switch_reading.is_none())
+                    .then(|| filter.to_owned())
+                }
+            };
+            if let Some(query) = search {
+                self.switch_search_closed(query);
             }
             return;
         }
@@ -22440,8 +22606,8 @@ impl App {
             let (send, receive) = tokio::sync::oneshot::channel();
             let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
             tokio::spawn(async move {
-                let reach =
-                    (every_bot(&client).await).map(|bots| approvals::Reach::of(&bots, &bot));
+                let reach = (descendants_of(&client, &bot).await)
+                    .map(|bots| approvals::Reach::of(&bots, &bot));
                 let _ = send.send(reach);
                 woken.notify_one();
             });
@@ -26028,10 +26194,15 @@ impl App {
                 return;
             };
             let mut picks = Some(Box::new(picks));
-            // The project's own, which lead the list: shown while the
-            // rest is read.
+            // The project's own open agents, which lead the list: shown while
+            // the rest of the open agents are read.
             if let Some(project) = &project {
-                let bots = match every_row(&client, json!({"name": format!("{project}.*")})).await {
+                let bots = match every_row(
+                    &client,
+                    json!({"name": format!("{project}.*"), "open": true}),
+                )
+                .await
+                {
                     Ok(bots) => bots,
                     Err(error) => {
                         say(Switching::Failed(error.to_string()));
@@ -26055,13 +26226,58 @@ impl App {
                     return;
                 }
             }
-            let bots = match every_row(&client, json!({})).await {
+            let mut bots = match every_row(&client, json!({"open": true})).await {
                 Ok(bots) => bots,
                 Err(error) => {
                     say(Switching::Failed(error.to_string()));
                     return;
                 }
             };
+            let need_closed = if typed.is_empty() {
+                None
+            } else {
+                let query = fuzzy::Query::new(&typed);
+                let open_matched = bots.iter().any(|bot| {
+                    bot["expire_ms"].is_null()
+                        && bot["name"].as_str().is_some_and(|name| {
+                            !project::is_internal(name)
+                                && !workflow::is_worker(name)
+                                && query.find(name).is_some()
+                        })
+                });
+                (!open_matched).then(|| fuzzy_glob(&typed)).flatten()
+            };
+            if let Some(glob) = need_closed {
+                let Ok((agents, pick, closed, read)) = built(bots.clone(), titles).await else {
+                    say(Switching::Failed("the list was dropped".into()));
+                    return;
+                };
+                titles = read;
+                let part = Switching::List {
+                    typed: typed.clone(),
+                    agents,
+                    pick,
+                    closed,
+                    picks: picks.take(),
+                    whole: false,
+                };
+                if !say(part) {
+                    return;
+                }
+                if let Ok(extra) = every_row(&client, json!({"name": glob})).await {
+                    let have: std::collections::HashSet<String> = (bots.iter())
+                        .filter_map(|bot| bot["name"].as_str().map(str::to_owned))
+                        .collect();
+                    for bot in extra {
+                        if bot["name"]
+                            .as_str()
+                            .is_some_and(|name| !have.contains(name))
+                        {
+                            bots.push(bot);
+                        }
+                    }
+                }
+            }
             let Ok((agents, pick, closed, _)) = built(bots, titles).await else {
                 say(Switching::Failed("the list was dropped".into()));
                 return;
@@ -26083,6 +26299,48 @@ impl App {
             Some(name) => self.switching_to = Some((name, Instant::now())),
             None => self.agents = Some(switch::Picker::reading(&self.bot, Instant::now())),
         }
+    }
+
+    /// Lazily search closed bots matching `query` via a SQLite `GLOB` pattern
+    /// once typing in `/switch` finds no open match.
+    fn switch_search_closed(&mut self, query: String) {
+        let Some(glob) = fuzzy_glob(&query) else {
+            if let Some(picker) = &mut self.agents {
+                picker.mark_closed_searched(&query);
+            }
+            return;
+        };
+        let (client, woken, me) = (self.client.clone(), self.woken.clone(), self.bot.clone());
+        let (store, project, workspace, beside) = (
+            self.store(),
+            self.project.clone(),
+            self.workspace.clone(),
+            self.beside(),
+        );
+        let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let bots = every_row(&client, json!({"name": glob}))
+                .await
+                .unwrap_or_default();
+            let agents = tokio::task::spawn_blocking(move || {
+                let mut titles = crate::title::Titles::read(&store);
+                switch::listed(
+                    &bots,
+                    |_| false,
+                    |bot| titles.of(bot),
+                    &me,
+                    project.as_deref(),
+                    &workspace,
+                    beside.as_deref(),
+                )
+                .0
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tell.send(Switching::Closed { query, agents });
+            woken.notify_one();
+        });
+        self.switch_reading = Some((self.acted, true, told));
     }
 
     /// What `/switch` read, as it comes: the window goes to the agent
@@ -26109,6 +26367,14 @@ impl App {
                     self.switch_reading = None;
                     self.carry_draft = true;
                     self.switch_window(bot);
+                    return;
+                }
+                Switching::Closed { query, agents } => {
+                    self.switch_reading = None;
+                    if let Some(picker) = &mut self.agents {
+                        picker.mark_closed_searched(&query);
+                        picker.add_agents(agents);
+                    }
                     return;
                 }
                 Switching::Failed(said) => {
@@ -26139,7 +26405,10 @@ impl App {
             match &mut self.agents {
                 // Open already: what came fills it in.
                 Some(picker) if picker.reading.is_some() => {
-                    picker.refill(agents, pick, picks, whole)
+                    picker.refill(agents, pick, picks, whole);
+                    if whole && !typed.is_empty() {
+                        picker.mark_closed_searched(&typed);
+                    }
                 }
                 // Closed since it opened, or another list over it.
                 Some(_) => {
@@ -26159,6 +26428,9 @@ impl App {
                         switch::Picker::of(agents, pick, picks.unwrap_or_default(), &self.bot);
                     picker.reading = named.filter(|_| !whole);
                     if !typed.is_empty() {
+                        if whole {
+                            picker.mark_closed_searched(&typed);
+                        }
                         picker.narrow(typed);
                     }
                     self.agents = Some(picker);
@@ -41085,6 +41357,207 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lineage_finds_multi_level_descendants_via_created_by_id_without_unfiltered_scan() {
+        let store = [
+            json!({"name": "b", "bot_id": 1, "running_turn": null}),
+            json!({"name": "b.task", "bot_id": 2, "created_by_id": 1, "running_turn": 7}),
+            json!({"name": "b.helper", "bot_id": 3, "created_by_id": 2, "running_turn": null}),
+            json!({"name": "b.sub", "bot_id": 4, "created_by_id": 3, "running_turn": 9}),
+            json!({"name": "other.lead", "bot_id": 100, "running_turn": 5}),
+            json!({"name": "other.task", "bot_id": 101, "created_by_id": 100, "running_turn": 6}),
+        ];
+        let asks = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = asks.clone();
+        let client = daemon_serving(json!({}), move |request| {
+            if request["op"] == "bots" {
+                seen.lock().unwrap().push(request.clone());
+                if let Some(names) = request["names"].as_array() {
+                    let bots: Vec<Value> = (store.iter())
+                        .filter(|bot| names.iter().any(|n| n == &bot["name"]))
+                        .cloned()
+                        .collect();
+                    return json!({"bots": bots, "next_after": null});
+                }
+                if let Some(maker) = request["created_by_id"].as_i64() {
+                    let bots: Vec<Value> = (store.iter())
+                        .filter(|bot| bot["created_by_id"].as_i64() == Some(maker))
+                        .cloned()
+                        .collect();
+                    return json!({"bots": bots, "next_after": null});
+                }
+                panic!("lineage must never send unfiltered bots query: {request}");
+            }
+            json!({})
+        })
+        .await;
+        let bots = descendants_of(&client, "b").await.unwrap();
+        let reach = approvals::Reach::of(&bots, "b");
+        assert_eq!(reach, approvals::Reach { made: 3, busy: 2 });
+        let mut names: Vec<&str> = approvals::made_by(&bots, "b")
+            .into_iter()
+            .filter_map(|bot| bot["name"].as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["b.helper", "b.sub", "b.task"]);
+        let asks = asks.lock().unwrap();
+        assert!(
+            asks.iter()
+                .all(|req| { req["names"].is_array() || req["created_by_id"].is_i64() })
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_opens_with_open_true_and_lazily_searches_closed_bots_on_filter() {
+        let store = [
+            json!({"name": "b", "workspace": "/w/shop"}),
+            json!({"name": "shop.lead", "workspace": "/w/shop"}),
+            json!({"name": "shop.open", "workspace": "/w/shop"}),
+            json!({"name": "shop.archived", "workspace": "/w/shop", "closed_ms": 1}),
+        ];
+        let asks = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = asks.clone();
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            Some("bots") => {
+                seen.lock().unwrap().push(request.clone());
+                let open_only = request["open"] == true;
+                let pattern = request["name"].as_str();
+                let bots: Vec<Value> = (store.iter())
+                    .filter(|bot| !open_only || bot["closed_ms"].is_null())
+                    .filter(|bot| {
+                        pattern.is_none_or(|glob| {
+                            let name = bot["name"].as_str().unwrap_or("");
+                            lookout::subs::matches(glob, name)
+                                || glob.contains("[aA]") && name.contains("archived")
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                json!({"bots": bots, "next_after": null})
+            }
+            _ => json!({"approvals": [], "nodes": [], "items": [], "next_after": null}),
+        })
+        .await;
+        let mut app = app(client);
+        app.project = Some("shop".into());
+        app.workspace = "/w/shop".into();
+        app.input.set("/switch");
+        app.submit().await;
+        app.beside_done().await;
+        // Initial open only queries open:true and never loads closed bots.
+        {
+            let asks = asks.lock().unwrap();
+            assert!(!asks.is_empty());
+            assert!(asks.iter().all(|req| req["open"] == true), "{asks:?}");
+            let names: Vec<String> = (app.agents.as_ref().unwrap().rows().into_iter())
+                .map(|(a, _)| a.name.clone())
+                .collect();
+            assert!(!names.iter().any(|n| n == "shop.archived"));
+        }
+        // Typing a filter with no open match lazily queries closed bots by GLOB.
+        for ch in "arch".chars() {
+            app.key(Event::Key(KeyCode::Char(ch).into())).await;
+        }
+        app.beside_done().await;
+        assert_eq!(
+            app.agents.as_ref().and_then(|a| a.chosen()).as_deref(),
+            Some("shop.archived")
+        );
+        let asks = asks.lock().unwrap();
+        assert!(
+            asks.iter().any(|req| {
+                req.get("open").is_none()
+                    && req["name"].as_str().is_some_and(|g| g.contains("[aA]"))
+            }),
+            "{asks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn projects_debounces_disk_writes_while_open_and_flushes_on_close() {
+        let client = daemon_answering(|_| json!({"approvals": [], "nodes": [], "items": []})).await;
+        let home = std::env::temp_dir().join(unique("projects-debounce"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(&home).unwrap();
+        let agent = |name: &str, id: i64, head: i64| {
+            Arc::new(standing::Agent {
+                name: name.into(),
+                bot_id: Some(id),
+                head: Some(head),
+                workspace: Some(home.to_string_lossy().into_owned()),
+                last: Some(standing::Ended {
+                    turn: 1,
+                    status: "completed".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let mut listed = vec![agent("alpha.lead", 1, 1)];
+        let waiting = Default::default();
+        let mut state = ProjectsState {
+            write_after: PROJECTS_WRITE_EVERY,
+            ..Default::default()
+        };
+        // First read writes immediately.
+        let (found, _) = read_projects(
+            &client,
+            &store,
+            &listed,
+            "x.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        state.writing.take().unwrap().await.unwrap();
+        assert!(!state.dirty);
+        // Second change within debounce window marks dirty without spawning a write.
+        Arc::make_mut(&mut listed[0]).head = Some(2);
+        let (found2, _) = read_projects(
+            &client,
+            &store,
+            &listed,
+            "x.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert!(state.writing.is_none());
+        assert!(state.dirty);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found2.len(), 1);
+        // Closing Projects flushes the pending write.
+        let mut app = app(client);
+        app.options.store = store.clone();
+        let mut view = projects::View::new("alpha.lead");
+        view.set(found2, now_ms());
+        app.projects = Some(Box::new(ProjectsOpen {
+            view,
+            job: None,
+            read_at: None,
+            state,
+            whole: true,
+            waiting: Default::default(),
+            version: None,
+            pins: Vec::new(),
+            page: Rect::default(),
+            side: Rect::default(),
+        }));
+        app.close_projects();
+        let kept = app.projects_kept.as_mut().unwrap();
+        assert!(!kept.state.dirty);
+        kept.state.writing.take().unwrap().await.unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
     async fn a_permissions_pick_the_daemon_keeps_for_a_turn_s_end_is_not_yet_set() {
         // The lead's own change is kept for the end of its running turn, and
         // so is its task's: neither is set, so the task is tried again.
@@ -48318,7 +48791,11 @@ mod tests {
         // helper with one of its own a pass later.
         let client = daemon_answering(move |asked| match asked["op"].as_str() {
             Some("bots") => {
-                let pass = listed.fetch_add(1, Ordering::SeqCst);
+                let pass = if asked["names"].is_array() {
+                    listed.fetch_add(1, Ordering::SeqCst)
+                } else {
+                    listed.load(Ordering::SeqCst).saturating_sub(1)
+                };
                 let mut bots = vec![
                     json!({"name": "b", "bot_id": 2}),
                     json!({"name": "task", "bot_id": 3, "created_by_id": 2}),

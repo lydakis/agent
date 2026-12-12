@@ -652,7 +652,7 @@ async fn follow_rows(socket: &Path, book: &Book) {
         }
         let woken = Arc::new(Notify::new());
         let Some((client, follower, drain)) =
-            standing::follow_apart(socket, crate::EVERY_PROJECT, &woken).await
+            standing::follow_apart_open(socket, crate::EVERY_PROJECT, &woken).await
         else {
             return;
         };
@@ -1300,7 +1300,7 @@ struct Seeded {
 async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut needs = needs::Needs::default();
     let held = needs::listing(client, None).await.ok()?;
-    let listed = standing::list(client, "*.*").await.ok()?;
+    let listed = standing::list_open(client, "*.*").await.ok()?;
     let order = in_order(store, &listed);
     let named_as_sides: HashSet<String> = (listed.iter())
         .filter(|bot| {
@@ -3013,6 +3013,45 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(wish);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn seed_passes_open_true_and_still_catches_closed_running() {
+        let dir = std::env::temp_dir().join(crate::unique("elsewhere-seed-open"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        std::fs::write(&store, b"").unwrap();
+        let bots_requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = bots_requests.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["op"] == "bots" {
+                seen.lock().unwrap().push(request.clone());
+                if request["active"] == true {
+                    return json!({"bots": [
+                        {"name": "site.closing", "bot_id": 5, "running_turn": 9, "closed_ms": 1}
+                    ], "next_after": null});
+                }
+                assert_eq!(
+                    request["open"],
+                    json!(true),
+                    "seed must filter open:true: {request}"
+                );
+                return json!({"bots": [
+                    {"name": "site.lead", "bot_id": 1}
+                ], "next_after": null});
+            }
+            json!({"approvals": [], "relations": [], "next_after": null})
+        })
+        .await;
+        let seeded = seed(&client, &store).await.unwrap();
+        assert!(seeded.closed.contains("site.closing"));
+        let asks = bots_requests.lock().unwrap();
+        assert!(asks.iter().any(|r| r["open"] == true && r["name"] == "*.*"));
+        assert!(
+            asks.iter()
+                .any(|r| r["active"] == true && r["name"] == "*.*")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

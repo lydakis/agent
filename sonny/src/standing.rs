@@ -117,20 +117,12 @@ impl Agent {
 /// Every agent `pattern` names, every page: one closed is done, and a
 /// window lists it under Done.
 pub async fn list(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
-    let mut listed = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let mut ask = json!({"name": pattern, "limit": 256});
-        if let Some(after) = &after {
-            ask["after"] = json!(after);
-        }
-        let page: Page = client.request_as("bots", ask).await?;
-        listed.extend(page.bots);
-        match page.next_after {
-            Some(next) if after.as_ref() != Some(&next) => after = Some(next),
-            _ => return Ok(listed),
-        }
-    }
+    every(client, json!({"name": pattern, "limit": 256})).await
+}
+
+/// Every open (not closed) agent `pattern` names, every page.
+pub async fn list_open(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
+    every(client, json!({"name": pattern, "open": true, "limit": 256})).await
 }
 
 /// The rows of `names`, read by name, 256 a request: the agents that
@@ -194,6 +186,8 @@ pub struct Follower {
     woken: Arc<Notify>,
     /// Told when the follow reaches the present (`follow_live`).
     live: Arc<Notify>,
+    /// Whether snapshots list only open (not closed) agents.
+    open_only: bool,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -202,6 +196,21 @@ impl Follower {
     /// connection, waking `woken` when something arrives that the window
     /// has not taken.
     pub fn start(client: Arc<Client>, pattern: String, woken: Arc<Notify>) -> Self {
+        Self::start_mode(client, pattern, woken, false)
+    }
+
+    /// Like [`Follower::start`], listing only open (not closed) agents on
+    /// each snapshot so a store-wide follow does not download closed history.
+    pub fn start_open(client: Arc<Client>, pattern: String, woken: Arc<Notify>) -> Self {
+        Self::start_mode(client, pattern, woken, true)
+    }
+
+    fn start_mode(
+        client: Arc<Client>,
+        pattern: String,
+        woken: Arc<Notify>,
+        open_only: bool,
+    ) -> Self {
         let kept = Arc::new(Mutex::new(Kept {
             listing: true,
             ..Kept::default()
@@ -212,6 +221,7 @@ impl Follower {
             pattern.clone(),
             (kept.clone(), woken.clone()),
             Some(live.clone()),
+            open_only,
         ));
         Self {
             pattern,
@@ -219,6 +229,7 @@ impl Follower {
             kept,
             woken,
             live,
+            open_only,
             task,
         }
     }
@@ -259,6 +270,7 @@ impl Follower {
                         self.pattern.clone(),
                         (self.kept.clone(), self.woken.clone()),
                         None,
+                        self.open_only,
                     ));
                 }
             }
@@ -306,10 +318,10 @@ impl Follower {
     }
 }
 
-/// A connection of its own following the agents `pattern` names, with the
-/// task that takes its events to the follow; `woken` is told when
+/// A connection of its own following the open agents `pattern` names, with
+/// the task that takes its events to the follow; `woken` is told when
 /// something arrives, and when the connection goes.
-pub async fn follow_apart(
+pub async fn follow_apart_open(
     socket: &std::path::Path,
     pattern: &str,
     woken: &Arc<Notify>,
@@ -319,7 +331,7 @@ pub async fn follow_apart(
     tokio::task::JoinHandle<()>,
 )> {
     let (client, mut events) = Client::connect(socket).await.ok()?;
-    let follower = Arc::new(Mutex::new(Follower::start(
+    let follower = Arc::new(Mutex::new(Follower::start_open(
         client.clone(),
         pattern.to_owned(),
         woken.clone(),
@@ -353,6 +365,7 @@ async fn snapshot(
     pattern: String,
     (kept, woken): (Arc<Mutex<Kept>>, Arc<Notify>),
     mut live: Option<Arc<Notify>>,
+    open_only: bool,
 ) {
     if !is_glob(&pattern) {
         live = None;
@@ -366,15 +379,19 @@ async fn snapshot(
                 live = None;
             }
         }
-        if live.is_none()
-            && let Ok(listed) = list(&client, &pattern).await
-        {
-            let mut held = kept.lock().unwrap();
-            held.changes.snapshot = Some(listed);
-            held.listing = false;
-            drop(held);
-            woken.notify_one();
-            return;
+        if live.is_none() {
+            let listed = match open_only {
+                true => list_open(&client, &pattern).await,
+                false => list(&client, &pattern).await,
+            };
+            if let Ok(listed) = listed {
+                let mut held = kept.lock().unwrap();
+                held.changes.snapshot = Some(listed);
+                held.listing = false;
+                drop(held);
+                woken.notify_one();
+                return;
+            }
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_secs(30));
@@ -586,5 +603,27 @@ mod tests {
         let open = row(json!({"name": "shop.fix", "head": 4, "closed_ms": null, "unread": 2}));
         assert!(!open.closed);
         assert_eq!(open, agent("shop.fix", 4));
+    }
+
+    #[tokio::test]
+    async fn a_follow_open_only_passes_open_true_on_snapshot_and_after_a_gap() {
+        let (client, follows, listings) = listing_daemon().await;
+        let woken = Arc::new(Notify::new());
+        let mut follower = Follower::start_open(client, "*.*".into(), woken.clone());
+        nth_follow(&follows, 0).await;
+        assert!(follower.heard(&json!({"event": "follow_live", "bot": "*.*"})));
+        let _ = next_snapshot(&follower, &woken).await;
+        let first = listings.lock().unwrap()[0].clone();
+        assert_eq!(
+            first,
+            json!({"id": first["id"], "op": "bots", "name": "*.*", "open": true, "limit": 256})
+        );
+        assert!(follower.heard(&json!({"event": "pruned", "bot": "*.*", "before": 9})));
+        let _ = next_snapshot(&follower, &woken).await;
+        let second = listings.lock().unwrap()[1].clone();
+        assert_eq!(
+            second,
+            json!({"id": second["id"], "op": "bots", "name": "*.*", "open": true, "limit": 256})
+        );
     }
 }
