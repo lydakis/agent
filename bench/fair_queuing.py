@@ -39,11 +39,14 @@ def probing(path, ask, gap_s, stop, ready, times):
 
 class Probe:
     """Times one request at a time on its own session until stopped: an
-    `inspect`, or with `listing` a page of `bots`. It runs in a process of
-    its own, so parsing the flood's replies here never holds it up."""
+    `inspect`, a page of `bots`, or the newest page of a bot's history, as
+    a window reads an agent it switches to. It runs in a process of its
+    own, so parsing the flood's replies here never holds it up."""
 
-    def __init__(self, path, bot, gap_s, listing=False):
-        ask = ('bots', {'limit': 64}) if listing else ('inspect', {'bot': bot})
+    def __init__(self, path, bot, gap_s, kind='inspect'):
+        ask = {'inspect': ('inspect', {'bot': bot}),
+               'bots': ('bots', {'limit': 64}),
+               'history': ('history_nodes', {'bot': bot, 'limit': 64})}[kind]
         spawn = multiprocessing.get_context('spawn')
         self.stop, self.times, ready = spawn.Event(), spawn.Queue(), spawn.Event()
         self.process = spawn.Process(target=probing, daemon=True,
@@ -115,6 +118,11 @@ def floods(bench, count, flooder=0):
                     for i in range(count)],
         'search': [('history_search', {'bot': '*', 'query': 'Bench'})
                    for _ in range(count // 25)],
+        # A search across every bot's history for words in none of them,
+        # so each reads every history to its start, as an agent's search
+        # over a long history does.
+        'long_search': [('history_search', {'bot': '*', 'query': 'zebra quokka'})
+                        for _ in range(max(1, count // 500))],
         'create_delete': [pair for i in range(count // 2) for pair in (
             ('create', {'bot': f'flood{flooder}-{i}', 'workspace': str(bench.out),
                         'model': 'openai/synthetic-model', 'instructions': 'x', 'tools': []}),
@@ -136,8 +144,15 @@ def main():
     parser.add_argument('--kinds', default='inspect,events,bots,create_delete')
     # Sessions flooding at once, each with the whole flood.
     parser.add_argument('--flooders', type=int, default=1)
-    # The probe lists bots, a read itself, rather than inspecting one.
-    parser.add_argument('--probe-bots', action='store_true')
+    # What the probe asks: an inspect, a page of bots, or a page of history.
+    parser.add_argument('--probe', choices=('inspect', 'bots', 'history'), default='inspect')
+    parser.add_argument('--probe-bots', action='store_const', const='bots', dest='probe')
+    # The daemon binary; the repo's release build when left out.
+    parser.add_argument('--agent')
+    # The flooders say their reads are agents', as Sonny's tool host does.
+    # A daemon before protocol 127 refuses the hello, and their reads stay
+    # a person's, as every session's were.
+    parser.add_argument('--flooders-agents', action='store_true')
     # The daemon's store reader connections; its default when left out.
     parser.add_argument('--readers', type=int)
     # Finished turns each task gets first, and each prompt's bytes.
@@ -157,15 +172,18 @@ def main():
             deepen(bench, args.history_turns, args.history_bytes)
             results['deep'] = {'turns': args.history_turns, 'bytes': args.history_bytes,
                                   'setup_s': round(time.monotonic() - started, 1)}
-        probe = Probe(bench.socket, bench.tasks()[0], args.gap_ms / 1000, args.probe_bots)
+        probe = Probe(bench.socket, bench.tasks()[0], args.gap_ms / 1000, args.probe)
         time.sleep(args.quiet_s)
         results['alone'] = probe.done()
         flooders = [Conn(bench.socket) for _ in range(args.flooders)]
+        if args.flooders_agents:
+            for flooder in flooders:
+                flooder.many([('hello', {'program': 'bench', 'priority': 'agents'})])
         plans = [floods(bench, args.flood, index) for index in range(len(flooders))]
         for kind in plans[0]:
             if kind not in args.kinds.split(','):
                 continue
-            probe = Probe(bench.socket, bench.tasks()[0], args.gap_ms / 1000, args.probe_bots)
+            probe = Probe(bench.socket, bench.tasks()[0], args.gap_ms / 1000, args.probe)
             time.sleep(.2)
             replies = [None] * len(flooders)
 

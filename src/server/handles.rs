@@ -660,7 +660,7 @@ impl Handles {
     pub async fn settle_stored(
         &self,
         reader: &Reader,
-        seats: Option<&tokio::sync::Semaphore>,
+        seats: Option<&super::lane::Seats>,
         waiter: Waiter,
         generation: u64,
         handles: Vec<String>,
@@ -670,7 +670,7 @@ impl Handles {
                 return;
             }
             let seat = match seats {
-                Some(seats) => Some(seats.acquire().await.expect("seats are never closed")),
+                Some(seats) => Some(seats.take().await),
                 None => None,
             };
             for (text, found) in self.stored(reader, batch.to_vec()).await {
