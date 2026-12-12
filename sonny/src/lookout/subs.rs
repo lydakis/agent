@@ -795,17 +795,31 @@ pub fn taken(store: &Path, subscriber: &str) -> Value {
 
 /// A subscriber's subscriptions, as its file holds them.
 pub fn read(store: &Path, subscriber: &str) -> Vec<Sub> {
-    active(store, subscriber).0
+    active(store, subscriber, None).0
 }
 
 type Generation = Option<(i64, i64)>;
 /// Read the close generation alongside the subscriptions. A close and
 /// identical re-add between reads look like no change without it.
-fn active(store: &Path, subscriber: &str) -> (Vec<Sub>, Generation) {
+pub(super) fn active(
+    store: &Path,
+    subscriber: &str,
+    lineage: Option<&str>,
+) -> (Vec<Sub>, Generation) {
     let Ok(text) = std::fs::read_to_string(file(store, subscriber)) else {
         return Default::default();
     };
     let value: Value = serde_json::from_str(&text).unwrap_or_default();
+    if let Some(lineage) = lineage
+        && (value["last_close"]["owner"]["store"]
+            .as_str()
+            .is_some_and(|known| known != lineage)
+            || value["authored"]
+                .as_object()
+                .is_some_and(|rows| rows.values().any(|r| r["store"] != lineage)))
+    {
+        return Default::default();
+    }
     let subs = (value["subscriptions"].as_array().into_iter())
         .flatten()
         .filter_map(Sub::from_json)
@@ -890,6 +904,7 @@ pub(super) type Revisions = std::collections::HashMap<String, crate::kept::Stamp
 #[derive(Default)]
 pub(super) struct Read(
     std::collections::HashMap<String, (crate::kept::Stamp, Vec<Sub>, Generation)>,
+    pub(super) Option<String>,
 );
 
 impl Read {
@@ -937,7 +952,7 @@ impl Read {
         let (subs, close) = match (stamp, self.0.remove(bot)) {
             (None, _) => (Vec::new(), None),
             (Some(now), Some((had, subs, close))) if now == had => (subs, close),
-            _ => active(store, bot),
+            _ => active(store, bot, self.1.as_deref()),
         };
         if let Some(stamp) = stamp.filter(crate::kept::Stamp::settled) {
             self.0.insert(bot.to_owned(), (stamp, subs.clone(), close));
@@ -947,7 +962,12 @@ impl Read {
 }
 
 /// Every subscriber with a file, and what it holds.
+#[cfg(test)]
 pub fn all(store: &Path) -> Vec<(String, Vec<Sub>)> {
+    all_for(store, None)
+}
+
+pub fn all_for(store: &Path, lineage: Option<&str>) -> Vec<(String, Vec<Sub>)> {
     let Ok(entries) = std::fs::read_dir(dir(store)) else {
         return Vec::new();
     };
@@ -955,7 +975,7 @@ pub fn all(store: &Path) -> Vec<(String, Vec<Sub>)> {
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().to_string_lossy().into_owned();
             let bot = name.strip_suffix(".json")?.to_owned();
-            let subs = read(store, &bot);
+            let subs = active(store, &bot, lineage).0;
             Some((bot, subs))
         })
         .filter(|(_, subs)| !subs.is_empty())
@@ -1311,7 +1331,7 @@ pub fn change_at(
         ..sub
     });
     if add.is_none() && remove.is_none() {
-        return listing(store, subscriber, owner, sources, 0);
+        return listing(store, subscriber, owner, sources, 0, fence);
     }
     // One change at a time, so two at once both land.
     let _held = held(store)?;
@@ -1400,8 +1420,14 @@ pub fn change_at(
 /// `subscriber`'s follows held by the bot `owner`, as its file holds
 /// them: what another bot of the name held is gone with it, and written
 /// so. Taken with the file held.
-fn mine(store: &Path, subscriber: &str, owner: Option<i64>) -> Result<Book, String> {
+fn mine(
+    store: &Path,
+    subscriber: &str,
+    owner: Option<i64>,
+    fence: Option<&loss::Fence>,
+) -> Result<Book, String> {
     let mut book = read_whole(store, subscriber)?;
+    book.check(fence)?;
     retain_mine(store, subscriber, owner, &mut book)?;
     Ok(book)
 }
@@ -1458,13 +1484,14 @@ pub fn listing(
     owner: Option<i64>,
     sources: &[String],
     from: usize,
+    fence: Option<&loss::Fence>,
 ) -> Result<Value, String> {
     if !plain(subscriber, BOT_NAME_MAX) {
         return Err(format!("{subscriber:?} is not a bot's name"));
     }
     let subs = {
         let _held = held(store)?;
-        mine(store, subscriber, owner)?.active
+        mine(store, subscriber, owner, fence)?.active
     };
     let (counts, now) = (counts(store, subscriber), super::epoch_ms() as u64);
     let lines: Vec<Value> = (subs.iter())
@@ -1516,13 +1543,14 @@ pub fn read_one(
     owner: Option<i64>,
     name: &str,
     sources: &[String],
+    fence: Option<&loss::Fence>,
 ) -> Result<Value, String> {
     if !plain(subscriber, BOT_NAME_MAX) {
         return Err(format!("{subscriber:?} is not a bot's name"));
     }
     let subs = {
         let _held = held(store)?;
-        mine(store, subscriber, owner)?.active
+        mine(store, subscriber, owner, fence)?.active
     };
     let sub = (subs.iter().find(|sub| sub.name == name))
         .ok_or_else(|| format!("no follow {name:?}: a call with nothing lists yours"))?;
@@ -1549,11 +1577,12 @@ pub fn source(
     owner: Option<i64>,
     name: &str,
     sources: &[String],
+    fence: Option<&loss::Fence>,
 ) -> Result<Value, String> {
     let reading = checked(&json!({"name": "source", "sources": [name]}), sources)?;
     let subs = {
         let _held = held(store)?;
-        mine(store, subscriber, owner)?.active
+        mine(store, subscriber, owner, fence)?.active
     };
     let (shape, examples) =
         super::sources::listed(store, &[super::sources::named(name).0.to_owned()], &subs);
@@ -2317,7 +2346,7 @@ mod tests {
                 .collect()
         };
         // A source: each topic's newest, newest first, as data.
-        let said = source(&store, "shop.lead", None, "prs", &names).unwrap();
+        let said = source(&store, "shop.lead", None, "prs", &names, None).unwrap();
         assert_eq!(topics(&said["source"]["now"]), ["0", "2", "1"], "{said}");
         assert_eq!(said["source"]["name"], "prs");
         let newest = &said["source"]["now"][0];
@@ -2331,14 +2360,14 @@ mod tests {
         assert_eq!(newest["fields"], json!({"state": "open"}));
         assert!(said["outside"].as_str().is_some());
         // One topic, as a follow names it.
-        let one = source(&store, "shop.lead", None, "prs:2", &names).unwrap();
+        let one = source(&store, "shop.lead", None, "prs:2", &names, None).unwrap();
         assert_eq!(topics(&one["source"]["now"]), ["2"]);
         // A follow of the caller's, by its name: it whole, what it hears,
         // and that its agents and the commons keep nothing here.
         let follow = json!({"name": "mine", "sources": ["prs:1", format!("{COMMONS_SOURCE}:t")],
             "agents": ["shop.*"]});
         change(&store, "shop.lead", None, Some(&follow), None, &names).unwrap();
-        let mine = read_one(&store, "shop.lead", None, "mine", &names).unwrap();
+        let mine = read_one(&store, "shop.lead", None, "mine", &names, None).unwrap();
         assert_eq!(mine["follow"], follow, "{mine}");
         assert_eq!(topics(&mine["now"][0]["topics"]), ["1"]);
         assert_eq!(mine["now"].as_array().unwrap().len(), 1, "{mine}");
@@ -2350,17 +2379,17 @@ mod tests {
         // A filter of a follow's narrows what its read says.
         let red = json!({"name": "red", "sources": ["prs"], "filter": {"state": ["red"]}});
         change(&store, "shop.lead", None, Some(&red), None, &names).unwrap();
-        let red = read_one(&store, "shop.lead", None, "red", &names).unwrap();
+        let red = read_one(&store, "shop.lead", None, "red", &names, None).unwrap();
         assert_eq!(topics(&red["now"][0]["topics"]), ["2"], "{red}");
         // Reading adds nothing.
         assert_eq!(super::read(&store, "shop.lead").len(), 2);
         // What it cannot read it says.
-        let none = read_one(&store, "shop.lead", None, "theirs", &names).unwrap_err();
+        let none = read_one(&store, "shop.lead", None, "theirs", &names, None).unwrap_err();
         assert_eq!(
             none,
             "no follow \"theirs\": a call with nothing lists yours"
         );
-        let none = source(&store, "shop.lead", None, "mail", &names).unwrap_err();
+        let none = source(&store, "shop.lead", None, "mail", &names, None).unwrap_err();
         assert!(
             none.contains("no source \"mail\"") && none.contains("prs"),
             "{none}"
@@ -2368,7 +2397,7 @@ mod tests {
         // More than a tool's answer shows is counted, and the answer whole
         // still fits.
         kept_log(&store, "prs", 300, 300);
-        let all = source(&store, "shop.lead", None, "prs", &names).unwrap();
+        let all = source(&store, "shop.lead", None, "prs", &names, None).unwrap();
         let shown = all["source"]["now"].as_array().unwrap().len();
         assert!(
             all.to_string().len() <= crate::served::OUTPUT_BYTES,
@@ -2399,7 +2428,7 @@ mod tests {
             json!({"events": 300, "fields": fields, "topics": topics, "recent": []}).to_string(),
         )
         .unwrap();
-        let shaped = source(&store, "shop.lead", None, "prs", &names).unwrap();
+        let shaped = source(&store, "shop.lead", None, "prs", &names, None).unwrap();
         assert!(
             shaped.to_string().len() <= crate::served::OUTPUT_BYTES,
             "{}",
@@ -2408,7 +2437,7 @@ mod tests {
         assert!(shaped["source"]["now"].as_array().unwrap().len() < shown);
         // A source with nothing kept reads empty, and says nothing is outside.
         let names = ["ci".to_owned()];
-        let empty = source(&store, "shop.lead", None, "ci", &names).unwrap();
+        let empty = source(&store, "shop.lead", None, "ci", &names, None).unwrap();
         assert_eq!(
             empty,
             json!({"source": {"name": "ci", "events": 0, "now": []}})
@@ -2964,7 +2993,7 @@ mod tests {
         // The listing's line says how many it heard; a read, the rest.
         let listed = change(&store, "shop.lead", None, None, None, &[]).unwrap();
         assert_eq!(listed["follows"][0]["lately"], 4, "{listed}");
-        let read = read_one(&store, "shop.lead", None, "prs", &[]).unwrap();
+        let read = read_one(&store, "shop.lead", None, "prs", &[], None).unwrap();
         let lately = &read["follow"]["lately"];
         assert_eq!(
             (&lately["heard"], &lately["notes"], &lately["steers"]),
@@ -3098,7 +3127,7 @@ mod tests {
         // Examples only from the newest event its subscriptions hear, the
         // billing one rather than the later one its filter leaves out, with
         // the outside-content warning.
-        let cr = source(&store, "shop.lead", None, "cr", &sources).unwrap();
+        let cr = source(&store, "shop.lead", None, "cr", &sources, None).unwrap();
         let listed = &cr["source"];
         assert_eq!(listed["name"], "cr");
         assert_eq!(
@@ -3108,7 +3137,7 @@ mod tests {
         assert_eq!(listed["fields"]["meta.team"], "string, as \"core\"");
         assert_eq!(cr["examples"], super::super::sources::EXAMPLES);
         // A caller hearing none of them sees each field's kinds alone.
-        let other = source(&store, "ops.lead", None, "cr", &sources).unwrap();
+        let other = source(&store, "ops.lead", None, "cr", &sources, None).unwrap();
         assert_eq!(other["source"]["fields"]["paths"], "list of strings");
         assert_eq!(other["source"]["fields"]["text"], "string");
         assert!(other.get("examples").is_none(), "{other}");
@@ -3404,7 +3433,7 @@ mod tests {
     #[test]
     fn a_listing_is_one_line_each_paged_and_names_the_sources() {
         let (store, sources) = thirty("bare");
-        let listed = listing(&store, "shop.lead", Some(1), &sources, 0).unwrap();
+        let listed = listing(&store, "shop.lead", Some(1), &sources, 0, None).unwrap();
         // What a call with nothing answered before, built of the same.
         let subs = read(&store, "shop.lead");
         let counts = counts(&store, "shop.lead");
@@ -3430,7 +3459,7 @@ mod tests {
         assert_eq!(listed["follows"][2]["runs"], 5);
         // A source no longer there is the follow's problem.
         let fewer: Vec<String> = sources.iter().filter(|s| *s != "mail").cloned().collect();
-        let listed = listing(&store, "shop.lead", Some(1), &fewer, 0).unwrap();
+        let listed = listing(&store, "shop.lead", Some(1), &fewer, 0, None).unwrap();
         assert_eq!(listed["follows"][2]["problem"], "no source mail now");
         // Pages go on where next says, as every tool that lists pages.
         let mut all = Vec::new();
@@ -3440,7 +3469,7 @@ mod tests {
         }
         let mut from = 0;
         loop {
-            let page = listing(&store, "big.lead", None, &sources, from).unwrap();
+            let page = listing(&store, "big.lead", None, &sources, from, None).unwrap();
             assert!(page.to_string().len() <= crate::served::PAGE_BYTES + 1024);
             let shown = page["follows"].as_array().unwrap();
             all.extend(shown.iter().map(|line| line["name"].clone()));

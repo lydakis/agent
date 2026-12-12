@@ -1222,21 +1222,35 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 alone("read")?;
                 let name = (name.as_str())
                     .ok_or(("follow_refused", "read takes a follow's name".to_owned()))?;
-                return crate::lookout::subs::read_one(&store, &caller, caller_id, name, &sources)
-                    .map(|read| read.to_string())
-                    .map_err(|e| ("follow_refused", e));
+                return crate::lookout::subs::read_one(
+                    &store,
+                    &caller,
+                    caller_id,
+                    name,
+                    &sources,
+                    invocation.follows.as_ref(),
+                )
+                .map(|read| read.to_string())
+                .map_err(|e| ("follow_refused", e));
             }
             if let Some(name) = arguments.get("source").filter(|source| !source.is_null()) {
                 alone("source")?;
                 let name = (name.as_str())
                     .ok_or(("follow_refused", "source takes a source's name".to_owned()))?;
-                return crate::lookout::subs::source(&store, &caller, caller_id, name, &sources)
-                    .map(|mut read| {
-                        crate::lookout::sources::say_wants(&mut read);
-                        crate::mcp_events::say_events(&mut read);
-                        read.to_string()
-                    })
-                    .map_err(|e| ("follow_refused", e));
+                return crate::lookout::subs::source(
+                    &store,
+                    &caller,
+                    caller_id,
+                    name,
+                    &sources,
+                    invocation.follows.as_ref(),
+                )
+                .map(|mut read| {
+                    crate::lookout::sources::say_wants(&mut read);
+                    crate::mcp_events::say_events(&mut read);
+                    read.to_string()
+                })
+                .map_err(|e| ("follow_refused", e));
             }
             // What an MCP server's events cannot be followed by, said now.
             if let Some(add) = arguments.get("add") {
@@ -1263,7 +1277,14 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 ),
                 false => {
                     let from = arguments["from"].as_u64().unwrap_or(0) as usize;
-                    crate::lookout::subs::listing(&store, &caller, caller_id, &sources, from)
+                    crate::lookout::subs::listing(
+                        &store,
+                        &caller,
+                        caller_id,
+                        &sources,
+                        from,
+                        invocation.follows.as_ref(),
+                    )
                 }
             };
             said.map(|said| said.to_string())

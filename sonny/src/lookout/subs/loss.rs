@@ -378,6 +378,15 @@ mod tests {
         assert_eq!(unknown["history"], "unknown");
         let added = add(&store, "authored", None);
         let other = Owner::new("other", 7);
+        let replacement = Fence {
+            owner: other.clone(),
+            cursor: None,
+            closed: false,
+        };
+        assert!(subs::listing(&store, BOT, Some(7), &[], 0, Some(&replacement)).is_err());
+        assert!(subs::read_one(&store, BOT, Some(7), "authored", &[], Some(&replacement)).is_err());
+        assert!(subs::active(&store, BOT, Some("other")).0.is_empty());
+        assert!(subs::all_for(&store, Some("other")).is_empty());
         assert!(advance(&store, BOT, &other, close(18, None), None).is_err());
         advance(&store, BOT, &owner, close(19, None), None).unwrap();
         let got = lost(&store, BOT, &owner, Some(19), 0).unwrap();

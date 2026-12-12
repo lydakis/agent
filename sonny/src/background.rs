@@ -104,7 +104,7 @@ pub fn read(
         }
     }
     let down = down(store);
-    for (subscriber, subs) in subscriptions(store) {
+    for (subscriber, subs) in subscriptions(store, store_id) {
         if !ours(&subscriber) {
             continue;
         }
@@ -188,13 +188,13 @@ fn triggers(store_id: &str) -> Vec<(Value, Vec<String>)> {
     })
 }
 
-/// Every subscription beside `store`, as [`lookout::subs::all`] reads
+/// Every subscription beside `store`, as [`lookout::subs::all_for`] reads
 /// them, read again only once their folder changes.
-fn subscriptions(store: &Path) -> Vec<(String, Vec<lookout::subs::Sub>)> {
+fn subscriptions(store: &Path, store_id: Option<&str>) -> Vec<(String, Vec<lookout::subs::Sub>)> {
     static KEPT: kept::Slot<Vec<(String, Vec<lookout::subs::Sub>)>> = kept::Slot::new(None);
-    let key = store.to_string_lossy();
+    let key = format!("{}\n{}", store.display(), store_id.unwrap_or_default());
     kept::read(&KEPT, &key, vec![lookout::subs::dir(store)], || {
-        (lookout::subs::all(store), None)
+        (lookout::subs::all_for(store, store_id), None)
     })
 }
 
@@ -288,13 +288,13 @@ fn source_said(store: &Path, source: &str) -> Vec<lookout::sources::Event> {
     })
 }
 
-/// Every subscriber's follows, as [`lookout::subs::all`] reads them, read
+/// Every subscriber's follows, as [`lookout::subs::all_for`] reads them, read
 /// again only once a subscriber's file comes, goes or is moved in anew.
-fn every_follow(store: &Path) -> Vec<(String, Vec<lookout::subs::Sub>)> {
+fn every_follow(store: &Path, store_id: Option<&str>) -> Vec<(String, Vec<lookout::subs::Sub>)> {
     static KEPT: kept::Slot<Vec<(String, Vec<lookout::subs::Sub>)>> = kept::Slot::new(None);
-    let key = store.to_string_lossy();
+    let key = format!("{}\n{}", store.display(), store_id.unwrap_or_default());
     kept::read(&KEPT, &key, vec![lookout::subs::dir(store)], || {
-        (lookout::subs::all(store), None)
+        (lookout::subs::all_for(store, store_id), None)
     })
 }
 
@@ -1576,7 +1576,7 @@ impl View {
         let hears = |sub: &lookout::subs::Sub| {
             (sub.sources.iter()).any(|s| lookout::sources::named(s).0 == name)
         };
-        let followed = (every_follow(&self.store).into_iter())
+        let followed = (every_follow(&self.store, self.store_id.as_deref()).into_iter())
             .flat_map(|(bot, subs)| {
                 (subs.into_iter())
                     .filter(|sub| hears(sub))

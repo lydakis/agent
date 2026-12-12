@@ -1325,19 +1325,31 @@ impl Service {
         let gone = std::mem::take(&mut self.made.gone);
         self.made = Made::again(&self.records, gone);
         let revisions = subs::revisions(&self.store);
-        self.subscribers = subs::all(&self.store).into_iter().collect();
+        if self.files.1.as_deref() != client.store() {
+            self.files = subs::Read::default();
+            self.files.1 = client.store().map(str::to_owned);
+            self.lookouts.clear();
+        }
+        self.subscribers = subs::all_for(&self.store, client.store())
+            .into_iter()
+            .collect();
         // Bots deleted while it was away: their subscriptions end now, as
         // ones it hears deleted do.
         if self.unheld(listed_at, &revisions) {
-            self.subscribers = subs::all(&self.store).into_iter().collect();
+            self.subscribers = subs::all_for(&self.store, client.store())
+                .into_iter()
+                .collect();
         }
         // And bots closed while it was away, or before it first watched.
-        let mut ended = self.closed_unheard();
-        let mut unavailable = Vec::new();
+        if self.closed_unheard() {
+            self.subscribers = subs::all_for(&self.store, client.store())
+                .into_iter()
+                .collect();
+        }
         // A turn may already have reopened it. Resolve an unprocessed
         // generation before seating any subscriber, not during fanout.
-        for name in self.subscribers.keys() {
-            let Some(record) = self.records.get(name) else {
+        for (name, active) in &mut self.subscribers {
+            let Some(record) = self.records.get_mut(name) else {
                 continue;
             };
             if let (Some(cursor), Some(id), Some(lineage)) = (
@@ -1346,26 +1358,26 @@ impl Service {
                 client.store(),
             ) {
                 let owner = subs::loss::Owner::new(lineage, id);
-                match subs::loss::reconcile(&client, &self.store, name, &owner, cursor).await {
-                    Ok(changed) => ended |= changed,
-                    Err(error) => {
-                        say(json!({"event":"close_unread","bot":name,"error":error}));
-                        unavailable.push(name.clone());
-                    }
+                if let Err(error) =
+                    subs::loss::reconcile(&client, &self.store, name, &owner, cursor).await
+                {
+                    say(json!({"event":"close_unread","bot":name,"error":error}));
                 }
+                // Even if the event was already consumed, a tool could
+                // have consumed it *after* we read the active definitions.
+                let (mut read, close) = subs::active(&self.store, name, Some(lineage));
+                if let Some((who, at)) = close
+                    && who == id
+                    && at >= cursor
+                {
+                    record["last_close_cursor"] = json!(at);
+                } else {
+                    read.retain(|s| s.outlives_close);
+                }
+                *active = read;
             }
         }
-        if ended {
-            self.subscribers = subs::all(&self.store).into_iter().collect();
-        }
-        for name in unavailable {
-            if let Some(subs) = self.subscribers.get_mut(&name) {
-                subs.retain(|s| s.outlives_close);
-                if subs.is_empty() {
-                    self.subscribers.remove(&name);
-                }
-            }
-        }
+        self.subscribers.retain(|_, subs| !subs.is_empty());
         self.read_at.clear();
         subs::take(&mut self.read_at, &revisions, epoch_ms());
         subs::took(&self.store, &self.read_at);
@@ -2523,6 +2535,7 @@ impl Service {
         lookout.subs = file.into_iter().filter(|sub| sub.held_by(record)).collect();
         lookout.watch_quiet();
         lookout.roots(&self.records, &self.made);
+        lookout.store_lineage = self.files.1.clone();
         lookout.restore(held_file(&self.store, lead));
         // What the last lookout held in memory for it, unless it held it
         // for another bot of the name: reads it owed start again once live.
@@ -3200,6 +3213,7 @@ struct Lookout {
     /// Where what waits is kept, untold, so a restart loses none of what
     /// a digest or a note on its way held.
     held: Option<PathBuf>,
+    store_lineage: Option<String>,
     /// What is held changed since it was last handed to the writer.
     dirty: bool,
     /// A note under way when the lookout last stopped, sent again as it
@@ -3264,6 +3278,7 @@ impl Lookout {
             counts_file: None,
             counts_dirty: false,
             held: None,
+            store_lineage: None,
             dirty: false,
             resend: Vec::new(),
             sending: None,
@@ -4417,6 +4432,7 @@ impl Lookout {
         let (told, told_subs) = (at_ms(&self.told_sources), at_ms(&self.told_subs));
         let (lead_id, events) = (self.lead_id, self.heard.clone());
         let close = self.record["last_close_cursor"].as_i64();
+        let lineage = self.store_lineage.clone();
         let runs_told = (!self.runs_told.is_empty()).then(|| json!(self.runs_told));
         let unkept = (unkept.count > 0).then(|| unkept.to_json());
         let unkept_sending = (unkept_sending.count > 0).then(|| unkept_sending.to_json());
@@ -4440,6 +4456,9 @@ impl Lookout {
                 let events: Vec<Value> = events.iter().map(json).collect();
                 let mut body = json!({"bot_id": lead_id, "sending": sending,
                     "events": events, "told": told});
+                if let Some(lineage) = lineage {
+                    body["store"] = json!(lineage);
+                }
                 if let Some(cursor) = close {
                     body["last_close_cursor"] = json!(cursor);
                 }
@@ -4501,7 +4520,14 @@ impl Lookout {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         self.held = Some(path);
-        if kept.is_null() || kept["bot_id"] != json!(self.lead_id) {
+        if kept.is_null()
+            || kept["bot_id"] != json!(self.lead_id)
+            || self
+                .store_lineage
+                .as_deref()
+                .zip(kept["store"].as_str())
+                .is_some_and(|(now, then)| now != then)
+        {
             self.keep();
             return;
         }
@@ -8326,13 +8352,19 @@ mod tests {
             l
         };
         let mut live = make();
+        live.store_lineage = Some("first".into());
         live.restore(path.clone());
         live.heard_from(&slack("before", false));
         assert_eq!(live.heard.len(), 1);
         live.flush();
         held::written();
         live.sending = Some((live.heard.clone(), vec!["old".into()]));
+        let mut other = make();
+        other.store_lineage = Some("second".into());
+        other.restore(path.clone());
+        assert!(other.heard.is_empty());
         let mut again = make();
+        again.store_lineage = Some("first".into());
         again.record["last_close_cursor"] = json!(83);
         again.restore(path.clone());
         assert!(again.heard.is_empty());
