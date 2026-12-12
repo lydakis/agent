@@ -1,4 +1,5 @@
 import unittest
+import json
 import os
 import queue
 import socket
@@ -12,9 +13,9 @@ from unittest.mock import patch
 
 import psutil
 
-from bench import lead_cache, lookout_scale
+from bench import held_reads, lead_cache, lookout_scale, ui_loads
 from bench.project_workspace import project_workspace
-from bench.events import Events
+from bench.events import Events, percentiles
 from bench.processes import Process, Tree
 from bench.report import compare
 from bench.runtime_client import Client
@@ -194,6 +195,29 @@ class ProcessTests(unittest.TestCase):
         tree.sample([root, Process(11, 10, 10, 200, 0.4, "b")])
         result = tree.sample([root, Process(11, 10, 10, 200, 0.1, "c")])
         self.assertAlmostEqual(result["observed_cpu_seconds"], 0.7)
+
+
+class PercentileTests(unittest.TestCase):
+    def test_nearest_rank_counts_from_one_and_rounds_up(self):
+        self.assertEqual(percentiles([]), {'p50': None, 'p95': None, 'p99': None})
+        self.assertEqual(percentiles([8, 2]), {'p50': 2, 'p95': 8, 'p99': 8})
+        self.assertEqual(percentiles(range(11, 0, -1), (50, 90, 95)),
+                         {'p50': 6, 'p90': 10, 'p95': 11})
+
+    def test_one_slow_sample_in_a_hundred_is_the_maximum(self):
+        ms = [1000] + [10] * 99
+        reads = held_reads.summary([v / 1000 for v in ms])
+        keys = ui_loads.input_latencies(ms)
+        for result in (reads, keys):
+            self.assertEqual(result['p99_ms'], 10)
+            self.assertEqual(result['max_ms'], 1000)
+        self.assertEqual(keys['over_100ms'], 1)
+
+    def test_ui_report_keeps_the_median_and_uses_nearest_rank_for_p95(self):
+        with tempfile.TemporaryDirectory() as out:
+            data = {'size': 50, 'build': 'test', 'lead': [{'ms': v} for v in range(20, 0, -1)]}
+            Path(out, 'round-1.json').write_text(json.dumps(data))
+            self.assertIn('| lead ms | 10.5 (p95 19) |', ui_loads.report(out))
 
 
 class EventTests(unittest.TestCase):

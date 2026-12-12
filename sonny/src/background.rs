@@ -869,6 +869,11 @@ pub struct View {
     /// `ctrl+f`: what is typed narrows the rows to those that say it, and
     /// the row picked when the find began, which `esc` puts back.
     finding: Option<crate::find::Find<usize>>,
+    /// Bumped whenever the view's state changes, so [`View::fresh`] skips
+    /// rebuilding the card on frames where nothing moved.
+    changed: u64,
+    /// `(width, changed, scheduler_version, output_version, tick, reading_phase)` last drawn.
+    drawn: Option<(usize, u64, u64, u64, u64, Option<u64>)>,
 }
 
 /// Whether the scheduler that fires the automations runs, as the last
@@ -882,6 +887,7 @@ struct SchedulerRead {
     /// A read is out: no other goes until it comes back.
     asking: bool,
     not_running: Option<String>,
+    version: u64,
 }
 
 impl SchedulerState {
@@ -890,11 +896,16 @@ impl SchedulerState {
         let mut read = self.0.lock().unwrap_or_else(|e| e.into_inner());
         read.asking = false;
         read.not_running = not_running;
+        read.version = read.version.wrapping_add(1);
     }
 
     fn not_running(&self) -> Option<String> {
         let read = self.0.lock().unwrap_or_else(|e| e.into_inner());
         read.not_running.clone()
+    }
+
+    fn version(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).version
     }
 }
 
@@ -912,6 +923,7 @@ struct OutputRead {
     /// What the daemon said (its `folder` and `lines`), none where it
     /// could not say.
     said: Option<Value>,
+    version: u64,
 }
 
 impl Output {
@@ -921,6 +933,7 @@ impl Output {
         read.asking = false;
         read.handle = handle.to_owned();
         read.said = said;
+        read.version = read.version.wrapping_add(1);
     }
 
     /// Whether nothing was read for `handle` yet.
@@ -933,6 +946,10 @@ impl Output {
     fn of(&self, handle: &str) -> Option<Value> {
         let read = self.0.lock().unwrap_or_else(|e| e.into_inner());
         (read.handle == handle).then(|| read.said.clone()).flatten()
+    }
+
+    fn version(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).version
     }
 }
 
@@ -1281,9 +1298,46 @@ impl View {
             opened: std::time::Instant::now(),
             paged: std::time::Instant::now(),
             finding: None,
+            changed: 0,
+            drawn: None,
         };
         view.reload();
         view
+    }
+
+    /// Whether the card at `width` differs from the one last drawn.
+    pub fn fresh(&mut self, width: usize) -> bool {
+        let waiting = match &self.page {
+            Some(page) => page
+                .handle
+                .as_deref()
+                .filter(|handle| self.output.waits(handle))
+                .map(|_| reading::phase(self.paged)),
+            None => (!self.commands.read() && self.commands.error.is_none())
+                .then(|| reading::phase(self.opened)),
+        };
+        let now = now_ms();
+        let ticking = !self.commands.rows.is_empty()
+            || self.page.is_some()
+            || self.items.iter().any(|item| {
+                item.fired_ms
+                    .is_some_and(|at| now.saturating_sub(at) < 60_000)
+            });
+        let tick = match ticking {
+            true => now / 1_000,
+            false => now / 60_000,
+        };
+        let state = (
+            width,
+            self.changed,
+            self.scheduler.version(),
+            self.output.version(),
+            tick,
+            waiting,
+        );
+        let fresh = self.drawn != Some(state);
+        self.drawn = Some(state);
+        fresh
     }
 
     /// Every row that can be picked: the items, then the commands.
@@ -1346,6 +1400,7 @@ impl View {
             self.notice = Some("not stopped".into());
         }
         self.found();
+        self.changed = self.changed.wrapping_add(1);
         true
     }
 
@@ -1421,6 +1476,7 @@ impl View {
 
     /// What the read of the commands came back with.
     pub fn commands_loaded(&mut self, page: Result<Value, String>) {
+        self.changed = self.changed.wrapping_add(1);
         if let Some(came) = self.commands.loaded(page) {
             self.notice = Some(came);
         }
@@ -1447,12 +1503,14 @@ impl View {
     /// A stop of `handle` going out: it says so until it comes to
     /// something, which goes in what this returns.
     pub fn stopping(&mut self, handle: &str) -> Arc<Mutex<Option<String>>> {
+        self.changed = self.changed.wrapping_add(1);
         self.notice = Some(format!("stopping {handle}…"));
         self.commands.came()
     }
 
     /// Read it all again, the pick kept on the same row where it still is.
     pub fn reload(&mut self) {
+        self.changed = self.changed.wrapping_add(1);
         let picked = self.items.get(self.selected).map(key_of);
         let mut items = read_scope(
             &self.store,
@@ -1559,12 +1617,18 @@ impl View {
 
     /// The tasks as `/status` read them now.
     pub fn set_tasks(&mut self, tasks: &Arc<Vec<crate::status::Task>>) {
-        self.tasks = tasks.clone();
+        if !Arc::ptr_eq(&self.tasks, tasks) {
+            self.tasks = tasks.clone();
+            self.changed = self.changed.wrapping_add(1);
+        }
     }
 
     /// The questions answered and not read yet, by agent and call, as
     /// the window hears them now.
     pub fn set_answered(&mut self, answered: Vec<(String, String)>) {
+        if self.answered != answered {
+            self.changed = self.changed.wrapping_add(1);
+        }
         self.answered = answered;
         let items = std::mem::take(&mut self.items);
         self.items = items
@@ -1623,15 +1687,18 @@ impl View {
     pub fn keep(&mut self) {
         if self.confirm.take().is_some() {
             self.notice = Some("not removed".into());
+            self.changed = self.changed.wrapping_add(1);
         }
         if self.stopping.take().is_some() {
             self.notice = Some("not stopped".into());
+            self.changed = self.changed.wrapping_add(1);
         }
     }
 
     /// A key, with the rows of the card now in view, for `↑` `↓` on a
     /// page to pick among the links there before scrolling.
     pub fn key(&mut self, key: KeyEvent, in_view: std::ops::Range<usize>) -> Key {
+        self.changed = self.changed.wrapping_add(1);
         self.notice = None;
         let plain = !key
             .modifiers
@@ -1832,9 +1899,14 @@ impl View {
             page.pick = pick;
             page.links.clear();
             self.read_page();
+            self.changed = self.changed.wrapping_add(1);
             return true;
         }
-        self.page.take().is_some()
+        let left = self.page.take().is_some();
+        if left {
+            self.changed = self.changed.wrapping_add(1);
+        }
+        left
     }
 
     /// Where a page's link leads: the address to follow out of the view,
@@ -1916,6 +1988,7 @@ impl View {
     /// A click on one of a page's links, `what` past [`BUTTON`]: the
     /// address to follow out of the view.
     pub fn click(&mut self, what: &str) -> Option<String> {
+        self.changed = self.changed.wrapping_add(1);
         self.confirm = None;
         self.stopping = None;
         let at = what.strip_prefix("link/")?.parse::<usize>().ok()?;
@@ -1979,6 +2052,7 @@ impl View {
     pub fn pick_at(&mut self, at: usize) {
         // Any click takes back a removal or a stop that was asked: only
         // Enter removes or stops.
+        self.changed = self.changed.wrapping_add(1);
         self.confirm = None;
         self.stopping = None;
         if at < self.rows() {
@@ -3632,6 +3706,8 @@ pub(crate) mod tests {
             output: Output::default(),
             scheduler: SchedulerState::default(),
             finding: None,
+            changed: 0,
+            drawn: None,
         }
     }
 
@@ -4739,6 +4815,8 @@ pub(crate) mod tests {
             output: Output::default(),
             scheduler: SchedulerState::default(),
             finding: None,
+            changed: 0,
+            drawn: None,
         };
         let rows: Vec<String> = (view.card(100).0.iter())
             .map(|l| l.to_string())
@@ -4825,6 +4903,8 @@ pub(crate) mod tests {
             output: Output::default(),
             scheduler: SchedulerState::default(),
             finding: None,
+            changed: 0,
+            drawn: None,
         };
         let clock = crate::asks::clock(at, now);
         // The pick reaches a column past the last word.
@@ -5236,6 +5316,8 @@ pub(crate) mod tests {
             output: Output::default(),
             scheduler: SchedulerState::default(),
             finding: None,
+            changed: 0,
+            drawn: None,
         };
         let (card, at) = view.card(100);
         let lines: Vec<String> = card.iter().map(|l| l.to_string()).collect();
@@ -5451,6 +5533,8 @@ pub(crate) mod tests {
             output: Output::default(),
             scheduler: SchedulerState::default(),
             finding: None,
+            changed: 0,
+            drawn: None,
         };
         let text = |view: &View| -> Vec<String> {
             view.card(100)

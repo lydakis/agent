@@ -8,6 +8,17 @@ use std::collections::HashMap;
 // The tests' own home: the sandbox keeps its lock files under `~/.agent`.
 agent_client::test_home!();
 
+// A process that has exited but is not reaped yet, as under an init that
+// does not reap orphans, still answers a signal: on Linux it is gone.
+fn alive(pid: i32) -> bool {
+    let signalled = unsafe { libc::kill(pid, 0) == 0 };
+    let zombie = cfg!(target_os = "linux")
+        && (std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
+            .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
+            .unwrap_or(false);
+    signalled && !zombie
+}
+
 #[tokio::test]
 async fn a_command_that_returns_ends_what_it_left_running() {
     let tools = Registry::new("echo,shell").unwrap();
@@ -41,16 +52,12 @@ async fn a_command_that_returns_ends_what_it_left_running() {
         .parse()
         .unwrap();
     for _ in 0..500 {
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if !alive(pid) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert_ne!(
-        unsafe { libc::kill(pid, 0) },
-        0,
-        "the job outlived its command"
-    );
+    assert!(!alive(pid), "the job outlived its command");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -694,16 +701,6 @@ async fn a_detached_command_keeps_its_place_while_what_it_left_runs() {
             )
             .unwrap()
     };
-    // A process that has exited but is not reaped yet, as under an init that
-    // does not reap orphans, still answers a signal: on Linux it is gone.
-    fn alive(pid: i32) -> bool {
-        let signalled = unsafe { libc::kill(pid, 0) == 0 };
-        let zombie = cfg!(target_os = "linux")
-            && (std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
-                .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
-                .unwrap_or(false);
-        signalled && !zombie
-    }
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
         for _ in 0..500 {
             if done() {
@@ -1813,19 +1810,6 @@ fn protecting() -> agent_runtime::sandbox::Daemon {
 #[tokio::test]
 async fn terminals_hold_a_lasting_permit_and_end_their_whole_session() {
     use std::time::Duration;
-    // Whether `pid` still runs: a zombie no init has reaped yet does not.
-    let alive = |pid: i32| {
-        if unsafe { libc::kill(pid, 0) } != 0 {
-            return false;
-        }
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|stat| {
-                !stat
-                    .rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-            })
-            .unwrap_or(true)
-    };
     let cwd = std::env::temp_dir();
     let tools = Registry::all().unwrap().with_lasting_budget(2);
     let start = |owner: i64, handle: i64, command: &str| {

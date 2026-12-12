@@ -62,6 +62,9 @@ pub struct Picker {
     pub reading: Option<std::time::Instant>,
     /// Why its read failed, shown where the sign was.
     pub failed: Option<String>,
+    /// The widest name among the rows typing left, as last drawn: a
+    /// frame or an arrow reads it, not every name again.
+    wide: std::cell::RefCell<Option<(crate::list::Shown, usize)>>,
 }
 
 /// The agents in `bots` (the daemon's `bots` rows), ordered for a window
@@ -179,6 +182,7 @@ impl Picker {
             current: current.to_owned(),
             reading: None,
             failed: None,
+            wide: Default::default(),
         }
     }
 
@@ -203,9 +207,8 @@ impl Picker {
         if whole {
             self.reading = None;
         }
-        let filter = self.list.filter().to_owned();
-        if !kept && !filter.is_empty() {
-            self.narrow(filter);
+        if !kept {
+            self.pick_other();
         }
     }
 
@@ -214,16 +217,22 @@ impl Picker {
         (self.agents.iter()).filter_map(|agent| Some((agent.name.as_str(), agent.ended?)))
     }
 
-    /// `name`'s question of its turn `turn` is open, as its history reads:
-    /// it needs the person, while that turn is still its last.
-    pub fn asks(&mut self, name: &str, turn: i64) {
-        let Some(agent) =
-            (self.agents.iter_mut()).find(|agent| agent.name == name && agent.ended == Some(turn))
-        else {
+    /// Each agent's question of its turn in `open` is open, as its history
+    /// reads: it needs the person, while that turn is still its last. One
+    /// pass over the list, however many there are.
+    pub fn asks(&mut self, open: &[(String, i64)]) {
+        if open.is_empty() {
             return;
-        };
-        agent.state = crate::status::NEEDS_YOU.to_owned();
-        agent.about = Agent::about(&agent.state, agent.folder.as_deref());
+        }
+        let open: std::collections::HashSet<(&str, i64)> = (open.iter())
+            .map(|(name, turn)| (name.as_str(), *turn))
+            .collect();
+        for agent in &mut self.agents {
+            if (agent.ended).is_some_and(|turn| open.contains(&(agent.name.as_str(), turn))) {
+                agent.state = crate::status::NEEDS_YOU.to_owned();
+                agent.about = Agent::about(&agent.state, agent.folder.as_deref());
+            }
+        }
     }
 
     /// What is typed to narrow the list.
@@ -234,6 +243,7 @@ impl Picker {
 
     /// The agents typing leaves, best first, each with the chars of its
     /// name typed.
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<(&Agent, Vec<usize>)> {
         (self.list.shown().iter())
             .map(|(at, found)| (&self.agents[*at], found.clone()))
@@ -248,10 +258,18 @@ impl Picker {
         use unicode_width::UnicodeWidthStr;
         let shown = self.list.shown();
         let window = crate::list::window(shown.len(), self.at(), room);
-        let wide = (shown.iter())
-            .map(|(at, _)| self.agents[*at].name.width())
-            .max()
-            .unwrap_or(0);
+        let mut was = self.wide.borrow_mut();
+        let wide = match &*was {
+            Some((rows, wide)) if std::rc::Rc::ptr_eq(rows, &shown) => *wide,
+            _ => {
+                let wide = (shown.iter())
+                    .map(|(at, _)| self.agents[*at].name.width())
+                    .max()
+                    .unwrap_or(0);
+                *was = Some((shown.clone(), wide));
+                wide
+            }
+        };
         let first = window.start;
         let rows = (shown[window].iter())
             .map(|(at, found)| (&self.agents[*at], found.clone()))
@@ -268,9 +286,17 @@ impl Picker {
     /// window's own agent.
     pub fn narrow(&mut self, filter: String) {
         self.list.narrow(filter);
-        if !self.list.filter().is_empty()
-            && let Some(at) = (self.rows().iter()).position(|(agent, _)| agent.name != self.current)
-        {
+        self.pick_other();
+    }
+
+    /// While something is typed, the best row picked that is not this
+    /// window's own agent.
+    fn pick_other(&mut self) {
+        if self.list.filter().is_empty() {
+            return;
+        }
+        let shown = self.list.shown();
+        if let Some(at) = (shown.iter()).position(|(at, _)| self.agents[*at].name != self.current) {
             self.list.pick_at(at);
         }
     }
@@ -281,8 +307,7 @@ impl Picker {
         let before = self.list.filter().to_owned();
         let act = self.list.event(event);
         if self.list.filter() != before {
-            let filter = self.list.filter().to_owned();
-            self.narrow(filter);
+            self.pick_other();
         }
         if let crate::list::Act::Take(_) = act {
             self.list.took();

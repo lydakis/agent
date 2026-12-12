@@ -12,5 +12,6 @@ until [ -s "$dir/port" ]; do
     kill -0 "$model" 2>/dev/null || { echo "scripted model exited before publishing its port" >&2; exit 1; }
     sleep 0.1
 done
-export AGENT_PROVIDER="scripted=responses,http://127.0.0.1:$(cat "$dir/port")/v1"
+port=$(cat "$dir/port")
+export AGENT_PROVIDER="scripted=responses,http://127.0.0.1:$port/v1"
 python3 "$here/triage.py" "$here/issues.jsonl"

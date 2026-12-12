@@ -44,6 +44,7 @@ class PerfGateTests(unittest.TestCase):
     def test_timing_with_zero_base_median(self):
         for base, head, change, warnings in [
             ([0], [0], '+0.0%', []),
+            ([0, 0], [10, 10], 'new', ['footprint: CPU per turn, ms 0 -> 10 (new)']),
             ([0], [-1], '+0.0%', []),
             ([0, 0, 1], [2, 3, 4], 'new', ['footprint: CPU per turn, ms 0 -> 3 (new)']),
             ([0, 0, 2], [2, 3, 4], 'new', []),
@@ -67,6 +68,20 @@ class PerfGateTests(unittest.TestCase):
             rows, failed, warned = compare(root, ['footprint'])
         self.assertEqual(failed, ['footprint: no measured head runs in round 1',
                                   'footprint: no measured base runs in round 2'])
+        self.assertEqual((rows, warned), ([], []))
+
+    def test_equal_totals_cannot_hide_unequal_rounds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for side, short_round in [('base', 2), ('head', 1)]:
+                for index in (1, 2):
+                    output = root / f'footprint-{side}-{index}'
+                    output.mkdir()
+                    runs = [dict(footprint(1), warmup=index == short_round), footprint(1)]
+                    (output / 'result.json').write_text(json.dumps({'runs': runs}))
+            rows, failed, warned = compare(root, ['footprint'])
+        self.assertEqual(failed, ['footprint: unequal measured runs in round 1 (base 2, head 1)',
+                                  'footprint: unequal measured runs in round 2 (base 1, head 2)'])
         self.assertEqual((rows, warned), ([], []))
 
     def test_gate_requires_both_sides_and_reports_failed_lifecycle_runs(self):
@@ -94,8 +109,9 @@ class PerfGateTests(unittest.TestCase):
             (folder / 'result.json').write_text(json.dumps({'runs': [run]}))
         _, failed, _ = compare(root, ['sonny'])
         # However much faster the head's notes are.
-        self.assertEqual(failed, ['sonny: lookout at 10x100 left 4 ended turns untold, '
-                                  'where the base told every one'])
+        self.assertEqual(failed, [
+            'sonny: lookout at 10x100 left 4 ended turns untold, where the base told every one',
+        ])
 
 
     def test_a_turn_counts_as_told_only_once_its_note_reaches_the_lead(self):

@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from bench.events import nearest_rank
 from bench.lookout_scale import TICK, Bench, Conn, Sampler
 
 MARK = 'gatebusy'
@@ -95,11 +96,8 @@ def threads_cpu(pid):
     return found
 
 
-def pct(values, q):
-    if not values:
-        return None
-    values = sorted(values)
-    return round(values[min(len(values) - 1, int(q * len(values)))], 1)
+def pct(ordered, p):
+    return round(nearest_rank(ordered, p), 1) if ordered else None
 
 
 def run(args, gate):
@@ -186,16 +184,18 @@ def run(args, gate):
     if finished != args.workers * args.rounds:
         sys.exit(f'{finished} of {args.workers * args.rounds} work commands finished their work '
                  f'with gate {gate:g}: the run does not compare')
+    for values in probes.values():
+        values.sort()
     return {
         'gate': gate or None, 'workers': args.workers, 'rounds': args.rounds,
         'work_wall_s': round(wall, 1),
         'work_running_max': max(samples['work'], default=0),
         'work_running_mean': round(sum(samples['work']) / max(1, len(samples['work'])), 1),
         'load_1m_max': round(max(samples['load'], default=0), 2),
-        'probe_turn_ms_p50': pct(probes['turn_ms'], .5), 'probe_turn_ms_p95': pct(probes['turn_ms'], .95),
-        'short_command_ms_p50': pct(probes['short_command_ms'], .5),
-        'short_command_ms_p95': pct(probes['short_command_ms'], .95),
-        'control_ms_p50': pct(probes['control_ms'], .5), 'control_ms_p95': pct(probes['control_ms'], .95),
+        'probe_turn_ms_p50': pct(probes['turn_ms'], 50), 'probe_turn_ms_p95': pct(probes['turn_ms'], 95),
+        'short_command_ms_p50': pct(probes['short_command_ms'], 50),
+        'short_command_ms_p95': pct(probes['short_command_ms'], 95),
+        'control_ms_p50': pct(probes['control_ms'], 50), 'control_ms_p95': pct(probes['control_ms'], 95),
         'probes': {key: len(found) for key, found in probes.items()},
         'daemon_cpu_s': stats['cpu_s'], 'daemon_peak_rss_mib': stats['peak_rss_mib'],
         'daemon_threads_cpu_s': {name: cpu for cpu, name in spent[:4]},

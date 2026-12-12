@@ -619,11 +619,11 @@ class SocketAndCliTests(ModelFixture):
         created = json.loads(replay.stdout.splitlines()[0])
         self.assertEqual((created['event'], created['data']['effort']), ('created', 'xhigh'))
         # A level the model's family does not take is refused before the bot exists.
-        refused = self.agent('run', *self.common, '--effort', 'max', '--new', '--bot', 'Max', 'hi', check=False)
+        refused = self.agent('run', *self.common, '--effort', 'ultra', '--new', '--bot', 'Ultra', 'hi', check=False)
         self.assertEqual(refused.returncode, 1)
         level = json.loads(refused.stderr)
         self.assertEqual(level['error'], 'invalid_effort')
-        self.assertIn('xhigh', level['efforts'])
+        self.assertIn('max', level['efforts'])
         # On an existing bot a level is that turn's alone, as --model is.
         for name in ('Alice', 'Carol', 'Dan'):
             turn = json.loads(self.agent('turns', '--store', str(self.store), '--bot', name).stdout)[-1]['turn']
@@ -846,6 +846,10 @@ class SocketAndCliTests(ModelFixture):
                 result = self.agent(*args)
                 self.assertIn('Usage:', result.stdout)
                 self.assertEqual(result.stderr, '')
+        tool = self.agent('tool', '--help').stdout
+        self.assertIn('--workdir DIR', tool)
+        self.assertNotIn('--store', tool)
+        self.assertNotIn('--socket', tool)
         # One line per command, and a new bot's settings apart from run's everyday flags.
         top = self.agent('--help').stdout
         self.assertRegex(top, r'\n  wait {7}A turn.s or command.s result: status, text, usage; --timeout 0 polls\n')
@@ -1068,6 +1072,24 @@ class SocketAndCliTests(ModelFixture):
         self.agent('rm', '--store', str(self.store), '--bot', 'Once')
         resent = json.loads(self.agent(*kept).stdout)
         self.assertEqual((resent['bot_id'], resent['duplicate']), (made['bot_id'], True))
+
+    def test_pretty_replays_saved_replies_once_and_leaves_json_as_events(self):
+        store = ['--store', str(self.store), '--bot', 'Bob']
+        live = self.agent('run', *self.common, '--new', '--bot', 'Bob', '--pretty', 'first')
+        self.assertEqual(live.stdout.strip(), 'reply:first')
+        second = ['run', *store, '--request-id', 'later', '--pretty', 'second']
+        self.assertEqual(self.agent(*second).stdout.strip(), 'reply:second')
+        # A retry uses a fresh replay of just the requested turn.
+        self.assertEqual(self.agent(*second).stdout.strip(), 'reply:second')
+        follow = ['follow', *store]
+        self.assertEqual(self.agent(*follow, '--pretty').stdout.splitlines(), ['reply:first', 'reply:second'])
+        events = [json.loads(line) for line in self.agent(*follow).stdout.splitlines()]
+        self.assertNotIn('text_delta', [event['event'] for event in events])
+        messages = [event for event in events if event['event'] == 'message']
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(all('node' in event['data'] for event in messages))
+        later = self.agent(*follow, '--pretty', '--after', str(messages[0]['cursor']))
+        self.assertEqual(later.stdout.strip(), 'reply:second')
 
     def test_retry_of_pruned_turn_exits_and_retained_retry_still_replays(self):
         self.agent('run', *self.common, '--new', '--bot', 'Bob', '--request-id', 'old', 'first')

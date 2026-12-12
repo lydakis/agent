@@ -451,7 +451,9 @@ const CLAUDE_API: [(&str, Tiers); 4] = [
     ("claude-opus-5-5", Tiers::FAST),
     ("claude-opus-5", Tiers::FAST),
 ];
-const OPENAI: [(&str, Tiers); 11] = [
+const OPENROUTER_RESPONSES: &str = "https://openrouter.ai/api/v1/responses";
+const OPENAI: [(&str, Tiers); 12] = [
+    ("gpt-6.3-astra", Tiers::FAST),
     ("gpt-6.2-astra", Tiers::BOTH),
     ("gpt-6.2-sol", Tiers::BOTH),
     ("gpt-6.1-sol", Tiers::BOTH),
@@ -2256,6 +2258,9 @@ impl Provider {
                 "provider_quota_exhausted".to_owned()
             } else if status == 413 || (status == 400 && body.context_full) {
                 CONTEXT_FULL.to_owned()
+            } else if self.family == Family::Responses && matches!(status, 400 | 422) && body.effort
+            {
+                "provider_effort_refused".to_owned()
             } else {
                 format!("provider_http_{status}")
             };
@@ -3221,6 +3226,8 @@ struct ErrorBody {
     ramp: bool,
     /// A request past the model's context window, by its code.
     context_full: bool,
+    /// The provider rejected reasoning.effort, not the replayed history.
+    effort: bool,
     /// The category of a policy that declined the request, by its code.
     policy: Option<&'static str>,
 }
@@ -3346,6 +3353,7 @@ fn parse_error_body(body: &[u8], expects_json: bool) -> Option<ErrorBody> {
             .any(|field| field.as_str() == Some("ramp_limit_exceeded")),
             context_full: value["error"]["code"].as_str().is_some_and(context_full),
             policy: value["error"]["code"].as_str().and_then(policy),
+            effort: effort_param(&value["error"]) || effort_param(&value),
             detail: value
                 .as_str()
                 .or_else(|| value["error"]["message"].as_str())
@@ -3363,6 +3371,12 @@ fn parse_error_body(body: &[u8], expects_json: bool) -> Option<ErrorBody> {
             ..ErrorBody::default()
         }),
     }
+}
+
+// A refusal that identifies the setting is final. In particular it is
+// not a generic 400 to try again without the history's encrypted items.
+fn effort_param(error: &Value) -> bool {
+    matches!(error["param"].as_str(), Some("reasoning.effort" | "effort"))
 }
 
 pub(crate) fn detail_of(value: &Value) -> Option<String> {
@@ -6241,6 +6255,66 @@ mod tests {
             encoded(&other, "us.openai.gpt-6.1-sol")["service_tier"],
             "ultrafast"
         );
+    }
+
+    #[test]
+    fn astra_max_reaches_responses_including_both_bedrock_routes() {
+        let transport = Transport::new(64, 1).unwrap();
+        Family::Responses.check_effort("max").unwrap();
+        for (url, id) in [
+            ("https://api.openai.com/v1", "gpt-6.3-astra"),
+            ("https://openrouter.ai/api/v1", "openai/gpt-6.3-astra"),
+            (
+                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+                "openai.gpt-6.3-astra",
+            ),
+            (
+                "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1",
+                "us.openai.gpt-6.3-astra",
+            ),
+            (
+                "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1",
+                "global.openai.gpt-6.3-astra",
+            ),
+        ] {
+            let provider = Provider::new(transport.clone(), Family::Responses, url, None)
+                .unwrap()
+                .with_speed(Some(Speed::Fast));
+            let mut prefix = provider
+                .prefix(&Request {
+                    model: id,
+                    instructions: "test",
+                    reasoning: Some("max"),
+                    tools: &none(),
+                    allow_tool_calls: true,
+                    output_schema: None,
+                    web_search: false,
+                    fallback_credit: None,
+                    effort_marks: false,
+                    asker: Asker::Waits,
+                    cache_key: None,
+                    items: Items::empty(),
+                    chain: None,
+                    route: None,
+                    sent: None,
+                })
+                .unwrap();
+            prefix.extend_from_slice(b"]}");
+            let sent: Value = serde_json::from_slice(&prefix).unwrap();
+            assert_eq!(sent["model"], id);
+            assert_eq!(sent["stream"], true);
+            assert_eq!(sent["store"], false);
+            assert_eq!(sent["reasoning"], json!({"effort":"max","summary":"auto"}));
+            assert_eq!(
+                sent["service_tier"].as_str(),
+                (id == "gpt-6.3-astra").then_some("priority")
+            );
+            if provider.bedrock {
+                assert!(!provider.takes_effort_marks(id));
+                assert_eq!(provider.tiers(id), Tiers::NONE);
+                assert!(provider.clone().with_socket().is_err());
+            }
+        }
     }
 
     /// Bedrock claims ultrafast where it is documented alone: the `us.` and

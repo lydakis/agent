@@ -31,7 +31,7 @@ use agent_runtime::{
         Registry, Select, ToolList, is_digest,
     },
 };
-use handles::{Completion, Handles, Waiter, now_ms};
+use handles::{Completion, Handles, Waiter, WakeFor, now_ms};
 use hub::{Hub, replay};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2618,7 +2618,7 @@ struct Service {
     writing: Writing,
     /// Parked turns' claims on their way to the store, each turn started
     /// as its claim lands, in the order claimed.
-    claims: writes::Ordered<(String, i64, bool), Result<Claim>>,
+    claims: writes::Ordered<(String, i64, WakeFor), Result<Claim>>,
     /// Checks of waiting steps with the store.
     step_checks: JoinSet<Vec<(i64, Result<Stepped>)>>,
     /// Daemon steps, from their asking to their reply.
@@ -2676,8 +2676,8 @@ struct Service {
     /// when they are tried again. Each holds no task and no slot; the run
     /// loop resumes them as they come due.
     wakes: Wakes,
-    /// The newest steer each parked turn has been woken for.
-    steer_wakes: HashMap<i64, i64>,
+    /// Newest steer seen per turn, and whether a wake is already in line.
+    steer_wakes: HashMap<i64, (i64, bool)>,
     /// Turns a pool woke for a place on its ramp while they were still
     /// parking: each resumes as soon as its park lands.
     pool_woken: std::collections::HashSet<i64>,
@@ -2747,19 +2747,18 @@ impl Default for Tails {
 #[derive(Default)]
 struct Wakes {
     due: std::collections::BTreeSet<(u64, i64)>,
-    /// Per turn: its time, its bot, and whether the wake is the turn's own
-    /// time coming due rather than a retried answer or resolved handle.
-    turns: HashMap<i64, (u64, String, bool)>,
+    /// A retry keeps the original reason: it may have gone stale too.
+    turns: HashMap<i64, (u64, String, WakeFor)>,
 }
 
 impl Wakes {
     fn set(&mut self, at: u64, bot: String, turn: i64) {
-        self.retry(at, bot, turn, true);
+        self.retry(at, bot, turn, WakeFor::Time);
     }
 
     /// A wake-up the store lost, tried again at `at` as it first came.
-    fn retry(&mut self, at: u64, bot: String, turn: i64, due: bool) {
-        if let Some((old, _, _)) = self.turns.insert(turn, (at, bot, due)) {
+    fn retry(&mut self, at: u64, bot: String, turn: i64, cause: WakeFor) {
+        if let Some((old, _, _)) = self.turns.insert(turn, (at, bot, cause)) {
             self.due.remove(&(old, turn));
         }
         self.due.insert((at, turn));
@@ -2779,11 +2778,11 @@ impl Wakes {
         self.due.first().map(|&(at, _)| at)
     }
 
-    fn pop(&mut self) -> Option<(String, i64, bool)> {
+    fn pop(&mut self) -> Option<(String, i64, WakeFor)> {
         let (_, turn) = self.due.pop_first()?;
         self.turns
             .remove(&turn)
-            .map(|(_, bot, due)| (bot, turn, due))
+            .map(|(_, bot, cause)| (bot, turn, cause))
     }
 }
 
@@ -3093,6 +3092,18 @@ pub(crate) async fn publish(
                 let bot = entry["bot"].as_str().unwrap_or_default().to_owned();
                 // A closed stdio owner ends the daemon through its own signal.
                 let _ = hub.durable(&bot, entry).await;
+            }
+            Publication::Deleted {
+                bot,
+                bot_id,
+                expired,
+                through,
+            } => {
+                let mut gone = json!({"event":"deleted","bot":bot,"bot_id":bot_id,"durable":false});
+                if expired {
+                    gone["expired"] = json!(true);
+                }
+                let _ = hub.live_through(&bot, gone, through).await;
             }
             Publication::Through(cursor) => hub.published_to(cursor),
             Publication::Approval(message) => hub.approval(&message),
@@ -3735,8 +3746,8 @@ pub async fn run(config: Configuration) -> Result<()> {
             )
             .await;
         if let Some((turn, steer)) = steered {
-            steer_wakes.insert(turn, steer);
-            handles.wake(waiting.bot, waiting.turn);
+            steer_wakes.insert(turn, (steer, true));
+            handles.steer(waiting.bot, waiting.turn);
         }
     }
     // Companions start once the daemon listens, as they were last kept.
@@ -4026,12 +4037,16 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 // A parked turn goes on: its claim goes to the store, and the
                 // turn starts once it lands.
-                Some((bot, turn)) = resumes.recv(), if claiming && service.has_capacity() => {
-                    service.claim(bot, turn, false);
+                Some((bot, turn, cause)) = resumes.recv(), if claiming && service.has_capacity() => {
+                    if cause == WakeFor::Steer {
+                        let Some((_, queued)) = service.steer_wakes.get_mut(&turn) else { continue };
+                        *queued = false;
+                    }
+                    service.claim(bot, turn, cause);
                 }
-                Some(((bot, turn, due), done)) = service.claims.next(), if !service.claims.is_empty() => {
+                Some(((bot, turn, cause), done)) = service.claims.next(), if !service.claims.is_empty() => {
                     let chore = std::time::Instant::now();
-                    service.claimed(bot, turn, due, done)?;
+                    service.claimed(bot, turn, cause, done)?;
                     service.chores.count("claimed", chore);
                 }
                 // One queued turn per iteration, so requests interleave with a
@@ -4083,8 +4098,8 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // capacity permitting; a stale entry (deleted, or its name
                 // reused) is dropped.
                 _ = tokio::time::sleep(wake_delay), if wake_due && claiming && service.has_capacity() => {
-                    if let Some((bot, turn, due)) = service.wakes.pop() {
-                        service.claim(bot, turn, due);
+                    if let Some((bot, turn, cause)) = service.wakes.pop() {
+                        service.claim(bot, turn, cause);
                     }
                 }
                 // A wait's deadline, or a step answered, ended or lapsing:
@@ -5594,14 +5609,13 @@ impl Service {
             }
             // As `delete` does.
             turn::drop_ahead(&self.aheads, &bot);
-            let (store, hub, providers) =
-                (self.store.clone(), self.hub.clone(), self.providers.clone());
+            let (store, providers) = (self.store.clone(), self.providers.clone());
             let daemon = self.registry.daemon().clone();
             self.retention.spawn(async move {
                 // A refusal (new work, a command still running, a turn
                 // that ended since and started its time again) or a
                 // deletion that raced it leaves the bot to a later look.
-                let _ = delete_pieces(store, hub, providers, daemon, bot, bot_id, Some(now)).await;
+                let _ = delete_pieces(store, providers, daemon, bot, bot_id, Some(now)).await;
             });
         }
         self.plan_expiry(overdue).await
@@ -5914,33 +5928,49 @@ impl Service {
         }
     }
 
-    /// Claim a parked turn to go on. `due` marks a wake-up from the turn's
-    /// own time rather than an answer or a resolved handle. The claim goes
-    /// to the store from its own task, holding a slot meanwhile
+    /// Claim a parked turn to go on. The claim goes to the store from
+    /// its own task, holding a slot meanwhile
     /// (`has_capacity`), and the turn starts once it lands (`claimed`), so
     /// a slow commit holds the writer, not the loop.
-    fn claim(&mut self, bot: String, turn: i64, due: bool) {
+    fn claim(&mut self, bot: String, turn: i64, cause: WakeFor) {
+        // A steer may have resumed this wait before its handle woke it.
+        if let WakeFor::Wait(generation) = cause
+            && !self.handles.registered(Waiter::Turn(turn), generation)
+        {
+            return;
+        }
         // A wake-up can outlive an interrupt, deletion, or reuse of the name,
         // and one turn can get several (a restart's check and an answer). The
         // job that checks its identity and state also claims it, so a later
         // wake-up finds it running and is dropped; the claim also drops the
         // turn's lapse, which would otherwise wait out the gate's expiry.
         let (store, name) = (self.store.clone(), bot.clone());
-        self.claims.push((bot, turn, due), async move {
+        self.claims.push((bot, turn, cause), async move {
             store
-                .op("resume", move |db| match db.wake(&name, turn, due)? {
-                    Wake::Resume => match db.resume(turn) {
-                        Ok((waiting, _, steers)) => {
-                            // A steer for the turn lifts what the rest of the
-                            // parked call's batch would block on.
-                            let joins = steers && db.joining_steer(&name)?;
-                            Ok(Claim::Run(Box::new(waiting), steers, joins))
-                        }
-                        Err(error) if error.code == "turn_not_waiting" => Ok(Claim::Stale),
-                        Err(error) => Err(error),
-                    },
-                    Wake::Later(at) => Ok(Claim::Later(at)),
-                    Wake::Stale => Ok(Claim::Stale),
+                .op("resume", move |db| {
+                    // A handle may have won the race, or the sender withdrawn
+                    // the steer. Check in the claim's job, not on the loop.
+                    if cause == WakeFor::Steer
+                        && db
+                            .steered_park(&name)?
+                            .is_none_or(|(parked, _)| parked != turn)
+                    {
+                        return Ok(Claim::Stale);
+                    }
+                    match db.wake(&name, turn, cause == WakeFor::Time)? {
+                        Wake::Resume => match db.resume(turn) {
+                            Ok((waiting, _, steers)) => {
+                                // A steer for the turn lifts what the rest of the
+                                // parked call's batch would block on.
+                                let joins = steers && db.joining_steer(&name)?;
+                                Ok(Claim::Run(Box::new(waiting), steers, joins))
+                            }
+                            Err(error) if error.code == "turn_not_waiting" => Ok(Claim::Stale),
+                            Err(error) => Err(error),
+                        },
+                        Wake::Later(at) => Ok(Claim::Later(at)),
+                        Wake::Stale => Ok(Claim::Stale),
+                    }
                 })
                 .await
         });
@@ -5951,7 +5981,7 @@ impl Service {
         &mut self,
         bot: String,
         turn: i64,
-        due: bool,
+        cause: WakeFor,
         done: Option<Result<Claim>>,
     ) -> Result<()> {
         let claimed = match done.ok_or_else(|| Error::new("resume_failed"))? {
@@ -5959,7 +5989,7 @@ impl Service {
             // same wake-up comes due again after a backoff.
             Err(error) if error.code == "storage_error" => {
                 let at = now_ms() + self.storage_retry().as_millis() as u64;
-                self.wakes.retry(at, bot, turn, due);
+                self.wakes.retry(at, bot, turn, cause);
                 return Ok(());
             }
             claimed => claimed?,
@@ -5983,8 +6013,8 @@ impl Service {
     /// admission, a turn's end, the next ready turn) then finds them
     /// running, as when each claim was awaited in turn.
     async fn claims_landed(&mut self) -> Result<()> {
-        while let Some(((bot, turn, due), done)) = self.claims.landed().await {
-            self.claimed(bot, turn, due, done)?;
+        while let Some(((bot, turn, cause), done)) = self.claims.landed().await {
+            self.claimed(bot, turn, cause, done)?;
         }
         Ok(())
     }
@@ -6006,8 +6036,8 @@ impl Service {
             return Ok(());
         }
         let landing = std::time::Instant::now();
-        while let Some(((bot, turn, due), done)) = self.claims.next().await {
-            self.claimed(bot, turn, due, done)?;
+        while let Some(((bot, turn, cause), done)) = self.claims.next().await {
+            self.claimed(bot, turn, cause, done)?;
         }
         self.chores.count("resume", landing);
         Ok(())
@@ -6015,8 +6045,8 @@ impl Service {
 
     /// Claim a parked turn and start it once the claim lands.
     #[cfg(test)]
-    async fn resume(&mut self, bot: String, turn: i64, due: bool) -> Result<()> {
-        self.claim(bot, turn, due);
+    async fn resume(&mut self, bot: String, turn: i64, cause: WakeFor) -> Result<()> {
+        self.claim(bot, turn, cause);
         self.land_claims().await
     }
 
@@ -6086,25 +6116,51 @@ impl Service {
         }
     }
     async fn start_ready(&mut self) -> Result<()> {
-        let Some((bot, turn)) = self.store.op("next_ready", |db| db.next_ready()).await? else {
-            self.ready_hint = false;
-            return Ok(());
-        };
-        // Claims made before the look have landed: their turns start first.
-        self.claims_landed().await?;
-        // One its last turn kept and no end took (a store that refused it
-        // then, say) is taken before this one starts; a store refusing it
-        // still leaves the turn ready, as a refused start does.
-        self.take_configure(&bot).await?;
+        use agent_runtime::store::NextReady;
         let providers = self.providers.clone();
-        match self
+        let outcome = self
             .store
-            .op("start", move |db| {
-                db.start(turn, |bot, model| validate_provider(&providers, bot, model))
+            .op("next_ready", move |db| {
+                db.start_next_ready(|bot, model| validate_provider(&providers, bot, model))
             })
-            .await
-        {
-            Ok((_, steers)) => self.spawn(bot, turn, None, steers, false),
+            .await?;
+        let (bot, turn, result) = match outcome {
+            NextReady::None => {
+                self.ready_hint = false;
+                return Ok(());
+            }
+            NextReady::Started { bot, turn, steers } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                self.kept.remove(&bot);
+                self.spawn(bot, turn, None, steers, false);
+                return Ok(());
+            }
+            NextReady::Configure { bot, turn } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                self.kept.insert(bot.clone());
+                // One its last turn kept and no end took (a store that refused it
+                // then, say) is taken before this one starts; a store refusing it
+                // still leaves the turn ready, as a refused start does.
+                self.take_configure(&bot).await?;
+                let providers = self.providers.clone();
+                let started = self
+                    .store
+                    .op("start", move |db| {
+                        db.start(turn, |bot, model| validate_provider(&providers, bot, model))
+                    })
+                    .await;
+                (bot, turn, started.map(|(_, steers)| steers))
+            }
+            NextReady::Failed { bot, turn, error } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                (bot, turn, Err(error))
+            }
+        };
+        match result {
+            Ok(steers) => self.spawn(bot, turn, None, steers, false),
             Err(error) if error.code == "bot_busy" => {}
             // Nothing was written: the turn is still ready.
             Err(error) if error.code == "storage_error" => return Err(error),
@@ -6154,15 +6210,14 @@ impl Service {
     /// that stays queued (no room in the context) must not end every later
     /// wait of the turn.
     fn wake_for_steer(&mut self, bot: String, turn: i64, steer: i64) {
-        if self
-            .steer_wakes
-            .get(&turn)
-            .is_some_and(|&woken| woken >= steer)
-        {
-            return;
+        let (newest, queued) = self.steer_wakes.entry(turn).or_default();
+        if steer > *newest {
+            *newest = steer;
+            if !*queued {
+                *queued = true;
+                self.handles.steer(bot, turn);
+            }
         }
-        self.steer_wakes.insert(turn, steer);
-        self.handles.wake(bot, turn);
     }
 
     /// Run a turn as a task: fresh after submission, or resuming a parked one.
@@ -7735,12 +7790,11 @@ impl Service {
                             .await?
                     }
                 };
-                let (store, hub, output) = (store.clone(), self.hub.clone(), output.clone());
+                let (store, output) = (store.clone(), output.clone());
                 let providers = self.providers.clone();
                 let daemon = self.registry.daemon().clone();
                 self.retention.spawn(carry(async move {
-                    let result =
-                        delete_pieces(store, hub, providers, daemon, bot, bot_id, None).await;
+                    let result = delete_pieces(store, providers, daemon, bot, bot_id, None).await;
                     retention_reply(session, &output, id, result).await;
                 }));
                 Err(Error::new("deferred"))
@@ -8218,17 +8272,27 @@ impl Service {
                 let mut steps = self.steps.counts();
                 // Ended steps of calls still running, held till they end.
                 steps["held"] = json!({"steps": held.0, "bytes": held.1});
-                // A folder read, the process's own record and a statvfs on
-                // each temporary folder, off the run loop.
-                let ((open_files, file_limit), process, temp) = tokio::task::spawn_blocking(|| {
-                    (
-                        agent_runtime::open_files::count(),
-                        agent_runtime::footprint::read(),
-                        agent_runtime::sandbox::temporary_room(),
-                    )
-                })
-                .await
-                .unwrap_or_default();
+                // A folder read, the process's own record, a statvfs on each
+                // temporary folder, and the store's file sizes, off the run loop.
+                let stats_store = store.clone();
+                let ((open_files, file_limit), process, temp, store_stats) =
+                    tokio::task::spawn_blocking(move || {
+                        (
+                            agent_runtime::open_files::count(),
+                            agent_runtime::footprint::read(),
+                            agent_runtime::sandbox::temporary_room(),
+                            stats_store.stats(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            Default::default(),
+                            Default::default(),
+                            Default::default(),
+                            Value::Null,
+                        )
+                    });
                 let providers: serde_json::Map<String, Value> = self
                     .providers
                     .iter()
@@ -8265,7 +8329,7 @@ impl Service {
                     "transport": {"in_flight_by_shard": self.transport.loads()},
                     "providers": providers,
                     "provider_reload": self.reload.as_ref().map(|reload| &reload.last),
-                    "store": store.stats(),
+                    "store": store_stats,
                     "tokens": self.tokens.snapshot(),
                     "handles": {"waiters": waiters, "retained": retained},
                     // Daemon steps asked and not answered, those in line,
@@ -9944,13 +10008,11 @@ async fn reply(
 }
 
 /// Delete a bot one bounded piece per job, on the caller's task, so other
-/// bots' requests and commits interleave with a large deletion; then tell
-/// its followers, saying whether it `expired`. An expiry passes the time
-/// the bot was found due by, and a bot no longer due then stays. What was
-/// freed.
+/// bots' requests and commits interleave with a large deletion. Its last
+/// piece queues the notice for followers as it frees the name. An expiry
+/// passes the time the bot was found due by, so a bot no longer due stays.
 async fn delete_pieces(
     store: Store,
-    hub: Hub,
     providers: Arc<HashMap<String, Provider>>,
     daemon: agent_runtime::sandbox::Daemon,
     bot: String,
@@ -9961,14 +10023,23 @@ async fn delete_pieces(
             "turns":0,"events":0,"nodes":0});
     let reclaim_waits = loop {
         let name = bot.clone();
+        let providers = providers.clone();
         let piece = store
             .op_pruning("delete_bot", name.clone(), move |db| {
-                db.delete_bot_piece(
+                let piece = db.delete_bot_piece(
                     &name,
                     bot_id,
                     due_by,
                     agent_runtime::store::Database::RETENTION_PIECE,
-                )
+                )?;
+                // Connections are keyed by name. Forget them before the
+                // writer can give it to another bot, even in this group.
+                if piece["done"] == true {
+                    for provider in providers.values() {
+                        provider.forget(&name);
+                    }
+                }
+                Ok(piece)
             })
             .await;
         // A resent delete runs beside the first; whichever
@@ -9999,19 +10070,9 @@ async fn delete_pieces(
     if reclaim_waits {
         reclaim(&store).await?;
     }
-    // Its connections go with it, and a later bot of the
-    // same name starts on a fresh one; so does its own socket.
-    for provider in providers.values() {
-        provider.forget(&bot);
-    }
-    // Closing it takes a lock and unlinks a file: off the runtime thread.
+    // Its own socket is keyed by identity and can close later. Closing
+    // it takes a lock and unlinks a file: off the runtime thread.
     let _ = tokio::task::spawn_blocking(move || daemon.release(bot_id)).await;
-    // Followers learn the bot is gone; nothing durable remains to replay.
-    let mut gone = json!({"event":"deleted","bot":bot,"durable":false});
-    if due_by.is_some() {
-        gone["expired"] = json!(true);
-    }
-    hub.live(&bot, gone).await?;
     Ok(deleted)
 }
 
@@ -12195,7 +12256,7 @@ mod tests {
         // goes on. Opened at once, the worker could take the creation's
         // group alone, and the claim, committed in the next, find the turn
         // running and drop the wake-up.
-        service.claim("Bob".into(), bob, false);
+        service.claim("Bob".into(), bob, WakeFor::Signal);
         tokio::task::yield_now().await;
         gate.send(()).unwrap();
         service.land_claims().await.unwrap();
@@ -12203,7 +12264,11 @@ mod tests {
         assert_eq!(lost.await.unwrap_err().code, "storage_error");
         assert!(service.active.is_empty());
         let (at, bot, due) = service.wakes.turns[&bob].clone();
-        assert_eq!((bot.as_str(), due), ("Bob", false), "due again, as it came");
+        assert_eq!(
+            (bot.as_str(), due),
+            ("Bob", WakeFor::Signal),
+            "due again, as it came"
+        );
         assert!(at > now_ms() - 1000);
         assert!(service.storage_backoff > Duration::ZERO);
         drop(service);
@@ -12285,7 +12350,9 @@ mod tests {
         service
             .handles
             .turn_finished("Zed", zed, json!({"status":"completed"}));
-        assert_eq!(resumed.try_recv().ok(), Some(("Bob".into(), bob)));
+        assert!(
+            matches!(resumed.try_recv(), Ok((bot, id, WakeFor::Wait(_))) if bot == "Bob" && id == bob)
+        );
         drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -12379,7 +12446,7 @@ mod tests {
         let (output, _writer) = Output::stdout();
         // A commit that takes seconds, as on a saturated disk.
         let (held, gate) = hold(&store).await;
-        service.claim("Bob".into(), bob, true);
+        service.claim("Bob".into(), bob, WakeFor::Time);
         // The claim holds the only slot while it is on its way.
         assert!(!service.has_capacity());
         // A read is answered from the readers meanwhile.
@@ -12459,7 +12526,7 @@ mod tests {
         let mut service = admitting(&store, 2);
         let (output, _writer) = Output::stdout();
         let (held, gate) = hold(&store).await;
-        service.claim("Bob".into(), bob, true);
+        service.claim("Bob".into(), bob, WakeFor::Time);
         for (index, command) in [create("Ann", &dir), submit("Ann", "r1")]
             .into_iter()
             .enumerate()
@@ -12515,7 +12582,10 @@ mod tests {
         // The claim's own write is what the store refuses.
         lose_bobs_status_changes(&path, true);
         let mut service = admitting(&store, 1024);
-        service.resume("Bob".into(), bob, true).await.unwrap();
+        service
+            .resume("Bob".into(), bob, WakeFor::Time)
+            .await
+            .unwrap();
         assert!(service.active.is_empty(), "nothing claimed");
         let status = || {
             let store = store.clone();
@@ -12529,7 +12599,11 @@ mod tests {
         assert_eq!(status().await, "paced", "still parked, not ended");
         assert!(service.storage_backoff > Duration::ZERO);
         let (bot, turn, due) = service.wakes.pop().unwrap();
-        assert_eq!((bot.as_str(), turn, due), ("Bob", bob, true), "due again");
+        assert_eq!(
+            (bot.as_str(), turn, due),
+            ("Bob", bob, WakeFor::Time),
+            "due again"
+        );
         // Once the store takes writes again, the same wake-up resumes it.
         lose_bobs_status_changes(&path, false);
         service.resume(bot, turn, due).await.unwrap();
@@ -13847,6 +13921,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delayed_deletion_never_follows_a_replacement() {
+        use tokio::io::AsyncBufReadExt;
+        let dir = scratch("delete-recreate");
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1);
+        let hub = service.hub.clone();
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let output = Output::writer(near);
+        let sink = Output::writer(tokio::io::sink());
+        let follow = async |name: &str| {
+            let sub = hub.subscribe(name, 1, output.clone(), 0, None);
+            replay(store.clone(), hub.clone(), name.to_owned(), sub)
+                .await
+                .unwrap();
+        };
+        // The fleet follows live. The publisher has not yet started.
+        follow("*").await;
+        let first = request(&mut service, create("Bob", &dir), &sink)
+            .await
+            .unwrap();
+        let old = first["bot_id"].as_i64().unwrap();
+        delete_pieces(
+            store.clone(),
+            service.providers.clone(),
+            service.registry.daemon().clone(),
+            "Bob".into(),
+            old,
+            None,
+        )
+        .await
+        .unwrap();
+        let second = request(&mut service, create("Bob", &dir), &sink)
+            .await
+            .unwrap();
+        // A second follow has already replayed the new identity by the
+        // time the publisher sends the old one's deletion.
+        follow("B*").await;
+        let last = store.op("last", |db| db.last_event_id()).await.unwrap();
+        let publisher = tokio::spawn(publish(publications, hub.clone(), service.handles.clone()));
+        tokio::time::timeout(Duration::from_secs(5), hub.published_through(last))
+            .await
+            .unwrap();
+        output.try_send(json!({"marker":true})).unwrap();
+        let mut lines = tokio::io::BufReader::new(far).lines();
+        let mut fleet = Vec::new();
+        let mut pattern = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["marker"] == true {
+                break;
+            }
+            let record = match event["event"].as_str() {
+                Some("created") => ("created", event["data"]["bot_id"].clone()),
+                Some("deleted") => ("deleted", event["bot_id"].clone()),
+                _ => continue,
+            };
+            if event["following"] == "B*" {
+                pattern.push(record);
+            } else {
+                fleet.push(record);
+            }
+        }
+        let new = ("created", second["bot_id"].clone());
+        assert_eq!(
+            fleet,
+            [
+                ("created", json!(old)),
+                ("deleted", json!(old)),
+                new.clone()
+            ]
+        );
+        assert_eq!(pattern, [new]);
+        publisher.abort();
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_replay_racing_new_events_delivers_each_once_in_order() {
         use tokio::io::AsyncBufReadExt;
         let dir = scratch("replay-race");
@@ -14528,7 +14681,10 @@ mod tests {
         service.registry = Registry::new("shell").unwrap();
         // The answer committed, but the claim that resumes the turn is lost.
         lose_bobs_status_changes(&path, true);
-        service.resume("Bob".into(), turn, false).await.unwrap();
+        service
+            .resume("Bob".into(), turn, WakeFor::Signal)
+            .await
+            .unwrap();
         assert!(service.active.is_empty());
         // Still parked, with the allow stored.
         let (status, listed) = store
@@ -14625,8 +14781,14 @@ mod tests {
             )
             .await
             .unwrap();
-        service.resume("Bob".into(), turn, false).await.unwrap();
-        service.resume("Bob".into(), turn, false).await.unwrap();
+        service
+            .resume("Bob".into(), turn, WakeFor::Signal)
+            .await
+            .unwrap();
+        service
+            .resume("Bob".into(), turn, WakeFor::Signal)
+            .await
+            .unwrap();
         assert_eq!(service.jobs.len(), 1, "one task for the turn");
         assert_eq!(service.wakes.next(), None, "the claim dropped the lapse");
         let task = service.active["Bob"].task;
@@ -14694,11 +14856,15 @@ mod tests {
             store.reader(),
             Handles::new(sender),
         ));
-        async fn next(woken: &mut mpsc::UnboundedReceiver<(String, i64)>) -> (String, i64) {
-            tokio::time::timeout(Duration::from_secs(5), woken.recv())
+        async fn next(
+            woken: &mut mpsc::UnboundedReceiver<(String, i64, WakeFor)>,
+        ) -> (String, i64) {
+            let (name, turn, why) = tokio::time::timeout(Duration::from_secs(5), woken.recv())
                 .await
                 .unwrap()
-                .unwrap()
+                .unwrap();
+            assert_eq!(why, WakeFor::Signal);
+            (name, turn)
         }
         // Loaded, with none of the daemon's commands running: the oldest
         // goes, as at a start.
@@ -14748,6 +14914,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_withdrawn_steer_does_not_wake_the_wait_even_on_a_retry() {
+        let dir = scratch("withdrawn-steer-wake");
+        let path = dir.join("state.sqlite");
+        let (store, _publications) = Store::open(&path).await.unwrap();
+        let turn = parked_on_wait(&store).await;
+        let steer = store
+            .call(|db| {
+                db.begin(
+                    "Bob",
+                    "steer",
+                    "look",
+                    false,
+                    &TurnOptions {
+                        delivery: Delivery::Steer,
+                        ..TurnOptions::default()
+                    },
+                    |_, _| Ok(()),
+                )
+                .map(|s| s.turn)
+            })
+            .await
+            .unwrap();
+        let mut service = bare_service(&store);
+        lose_bobs_status_changes(&path, true);
+        service
+            .resume("Bob".into(), turn, WakeFor::Steer)
+            .await
+            .unwrap();
+        lose_bobs_status_changes(&path, false);
+        let (bot, id, cause) = service.wakes.pop().unwrap();
+        assert_eq!(cause, WakeFor::Steer);
+        store
+            .call(move |db| db.end_queued(steer, &Error::new("cancelled")))
+            .await
+            .unwrap();
+        service.resume(bot, id, cause).await.unwrap();
+        assert!(service.jobs.is_empty());
+        assert_eq!(
+            store
+                .call(move |db| db.turn_status("Bob", turn))
+                .await
+                .unwrap(),
+            "waiting"
+        );
+        drop(service);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_handle_resolved_as_a_steer_won_cannot_wake_the_next_wait() {
+        let dir = scratch("late-handle-wake");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let turn = parked_on_wait(&store).await;
+        let mut service = bare_service(&store);
+        let (resume, mut wakes) = mpsc::unbounded_channel();
+        service.handles = Handles::new(resume);
+        let register = |process: &str| {
+            service.handles.register(
+                Waiter::Turn(turn),
+                &[process.to_owned()],
+                false,
+                Completion::Resume {
+                    bot: "Bob".into(),
+                    turn,
+                },
+            )
+        };
+        register("proc:2");
+        service.handles.process_finished(2, json!({"exit_code":0}));
+        // The steer already claimed the first wait. Its task collects
+        // the result and parks on another handle before a slot opens.
+        service.handles.take(turn);
+        let next = register("proc:1");
+        let (bot, id, cause) = wakes.try_recv().unwrap();
+        service.claim(bot, id, cause);
+        assert!(service.claims.is_empty());
+        service.handles.process_finished(1, json!({"exit_code":0}));
+        assert_eq!(wakes.try_recv().unwrap().2, WakeFor::Wait(next));
+        drop(service);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_lost_handle_wake_up_is_retried_as_a_handle_wake_up() {
         let dir = scratch("lost-handle-wake");
         let path = dir.join("state.sqlite");
@@ -14755,15 +15006,31 @@ mod tests {
         let turn = parked_on_wait(&store).await;
         let mut service = bare_service(&store);
         service.registry = Registry::new("wait").unwrap();
+        let generation = service.handles.register(
+            Waiter::Turn(turn),
+            &["proc:1".into()],
+            false,
+            Completion::Resume {
+                bot: "Bob".into(),
+                turn,
+            },
+        );
+        service.handles.process_finished(1, json!({"exit_code":0}));
         // The wait's handle resolved, but the claim's write is lost.
         lose_bobs_status_changes(&path, true);
-        service.resume("Bob".into(), turn, false).await.unwrap();
+        service
+            .resume("Bob".into(), turn, WakeFor::Wait(generation))
+            .await
+            .unwrap();
         assert!(service.active.is_empty());
         lose_bobs_status_changes(&path, false);
         // Its own time would find no lapse and leave it parked for good;
         // the retry resumes it as the handle did.
         let (bot, id, due) = service.wakes.pop().unwrap();
-        assert_eq!((bot.as_str(), id, due), ("Bob", turn, false));
+        assert_eq!(
+            (bot.as_str(), id, due),
+            ("Bob", turn, WakeFor::Wait(generation))
+        );
         service.resume(bot, id, due).await.unwrap();
         assert!(service.active.contains_key("Bob"), "resumed");
         let (bot, id, task, exit) = service.jobs.join_next().await.unwrap().unwrap();

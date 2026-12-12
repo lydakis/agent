@@ -25,6 +25,14 @@ from bench.runtime_client import PROTECTING, Client, node_item, poll, serve_args
 ODD_CALL_ID = "odd $(touch pwned) 'x'\n" + 'L' * 300
 
 
+def alive(pid):
+    """An exited child can still answer signal zero until init reaps it."""
+    import psutil
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
 
 def input_tokens(server, request):
     """What the provider counts for a request: 100, or with
@@ -150,6 +158,13 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 self.wfile.flush()
+                return
+            if refusal := getattr(self.server, 'effort_refusal', None):
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(refusal)))
+                self.end_headers()
+                self.wfile.write(refusal)
                 return
             refused = getattr(self.server, 'refused_reasoning', None)
             if refused and any(i.get('type') == 'reasoning' and i.get('encrypted_content') == refused
@@ -2382,13 +2397,6 @@ class RuntimeTests(ModelFixture):
             self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
             return output
 
-        def alive(pid):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            return True
-
         def until(what, done):
             deadline = time.monotonic() + 10
             while not done() and time.monotonic() < deadline:
@@ -2992,13 +3000,6 @@ class RuntimeTests(ModelFixture):
             completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
             return json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])['pid']
 
-        def alive(pid):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            return True
-
         running = detach('exec sleep 30', 'running')
         # A launcher that leaves its work running in its group and exits.
         left = self.path / 'left'
@@ -3023,14 +3024,16 @@ class RuntimeTests(ModelFixture):
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
                        settings={'sandbox': 'workspace-write'})
         ticks = self.path / 'ticks'
+        # Even if pause fails, the loop must exit when cleanup removes its folder.
         turn = client.request('submit', bot='Bob', request_id='loop',
-                              prompt=f'detach:while :; do echo x >> {ticks}; sleep .05; done')['result']['message']
+                              prompt=f'detach:while echo x >> {ticks}; do sleep .05; done')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         deadline = time.monotonic() + 5
         while (not ticks.exists() or ticks.stat().st_size < 4) and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertGreaterEqual(ticks.stat().st_size, 4)
-        client.request('pause', reason='the loop is sending mail', by='calc.a')
+        paused = client.request('pause', reason='the loop is sending mail', by='calc.a')
+        self.assertIn('result', paused, paused)
         time.sleep(.5)
         before = ticks.stat().st_size
         time.sleep(.5)
@@ -4191,7 +4194,7 @@ class RuntimeTests(ModelFixture):
 
     def test_a_400_on_replayed_reasoning_resends_without_it_and_later_turns_leave_it_out(self):
         client = self.client()
-        client.request('create', bot='Bob', workspace=str(self.path))
+        client.request('create', bot='Bob', workspace=str(self.path), effort='max')
         reasoning = {'type': 'reasoning', 'id': 'rs_old', 'summary': [], 'encrypted_content': 'old-state'}
         turn = lambda n, text: client.finished(client.request(
             'submit', bot='Bob', request_id=str(n), prompt=text)['result']['message'])['data']
@@ -4206,6 +4209,8 @@ class RuntimeTests(ModelFixture):
         self.model.refused_reasoning = 'old-state'
         self.assertEqual(turn(2, 'third')['status'], 'completed')
         refused, resent = (self.model.requests.get(timeout=1) for _ in range(2))
+        for request in (refused, resent):
+            self.assertEqual(request['reasoning']['effort'], 'max')
         self.assertIn(reasoning, refused['input'])
         self.assertNotIn('reasoning', [i.get('type') for i in resent['input']])
         self.assertIn('reply:second', json.dumps(resent['input']))
@@ -4471,7 +4476,8 @@ class RuntimeTests(ModelFixture):
         freed = client.request('delete', bot='Bob')['result']
         self.assertEqual(freed['turns'], 5)
         self.assertGreater(freed['nodes'], 0)
-        self.assertEqual(client.receive(lambda m: m.get('event') == 'deleted')['bot'], 'Bob')
+        notice = client.receive(lambda m: m.get('event') == 'deleted')
+        self.assertEqual((notice['bot'], notice['bot_id'], notice['durable']), ('Bob', freed['bot_id'], False))
         self.assertEqual(client.request('inspect', bot='Bob')['error'], 'bot_not_found')
         self.assertEqual(client.request('delete', bot='Bob')['error'], 'bot_not_found')
         self.assertEqual(client.request('bots')['result']['bots'], [])

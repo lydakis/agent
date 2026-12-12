@@ -587,12 +587,7 @@ pub struct Local {
 }
 
 pub(crate) fn local(epoch: i64) -> Local {
-    // SAFETY: localtime_r fills the zeroed struct it is given and nothing else.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&(epoch as libc::time_t), &mut tm);
-        tm
-    };
+    let tm = agent_client::clock::local(epoch);
     Local {
         year: tm.tm_year + 1900,
         month: (tm.tm_mon + 1) as u8,
@@ -605,16 +600,8 @@ pub(crate) fn local(epoch: i64) -> Local {
 /// `epoch` as a date in local time, as a page writes one:
 /// `Fri 20 Nov 09:00`.
 pub(crate) fn date(epoch: i64) -> String {
-    // SAFETY: localtime_r fills the zeroed struct it is given and nothing else.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&(epoch as libc::time_t), &mut tm);
-        tm
-    };
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
+    let tm = agent_client::clock::local(epoch);
+    use agent_client::clock::{DAYS, MONTHS};
     format!(
         "{} {} {} {:02}:{:02}",
         DAYS[tm.tm_wday.clamp(0, 6) as usize],

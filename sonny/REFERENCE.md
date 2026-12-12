@@ -1175,9 +1175,16 @@ deleted once it answers. That is one small model call per turn of yours
 (a steer counts for the turn it joins): none follows a turn the lead, the
 lookout or another window started, one that failed or was stopped, or one
 that ended on a question, so watching a task costs nothing.
-`[sonny] suggest = false` turns it off. Typing hides the guess, a new turn
-drops it, and Tab does what it does otherwise while none shows. Every Sonny
-has it, so a side chat or a task opened in the pane does too.
+`[sonny] suggest = false` turns it off. Background turns and steers leave
+suggestions alone, even ones still being made. Typing hides one; erase the
+draft and it comes back. A question or approval takes precedence. A new
+visible reply retires a prediction, but not an idea or tip. Sending a message
+or changing zen clears all three. Esc dismisses a suggestion when idle with
+nothing else to close. Tab takes it even while the agent works; with a draft,
+Tab still queues it. Every Sonny has this, including a side chat or a task
+opened in the pane.
+
+![A suggestion survives a silent turn and returns when the draft is erased](../docs/sonny/suggest-working.gif)
 
 A busy lead holds more than its last reply, so a guess may come from news
 you missed: another agent, the margin, the commons, or a reply of its own
@@ -1331,7 +1338,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -2414,6 +2421,23 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   switches between the clean view and every tool call; `/quit`
   leaves the agents working. An HTML page a reply shows has its file's
   path under it, which opens it in a browser on a click.
+- `/parts` lists local files and fenced code in the last completed reply.
+  Each row leads with the file as cited or the block's first line, then its
+  kind, muted: `file`, the fence's language, or `code`, and `sh · 3 lines`
+  for a block of more than one line. Too narrow, the row is cut at a word and
+  the kind stays. Type to narrow by the row or its kind, pick with ↑↓, and
+  press Enter to open the file in the pane or copy the block, which says
+  `copied`. The footer says which. Esc closes the list. A new reply does not
+  change what you are picking from.
+  Code keeps its original indentation and line endings, without the fences.
+  A block in a list item or a quote is copied without the item's indentation
+  or the quote's `>` marks. Sonny never runs it. Empty or unfinished blocks
+  and missing files are skipped. The picker checks up to 512 distinct
+  path candidates and lists up to 512 parts; above either limit use `/copy`.
+  A remote terminal may not honor clipboard requests.
+
+  ![Opening a file or picking a block to copy](../docs/sonny/parts.gif)
+
 - Project colors (experimental, `[sonny] project_colors`) color a busy
   lead's window by project: when
   the lead follows other projects' leads, a reply it writes because one
@@ -2871,10 +2895,15 @@ wrapped over rows comes back as one line, without the bullets and indents
 Sonny drew around it. A click on a web link opens it in the browser, and
 a click on a file opens it in a pane beside the conversation: code in
 syntax colors with its line numbers, at the line the link names
-(`src/main.rs:120`), Markdown as replies read, with its pictures and
-the HTML a README is written with and its math (`$$ … $$`, `\[ … \]`,
-`$…$` and `\(…\)`) drawn as in a reply, and a picture, SVG, Mermaid
-file or HTML page drawn as it looks. Markdown and plain text read at the 100
+(`src/main.rs:120`). A range like `src/main.rs#L40-L44` or a local
+`file://` link ending in `#L40-L44` opens at line 40. The title shows
+`40–44` and the line numbers stay highlighted through line 44, including
+blank lines and wrapped rows. Only lines in the preview are marked.
+
+Without a line number, Markdown opens as it reads in a reply, with its
+pictures, HTML and math (`$$ … $$`, `\[ … \]`, `$…$` and `\(…\)`).
+A picture, SVG, Mermaid file or HTML page opens as it looks.
+Markdown and plain text read at the 100
 columns the conversation is written at; code, pictures, diagrams and
 pages fill the pane. A folder shows as a tree, folders first: a click
 on a folder opens it in place, a chain of folders that each hold only
@@ -3327,6 +3356,8 @@ pictures, and code in syntax colors.
 ![A drag selects two lines and copies them, a double click takes len(values), a triple click a whole line, and the wheel scrolls back](../docs/sonny/fullscreen-copy.gif)
 
 ![A click on calc.py:2 opens calc.py beside the chat at line 2, in syntax colors](../docs/sonny/pane-code.png)
+
+![A click on order.rs#L40-L44 marks the whole range, including a wrapped row and a blank line](../docs/sonny/pane-citation-after.png)
 
 ![A README beside the chat with its logo, a screenshot and a badge's words, from Markdown and HTML pictures](../docs/sonny/pane-readme-pictures.png)
 

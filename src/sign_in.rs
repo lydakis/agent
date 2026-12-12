@@ -9,7 +9,7 @@ use agent_runtime::{Error, Result, fail_with};
 use aws_lc_rs::{digest, rand::SecureRandom, signature};
 use base64::Engine;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -26,12 +26,13 @@ const WAIT: Duration = Duration::from_secs(600);
 const DEADLINE: Duration = Duration::from_secs(30);
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-/// `login chatgpt [--as ACCOUNT] [--port N] [--pretty]`, as `cli::prepare`
-/// checked it.
+/// Sign in locally, then ask the selected daemon to retry held turns.
 pub fn main(args: &[String]) -> Result<i32> {
     let mut port = PORT;
     let mut pretty = false;
     let mut account = None;
+    let mut store = None;
+    let mut socket = None;
     let mut providers = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -55,10 +56,8 @@ pub fn main(args: &[String]) -> Result<i32> {
                     .filter(|port| *port > 0)
                     .ok_or(Error::with("usage", "--port needs a port from 1 to 65535"))?;
             }
-            // Connection flags name a daemon, which signing in never reaches.
-            "--store" | "--socket" => {
-                iter.next();
-            }
+            "--store" => store = iter.next().map(PathBuf::from),
+            "--socket" => socket = iter.next().map(PathBuf::from),
             provider => providers.push(provider),
         }
     }
@@ -75,7 +74,7 @@ pub fn main(args: &[String]) -> Result<i32> {
     let signed = runtime.block_on(sign_in(&path, port))?;
     // Turns held on a refused or expired sign-in are tried again now, not
     // at their next try: the running daemon takes the new token then.
-    runtime.block_on(retry_held());
+    runtime.block_on(retry_held(store, socket));
     if pretty {
         let who = signed.email.as_deref().unwrap_or("your ChatGPT account");
         let provider = match &account {
@@ -96,25 +95,16 @@ pub fn main(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Tell the daemon at the default store, if one runs, that what held its
-/// turns may be fixed. Best effort: no daemon, or one that cannot be
-/// reached in a few seconds, has nothing to retry or tries on its own.
-async fn retry_held() {
-    let store = match std::env::var_os("AGENT_STORE") {
-        Some(store) => std::path::PathBuf::from(store),
-        None => match std::env::var_os("HOME") {
-            Some(home) => std::path::PathBuf::from(home).join(".agent/state.sqlite"),
-            None => return,
-        },
-    };
-    let Ok(socket) = agent_client::socket::default_socket(&store) else {
+/// A successful login stands even when the selected daemon is unreachable.
+async fn retry_held(store: Option<PathBuf>, socket: Option<PathBuf>) {
+    let Ok(paths) = crate::client_path::resolve(store, socket) else {
         return;
     };
-    if !socket.exists() {
+    if !paths.socket.exists() {
         return;
     }
     let told = async {
-        let (client, _events) = agent_client::Client::connect(&socket).await.ok()?;
+        let (client, _events) = agent_client::Client::connect(&paths.socket).await.ok()?;
         client.request("retry_held", json!({})).await.ok()
     };
     let _ = tokio::time::timeout(Duration::from_secs(5), told).await;
@@ -596,6 +586,39 @@ mod tests {
     use super::*;
     use aws_lc_rs::rsa::{KeyPair, KeySize};
     use aws_lc_rs::signature::KeyPair as _;
+
+    #[tokio::test]
+    async fn login_retries_at_the_selected_store_or_its_socket_override() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("agent-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("test.db");
+        let other = dir.join("other.sock");
+        let by_store =
+            UnixListener::bind(crate::client_path::default_socket(&store).unwrap()).unwrap();
+        let by_socket = UnixListener::bind(&other).unwrap();
+        for (socket, expected) in [(None, &by_store), (Some(other), &by_socket)] {
+            let daemon = async {
+                let (mut stream, _) = expected.accept().await.unwrap();
+                let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                stream
+                    .write_all(format!("{ready}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut lines = BufReader::new(stream).lines();
+                let line = lines.next_line().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["op"], "retry_held");
+            };
+            tokio::select! {
+                () = daemon => (),
+                () = retry_held(Some(store.clone()), socket) => panic!("no retry at the selected daemon"),
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn a_file_that_is_not_a_login_is_not_signed_in_over() {

@@ -60,6 +60,11 @@ pub struct View {
     /// it, and the pick as it was, which `esc` puts back. It reads
     /// nothing: the rows are the last read's.
     finding: Option<crate::find::Find<Option<usize>>>,
+    /// Bumped whenever the view's state changes, so [`View::fresh`] skips
+    /// rebuilding the card on frames where nothing moved.
+    changed: u64,
+    /// `(width, changed, pick, reading_phase)` last drawn.
+    drawn: Option<(usize, u64, Option<usize>, Option<u64>)>,
 }
 
 /// The value at `at` among `values`, none past them.
@@ -81,7 +86,18 @@ impl View {
             asked: Instant::now(),
             pick: None,
             finding: None,
+            changed: 0,
+            drawn: None,
         }
+    }
+
+    /// Whether the card at `width` differs from the one last drawn.
+    pub fn fresh(&mut self, width: usize) -> bool {
+        let waiting = self.at.is_none().then(|| reading::phase(self.asked));
+        let now = (width, self.changed, self.pick, waiting);
+        let fresh = self.drawn != Some(now);
+        self.drawn = Some(now);
+        fresh
     }
 
     /// Whether it should be read again now.
@@ -109,6 +125,7 @@ impl View {
 
     /// What the read came back with.
     pub fn loaded(&mut self, page: Result<Value, String>) {
+        self.changed = self.changed.wrapping_add(1);
         self.at = Some(Instant::now());
         match page {
             Ok(page) => {
@@ -164,10 +181,12 @@ impl View {
         };
         find.paste(text);
         self.pick = self.shown_rows().first().copied();
+        self.changed = self.changed.wrapping_add(1);
         true
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Key {
+        self.changed = self.changed.wrapping_add(1);
         // `ctrl+f`: what is typed narrows the rows, the pick on the first
         // that says it; `esc` drops the find and puts the pick back. The
         // arrows and `enter` stay the list's.
@@ -255,6 +274,7 @@ impl View {
     pub fn pick_at(&mut self, at: usize) {
         if let Some(row) = self.shown_rows().get(at) {
             self.pick = Some(*row);
+            self.changed = self.changed.wrapping_add(1);
         }
     }
 
@@ -399,7 +419,7 @@ const NAME_AT: u16 = 10;
 
 fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) -> Line<'static> {
     let word = |field: &str| row[field].as_str().unwrap_or("-").to_owned();
-    let at = crate::usage::local(row["at_ms"].as_i64().unwrap_or(0) / 1000);
+    let at = agent_client::clock::local(row["at_ms"].as_i64().unwrap_or(0) / 1000);
     // How the call ended in this book's words, never the daemon's: a
     // failure is `✗` and words.
     let (outcome, color) = match word("outcome").as_str() {
@@ -418,7 +438,7 @@ fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) 
     }
     let lead = format!(
         " {:02}:{:02}:{:02} {name:<name_width$} ",
-        at.hour, at.minute, at.second,
+        at.tm_hour, at.tm_min, at.tm_sec,
     );
     let facts = format!(
         " {}/{} {} ",

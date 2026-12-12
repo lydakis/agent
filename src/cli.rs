@@ -298,11 +298,17 @@ fn command(name: &str) -> Result<&'static Command> {
         .ok_or_else(|| Error::with("usage", format!("unknown command {name}; use agent --help")))
 }
 
+impl Command {
+    fn connection_flags(&self) -> &'static str {
+        if self.name == "tool" { "" } else { CONNECTION }
+    }
+}
+
 pub fn help(name: Option<&str>) -> Result<()> {
     if let Some(name) = name {
         let c = command(name)?;
         println!("Usage: agent {}\n\nOptions:", c.usage);
-        print_flags(CONNECTION);
+        print_flags(c.connection_flags());
         print_flags(c.flags);
         println!("  -h, --help                   Show help");
         if !c.settings.is_empty() {
@@ -339,7 +345,10 @@ fn print_flags(flags: &str) {
                 "NODE",
                 "Fork at this history node; default: an idle source's head, or a running turn's newest finished round",
             ),
-            "--after" => ("ID", "Start after this event cursor or turn ID"),
+            "--after" => (
+                "ID",
+                "Start after this event cursor, turn, message or pause ID",
+            ),
             "--turn" => (
                 "ID",
                 "Select a turn; with run --delivery steer, the turn to steer; with interrupt, the turn to end, also one still queued",
@@ -392,7 +401,7 @@ fn print_flags(flags: &str) {
             ),
             "--effort" => (
                 "LEVEL",
-                "Effort: low, medium, high, or xhigh; Claude also max. A new bot keeps it (default AGENT_EFFORT on AGENT_MODEL, else the model's own); on an existing bot, for this turn",
+                "Effort: low, medium, high, xhigh, or max (model may refuse). A new bot keeps it (default AGENT_EFFORT on AGENT_MODEL, else the model's own); on an existing bot, for this turn",
             ),
             "--request-id" => (
                 "ID",
@@ -800,7 +809,7 @@ const DURATIONS: &[(&str, u64, u64, bool, &str)] = &[
 ];
 
 /// A duration flag's value in milliseconds: digits and a unit (`ms`, `s`,
-/// `m` or `h`), or a bare `0`. Any other bare number is refused, so no flag
+/// `m`, `h` or `d`), or a bare `0`. Any other bare number is refused, so no flag
 /// guesses its unit.
 pub fn duration_ms(flag: &str, value: &str) -> Result<u64> {
     let refuse = || {
@@ -867,7 +876,8 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
-        let allowed = CONNECTION
+        let allowed = c
+            .connection_flags()
             .split_whitespace()
             .chain(c.flags.split_whitespace())
             .chain(c.settings.split_whitespace())

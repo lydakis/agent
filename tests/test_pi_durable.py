@@ -124,11 +124,11 @@ class AdapterTests(unittest.TestCase):
                                                        'request_id': 'r1', 'prompt': 'hi', 'delivery': 'reject'}) + '\n')
             client.process.stdin.flush()
             replies = [client.receive(lambda m, id=id: m.get('id') == id)['result'] for id in (101, 102)]
-            self.assertEqual(replies[0]['turn'], replies[1]['turn'])
+            self.assertEqual(replies[0]['message'], replies[1]['message'])
             self.assertEqual(sorted(r['duplicate'] for r in replies), [False, True])
-            client.finished(replies[0]['turn'])
+            client.finished(replies[0]['message'])
             with self.assertRaises(queue.Empty):
-                client.finished(replies[0]['turn'], timeout=1)
+                client.finished(replies[0]['message'], timeout=1)
 
     def test_lifecycle_with_tools_restart_replay_duplicates_and_forks(self):
         config = dict(version=1, concurrency=2, turns=2, history_bytes=4096, chunks=4, chunk_bytes=256, chunk_delay_ms=25)

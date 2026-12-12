@@ -17226,3 +17226,546 @@ grew with the work. The standard switch steps measured even.
 Bringing a store to 127 fills each bot's from its newest round still kept:
 29 ms for the 5,000-agent seed (5,020 bots), by `turns(bot,id)` and
 `events(turn,kind,id)`, newest turn first.
+
+## Turn context/window reads off the writer and single-job ready starts, 2026-12-11
+
+Moved `running_context` and steady-state `window` reads from the storage writer
+onto the WAL reader pool, with running-turn tool-set pins mirrored into
+`Shared` on commit before `sets_changed` and after-turn summary installs
+awaited before releasing `ahead` so readers always see committed views.
+`start_locked` initializes `context_start` on a bot's first prompt so turn 1's
+`window_read` needs no writer update when it fits; sliding windows defer a
+guarded `set_context_start` to the writer, and `window_read` projects `effort`
+directly in the recursive CTE instead of querying per prompt. Ready-turn
+dispatch (`start_next_ready`) finds and starts the oldest due ready message in
+one writer job, deferring to `take_configure` + `start` only when the bot has a
+pending `configure`. `stats` moves `store.stats()` file-size metadata calls
+into the existing `spawn_blocking` bundle off the runtime thread. No schema or
+protocol version change.
+
+Measured 2026-12-11 UTC on a 2-vCPU Linux x86_64 VM, `rustc 1.100.0`,
+Python 3.12.16 and psutil 7.2.2, comparing `origin/main` (`afa3d98`, base)
+against this branch (head). The four daemon workloads from `.github/workflows/perf.yml`
+(`bench.admission_burst --repeat 5`, `bench.completion_burst --repeat 5`,
+`bench.footprint --repeat 2`, and `bench.lifecycle --transport socket --agents 32 --mode echo --tools echo,shell,read,write,edit --repeat 1`)
+ran base then head in each of two alternating rounds. Values are medians over
+measured runs (10 per side for admission and completion, 4 for footprint, 2 for
+lifecycle), excluding warmups.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | burst_submit jobs (count) | 96 | 32 | -66.7% |
+| admission | lone_submit jobs (count) | 96 | 32 | -66.7% |
+| admission | lone submit CPU, ms | 57.725 | 57.513 | -0.4% |
+| admission | burst submit p99, ms | 19.769 | 16.449 | -16.8% |
+| completion | release to terminal p99, ms | 32.724 | 34.414 | +5.2% |
+| footprint | idle RSS, MiB | 19.088 | 18.016 | -5.6% |
+| footprint | per idle bot, KiB | 1.772 | 2.28 | +28.7% |
+| footprint | RSS after a turn each, MiB | 31.275 | 31.406 | +0.4% |
+| footprint | CPU per turn, ms | 1.345 | 1.176 | -12.6% |
+| footprint | written to disk per turn, KiB | 42.814 | 31.508 | -26.4% |
+| lifecycle | CPU, s | 0.97 | 0.965 | -0.5% |
+| lifecycle | p95 turn, ms | 653.933 | 645.915 | -1.2% |
+| lifecycle | peak RSS, MiB | 28.256 | 28.049 | -0.7% |
+
+`bench.perf_gate.compare` across all four daemon benches reported zero failures
+and zero warnings. In `admission`, writer group jobs dropped from 96 to 32 for
+32 lone submits (commits 52–82 -> 32) and from 96 to 32 for 32 burst submits
+(commits 4–23 -> 1–2). In `footprint`, `CPU per turn` dropped across
+non-overlapping ranges (1.316–1.374 ms -> 1.154–1.234 ms), `written to disk per
+turn` dropped across non-overlapping ranges (42.476–43.480 KiB ->
+30.696–32.576 KiB), and WAL commits per turn dropped from 0.170–0.174 to
+0.119–0.144; `bots_rss` after creating 1,000 idle bots was lower on head
+(18.86–20.50 MiB vs 20.74–20.98 MiB on base), with `per idle bot` variance
+coming from lower initial `idle RSS` on head. Capture under `.local/perf-screen/`.
+Release binary SHA-256 values: `ee7de2239e49799f89213211dc02a0c6cb4868391cfc4d86f4c621d4bfe9f0e5`
+(base) and `aa825cd72f1f15746bb8fb3657fb40731ea9bac26bff1180a25d54865c82298b`
+(head).
+
+## Messages in line by pattern from their own indexes, 2026-12-11
+
+`messages` with `waiting` and a GLOB pattern in `bot` (what Sonny's
+Projects page, sky and `/status` read for every agent's messages in line)
+filtered every message from `after` up by bot and status, by rowid: with
+fewer than `limit` in line, a walk of the whole table. It now reads their
+ids from the partial indexes of queued and ready messages
+(`messages_queued`, `messages_ready_bot`), as the one-bot form already did,
+and each message by its id. Same rows and the same paging; no schema or
+protocol change. `bench/query_plans.py` plans the pattern form, and
+`tests/test_query_plans.py` checks it reads those two indexes.
+
+`bench/waiting_by_pattern.py`, release builds of main ea114fc and the
+branch, in a 4-CPU cloud container, one seeded store a size, copied for
+each side: AGENTS agents in projects of a hundred, each with one turn
+done, the store grown to MESSAGES messages taken in long ago (about 300
+bytes of words each), and 20 agents, the first of each project, holding a
+turn running with two messages queued behind it. The read is Sonny's
+(`limit` 256), for every project (`*`) and for one (`p1.*`), ten times
+each. Cold drops the store file from the page cache before each read
+(the daemon's own SQLite cache stays). Median ms, and daemon CPU ms a
+read:
+
+| Agents, messages, store | Read | main warm | main cold | branch warm | branch cold | CPU main / branch |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 50, 100,000, 48 MB | `*` (40 rows) | 11.9 | 24.4 | 0.77 | 0.75 | 12 / 0 |
+| | `p1.*` (40 rows) | 12.2 | 23.3 | 0.66 | 0.68 | 12 / 0 |
+| 5,000, 1,000,000, 484 MB | `*` (40 rows) | 134.1 | 268.3 | 1.13 | 1.07 | 136 / 0 |
+| | `p1.*` (2 rows) | 112.6 | 249.8 | 0.24 | 0.20 | 111 / 0 |
+| 10,000, 2,000,000, 971 MB | `*` (40 rows) | 264.2 | 515.7 | 0.96 | 0.79 | 261 / 1 |
+| | `p1.*` (2 rows) | 226.6 | 509.8 | 0.17 | 0.17 | 225 / 0 |
+
+On main the read grows with every message the store ever took, whichever
+agents the pattern names; on the branch with the messages in line. The
+store in the Dec 10 report, about 50 GB, took 9 to 28 s a read on main.
+The one-bot form's statement is unchanged.
+
+The Perf workflow's matched screen on #1717 (base `ea114fc` against
+`d07f35f`, alternating rounds on one runner) counted the same store work
+per turn and warned on nothing. Admission, completion and lifecycle came
+out within 4% (lifecycle CPU 0.380 / 0.395 s, p95 turn 578.3 / 577.5 ms;
+completion p99 7.56 / 7.46 ms). Footprint: idle RSS 19.5 / 19.4 MiB, CPU
+per turn 0.723 / 0.721 ms, written to disk per turn 62.6 / 62.6 KiB, RSS
+after a turn each 51.4 / 54.9 MiB (+6.7%, no warning; no turn's path reads
+this statement). Sonny, which this change does not touch, measured even but
+for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
+
+## Daemon SQLite store scale (5k–50k bots), 2026-12-11
+
+Four store changes keep the schema, protocol and SQLite page cache budgets unchanged.
+
+- `next_expiry` (`src/store/db.rs`): replaced the combined
+  `MIN(CASE WHEN expires_at>?1 ...)` / `COALESCE(MAX(expires_at<=?1),0)`
+  full scan of `bots_expiring` with two O(log N) scalar index probes
+  (`ORDER BY expires_at LIMIT 1` and `EXISTS(...)`) in one cached
+  statement (`prepare_cached`).
+- `relations_matching` (`src/store/db/relations.rs`): when the GLOB
+  pattern has a literal prefix (`glob_prefix`), bound `bots(name)` with
+  `b.name >= ?2 AND b.name < ?2 || CAST(x'ff' AS TEXT)` and probe
+  `forks(bot_id)` by primary key instead of scanning all forks; prefixless
+  patterns (`*`, `*.fork`) keep scanning `forks` directly so empty-fork
+  stores do not scan all bots.
+- `Database::page` (`src/store/db.rs`): deduplicate `tool_list` SQLite
+  lookups by digest in a page-local map for both `records=false` and
+  `records=true` so listing bots sharing `tool_choice` and declared tool
+  lists reads each unique list once per page instead of once per row.
+- `Identities` (`src/store/db.rs`): replaced the 8,192-entry full-table
+  `.clear()` cliff with an O(1) array-backed doubly-linked LRU capped at
+  8,192 entries so hot bot identities stay cached past 8,192 active bots.
+
+### Earlier measurements with a larger cache
+
+The following two screens measured the initial change (`f281fbbe`),
+including the larger SQLite cache. The final cache decision and its
+measurements follow the tables.
+
+#### 10,000-bot scale screen (`origin/main` `7e156fb` vs `f281fbbe`)
+
+One seeded 11.1 MiB store copied identically for each side (2-CPU Linux
+container, release builds): 100 projects (`p001`–`p100`) × 100 bots
+(10,000 bots total, 9,900 expiring forks), sharing one `core` tool set
+and two 20-tool declared lists (`alpha`, `beta`), plus one `note` relation
+on each project's source. Cold drops the store file from the OS page cache
+via `posix_fadvise(POSIX_FADV_DONTNEED)`.
+
+| Workload (10,000 bots, 9,900 expiring forks) | `7e156fb` (base) | Initial PR | Speedup |
+| --- | ---: | ---: | ---: |
+| `bots` full listing (`records=false`), warm client p50 | 1,222.17 ms | 251.67 ms | 4.9× |
+| `bots` full listing (`records=false`), warm store `list` | 1,034.2 ms | 113.8 ms | 9.1× |
+| `bots` full listing (`records=false`), cold store `list` | 1,034 ms | 125 ms | 8.3× |
+| `relations` (`bot="p001.*"`, 100 rows), warm p50 | 7.90 ms | 1.78 ms | 4.4× |
+| `relations` (`bot="p001.*"`, 100 rows), cold p50 | 318.46 ms | 1.85 ms | 172× |
+| `relations` (`bot="*"`, wildcard), warm p50 | 98.21 ms | 85.04 ms | 1.15× |
+| `next_expiry` (5 expiry sweeps, store `ran_ms`) | 9.6 ms/sweep (48 ms total) | <0.2 ms/sweep (0 ms total) | >48× |
+| `next_expiry` (cold startup, store `ran_ms`) | 5 ms | <1 ms (0 ms) | >5× |
+
+#### Matched `bench.perf_gate` screen (`origin/main` `7e156fb` vs `f281fbbe`)
+
+Two alternating rounds on the same 2-CPU Linux container (`admission_burst`
+× 5, `completion_burst` × 5, `footprint` × 2, `lifecycle` 32-bot socket
+echo × 1). Same store operation counts per turn; **0 failures, 0 warnings**.
+
+| Bench | Measure | Base (`7e156fb`) | Initial PR | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 69.555 | 76.163 | +9.5% |
+| admission | burst submit p99, ms | 27.883 | 24.393 | -12.5% |
+| completion | release to terminal p99, ms | 49.128 | 42.023 | -14.5% |
+| footprint | idle RSS, MiB | 18.645 | 18.383 | -1.4% |
+| footprint | per idle bot, KiB | 2.044 | 1.926 | -5.8% |
+| footprint | RSS after a turn each, MiB | 30.445 | 30.678 | +0.8% |
+| footprint | CPU per turn, ms | 1.500 | 1.448 | -3.4% |
+| footprint | written to disk per turn, KiB | 43.192 | 41.772 | -3.3% |
+| lifecycle | CPU, s | 1.125 | 1.020 | -9.3% |
+| lifecycle | p95 turn, ms | 742.981 | 722.558 | -2.7% |
+| lifecycle | peak RSS, MiB | 28.373 | 27.656 | -2.5% |
+
+### Cache budget decision, 2026-12-11 (New York)
+
+Keep the writer at 2 MiB and let the readers divide a single 2 MiB
+budget. With eight readers, a 1 MiB minimum per reader made the pool
+alone four times that size. The faster listing survived removing the
+minimum and restoring both budgets.
+
+Release builds on one Linux x86_64 machine, four CPUs, Rust 1.100.0.
+The first comparison lists the same 10,000 bots by name through the
+stdio client in pages of 256. All share one tool set and alternate
+between two lists of 20 declared tools. Each build ran twice on fresh
+copies of one store, discarding the first listing of four each time.
+The table reports the median of the six warm client times. Bot names,
+set membership and declared tool digests matched. These bots have no
+forks, unlike the earlier screen above.
+
+| Build | Warm listing (ms) | Peak RSS under load (MiB) |
+| --- | ---: | ---: |
+| Main `dd8555c9` | 217.62 | 50.88–51.41 |
+| Initial PR `5be71f2a`, 4 MiB each for writer and pool with 1 MiB minimum per reader | 100.44 | 59.16–60.40 |
+| 4 MiB shared pool, 2 MiB writer, no minimum | 103.36 | 54.41–55.01 |
+| Selected `c42181b8`, original budgets | 91.35 | 51.47–51.82 |
+
+Peak RSS comes from a separate workload. Each build ran twice with
+`bench.store_load --point team --bots 10000 --live 32 --turns 4 --prompt-bytes 4096 --idle-s 3 --readers 8`.
+The initial PR ran against main first, followed by alternating main,
+2 MiB and 4 MiB pool runs. The selected build's four burst p95 turn
+times ranged from 114 to 202 ms against 122 to 192 ms on main.
+The median of those p95s rose from 131 to 157 ms. The runs overlap
+and do not establish a latency improvement.
+
+Two alternating rounds of the four daemon benchmarks used the Perf
+workflow's repeat counts and 32-bot socket echo lifecycle. Release
+binary SHA-256 prefixes were `3df62996ff52` (main) and `ac7f38ba09f7`
+(selected). The earlier PR and the 4 MiB pool trial used
+`2ece5dea5ca5` and `deb65fbf1f98` respectively.
+
+The host exposes no power supply information, so the lifecycle runs
+record external power as unknown. The store operation counts matched.
+
+| Benchmark | Measure | Main | Selected | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.315 | 35.885 | +4.6% |
+| admission | burst submit p99, ms | 3.951 | 4.076 | +3.2% |
+| completion | release to terminal p99, ms | 10.236 | 9.793 | -4.3% |
+| footprint | idle RSS, MiB | 17.094 | 18.334 | +7.3% |
+| footprint | per idle bot, KiB | 2.158 | 2.288 | +6.0% |
+| footprint | RSS after a turn each, MiB | 34.314 | 35.918 | +4.7% |
+| footprint | CPU per turn, ms | 0.625 | 0.66 | +5.5% |
+| footprint | written to disk per turn, KiB | 45.592 | 46.036 | +1.0% |
+| lifecycle | CPU, s | 0.425 | 0.465 | +9.4% |
+| lifecycle | p95 turn, ms | 579.703 | 582.789 | +0.5% |
+| lifecycle | peak RSS, MiB | 27.629 | 29.092 | +5.3% |
+
+## Release 0.12.11 against 0.12.10
+
+0.12.11 is a patch release. It holds every pull request since 0.12.10
+(#1695 to #1726). The protocol moves from 123 to 125 (#1705, #1712) and the
+schema from 126 to 127 (#1712, each agent's context on its record).
+
+This measures v0.12.10 (cda5b68) against the v0.12.11 commit (cefc538),
+with the same setup as "Release 0.12.10 against 0.12.9" except the build:
+each side built with one `cargo build --release -p agent-runtime -p
+sonny` in its own worktree and target folder (the same command on both
+sides); each side its own daemon and Sonny, with its own 10,000-agent
+seed; base and head alternated, binaries copied fresh and the page cache
+dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.10 | 0.12.11 |
+| --- | ---: | ---: |
+| window start, s | 0.035 / 0.045 / 0.054 / 0.05 / 0.047 / 0.033 | 0.049 / 0.051 / 0.056 / 0.053 / 0.044 / 0.037 |
+| key p99, ms | 2.3 / 2.44 / 1.63 / 2.17 / 2.27 / 1.83 | 3.35 / 2.2 / 3.52 / 1.74 / 2.44 / 2.2 |
+| turn p50, ms | 48.17 / 47.95 / 47.92 / 47.97 / 47.97 / 48.02 | 47.83 / 48 / 47.99 / 47.98 / 47.93 / 47.82 |
+| turn p99, ms | 54.44 / 50.63 / 52.72 / 50.76 / 55.58 / 56.11 | 51.06 / 51.35 / 58.58 / 54.37 / 50.88 / 53.96 |
+| idle daemon PSS, MiB | 18.8 / 19.6 / 19.6 / 19.5 / 19.5 / 19.4 | 19.6 / 19.4 / 19.4 / 18.9 / 19.4 / 19.6 |
+| idle window PSS, MiB | 16.7 / 17.3 / 16.7 / 16.8 / 16.9 / 16.4 | 16.8 / 16.5 / 16.8 / 16.7 / 16.9 / 16.9 |
+| idle window wakeups, /s | 4.6 / 4.5 / 4.6 / 4.6 / 4.6 / 4.5 | 4.6 / 4.6 / 4.6 / 4.5 / 4.6 / 4.5 |
+
+- Even. Window start is 46 and 50 ms at the median (33 to 54 and 37 to
+  56 ms over the rounds), key p99 2.22 and
+  2.32 ms. Turn p50 is 47.97 and 47.95 ms, turn p99 53.6 and 52.7 ms.
+- Idle daemon PSS is 19.5 and 19.4 MiB, idle window PSS 16.75 and 16.8
+  MiB, wakeups 4.6 a second on both.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, three rounds a side.
+
+| Measure | 0.12.10 | 0.12.11 |
+| --- | ---: | ---: |
+| turns finished | 8018 / 8330 / 8227 | 8233 / 8219 / 8322 |
+| scripts finished | 977 / 993 / 990 | 967 / 976 / 1013 |
+| windows CPU, % | 5.44 / 5.22 / 5.48 | 5.54 / 5.28 / 5.23 |
+| windows PSS, MiB | 155.8 / 156 / 156.1 | 156.5 / 156.7 / 156.3 |
+| daemon CPU, % | 143.36 / 148.56 / 146.63 | 149.05 / 146.61 / 148.47 |
+| daemon PSS, MiB | 39.5 / 39.8 / 39.1 | 39.8 / 39.6 / 39.3 |
+| key p50, ms | 1.92 / 1.85 / 1.75 | 2.31 / 1.83 / 1.81 |
+| key p99, ms | 14.81 / 13.84 / 19.34 | 13.88 / 13.62 / 13.88 |
+| window start p50, ms | 15.33 / 17.55 / 14.08 | 14.71 / 14.63 / 16.13 |
+| window start p99, ms | 47.27 / 48.37 / 65.42 | 52.75 / 53.25 / 47.82 |
+
+- Even. Turns finished are 8,227 and 8,233 at the median, scripts 990 and
+  976, each side's rounds inside the other's range. Daemon CPU is 146.6
+  and 148.5% (0.12.10's rounds 143.4 to 148.6), windows CPU 5.44 and 5.28%.
+- Windows PSS over 32 windows is 156.0 and 156.5 MiB, daemon PSS 39.5 and
+  39.6 MiB.
+- Key p50 is 1.85 and 1.83 ms, p99 14.8 and 13.9 ms; window start p50
+  15.3 and 14.7 ms, p99 48.4 and 52.8 ms.
+
+This container ran both sides slower than the one that measured 0.12.10
+(turn p50 near 48 ms, not 44), so compare the two columns here, not with
+the section above.
+
+## Responses max and explicit effort refusals (2026-12-12)
+
+Matched `8b9e1943` and `b3d26f3a` (release SHA-256 prefixes
+`09c4581105ef` and `b2c9f66ff7af`, respectively; Rust 1.100.0, arm64 macOS).
+Two alternating base/head rounds on a local synthetic provider. Medians
+exclude warmups (10 admission, 10 completion, 4 footprint, 2 lifecycle runs
+per side). Same limits and counters on both sides. Lifecycle: 32 bots over
+a socket, echo only, 96 turns per run. The sandbox denies system process
+enumeration: sampled the fixture and daemon root PIDs only; the workload
+runs no child tools. Disk-write bytes were unavailable.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 27.983 | 26.092 | -6.8% |
+| admission | burst submit p99, ms | 2.457 | 2.584 | +5.2% |
+| completion | release to terminal p99, ms | 4.798 | 4.818 | +0.4% |
+| footprint | idle RSS, MiB | 14.602 | 14.609 | +0.1% |
+| footprint | per idle bot, KiB | 2.84 | 2.744 | -3.4% |
+| footprint | RSS after a turn each, MiB | 46.391 | 48.734 | +5.1% |
+| footprint | CPU per turn, ms | 0.474 | 0.459 | -3.1% |
+| lifecycle | CPU, s | 0.401 | 0.335 | -16.4% |
+| lifecycle | p95 turn, ms | 605.127 | 599.041 | -1.0% |
+| lifecycle | peak RSS, MiB | 34.398 | 34.453 | +0.2% |
+
+No extra store jobs: the family list is static; provider refusal
+classification runs only on errors. The screen exercises the ordinary
+path, not remote inference. Peak counted store operations did not grow.
+No Perf gate failures or warnings.
+
+## GPT-6.3 Astra model options (2026-12-12)
+
+Matched daemon screen of `8c6f029e` against its model-specific effort and
+tier changes (release binaries SHA-256 prefixes `b72bcfcbff41` and
+`98741efd2c5d`, Rust 1.100.0, arm64 macOS). Two alternating base/head
+rounds of the Perf workflow's daemon workloads. Medians below exclude
+warmups (10 admission, 10 completion, 4 footprint, 2 lifecycle runs per
+side). The synthetic provider exercises the ordinary path, not Astra's
+inference time. Lifecycle: 32-bot socket echo, all 96 turns per run;
+process enumeration was unavailable in the sandbox, so both observers
+sampled only the fixture and daemon root PIDs, with the same counters and
+limits. This workload calls no child tools. No lifecycle quality warnings.
+Disk-write bytes were unavailable.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 24.219 | 25.077 | +3.5% |
+| admission | burst submit p99, ms | 2.12 | 2.279 | +7.5% |
+| completion | release to terminal p99, ms | 4.502 | 3.57 | -20.7% |
+| footprint | idle RSS, MiB | 14.641 | 14.656 | +0.1% |
+| footprint | per idle bot, KiB | 2.624 | 2.76 | +5.2% |
+| footprint | RSS after a turn each, MiB | 46.781 | 49.867 | +6.6% |
+| footprint | CPU per turn, ms | 0.472 | 0.466 | -1.1% |
+| lifecycle | CPU, s | 0.369 | 0.368 | -0.2% |
+| lifecycle | p95 turn, ms | 603.733 | 601.741 | -0.3% |
+| lifecycle | peak RSS, MiB | 34.305 | 33.594 | -2.1% |
+
+No store jobs added: the existing admission/start validations use the
+loaded bot and the provider's precomputed endpoint options; listing work
+stays off the turn path. Peak counted store operations were identical
+(`bench.perf_gate`, no failures or warnings). The completion p99 ranges
+overlap (3.06–6.49 vs 3.01–5.20 ms); no speedup inferred.
+
+## Replay and deletion ordering (2026-12-11)
+
+Compared release builds of `365c37f0b` and the changes in `5ff72913`
+before merging `dd8555c9` on the same Linux x86_64 cloud machine
+(four CPUs, Rust 1.100.0, Python 3.12.14, psutil 7.2.2). The lifecycle
+runner recorded battery status as unknown because the host exposes no
+power supply directory. The release binary SHA-256 prefixes were
+`8cb6db41aced` and `9f0d59186fc4`, respectively.
+
+Two alternating rounds of the Perf workflow's four daemon benchmarks
+used a synthetic provider. Medians exclude warmups. Each build ran ten
+32-bot admission and completion bursts apiece, four 1,000-bot footprint
+runs and two 32-bot socket echo lifecycle runs. The lifecycle runs used
+`echo,shell,read,write,edit` and checked replay. These workloads measure
+general daemon costs. The regression tests separately check lock
+availability during the final SQLite read and delivery order on name reuse.
+
+| Benchmark | Measure | Base | Updated | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 33.999 | 38.654 | +13.7% |
+| admission | burst submit p99, ms | 3.825 | 3.944 | +3.1% |
+| completion | release to terminal p99, ms | 8.796 | 9.21 | +4.7% |
+| footprint | idle RSS, MiB | 16.92 | 17.016 | +0.6% |
+| footprint | per idle bot, KiB | 1.998 | 1.958 | -2.0% |
+| footprint | RSS after a turn each, MiB | 32.121 | 33.744 | +5.1% |
+| footprint | CPU per turn, ms | 0.715 | 0.711 | -0.5% |
+| footprint | written to disk per turn, KiB | 48.316 | 46.176 | -4.4% |
+| lifecycle | CPU, s | 0.495 | 0.435 | -12.1% |
+| lifecycle | p95 turn, ms | 589.788 | 578.997 | -1.8% |
+| lifecycle | peak RSS, MiB | 26.975 | 26.301 | -2.5% |
+
+Counted store operations were unchanged. The final replay check still
+uses one writer job. Deletion queues its notice in the last deletion
+job. Only the pretty CLI requests saved items during replay.
+The largest median increase was lone submit CPU (+13.7%). Runs ranged
+from 27.3 to 58.7 ms on the base and 34.1 to 47.8 ms on the updated build.
+The gate reported no failures or warnings.
+
+## Move event payloads into live events and replay pages
+
+December 11, 2026 (New York). Compared main `8c6f029e` with the change
+in `src/store/db.rs`. Both were built with Rust 1.100.0,
+`cargo build --release --locked --bin agent`, on Linux x86_64 with a
+four-CPU quota. Binary SHA-256 prefixes were `290304f21df5` and
+`565cffffd8d4`.
+
+The store used to build a second JSON tree for the data in each event,
+then another for every event on the page. It now moves both into place.
+Publication and replay borrow the row's text while decoding it on the
+storage thread. The number of readers, page sizes, SQLite cache budgets,
+output limits and handoff to live events are unchanged.
+
+### Socket replay
+
+Two fresh daemon starts per build, in base, change, change, base order.
+Each used eight readers and a fresh copy of the same 10,000-bot synthetic
+store from the short-burst workload below. On each start a local socket
+client followed all bots from cursor zero seven times, then did the same
+with the kinds Sky requests (`accepted`, `steered`, `turn_finished`).
+Each follow used a fresh connection. The timer ran from sending the
+request through receiving `follow_live`. Event counts matched SQLite
+and the SHA-256 of the event lines matched across every run of each
+filter. These times cover the daemon and socket client, excluding UI
+rendering.
+
+| History | Events | Median warm time, ms (base / change) | Daemon CPU per warm replay, ms (base / change) |
+| --- | ---: | ---: | ---: |
+| All | 51,024 | 245.1 / 164.0 | 260.8 / 168.3 |
+| Sky kinds | 20,512 | 98.7 / 76.0 | 115.0 / 107.5 |
+
+Each median covers 12 follows after excluding the first per filter per
+start. CPU is total process CPU over the same 12 follows divided by 12.
+
+### Concurrent reads and turns
+
+Two runs per build per reader count in the same order, using
+`bench.store_load --point team --bots 10000 --live 32 --turns 4 --prompt-bytes 4096 --idle-s 3`
+with `--readers 4` (this host's default) or `--readers 8`. Each run used
+a fresh store. Eight short-read clients and two search clients ran
+alongside both bursts. Peak RSS sampled every 50 ms covers the whole
+daemon. The table gives medians across runs, across four burst p95s
+for turns, short reads and searches, and across six full replays.
+
+| Measure | 4 readers, base / change | 8 readers, base / change |
+| --- | ---: | ---: |
+| Peak RSS, MiB | 41.92 / 39.17 | 52.20 / 47.38 |
+| Daemon CPU, s | 16.12 / 16.26 | 16.49 / 16.80 |
+| Sky open, ms | 201.40 / 211.35 | 192.55 / 181.35 |
+| Second Sky during turns, ms | 327.80 / 334.55 | 350.00 / 342.55 |
+| Full replay beside short reads, ms | 447.90 / 479.80 | 494.20 / 467.50 |
+| Total time in events_after jobs, ms | 733 / 433 | 839 / 426.5 |
+| Short read p95 beside replay, ms | 4.99 / 4.25 | 6.67 / 4.67 |
+| Turn p95, ms | 136.57 / 143.26 | 161.34 / 201.95 |
+| Short read p95 in bursts, ms | 4.50 / 4.05 | 4.36 / 3.40 |
+| Search p95 in bursts, ms | 5.61 / 4.88 | 5.61 / 4.14 |
+
+The store spent less time reading pages, but client time also includes
+Python decoding, concurrent reads and scheduling. At four readers a full
+replay took 7% longer here. At eight readers the four burst p95s ranged
+from 130 to 218 ms on the base and 157 to 502 ms on the change.
+
+### Repeated bursts on the same history
+
+To check the turn timings, each run started a fresh daemon on its own
+copy of the first eight-reader baseline store after the load test.
+32 pairs per reader count, reversing build order each pair. Each
+opened one Sky, ran one `bench.store_load.burst` with 32 bots taking
+four turns each (4,098-byte prompts), eight observers and two searchers,
+and opened a second Sky halfway through. The timings are medians over
+the 32 runs per build and reader count.
+
+| Measure | 4 readers, base / change | 8 readers, base / change |
+| --- | ---: | ---: |
+| Turn p50, ms | 91.93 / 86.50 | 108.76 / 110.34 |
+| Turn p95, ms | 141.16 / 130.89 | 194.27 / 190.31 |
+| Short read p95, ms | 6.00 / 5.63 | 5.72 / 5.41 |
+| Search p95, ms | 7.30 / 7.16 | 7.98 / 7.99 |
+| Sky open, ms | 126.45 / 123.55 | 129.10 / 128.85 |
+| Second Sky during turns, ms | 259.65 / 257.55 | 304.50 / 279.75 |
+| Daemon CPU during burst and second open, s | 1.07 / 0.99 | 1.33 / 1.27 |
+
+Turn p95 fell in 22 of 32 pairs at four readers and 17 of 32 at eight.
+At eight readers the timings varied widely (111–484 ms on the base,
+114–496 ms on the change). The evidence is strongest for faster
+standalone replay and lower peak memory under load. It does not
+establish a consistent turn latency change at eight readers.
+
+### Daemon performance screen
+
+Two rounds, reversing build order in the second. Per build per round,
+five measured admission and completion bursts each, two footprint runs
+and one 32-bot socket echo lifecycle. The host exposed no battery sensor,
+so the lifecycle runner recorded external power as unknown on both sides.
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 40.585 | 37.21 | -8.3% |
+| admission | burst submit p99, ms | 3.826 | 4.217 | +10.2% |
+| completion | release to terminal p99, ms | 8.764 | 8.585 | -2.0% |
+| footprint | idle RSS, MiB | 18.105 | 18.393 | +1.6% |
+| footprint | per idle bot, KiB | 2.29 | 2.15 | -6.1% |
+| footprint | RSS after a turn each, MiB | 36.703 | 37.965 | +3.4% |
+| footprint | CPU per turn, ms | 0.746 | 0.715 | -4.2% |
+| footprint | written to disk per turn, KiB | 38.658 | 38.43 | -0.6% |
+| lifecycle | CPU, s | 0.53 | 0.495 | -6.6% |
+| lifecycle | p95 turn, ms | 581.356 | 586.092 | +0.8% |
+| lifecycle | peak RSS, MiB | 28.74 | 29.098 | +1.2% |
+
+Counted store work was unchanged. The daemon screen reported no failures
+or warnings. Burst submission p99 rose 0.39 ms and RSS after one turn
+per bot rose 1.26 MiB. The lower peak under concurrent replay does not
+extend to every memory measurement.
+
+## Steers queued behind a full daemon (2026-12-12 UTC)
+
+With two active slots, Alice holds one while Bob parks on Alice's handle.
+Carol takes the other slot. Send Bob one, two or three steers, then let
+Carol finish. Bob takes all the steers and waits for Alice again. On
+`8c6f029e`, before Alice finished, Bob resumed **0, 1 or 2 extra times**,
+respectively, each time making an extra model call. With the fix there
+were **0 extra resumptions** in each case. A separate regression test
+checks that a fresh steer still ends the second wait.
+
+Matched release builds (SHA-256 prefixes `b72bcfcbff41` and `697e17fb39f6`)
+on macOS arm64, Rust 1.100.0, Python 3.15.3, psutil 7.2.2. Medians over
+two alternating base/head rounds, excluding warmups: ten 32-bot admission
+and completion bursts each, four 1,000-bot footprint runs and two 32-bot
+socket echo lifecycle runs per build. The host denied PID enumeration,
+so the lifecycle observer sampled only the known daemon and synthetic
+provider PIDs, not descendants. Echo launches no tool subprocesses.
+Both builds reached 32 concurrent requests, with all 96 turns and
+follower/replay checks passing in every lifecycle run. Disk write
+counters were unavailable.
+
+| Benchmark | Measure | Base | Updated |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 21.835 | 23.714 |
+| admission | burst submit p99, ms | 2.056 | 2.068 |
+| completion | release to terminal p99, ms | 4.294 | 4.215 |
+| footprint | idle RSS, MiB | 14.633 | 14.695 |
+| footprint | per idle bot, KiB | 2.712 | 2.792 |
+| footprint | RSS after a turn each, MiB | 48.461 | 46.094 |
+| footprint | CPU per turn, ms | 0.490 | 0.496 |
+| lifecycle | daemon CPU, s | 0.413 | 0.419 |
+| lifecycle | p95 turn, ms | 606.640 | 606.896 |
+| lifecycle | peak daemon RSS, MiB | 34.367 | 34.133 |
+
+These are general cost screens, not a measurement of steer latency.
+The gate reported no failures or warnings and unchanged counted store
+operations. A steer rechecks the queued messages inside the existing
+resume job. Multiple steers in line for the same turn share a wake;
+a stale handle wake is dropped before submitting a job.

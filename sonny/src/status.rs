@@ -726,9 +726,12 @@ pub fn needing(questions: usize) -> usize {
     questions.max(1)
 }
 
-/// Each agent of `rows` that needs the person, with the questions its row
-/// has open.
-pub fn open<R: std::borrow::Borrow<Row>>(rows: &[R]) -> HashMap<String, usize> {
+/// The agents that need the person, each with the questions its row has
+/// open.
+pub type Open = HashMap<String, usize>;
+
+/// Each agent of `rows` that needs the person, as [`Open`] has it.
+pub fn open<R: std::borrow::Borrow<Row>>(rows: &[R]) -> Open {
     (rows.iter().map(|row| row.borrow()))
         .filter(|row| row.group == Group::NeedsYou)
         .map(|row| (row.bot.clone(), row.questions))
@@ -1661,6 +1664,7 @@ pub fn cause(code: &str) -> String {
         "workspace_required" => "no folder to work in",
         "provider_overloaded" | "provider_http_529" => "provider overloaded",
         "provider_response_failed" => "provider failed",
+        "provider_effort_refused" => "effort refused",
         "provider_rate_limited" | "provider_http_429" => "rate limited",
         "provider_models_limit" | "provider_response_limit" => "reply too large",
         "provider_stream_stalled" => "stream stalled",
@@ -2149,6 +2153,7 @@ mod tests {
             ("provider_http_501", "HTTP 501"),
             ("provider_http_529", "provider overloaded"),
             ("provider_response_failed", "provider failed"),
+            ("provider_effort_refused", "effort refused"),
             // Reached fine, its answer too big: not "unreachable".
             ("provider_models_limit", "reply too large"),
             ("provider_response_limit", "reply too large"),

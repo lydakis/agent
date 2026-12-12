@@ -14,8 +14,9 @@ of history reads relations by (`keys`): each node of the page and its
 switch copies, and the sets kept
 for turns a set changed under (`turn_sets`): a row for each such turn
 still running, read at open and when a list is let go, and the forks
-(`forks`), read whole by a page of the relations a pattern names: a row
-for each fork, fewer than the bots the pattern names. Statements inside
+(`forks`), read whole by a page of the relations a prefixless pattern
+names (patterns with a literal prefix seek `bots(name)` and probe
+`forks(bot_id)`). Statements inside
 the one-time migration function are skipped. Exit
 status 1 when any runtime statement scans a table by an unindexed column.
 
@@ -40,9 +41,9 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{open}': ('', ' AND closed_ms IS NULL'),
             '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
-            '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE bot=?1 AND status='queued' "
-                           "UNION ALL SELECT id FROM messages WHERE bot=?1 AND status='ready')"),
-            '{bots}': ('m.bot=?1', 'm.bot GLOB ?1'),
+            '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "
+                           "UNION ALL SELECT id FROM messages WHERE {pick} AND status='ready')"),
+            '{pick}': ('bot=?1', 'bot GLOB ?1'),
             '{kinds}': ('', ' AND m.from_bot IS NULL AND m.origin IS NULL', ' AND m.from_bot IS NOT NULL'),
             '{quiet}': ('', ' AND running_turn IS NULL AND COALESCE(last_finished_ms,last_started_ms,-1) < ?5'),
             '{text}': ('',),

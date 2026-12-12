@@ -38,6 +38,7 @@ from pathlib import Path
 
 import psutil
 
+from .events import nearest_rank
 from .socket_client import Connection, SocketClient
 from .synthetic_model import start
 from .targets import file_hash
@@ -62,11 +63,8 @@ def prompt(bot, turn, size):
     return head + (seed * (size // len(seed) + 1))[:max(0, size - len(head))]
 
 
-def percentile(values, q):
-    if not values:
-        return None
-    values = sorted(values)
-    return round(values[min(len(values) - 1, int(q * len(values)))] * 1000, 2)
+def percentile_ms(ordered, p):
+    return round(nearest_rank(ordered, p) * 1000, 2) if ordered else None
 
 
 class Sampler:
@@ -164,10 +162,12 @@ def burst(daemon, finishes, live, turns, size, observers, searchers, on_half):
     done.set()
     for reader in readers:
         reader.join(timeout=60)
-    return dict(seconds=round(elapsed, 2), turns=total, turn_p50_ms=percentile(latencies, .5),
-                turn_p95_ms=percentile(latencies, .95), short_reads=len(short),
-                short_p50_ms=percentile(short, .5), short_p95_ms=percentile(short, .95),
-                searches=len(searches), search_p95_ms=percentile(searches, .95))
+    for samples in (latencies, short, searches):
+        samples.sort()
+    return dict(seconds=round(elapsed, 2), turns=total, turn_p50_ms=percentile_ms(latencies, 50),
+                turn_p95_ms=percentile_ms(latencies, 95), short_reads=len(short),
+                short_p50_ms=percentile_ms(short, 50), short_p95_ms=percentile_ms(short, 95),
+                searches=len(searches), search_p95_ms=percentile_ms(searches, 95))
 
 
 def slow_reader(daemon, live, rounds=3, alone=200):
@@ -194,9 +194,11 @@ def slow_reader(daemon, live, rounds=3, alone=200):
         assert 'result' in connection.request('turns', bot=f'b{n % live}', newest=True, limit=20)
         lone.append(time.monotonic() - began)
     connection.close()
+    beside.sort()
+    lone.sort()
     return dict(replay_ms=[round(r * 1000, 1) for r in replays], short_reads_beside=len(beside),
-                short_p50_beside_ms=percentile(beside, .5), short_p95_beside_ms=percentile(beside, .95),
-                short_p50_alone_ms=percentile(lone, .5), short_p95_alone_ms=percentile(lone, .95))
+                short_p50_beside_ms=percentile_ms(beside, 50), short_p95_beside_ms=percentile_ms(beside, 95),
+                short_p50_alone_ms=percentile_ms(lone, 50), short_p95_alone_ms=percentile_ms(lone, 95))
 
 
 def run(binary, out, *, bots, live, observers, searchers, turns, prompt_bytes, context_bytes, idle_s, readers):
