@@ -5586,7 +5586,6 @@ impl Database {
             CREATE INDEX IF NOT EXISTS answers_lifted ON answers(process) WHERE process IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_deleting ON bots(name) WHERE status='deleting';
             CREATE INDEX IF NOT EXISTS bots_running ON bots(name) WHERE running_turn IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS bots_last_ran ON bots(COALESCE(last_finished_ms,last_started_ms));
             CREATE INDEX IF NOT EXISTS bots_maker ON bots(created_by_id, name) WHERE created_by_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_expiring ON bots(expires_at) WHERE expires_at IS NOT NULL;")?;
         if version != Self::SCHEMA {
@@ -7776,16 +7775,16 @@ impl Database {
         // Closed agents only when asked for: a filter on the rows the
         // name's range reads, which no index needs.
         let open = if open { " AND closed_ms IS NULL" } else { "" };
-        // Those with a turn since: the running ones and those whose last
-        // turn ended since, each half read from an index of only them, so
-        // a page costs the bots that ran, not the store's history.
+        // Those with a turn since: running, or their last turn ended (or,
+        // ending, started) then or later. A filter on the rows the name's
+        // range reads, as `open` is: an index of turn times would have each
+        // page rebuild every recent name, which costs more than the walk.
         let ran = if turn_since.is_some() {
             while values.len() < 6 {
                 values.push(&rusqlite::types::Null);
             }
             values.push(&turn_since);
-            " AND name IN (SELECT name FROM bots WHERE running_turn IS NOT NULL
-                 UNION ALL SELECT name FROM bots WHERE COALESCE(last_finished_ms,last_started_ms) >= ?7)"
+            " AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)"
         } else {
             ""
         };

@@ -127,7 +127,6 @@ KNOWN = {
     'agents projects one run 6be63958': (3.84, OPEN),
     'agents projects requests bots': (2.5, RAN),
     'agents projects bytes per request': (1.93, RAN),
-    'agents projects one run 9490b27b': (2.14, RAN),
     'agents lead requests bots': (2.33, PROJECT),
     'agents lead requests history_nodes': (3.98, FIRST_OPEN),
     'agents lead requests history_items': (3.95, FIRST_OPEN),
@@ -138,7 +137,6 @@ KNOWN = {
     'store projects one run 66206750': (3.99, OPEN),
     'store projects one run 6be63958': (3.98, OPEN),
     'store projects requests bots': (2.5, RAN),
-    'store projects one run 9490b27b': (2.14, RAN),
     'store lead requests bots': (2.0, FLEET),
     'store lead bytes per request': (2.2, FLEET),
 }

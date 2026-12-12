@@ -39,8 +39,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{maker}': ('', ' AND created_by_id = ?4'),
             '{running}': ('', ' AND running_turn IS NOT NULL'),
             '{open}': ('', ' AND closed_ms IS NULL'),
-            '{ran}': ('', ' AND name IN (SELECT name FROM bots WHERE running_turn IS NOT NULL'
-                          ' UNION ALL SELECT name FROM bots WHERE COALESCE(last_finished_ms,last_started_ms) >= ?7)'),
+            '{ran}': ('', ' AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)'),
             '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
             '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "
