@@ -113,12 +113,22 @@ def traffic(fleet, bots, ready, reconnect, resumed, stop):
                                   **audit(turns, seen)))
 
 
+def switch_lead(window, target):
+    projects = both(has('every project'), picked(window, title(1 - target)))
+    opened = window.press(LEFT, projects=projects).wait(15)
+    moved = window.press(DOWN if target else UP, selected=picked(window, title(target))).wait(15)
+    paint = both(lacks('every project'), has(newest(f'p{target}.lead')))
+    entered = window.press(ENTER, reply=paint, empty=composer_reads('')).wait(15)
+    return opened['projects'], moved['selected'], entered['reply']
+
+
 def measure(fleet, busy, switches, rich):
     # Keep task completions from scrolling either lead's reply off the screen.
     bots = [f'p{n}.t{t}' for t in range(fleet.per - 1) if t % 3
             for n in range(2, fleet.projects)][:busy]
     enrich(fleet, ['p0.lead', 'p1.lead'], rich, 3)
-    keys, leads, samples = [], [], []
+    keys, samples = [], []
+    projects, selected, leads = [], [], []
     with ExitStack() as stack:
         window = fleet.window()
         stack.callback(window.close)
@@ -147,11 +157,10 @@ def measure(fleet, busy, switches, rich):
                     if worker.done():
                         worker.result()
                     raise RuntimeError('follower did not reconnect')
-            target = 1 - i % 2
-            window.press(LEFT, projects=both(has('every project'), picked(window, title(1 - target)))).wait(15)
-            window.press(DOWN if target else UP, selected=picked(window, title(target))).wait(15)
-            paint = both(lacks('every project'), has(newest(f'p{target}.lead')))
-            leads.append(window.press(ENTER, reply=paint, empty=composer_reads('')).wait(15)['reply'])
+            opened, moved, reply = switch_lead(window, 1 - i % 2)
+            projects.append(opened)
+            selected.append(moved)
+            leads.append(reply)
             for prefix in ('a', 'ab', 'abc'):
                 keys.append(window.press(prefix[-1].encode(), typed=composer_reads(prefix)).wait(15)['typed'])
             window.press(b'\x15', empty=composer_reads('')).wait(15)
@@ -163,6 +172,7 @@ def measure(fleet, busy, switches, rich):
                              sampled_max_rss_mib=round(max(s[k] for s in samples), 2))
                      for k, pid in pids.items()}
         return dict(seconds=round(elapsed, 3), processes=processes, key_ms=summary(keys),
+                    projects_ms=summary(projects), selected_ms=summary(selected),
                     switch_ms=summary(leads), turns=worker.result())
 
 
