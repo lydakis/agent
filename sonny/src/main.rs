@@ -6992,7 +6992,7 @@ enum CardRead {
     /// What usage read, with the selection it asked for.
     Usage(
         (bool, usage::Period),
-        (i64, i64, usize),
+        usage::Window,
         Result<Value, String>,
         Vec<(String, agent_client::config::Prices)>,
     ),
@@ -54567,7 +54567,8 @@ mod tests {
 
         // usage::View
         let mut usage = usage::View::new(scope.clone());
-        usage.loaded((0, 60_000, 1), Ok(json!({})), Vec::new());
+        let (_, window) = usage.ask(1_800_000_000_000);
+        usage.loaded(window, Ok(json!({})), Vec::new());
         assert!(usage.fresh(80));
         assert!(!usage.fresh(80));
         usage.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
