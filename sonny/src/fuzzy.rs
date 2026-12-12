@@ -12,6 +12,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, Once};
+use std::time::{Duration, Instant};
 
 /// How well a name matches what was typed, best first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -306,13 +307,17 @@ fn write_picks() {
     }
 }
 
-/// One guard around the window loop, so normal exit drains the last
-/// pick after the terminal is restored, even without a second window.
+/// Drain after restoring the terminal. History is best effort, so
+/// even a stalled filesystem must not keep the window from exiting.
 pub struct DrainPicks;
 impl Drop for DrainPicks {
     fn drop(&mut self) {
         let writes = WRITES.lock().unwrap();
-        drop(DRAINED.wait_while(writes, |w| !w.is_empty()).unwrap());
+        drop(
+            DRAINED
+                .wait_timeout_while(writes, Duration::from_secs(2), |w| !w.is_empty())
+                .unwrap(),
+        );
     }
 }
 
@@ -326,7 +331,20 @@ fn persist(file: &Path, picks: Vec<(String, String, u64, i64)>) -> std::io::Resu
         .append(true)
         .create(true)
         .open(file.with_extension("lock"))?;
-    lock.lock()?;
+    // Give another window time to finish a rename. If the file stays
+    // busy, skip this batch so later picks can still be written.
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock)
+                if start.elapsed() < Duration::from_millis(500) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let mut all: serde_json::Value = (std::fs::read(file).ok())
         .and_then(|text| serde_json::from_slice(&text).ok())
         .filter(serde_json::Value::is_object)
@@ -465,8 +483,8 @@ mod tests {
         // A child runs this one test in a private directory. The parent
         // reads the actual file, never the writer's in-memory state.
         const CHILD: &str = "SONNY_TEST_PICK_EXIT";
-        if std::env::var_os(CHILD).is_some() {
-            let _drain = DrainPicks;
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let drain = DrainPicks;
             let dir = std::env::temp_dir().join(format!("sonny-exit-child-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let file = dir.join("picks.json");
@@ -481,35 +499,46 @@ mod tests {
             assert_eq!(picks.weight("/sky", 1000), 1000.0);
             let queued = WRITES.lock().unwrap().len();
             assert_eq!(queued, 1);
+            if mode == "busy" {
+                // Keep the private file busy during shutdown. The writer
+                // should finish the batch without replacing the file.
+                drop(drain);
+                assert!(WRITES.lock().unwrap().is_empty());
+                assert!(!file.exists());
+            }
             return;
         }
-        let mut child = agent_client::process::spawn(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "fuzzy::tests::normal_exit_keeps_the_last_pick_without_reopening",
-                ])
-                .env(CHILD, "1"),
-        )
-        .unwrap();
-        let dir = std::env::temp_dir().join(format!("sonny-exit-child-{}", child.id()));
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success());
-                break;
+        for mode in ["released", "busy"] {
+            let mut child = agent_client::process::spawn(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "fuzzy::tests::normal_exit_keeps_the_last_pick_without_reopening",
+                    ])
+                    .env(CHILD, mode),
+            )
+            .unwrap();
+            let dir = std::env::temp_dir().join(format!("sonny-exit-child-{}", child.id()));
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                if start.elapsed().as_secs() >= 15 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("pick or exit blocked");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            if start.elapsed().as_secs() >= 15 {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("pick or exit blocked");
+            if mode == "released" {
+                assert_eq!(
+                    read(&dir.join("picks.json"), "commands")["/sky"],
+                    (1000, 1000)
+                );
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::fs::remove_dir_all(dir).unwrap();
         }
-        assert_eq!(
-            read(&dir.join("picks.json"), "commands")["/sky"],
-            (1000, 1000)
-        );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
