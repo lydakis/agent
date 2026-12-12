@@ -39,7 +39,7 @@ impl Row {
 /// `text` as a row shows it: each character a terminal acts on rather
 /// than shows (a control, a bidirectional override) escaped, so what a
 /// row read from a file names can't hide or restyle what is picked.
-fn shown(text: String) -> String {
+pub(crate) fn shown(text: String) -> String {
     let acted_on = |c: char| {
         c.is_control()
             || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -190,9 +190,18 @@ struct List {
 }
 
 impl List {
+    // A slash makes a typed answer literal. In particular, PROVIDER/MODEL
+    // never picks another model whose id starts with it.
+    fn literal(&self) -> bool {
+        self.typed && self.filter.contains('/')
+    }
+
     /// The rows the filter leaves, best first, by their label or detail.
     fn shown(&self, rows: &[Row]) -> Vec<usize> {
         use crate::fuzzy::{Tier, better, find, order};
+        if self.literal() {
+            return Vec::new();
+        }
         let found = (rows.iter()).map(|row| {
             better(
                 find(&row.label, &self.filter),
@@ -303,6 +312,9 @@ fn draw(title: &str, rows: &[Row], list: &mut List, hint: Hint, drawn: usize) ->
         n => format!("{n} more · "),
     };
     let hint = match (hint, shown.is_empty()) {
+        (Hint::Pick { .. }, true) if list.literal() => {
+            "enter choose what you typed · esc close".to_owned()
+        }
         (Hint::Tick, _) => {
             format!("{more}↑↓ pick · space tick · a all · enter choose · esc close")
         }
@@ -400,6 +412,24 @@ mod tests {
         assert_eq!(clip("bedrock/global.anthropic.claude", 10), "bedrock/g…");
         assert_eq!(clip("short", 10), "short");
         assert_eq!(clip("anything", 0), "");
+    }
+
+    #[test]
+    fn a_typed_id_is_not_a_prefix_of_another_pick() {
+        let rows = [Row::new("lab/alpine-pro", "")];
+        let mut list = List {
+            filter: "alpine".into(),
+            marked: 0,
+            top: 0,
+            typed: true,
+        };
+        assert_eq!(list.shown(&rows), [0]);
+        list.type_over("lab/alpine".into());
+        assert!(list.shown(&rows).is_empty());
+        assert_eq!(
+            list.key(KeyCode::Enter, KeyModifiers::NONE, &rows, true),
+            Some(Ok(Picked::Typed("lab/alpine".into())))
+        );
     }
 
     #[test]
