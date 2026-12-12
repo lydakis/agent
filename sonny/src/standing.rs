@@ -125,6 +125,31 @@ pub async fn list_open(client: &Client, pattern: &str) -> agent_client::Result<V
     every(client, json!({"name": pattern, "open": true, "limit": 256})).await
 }
 
+/// Every open agent `pattern` names, plus any closed agent whose turn is
+/// still running, deduplicated and ordered by name.
+pub(crate) async fn list_live(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
+    let (mut open, active) = tokio::try_join!(
+        list_open(client, pattern),
+        every(
+            client,
+            json!({"name": pattern, "active": true, "limit": 256})
+        ),
+    )?;
+    if !active.is_empty() {
+        let mut seen: BTreeSet<String> = open.iter().map(|bot| bot.name.clone()).collect();
+        let before = open.len();
+        for bot in active {
+            if seen.insert(bot.name.clone()) {
+                open.push(bot);
+            }
+        }
+        if open.len() > before {
+            open.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
+    }
+    Ok(open)
+}
+
 /// The rows of `names`, read by name, 256 a request: the agents that
 /// moved. One that is gone is not among them; one closed is, closed.
 pub async fn rows(client: &Client, names: &[String]) -> agent_client::Result<Vec<Agent>> {
@@ -410,7 +435,7 @@ async fn snapshot(
         }
         if live.is_none() {
             let listed = match open_only {
-                true => list_open(&client, &pattern).await,
+                true => list_live(&client, &pattern).await,
                 false => list(&client, &pattern).await,
             };
             if let Ok(listed) = listed {
@@ -670,17 +695,54 @@ mod tests {
         nth_follow(&follows, 0).await;
         assert!(follower.heard(&json!({"event": "follow_live", "bot": "*.*"})));
         let _ = next_snapshot(&follower, &woken).await;
-        let first = listings.lock().unwrap()[0].clone();
-        assert_eq!(
-            first,
-            json!({"id": first["id"], "op": "bots", "name": "*.*", "open": true, "limit": 256})
-        );
+        {
+            let first = listings.lock().unwrap();
+            assert_eq!(first.len(), 2);
+            assert!(
+                first
+                    .iter()
+                    .any(|r| r["name"] == "*.*" && r["open"] == true && r["limit"] == 256)
+            );
+            assert!(
+                first
+                    .iter()
+                    .any(|r| r["name"] == "*.*" && r["active"] == true && r["limit"] == 256)
+            );
+        }
         assert!(follower.heard(&json!({"event": "pruned", "bot": "*.*", "before": 9})));
         let _ = next_snapshot(&follower, &woken).await;
-        let second = listings.lock().unwrap()[1].clone();
-        assert_eq!(
-            second,
-            json!({"id": second["id"], "op": "bots", "name": "*.*", "open": true, "limit": 256})
+        let all = listings.lock().unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(
+            all[2..]
+                .iter()
+                .any(|r| r["name"] == "*.*" && r["open"] == true && r["limit"] == 256)
         );
+        assert!(
+            all[2..]
+                .iter()
+                .any(|r| r["name"] == "*.*" && r["active"] == true && r["limit"] == 256)
+        );
+    }
+
+    #[tokio::test]
+    async fn list_live_includes_closed_running_agents_without_duplicates() {
+        let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+            Some("bots") if request["open"] == true => json!({"bots": [
+                {"name": "shop.lead", "bot_id": 1},
+                {"name": "shop.worker", "bot_id": 2, "running_turn": 5}
+            ]}),
+            Some("bots") if request["active"] == true => json!({"bots": [
+                {"name": "shop.closing", "bot_id": 3, "running_turn": 9, "closed_ms": 1},
+                {"name": "shop.worker", "bot_id": 2, "running_turn": 5}
+            ]}),
+            _ => json!({}),
+        })
+        .await;
+        let listed = list_live(&client, "*.*").await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["shop.closing", "shop.lead", "shop.worker"]);
+        assert!(listed[0].closed);
+        assert_eq!(listed[0].running_turn, Some(9));
     }
 }

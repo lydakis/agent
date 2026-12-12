@@ -3205,57 +3205,10 @@ struct Passed {
     sandboxes: approvals::Sandboxes,
 }
 
-/// Rows for `approvals::made_by`, which filters by identity in both
-/// cases. Probe small teams by maker, including closed intermediates.
-/// Once the team exceeds two batches of probes, read one paginated
-/// listing instead of asking once per leaf. Never mix the two snapshots.
-async fn lineage_rows(client: &Arc<Client>, lead: &str) -> Option<Vec<Value>> {
-    const BATCH: usize = 16;
-    const PROBES: usize = 2 * BATCH;
-    let root = every_row(client, json!({"names": [lead]})).await.ok()?;
-    let Some(row) = root.into_iter().find(|bot| bot["name"] == lead) else {
-        return Some(Vec::new());
-    };
-    let id = row["bot_id"].as_i64()?;
-    let mut bots = vec![row];
-    let mut seen = std::collections::HashSet::from([id]);
-    let mut frontier = vec![id];
-    while !frontier.is_empty() {
-        let mut set = tokio::task::JoinSet::new();
-        for maker in frontier.drain(..frontier.len().min(BATCH)) {
-            let client = client.clone();
-            set.spawn(async move {
-                let ask = json!({"created_by_id": maker, "limit": PROBES});
-                (maker, client.request("bots", ask).await)
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            let (maker, page) = joined.ok()?;
-            let mut page = page.ok()?;
-            if !page["next_after"].is_null() {
-                drop(set);
-                return every_row(client, json!({})).await.ok();
-            }
-            let Value::Array(rows) = page["bots"].take() else {
-                return None;
-            };
-            for child in rows {
-                if child["created_by_id"].as_i64() != Some(maker) {
-                    continue;
-                }
-                let id = child["bot_id"].as_i64()?;
-                if seen.insert(id) {
-                    if seen.len() > PROBES {
-                        drop(set);
-                        return every_row(client, json!({})).await.ok();
-                    }
-                    frontier.push(id);
-                    bots.push(child);
-                }
-            }
-        }
-    }
-    Some(bots)
+/// Every bot the daemon has, page by page; `None` when a page could not
+/// be read.
+async fn every_bot(client: &Client) -> Option<Vec<Value>> {
+    every_row(client, json!({})).await.ok()
 }
 
 /// One pass of a `/permissions` pick over the agents `lead` made and
@@ -3287,7 +3240,7 @@ async fn spread_pass(
     let lead_set = lead_set
         && (client.request("inspect", json!({"bot": lead})).await)
             .is_ok_and(|record| record["configure_pending"].is_null());
-    let listing = lineage_rows(&client, &lead).await;
+    let listing = every_bot(&client).await;
     let listed = listing.is_some();
     let bots = listing.unwrap_or_default();
     let made: Vec<Value> = match listed {
@@ -22643,8 +22596,8 @@ impl App {
             let (send, receive) = tokio::sync::oneshot::channel();
             let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
             tokio::spawn(async move {
-                let reach = (lineage_rows(&client, &bot).await)
-                    .map(|bots| approvals::Reach::of(&bots, &bot));
+                let reach =
+                    (every_bot(&client).await).map(|bots| approvals::Reach::of(&bots, &bot));
                 let _ = send.send(reach);
                 woken.notify_one();
             });
@@ -37040,6 +36993,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[tokio::test]
+    async fn projects_open_snapshot_counts_a_closed_running_unpinned_task_as_working() {
+        let home = std::env::temp_dir().join(unique("projects-closed-running"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(&home).unwrap();
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("bots") if request["open"] == true => json!({"bots": [
+                {"name": "tally.lead", "bot_id": 1}
+            ]}),
+            Some("bots") if request["active"] == true => json!({"bots": [
+                {"name": "tally.closing", "bot_id": 2, "created_by": "tally.mid", "running_turn": 9, "closed_ms": 1}
+            ]}),
+            Some("bots") if request["names"].is_array() => json!({"bots": [
+                {"name": "tally.mid", "bot_id": 3, "created_by": "tally.lead", "closed_ms": 1}
+            ]}),
+            _ => json!({"messages": [], "bots": [], "approvals": []}),
+        })
+        .await;
+        let mut listed: Vec<Arc<standing::Agent>> = standing::list_live(&client, "*.*")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let extra = standing::missing(
+            &client,
+            listed.iter().map(Arc::as_ref),
+            std::iter::empty::<&str>(),
+        )
+        .await
+        .unwrap();
+        listed.extend(extra.into_iter().map(Arc::new));
+        listed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let waiting = Default::default();
+        let mut state = ProjectsState::default();
+        let (found, _) = read_projects(
+            &client,
+            &store,
+            &listed,
+            "x.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lead, "tally.lead");
+        assert_eq!(found[0].counts.working, 1);
+        if let Some(writing) = state.writing.take() {
+            writing.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn each_agent_counts_under_the_lead_it_answers_to_where_a_folder_has_two() {
         let makers: HashMap<&str, &str> = [
@@ -41629,65 +41639,6 @@ mod tests {
             approvals::reach_line(&app.named(), app.reach, 200),
             "Reaches b, its 2 agents and any new ones; 1 is busy and switches when its turn ends"
         );
-    }
-
-    #[tokio::test]
-    async fn permissions_reads_the_same_descendants_for_small_and_wide_teams() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        for (children, nested) in [(26, false), (9999, false), (26, true), (9999, true)] {
-            // Try a flat team and one with the last child under a closed
-            // intermediate. Unrelated rows share the project name only.
-            let rows: Vec<_> = (0..10_000)
-                .map(|id| {
-                    let mut row = json!({"name":format!("shop.{id:05}"), "bot_id":id});
-                    if id > 0 && id <= children {
-                        row["created_by_id"] = json!(i64::from(nested && id == children));
-                    }
-                    if id == 1 {
-                        row["closed_ms"] = json!(1);
-                    }
-                    row
-                })
-                .collect();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let counted = calls.clone();
-            let client = daemon_answering(move |ask| {
-                assert_eq!(ask["op"], "bots");
-                counted.fetch_add(1, Ordering::Relaxed);
-                let limit = ask["limit"].as_u64().unwrap() as usize;
-                let start = ask["after"].as_str().unwrap_or("");
-                let mut found = rows.iter().filter(|row| {
-                    row["name"].as_str().unwrap() > start
-                        && ask["names"]
-                            .as_array()
-                            .is_none_or(|names| names.contains(&row["name"]))
-                        && (ask["created_by_id"].is_null()
-                            || ask["created_by_id"] == row["created_by_id"])
-                        && (ask["open"] != true || row["closed_ms"].is_null())
-                });
-                let page: Vec<_> = found.by_ref().take(limit).collect();
-                let next = found.next().map(|_| &page.last().unwrap()["name"]);
-                json!({"bots":page, "next_after":next})
-            })
-            .await;
-            let lead = "shop.00000";
-            let ids = |bots: &[Value]| {
-                let mut ids: Vec<_> = approvals::made_by(bots, lead)
-                    .into_iter()
-                    .map(|bot| bot["bot_id"].as_i64().unwrap())
-                    .collect();
-                ids.sort_unstable();
-                ids
-            };
-            let all = every_row(&client, json!({})).await.unwrap();
-            let baseline = calls.swap(0, Ordering::Relaxed);
-            let listing = lineage_rows(&client, lead).await.unwrap();
-            let requests = calls.load(Ordering::Relaxed);
-            assert_eq!(ids(&listing), ids(&all));
-            assert_eq!(ids(&listing), (1..=children).collect::<Vec<_>>());
-            assert_eq!(baseline, 40);
-            assert_eq!(requests, if children == 26 { 28 } else { 42 });
-        }
     }
 
     #[tokio::test]
@@ -49091,11 +49042,7 @@ mod tests {
         // helper with one of its own a pass later.
         let client = daemon_answering(move |asked| match asked["op"].as_str() {
             Some("bots") => {
-                let pass = if asked["names"].is_array() {
-                    listed.fetch_add(1, Ordering::SeqCst)
-                } else {
-                    listed.load(Ordering::SeqCst).saturating_sub(1)
-                };
+                let pass = listed.fetch_add(1, Ordering::SeqCst);
                 let mut bots = vec![
                     json!({"name": "b", "bot_id": 2}),
                     json!({"name": "task", "bot_id": 3, "created_by_id": 2}),
