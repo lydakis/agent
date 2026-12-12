@@ -566,6 +566,7 @@ impl Service {
         if let Some(flight) = steps.flights.get_mut(&key)
             && flight.ask.bot == ask.bot
         {
+            let previous = flight.session;
             // Taken from whoever asked for it last, as one owner at a time
             // waits on a step: an asker still there is told so.
             if !flight.orphaned {
@@ -576,7 +577,7 @@ impl Service {
                 if let Some(keys) = steps.by_session.get_mut(&flight.session) {
                     keys.remove(&key);
                     if keys.is_empty() {
-                        steps.by_session.remove(&flight.session);
+                        steps.by_session.remove(&previous);
                     }
                 }
             }
@@ -1421,15 +1422,17 @@ impl Service {
             return;
         };
         let children = family.children.clone();
+        let mut changed = false;
         for step in children {
             let key = (id.0, id.1.clone(), step);
             if bot.is_none_or(|name| self.steps.flights[&key].ask.bot == name) {
                 self.stop_step(&key, why);
+                changed = true;
             }
         }
         // A refused answer for a different bot cannot strand an honest
         // request queued behind that bot's not-yet-decided request.
-        if bot.is_some() {
+        if changed && bot.is_some() {
             self.steps.release(&id);
             self.ask_steps();
         }
@@ -2556,6 +2559,69 @@ mod tests {
                 service.call_answered("Bob", turn, &call);
             }
         }
+    }
+
+    /// Taking one live sibling must not remove the receiving session's
+    /// index for another, even when the previous session becomes empty.
+    #[tokio::test]
+    async fn taking_a_sibling_preserves_the_receivers_other_requests() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-sibling-take-{}-{}",
+            std::process::id(),
+            handles_now()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut bench = bench(&root, Phase::Ending).await;
+        let service = &mut bench.service;
+        let (to, mut receiver) = Output::in_process();
+        let ask = service.steps.flights[&bench.key].ask.clone();
+        let mut other = ask.clone();
+        other.step = "second".into();
+        let (key, serial) = service
+            .steps
+            .fly(Flight::new(2, &to, json!(8), other, None, State::Ending), 1)
+            .unwrap();
+        service.steps.storing += 1;
+        assert_eq!(
+            service.rejoin_step(2, &to, json!(9), ask).unwrap_err().code,
+            "deferred"
+        );
+        assert!(!service.steps.by_session.contains_key(&1));
+        assert_eq!(
+            service.steps.by_session[&2],
+            HashSet::from([bench.key.clone(), key.clone()])
+        );
+        let old = tokio::time::timeout(Duration::from_secs(5), bench.lines.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let old: Value = serde_json::from_slice(&old).unwrap();
+        assert_eq!(old["id"], 7);
+        assert_eq!(old["error"], "step_rejoined");
+        for (child, generation, expected) in
+            [(key, serial, 8), (bench.key.clone(), bench.serial, 9)]
+        {
+            let id = service.steps.flights[&child].ask.id();
+            let result = json!({"call_id":id,"output":"done","failed":false});
+            service.step_done(
+                child,
+                generation,
+                Done::Closed(Ok(Answer::Value(result)), None),
+            );
+            let line = tokio::time::timeout(Duration::from_secs(5), receiver.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let line: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(line["id"], expected);
+            assert_eq!(line["result"]["call_id"], id);
+        }
+        assert!(service.steps.by_session.is_empty());
+        assert!(service.steps.families.is_empty());
+        assert!(service.steps.flights.is_empty());
+        assert_eq!((service.steps.storing, service.steps.bytes), (0, 0));
+        drop(bench);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// What its decision's job, its gate, its run or its end's job brings

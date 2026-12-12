@@ -11219,7 +11219,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_shut_load_gate_holds_a_batch_whole_when_a_later_call_is_a_command() {
+    async fn a_shut_load_gate_holds_the_whole_command_group_but_not_prior_reads() {
         use agent_runtime::{
             codec::Family,
             provider::Transport,
@@ -11234,6 +11234,8 @@ mod tests {
         let calls: Vec<ToolCall> = [
             ("read", "read-1", json!({"path": dir.join("notes.txt")})),
             ("shell", "shell-1", json!({"command": "true"})),
+            ("shell", "shell-later", json!({"command": "true"})),
+            ("read", "read-later", json!({"path": dir.join("notes.txt")})),
         ]
         .into_iter()
         .map(|(name, id, arguments)| ToolCall {
@@ -11379,8 +11381,8 @@ mod tests {
             ..forbidden.clone()
         };
         assert!(!task.load_holds(&record, &asked, &dir));
-        // The read first would run with the command beside it: the gate
-        // holds both, neither started, and names the command it holds.
+        // File reads and commands cannot share a wave. The earlier read
+        // finishes; the whole command group and later read stay pending.
         let stop = tokio::time::timeout(
             Duration::from_secs(10),
             task.execute_calls(
@@ -11403,16 +11405,23 @@ mod tests {
                 let waiting = db.waiting_turns()?.into_iter().find(|w| w.turn == turn);
                 let events = db.events("Bob", 0, 64)?;
                 let started = (events["events"].as_array().unwrap().iter())
-                    .filter(|e| e["event"] == "tool_started")
-                    .count();
+                    .filter(|e| e["event"] == "tool_started" || e["event"] == "tool_completed")
+                    .map(|e| (e["event"].clone(), e["data"]["call_id"].clone()))
+                    .collect::<Vec<_>>();
                 Ok((waiting.unwrap(), started))
             })
             .await
             .unwrap();
         assert!(waiting.load);
         assert_eq!(waiting.call_id, "shell-1");
-        assert_eq!(waiting.pending, calls);
-        assert_eq!(started, 0);
+        assert_eq!(waiting.pending, calls[1..]);
+        assert_eq!(
+            started,
+            [
+                (json!("tool_started"), json!("read-1")),
+                (json!("tool_completed"), json!("read-1")),
+            ]
+        );
         busy.abort();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
