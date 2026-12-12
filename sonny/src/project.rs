@@ -23,6 +23,9 @@ pub const TASK: &str = include_str!("../agents/task.md");
 /// runs as it unless set to (`profile = "superlead"`).
 pub const SUPERLEAD: &str = include_str!("../agents/superlead.md");
 
+/// A project's lead responsible for one outcome across projects.
+pub const SUPERFAN: &str = include_str!("../agents/superfan.md");
+
 /// How a lead moves work and words between agents, the skill [`LEAD`]
 /// loads whole (`skills: [coordination]`), kept apart so coordination has
 /// one place to change.
@@ -30,7 +33,12 @@ pub const COORDINATION: &str = include_str!("../skills/coordination/SKILL.md");
 
 /// The roles Sonny ships, which the person's files of the same names
 /// replace, or build on with `extends`.
-pub const BUILTINS: [(&str, &str); 3] = [("lead", LEAD), ("task", TASK), ("superlead", SUPERLEAD)];
+pub const BUILTINS: [(&str, &str); 4] = [
+    ("lead", LEAD),
+    ("task", TASK),
+    ("superlead", SUPERLEAD),
+    ("superfan", SUPERFAN),
+];
 
 /// The most bytes each shipped role may hold, with the skills it loads
 /// whole. Every agent reads its role
@@ -39,10 +47,11 @@ pub const BUILTINS: [(&str, &str); 3] = [("lead", LEAD), ("task", TASK), ("super
 /// down as evals show shorter text does as well, and go up only with the
 /// owner's say.
 #[cfg(test)]
-const BUDGETS: [(&str, usize); 3] = [
+const BUDGETS: [(&str, usize); BUILTINS.len()] = [
     ("lead", 16 * 1024 + 512),
     ("task", 4 * 1024 + 128),
     ("superlead", 3 * 1024),
+    ("superfan", 768),
 ];
 
 /// The project in `dir` (`agent_client::project::read`).
@@ -51,7 +60,7 @@ pub fn read(dir: &Path) -> Result<Value, String> {
 }
 
 /// [`BUILTINS`] as agents read them: without the commons while it is off.
-pub fn builtins() -> [(&'static str, std::borrow::Cow<'static, str>); 3] {
+pub fn builtins() -> [(&'static str, std::borrow::Cow<'static, str>); BUILTINS.len()] {
     BUILTINS.map(|(name, text)| (name, crate::commons::role(text)))
 }
 
@@ -1799,6 +1808,36 @@ mod tests {
         assert!(lead.body.ends_with(coordination));
         assert!(!compose(&dir, None).unwrap().text.contains("- superlead:"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_superfan_is_a_lead_and_an_existing_project_can_choose_it_in_place() {
+        let lead = shipped("lead").unwrap();
+        let fan = shipped("superfan").expect("Sonny ships the superfan");
+        let skill = "\n\n## Skill: coordination\n\n";
+        let (base, coordination) = lead.body.split_once(skill).unwrap();
+        let extra = agent_client::policy::front_matter(SUPERFAN).1.trim();
+        assert_eq!(fan.body, format!("{base}\n\n{extra}{skill}{coordination}"));
+
+        let dir = std::env::temp_dir().join(format!("sonny-superfan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".agents")).unwrap();
+        let file = dir.join(".agents/project.toml");
+        let project = "name = \"reliability\"\ntitle = \"Delivery reliability\"\n";
+        std::fs::write(&file, format!("{project}profile = \"lead\"\n")).unwrap();
+        let previous = compose(&dir, None).unwrap().text;
+        std::fs::write(&file, format!("{project}profile = \"superfan\"\n")).unwrap();
+        let fresh = compose(&dir, None).unwrap();
+        assert_eq!(read(&dir).unwrap()["lead"], "reliability.lead");
+        assert!(fresh.text.contains("# Role: superfan\n\n"));
+        assert!(!fresh.text.contains("- superfan:"));
+        // The same instructions on first opening and between turns, and
+        // no further change once taken. A lead with a pinned role keeps it.
+        let renewal = changed(&dir, &previous, None, None).unwrap();
+        assert_eq!(renewal.text.as_ref(), Some(&fresh.text));
+        assert!(review(&dir, &fresh.text, None).unwrap().0.is_none());
+        assert!(review(&dir, &previous, Some("lead")).unwrap().0.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

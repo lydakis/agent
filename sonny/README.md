@@ -169,7 +169,7 @@ The sandbox restricts writes and command execution, not reads of files your user
 
 ### Profiles for leads and tasks
 
-Customize the shipped `lead` and `task` profiles in `~/.agents/agents` (or `.agents/agents` per project), or create your own using `extends: lead` (like the shipped `superlead` profile). Sonny preserves your edits and offers merges on upgrade. See [profiles and project overrides](REFERENCE.md#profiles-for-leads-and-tasks).
+Customize the shipped `lead` and `task` profiles in `~/.agents/agents` (or `.agents/agents` per project), or create your own using `extends: lead`. Two shipped profiles build on `lead`: `superlead` coordinates projects under one folder, while `superfan` owns one measurable outcome across projects. Sonny preserves your edits and offers merges on upgrade. See [profiles and project overrides](REFERENCE.md#profiles-for-leads-and-tasks).
 
 ### Effort for leads and tasks
 
