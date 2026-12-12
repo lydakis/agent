@@ -784,6 +784,55 @@ class ServedToolTests(ServedFixture):
         rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
         self.assertTrue([r for r in rows if r['tool'] == 'shell'], rows)
 
+    def test_script_issues_independent_steps_in_order_and_awaits_dependencies(self):
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        made = dict(tools=['echo', 'shell', 'write', 'read'], declare=[script], settings={'steps_only': ['*']})
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), **made)
+        host = self.host()
+        self.keeps_its_tools(host, 'calc.lead', **made)
+        # The first two shells cannot finish successfully unless they
+        # overlap. The following file write fences reads by issue order.
+        code = """
+        const at = (a, b) => tools.shell({command:
+          'touch ' + a + '; n=0; while [ ! -f ' + b + ' ]; do ' +
+          'n=$((n+1)); [ "$n" -lt 150 ] || exit 72; sleep .02; done; echo ' + a});
+        const [a,b,_,r] = await Promise.all([
+            at('first','second'), at('second','first'),
+            tools.write({path:'answer', content:'kept'}),
+            tools.read({path:'answer'})
+        ]);
+        text([a,b].map(x => JSON.parse(x.content[0].text).stdout.trim()).join(','));
+        text(r.content[0].text.includes('kept'));
+        await tools.shell({command:'echo one > depends'});
+        const next = await tools.shell({command:'cat depends'});
+        text(JSON.parse(next.content[0].text).stdout.trim());
+        """
+        said = self.call('calc.lead', 'exec', code, wait=15)
+        self.assertTrue(said.endswith('Output:\nfirst,second\ntrue\none'), said)
+        # Failure is not rollback: an earlier successful operation stays.
+        # Fire-and-forget work is stopped at the parent boundary, not left
+        # running or transparently resubmitted on the next turn.
+        failed = self.call('calc.lead', 'exec', """
+        await tools.shell({command:'echo kept >> once'});
+        void tools.shell({command:'touch started; sleep 30; touch leaked'});
+        await tools.shell({command:'i=0; while [ ! -f started ]; do i=$((i+1)); [ "$i" -lt 150 ] || exit 72; sleep .02; done'});
+        throw Error('interrupted');
+        """, wait=10)
+        self.assertIn('interrupted', failed)
+        self.assertTrue((self.path / 'started').exists(), failed)
+        deadline = time.monotonic() + 5
+        while self.daemon.request('stats')['result']['steps']['in_flight']:
+            self.assertLess(time.monotonic(), deadline, 'unawaited child stranded after script failed')
+            time.sleep(.02)
+        self.assertFalse((self.path / 'leaked').exists())
+        again = self.call('calc.lead', 'exec', """
+        const r = await tools.shell({command:'cat once'});
+        text(JSON.parse(r.content[0].text).stdout.trim());
+        """)
+        self.assertTrue(again.endswith('Output:\nkept'), again)
+        self.assertEqual((self.path / 'once').read_text().splitlines(), ['kept'])
+
     def steered_script(self, command, settings=None, steer_after=1.0, waits=True, before=None, after=None,
                        escalated=False, code=None, calls=1, **made):
         """A code-mode lead runs `command` as a step of a script, and a
