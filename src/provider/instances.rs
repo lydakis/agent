@@ -96,17 +96,8 @@ impl Provider {
             each: each.into(),
             away: Mutex::default(),
         });
-        // One binding can move a call to another account. Never announce
-        // Astra options from the first that another endpoint can't take.
-        let astra = instances.each[0].provider.astra.filter(|id| {
-            instances
-                .each
-                .iter()
-                .all(|one| one.provider.astra == Some(*id))
-        });
         Ok(Provider {
             instances: Some(instances.clone()),
-            astra,
             at: 0,
             ..instances.each[0].provider.clone()
         })
@@ -269,7 +260,6 @@ impl Provider {
             instances: self.instances.clone(),
             at,
             name: self.name.clone(),
-            astra: self.astra,
             max_output_tokens: self.max_output_tokens,
             stall_timeout: self.stall_timeout,
             cache_hour: self.cache_hour,

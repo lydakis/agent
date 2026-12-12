@@ -17515,6 +17515,35 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## Responses max and explicit effort refusals (2026-12-12)
+
+Matched `8b9e1943` and `b3d26f3a` (release SHA-256 prefixes
+`09c4581105ef` and `b2c9f66ff7af`, respectively; Rust 1.100.0, arm64 macOS).
+Two alternating base/head rounds on a local synthetic provider. Medians
+exclude warmups (10 admission, 10 completion, 4 footprint, 2 lifecycle runs
+per side). Same limits and counters on both sides. Lifecycle: 32 bots over
+a socket, echo only, 96 turns per run. The sandbox denies system process
+enumeration: sampled the fixture and daemon root PIDs only; the workload
+runs no child tools. Disk-write bytes were unavailable.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 27.983 | 26.092 | -6.8% |
+| admission | burst submit p99, ms | 2.457 | 2.584 | +5.2% |
+| completion | release to terminal p99, ms | 4.798 | 4.818 | +0.4% |
+| footprint | idle RSS, MiB | 14.602 | 14.609 | +0.1% |
+| footprint | per idle bot, KiB | 2.84 | 2.744 | -3.4% |
+| footprint | RSS after a turn each, MiB | 46.391 | 48.734 | +5.1% |
+| footprint | CPU per turn, ms | 0.474 | 0.459 | -3.1% |
+| lifecycle | CPU, s | 0.401 | 0.335 | -16.4% |
+| lifecycle | p95 turn, ms | 605.127 | 599.041 | -1.0% |
+| lifecycle | peak RSS, MiB | 34.398 | 34.453 | +0.2% |
+
+No extra store jobs: the family list is static; provider refusal
+classification runs only on errors. The screen exercises the ordinary
+path, not remote inference. Peak counted store operations did not grow.
+No Perf gate failures or warnings.
+
 ## GPT-6.3 Astra model options (2026-12-12)
 
 Matched daemon screen of `8c6f029e` against its model-specific effort and

@@ -3215,7 +3215,7 @@ impl Binder {
         let (searches, speeds) = (provider.searches(), provider.speeds());
         let mut binding = json!({"family":spec.family.name(),"url":spec.url,
             "transport":spec.transport(),"efforts":spec.family.efforts(),
-            "speeds":speeds,"model_efforts":provider.model_efforts(),
+            "speeds":speeds,
             "web_search":searches});
         if let Some(Value::Object(auth)) = auth {
             binding.as_object_mut().expect("object").extend(auth);
@@ -3247,10 +3247,6 @@ fn over_instances(bound: Instances) -> Result<(Provider, Value)> {
             .map(|(name, provider, _)| (name, provider))
             .collect(),
     )?;
-    if binding["instances"].is_object() {
-        binding["model_efforts"] = provider.model_efforts();
-        binding["speeds"] = provider.speeds();
-    }
     Ok((provider, binding))
 }
 
@@ -4602,11 +4598,11 @@ async fn owned_by(error: Error, socket: Option<&Path>) -> Error {
 fn validate_provider(
     providers: &HashMap<String, Provider>,
     bot: &Bot,
-    (model, effort): (Option<&str>, Option<&str>),
+    model: Option<&str>,
 ) -> Result<()> {
-    let (name, id) = match model {
-        Some(model) => split_model(model)?,
-        None => (bot.provider.as_str(), bot.model.as_str()),
+    let name = match model {
+        Some(model) => split_model(model)?.0,
+        None => &bot.provider,
     };
     let provider = providers
         .get(name)
@@ -4618,9 +4614,6 @@ fn validate_provider(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}/{}", bot.provider, bot.model)),
         );
-    }
-    if let Some(level) = effort {
-        provider.check_effort(id, level)?;
     }
     Ok(())
 }
@@ -6677,7 +6670,7 @@ impl Service {
                 }
                 turn::shaped(served, given.as_ref().unwrap_or(&record.settings))?;
                 if let Some(level) = &effort {
-                    served.check_effort(name, level)?;
+                    family.check_effort(level)?;
                 }
                 for reference in others.into_iter().flatten().flatten() {
                     let (other, _) = split_model(reference)?;
@@ -6900,7 +6893,7 @@ impl Service {
         effort: Option<&str>,
         settings: Option<&serde_json::Map<String, Value>>,
     ) -> Result<Option<agent_runtime::store::Translation>> {
-        let (provider, model) = split_model(reference)?;
+        let (provider, _) = split_model(reference)?;
         let Some(served) = self.providers.get(provider) else {
             return Ok(None);
         };
@@ -6915,7 +6908,7 @@ impl Service {
         }
         // Refused before anything is written, as it would be after.
         if let Some(level) = effort {
-            served.check_effort(model, level)?;
+            to.check_effort(level)?;
         }
         let custom = custom_tools(served, &record);
         // Its window as the settings the same change gives will have it,
@@ -7482,7 +7475,7 @@ impl Service {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))??;
                 if let Some(level) = &effort {
-                    served.check_effort(model, level)?;
+                    family.check_effort(level)?;
                 }
                 let instructions = instructions.ok_or(Error::new("instructions_required"))?;
                 if instructions.len() > 64 * 1024 {
@@ -10198,8 +10191,7 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
     // listing that answered carries its provider's speeds as it has them
     // now, sized with it: the ones `ready` announced were the list's,
     // before any listing answered.
-    // Including the longest exact model_efforts exception (OpenRouter).
-    const BOUND: usize = 224;
+    const BOUND: usize = 128;
     let limit = output::MAX_EVENT.saturating_sub(BOUND * names.len());
     let listed = names.into_iter().zip(listed).map(|(name, listed)| {
         let speeds = providers[&name].speeds();
@@ -10211,7 +10203,6 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
             let family = provider.family();
             entry.insert("family".into(), json!(family.name()));
             entry.insert("efforts".into(), json!(family.efforts()));
-            entry.insert("model_efforts".into(), provider.model_efforts());
         }
     }
     Ok(json!({"providers": answer}))

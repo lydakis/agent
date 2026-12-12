@@ -6094,10 +6094,13 @@ struct Clustered {
 }
 
 /// The efforts Alt+T steps through for `model` (`provider/name`), whose
-/// own is `effort`: `xhigh` or else `high`, then `max`, as that model takes
-/// them, each only when above `effort`.
+/// own is `effort`: `xhigh` or else `high`, then `max`, as the provider's
+/// family takes them, each only when above `effort`.
 fn boosts(providers: &Value, model: &str, effort: Option<&str>) -> Vec<String> {
-    let takes: Vec<&str> = (models::efforts(providers, model).as_array())
+    let provider = model
+        .split_once('/')
+        .map_or(model, |(provider, _)| provider);
+    let takes: Vec<&str> = (providers[provider]["efforts"].as_array())
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -7659,8 +7662,6 @@ struct App {
     /// them, by provider: newer than `ready`'s, which the daemon announced
     /// before its listings said their models' tiers.
     listed_speeds: Value,
-    /// Current bindings for boost after a reload, without the model listings.
-    listed_efforts: Option<Value>,
     /// How big the conversation was after its last model round, as the
     /// next round reads it, once known.
     context: Option<u64>,
@@ -10208,7 +10209,6 @@ impl App {
             speed: speed(record),
             speeds_set: agent_client::speeds_set(&record["settings"]),
             listed_speeds: Value::Null,
-            listed_efforts: None,
             context: None,
             window: None,
             compacted: None,
@@ -11972,15 +11972,6 @@ impl App {
         // The daemon took these tiers whether or not the picker is still open.
         if let Ok(listing) = &answer {
             keep_listed_speeds(&mut self.listed_speeds, listing);
-            // Efforts describe the binding even when discovery failed.
-            self.listed_efforts = listing["providers"].as_object().map(|providers| {
-                let mut levels = json!({});
-                for (name, entry) in providers {
-                    levels[name] = json!({"efforts":entry["efforts"],
-                        "model_efforts":entry["model_efforts"]});
-                }
-                levels
-            });
         }
         // Closed while it read: what the person did since stands.
         if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
@@ -12549,7 +12540,6 @@ impl App {
         self.client = client;
         // The new `ready` is the daemon's word now, until the next listing.
         self.listed_speeds = Value::Null;
-        self.listed_efforts = None;
         *events = fresh;
         self.down = None;
         self.notice = None;
@@ -22217,21 +22207,13 @@ impl App {
         }
     }
 
-    fn boost_levels(&self) -> Vec<String> {
-        let model = self.turn_model.as_deref().unwrap_or(&self.model);
-        let bindings = self
-            .listed_efforts
-            .as_ref()
-            .unwrap_or_else(|| self.client.providers());
-        boosts(bindings, model, self.effort.as_deref())
-    }
-
     /// Alt+T or Ctrl+X: the next message's effort up a step from the agent's own,
     /// to the most the model takes, then back to its own. The steps are
-    /// the model's: `xhigh` (else `high`), then `max` where it
+    /// the model's family's: `xhigh` (else `high`), then `max` where it
     /// has one, each only when above the effort set.
     fn boost_step(&mut self) {
-        let levels = self.boost_levels();
+        let model = self.turn_model.as_deref().unwrap_or(&self.model);
+        let levels = boosts(self.client.providers(), model, self.effort.as_deref());
         if levels.is_empty() && self.boost.take().is_none() {
             self.notice = Some("this model takes no higher effort".into());
             return;
@@ -29211,7 +29193,8 @@ impl App {
             // An armed boost too, quieter than the full footer's: an arrow
             // for each step above the agent's own effort, so ↑ then ↑↑.
             let boost = (self.boost.as_ref()).map(|boost| {
-                let levels = self.boost_levels();
+                let model = self.turn_model.as_deref().unwrap_or(&self.model);
+                let levels = boosts(self.client.providers(), model, self.effort.as_deref());
                 let steps = levels
                     .iter()
                     .position(|level| level == boost)
@@ -32036,8 +32019,7 @@ mod tests {
     #[test]
     fn boost_steps_to_the_familys_higher_efforts() {
         let providers = json!({
-            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh"],
-                "model_efforts":{"gpt-6.3-astra":["low","medium","high","xhigh","max"]}},
+            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh", "max"]},
             "anthropic": {"family": "anthropic",
                 "efforts": ["low", "medium", "high", "xhigh", "max"]},
             "old": {"family": "responses", "efforts": ["low", "medium", "high"]},
@@ -32045,10 +32027,10 @@ mod tests {
         let at = |model, effort| boosts(&providers, model, effort);
         assert_eq!(at("anthropic/opus", None), ["xhigh", "max"]);
         assert_eq!(at("anthropic/opus", Some("xhigh")), ["max"]);
-        assert_eq!(at("openai/gpt", Some("medium")), ["xhigh"]);
-        assert_eq!(at("openai/gpt-6.3-astra", Some("xhigh")), ["max"]);
+        assert_eq!(at("openai/gpt", Some("medium")), ["xhigh", "max"]);
         assert_eq!(at("old/gpt", None), ["high"]);
-        assert!(at("openai/gpt", Some("xhigh")).is_empty());
+        assert_eq!(at("openai/gpt", Some("xhigh")), ["max"]);
+        assert!(at("openai/gpt", Some("max")).is_empty());
         assert!(at("nowhere/x", None).is_empty());
     }
 
@@ -41583,25 +41565,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the picker opens: {:?}", app.notice);
-    }
-
-    #[tokio::test]
-    async fn a_rebound_gateway_loses_the_model_exception_even_when_listing_fails() {
-        let client = daemon_serving(
-            json!({"alias":{"efforts":["xhigh"],
-            "model_efforts":{"gpt-6.3-astra":["xhigh","max"]}}}),
-            |_| {
-                json!({"providers":{"alias":{"family":"responses","efforts":["xhigh"],
-                "model_efforts":{},"error":"provider_http_503"}}})
-            },
-        )
-        .await;
-        let mut app = app(client);
-        app.model = "alias/gpt-6.3-astra".into();
-        app.effort = Some("xhigh".into());
-        assert_eq!(app.boost_levels(), ["max"]);
-        model_picker(&mut app).await;
-        assert!(app.boost_levels().is_empty());
     }
 
     #[tokio::test]
