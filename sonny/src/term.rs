@@ -632,31 +632,113 @@ fn luminance((r, g, b): (f32, f32, f32)) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// Put `text` on the clipboard: through `pbcopy` on the Mac Sonny runs on,
-/// else OSC 52, which the terminal answers wherever it is.
+/// Ask for a copy where the terminal is, not necessarily on this Mac.
 pub fn copy(text: &str) {
-    if cfg!(target_os = "macos")
-        && std::env::var_os("SSH_CONNECTION").is_none()
-        && let Ok(mut child) = agent_client::process::spawn(
-            std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()),
-        )
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
+    copy_to(
+        text,
+        cfg!(target_os = "macos"),
+        |key| std::env::var_os(key),
+        pbcopy,
+        std::io::stdout(),
+    );
+}
+
+/// Rex reports OSC 52 to its client. Look at this terminal, not where
+/// Sonny lays out tasks. A shell in a nested multiplexer can keep the
+/// outer block's environment long after detaching from it.
+fn in_rex(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let set = |key: &str| var(key).is_some_and(|v| !v.is_empty());
+    var("TERM_PROGRAM").as_deref() == Some(std::ffi::OsStr::new("rex"))
+        && set("REX_BLOCK")
+        && !["TMUX", "STY", "ZELLIJ", "HERDR_PANE_ID", "CMUX_SURFACE_ID"]
+            .into_iter()
+            .any(set)
+}
+
+fn copy_to(
+    text: &str,
+    mac: bool,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    local: impl FnOnce(&str) -> bool,
+    mut stdout: impl Write,
+) {
+    if mac && var("SSH_CONNECTION").is_none() && !in_rex(&var) && local(text) {
         return;
     }
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    let mut stdout = std::io::stdout();
     let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
     let _ = stdout.flush();
+}
+
+/// As soon as pbcopy starts it owns this copy: never send it twice.
+fn pbcopy(text: &str) -> bool {
+    let Ok(mut child) = agent_client::process::spawn(
+        std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()),
+    ) else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_goes_to_one_clipboard_with_the_same_bytes_over_ssh_and_rex() {
+        const TEXT: &str = "hello, café\n";
+        const OSC: &[u8] = b"\x1b]52;c;aGVsbG8sIGNhZsOpCg==\x07";
+        let check = |mac, vars: &[(&str, &str)], expect_local: bool, started: bool| {
+            let mut local = None;
+            let mut terminal = Vec::new();
+            copy_to(
+                TEXT,
+                mac,
+                |key| {
+                    vars.iter()
+                        .find(|(name, _)| key == *name)
+                        .map(|(_, value)| value.into())
+                },
+                |text| {
+                    local = Some(text.to_owned());
+                    started
+                },
+                &mut terminal,
+            );
+            assert_eq!(local.as_deref(), expect_local.then_some(TEXT), "{vars:?}");
+            assert_eq!(
+                terminal,
+                if expect_local && started {
+                    &[][..]
+                } else {
+                    OSC
+                },
+                "{vars:?}"
+            );
+        };
+        let ssh = ("SSH_CONNECTION", "client 12 host 22");
+        let block = ("REX_BLOCK", "block:123");
+        let rex = ("TERM_PROGRAM", "rex");
+        check(true, &[], true, true);
+        check(true, &[], true, false); // Couldn't start pbcopy.
+        check(false, &[], false, true);
+        check(true, &[ssh], false, true);
+        check(true, &[rex, block], false, true);
+        check(true, &[ssh, rex, block], false, true);
+        check(true, &[ssh, rex, block, ("TMUX", "nested")], false, true);
+        check(true, &[block], true, true);
+        check(true, &[rex, ("REX_BLOCK", "")], true, true);
+        check(true, &[rex, ("REX_SERVER", "host")], true, true);
+        check(true, &[block, ("TERM_PROGRAM", "tmux")], true, true);
+        for key in ["TMUX", "STY", "ZELLIJ", "HERDR_PANE_ID", "CMUX_SURFACE_ID"] {
+            check(true, &[rex, block, (key, "nested")], true, true);
+        }
+    }
 
     #[test]
     fn the_size_is_read_again_only_once_it_may_have_changed() {
