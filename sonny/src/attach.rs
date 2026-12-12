@@ -39,16 +39,23 @@ pub fn pictures_in(item: &serde_json::Value) -> usize {
         .count()
 }
 
-/// A message's words as drawn: when they name none of its `pictures`,
-/// as words sent from outside the window (`sonny acp`, `agent run
-/// --image`) do, a placeholder for each over them, as Codex's TUI draws
-/// them. The composer names every picture it sends, so words that name
-/// any name them all.
+/// A message's words as drawn: when they name fewer placeholders than
+/// the message has `pictures`, as words sent from outside the window
+/// (`sonny acp`, `agent run --image`) may, a label for each picture left
+/// over them, numbered with the first numbers the words do not name, as
+/// Codex's TUI labels images a message does not name. The composer names
+/// every picture it sends, perhaps by a number past their count
+/// (`[Image #2]` alone, its first picture dropped), so its words are left
+/// as they are.
 pub fn labeled(text: &str, pictures: usize) -> std::borrow::Cow<'_, str> {
-    if pictures == 0 || names_a_picture(text) {
+    let named = named(text);
+    let left = pictures.saturating_sub(named.len());
+    if left == 0 {
         return text.into();
     }
-    let labels = (1..=pictures)
+    let labels = (1..)
+        .filter(|number| !named.contains(number))
+        .take(left)
         .map(placeholder)
         .collect::<Vec<_>>()
         .join(" ");
@@ -58,13 +65,17 @@ pub fn labeled(text: &str, pictures: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Whether words hold a placeholder: `[Image #` digits `]`.
-fn names_a_picture(text: &str) -> bool {
-    (text.match_indices("[Image #")).any(|(at, open)| {
-        let rest = &text[at + open.len()..];
-        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        digits > 0 && rest[digits..].starts_with(']')
-    })
+/// The numbers of the placeholders words hold: `[Image #` digits `]`.
+fn named(text: &str) -> std::collections::BTreeSet<usize> {
+    (text.match_indices("[Image #"))
+        .filter_map(|(at, open)| {
+            let rest = &text[at + open.len()..];
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            rest[digits..]
+                .starts_with(']')
+                .then(|| rest[..digits].parse().ok())?
+        })
+        .collect()
 }
 
 /// The kind of image a file is, by its name.
@@ -467,6 +478,16 @@ mod tests {
         assert_eq!(labeled("", 1), "[Image #1]");
         // The composer named them, renumbered or not.
         assert_eq!(labeled("look at [Image #2]", 1), "look at [Image #2]");
+        assert_eq!(
+            labeled("[Image #1] then [Image #1]", 1),
+            "[Image #1] then [Image #1]"
+        );
+        // Words that name some: the rest labeled, by numbers not taken.
+        assert_eq!(
+            labeled("Compare [Image #1] with the other one", 2),
+            "[Image #2]\n\nCompare [Image #1] with the other one"
+        );
+        assert_eq!(labeled("see [Image #2]", 2), "[Image #1]\n\nsee [Image #2]");
         // Brackets that are no placeholder name nothing.
         assert_eq!(
             labeled("[Image #] and [Image #x]", 1),
