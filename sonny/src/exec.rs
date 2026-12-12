@@ -1887,8 +1887,10 @@ pub enum Again {
 /// What makes each script that may yield yield now, by its call (turn and
 /// ID), for its daemon to ask it; none for a call asked before a script
 /// of it listened, which yields as soon as one does.
-static ASKED: std::sync::LazyLock<Mutex<HashMap<(i64, String), Option<Yielding>>>> =
-    std::sync::LazyLock::new(Mutex::default);
+static ASKED: std::sync::LazyLock<Mutex<Asks>> = std::sync::LazyLock::new(Mutex::default);
+
+/// [`ASKED`]'s map.
+type Asks = HashMap<(i64, String), Option<Yielding>>;
 
 /// What a script waits on to yield now.
 type Yielding = Arc<tokio::sync::Notify>;
