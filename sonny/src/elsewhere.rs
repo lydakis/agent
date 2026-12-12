@@ -1145,7 +1145,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         }
         if changed || read {
             for bot in needs.waiting() {
-                if made_by.complete(&client, bot, &order).await.is_err() {
+                if made_by.complete(&client, bot, &mut order).await.is_err() {
                     return;
                 }
             }
@@ -1307,7 +1307,6 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut needs = needs::Needs::default();
     let held = needs::listing(client, None).await.ok()?;
     let listed = standing::list_open(client, "*.*").await.ok()?;
-    let order = in_order(store, &listed);
     let named_as_sides: HashSet<String> = (listed.iter())
         .filter(|bot| {
             crate::side_source(&bot.name)
@@ -1364,8 +1363,13 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         .filter(|bot| needs.holds(bot))
         .map(String::as_str);
     let extra = standing::missing(client, listed.iter(), held).await.ok()?;
+    // Closed leads still identify projects, including nested ones.
+    let mut order = in_order(store, listed.iter().chain(&extra));
     for bot in listed.iter().chain(&extra) {
         made_by.made(&bot.name, bot.maker(), &order);
+    }
+    for bot in needs.waiting() {
+        made_by.complete(client, bot, &mut order).await.ok()?;
     }
     Some(Seeded {
         needs,
@@ -1418,17 +1422,23 @@ fn waits_from(event: &Value) -> bool {
     }
 }
 
+fn project_lead(bot: &standing::Agent) -> Option<&str> {
+    if !bot.maker().is_empty() || bot.expire_ms.is_some() || crate::project::is_internal(&bot.name)
+    {
+        return None;
+    }
+    crate::project::lead_project(&bot.name)
+}
+
 /// Each project's place in the order **Projects** lists them, by its
 /// name, from its lead's listing and title.
-fn in_order(store: &std::path::Path, listed: &[standing::Agent]) -> HashMap<String, usize> {
+fn in_order<'a>(
+    store: &Path,
+    listed: impl Iterator<Item = &'a standing::Agent>,
+) -> HashMap<String, usize> {
     let mut titles = crate::title::Titles::read(store);
-    let projects = (listed.iter())
-        .filter(|bot| {
-            crate::project::is_lead(&bot.name)
-                && bot.maker().is_empty()
-                && bot.expire_ms.is_none()
-                && !crate::project::is_internal(&bot.name)
-        })
+    let projects = listed
+        .filter(|bot| project_lead(bot).is_some())
         .map(|lead| crate::projects::Project {
             lead: lead.name.clone(),
             name: crate::project::lead_project(&lead.name)
@@ -1537,30 +1547,44 @@ impl Makers {
     }
 
     /// A closed agent can resume without a created event, then wait
-    /// itself or make an agent that waits. Read the first unknown row
-    /// and its makers before telling windows whose call it is.
+    /// itself or make an agent that waits. Follow the same edges as
+    /// [`above`], including the inferred first lead, reading only gaps.
     async fn complete(
         &mut self,
         client: &Client,
         bot: &str,
-        projects: &HashMap<String, usize>,
+        projects: &mut HashMap<String, usize>,
     ) -> agent_client::Result<()> {
-        let mut at = bot;
+        let mut at = bot.to_owned();
         for _ in 0..MOST_ABOVE {
-            if let Some(by) = self.of(at) {
-                at = by;
-                continue;
-            }
-            if !self.implicit.contains(&Self::key(at)) {
-                let rows =
-                    standing::missing(client, std::iter::empty(), std::iter::once(at)).await?;
-                for row in rows {
-                    self.made(&row.name, row.maker(), projects);
+            let key = Self::key(&at);
+            if !self.by.contains_key(&key) && !self.implicit.contains(&key) {
+                let rows = standing::rows(client, std::slice::from_ref(&at)).await?;
+                let row = rows.iter().find(|row| row.name == at);
+                if let Some(project) = row.and_then(project_lead) {
+                    let next = projects.len();
+                    projects.entry(project.to_owned()).or_insert(next);
                 }
+                // A deleted maker falls back to its first lead until a
+                // new creation event gives the name a maker again.
+                self.made(&at, row.map_or("", standing::Agent::maker), projects);
             }
-            break;
+            let Some(by) = self.next(&at, projects) else {
+                break;
+            };
+            at = by;
         }
         Ok(())
+    }
+
+    fn next(&self, bot: &str, projects: &HashMap<String, usize>) -> Option<String> {
+        match self.of(bot) {
+            Some(by) => Some(by.to_owned()),
+            None if !crate::project::is_lead(bot) => {
+                Some(format!("{}.lead", project_in(bot, projects)))
+            }
+            None => None,
+        }
     }
 
     /// The agent that made `bot`, when one did.
@@ -1582,10 +1606,8 @@ fn above(bot: &str, made_by: &Makers, projects: &HashMap<String, usize>) -> Vec<
     let mut chain: Vec<String> = Vec::new();
     let mut at = bot.to_owned();
     while chain.len() < MOST_ABOVE {
-        let next = match made_by.of(&at) {
-            Some(by) => by.to_owned(),
-            None if !crate::project::is_lead(&at) => format!("{}.lead", project_in(&at, projects)),
-            None => break,
+        let Some(next) = made_by.next(&at, projects) else {
+            break;
         };
         if next == bot || chain.contains(&next) {
             break;
@@ -2427,6 +2449,11 @@ mod tests {
                                     Some("bots") if request["active"] == true => {
                                         json!({"bots": []})
                                     }
+                                    // A lead resumed, then made a worker after startup.
+                                    Some("bots") if request["names"][0] == "old.lead" => {
+                                        json!({"bots": [{"name": "old.lead",
+                                            "created_by": "home.middle"}]})
+                                    }
                                     // A closed worker resumed without a created event.
                                     Some("bots") if request["names"][0] == "site.worker" => {
                                         json!({"bots": [{"name": "site.worker",
@@ -2562,6 +2589,30 @@ mod tests {
         assert_eq!(
             waiting.borrow().above["site.worker"],
             ["home.middle", "home.lead"]
+        );
+        // Its own first lead is inferred. That lead also resumed, so
+        // the inferred edge must lead on to the manager above it.
+        go.send(at(
+            10,
+            "old.new",
+            "created",
+            json!({"created_by":"old.lead"}),
+        ))
+        .unwrap();
+        go.send(at(
+            11,
+            "old.new",
+            "approval_asked",
+            json!({"call_id":"x4","tag":"auto"}),
+        ))
+        .unwrap();
+        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.calls.len() == 3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            waiting.borrow().above["old.new"],
+            ["old.lead", "home.middle", "home.lead"]
         );
         drop(open);
         std::fs::remove_dir_all(dir).unwrap();
@@ -3072,6 +3123,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(wish);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_closed_nested_lead_still_places_its_worker_outside_the_parent_project() {
+        let dir = std::env::temp_dir().join(crate::unique("nested-lead"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+            Some("bots") if request["active"] == true => json!({"bots":[]}),
+            Some("bots") if request["names"].is_array() => {
+                assert_eq!(request["names"], json!(["shop.web.lead"]));
+                json!({"bots":[{"name":"shop.web.lead","closed_ms":1}]})
+            }
+            Some("bots") => json!({"bots":[
+                {"name":"shop.lead"},
+                {"name":"shop.web.page","created_by":"shop.web.lead"}
+            ]}),
+            Some("approvals") => json!({"approvals":[
+                {"bot":"shop.web.page", "turn":1, "call_id":"web", "gates":["manual"]}
+            ]}),
+            _ => json!({}),
+        })
+        .await;
+        let seeded = seed(&client, &dir.join("store.sqlite")).await.unwrap();
+        let (tell, told) = watch::channel(Shared::default());
+        tell_waiting(&seeded.needs, &seeded.order, &seeded.made_by, &tell);
+        let shared = told.borrow();
+        assert_eq!(
+            shared.outside("shop").agents,
+            [(shared.order["shop.web"], "shop.web.page".into())]
+        );
+        assert!(shared.outside("shop.web").agents.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
