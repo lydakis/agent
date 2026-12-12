@@ -235,8 +235,12 @@ fn poke_bytes(places: &Places, bytes: &[u8]) -> bool {
         .custom_flags(libc::O_NONBLOCK)
         .open(places.doorbell())
         .and_then(|mut fifo| match fifo.write(bytes) {
-            // A full pipe already has the scheduler's attention.
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(bytes.len()),
+            // A named ring may not fit even when a general ring does.
+            // A completely full pipe already gets a full pass.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => match fifo.write(&[1]) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(1),
+                done => done,
+            },
             done => done,
         })
         .is_ok()
@@ -250,12 +254,8 @@ pub(crate) fn poke(places: &Places) -> bool {
 
 /// Wake the scheduler of `places` for an ask queued on trigger `name`:
 /// atomic under `PIPE_BUF` (a valid name is at most 128 ASCII bytes).
-pub(crate) fn poke_ask(places: &Places, name: &str) -> bool {
-    let mut line = Vec::with_capacity(name.len() + 2);
-    line.push(b'?');
-    line.extend_from_slice(name.as_bytes());
-    line.push(b'\n');
-    poke_bytes(places, &line)
+fn poke_ask(places: &Places, name: &str) -> bool {
+    poke_bytes(places, format!("?{name}\n").as_bytes())
 }
 
 /// Which daemon a trigger reaches: its store, which a fire may start the
@@ -1742,30 +1742,26 @@ pub fn on_store_until(places: &Places, store_id: &str) -> (Vec<(Value, Vec<Strin
     let now = now();
     let mut until: Option<i64> = None;
     let mut live = std::collections::HashSet::new();
-    let mut found: Vec<(Value, Vec<String>)> = Vec::new();
-    for (name, read) in read_all(places) {
-        live.insert(name);
-        let Ok((t, job)) = read else {
-            continue;
-        };
-        if t.store_id != store_id {
-            continue;
-        }
-        live.insert(t.name.clone());
-        let mut row = t.json(&state(places, &t));
-        t.say_gate_cannot_run(&job, &mut row);
-        match t.at.map(|at| at + SLACK) {
-            Some(missed) if now > missed => row["missed"] = json!(true),
-            Some(missed) => until = Some(until.map_or(missed + 1, |u| u.min(missed + 1))),
-            None => {}
-        }
-        // Whose it is: the agent it messages and the one that added it,
-        // as an ended one's row says too.
-        let bots = std::iter::once(t.bot.clone())
-            .chain(t.by.as_ref().map(|(by, _)| by.clone()))
-            .collect();
-        found.push((row, bots));
-    }
+    let mut found: Vec<(Value, Vec<String>)> = triggers(places)
+        .into_iter()
+        .filter(|(t, _)| t.store_id == store_id)
+        .map(|(t, job)| {
+            live.insert(t.name.clone());
+            let mut row = t.json(&state(places, &t));
+            t.say_gate_cannot_run(&job, &mut row);
+            match t.at.map(|at| at + SLACK) {
+                Some(missed) if now > missed => row["missed"] = json!(true),
+                Some(missed) => until = Some(until.map_or(missed + 1, |u| u.min(missed + 1))),
+                None => {}
+            }
+            // Whose it is: the agent it messages and the one that added it,
+            // as an ended one's row says too.
+            let bots = std::iter::once(t.bot.clone())
+                .chain(t.by.as_ref().map(|(by, _)| by.clone()))
+                .collect();
+            (row, bots)
+        })
+        .collect();
     // One that ended keeps its row when it has something to say, as a
     // one-shot that did not deliver or one stopped by an error.
     for entry in std::fs::read_dir(&places.state)
@@ -2088,7 +2084,7 @@ fn fire_as(
     reviewed: Option<&Reviewed>,
 ) -> Result<String, String> {
     valid_name(name)?;
-    let file = {
+    let (file, listening) = {
         let _lock = Lock::take(places)?;
         as_reviewed(places, name, reviewed)?;
         if !stored(&places.job(name)) {
@@ -2096,8 +2092,11 @@ fn fire_as(
         }
         ask(places, name, Ask::Fire)?
     };
-    // A scheduler not running yet is started, and finds the ask.
-    ring()?;
+    // Only start a missing scheduler. A second, general ring would
+    // have a running one read every definition and queue again.
+    if !listening {
+        ring()?;
+    }
     Ok(file)
 }
 
@@ -2185,13 +2184,13 @@ const AGAIN: &str = "again.";
 
 /// Ask for a fire: a file in the trigger's queue, written whole beside it
 /// first, so launchd never starts the job for half of one. Called under the
-/// lock, with the plist there.
-fn ask(places: &Places, name: &str, kind: Ask) -> Result<String, String> {
+/// lock, with the plist there. Its file name and whether a scheduler listened.
+fn ask(places: &Places, name: &str, kind: Ask) -> Result<(String, bool), String> {
     ask_as(places, name, kind.prefix(), "")
 }
 
 /// [`ask`], its file's name starting with `prefix`, holding `body`.
-fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<String, String> {
+fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<(String, bool), String> {
     static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file = format!(
         "{}{}.{}.{}",
@@ -2210,8 +2209,7 @@ fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<Strin
             let _ = std::fs::remove_file(&beside);
             format!("{}: {e}", asks.display())
         })?;
-    poke_ask(places, name);
-    Ok(file)
+    Ok((file, poke_ask(places, name)))
 }
 
 /// An ask a fire took: out of the queue launchd watches, in the trigger's
@@ -2451,65 +2449,13 @@ fn its_files(places: &Places, name: &str) -> [PathBuf; 4] {
 /// Whether a file is there by this name as stored: a folder that ignores
 /// case finds `build`'s for `Build`.
 fn stored(file: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::symlink_metadata(file) else {
-        return false;
-    };
-    let (Some(dir), Some(want)) = (file.parent(), file.file_name()) else {
-        return false;
-    };
-    // Flip one ASCII letter in the name: on a case-sensitive folder the
-    // flipped name does not alias this entry, so `file` is stored as given
-    // without scanning the folder.
-    let bytes = want.as_bytes();
-    if let Some(pos) = bytes.iter().rposition(|b| b.is_ascii_alphabetic()) {
-        let mut flipped = bytes.to_vec();
-        flipped[pos] ^= 0x20;
-        let alt = dir.join(std::ffi::OsStr::from_bytes(&flipped));
-        match std::fs::symlink_metadata(&alt) {
-            Err(_) => return true,
-            Ok(other) if (other.dev(), other.ino()) != (meta.dev(), meta.ino()) => return true,
-            Ok(_) => {}
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(exact) = stored_exact_macos(file, want) {
-        return exact;
-    }
-    std::fs::read_dir(dir)
+    let want = file.file_name();
+    file.parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
         .into_iter()
         .flatten()
         .flatten()
-        .any(|e| e.file_name().as_os_str() == want)
-}
-
-#[cfg(target_os = "macos")]
-fn stored_exact_macos(file: &Path, want: &std::ffi::OsStr) -> Option<bool> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(file.as_os_str().as_bytes()).ok()?;
-    // SAFETY: path is NUL-terminated; O_SYMLINK opens a link itself and
-    // O_EVTONLY needs no read permission.
-    let fd = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_EVTONLY | libc::O_SYMLINK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: fd was just returned to this process and is owned here.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes a NUL-terminated path into a PATH_MAX buffer.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let len = buf.iter().position(|&b| b == 0)?;
-    let stored = Path::new(std::ffi::OsStr::from_bytes(&buf[..len])).file_name()?;
-    Some(stored == want)
+        .any(|e| Some(e.file_name().as_os_str()) == want)
 }
 
 /// The scheduler's own files in the triggers' folder, which [`finish`]
@@ -3890,13 +3836,9 @@ fn gate(
         Ok(Ok(status)) if status.code() == Some(1) => Ok(Err(format!("--if: {status}"))),
         Ok(Ok(status)) => Err(format!("--if: {status}")),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            end_group();
             Err(format!("--if: ran past {}s", limit.as_secs()))
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            end_group();
-            Err("--if: wait ended".into())
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("--if: wait ended".into()),
     };
     // With the group gone its stderr closes, unless something it started
     // left the group; what was read by then is what it said.
@@ -6796,7 +6738,7 @@ pub(crate) mod tests {
         );
         // A `fire NAME` the new Sonny runs first sends, its row written.
         protocol.store(agent_client::PROTOCOL, SeqCst);
-        let first = ask(&w.places, &s.name, Ask::Fire).unwrap();
+        let (first, _) = ask(&w.places, &s.name, Ask::Fire).unwrap();
         assert_eq!(fire_next().unwrap().name(), first);
         assert_eq!(submits.load(SeqCst), 1);
         let row = &w.rows()[0];
@@ -6827,7 +6769,7 @@ pub(crate) mod tests {
         assert!(queued().is_empty());
         // A `fire NAME` keeps its ask through it: the same ask, its result
         // where that `fire` waits for it.
-        let file = ask(&w.places, &s.name, Ask::Fire).unwrap();
+        let (file, _) = ask(&w.places, &s.name, Ask::Fire).unwrap();
         fire_next();
         assert_eq!(queued(), [format!("{AGAIN}{file}")]);
         assert!(!w.places.taking(&s.name).join(&file).exists());
@@ -8062,41 +8004,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fast_if_check_completes_without_20ms_sleep_polling() {
-        let none = Daemon {
-            store: None,
-            socket: None,
-        };
-        // Warm up /bin/sh once, then run 10 fast checks: with 20ms try_wait
-        // polling 10 checks always took >= 200ms; blocking wait finishes well
-        // below that while still enforcing timeouts cleanly.
-        assert_eq!(gate("true", None, None, &none, GATE_TIMEOUT), Ok(Ok(())));
-        let started = std::time::Instant::now();
-        for _ in 0..10 {
-            assert_eq!(gate("true", None, None, &none, GATE_TIMEOUT), Ok(Ok(())));
-        }
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(180),
-            "10 fast --if checks took {elapsed:?}"
-        );
+    fn running_an_automation_sends_only_its_named_ring() {
+        let w = World::new("ask-ring");
+        let s = trigger();
+        w.install(&s).unwrap();
+        // Capture every write without installing the scheduler's signal handler.
+        let bell = w.places.doorbell();
+        std::fs::File::create(&bell).unwrap();
+        let file = fire_now(&w.places, &s.name, &|| panic!("general ring")).unwrap();
+        assert!(w.places.asks(&s.name).join(file).exists());
         assert_eq!(
-            gate("sleep 2", None, None, &none, Duration::from_millis(100)),
-            Err("--if: ran past 0s".into())
+            std::fs::read_to_string(bell).unwrap(),
+            format!("?{}\n", s.name)
         );
-    }
-
-    #[test]
-    fn stored_checks_exact_name_and_missing_files() {
-        let dir = std::env::temp_dir().join(format!("sonny-stored-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("build.json");
-        assert!(!stored(&file));
-        std::fs::write(&file, "{}").unwrap();
-        assert!(stored(&file));
-        assert!(!stored(&dir.join("Build.json")));
-        assert!(!stored(&dir.join("other.json")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

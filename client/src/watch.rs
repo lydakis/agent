@@ -59,34 +59,6 @@ pub enum Changed {
     Ended,
 }
 
-/// A folder's watch for a loop that polls its own descriptor (as Sonny's
-/// scheduler does with `poll(2)`), without a tokio runtime.
-pub struct Dir {
-    fd: OwnedFd,
-    /// The macOS watch needs the folder open as long as it watches.
-    #[cfg(target_os = "macos")]
-    _folder: OwnedFd,
-}
-
-impl Dir {
-    /// The folder watched, or why not: a platform with no watch, or a
-    /// folder that cannot be watched.
-    pub fn new(folder: &Path) -> std::io::Result<Self> {
-        imp::dir(folder)
-    }
-
-    /// Takes every notice queued, without waiting.
-    pub fn take(&self) -> Changed {
-        imp::take_dir(self)
-    }
-}
-
-impl AsRawFd for Dir {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.fd.as_raw_fd()
-    }
-}
-
 /// A folder's watch: a descriptor the kernel makes readable once a change
 /// is queued, and read without waiting by [`Folder::take`]. Entries inside
 /// a folder within it are not told.
@@ -117,60 +89,6 @@ impl Folder {
     }
 }
 
-/// What changed among a [`Paths`] watcher's watched paths since the last look.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PathEvents {
-    /// Nothing.
-    None,
-    /// These keys' paths (or an ancestor or link target they depend on) may
-    /// have changed.
-    Keys(HashSet<String>),
-    /// Any of them: the kernel queue overflowed, so every path is to be
-    /// looked at.
-    All,
-    /// The watcher descriptor failed and must be replaced.
-    Ended,
-}
-
-/// Many watched paths (files, folders, links, or paths not yet created) on
-/// one kernel descriptor, polled with `poll(2)` without a tokio runtime.
-pub struct Paths {
-    inner: imp::Paths,
-}
-
-impl Paths {
-    /// A new watcher holding one kernel descriptor, or why not on this
-    /// platform.
-    pub fn new() -> std::io::Result<Self> {
-        Ok(Self {
-            inner: imp::Paths::new()?,
-        })
-    }
-
-    /// Watch `path` under `key`, replacing any earlier watch for `key`.
-    /// When `path`'s parent does not exist yet, watches its nearest existing
-    /// ancestor so creating the missing folders wakes `key`.
-    pub fn set(&mut self, key: &str, path: &Path) -> std::io::Result<()> {
-        self.inner.set(key, path)
-    }
-
-    /// Stop watching `key`, freeing any kernel watch no other key uses.
-    pub fn remove(&mut self, key: &str) {
-        self.inner.remove(key);
-    }
-
-    /// Takes every notice queued, without waiting.
-    pub fn take(&mut self) -> PathEvents {
-        self.inner.take()
-    }
-}
-
-impl AsRawFd for Paths {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.inner.as_raw_fd()
-    }
-}
-
 /// Tells the receiver without waiting: one pending notice covers any number
 /// of changes, since each reads the file whole.
 fn notify(sender: &mpsc::Sender<()>) -> bool {
@@ -189,23 +107,6 @@ fn split(path: &Path) -> std::io::Result<(PathBuf, OsString)> {
     }
 }
 
-/// The nearest existing ancestor folder of `path` and the missing entry
-/// directly inside it, so watching the ancestor wakes when that entry appears.
-fn ancestor(path: &Path) -> Option<(PathBuf, OsString)> {
-    let mut cur = path;
-    loop {
-        let parent = cur.parent()?;
-        let name = cur.file_name()?;
-        if parent.as_os_str().is_empty() {
-            return None;
-        }
-        if std::fs::metadata(parent).is_ok_and(|m| m.is_dir()) {
-            return Some((parent.to_owned(), name.to_owned()));
-        }
-        cur = parent;
-    }
-}
-
 fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -214,11 +115,8 @@ fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{
-        AsRawFd, AsyncFd, Changed, Dir, Folder, OwnedFd, PathEvents, ancestor, c_path, notify,
-        split,
-    };
-    use std::collections::{HashMap, HashSet};
+    use super::{AsRawFd, AsyncFd, Changed, Folder, OwnedFd, c_path, notify, split};
+    use std::collections::HashMap;
     use std::ffi::OsString;
     use std::os::fd::{FromRawFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -286,20 +184,24 @@ mod imp {
         }
     }
 
-    pub(super) fn dir(folder: &Path) -> std::io::Result<Dir> {
+    pub(super) fn folder(folder: &Path) -> std::io::Result<Folder> {
         let fd = inotify()?;
         // An entry's permissions put right is a change too: a file that
         // could not be read is read again.
         let entries = ENTRIES | libc::IN_ATTRIB;
         let mask = entries | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
         watch(fd.as_raw_fd(), folder, mask)?;
-        Ok(Dir { fd })
+        // SAFETY: the OwnedFd is open, and it keeps the one descriptor
+        // until the AsyncFd that owns it drops.
+        let fd = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+            .map_err(std::io::Error::from)?;
+        Ok(Folder { fd: Arc::new(fd) })
     }
 
-    fn take_fd(fd: RawFd) -> Changed {
-        let mut names = HashSet::new();
+    pub(super) fn take(folder: &Folder) -> Changed {
+        let mut names = std::collections::HashSet::new();
         let (mut any, mut ended) = (false, false);
-        let read = read(fd, |_, mask, named| {
+        let read = read(folder.fd.get_ref().as_raw_fd(), |_, mask, named| {
             let gone = libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
             if mask & gone != 0 {
                 ended = true;
@@ -314,199 +216,6 @@ mod imp {
             (_, true, _) => Changed::Any,
             (_, _, true) => Changed::None,
             _ => Changed::Names(names),
-        }
-    }
-
-    pub(super) fn take_dir(dir: &Dir) -> Changed {
-        take_fd(dir.fd.as_raw_fd())
-    }
-
-    pub(super) fn folder(folder: &Path) -> std::io::Result<Folder> {
-        let Dir { fd } = dir(folder)?;
-        // SAFETY: the OwnedFd is open, and it keeps the one descriptor
-        // until the AsyncFd that owns it drops.
-        let fd = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
-            .map_err(std::io::Error::from)?;
-        Ok(Folder { fd: Arc::new(fd) })
-    }
-
-    pub(super) fn take(folder: &Folder) -> Changed {
-        take_fd(folder.fd.get_ref().as_raw_fd())
-    }
-
-    const PATH_MASK: u32 =
-        ENTRIES | libc::IN_CREATE | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
-
-    pub(super) struct Paths {
-        fd: OwnedFd,
-        /// Per watch descriptor: `(key, entry_name_filter)` pairs. `None`
-        /// filter matches any change inside a watched folder itself.
-        by_wd: HashMap<i32, Vec<(String, Option<OsString>)>>,
-        by_key: HashMap<String, Vec<i32>>,
-    }
-
-    impl Paths {
-        pub(super) fn new() -> std::io::Result<Self> {
-            Ok(Self {
-                fd: inotify()?,
-                by_wd: HashMap::new(),
-                by_key: HashMap::new(),
-            })
-        }
-
-        pub(super) fn set(&mut self, key: &str, path: &Path) -> std::io::Result<()> {
-            // Collect desired `(folder, entry_filter)` targets for `path`.
-            let mut want: Vec<(PathBuf, Option<OsString>)> = Vec::new();
-            let mut is_dir = false;
-            if let Some((parent, name)) = ancestor(path) {
-                let exact_parent = path.parent().is_some_and(|p| p == parent);
-                want.push((parent, Some(name)));
-                if exact_parent {
-                    is_dir = std::fs::metadata(path).is_ok_and(|m| m.is_dir());
-                    if is_dir {
-                        want.push((path.to_owned(), None));
-                    }
-                }
-            } else if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-                is_dir = true;
-                want.push((path.to_owned(), None));
-            } else {
-                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-            }
-            // Symlink target: edits through a link change the target without
-            // touching the link's own parent folder.
-            if let Ok(resolved) = std::fs::canonicalize(path)
-                && resolved != path
-            {
-                if let Ok((folder, name)) = split(&resolved) {
-                    want.push((folder, Some(name)));
-                }
-                if is_dir || std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
-                    want.push((resolved, None));
-                }
-            }
-
-            // Register new watches before removing old ones so shared or
-            // unchanged folders never have an unwatched gap.
-            let raw = self.fd.as_raw_fd();
-            let mut added: Vec<(i32, Option<OsString>)> = Vec::with_capacity(want.len());
-            for (i, (dir, filter)) in want.iter().enumerate() {
-                match watch(raw, dir, PATH_MASK) {
-                    Ok(wd) => {
-                        if !added.iter().any(|(w, f)| *w == wd && f == filter) {
-                            added.push((wd, filter.clone()));
-                        }
-                    }
-                    Err(err) if i == 0 => {
-                        // Primary watch failed: clean up nothing added yet.
-                        return Err(err);
-                    }
-                    // Secondary watch (e.g. symlink target or dir gone mid-sync):
-                    // keep the primary watch.
-                    Err(_) => {}
-                }
-            }
-
-            let old_wds = self.by_key.remove(key).unwrap_or_default();
-            for &wd in &old_wds {
-                if let Some(entries) = self.by_wd.get_mut(&wd) {
-                    entries.retain(|(k, _)| k != key);
-                }
-            }
-            let mut new_wds = Vec::with_capacity(added.len());
-            for (wd, filter) in added {
-                self.by_wd
-                    .entry(wd)
-                    .or_default()
-                    .push((key.to_owned(), filter));
-                if !new_wds.contains(&wd) {
-                    new_wds.push(wd);
-                }
-            }
-            self.by_key.insert(key.to_owned(), new_wds);
-            for wd in old_wds {
-                if self.by_wd.get(&wd).is_some_and(Vec::is_empty) {
-                    self.by_wd.remove(&wd);
-                    // SAFETY: raw is a live inotify fd owned by self.
-                    unsafe { libc::inotify_rm_watch(raw, wd) };
-                }
-            }
-            Ok(())
-        }
-
-        pub(super) fn remove(&mut self, key: &str) {
-            let Some(wds) = self.by_key.remove(key) else {
-                return;
-            };
-            let raw = self.fd.as_raw_fd();
-            for wd in wds {
-                if let Some(entries) = self.by_wd.get_mut(&wd) {
-                    entries.retain(|(k, _)| k != key);
-                    if entries.is_empty() {
-                        self.by_wd.remove(&wd);
-                        // SAFETY: raw is a live inotify fd owned by self.
-                        unsafe { libc::inotify_rm_watch(raw, wd) };
-                    }
-                }
-            }
-        }
-
-        pub(super) fn take(&mut self) -> PathEvents {
-            let mut keys = HashSet::new();
-            let mut all = false;
-            let mut gone_wds = Vec::new();
-            let raw = self.fd.as_raw_fd();
-            let res = read(raw, |wd, mask, named| {
-                if mask & libc::IN_Q_OVERFLOW != 0 {
-                    all = true;
-                    return;
-                }
-                let gone = libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
-                if mask & gone != 0 {
-                    if let Some(entries) = self.by_wd.get(&wd) {
-                        for (k, _) in entries {
-                            keys.insert(k.clone());
-                        }
-                    }
-                    if mask & libc::IN_IGNORED != 0 {
-                        gone_wds.push(wd);
-                    }
-                    return;
-                }
-                let Some(entries) = self.by_wd.get(&wd) else {
-                    return;
-                };
-                let named_os = std::ffi::OsStr::from_bytes(named);
-                for (k, filter) in entries {
-                    if filter.is_none() || filter.as_deref() == Some(named_os) {
-                        keys.insert(k.clone());
-                    }
-                }
-            });
-            for wd in gone_wds {
-                if let Some(entries) = self.by_wd.remove(&wd) {
-                    for (k, _) in entries {
-                        if let Some(wds) = self.by_key.get_mut(&k) {
-                            wds.retain(|&w| w != wd);
-                        }
-                    }
-                }
-            }
-            if res.is_err() {
-                return PathEvents::Ended;
-            }
-            if all {
-                return PathEvents::All;
-            }
-            if keys.is_empty() {
-                PathEvents::None
-            } else {
-                PathEvents::Keys(keys)
-            }
-        }
-
-        pub(super) fn as_raw_fd(&self) -> RawFd {
-            self.fd.as_raw_fd()
         }
     }
 
@@ -626,13 +335,8 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{
-        AsRawFd, AsyncFd, Changed, Dir, Folder, OwnedFd, PathEvents, ancestor, c_path, notify,
-        split,
-    };
-    use std::collections::{HashMap, HashSet};
-    use std::os::fd::{FromRawFd, RawFd};
-    use std::os::unix::fs::MetadataExt;
+    use super::{AsRawFd, AsyncFd, Changed, Folder, OwnedFd, c_path, notify, split};
+    use std::os::fd::FromRawFd;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use tokio::sync::mpsc;
@@ -690,17 +394,18 @@ mod imp {
         }
     }
 
-    /// Takes every event the queue holds without waiting, calling `each` with
-    /// each event's descriptor and flags. Returns false if the queue failed.
-    fn drain_each(queue: &OwnedFd, mut each: impl FnMut(RawFd, u32)) -> bool {
+    /// Takes every event the queue holds without waiting: what they said,
+    /// all their flags together (0 for none), or none if the queue failed.
+    fn drain(queue: &OwnedFd) -> Option<u32> {
         // SAFETY: an all-zero kevent array is valid output space.
-        let mut events: [libc::kevent; 16] = unsafe { std::mem::zeroed() };
+        let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
         let none = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
+        let mut said = 0;
         loop {
-            // SAFETY: no changes in, up to 16 events out, no wait.
+            // SAFETY: no changes in, up to 8 events out, no wait.
             let count = unsafe {
                 libc::kevent(
                     queue.as_raw_fd(),
@@ -717,40 +422,39 @@ mod imp {
                 {
                     continue;
                 }
-                ..0 => return false,
-                0 => return true,
+                ..0 => return None,
+                // An event with no flags still says something changed.
+                0 => return Some(said),
                 _ => {
                     for event in &events[..count as usize] {
-                        each(event.ident as RawFd, event.fflags | libc::NOTE_WRITE);
+                        said |= event.fflags | libc::NOTE_WRITE;
                     }
                 }
             }
         }
     }
 
-    /// Takes every event the queue holds without waiting: what they said,
-    /// all their flags together (0 for none), or none if the queue failed.
-    fn drain(queue: &OwnedFd) -> Option<u32> {
-        let mut said = 0;
-        drain_each(queue, |_, flags| said |= flags).then_some(said)
-    }
-
     /// The folder itself removed, moved or unmounted.
     const GONE: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
 
-    pub(super) fn dir(folder: &Path) -> std::io::Result<Dir> {
+    pub(super) fn folder(folder: &Path) -> std::io::Result<Folder> {
         let opened = open_events(folder)?;
         let queue = kqueue()?;
         // An entry came, went or was renamed over (the folder's write).
         register(&queue, &opened, libc::NOTE_WRITE | GONE)?;
-        Ok(Dir {
-            fd: queue,
+        // SAFETY: the OwnedFd is open, and it keeps the one descriptor
+        // until the AsyncFd that owns it drops. Readable only: a kqueue
+        // has no write side, and asking for one fails the registration.
+        let fd = unsafe { AsyncFd::register_with_interest(queue, tokio::io::Interest::READABLE) }
+            .map_err(std::io::Error::from)?;
+        Ok(Folder {
+            fd: Arc::new(fd),
             _folder: opened,
         })
     }
 
-    fn take_queue(queue: &OwnedFd) -> Changed {
-        match drain(queue) {
+    pub(super) fn take(folder: &Folder) -> Changed {
+        match drain(folder.fd.get_ref()) {
             None => Changed::Ended,
             Some(said) if said & GONE != 0 => Changed::Ended,
             Some(0) => Changed::None,
@@ -758,184 +462,11 @@ mod imp {
         }
     }
 
-    pub(super) fn take_dir(dir: &Dir) -> Changed {
-        take_queue(&dir.fd)
-    }
-
-    pub(super) fn folder(folder: &Path) -> std::io::Result<Folder> {
-        let Dir { fd, _folder } = dir(folder)?;
-        // SAFETY: the OwnedFd is open, and it keeps the one descriptor
-        // until the AsyncFd that owns it drops. Readable only: a kqueue
-        // has no write side, and asking for one fails the registration.
-        let fd = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
-            .map_err(std::io::Error::from)?;
-        Ok(Folder {
-            fd: Arc::new(fd),
-            _folder,
-        })
-    }
-
-    pub(super) fn take(folder: &Folder) -> Changed {
-        take_queue(folder.fd.get_ref())
-    }
-
     const FILE: u32 = libc::NOTE_WRITE
         | libc::NOTE_EXTEND
         | libc::NOTE_ATTRIB
         | libc::NOTE_DELETE
         | libc::NOTE_RENAME;
-
-    #[allow(clippy::unnecessary_cast)]
-    fn fd_identity(fd: RawFd) -> Option<(u64, u64)> {
-        // SAFETY: zeroed stat is valid output space for fstat on an open fd.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } == 0 {
-            Some((st.st_dev as u64, st.st_ino as u64))
-        } else {
-            None
-        }
-    }
-
-    struct WatchedNode {
-        fd: OwnedFd,
-        identity: Option<(u64, u64)>,
-        keys: HashSet<String>,
-    }
-
-    pub(super) struct Paths {
-        queue: OwnedFd,
-        by_path: HashMap<PathBuf, WatchedNode>,
-        by_fd: HashMap<RawFd, PathBuf>,
-        by_key: HashMap<String, Vec<PathBuf>>,
-    }
-
-    impl Paths {
-        pub(super) fn new() -> std::io::Result<Self> {
-            Ok(Self {
-                queue: kqueue()?,
-                by_path: HashMap::new(),
-                by_fd: HashMap::new(),
-                by_key: HashMap::new(),
-            })
-        }
-
-        fn watch_node(&mut self, path: &Path, flags: u32, key: &str) -> std::io::Result<()> {
-            let now_id = std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
-            let stale = self
-                .by_path
-                .get(path)
-                .is_some_and(|node| node.identity != now_id);
-            if stale && let Some(mut old) = self.by_path.remove(path) {
-                self.by_fd.remove(&old.fd.as_raw_fd());
-                let fd = open_events(path)?;
-                register(&self.queue, &fd, flags)?;
-                let raw = fd.as_raw_fd();
-                old.identity = fd_identity(raw);
-                old.fd = fd;
-                old.keys.insert(key.to_owned());
-                self.by_fd.insert(raw, path.to_owned());
-                self.by_path.insert(path.to_owned(), old);
-                return Ok(());
-            }
-            if let Some(node) = self.by_path.get_mut(path) {
-                node.keys.insert(key.to_owned());
-                return Ok(());
-            }
-            let fd = open_events(path)?;
-            register(&self.queue, &fd, flags)?;
-            let raw = fd.as_raw_fd();
-            let identity = fd_identity(raw);
-            let mut keys = HashSet::new();
-            keys.insert(key.to_owned());
-            self.by_fd.insert(raw, path.to_owned());
-            self.by_path
-                .insert(path.to_owned(), WatchedNode { fd, identity, keys });
-            Ok(())
-        }
-
-        pub(super) fn set(&mut self, key: &str, path: &Path) -> std::io::Result<()> {
-            let mut want: Vec<(PathBuf, u32)> = Vec::new();
-            if let Some((parent, _)) = ancestor(path) {
-                let exact_parent = path.parent().is_some_and(|p| p == parent);
-                want.push((parent, libc::NOTE_WRITE | GONE));
-                if exact_parent && std::fs::metadata(path).is_ok() {
-                    want.push((path.to_owned(), FILE | libc::NOTE_REVOKE));
-                }
-            } else if std::fs::metadata(path).is_ok() {
-                want.push((path.to_owned(), FILE | libc::NOTE_REVOKE));
-            } else {
-                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-            }
-
-            let mut added = Vec::with_capacity(want.len());
-            for (i, (target, flags)) in want.iter().enumerate() {
-                match self.watch_node(target, *flags, key) {
-                    Ok(()) => added.push(target.clone()),
-                    Err(err) if i == 0 => return Err(err),
-                    Err(_) => {}
-                }
-            }
-            let old = self
-                .by_key
-                .insert(key.to_owned(), added.clone())
-                .unwrap_or_default();
-            for p in old {
-                if added.contains(&p) {
-                    continue;
-                }
-                if let Some(node) = self.by_path.get_mut(&p) {
-                    node.keys.remove(key);
-                    if node.keys.is_empty()
-                        && let Some(removed) = self.by_path.remove(&p)
-                    {
-                        self.by_fd.remove(&removed.fd.as_raw_fd());
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        pub(super) fn remove(&mut self, key: &str) {
-            let Some(paths) = self.by_key.remove(key) else {
-                return;
-            };
-            for p in paths {
-                if let Some(node) = self.by_path.get_mut(&p) {
-                    node.keys.remove(key);
-                    if node.keys.is_empty()
-                        && let Some(removed) = self.by_path.remove(&p)
-                    {
-                        self.by_fd.remove(&removed.fd.as_raw_fd());
-                    }
-                }
-            }
-        }
-
-        pub(super) fn take(&mut self) -> PathEvents {
-            let mut keys = HashSet::new();
-            let ok = drain_each(&self.queue, |fd, _| {
-                if let Some(path) = self.by_fd.get(&fd)
-                    && let Some(node) = self.by_path.get(path)
-                {
-                    for k in &node.keys {
-                        keys.insert(k.clone());
-                    }
-                }
-            });
-            if !ok {
-                return PathEvents::Ended;
-            }
-            if keys.is_empty() {
-                PathEvents::None
-            } else {
-                PathEvents::Keys(keys)
-            }
-        }
-
-        pub(super) fn as_raw_fd(&self) -> RawFd {
-            self.queue.as_raw_fd()
-        }
-    }
 
     /// The queue and the descriptors it watches, made off the runtime
     /// thread: opening them resolves paths.
@@ -1022,8 +553,7 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
-    use super::{Changed, Dir, Folder, PathEvents};
-    use std::os::fd::RawFd;
+    use super::{Changed, Folder};
     use std::path::{Path, PathBuf};
     use tokio::sync::mpsc;
 
@@ -1037,38 +567,12 @@ mod imp {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
-    pub(super) fn dir(_: &Path) -> std::io::Result<Dir> {
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
-
-    pub(super) fn take_dir(_: &Dir) -> Changed {
-        Changed::None
-    }
-
     pub(super) fn folder(_: &Path) -> std::io::Result<Folder> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
     pub(super) fn take(_: &Folder) -> Changed {
         Changed::None
-    }
-
-    pub(super) struct Paths;
-
-    impl Paths {
-        pub(super) fn new() -> std::io::Result<Self> {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
-        pub(super) fn set(&mut self, _: &str, _: &Path) -> std::io::Result<()> {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
-        pub(super) fn remove(&mut self, _: &str) {}
-        pub(super) fn take(&mut self) -> PathEvents {
-            PathEvents::None
-        }
-        pub(super) fn as_raw_fd(&self) -> RawFd {
-            -1
-        }
     }
 }
 
@@ -1223,69 +727,5 @@ mod tests {
         let folder = Folder::new(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(taken(&folder).await, Changed::Ended);
-    }
-
-    #[test]
-    fn dir_and_paths_report_changes_without_tokio() {
-        use super::{Dir, PathEvents, Paths};
-        let dir = scratch("paths");
-        let jobs = dir.join("jobs");
-        std::fs::create_dir_all(&jobs).unwrap();
-        let jobs_watch = Dir::new(&jobs).unwrap();
-        assert_eq!(jobs_watch.take(), Changed::None);
-        std::fs::write(jobs.join("a.json"), "{}").unwrap();
-        assert_eq!(jobs_watch.take(), said(&["a.json"]));
-        assert_eq!(jobs_watch.take(), Changed::None);
-
-        let mut paths = Paths::new().unwrap();
-        let file = dir.join("notes.md");
-        std::fs::write(&file, "v1\n").unwrap();
-        let inbox = dir.join("inbox");
-        std::fs::create_dir_all(&inbox).unwrap();
-        let future = dir.join("nested/deep/file.txt");
-
-        paths.set("file", &file).unwrap();
-        paths.set("inbox", &inbox).unwrap();
-        paths.set("future", &future).unwrap();
-        assert_eq!(paths.take(), PathEvents::None);
-
-        // Unrelated sibling in the same folder wakes no key on Linux.
-        std::fs::write(dir.join("other.txt"), "noise").unwrap();
-        if cfg!(target_os = "linux") {
-            assert_eq!(paths.take(), PathEvents::None);
-        } else {
-            let _ = paths.take();
-        }
-
-        // Write in place wakes only "file".
-        std::fs::write(&file, "v2\n").unwrap();
-        assert_eq!(paths.take(), PathEvents::Keys(["file".to_owned()].into()));
-
-        // Entry inside watched directory wakes "inbox".
-        std::fs::write(inbox.join("item"), "1").unwrap();
-        assert_eq!(paths.take(), PathEvents::Keys(["inbox".to_owned()].into()));
-
-        // Creating missing ancestor chain wakes "future"; re-syncing watches the leaf.
-        std::fs::create_dir_all(future.parent().unwrap()).unwrap();
-        if cfg!(target_os = "linux") {
-            assert_eq!(paths.take(), PathEvents::Keys(["future".to_owned()].into()));
-        } else {
-            let PathEvents::Keys(keys) = paths.take() else {
-                panic!("expected Keys containing future");
-            };
-            assert!(keys.contains("future"), "{keys:?}");
-        }
-        paths.set("future", &future).unwrap();
-        let _ = paths.take();
-        std::fs::write(&future, "born\n").unwrap();
-        assert_eq!(paths.take(), PathEvents::Keys(["future".to_owned()].into()));
-
-        // Removed key stops firing.
-        paths.remove("file");
-        let _ = paths.take();
-        std::fs::write(&file, "v3\n").unwrap();
-        assert_eq!(paths.take(), PathEvents::None);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
