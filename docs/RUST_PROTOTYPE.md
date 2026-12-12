@@ -1796,8 +1796,8 @@ rejects, or a WAL or shared memory left without its index, is moved as the
 store opens into a folder made for it alone, `STORE-index.damaged-N`, kept
 as it was, and a fresh index is built in the background while searches
 walk. While the parts move, `STORE-index.aside` records the store (device
-and inode) and the folder, written whole beside it and then named, so a
-stop leaves a whole record or none; each step reaches the disk, folders
+and inode) and the folder, written whole in that new folder and then
+linked to its free name, so a stop leaves a whole record or none; each step reaches the disk, folders
 included, before the next; one found as the store opens is finished first,
 so a set is never split. A record that isn't plainly this store's, a part
 that is not a regular file of the store's owner (a healthy index's too), a

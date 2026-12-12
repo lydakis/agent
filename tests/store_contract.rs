@@ -11460,22 +11460,36 @@ async fn an_index_part_not_plainly_the_owner_s_file_keeps_its_mode() {
     }
 }
 
-/// A stop while the record was being written leaves no record, only what
-/// it was written into: the next open sets the index aside in a folder of
-/// its own and builds it again.
+/// A stop while the record was being written leaves no record, only the
+/// draft in the folder made for that try: the next open sets the index
+/// aside in a folder of its own and builds it again. A file of the
+/// owner's named like a draft beside the store is never opened.
 #[tokio::test]
 async fn a_record_cut_off_while_written_is_never_read() {
+    use std::os::unix::fs::PermissionsExt;
     let (searches, expected, theirs) = with_a_bad_index();
-    std::fs::create_dir(searches.path.with_file_name("state.sqlite-index.damaged-1")).unwrap();
-    let new = searches.path.with_file_name("state.sqlite-index.aside.new");
-    std::fs::write(&new, b"12 3").unwrap();
+    let tried = searches.path.with_file_name("state.sqlite-index.damaged-1");
+    std::fs::create_dir(&tried).unwrap();
+    std::fs::write(tried.join("state.sqlite-index.aside"), b"12 3").unwrap();
+    let sentinel = searches.path.with_file_name("state.sqlite-index.aside.new");
+    std::fs::write(&sentinel, b"the person's too").unwrap();
+    std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o644)).unwrap();
     let _store = searched(&searches, &expected).await;
     built_again(&history_index::path(&searches.path)).await;
     assert_eq!(
         beside(&searches),
-        ["state.sqlite-index.damaged-2/state.sqlite-index"]
+        [
+            "state.sqlite-index.damaged-1/state.sqlite-index.aside",
+            "state.sqlite-index.damaged-2/state.sqlite-index"
+        ]
     );
-    assert!(!new.exists());
+    assert_eq!(
+        std::fs::read(tried.join("state.sqlite-index.aside")).unwrap(),
+        b"12 3"
+    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"the person's too");
+    let mode = std::fs::metadata(&sentinel).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
     assert!(
         !searches
             .path

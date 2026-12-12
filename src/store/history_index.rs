@@ -197,26 +197,22 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
                     Err(_) => return false,
                 }
             };
-            // Written whole beside it, then named: a stop midway leaves no
-            // record, never part of one. The store's lock keeps it ours.
-            let new = named(&record, ".new");
+            // Written whole in the new folder, a file made there alone, then
+            // linked to its name, which must still be free: a stop midway
+            // leaves no record, never part of one, and nothing else is
+            // opened or replaced.
+            let draft = aside.join(record.file_name().unwrap_or_default());
             let written = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(false)
+                .create_new(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&new)
+                .open(&draft)
                 .and_then(|mut file| {
-                    let found = file.metadata()?;
-                    if !found.is_file() || found.uid() != owner {
-                        return Err(std::io::ErrorKind::InvalidInput.into());
-                    }
-                    file.set_len(0)?;
                     std::io::Write::write_all(&mut file, format!("{this} {n}\n").as_bytes())?;
                     file.sync_all()
                 })
-                .and_then(|()| std::fs::rename(&new, &record));
+                .and_then(|()| std::fs::hard_link(&draft, &record))
+                .and_then(|()| std::fs::remove_file(&draft));
             if written.is_err() || !synced(&beside) {
                 return false;
             }
