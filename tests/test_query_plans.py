@@ -21,8 +21,10 @@ class QueryPlanTests(unittest.TestCase):
         # Every filter and direction of a listing is planned, with its
         # records and without.
         bots = [q for q in queries if q.startswith('SELECT name,head,') and ' FROM bots WHERE name ' in q]
-        self.assertEqual(len(bots), 48)
-        self.assertEqual(len([q for q in bots if ',settings,fallback,compaction_model' in q]), 24)
+        self.assertEqual(len(bots), 96)
+        self.assertEqual(len([q for q in bots if ',settings,fallback,compaction_model' in q]), 48)
+        self.assertTrue(any('closed_ms IS NULL AND (running_turn IS NOT NULL OR '
+                            'COALESCE(last_finished_ms,last_started_ms) >= ?7) ORDER BY name' in q for q in bots))
         self.assertTrue(any('name IN (SELECT value FROM json_each(?6))' in q for q in bots))
         self.assertTrue(any('running_turn IS NOT NULL AND +closed_ms IS NULL ORDER BY name' in q
                             for q in bots))
@@ -66,18 +68,27 @@ class QueryPlanTests(unittest.TestCase):
         pages = [q for q in statements(source) if q.startswith('SELECT name,head,')
                  and ' FROM bots WHERE name ' in q and 'closed_ms IS NULL' in q
                  and 'json_each' not in q]
-        self.assertEqual(len(pages), 16)  # records, prefix, maker and active
+        self.assertEqual(len(pages), 32)  # records, prefix, maker, active and turn_since_ms
         conn = connect(':memory:')
         try:
             conn.executescript(ddl)
             for query in pages:
                 maker = 'created_by_id = ?4' in query
-                active = 'running_turn IS NOT NULL' in query
+                active = ' AND running_turn IS NOT NULL' in query
                 if active:
                     want = 'bots_maker' if maker else 'bots_running'
                 else:
                     want = 'bots_open_maker' if maker else 'bots_open'
-                args = ('', 64, 'a*', 1, 'a') if '?5' in query else (('', 64, None, 1) if maker else ('', 64))
+                # Use the same fixed slots and NULL padding as Database::page.
+                prefix = '?5' in query
+                args = ['', 64]
+                if prefix or maker:
+                    args.extend(['a*' if prefix else None, 1 if maker else None])
+                if prefix:
+                    args.append('a')
+                if '?7' in query:
+                    args.extend([None] * (6 - len(args)))
+                    args.append(0)
                 plan = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, args)]
                 self.assertTrue(any(f'INDEX {want} (' in step for step in plan), (query, plan))
                 self.assertFalse(any('SCAN bots' in step or 'TEMP B-TREE' in step for step in plan), plan)

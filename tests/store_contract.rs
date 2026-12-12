@@ -7857,7 +7857,7 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
     }
     db.close("bot-001", 7).unwrap();
     let written = |after: Option<&str>, limit, name: Option<&str>| match db
-        .list_json(after, limit, name, false, None, false, None)
+        .list_json(after, limit, name, false, None, false, None, None)
         .unwrap()
     {
         agent_runtime::output::Reply::Json(json) => json,
@@ -7886,6 +7886,59 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
         }
     }
     assert!(pages > 4);
+}
+
+#[test]
+fn a_bot_page_since_a_time_keeps_the_bots_with_a_turn_since_closed_or_not() {
+    let mut db = db();
+    for name in ["shop.done", "shop.idle", "shop.lead", "shop.running"] {
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+    }
+    let start = |db: &mut Database, name: &str| {
+        db.begin(
+            name,
+            "r1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn
+    };
+    let done = start(&mut db, "shop.done");
+    db.finish(done, None).unwrap();
+    db.close("shop.done", 7).unwrap();
+    start(&mut db, "shop.running");
+    let since = |db: &Database, ms: i64, name: Option<&str>| -> Vec<String> {
+        let page = match db
+            .list_json(None, 64, name, false, None, false, Some(ms), None)
+            .unwrap()
+        {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // A turn that ended since counts though its bot closed; one never run
+    // does not; a running one counts whenever it started.
+    assert_eq!(since(&db, 0, None), ["shop.done", "shop.running"]);
+    assert_eq!(since(&db, 0, Some("*.done")), ["shop.done"]);
+    assert_eq!(since(&db, i64::MAX, None), ["shop.running"]);
+    assert_eq!(
+        db.list_json(None, 64, None, false, None, false, Some(-1), None)
+            .err()
+            .unwrap()
+            .code,
+        "invalid_bot_filter"
+    );
 }
 
 #[test]
@@ -8121,6 +8174,50 @@ fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() 
         assert_eq!(page["bots"][0]["name"], "lead.c");
         assert!(page["next_after"].is_null());
     }
+    // The recent-turn predicate includes an open bot whose turn ended,
+    // but not one that closed, and is distinct from the active filter.
+    let done = db
+        .begin(
+            "lead.b",
+            "r2",
+            "done",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(done, None).unwrap();
+    let recent = |db: &Database, active| {
+        let reply = db
+            .list_json(
+                None,
+                8,
+                Some("lead.*"),
+                active,
+                Some(lead),
+                true,
+                Some(0),
+                None,
+            )
+            .unwrap();
+        let page = match reply {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bot| bot["name"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recent(&db, false), ["lead.b", "lead.c"]);
+    assert_eq!(recent(&db, true), ["lead.c"]);
+    db.close("lead.b", 14).unwrap();
+    assert_eq!(recent(&db, false), ["lead.c"]);
     let all = db
         .list(None, 8, None, false, Some(lead), false, None)
         .unwrap();
