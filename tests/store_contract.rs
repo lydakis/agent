@@ -8075,6 +8075,55 @@ fn bot_pages_filter_by_name_pattern_and_activity() {
 }
 
 #[test]
+fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() {
+    let mut db = db();
+    let lead = db
+        .create("lead", Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    for name in ["lead.a", "lead.b", "lead.c", "lead.d"] {
+        let mut made = binding();
+        made.created_by = Some("lead");
+        made.created_by_id = Some(lead);
+        db.create(name, Some("/synthetic"), made).unwrap();
+    }
+    db.close("lead.a", 11).unwrap();
+    db.close("lead.c", 12).unwrap();
+    let first = db.list(None, 1, None, false, Some(lead), true, None).unwrap();
+    assert_eq!(first["bots"][0]["name"], "lead.b");
+    assert_eq!(first["next_after"], "lead.b");
+    let rest = db
+        .list(Some("lead.b"), 1, Some("lead.*"), false, None, true, None)
+        .unwrap();
+    assert_eq!(rest["bots"][0]["name"], "lead.d");
+    assert!(rest["next_after"].is_null());
+    db.close("lead.d", 13).unwrap();
+    let empty = db
+        .list(Some("lead.b"), 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(empty["bots"], json!([]));
+    db.begin(
+        "lead.c",
+        "r1",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    for active in [true, false] {
+        let page = db
+            .list(Some("lead.b"), 1, None, active, Some(lead), true, None)
+            .unwrap();
+        assert_eq!(page["bots"][0]["name"], "lead.c");
+        assert!(page["next_after"].is_null());
+    }
+    let all = db.list(None, 8, None, false, Some(lead), false, None).unwrap();
+    assert_eq!(all["bots"].as_array().unwrap().len(), 4);
+}
+
+#[test]
 fn bot_pages_filter_by_maker_from_its_own_index() {
     let mut db = db();
     let lead = db

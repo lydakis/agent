@@ -28761,6 +28761,32 @@ mod tests {
     }
 
     #[test]
+    fn schema_128_gets_both_open_indexes_without_replacing_the_all_bots_indexes() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let conn = db.conn;
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS bots_open;
+             DROP INDEX IF EXISTS bots_open_maker;
+             PRAGMA user_version=128;",
+        )
+        .unwrap();
+        let db = Database::initialize(conn).unwrap();
+        assert!(ADDS_ONLY.contains(&129));
+        for (name, sql) in [
+            ("bots_open", "name > '' AND closed_ms IS NULL"),
+            ("bots_open_maker", "created_by_id = 1 AND name > '' AND closed_ms IS NULL"),
+            ("bots_maker", "created_by_id = 1 AND name > ''"),
+        ] {
+            let plan: String = db.conn.query_row(
+                &format!("EXPLAIN QUERY PLAN SELECT name,head FROM bots WHERE {sql} ORDER BY name LIMIT 1"),
+                [],
+                |r| r.get(3),
+            ).unwrap();
+            assert!(plan.contains(&format!("INDEX {name} (")), "{plan}");
+        }
+    }
+
+    #[test]
     fn the_copy_line_gives_the_store_s_size() {
         assert_eq!(store_size(20_400_000_000), "20.4 GB");
         assert_eq!(store_size(1_370_000_000), "1.4 GB");

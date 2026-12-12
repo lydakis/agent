@@ -59,6 +59,31 @@ class QueryPlanTests(unittest.TestCase):
         self.assertEqual(sorted(searches), ['SEARCH messages USING INDEX messages_attached (bot=? AND id<?)',
                                             'SEARCH messages USING INDEX messages_steers (bot=? AND id<?)'], steps)
 
+    def test_open_bot_pages_seek_only_open_names_for_either_projection(self):
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        pages = [q for q in statements(source) if q.startswith('SELECT name,head,')
+                 and ' FROM bots WHERE name ' in q and 'closed_ms IS NULL' in q
+                 and 'json_each' not in q]
+        self.assertEqual(len(pages), 16)  # records, prefix, maker and active
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            for query in pages:
+                maker = 'created_by_id = ?4' in query
+                active = 'running_turn IS NOT NULL' in query
+                if active:
+                    want = 'bots_maker' if maker else 'bots_running'
+                else:
+                    want = 'bots_open_maker' if maker else 'bots_open'
+                args = ('', 64, 'a*', 1, 'a') if '?5' in query else (('', 64, None, 1) if maker else ('', 64))
+                plan = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, args)]
+                self.assertTrue(any(f'INDEX {want} (' in step for step in plan), (query, plan))
+                self.assertFalse(any('SCAN bots' in step or 'TEMP B-TREE' in step for step in plan), plan)
+        finally:
+            conn.close()
+
     def test_the_persons_words_are_read_by_their_own_index(self):
         # A lead's messages grow with every note; the person's own words
         # before a turn are read through the partial index of theirs alone.
