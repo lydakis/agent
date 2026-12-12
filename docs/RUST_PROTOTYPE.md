@@ -1792,9 +1792,13 @@ freed node's ID is never another's, so an indexed row stays true. A store
 brought forward is indexed in the background while its searches walk;
 release/store_down.py removes the index on the way back and when it puts a
 copy back, and the daemon builds it again. An index whose header SQLite
-rejects is moved aside as the store opens, kept with its WAL as
-`STORE-index.damaged-MS`, and a fresh one is built in the background while
-searches walk. If SQLite rejects one only at attach time, the reader leaves
+rejects, or a WAL or shared memory left without its index, is moved as the
+store opens into a folder made for it alone, `STORE-index.damaged-N`, kept
+as it was, and a fresh index is built in the background while searches
+walk. A folder still marked `incomplete` (a stop midway) is finished first.
+A part that is not a regular file of the store's owner, or a move that
+fails, leaves the rest in place and the index unopened: readers walk, and
+nothing new is made beside what is left. If SQLite rejects one only at attach time, the reader leaves
 it alone and walks the primary store instead. Errors reading the primary
 still fail the open. A pattern's search still walks.
 

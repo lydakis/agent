@@ -11131,10 +11131,9 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
     }
 }
 
-/// A broken derivative must not strand an intact store. Open the whole
-/// store, so this exercises the first reader as well as the indexer.
-#[tokio::test]
-async fn a_bad_index_header_is_kept_aside_and_built_again() {
+/// A store whose history index has a header SQLite rejects, with what
+/// its searches find, and a file of the person's beside it.
+fn with_a_bad_index() -> (Searches, Value, std::path::PathBuf) {
     let searches = Searches::every().next().unwrap();
     let mut db = searches.db();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -11143,11 +11142,18 @@ async fn a_bad_index_header_is_kept_aside_and_built_again() {
     let expected = db.history_search("Bob", "needle", None, false).unwrap();
     assert_eq!(expected["matches"].as_array().unwrap().len(), 2);
     drop(db);
-
-    let index = history_index::path(&searches.path);
-    let bad = [0x55; 4096];
-    std::fs::write(&index, bad).unwrap();
+    std::fs::write(history_index::path(&searches.path), BAD).unwrap();
     assert!(history_index::Indexer::open(&searches.path).is_err());
+    let theirs = searches.path.with_file_name("notes.txt");
+    std::fs::write(&theirs, "the person's").unwrap();
+    (searches, expected, theirs)
+}
+
+const BAD: [u8; 4096] = [0x55; 4096];
+
+/// Open the store and search it: a broken derivative must never strand an
+/// intact store, and its searches find what they did.
+async fn searched(searches: &Searches, expected: &Value) -> Store {
     let (store, _publications) = Store::open(&searches.path).await.unwrap();
     let found = store
         .read("history_search", |db| {
@@ -11155,23 +11161,14 @@ async fn a_bad_index_header_is_kept_aside_and_built_again() {
         })
         .await
         .unwrap();
-    assert_eq!(found, expected);
-    // Kept as it was, beside the store, and a fresh index built.
-    let dir = searches.path.parent().unwrap();
-    let kept: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|found| {
-            let name = found.file_name().unwrap().to_string_lossy();
-            name.starts_with("state.sqlite-index.damaged-")
-                && !name.ends_with("-wal")
-                && !name.ends_with("-shm")
-        })
-        .collect();
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(std::fs::read(&kept[0]).unwrap(), bad);
+    assert_eq!(&found, expected);
+    store
+}
+
+/// A fresh index, built in the background: it reads and has indexed.
+async fn built_again(index: &std::path::Path) {
     let indexed = || {
-        Connection::open(&index)
+        Connection::open(index)
             .ok()?
             .query_row("SELECT indexed_to FROM progress", [], |r| {
                 r.get::<_, i64>(0)
@@ -11186,6 +11183,144 @@ async fn a_bad_index_header_is_kept_aside_and_built_again() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+/// The names beside the store, sorted, and the files in a folder set aside.
+fn beside(searches: &Searches) -> Vec<String> {
+    let dir = searches.path.parent().unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".damaged-"))
+        .flat_map(|name| {
+            let mut inside: Vec<String> = std::fs::read_dir(dir.join(&name))
+                .unwrap()
+                .map(|entry| format!("{name}/{}", entry.unwrap().file_name().to_string_lossy()))
+                .collect();
+            inside.sort();
+            inside
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_bad_index_header_is_kept_aside_and_built_again() {
+    let (searches, expected, theirs) = with_a_bad_index();
+    let index = history_index::path(&searches.path);
+    std::fs::write(
+        searches.path.with_file_name("state.sqlite-index-wal"),
+        b"its wal",
+    )
+    .unwrap();
+    let _store = searched(&searches, &expected).await;
+    built_again(&index).await;
+    assert_eq!(
+        beside(&searches),
+        [
+            "state.sqlite-index.damaged-1/state.sqlite-index",
+            "state.sqlite-index.damaged-1/state.sqlite-index-wal"
+        ]
+    );
+    let aside = searches.path.with_file_name("state.sqlite-index.damaged-1");
+    assert_eq!(
+        std::fs::read(aside.join("state.sqlite-index")).unwrap(),
+        BAD
+    );
+    assert_eq!(
+        std::fs::read(aside.join("state.sqlite-index-wal")).unwrap(),
+        b"its wal"
+    );
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+}
+
+#[tokio::test]
+async fn a_folder_already_set_aside_is_never_replaced() {
+    let (searches, expected, theirs) = with_a_bad_index();
+    let taken = searches.path.with_file_name("state.sqlite-index.damaged-1");
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("sentinel"), b"earlier").unwrap();
+    let _store = searched(&searches, &expected).await;
+    built_again(&history_index::path(&searches.path)).await;
+    assert_eq!(
+        beside(&searches),
+        [
+            "state.sqlite-index.damaged-1/sentinel",
+            "state.sqlite-index.damaged-2/state.sqlite-index"
+        ]
+    );
+    assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"earlier");
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+}
+
+/// A part that can't be moved as a file of the store's owner stops the
+/// move before the index itself: no fresh index beside what is left, and
+/// searches still walk the store.
+#[tokio::test]
+async fn a_wal_or_shared_memory_that_cannot_move_leaves_the_index_unopened() {
+    for part in ["-wal", "-shm"] {
+        let (searches, expected, theirs) = with_a_bad_index();
+        let index = history_index::path(&searches.path);
+        let odd = searches
+            .path
+            .with_file_name(format!("state.sqlite-index{part}"));
+        // A link, to a file of the person's elsewhere.
+        let elsewhere = searches.path.with_file_name("elsewhere");
+        std::fs::write(&elsewhere, b"left alone").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &odd).unwrap();
+        let store = searched(&searches, &expected).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(std::fs::read(&index).unwrap(), BAD, "{part}");
+        assert!(std::fs::symlink_metadata(&odd).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"left alone");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+        drop(store);
+    }
+}
+
+/// A WAL left without its index is never read into a fresh one.
+#[tokio::test]
+async fn a_wal_left_without_its_index_is_kept_aside() {
+    let (searches, expected, _theirs) = with_a_bad_index();
+    let index = history_index::path(&searches.path);
+    std::fs::remove_file(&index).unwrap();
+    std::fs::write(
+        searches.path.with_file_name("state.sqlite-index-wal"),
+        b"stale",
+    )
+    .unwrap();
+    let _store = searched(&searches, &expected).await;
+    built_again(&index).await;
+    assert_eq!(
+        beside(&searches),
+        ["state.sqlite-index.damaged-1/state.sqlite-index-wal"]
+    );
+}
+
+/// A stop after the first part moved: the next open finishes the same
+/// folder, so the set is never split.
+#[tokio::test]
+async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
+    let (searches, expected, theirs) = with_a_bad_index();
+    let aside = searches.path.with_file_name("state.sqlite-index.damaged-1");
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::write(aside.join("incomplete"), b"").unwrap();
+    std::fs::write(aside.join("state.sqlite-index-wal"), b"moved first").unwrap();
+    let _store = searched(&searches, &expected).await;
+    built_again(&history_index::path(&searches.path)).await;
+    assert_eq!(
+        beside(&searches),
+        [
+            "state.sqlite-index.damaged-1/state.sqlite-index",
+            "state.sqlite-index.damaged-1/state.sqlite-index-wal"
+        ]
+    );
+    assert_eq!(
+        std::fs::read(aside.join("state.sqlite-index-wal")).unwrap(),
+        b"moved first"
+    );
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
 }
 
 #[tokio::test]

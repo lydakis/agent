@@ -39,41 +39,118 @@ pub fn path(store: &Path) -> PathBuf {
     path.into()
 }
 
-/// Move an index SQLite can't read (its header damaged) aside, with its
-/// WAL and shared memory, as `STORE-index.damaged-MS`, kept as it was, so
-/// a fresh index is built in its place. Run as the store opens, before
-/// anything attaches the index. Any other failure, or a move that fails,
-/// leaves it where it is, and readers walk the store past it.
-pub(super) fn set_aside_if_damaged(store: &Path) {
+/// Whether the store at `store` may open its index as it opens, after
+/// moving aside one SQLite can't read (its header damaged), or the WAL or
+/// shared memory left of one without its file. They go together into a
+/// folder made for them alone, `STORE-index.damaged-N`, kept as they were,
+/// and a fresh index is built in their place. A folder still marked
+/// `incomplete` (a stop midway) is finished first, so a set is never split.
+/// A part that is not a regular file of the store's owner, or a move that
+/// fails, leaves the rest where it is and the index unopened: no fresh
+/// index beside what is left, and searches walk the store.
+pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let index = path(store);
-    // A link is never opened (see `attach`), and a missing index is made.
-    if !std::fs::symlink_metadata(&index).is_ok_and(|found| found.is_file()) {
-        return;
-    }
-    let read = Connection::open_with_flags(&index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .and_then(|conn| conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())));
-    let Err(error) = read else {
-        return;
+    let (Some(folder), Some(name)) = (index.parent(), index.file_name()) else {
+        return true;
     };
-    if !matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
-    ) {
-        return;
+    let name = name.to_string_lossy().into_owned();
+    let parts = ["-wal", "-shm", ""].map(|suffix| folder.join(format!("{name}{suffix}")));
+    let prefix = format!("{name}.damaged-");
+    let unfinished = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&prefix)
+                && std::fs::symlink_metadata(entry.path().join("incomplete"))
+                    .is_ok_and(|found| found.is_file())
+        });
+    let aside = match unfinished {
+        Some(entry) => entry.path(),
+        None => {
+            match std::fs::symlink_metadata(&index) {
+                // A link is never opened (see `attach`).
+                Ok(found) if !found.is_file() => return true,
+                Ok(_) => {
+                    // Immutable: the look makes no WAL or shared memory.
+                    let uri = (index.to_string_lossy())
+                        .replace('%', "%25")
+                        .replace('?', "%3f")
+                        .replace('#', "%23");
+                    let read = Connection::open_with_flags(
+                        format!("file:{uri}?immutable=1"),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                    )
+                    .and_then(|conn| {
+                        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+                    });
+                    if !read.is_err_and(|error| {
+                        matches!(
+                            error.sqlite_error_code(),
+                            Some(
+                                rusqlite::ErrorCode::NotADatabase
+                                    | rusqlite::ErrorCode::DatabaseCorrupt
+                            )
+                        )
+                    }) {
+                        return true;
+                    }
+                }
+                // No index: made fresh, unless a WAL or shared memory is left.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if parts[..2]
+                        .iter()
+                        .all(|part| std::fs::symlink_metadata(part).is_err())
+                    {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+            let made = (1..).find_map(|n| {
+                let aside = folder.join(format!("{prefix}{n}"));
+                match std::fs::DirBuilder::new().mode(0o700).create(&aside) {
+                    Ok(()) => Some(Some(aside)),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(_) => Some(None),
+                }
+            });
+            let Some(aside) = made.flatten() else {
+                return false;
+            };
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(aside.join("incomplete"))
+                .is_err()
+            {
+                return false;
+            }
+            aside
+        }
+    };
+    let Ok(owner) = std::fs::metadata(store).map(|found| found.uid()) else {
+        return false;
+    };
+    // The file last: until it moves, the set stays readable as #1815 reads it.
+    for part in &parts {
+        let found = match std::fs::symlink_metadata(part) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+            Ok(found) => found,
+        };
+        let to = aside.join(part.file_name().unwrap_or_default());
+        if !found.is_file()
+            || found.uid() != owner
+            || std::fs::symlink_metadata(&to).is_ok()
+            || std::fs::rename(part, &to).is_err()
+        {
+            return false;
+        }
     }
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let mut aside = index.clone().into_os_string();
-    aside.push(format!(".damaged-{at}"));
-    // The file last, so a crash between leaves no WAL beside a new index.
-    for suffix in ["-wal", "-shm", ""] {
-        let (mut from, mut to) = (index.clone().into_os_string(), aside.clone());
-        from.push(suffix);
-        to.push(suffix);
-        let _ = std::fs::rename(&from, &to);
-    }
+    std::fs::remove_file(aside.join("incomplete")).is_ok()
 }
 
 /// A failed ATTACH leaves the index unattached. A reader can walk the
@@ -239,6 +316,11 @@ impl Indexer {
 pub(super) struct Running(Option<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>);
 
 impl Running {
+    /// No index kept: the store left it unopened.
+    pub fn none() -> Self {
+        Self(None)
+    }
+
     /// Start keeping the index of the store at `store`, whose index file
     /// exists already with the store's own permissions. It indexes what the
     /// store holds now, then what each [`Running::wake`] brings.
