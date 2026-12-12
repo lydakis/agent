@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
@@ -174,6 +175,7 @@ const FADE: Duration = Duration::from_secs(2);
 /// An agent as its making tells of it, as the listing would.
 fn made(name: &str, data: &Value) -> Value {
     json!({"name": name, "bot_id": data["bot_id"],
+        "workspace": data["workspace"], "profile": data["profile"],
         "created_by": data["created_by"], "created_by_id": data["created_by_id"],
         "running_turn": data["running_turn"], "model": data["model"],
         "expire_ms": data["expire_ms"]})
@@ -552,6 +554,8 @@ struct Spark {
 #[derive(Default)]
 struct Agent {
     name: String,
+    /// A display hint only; links, the log and centring use the name.
+    role: project::LeadLabel,
     /// The daemon's id for it, so a name used again is someone else.
     id: Option<i64>,
     made_by: Option<String>,
@@ -736,6 +740,11 @@ pub struct View {
     task: tokio::task::JoinHandle<()>,
     agents: Vec<Agent>,
     index: HashMap<String, usize>,
+    /// Only unpinned leads need folder reads. Each fresh request has
+    /// its own allocation, so a late result can't label a new seat.
+    inherited: HashMap<String, Arc<str>>,
+    pending_roles: HashMap<String, Arc<str>>,
+    reading_roles: bool,
     sparks: Vec<Spark>,
     /// Who told whom, and when, agent to agent: an hour of it.
     said: VecDeque<(Instant, usize, usize)>,
@@ -877,6 +886,7 @@ pub struct View {
 /// What the haiku's file work sends back, none of it on the thread that
 /// draws: the file waits on other skies' locks, and on the disk.
 enum Heard {
+    Roles(Vec<(String, Arc<str>, project::LeadLabel)>),
     /// A haiku its copy wrote, kept for every sky: who wrote it, when it
     /// was kept, in Unix ms, and its lines.
     Poem(String, i64, Vec<String>),
@@ -1253,6 +1263,9 @@ impl View {
             task,
             agents: Vec::new(),
             index: HashMap::new(),
+            inherited: HashMap::new(),
+            pending_roles: HashMap::new(),
+            reading_roles: false,
             sparks: Vec::new(),
             said: VecDeque::new(),
             pairs: HashMap::new(),
@@ -1364,6 +1377,8 @@ impl View {
     /// Let go of every agent and what they did, to draw them again.
     fn forget(&mut self) {
         self.bookings.clear();
+        self.inherited.clear();
+        self.pending_roles.clear();
         self.agents.clear();
         self.index.clear();
         self.said.clear();
@@ -1535,6 +1550,8 @@ impl View {
                     self.seek(at, now);
                 }
                 Feed::Roll(bots) => {
+                    self.inherited.clear();
+                    self.pending_roles.clear();
                     let listed: HashSet<&str> =
                         bots.iter().filter_map(|bot| bot["name"].as_str()).collect();
                     for agent in &mut self.agents {
@@ -1744,6 +1761,43 @@ impl View {
         self.land(now);
         self.settle(now);
         self.reign(now);
+        self.read_roles();
+    }
+
+    /// Coalesce live changes behind at most one batch. The feed doesn't
+    /// wait on a slow folder, and a still sky has no roles to poll.
+    fn read_roles(&mut self) {
+        if self.reading_roles || self.pending_roles.is_empty() {
+            return;
+        }
+        self.reading_roles = true;
+        let pending = std::mem::take(&mut self.pending_roles);
+        let (send, wake) = (self.heard.0.clone(), self.wake.clone());
+        self.runtime.spawn_blocking(move || {
+            let mut labels = project::LeadLabels::default();
+            let found = pending
+                .into_iter()
+                .map(|(name, folder)| {
+                    let role = labels.folder(&folder).1;
+                    (name, folder, role)
+                })
+                .collect();
+            if send.send(Heard::Roles(found)).is_ok()
+                && let Some(wake) = wake
+            {
+                wake.notify_one();
+            }
+        });
+    }
+
+    fn refresh_role(&mut self, name: &str) {
+        if let Some(folder) = self.inherited.get_mut(name)
+            && let Some(&at) = self.index.get(name)
+        {
+            self.agents[at].role = Default::default();
+            *folder = Arc::from(folder.as_ref());
+            self.pending_roles.insert(name.to_owned(), folder.clone());
+        }
     }
 
     /// Take the haikus written and let an hour-old one go; then, live,
@@ -1751,6 +1805,19 @@ impl View {
     fn reign(&mut self, now: Instant) {
         while let Ok(heard) = self.heard.1.try_recv() {
             match heard {
+                Heard::Roles(found) => {
+                    self.reading_roles = false;
+                    for (name, folder, role) in found {
+                        if self
+                            .inherited
+                            .get(&name)
+                            .is_some_and(|now| Arc::ptr_eq(now, &folder))
+                            && let Some(at) = self.agent(&name)
+                        {
+                            self.agents[at].role = role;
+                        }
+                    }
+                }
                 // A replay shows the past's; live again, the file has it.
                 Heard::Poem(..) if self.replay.is_some() => {}
                 Heard::Poem(by, at, lines) => {
@@ -2398,6 +2465,22 @@ impl View {
         agent.did(bot["last"]["finished_ms"].as_i64());
         agent.closed = crate::resolved::closed(bot);
         agent.set_model(bot["model"].as_str().unwrap_or_default());
+        agent.role = Default::default();
+        if self.replay.is_none() && project::is_lead(name) {
+            self.inherited.remove(name);
+            self.pending_roles.remove(name);
+            if project::is_lead_record(bot) {
+                if let Some(profile) = bot["profile"].as_str() {
+                    agent.role = project::LeadLabel::named(profile);
+                } else if let Some(folder) = bot["workspace"].as_str().filter(|f| !f.is_empty()) {
+                    let folder = Arc::<str>::from(folder);
+                    self.inherited.insert(name.to_owned(), folder.clone());
+                    if agent.open() {
+                        self.pending_roles.insert(name.to_owned(), folder);
+                    }
+                }
+            }
+        }
         // Done or open again on a fresh listing: no star sets, the sky
         // lays out anew.
         if agent.in_sky() != was {
@@ -2478,9 +2561,35 @@ impl View {
             }
             "deleted" => {
                 self.copies.remove(name);
+                self.inherited.remove(name);
+                self.pending_roles.remove(name);
                 if let Some(at) = self.agent(name) {
                     self.agents[at].gone = true;
                     self.laid = false;
+                }
+                return;
+            }
+            "configured" => {
+                let Some(at) = self.agent(name) else {
+                    return;
+                };
+                if let (Some(id), Some(now)) = (event["bot_id"].as_i64(), self.agents[at].id)
+                    && id != now
+                {
+                    return;
+                }
+                // A changed pin outranks the folder, but its new value
+                // isn't in this notice. Wait for the next listing rather
+                // than inspect the whole agent just to label it.
+                if event["changed"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|key| key == "profile"))
+                {
+                    self.agents[at].role = Default::default();
+                    self.inherited.remove(name);
+                    self.pending_roles.remove(name);
+                } else {
+                    self.refresh_role(name);
                 }
                 return;
             }
@@ -2535,6 +2644,7 @@ impl View {
                     // appears in its place, as a newly made one's does.
                     if self.agents[at].done() {
                         self.laid = false;
+                        self.refresh_role(name);
                     }
                     // When it was written: the tape's time in a replay.
                     let started = (self.written)
@@ -3732,7 +3842,6 @@ impl View {
         }
         self.lay(now);
         self.glide(now);
-        let cols = cols.max(20);
         let shown = self.agents.iter().filter(|a| !a.gone).count();
         if shown == 0 {
             lines.push(Line::from(match (&self.down, self.live) {
@@ -3758,7 +3867,7 @@ impl View {
             if !self.zen {
                 let (log, hits) = match self.legend {
                     true => (legend(true), Vec::new()),
-                    false => self.ticked(now, cols, under - 1, false),
+                    false => self.ticked(now, cols.max(20), under - 1, false),
                 };
                 let at = lines.len();
                 self.hits
@@ -4117,7 +4226,14 @@ impl View {
                     None => name_style(agent.state(), agent.glow(now)),
                 },
             };
-            match sky.label(agent.at, drawn[at], mark, &short(&agent.name), style) {
+            let place =
+                |sky: &mut Sky, words: &str| sky.label(agent.at, drawn[at], mark, words, style);
+            match agent
+                .role
+                .label(&agent.name)
+                .and_then(|name| place(&mut sky, &name))
+                .or_else(|| place(&mut sky, &short(&agent.name)))
+            {
                 Some((row, from, to)) => hits.push(Hit {
                     row,
                     from,
@@ -4610,8 +4726,13 @@ impl View {
                 true => Style::default().reversed(),
                 false => name_style(agent.state(), glow),
             };
-            let name = Span::styled(short(&agent.name), style);
             let indent = "  ".repeat(depth.min(4));
+            let name = agent
+                .role
+                .label(&agent.name)
+                .filter(|name| 4 + indent.width() + name.width() <= cols)
+                .unwrap_or_else(|| short(&agent.name));
+            let name = Span::styled(name, style);
             let used = 4 + indent.width() + name.content.width();
             let mut spans = vec![
                 mark,
@@ -6142,7 +6263,15 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
                 {
                     return;
                 }
-                continue;
+                // An instruction renewal can signal a new folder role.
+                // A pin change invalidates even a previously pinned role.
+                if !event["changed"].as_array().is_some_and(|keys| {
+                    keys.iter()
+                        .any(|key| key == "instructions" || key == "profile")
+                }) || !event["bot"].as_str().is_some_and(project::is_lead)
+                {
+                    continue;
+                }
             }
             let at = event["cursor"].as_i64();
             // One with no cursor, as a pause notice, passes on at once,
@@ -6786,6 +6915,92 @@ mod tests {
             .join("\n")
     }
 
+    #[tokio::test]
+    async fn changing_a_pin_invalidates_the_old_label_and_any_late_folder_read() {
+        let (mut view, send) = view();
+        let name = "shop.lead";
+        let changed = |id, keys: Value| {
+            Feed::Live(json!({"event":"configured","bot":name,"bot_id":id,"changed":keys}))
+        };
+        let label = |view: &View| view.agents[view.index[name]].role.special();
+        let pinned = json!({"name":name,"bot_id":2,"profile":"superlead"});
+        view.seat(&pinned).unwrap();
+        send.send(changed(1, json!(["profile"]))).unwrap();
+        send.send(changed(2, json!(["instructions"]))).unwrap();
+        view.drain();
+        assert_eq!(label(&view), Some("superlead"));
+        send.send(changed(2, json!(["profile"]))).unwrap();
+        view.drain();
+        assert_eq!(label(&view), None);
+
+        view.seat(&json!({"name":name,"bot_id":2,"workspace":"/shop"}))
+            .unwrap();
+        let folder = view.inherited[name].clone();
+        view.heard
+            .0
+            .send(Heard::Roles(vec![(
+                name.to_owned(),
+                folder,
+                project::LeadLabel::Superfan,
+            )]))
+            .unwrap();
+        send.send(changed(2, json!(["instructions", "profile"])))
+            .unwrap();
+        view.drain();
+        assert_eq!(label(&view), None);
+        assert!(!view.inherited.contains_key(name));
+        assert!(!view.reading_roles);
+        view.seat(&pinned).unwrap();
+        assert_eq!(label(&view), Some("superlead"));
+    }
+
+    #[tokio::test]
+    async fn sky_role_reads_follow_the_current_seat_not_an_old_name() {
+        let (mut view, _send) = view();
+        let home = std::env::temp_dir().join(format!("sonny-sky-roles-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".agents")).unwrap();
+        let file = home.join(".agents/project.toml");
+        std::fs::write(&file, "name = \"shop\"\nprofile = \"superfan\"\n").unwrap();
+        let name = "shop.lead";
+        let bot = json!({"name":name,"bot_id":1,"workspace":home});
+        view.seat(&bot).unwrap();
+        view.read_roles();
+        let read = tokio::time::timeout(Duration::from_secs(5), view.heard.1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        view.heard.0.send(read).unwrap();
+        view.drain();
+        let label = |view: &View| view.agents[view.index[name]].role.special();
+        assert_eq!(label(&view), Some("superfan"));
+        std::fs::write(&file, "name = \"shop\"\nprofile = \"superlead\"\n").unwrap();
+        view.event(
+            &json!({"event":"configured","bot":name,"changed":["instructions"]}),
+            Instant::now(),
+            true,
+        );
+        view.read_roles();
+        assert_eq!(label(&view), None);
+        let stale = tokio::time::timeout(Duration::from_secs(5), view.heard.1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // A new listing seats a different lead with its own pinned role
+        // before the previous snapshot lands.
+        view.seat(&json!({"name":name,"bot_id":2,"workspace":home,"profile":"lead"}))
+            .unwrap();
+        view.heard.0.send(stale).unwrap();
+        view.drain();
+        assert_eq!(label(&view), None);
+        assert!(!view.reading_roles);
+        view.seat(&json!({"name":"studio.lead","profile":"superlead"}))
+            .unwrap();
+        view.ready = true;
+        assert!(text(&view.card(20, 12)).contains("studio superlead"));
+        assert!(text(&view.card(19, 12)).contains("studio lead"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     fn cord_sky() -> (View, Feeder) {
         let (mut view, send) = view();
         send.send(Feed::Roll(vec![
@@ -6944,6 +7159,48 @@ mod tests {
         assert_eq!(view.ticker.back().unwrap().text, "▶ you resumed");
         let frame = view.cord_frame(&sky, Instant::now()).unwrap();
         assert_eq!(frame.resumer, Some(End::Person));
+    }
+
+    #[tokio::test]
+    async fn sky_labels_special_leads_only_and_keeps_their_identity() {
+        let (mut view, send) = view();
+        send.send(Feed::Roll(vec![
+            json!({"name": "efficiency.lead", "bot_id": 1, "profile": "superfan"}),
+            json!({"name": "shop.lead", "profile": "custom"}),
+            json!({"name": "shop.worker", "created_by": "shop.lead", "profile": "superfan"}),
+            json!({"name": "fake.lead", "created_by": "shop.lead", "profile": "superlead"}),
+            json!({"name": "copy.lead", "profile": "superfan", "expire_ms": 99}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        send.send(Feed::Live(json!({"event":"created","bot":"shop.lead.ops",
+            "data":{"bot_id":7,"profile":"superlead"}})))
+            .unwrap();
+        view.drain();
+        let list = text(&view.card(44, 18));
+        assert!(list.contains("efficiency superfan"), "{list}");
+        assert!(list.contains("shop superlead ops"), "{list}");
+        assert!(list.contains("shop lead") && list.contains("worker"));
+        assert_eq!(list.matches("super").count(), 2);
+        assert!(!list.contains("copy"));
+        let narrow = text(&view.card(20, 18));
+        assert!(narrow.contains("efficiency lead"), "{narrow}");
+        assert!(narrow.contains("shop lead ops"));
+        // A 20-column window gives the list 19 cells inside its inset.
+        assert!(text(&view.card(22, 18)).contains("efficiency lead"));
+        assert!(text(&view.card(23, 18)).contains("efficiency superfan"));
+        let map = view.card(120, 38);
+        let at = view.index["efficiency.lead"];
+        let hit = view
+            .hits
+            .iter()
+            .find(|hit| hit.agent == Some(at) && hit.to - hit.from == "efficiency superfan".len())
+            .unwrap();
+        assert!(map[hit.row].to_string().contains("efficiency superfan"));
+        assert!(view.click(hit.row, hit.to - 1));
+        assert_eq!(view.centred(), Some(at));
+        assert_eq!(view.short(at), "efficiency lead");
+        assert_eq!(view.agents[at].name, "efficiency.lead");
     }
 
     #[tokio::test]
