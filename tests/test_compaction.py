@@ -193,25 +193,78 @@ class AnthropicCompactionTests(ModelFixture):
         self.addCleanup(client.close)
         self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path),
                                                compaction_instructions='Summarize.', effort='low'))
+        promised = []
         for n in range(7):
             turn = client.request('submit', bot='Bob', request_id=str(n), prompt=f'{n}:' + 'x' * 500)['result']['message']
-            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            ended = client.finished(turn)
+            self.assertEqual(ended['data']['status'], 'completed')
+            if ended['data'].get('summary_after'):
+                promised.append(turn)
+        # This case moves an already compacted bot. The overlapping
+        # case below holds a five-minute request across the move.
+        for turn in promised:
+            client.summarized('Bob', timeout=30, turn=turn)
         self.assertIsNotNone(client.request('inspect', bot='Bob')['result']['compaction'])
+        self.change_to_hour(client)
+        self.assert_hour_call(client)
+
+    def change_to_hour(self, client):
         self.assertEqual(client.request('configure', bot='Bob', settings={'cache_ttl': '1h'})['result']['changed'], ['cache_ttl'])
         self.model.cache_control = {'type': 'ephemeral', 'ttl': '1h'}
-        while not self.model.requests.empty():
-            self.model.requests.get()
+
+    def assert_hour_call(self, client):
         turn = client.request('submit', bot='Bob', request_id='moved', prompt='after the move')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
-        # Work the last turn started (a compaction after it) can reach the
-        # model after the queue was drained; the moved turn's call is the
-        # one carrying its prompt.
         call = self.model.requests.get(timeout=1)
-        while 'after the move' not in json.dumps(call['messages']):
+        while is_summary(call) or 'after the move' not in json.dumps(call['messages']):
             call = self.model.requests.get(timeout=1)
+        hour = {'type': 'ephemeral', 'ttl': '1h'}
+        self.assertEqual(call['cache_control'], hour)
+        self.assertTrue(all(b['cache_control'] == hour for b in call['system']))
         summary = call['messages'][0]['content'][0]
         self.assertTrue(summary['text'].startswith('[compaction summary'))
-        self.assertEqual(summary['cache_control'], {'type': 'ephemeral', 'ttl': '1h'})
+        self.assertEqual(summary['cache_control'], hour)
+
+    def test_an_inflight_five_minute_summary_keeps_its_marks_across_an_hour_move(self):
+        # Four prompt/reply pairs cross the item threshold on the fourth
+        # reply, not on a work request. Hold that summary at the provider
+        # while configure changes the mark for future turns.
+        client = Client(self.binary, self.path / 'state.sqlite', self.url,
+                        tools='echo,shell', provider='anthropic', family='anthropic',
+                        model='synthetic-claude', key_env='ANTHROPIC_TEST_KEY',
+                        env={**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'},
+                        settings={'context_items': 16, 'compact_at': 50})
+        self.addCleanup(client.close)
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path),
+                                               compaction_instructions='Summarize.', effort='low'))
+        arrival = queue.Queue()
+        release, expired = threading.Event(), threading.Event()
+        minutes = {'type': 'ephemeral'}
+
+        def old_mark(request):
+            if is_summary(request):
+                arrival.put(request)
+                if not release.wait(timeout=20):
+                    expired.set()
+            return minutes
+
+        self.model.cache_control = old_mark
+        try:
+            for n in range(4):
+                turn = client.request('submit', bot='Bob', request_id=str(n), prompt=f'{n}:' + 'x' * 500)['result']['message']
+                ended = client.finished(turn)
+                self.assertEqual(ended['data']['status'], 'completed')
+            self.assertTrue(ended['data']['summary_after'])
+            prior = arrival.get(timeout=5)
+            self.change_to_hour(client)
+        finally:
+            release.set()
+        landed = client.summarized('Bob', timeout=10, turn=turn)
+        self.assertFalse(expired.is_set())
+        self.assertEqual(landed['event'], 'compacted', landed)
+        self.assertEqual(prior['cache_control'], minutes)
+        self.assertTrue(all(b['cache_control'] == minutes for b in prior['system']))
+        self.assert_hour_call(client)
 
     def test_a_summary_inside_a_turn_copies_the_call_before_it_whole(self):
         # Anthropic reads a cache where a breakpoint went, and the call put
