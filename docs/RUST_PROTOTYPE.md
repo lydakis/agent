@@ -792,9 +792,12 @@ A model reference is `PROVIDER/MODEL`. A provider spec is
 | `responses` | OpenAI Responses API, streaming SSE | `openai` → `https://api.openai.com/v1`, `OPENAI_API_KEY`; `openrouter` → `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`; `chatgpt` → `https://api.openai.com/v1`, the ChatGPT plan login `agent login chatgpt` saved; `bedrock-openai` → `https://bedrock-mantle.{region}.api.aws/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK`; `bedrock-openai-runtime` → `https://bedrock-runtime.{region}.amazonaws.com/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 | `anthropic` | Anthropic Messages API, streaming SSE | `anthropic` → `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`; `bedrock` → `https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 
-Protocol 127: use `ready.providers.NAME.efforts` or `provider_models`'s
+Protocol 130: use `ready.providers.NAME.efforts` or `provider_models`'s
 `efforts` for the whole family. The provider decides whether a given model
-accepts the requested level. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
+accepts the requested level. `persistent` lists, by exact id, the models
+that also take the `persistent` effort on that binding (every instance of
+it): `gpt-6.3-astra` on OpenAI's endpoint and the ChatGPT plan, none on
+Bedrock. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
 separates batch-only entries; they are not listed as Responses models.
 
 A Responses request carries the bot's instructions as the input's first
@@ -1048,7 +1051,8 @@ to recognize arbitrary encodings of secrets or unknown credentials.
 History items are stored in the family's native encoding and streamed into
 requests by reference, without translation. A bot is therefore bound to its
 provider family at creation; `create` accepts `model`, `instructions`, and
-`effort` (`low`, `medium`, `high`, `xhigh`, `max`), and a
+`effort` (`low`, `medium`, `high`, `xhigh`, `max`, and `persistent` on a
+model its provider lists under `persistent`), and a
 fork inherits its source's binding.
 A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
@@ -1301,8 +1305,24 @@ or `openrouter/openai/gpt-6.3-astra`. The model supports fixed efforts through
 `max`. The OpenAI API speed catalog lists [Fast](https://developers.openai.com/api/docs/guides/fast-mode)
 (priority); the ChatGPT
 plan uses its own catalog and listing. [Bedrock](BEDROCK.md#gpt-63-astra)
-uses the profile or model id it lists. These are fixed efforts, not the
-separate experimental Persistent API.
+uses the profile or model id it lists.
+
+`persistent` runs a turn in GPT-6.3 Astra's persistent mode, as Codex does
+(openai/codex 2c8b08b): the request names effort `disabled`, the
+Responses name for it, as does an effort mark. Codex's words for the
+model, verbatim (its catalog's `persistent_instructions` and
+`persistent_turn_budget`), go as developer messages: the mode's
+instructions ahead of the prompt of the turn where it starts and a notice
+where it stops; ahead of each persistent turn's prompt, its budget and a
+deadline a day after the prompt was written; and after the window on each
+call of a persistent turn, the time (`<current_time_reminder>`), with a
+fresh deadline once twelve hours have passed. All but the time are
+written again the same on every call, so the cache holds. Since the time
+is never stored, a persistent turn's calls go whole rather than continued
+over a socket, which would keep each call's time on the server. A model or
+route that does not serve it, Bedrock's included, refuses it with
+`invalid_effort` at `create` or a change of model, and a turn that asks
+for it fails with that error before any call.
 
 A turn at another effort than its bot's, on a model that takes a change of
 effort inside the conversation, keeps the bot's effort on every request, so

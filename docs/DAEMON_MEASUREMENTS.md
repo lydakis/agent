@@ -17515,6 +17515,48 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## Persistent effort and window marks by size (2026-12-12)
+
+The `persistent` effort adds no store job to a turn. Room for marks is
+counted by their real bytes, which are computed in memory from the window.
+Persistent mode is off in every bench, so these runs measure the cost on the
+ordinary path.
+
+A later revision keeps the window walk's SQL as on main. The screen below
+was taken with the walk carrying each node's `written_ms`. That added about
+6% SQLite steps to the walk (21,925 to 23,273 at N in the store-growth
+check), enough to push a lead start's steps per request past the growth
+gate. Now the window read looks up a prompt's `written_ms` by id only when
+the bot's own effort or a turn in the window is `persistent`, so no other
+read pays for it.
+
+Matched screen: base `f8d26b7` (Responses max, #1756's head) against this
+change on it. Three rounds, alternating base and head. Per build and round:
+five admission and five completion bursts, two footprint runs, and one 32-bot
+socket echo lifecycle. Run in a 4-CPU Linux cloud container.
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 30.665 | 30.639 | -0.1% |
+| admission | burst submit p99, ms | 3.49 | 3.656 | +4.7% |
+| completion | release to terminal p99, ms | 8.154 | 8.68 | +6.5% |
+| footprint | idle RSS, MiB | 22.803 | 23.18 | +1.7% |
+| footprint | per idle bot, KiB | 1.636 | 1.286 | -21.4% |
+| footprint | RSS after a turn each, MiB | 46.26 | 50.693 | +9.6% |
+| footprint | CPU per turn, ms | 0.705 | 0.724 | +2.7% |
+| footprint | written to disk per turn, KiB | 42.632 | 47.926 | +12.4% |
+| lifecycle | CPU, s | 0.45 | 0.44 | -2.2% |
+| lifecycle | p95 turn, ms | 574.109 | 573.337 | -0.1% |
+| lifecycle | peak RSS, MiB | 31.488 | 32.082 | +1.9% |
+
+Counted store work was unchanged: 6.01 store jobs per footprint turn on both
+builds. The gate raised no warning. Disk written per turn follows how turns
+fell into group commits: the six footprint runs on each side ranged
+38.9–45.8 KiB (base) and 37.2–50.1 KiB (change), at 0.22–0.33 and
+0.21–0.37 commits per turn. RSS after a turn moves the same way
+(39.2–49.3 MiB base, 38.1–52.7 MiB change). The ranges overlap, so neither
+is a change of this pull request.
+
 ## A steer yields a script waiting on a gate (2026-12-12)
 
 Matched daemon screen of `f5b90d0` (PR #1792, protocol 129) against main
