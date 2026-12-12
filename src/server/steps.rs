@@ -2521,6 +2521,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The registration has passed the writer's final cancellation check.
+    // Hold that writer until the pause reaches the step, then let it commit.
+    #[tokio::test]
+    async fn a_pause_after_guarded_registration_cannot_mask_the_handle() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-step-registered-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = bench(&dir, Phase::Running).await;
+        let (entered, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (turn, stopping) = (b.key.0, b.stop.take().unwrap());
+        let flight = b.service.steps.flights.get_mut(&b.key).unwrap();
+        flight.ask.tool = "shell".into();
+        flight.disk = Some(Box::new(Guard {
+            limits: agent_client::disk::Limits {
+                device: 1,
+                min_free_bytes: 1,
+                bytes_per_active: 1,
+                max_parallel: 1,
+            },
+            expires: None,
+            generation: 0,
+        }));
+        let lifts = b.service.lifts();
+        let cord = b.service.registry.cord();
+        let job = tokio::spawn(async move {
+            lifts
+                .register_disk(cord, stopping, move |db| {
+                    let id = db.process_start(turn, "c:s", ProcessKind::Background, "true")?;
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(id)
+                })
+                .await
+        });
+        ready.await.unwrap();
+        b.service.registry.end_running();
+        stop(&mut b, Cause::Paused);
+        release.send(()).unwrap();
+        let result = job.await.unwrap();
+        b.service
+            .step_done(b.key.clone(), b.serial, Done::Ran(result));
+        b.service.paused = None;
+        while let Some(done) = b.service.steps.jobs.join_next().await {
+            let (key, serial, done) = done.unwrap();
+            b.service.step_done(key, serial, done);
+        }
+        let line = tokio::time::timeout(Duration::from_secs(2), b.lines.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&line).unwrap();
+        let output: Value =
+            serde_json::from_str(reply["result"]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["handle"], "proc:1", "{reply}");
+        drop(b);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn every_state_against_every_cause_that_stops_a_step() {
         use Cause::*;

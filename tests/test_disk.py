@@ -319,6 +319,32 @@ class DiskTests(ModelFixture):
         with closing(sqlite3.connect(self.store)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM processes').fetchone(), (0,))
 
+    def test_a_lifted_gate_cannot_enqueue_after_close_and_reopen(self):
+        client = self.start()
+        turn = self.script(client, settings={'approval_hold_ms': 0}, approve=['shell'], approver='auto')
+        client.next_id += 1
+        request = client.next_id
+        step = dict(op='run_step', id=request, bot='Build', turn=turn, call_id='script-0',
+                    step='build', name='shell', arguments={'command': 'touch output', 'background': True},
+                    disk=self.limits)
+        client.process.stdin.write(json.dumps(step) + '\n')
+        client.process.stdin.flush()
+        [call] = client.receive(lambda m: m.get('event') == 'approval_requested'
+                                and m.get('turn') == turn)['data']['calls']
+        gate = dict(bot='Build', turn=turn, call_id=call['call_id'], request=call['request'], tag='auto')
+        client.request('answer', **gate, decision='ask', reason='manual review', by='approver')
+        client.request('submit', bot='Build', request_id='s', prompt='steer:look', delivery='steer')
+        client.receive(lambda m: m.get('event') == 'call_lifted' and m.get('turn') == turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        self.assertTrue(client.request('close', bot='Build')['result']['closed'][0]['was_open'])
+        again = client.request('submit', bot='Build', request_id='again', prompt='hi')['result']['message']
+        client.finished(again)
+        self.assertIn('result', client.request('answer', **gate, decision='allow', by='person'))
+        reply = client.receive(lambda m: m.get('id') == request)
+        self.assertEqual(json.loads(reply['result']['output'])['error'], 'disk_authority_changed')
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM disk_waits').fetchone(), (0,))
+
     def test_pending_approval_authority_is_not_extended(self):
         client = self.start()
         self.launch(client, approve=['shell'], approver='manual', approve_expire_ms=1000)
