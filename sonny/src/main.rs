@@ -5625,7 +5625,6 @@ struct MarginReading {
 /// question outside its first page may not have come into focus yet.
 struct VoiceLanding {
     calls: Vec<(String, String)>,
-    since: Instant,
     target: VoiceTarget,
 }
 
@@ -10709,13 +10708,6 @@ impl App {
             // What came since the last draw waits for the next one, due
             // once the cap allows.
             let undrawn = drawn.filter(|_| wanted && skipped);
-            // Don't close over words the person hasn't seen come back.
-            // An upgrade already carries the draft to the same agent.
-            if self.quit && self.voice_return_landed() && self.reopen_on.is_none() {
-                self.quit = false;
-                changed = true;
-                continue;
-            }
             if self.quit {
                 // What the person sent goes before the window does, as it
                 // did when each write was awaited where it was made.
@@ -23816,7 +23808,6 @@ impl App {
             if voice.holds() {
                 self.voice_landed = Some(VoiceLanding {
                     calls: voice.take_held(),
-                    since: Instant::now(),
                     // Side chats deliberately skip the question read.
                     target: if self.options.side.is_some() {
                         VoiceTarget::Message
@@ -23972,16 +23963,13 @@ impl App {
     }
 
     /// Let the window's own read (and any newer read) finish beside
-    /// the loop. A slow read costs at most two seconds of waiting for a
-    /// draft, never permission to send without knowing what it answers.
+    /// the loop. Only its result, not elapsed time, decides where the
+    /// words go.
     fn voice_send_landed(&mut self) -> bool {
         let Some(landing) = &self.voice_landed else {
             return false;
         };
-        if landing.since.elapsed() >= Duration::from_secs(2)
-            || self.voice.is_none()
-            || self.down.is_some()
-        {
+        if self.voice.is_none() || self.down.is_some() || self.client.is_closed() {
             return self.voice_return_landed();
         }
         if self.asks_reading.is_some()
@@ -54461,7 +54449,6 @@ mod tests {
             again: false,
         });
         app.voice_landed = Some(VoiceLanding {
-            since: Instant::now(),
             calls: vec![("t1".into(), "Wait until Friday.".into())],
             target: VoiceTarget::Unclear,
         });
@@ -54520,7 +54507,8 @@ mod tests {
     async fn switched_speech_comes_back_when_the_read_cannot_decide() {
         for why in [
             "failed",
-            "late",
+            "canceled",
+            "disconnected",
             "switched",
             "answered",
             "ambiguous",
@@ -54536,9 +54524,10 @@ mod tests {
             read.seen.asks.push(ask.clone());
             let mut settled = vec![];
             match why {
-                "late" => {
+                "canceled" => app.asks_reading.as_ref().unwrap().job.abort(),
+                "disconnected" => {
                     app.input.set("New words");
-                    app.voice_landed.as_mut().unwrap().since -= Duration::from_secs(3);
+                    app.dropped();
                     assert!(app.voice_send_landed());
                 }
                 "switched" => {
@@ -54556,8 +54545,10 @@ mod tests {
                 }
                 _ => {}
             }
-            go.send((why != "failed").then_some((read, settled)))
-                .unwrap();
+            if why != "canceled" {
+                go.send((why != "failed").then_some((read, settled)))
+                    .unwrap();
+            }
             asks_read(&mut app).await;
             if why == "answered" {
                 app.settle(&ask.id, asks::State::Answered("Now".into()));
@@ -54568,7 +54559,7 @@ mod tests {
             assert!(!app.voice_send_landed());
             assert_eq!(
                 app.input.trim(),
-                if why == "late" {
+                if why == "disconnected" {
                     "Wait until Friday.\nNew words"
                 } else {
                     "Wait until Friday."
