@@ -39,6 +39,43 @@ pub fn path(store: &Path) -> PathBuf {
     path.into()
 }
 
+/// Move an index SQLite can't read (its header damaged) aside, with its
+/// WAL and shared memory, as `STORE-index.damaged-MS`, kept as it was, so
+/// a fresh index is built in its place. Run as the store opens, before
+/// anything attaches the index. Any other failure, or a move that fails,
+/// leaves it where it is, and readers walk the store past it.
+pub(super) fn set_aside_if_damaged(store: &Path) {
+    let index = path(store);
+    // A link is never opened (see `attach`), and a missing index is made.
+    if !std::fs::symlink_metadata(&index).is_ok_and(|found| found.is_file()) {
+        return;
+    }
+    let read = Connection::open_with_flags(&index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|conn| conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())));
+    let Err(error) = read else {
+        return;
+    };
+    if !matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+    ) {
+        return;
+    }
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut aside = index.clone().into_os_string();
+    aside.push(format!(".damaged-{at}"));
+    // The file last, so a crash between leaves no WAL beside a new index.
+    for suffix in ["-wal", "-shm", ""] {
+        let (mut from, mut to) = (index.clone().into_os_string(), aside.clone());
+        from.push(suffix);
+        to.push(suffix);
+        let _ = std::fs::rename(&from, &to);
+    }
+}
+
 /// A failed ATTACH leaves the index unattached. A reader can walk the
 /// primary instead, but only after confirming its own schema still reads.
 /// The indexer uses strict `attach`: never initialize over unreadable data.

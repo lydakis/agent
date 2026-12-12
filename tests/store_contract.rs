@@ -11134,7 +11134,7 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
 /// A broken derivative must not strand an intact store. Open the whole
 /// store, so this exercises the first reader as well as the indexer.
 #[tokio::test]
-async fn a_bad_index_header_leaves_the_store_searchable_without_rewriting_the_index() {
+async fn a_bad_index_header_is_kept_aside_and_built_again() {
     let searches = Searches::every().next().unwrap();
     let mut db = searches.db();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -11156,7 +11156,36 @@ async fn a_bad_index_header_leaves_the_store_searchable_without_rewriting_the_in
         .await
         .unwrap();
     assert_eq!(found, expected);
-    assert_eq!(std::fs::read(&index).unwrap(), bad);
+    // Kept as it was, beside the store, and a fresh index built.
+    let dir = searches.path.parent().unwrap();
+    let kept: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|found| {
+            let name = found.file_name().unwrap().to_string_lossy();
+            name.starts_with("state.sqlite-index.damaged-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(std::fs::read(&kept[0]).unwrap(), bad);
+    let indexed = || {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .ok()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while indexed().unwrap_or(0) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the index was not built again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

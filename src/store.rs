@@ -1049,6 +1049,8 @@ impl Store {
                     // The history index is kept beside the store by a
                     // thread of its own; its file is made here, the
                     // store's user's alone, before any reader attaches it.
+                    // One SQLite can't read is kept aside and built anew.
+                    history_index::set_aside_if_damaged(&path);
                     owner_only(&history_index::path(&path))?;
                     let indexing = history_index::Running::start(path.clone())?;
                     checkpoints(&mut db, worker_pool, worker_counters.clone())?;
