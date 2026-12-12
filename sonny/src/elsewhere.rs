@@ -681,10 +681,9 @@ async fn follow_rows(socket: &Path, book: &Book) {
                 if !changes.moved.is_empty() {
                     let names: Vec<String> = changes.moved.into_iter().collect();
                     read_at = Some(std::time::Instant::now());
-                    let Ok(mut set) = standing::rows(&client, &names).await else {
+                    let Ok(set) = standing::rows(&client, &names).await else {
                         return;
                     };
-                    set.retain(|bot| !bot.closed);
                     let listed: HashSet<&str> = set.iter().map(|row| row.name.as_str()).collect();
                     let gone = (names.into_iter())
                         .filter(|name| !listed.contains(name.as_str()))
@@ -1144,11 +1143,6 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             }
         }
         if changed || read {
-            for bot in needs.waiting() {
-                if made_by.complete(&client, bot, &mut order).await.is_err() {
-                    return;
-                }
-            }
             tell_waiting(&needs, &order, &made_by, tell);
         }
         if let Some(waited) = narrow.get_mut(&bot) {
@@ -1306,7 +1300,8 @@ struct Seeded {
 async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut needs = needs::Needs::default();
     let held = needs::listing(client, None).await.ok()?;
-    let listed = standing::list_open(client, "*.*").await.ok()?;
+    let listed = standing::list(client, "*.*").await.ok()?;
+    let order = in_order(store, &listed);
     let named_as_sides: HashSet<String> = (listed.iter())
         .filter(|bot| {
             crate::side_source(&bot.name)
@@ -1358,18 +1353,22 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         }
     }
     let mut made_by = Makers::default();
-    let held = closed
-        .iter()
-        .filter(|bot| needs.holds(bot))
-        .map(String::as_str);
-    let extra = standing::missing(client, listed.iter(), held).await.ok()?;
-    // Closed leads still identify projects, including nested ones.
-    let mut order = in_order(store, listed.iter().chain(&extra));
-    for bot in listed.iter().chain(&extra) {
+    for bot in &listed {
         made_by.made(&bot.name, bot.maker(), &order);
     }
-    for bot in needs.waiting() {
-        made_by.complete(client, bot, &mut order).await.ok()?;
+    // The listing leaves out the agents closed, which may hold a call for
+    // the person: who made each, from its own row, so its call shows in
+    // the windows above it as any other's.
+    let unlisted: Vec<String> = (closed.iter())
+        .filter(|bot| needs.holds(bot))
+        .cloned()
+        .collect();
+    if !unlisted.is_empty()
+        && let Ok(rows) = standing::rows(client, &unlisted).await
+    {
+        for bot in rows {
+            made_by.made(&bot.name, bot.maker(), &order);
+        }
     }
     Some(Seeded {
         needs,
@@ -1422,23 +1421,17 @@ fn waits_from(event: &Value) -> bool {
     }
 }
 
-fn project_lead(bot: &standing::Agent) -> Option<&str> {
-    if !bot.maker().is_empty() || bot.expire_ms.is_some() || crate::project::is_internal(&bot.name)
-    {
-        return None;
-    }
-    crate::project::lead_project(&bot.name)
-}
-
 /// Each project's place in the order **Projects** lists them, by its
 /// name, from its lead's listing and title.
-fn in_order<'a>(
-    store: &Path,
-    listed: impl Iterator<Item = &'a standing::Agent>,
-) -> HashMap<String, usize> {
+fn in_order(store: &std::path::Path, listed: &[standing::Agent]) -> HashMap<String, usize> {
     let mut titles = crate::title::Titles::read(store);
-    let projects = listed
-        .filter(|bot| project_lead(bot).is_some())
+    let projects = (listed.iter())
+        .filter(|bot| {
+            crate::project::is_lead(&bot.name)
+                && bot.maker().is_empty()
+                && bot.expire_ms.is_none()
+                && !crate::project::is_internal(&bot.name)
+        })
         .map(|lead| crate::projects::Project {
             lead: lead.name.clone(),
             name: crate::project::lead_project(&lead.name)
@@ -1503,12 +1496,11 @@ fn tell_waiting(
 
 /// Who made each agent an agent made, kept small for a store of
 /// thousands: each agent by a hash of its name, and each maker's name
-/// once, shared by all it made. Keep just the hash for an agent whose
-/// maker [`above`] infers, to distinguish it from one omitted at startup.
+/// once, shared by all it made. One no agent made is not kept, nor one its
+/// project's first lead made, which [`above`] finds without it.
 #[derive(Default)]
 struct Makers {
     by: HashMap<u64, Arc<str>>,
-    implicit: HashSet<u64>,
     names: HashSet<Arc<str>>,
 }
 
@@ -1525,11 +1517,9 @@ impl Makers {
         let first_lead = !crate::project::is_lead(bot)
             && by.strip_suffix(".lead") == Some(project_in(bot, projects));
         if by.is_empty() || first_lead {
-            self.by.remove(&Self::key(bot));
-            self.implicit.insert(Self::key(bot));
+            self.gone(bot);
             return;
         }
-        self.implicit.remove(&Self::key(bot));
         let by = match self.names.get(by) {
             Some(name) => name.clone(),
             None => {
@@ -1543,48 +1533,6 @@ impl Makers {
 
     fn gone(&mut self, bot: &str) {
         self.by.remove(&Self::key(bot));
-        self.implicit.remove(&Self::key(bot));
-    }
-
-    /// A closed agent can resume without a created event, then wait
-    /// itself or make an agent that waits. Follow the same edges as
-    /// [`above`], including the inferred first lead, reading only gaps.
-    async fn complete(
-        &mut self,
-        client: &Client,
-        bot: &str,
-        projects: &mut HashMap<String, usize>,
-    ) -> agent_client::Result<()> {
-        let mut at = bot.to_owned();
-        for _ in 0..MOST_ABOVE {
-            let key = Self::key(&at);
-            if !self.by.contains_key(&key) && !self.implicit.contains(&key) {
-                let rows = standing::rows(client, std::slice::from_ref(&at)).await?;
-                let row = rows.iter().find(|row| row.name == at);
-                if let Some(project) = row.and_then(project_lead) {
-                    let next = projects.len();
-                    projects.entry(project.to_owned()).or_insert(next);
-                }
-                // A deleted maker falls back to its first lead until a
-                // new creation event gives the name a maker again.
-                self.made(&at, row.map_or("", standing::Agent::maker), projects);
-            }
-            let Some(by) = self.next(&at, projects) else {
-                break;
-            };
-            at = by;
-        }
-        Ok(())
-    }
-
-    fn next(&self, bot: &str, projects: &HashMap<String, usize>) -> Option<String> {
-        match self.of(bot) {
-            Some(by) => Some(by.to_owned()),
-            None if !crate::project::is_lead(bot) => {
-                Some(format!("{}.lead", project_in(bot, projects)))
-            }
-            None => None,
-        }
     }
 
     /// The agent that made `bot`, when one did.
@@ -1606,8 +1554,10 @@ fn above(bot: &str, made_by: &Makers, projects: &HashMap<String, usize>) -> Vec<
     let mut chain: Vec<String> = Vec::new();
     let mut at = bot.to_owned();
     while chain.len() < MOST_ABOVE {
-        let Some(next) = made_by.next(&at, projects) else {
-            break;
+        let next = match made_by.of(&at) {
+            Some(by) => by.to_owned(),
+            None if !crate::project::is_lead(&at) => format!("{}.lead", project_in(&at, projects)),
+            None => break,
         };
         if next == bot || chain.contains(&next) {
             break;
@@ -2137,10 +2087,8 @@ mod tests {
                                         {"name": "site.shut", "bot_id": 3, "running_turn": 2,
                                             "closed_ms": 1}]}),
                                     Some("bots") => json!({"bots": [
-                                        {"name": "site.fix", "bot_id": 4},
                                         {"name": "site.lead", "bot_id": 2},
-                                        {"name": "tally.lead", "bot_id": 1},
-                                        {"name": "tally.readme", "bot_id": 5}], "cursor": 1}),
+                                        {"name": "tally.lead", "bot_id": 1}], "cursor": 1}),
                                     Some("approvals") => json!({"approvals": []}),
                                     _ => json!({}),
                                 };
@@ -2449,23 +2397,6 @@ mod tests {
                                     Some("bots") if request["active"] == true => {
                                         json!({"bots": []})
                                     }
-                                    // A lead resumed, then made a worker after startup.
-                                    Some("bots") if request["names"][0] == "old.lead" => {
-                                        json!({"bots": [{"name": "old.lead",
-                                            "created_by": "home.middle"}]})
-                                    }
-                                    // A closed worker resumed without a created event.
-                                    Some("bots") if request["names"][0] == "site.worker" => {
-                                        json!({"bots": [{"name": "site.worker",
-                                            "created_by": "home.middle"}]})
-                                    }
-                                    Some("bots") if request["names"][0] == "home.middle" => {
-                                        json!({"bots": [{"name": "home.middle",
-                                            "created_by": "home.lead", "closed_ms": 1}]})
-                                    }
-                                    Some("bots") if request["names"][0] == "home.lead" => {
-                                        json!({"bots": [{"name": "home.lead"}]})
-                                    }
                                     // Read by name: closed, made by its task.
                                     Some("bots") if request["names"].is_array() => {
                                         json!({"bots": [{"name": "site.help", "bot_id": 4,
@@ -2573,47 +2504,6 @@ mod tests {
             .map(|(_, _, bot)| bot.clone())
             .collect();
         assert_eq!(bots, ["site.help"]);
-        // The worker and its closed maker were absent at startup. Its
-        // first approval goes to the other project's lead immediately.
-        go.send(at(
-            9,
-            "site.worker",
-            "approval_asked",
-            json!({"call_id": "x3", "tag": "auto"}),
-        ))
-        .unwrap();
-        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.calls.len() == 2))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            waiting.borrow().above["site.worker"],
-            ["home.middle", "home.lead"]
-        );
-        // Its own first lead is inferred. That lead also resumed, so
-        // the inferred edge must lead on to the manager above it.
-        go.send(at(
-            10,
-            "old.new",
-            "created",
-            json!({"created_by":"old.lead"}),
-        ))
-        .unwrap();
-        go.send(at(
-            11,
-            "old.new",
-            "approval_asked",
-            json!({"call_id":"x4","tag":"auto"}),
-        ))
-        .unwrap();
-        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.calls.len() == 3))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            waiting.borrow().above["old.new"],
-            ["old.lead", "home.middle", "home.lead"]
-        );
         drop(open);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3123,97 +3013,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(wish);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_closed_nested_lead_still_places_its_worker_outside_the_parent_project() {
-        let dir = std::env::temp_dir().join(crate::unique("nested-lead"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
-            Some("bots") if request["active"] == true => json!({"bots":[]}),
-            Some("bots") if request["names"].is_array() => {
-                assert_eq!(request["names"], json!(["shop.web.lead"]));
-                json!({"bots":[{"name":"shop.web.lead","closed_ms":1}]})
-            }
-            Some("bots") => json!({"bots":[
-                {"name":"shop.lead"},
-                {"name":"shop.web.page","created_by":"shop.web.lead"}
-            ]}),
-            Some("approvals") => json!({"approvals":[
-                {"bot":"shop.web.page", "turn":1, "call_id":"web", "gates":["manual"]}
-            ]}),
-            _ => json!({}),
-        })
-        .await;
-        let seeded = seed(&client, &dir.join("store.sqlite")).await.unwrap();
-        let (tell, told) = watch::channel(Shared::default());
-        tell_waiting(&seeded.needs, &seeded.order, &seeded.made_by, &tell);
-        let shared = told.borrow();
-        assert_eq!(
-            shared.outside("shop").agents,
-            [(shared.order["shop.web"], "shop.web.page".into())]
-        );
-        assert!(shared.outside("shop.web").agents.is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn seed_passes_open_true_and_still_catches_closed_running() {
-        let dir = std::env::temp_dir().join(crate::unique("elsewhere-seed-open"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("state.sqlite");
-        std::fs::write(&store, b"").unwrap();
-        let bots_requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let seen = bots_requests.clone();
-        let client = crate::tests::daemon_answering(move |request| {
-            if request["op"] == "bots" {
-                seen.lock().unwrap().push(request.clone());
-                if request["active"] == true {
-                    return json!({"bots": [
-                        {"name": "site.closing", "bot_id": 5, "running_turn": 9, "closed_ms": 1}
-                    ], "next_after": null});
-                }
-                if let Some(names) = request["names"].as_array() {
-                    return match names[0].as_str() {
-                        Some("site.middle") => json!({"bots": [
-                            {"name":"site.middle", "created_by":"site.closed", "closed_ms":1}
-                        ]}),
-                        Some("site.closed") => json!({"bots": [
-                            {"name":"site.closed", "created_by":"site.manager", "closed_ms":1}
-                        ]}),
-                        _ => panic!("unexpected lookup {request}"),
-                    };
-                }
-                assert_eq!(
-                    request["open"],
-                    json!(true),
-                    "seed must filter open:true: {request}"
-                );
-                return json!({"bots": [
-                    {"name": "site.child", "bot_id": 2, "created_by":"site.middle"},
-                    {"name": "site.lead", "bot_id": 1},
-                    {"name": "site.manager", "bot_id": 3, "created_by":"site.lead"}
-                ], "next_after": null});
-            }
-            json!({"approvals": [], "relations": [], "next_after": null})
-        })
-        .await;
-        let seeded = seed(&client, &store).await.unwrap();
-        assert!(seeded.closed.contains("site.closing"));
-        let mut shared = Shared::default();
-        shared.above.insert(
-            "site.child".into(),
-            above("site.child", &seeded.made_by, &seeded.order),
-        );
-        assert!(shared.is_below("site.child", "site.manager", &[]));
-        assert!(shared.is_below("site.child", "site.lead", &[]));
-        let asks = bots_requests.lock().unwrap();
-        assert!(asks.iter().any(|r| r["open"] == true && r["name"] == "*.*"));
-        assert!(
-            asks.iter()
-                .any(|r| r["active"] == true && r["name"] == "*.*")
-        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
