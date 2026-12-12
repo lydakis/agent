@@ -5808,6 +5808,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("state.sqlite");
         stopped_behind_a_turn_under_way(&store);
+        // Use the original replay floor in both restarts. A tick as the
+        // first watch ends may save 501; wait it out before resetting.
+        let text = std::fs::read_to_string(cursor_path(&store)).unwrap();
+        let first = text.lines().next().unwrap().to_owned();
         let bots = json!([{"name": "calc.lead", "bot_id": 1},
             {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 7},
             {"name": "shop.lead", "bot_id": 3}]);
@@ -5848,8 +5852,7 @@ mod tests {
             "{owed:?}"
         );
         // Without the checkpoint, the stream starts again before the turn.
-        let text = std::fs::read_to_string(cursor_path(&store)).unwrap();
-        let first = text.lines().next().unwrap().to_owned();
+        held::written();
         std::fs::write(cursor_path(&store), format!("{first}\n")).unwrap();
         let mut replayed = super::tests::service(store.clone(), &[]);
         (replayed.live, replayed.replay_over) = (false, false);
@@ -5859,6 +5862,7 @@ mod tests {
         let (client, events) = replaying(bots, Vec::new(), asked).await;
         replayed.watch(client, events, &mut from_sources).await;
         assert_eq!(afters.recv().await, Some(100));
+        held::written();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
