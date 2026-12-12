@@ -85,20 +85,31 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
         None => return false,
         // A move a stop cut short: finish it, if it is plainly this one's.
         Some(false) => {
-            let Ok(found) = std::fs::symlink_metadata(&record) else {
+            // Never a link, and never a wait on a pipe: what is opened is
+            // what is checked.
+            let Ok(mut file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&record)
+            else {
                 return false;
             };
-            let Ok(text) = std::fs::read_to_string(&record) else {
+            let Ok(found) = file.metadata() else {
                 return false;
             };
+            if !found.is_file() || found.uid() != owner {
+                return false;
+            }
+            let mut text = String::new();
+            if std::io::Read::read_to_string(&mut file, &mut text).is_err() {
+                return false;
+            }
             let Some((store_was, n)) = text.trim_end().rsplit_once(' ') else {
                 return false;
             };
             let aside = named(&index, &format!(".damaged-{n}"));
             let folder = std::fs::symlink_metadata(&aside);
-            if !found.is_file()
-                || found.uid() != owner
-                || store_was != this
+            if store_was != this
                 || n.parse::<u64>().is_err()
                 || !folder.is_ok_and(|folder| folder.is_dir() && folder.uid() == owner)
             {
@@ -159,15 +170,26 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
                     Err(_) => return false,
                 }
             };
+            // Written whole beside it, then named: a stop midway leaves no
+            // record, never part of one. The store's lock keeps it ours.
+            let new = named(&record, ".new");
             let written = std::fs::OpenOptions::new()
                 .write(true)
-                .create_new(true)
+                .create(true)
+                .truncate(false)
                 .mode(0o600)
-                .open(&record)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&new)
                 .and_then(|mut file| {
+                    let found = file.metadata()?;
+                    if !found.is_file() || found.uid() != owner {
+                        return Err(std::io::ErrorKind::InvalidInput.into());
+                    }
+                    file.set_len(0)?;
                     std::io::Write::write_all(&mut file, format!("{this} {n}\n").as_bytes())?;
                     file.sync_all()
-                });
+                })
+                .and_then(|()| std::fs::rename(&new, &record));
             if written.is_err() {
                 return false;
             }

@@ -11345,21 +11345,31 @@ async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
 
 /// A record that is not plainly this store's (another store's, a folder
 /// it names that isn't there, or not a file) leaves everything as it is:
-/// the index unopened, nothing made, and searches walk the store.
+/// the index unopened, nothing made, and searches walk the store. A pipe
+/// no one writes is never waited on.
 #[tokio::test]
 async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
-    for (case, record_is) in [
-        ("another store's", Some("1 2 1\n".to_owned())),
-        ("a folder not there", None),
-        ("a folder", Some(String::new())),
+    for case in [
+        "another store's",
+        "a folder not there",
+        "a folder",
+        "a pipe",
     ] {
         let (searches, expected, theirs) = with_a_bad_index();
         let index = history_index::path(&searches.path);
         let record = searches.path.with_file_name("state.sqlite-index.aside");
-        match record_is {
-            Some(text) if text.is_empty() => std::fs::create_dir(&record).unwrap(),
-            Some(text) => std::fs::write(&record, text).unwrap(),
-            None => std::fs::write(&record, format!("{} 7\n", store_id(&searches))).unwrap(),
+        match case {
+            "another store's" => std::fs::write(&record, "1 2 1\n").unwrap(),
+            "a folder not there" => {
+                std::fs::write(&record, format!("{} 7\n", store_id(&searches))).unwrap()
+            }
+            "a folder" => std::fs::create_dir(&record).unwrap(),
+            _ => {
+                let name = std::ffi::CString::new(record.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: `name` is a NUL-terminated path that outlives the call.
+                let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+                assert_eq!(made, 0);
+            }
         }
         let store = searched(&searches, &expected).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -11369,6 +11379,31 @@ async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
         assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
         drop(store);
     }
+}
+
+/// A stop while the record was being written leaves no record, only what
+/// it was written into: the next open sets the index aside in a folder of
+/// its own and builds it again.
+#[tokio::test]
+async fn a_record_cut_off_while_written_is_never_read() {
+    let (searches, expected, theirs) = with_a_bad_index();
+    std::fs::create_dir(searches.path.with_file_name("state.sqlite-index.damaged-1")).unwrap();
+    let new = searches.path.with_file_name("state.sqlite-index.aside.new");
+    std::fs::write(&new, b"12 3").unwrap();
+    let _store = searched(&searches, &expected).await;
+    built_again(&history_index::path(&searches.path)).await;
+    assert_eq!(
+        beside(&searches),
+        ["state.sqlite-index.damaged-2/state.sqlite-index"]
+    );
+    assert!(!new.exists());
+    assert!(
+        !searches
+            .path
+            .with_file_name("state.sqlite-index.aside")
+            .exists()
+    );
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
 }
 
 /// A healthy index stays where it is, whatever else is named like a
