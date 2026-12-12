@@ -2906,6 +2906,7 @@ impl Session {
                 // result says happens meanwhile.
                 if name == asks::TOOL
                     && !failed
+                    && !reactions::refused_text(&shown)
                     && agent.forms.load(Ordering::Relaxed)
                     && let Some(turn) = turn
                     && let Some(ask) = asks::call(&asks::id(turn, &call), &arguments)
@@ -6850,6 +6851,35 @@ mod tests {
         session.adopt(&agent, &client, "calc.fix", None).await;
         assert_eq!(agent.sessions.lock().unwrap().len(), 0);
         assert_eq!(written(&agent), Vec::<Value>::new());
+    }
+
+    /// An ask the tool refused put no question: no form is put.
+    #[tokio::test]
+    async fn a_refused_ask_puts_no_form() {
+        let agent = test_agent();
+        agent.forms.store(true, Ordering::Relaxed);
+        let client = crate::tests::daemon_answering(|asked| {
+            let refused = json!({"error": {"code": "ask_refused", "detail": "invalid_arguments"}});
+            let item = json!({"type": "function_call_output", "call_id": "c1",
+                "output": refused.to_string()});
+            json!({"items": [{"node": asked["nodes"][0], "item": item}]})
+        })
+        .await;
+        let bot = "calc.lead";
+        let session = bound_session(&agent, "s1", client, bot, None);
+        let asked = json!({"question": "SQLite or Redis?", "options": [{"label": "SQLite"}]});
+        let started = json!({"call_id": "c1", "name": asks::TOOL, "arguments": asked.to_string()});
+        session
+            .on(&agent, &event("tool_started", bot, 7, started))
+            .await;
+        let done = json!({"call_id": "c1", "node": 5});
+        session
+            .on(&agent, &event("tool_completed", bot, 7, done))
+            .await;
+        assert!(
+            !(written(&agent).iter()).any(|m| m["method"] == "elicitation/create"),
+            "no form"
+        );
     }
 
     /// A question settled waits on the person no more: its form is taken

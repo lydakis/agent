@@ -737,7 +737,7 @@ When opened inside **Rex**, **Herdr**, or **cmux**, Sonny gives each project one
 - **Tab cap (`most_task_tabs = 32`):** Past the limit, Sonny closes the least-recently-used tab—never closing unread, failed, or needs-you tabs (`~/.agent/sonny/used/`, `held/`, `aside/`).
 - **Active terminal tracking:** Agents act in whichever terminal window you last interacted with (`~/.agent/sonny/places`; agents query this via `sonny where`). Use `--rex-host HOST` for remote Rex or `--no-layout` to disable multiplexer integration.
 - **Multiplexer details:**
-  - **Rex:** Reports OSC 7501 status (`working`, `waiting`, `done`), and its resume command over OSC 7577, so Rex runs Sonny on the same agent again after a restart.
+  - **Rex:** An automatic tab title follows the full agent name, including after Projects or `/switch`. It says **Sonny Sky** for `sonny sky` or while `/sky` is showing, then returns to the agent. Rex chooses which program titles and icons to display. A custom tab name can take precedence; clear it in Rex to return to automatic titles. Sonny sends [program status](https://www.superlogical.com/rex/docs/build/program-status#keys) (OSC 7501, `app=sonny`) separately from the title (OSC 2) and the resume command (OSC 7577). The app identifier can help Rex choose an icon, but does not supply artwork.
   - **Herdr:** Registers each agent via `herdr pane report-agent` (`Sonny: NAME`), supports `herdr agent wait`/`prompt`, and restores the exact bot on Herdr restart.
   - **cmux:** Emits OSC 7501/777 sidebar status and notifications, sets `cmux surface resume set` for relaunch recovery. Enable **Settings → Automation → Automation mode** in cmux so daemon-hosted agents can control cmux tabs.
 - **Skills:** Sonny installs `rex-windows`, `herdr-panes`, or `cmux-tabs` for detected multiplexers.
@@ -1229,6 +1229,31 @@ off and leaves the guess as it was.
 ### Pictures and links
 
 Press `Ctrl+V` to paste a clipboard image, or drag/paste an image file path; attached images appear as `[Image #N]` (PNGs > 1568px auto-scale). Click URLs or file paths (or `Cmd+click` / `Ctrl+click`) to open them.
+
+**Web links on another computer.** For an ordinary click on an HTTP or
+HTTPS link, Sonny runs the program named by `BROWSER` with the URL as
+its only argument. Use one executable name or path, not a shell command.
+If it fails, Sonny shows the error instead of opening the link on the host.
+With `BROWSER` unset or empty, the usual system or headless route applies.
+File previews and the terminal's own link gesture are separate.
+
+In Rex, `BROWSER=rex-open sonny` uses the Rex client for just that
+invocation. Check `command -v rex-open` first: a Mac may have only
+`rex`, even when it supports `rex open`. In that case give the same
+executable its `rex-open` name in a private directory for the session:
+
+```sh
+(
+  dir=$(mktemp -d) || exit 1
+  trap 'rm -f "$dir/rex-open"; rmdir "$dir"' EXIT
+  ln -s "$(command -v rex)" "$dir/rex-open" || exit 1
+  BROWSER="$dir/rex-open" sonny
+)
+```
+
+Rex chooses the client; see `rex help open` if more than one is connected.
+
+![Sonny reports a web opener's failure without opening on the host](../docs/sonny/open-browser.png)
 
 <details>
 <summary><strong>Full details: pictures and links</strong></summary>
