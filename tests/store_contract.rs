@@ -11078,6 +11078,46 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
     }
 }
 
+/// A broken derivative must not strand an intact store. Open the whole
+/// store, so this exercises the first reader as well as the indexer.
+#[tokio::test]
+async fn a_bad_index_header_leaves_the_store_searchable_without_rewriting_the_index() {
+    let searches = Searches::every().next().unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    searched_turn(&mut db, "Bob", "k2", "second", "another NEEDLE", true);
+    let expected = db.history_search("Bob", "needle", None, false).unwrap();
+    assert_eq!(expected["matches"].as_array().unwrap().len(), 2);
+    drop(db);
+
+    let index = history_index::path(&searches.path);
+    let bad = [0x55; 4096];
+    std::fs::write(&index, bad).unwrap();
+    assert!(history_index::Indexer::open(&searches.path).is_err());
+    let (store, _publications) = Store::open(&searches.path).await.unwrap();
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found, expected);
+    assert_eq!(std::fs::read(&index).unwrap(), bad);
+}
+
+#[tokio::test]
+async fn a_bad_primary_header_still_fails_without_resetting_the_store() {
+    let searches = Searches::every().next().unwrap();
+    let bad = [0x55; 4096];
+    std::fs::write(&searches.path, bad).unwrap();
+    let Err(error) = Store::open(&searches.path).await else {
+        panic!("a malformed primary store was accepted");
+    };
+    assert_eq!(error.code, "storage_error");
+    assert_eq!(std::fs::read(&searches.path).unwrap(), bad);
+}
+
 /// An index that is a link is never opened: what it points to stays as it
 /// was, and searches read the store as before.
 #[test]
