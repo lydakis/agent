@@ -21,8 +21,9 @@
 //! two windows' looks, or a look and the scheduler, never undo each other.
 //!
 //! The person is back for a lead when they look at it: use its window, open
-//! it, switch to it, or write to it through `sonny acp` ([`here`]). Only that
-//! lead hears so then: as a steer, when it heard anything while they were
+//! it, switch to it, or write to it through `sonny acp` ([`here`]), or when
+//! they answer its question, or one of an agent under it, in any window
+//! ([`answered`]). Only that lead hears so then: as a steer, when it heard anything while they were
 //! away, which answers with what it kept, else attached. Every other lead
 //! stays away until they look at it, however long, and its back note covers
 //! all it kept until then; one still away when they go again is not told
@@ -489,6 +490,48 @@ pub async fn back(bot: Option<String>) {
     }
 }
 
+/// The person answered `asker`'s question just now, from a window: back
+/// for the lead it belongs to, the asker when it is a lead, else the lead
+/// up its line, as if they looked at it, off the caller's thread. Only
+/// that lead hears so. With no lead away, nothing is read of the daemon.
+/// An answer through `sonny acp` is not one: they may be on their phone.
+pub fn answered(asker: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let asker = asker.to_owned();
+    runtime.spawn(async move {
+        let locked = || {
+            let _lock = lock().ok()?;
+            read_away()
+        };
+        let Ok(Some(away)) = tokio::task::spawn_blocking(locked).await else {
+            return;
+        };
+        if let Ok(client) = connect(&away.socket).await {
+            let _ = back_for(&client, &asker, &away).await;
+        }
+    });
+}
+
+/// Tell the lead `asker` belongs to that the person is back, when it is
+/// one told they are away ([`answered`]).
+async fn back_for(client: &Client, asker: &str, away: &Away) -> Result<(), String> {
+    let lead = match away.leads.contains_key(asker) {
+        true => asker.to_owned(),
+        false => (crate::asked::lead(client, asker).await?["name"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    match away.leads.get(&lead) {
+        Some(kept) => tell_back(client, &lead, *kept).await,
+        None => Ok(()),
+    }
+}
+
 /// Touch the presence file; then `bot`, when it is a lead told the person
 /// is away, with its daemon's socket and its absence.
 fn touch(bot: Option<String>) -> Option<(PathBuf, String, Lead)> {
@@ -698,6 +741,54 @@ mod tests {
         })
         .unwrap();
         assert!(read_away().is_none());
+    }
+
+    /// An answer to a question of an agent under a lead away brings the
+    /// person back for that lead alone: one back note to it, none to
+    /// another lead away, and none for an asker whose lead is not away.
+    #[tokio::test]
+    async fn an_answer_brings_the_person_back_for_the_askers_lead_alone() {
+        let submitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = submitted.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            let bot = |id: i64, by: Option<(&str, i64)>| {
+                json!({"bot_id": id, "created_by": by.map(|(b, _)| b),
+                    "created_by_id": by.map(|(_, i)| i)})
+            };
+            match (request["op"].as_str(), request["bot"].as_str()) {
+                (Some("inspect"), Some("shop.check")) => bot(3, Some(("shop.fix", 2))),
+                (Some("inspect"), Some("shop.fix")) => bot(2, Some(("shop.lead", 1))),
+                (Some("inspect"), Some("shop.lead")) => bot(1, None),
+                (Some("inspect"), Some("web.fix")) => bot(5, Some(("web.lead", 4))),
+                (Some("inspect"), Some("web.lead")) => bot(4, None),
+                (Some("bots"), _) => json!({"bots": [{"name": request["name"],
+                    "running_turn": null, "last": null}]}),
+                (Some("submit"), _) => {
+                    seen.lock().unwrap().push(request.clone());
+                    json!({"message": 9})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let lead = Lead {
+            since_ms: AT,
+            told: true,
+        };
+        let away = Away {
+            since_ms: AT,
+            leads: BTreeMap::from([("shop.lead".into(), lead), ("calc.lead".into(), lead)]),
+            socket: PathBuf::from("/tmp/agent.sock"),
+        };
+        // Answered from the superlead's window, a helper of a task's.
+        back_for(&client, "shop.check", &away).await.unwrap();
+        // web.lead was not told they went: nothing to say.
+        back_for(&client, "web.fix", &away).await.unwrap();
+        let submitted = submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 1, "{submitted:?}");
+        assert_eq!(submitted[0]["bot"], "shop.lead");
+        assert_eq!(submitted[0]["prompt"], back_note(AT));
+        assert_eq!(submitted[0]["request_id"], format!("sonny-back-{AT}"));
     }
 
     #[test]
