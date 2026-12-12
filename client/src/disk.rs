@@ -1,6 +1,15 @@
 //! User-available disk space for an open directory. Call on a blocking
 //! worker. File sizes cannot tell how many blocks clones share.
-use std::{fs::File, io, os::fd::AsRawFd};
+use std::{
+    fs::File,
+    io,
+    ops::Range,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
@@ -32,6 +41,190 @@ impl Reading {
             available,
             capacity,
         })
+    }
+}
+
+/// A launch condition, not a reservation. Every existing holder counts
+/// against the new caller's limits, whatever condition admitted it.
+#[derive(Debug, Copy, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub device: u64,
+    pub min_free_bytes: u64,
+    pub bytes_per_active: u64,
+    pub max_parallel: usize,
+}
+
+impl Limits {
+    /// The floor, additional bytes per holder and maximum must be positive.
+    pub fn valid(self) -> bool {
+        self.min_free_bytes != 0 && self.bytes_per_active != 0 && self.max_parallel != 0
+    }
+
+    /// Include the new holder. Subtract the floor before dividing to
+    /// avoid computing an overflowing product of holder count and bytes.
+    pub fn parallelism(self, room: Reading) -> usize {
+        if !self.valid() || room.available < self.min_free_bytes {
+            return 0;
+        }
+        let extra = (room.available - self.min_free_bytes) / self.bytes_per_active;
+        extra.min((self.max_parallel - 1) as u64) as usize + 1
+    }
+}
+
+/// Keep until teardown. Closing the last descriptor releases the permit,
+/// including on process exit. No cleanup jobs, counters or expiry timers.
+#[must_use = "dropping the permit releases the slot"]
+#[derive(Debug)]
+pub struct Permit {
+    _file: File,
+}
+
+/// Try once from a blocking worker. Stores with the same home share
+/// per-device permits. Return None on contention or insufficient space;
+/// an unsupported filesystem is an error, never an unguarded grant.
+pub fn claim(folder: &File, limits: Limits) -> io::Result<Option<Permit>> {
+    let run = crate::config::run()
+        .filter(|p| p.is_absolute())
+        .ok_or(io::ErrorKind::NotFound)?;
+    claim_in(
+        folder,
+        limits,
+        &run.join(format!("disk-{:x}.lock", limits.device)),
+    )
+}
+
+fn claim_in(folder: &File, limits: Limits, path: &Path) -> io::Result<Option<Permit>> {
+    let volume = folder.metadata()?;
+    if !limits.valid() || !volume.is_dir() || volume.dev() != limits.device {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // Byte 0 serializes claimers. During the scan other holders can
+    // disappear but none can arrive: an overcount only defers a claim.
+    if let Err(e) = lock(&file, 0, WRITE) {
+        return match e.raw_os_error() {
+            Some(libc::EACCES | libc::EAGAIN) => Ok(None),
+            _ => Err(e),
+        };
+    }
+    let limit = limits.parallelism(Reading::of(folder)?);
+    let Some(slot) = vacant(limit, |range| conflict(&file, range))? else {
+        return Ok(None);
+    };
+    lock(&file, slot, WRITE)?;
+    lock(&file, 0, UNLOCK)?;
+    Ok(Some(Permit { _file: file }))
+}
+
+// These constants are c_int on Linux and c_short on macOS.
+const WRITE: libc::c_short = libc::F_WRLCK as _;
+const UNLOCK: libc::c_short = libc::F_UNLCK as _;
+type Offset = libc::off_t;
+
+/// GETLK may name *any* conflicting lock. Search on both sides of it,
+/// recursing only on the shorter side (at most one frame per offset bit).
+/// At most 2H+1 probes for H live holders, regardless of historical peak,
+/// gaps or the caller's maximum. Stop as soon as no grant is possible.
+fn vacant(
+    limit: usize,
+    mut probe: impl FnMut(Range<Offset>) -> io::Result<Option<Offset>>,
+) -> io::Result<Option<Offset>> {
+    fn scan(
+        mut range: Range<Offset>,
+        left: &mut usize,
+        free: &mut Option<Offset>,
+        probe: &mut impl FnMut(Range<Offset>) -> io::Result<Option<Offset>>,
+    ) -> io::Result<()> {
+        while *left != 0 && !range.is_empty() {
+            let Some(at) = probe(range.clone())? else {
+                *free = Some(range.start);
+                break;
+            };
+            *left -= 1;
+            let (a, b) = (range.start..at, at + 1..range.end);
+            let (small, large) = if at - range.start < range.end - at {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if !small.is_empty() {
+                scan(small, left, free, probe)?;
+            }
+            range = large;
+        }
+        Ok(())
+    }
+    let mut left = limit;
+    let mut free = None;
+    scan(1..Offset::MAX, &mut left, &mut free, &mut probe)?;
+    Ok(if left == 0 { None } else { free })
+}
+
+fn conflict(file: &File, range: Range<Offset>) -> io::Result<Option<Offset>> {
+    let found = record(file, libc::F_OFD_GETLK, WRITE, range.clone())?;
+    if found.l_type == UNLOCK {
+        return Ok(None);
+    }
+    if found.l_type != WRITE
+        || libc::c_int::from(found.l_whence) != libc::SEEK_SET
+        || found.l_len != 1
+        || !range.contains(&found.l_start)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(found.l_start))
+}
+
+fn lock(file: &File, byte: Offset, kind: libc::c_short) -> io::Result<()> {
+    record(file, libc::F_OFD_SETLK, kind, byte..byte + 1).map(|_| ())
+}
+
+fn record(
+    file: &File,
+    command: libc::c_int,
+    kind: libc::c_short,
+    range: Range<Offset>,
+) -> io::Result<libc::flock> {
+    // SAFETY: zero initializes every field; OFD requests require l_pid=0.
+    let mut request: libc::flock = unsafe { std::mem::zeroed() };
+    request.l_type = kind;
+    request.l_whence = libc::SEEK_SET as _;
+    request.l_start = range.start;
+    request.l_len = range.end - range.start;
+    // SAFETY: file is open and the initialized flock remains writable
+    // through this synchronous call. Neither command waits for a lock.
+    if unsafe { libc::fcntl(file.as_raw_fd(), command, &mut request) } == 0 {
+        return Ok(request);
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(code)
+            if [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "volume permits require open-file-description locks",
+            ))
+        }
+        _ => Err(e),
     }
 }
 
@@ -72,6 +265,16 @@ mod tests {
     }
 
     #[test]
+    fn unordered_conflicts_count_both_sides_of_the_first_result() {
+        let occupied = [100, 1, Offset::MAX - 1, 4];
+        let query =
+            |range: Range<Offset>| Ok(occupied.iter().copied().find(|at| range.contains(at)));
+        assert!(vacant(4, query).unwrap().is_none());
+        let free = vacant(5, query).unwrap().unwrap();
+        assert!(!occupied.contains(&free));
+    }
+
+    #[test]
     fn a_claim_probes_only_live_permits_even_after_a_burst() {
         let home = crate::test_home::made().unwrap();
         let folder = File::open(home).unwrap();
@@ -87,7 +290,7 @@ mod tests {
             claim(1).is_none(),
             "a high lock counts after lower ones close"
         );
-        let file = File::open(&path).unwrap();
+        let file = File::options().read(true).write(true).open(&path).unwrap();
         let probes = || {
             let mut calls = 0;
             assert!(
