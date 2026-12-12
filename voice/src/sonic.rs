@@ -87,16 +87,20 @@ impl Endpoint {
         &self,
         model: &str,
         setup: &[Value],
-        prefetched: Option<tokio::sync::oneshot::Receiver<agent_client::aws::Result<Arc<Keys>>>>,
+        prefetched: Option<tokio::sync::oneshot::Receiver<agent_client::aws::Result<()>>>,
     ) -> Result<Connection, Failure> {
-        let keys = match prefetched {
-            Some(rx) => match rx.await {
-                Ok(res) => res,
-                Err(_) => self.aws.current().await,
-            },
-            None => self.aws.current().await,
+        // Mic permission can take longer than the lifetime of the keys.
+        // Keep the prefetch error, but always sign with the current keys.
+        if let Some(rx) = prefetched
+            && let Ok(Err(e)) = rx.await
+        {
+            return Err(Failure::new("no_credentials", e.detail.unwrap_or(e.code)));
         }
-        .map_err(|e| Failure::new("no_credentials", e.detail.unwrap_or(e.code)))?;
+        let keys = self
+            .aws
+            .current()
+            .await
+            .map_err(|e| Failure::new("no_credentials", e.detail.unwrap_or(e.code)))?;
         let mut url = self.base.clone();
         url.set_path(&format!(
             "/model/{}/invoke-with-bidirectional-stream",

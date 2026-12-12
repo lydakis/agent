@@ -1122,6 +1122,24 @@ async fn a_device_failure_ends_the_session_with_its_code() {
     );
 }
 
+#[tokio::test]
+async fn successful_prefetch_does_not_authorize_expired_keys_after_the_mic_prompt() {
+    let mut expired = keys();
+    expired.expires = Some(UNIX_EPOCH);
+    let endpoint = Endpoint {
+        base: url::Url::parse("http://127.0.0.1:0").unwrap(),
+        http: sonic::client().unwrap(),
+        aws: Arc::new(Aws::fixed("us-east-1", "bedrock", expired)),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(Ok(())).unwrap();
+    let Err(error) = endpoint.open("test", &[], Some(rx)).await else {
+        panic!("expired keys should stop the connection")
+    };
+    assert_eq!(error.code, "no_credentials");
+    assert_eq!(error.detail, "provider_aws_credentials_expired");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_voice_waits_on_the_person_asked_for_the_mic_however_long_they_take() {
     let mut mock = mock(None).await;

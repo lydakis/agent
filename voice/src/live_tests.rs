@@ -696,3 +696,30 @@ async fn split_send_and_recv_delivers_downlink_speech_during_large_uplink_burst(
     }
     assert_eq!(received, big);
 }
+
+#[tokio::test]
+async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
+    let (up, mut pending) = mpsc::channel(1);
+    let (_down, down) = mpsc::unbounded_channel();
+    let conn = live::LiveConn {
+        up,
+        down,
+        tasks: [tokio::spawn(async {}), tokio::spawn(async {})],
+    };
+    assert!(conn.send_mic(&[1]));
+    for _ in 0..100 {
+        assert!(conn.send_mic(&[2]));
+    }
+    let Some(live::LiveUp::Text(first)) = pending.recv().await else {
+        panic!("expected a microphone event")
+    };
+    assert_eq!(first, live::mic_event(&[1]).to_string());
+    assert!(pending.is_empty());
+    assert!(conn.send_mic(&[3]));
+    let Some(live::LiveUp::Text(next)) = pending.recv().await else {
+        panic!("expected a microphone event")
+    };
+    assert_eq!(next, live::mic_event(&[3]).to_string());
+    drop(pending);
+    assert!(!conn.send_mic(&[4]));
+}

@@ -330,9 +330,7 @@ impl Session {
 
     fn open_with(
         &mut self,
-        prefetched: Option<
-            oneshot::Receiver<agent_client::aws::Result<Arc<agent_client::aws::Keys>>>,
-        >,
+        prefetched: Option<oneshot::Receiver<agent_client::aws::Result<()>>>,
     ) -> oneshot::Receiver<Result<Opened, Failure>> {
         let prompt = self.name("prompt");
         let audio = self.name("audio");
@@ -487,9 +485,9 @@ impl Session {
         let (creds_tx, creds_rx) = oneshot::channel();
         let aws = Arc::clone(&self.endpoint.aws);
         tokio::spawn(async move {
-            let _ = creds_tx.send(aws.current().await);
+            let _ = creds_tx.send(aws.current().await.map(|_| ()));
         });
-        let mut prefetched_keys = Some(creds_rx);
+        let mut prefetch = Some(creds_rx);
         let mut opening = None;
         let mut heard_mic = false;
         // The system asking the person for the mic: the voice waits on
@@ -609,7 +607,7 @@ impl Session {
                         }
                         if !heard_mic {
                             heard_mic = true;
-                            opening = Some(self.open_with(prefetched_keys.take()));
+                            opening = Some(self.open_with(prefetch.take()));
                         }
                         let frame = match self.muted {
                             // Sonic needs audio all along: silence while muted.

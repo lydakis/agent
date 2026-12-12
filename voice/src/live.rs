@@ -346,8 +346,8 @@ impl Live {
                         took(since.elapsed()),
                         self.start.told().len()
                     );
-                    let live_conn = LiveConn::new(ws);
-                    if !live_conn.send(&hello) {
+                    let live_conn = LiveConn::new(ws, self.audio.from.max_capacity());
+                    if !live_conn.send(&hello).await {
                         return self.fail(Failure::new("network", "the connection closed"));
                     }
                     starting.as_mut().reset(Instant::now() + CONNECT);
@@ -415,7 +415,7 @@ impl Live {
                     match (conn.as_ref(), started) {
                         (Some(live_conn), true) => {
                             for event in sends {
-                                if !live_conn.send(&event) {
+                                if !live_conn.send(&event).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -458,7 +458,7 @@ impl Live {
                             .collect();
                         match (conn.as_ref(), started) {
                             (Some(live_conn), true) => {
-                                if !live_conn.send(&mic_event(&samples)) {
+                                if !live_conn.send_mic(&samples) {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -519,12 +519,12 @@ impl Live {
                             let opening = std::mem::take(&mut self.opening);
                             let queued = std::mem::take(&mut self.queued);
                             for samples in opening {
-                                if !live_conn.send(&mic_event(&samples)) {
+                                if !live_conn.send(&mic_event(&samples)).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
                             for event in queued {
-                                if !live_conn.send(&event) {
+                                if !live_conn.send(&event).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -686,31 +686,34 @@ enum LiveDown {
 /// A split WebSocket connection: uplink writer and downlink reader run as
 /// independent tasks, matching `sonic::Connection`.
 struct LiveConn {
-    up: mpsc::UnboundedSender<LiveUp>,
+    up: mpsc::Sender<LiveUp>,
     down: mpsc::UnboundedReceiver<LiveDown>,
     tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
 impl LiveConn {
-    fn new(ws: Socket) -> Self {
+    fn new(ws: Socket, depth: usize) -> Self {
         let (mut sink, mut stream) = ws.split();
-        let (up_tx, mut up_rx) = mpsc::unbounded_channel::<LiveUp>();
+        let (up_tx, mut up_rx) = mpsc::channel::<LiveUp>(depth);
         let (down_tx, down_rx) = mpsc::unbounded_channel::<LiveDown>();
         let up_err = down_tx.clone();
         let up_task = tokio::spawn(async move {
             while let Some(item) = up_rx.recv().await {
-                let res = match item {
-                    LiveUp::Text(text) => sink.send(Message::text(text)).await,
-                    LiveUp::Pong(data) => sink.send(Message::Pong(data)).await,
+                let message = match item {
+                    LiveUp::Text(text) => Message::text(text),
+                    LiveUp::Pong(data) => Message::Pong(data),
                     LiveUp::Close => {
                         let _ = sink.close().await;
                         return;
                     }
                 };
-                if let Err(e) = res {
-                    let _ = up_err.send(LiveDown::Closed(format!("send error: {e}")));
-                    return;
-                }
+                let why = match tokio::time::timeout(CONNECT, sink.send(message)).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => format!("send error: {e}"),
+                    Err(_) => "send timed out".into(),
+                };
+                let _ = up_err.send(LiveDown::Closed(why));
+                return;
             }
         });
         let pong_tx = up_tx.clone();
@@ -723,7 +726,7 @@ impl LiveConn {
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
-                        let _ = pong_tx.send(LiveUp::Pong(data));
+                        let _ = pong_tx.send(LiveUp::Pong(data)).await;
                     }
                     Some(Ok(Message::Close(frame))) => {
                         let _ = down_tx.send(LiveDown::Closed(format!("close frame: {frame:?}")));
@@ -748,8 +751,20 @@ impl LiveConn {
         }
     }
 
-    fn send(&self, event: &Value) -> bool {
-        self.up.send(LiveUp::Text(event.to_string())).is_ok()
+    // Control events and speech captured during setup stay in order.
+    async fn send(&self, event: &Value) -> bool {
+        self.up.send(LiveUp::Text(event.to_string())).await.is_ok()
+    }
+
+    // Match the device queue: drop a live frame when the writer falls
+    // behind, keeping downlink speech and window commands responsive.
+    fn send_mic(&self, samples: &[i16]) -> bool {
+        match self.up.try_reserve() {
+            Ok(slot) => slot.send(LiveUp::Text(mic_event(samples).to_string())),
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+        true
     }
 
     /// Closes the session as OpenAI asks: `session.close`, then whatever
@@ -757,7 +772,7 @@ impl LiveConn {
     async fn close(mut self, started: bool) {
         if started {
             let close = json!({"type": "session.close", "event_id": "close"});
-            if self.send(&close) {
+            if self.up.try_send(LiveUp::Text(close.to_string())).is_ok() {
                 let _ = tokio::time::timeout(CLOSING, async {
                     while let Some(item) = self.down.recv().await {
                         match item {
@@ -775,7 +790,7 @@ impl LiveConn {
                 .await;
             }
         }
-        let _ = self.up.send(LiveUp::Close);
+        let _ = self.up.try_send(LiveUp::Close);
         let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.tasks[0]).await;
     }
 }
