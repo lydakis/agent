@@ -249,6 +249,7 @@ fn trial(corpus: &Connection, path: &Path, compressed: bool, codec: Codec) -> Re
     let read_ms = start.elapsed().as_secs_f64() * 1000.0;
     let read_cpu_ms = (cpu_seconds() - cpu) * 1000.0;
     micros.sort_by(f64::total_cmp);
+    let percentile = |p: usize| micros[(micros.len() * p).div_ceil(100) - 1];
     // Verify every original byte after reopen, outside measurement windows.
     let mut rows = source.query([])?;
     while let Some(row) = rows.next()? {
@@ -267,8 +268,8 @@ fn trial(corpus: &Connection, path: &Path, compressed: bool, codec: Codec) -> Re
         json!({"compressed":compressed,"objects":metadata.len(),"chunked_objects":chunked,
         "payload_bytes":payload_bytes,"database_bytes":database_bytes,"wal_bytes_at_end":wal_bytes,
         "write_ms":write_ms,"write_cpu_ms":write_cpu_ms,"checkpoint_ms":checkpoint_ms,
-        "read_ms":read_ms,"read_cpu_ms":read_cpu_ms,"read_p50_us":micros[2048],
-        "read_p95_us":micros[3891],"round_trip_verified":true}),
+        "read_ms":read_ms,"read_cpu_ms":read_cpu_ms,"read_p50_us":percentile(50),
+        "read_p95_us":percentile(95),"round_trip_verified":true}),
     )
 }
 

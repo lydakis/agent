@@ -11,13 +11,13 @@ release build.
 import json
 import os
 import shutil
-import statistics
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
+from bench.events import nearest_rank
 from tests.test_steps import ROOT, DaemonStepTests
 
 N = int(os.environ.get('N', '30'))
@@ -62,8 +62,8 @@ class Bench(DaemonStepTests):
             pid = client.process.pid
             mem = dict(memory(pid))
             times.sort()
-            results[name] = {'p50_ms': round(statistics.median(times), 2),
-                             'p90_ms': round(times[int(len(times) * .9) - 1], 2),
+            results[name] = {'p50_ms': round(nearest_rank(times, 50), 2),
+                             'p90_ms': round(nearest_rank(times, 90), 2),
                              'max_ms': round(times[-1], 2), 'reply_bytes': sizes[-1], **mem}
             self.answer(client, turn)
             client.finished(turn)
