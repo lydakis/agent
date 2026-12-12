@@ -583,10 +583,6 @@ struct Options {
     window_place: Option<String>,
     /// Which of the folder's leads to open, with no `--agent`.
     lead: project::Pick,
-    /// The file holding the person's first message to the agent `/new`
-    /// made, sent once this window is set up: a file, as a message can
-    /// be longer than one argument may.
-    send: Option<PathBuf>,
     /// The file holding what was typed in the composer of the window this
     /// one reopened after an update, put back in its composer unsent.
     draft: Option<PathBuf>,
@@ -3939,7 +3935,7 @@ fn parse() -> Result<Options, String> {
         (None, None, None, false, None, None);
     let (mut layout, mut rex_host, mut sound) = (true, None, true);
     let (mut side, mut embedded) = (None, false);
-    let (mut window_place, mut send, mut draft, mut reopened) = (None, None, None, false);
+    let (mut window_place, mut draft, mut reopened) = (None, None, false);
     let mut updated_from = None;
     let (mut land, mut before) = (false, None);
     let (mut turn, mut land_ask) = (None, None);
@@ -3971,7 +3967,6 @@ fn parse() -> Result<Options, String> {
             // Unlisted: how `/switch` hands the window's place on.
             "--window-place" => window_place = Some(value()?),
             // Unlisted: how `/new` hands the agent it made its first message.
-            "--send-file" => send = Some(PathBuf::from(value()?)),
             // Unlisted: how a window reopens on a Sonny installed while it
             // was open, with what was typed in its composer.
             "--draft-file" => draft = Some(PathBuf::from(value()?)),
@@ -4031,7 +4026,6 @@ fn parse() -> Result<Options, String> {
         embedded,
         window_place,
         lead,
-        send,
         draft,
         reopened,
         updated_from,
@@ -4088,8 +4082,8 @@ fn reopen_from(given: &[String], bot: &str) -> Vec<String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--new" | "--reopened" | "--land" => {}
-            "--folder" | "--lead" | "--agent" | "--window-place" | "--send-file"
-            | "--draft-file" | "--before" | "--updated-from" | "--turn" | "--land-ask" => {
+            "--folder" | "--lead" | "--agent" | "--window-place" | "--draft-file" | "--before"
+            | "--updated-from" | "--turn" | "--land-ask" => {
                 args.next();
             }
             "--new-lead" => {
@@ -4601,10 +4595,6 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
         }
         if let Some(place) = place {
             args.extend(["--window-place".into(), mux::Place::encode(&place)]);
-        }
-        let first = app.send_after.take();
-        if let Some(first) = &first {
-            args.extend(["--send-file".into(), first.display().to_string()]);
         }
         // The next window uses this runtime's terminal, not a new
         // process. Keep what it will need in memory, not a draft file.
@@ -5119,12 +5109,6 @@ fn open_as_updated(program: &std::path::Path, started_in: Option<&std::path::Pat
         "could not open the updated Sonny at {}: {error}",
         program.display()
     )
-}
-
-/// Keeps `brief`, a new lead's first message, in a file of the person's
-/// own beside `store` for its window to send: its path.
-fn first_message(store: &std::path::Path, brief: &str) -> Result<PathBuf, String> {
-    kept_text(store, "first", brief)
 }
 
 /// Keeps `text` in a file of the person's own beside `store`, named for
@@ -8487,9 +8471,8 @@ struct App {
     menu_moved: bool,
     /// `/new`, its lists over the composer, then its first message in it.
     making: Option<new::Making>,
-    /// The file with the first message for the agent this window becomes,
-    /// which its window sends once set up.
-    send_after: Option<PathBuf>,
+    /// Only the new lead on this creation receipt may take this message.
+    first_to: Option<switch_draft::First>,
     /// Ctrl+R: the prompts sent before, narrowed by what is typed.
     searching: Option<Search>,
     /// `/config`, open over the composer.
@@ -10633,7 +10616,7 @@ impl App {
             reaching: None,
             agents: None,
             making: None,
-            send_after: None,
+            first_to: None,
             switch: None,
             switch_sent: None,
             pace_sent: None,
@@ -10786,26 +10769,6 @@ impl App {
         if let Some(said) = updated_notice(&self.options) {
             self.notice = Some(said);
         }
-        // The first message `/new` was given, sent as the person wrote it:
-        // a message as it is, never a command or a shell line typed anew.
-        if let Some(file) = self.options.send.take() {
-            let first = std::fs::read_to_string(&file);
-            let _ = std::fs::remove_file(&file);
-            match first {
-                Ok(first) => {
-                    let then = Then::Composed {
-                        typed: first.clone(),
-                        pictures: Vec::new(),
-                        answering: None,
-                        quotes: Vec::new(),
-                    };
-                    self.send(first, None, (false, false), &[], then);
-                }
-                Err(error) => {
-                    self.notice = Some(format!("the first message, {}: {error}", file.display()))
-                }
-            }
-        }
         // Gone to as an agent that needs the person: what it needs comes
         // into view once known.
         if self.options.land {
@@ -10891,14 +10854,10 @@ impl App {
             if self.drafts.may_leave(self) {
                 return Ok(true);
             }
-            self.notice = Some("finish or clear this draft before switching".into());
-        }
-        if let Some(voice) = &mut self.voice {
-            voice.drop_held("going to another agent was stopped");
+            self.refuse_switch(target);
+            return Ok(false);
         }
         self.stay_here();
-        self.switch_to = None;
-        self.quit = false;
         Ok(false)
     }
 
@@ -21653,16 +21612,7 @@ impl App {
                     if pressed.code == KeyCode::Esc
                         && pressed.kind == event::KeyEventKind::Press =>
                 {
-                    self.switching_to = None;
-                    self.switch_reading = None;
-                    self.typed_ahead.clear();
-                    if let Some(lookup) = self.lookup.take() {
-                        self.drafts.unresolved(self.recipient.as_ref(), lookup);
-                        self.stale = true;
-                    }
-                    if let Some(voice) = &mut self.voice {
-                        voice.drop_held("going to another agent was stopped");
-                    }
+                    self.stay_here();
                 }
                 Event::Key(_) | Event::Paste(_) if !self.options.embedded => {
                     let lookup = self
@@ -26385,12 +26335,9 @@ impl App {
         };
         let made = match place {
             None => 'lead: {
-                // Its own window sends the first message, as the person
-                // wrote it, from a file kept before anything is made.
-                let file = match first_message(&self.store(), &brief) {
-                    Ok(file) => file,
-                    Err(error) => break 'lead Err(error),
-                };
+                if !self.drafts.room_for_first(&brief) {
+                    break 'lead Err("finish another draft first".into());
+                }
                 // The project's own role is kept on no lead, so the lead
                 // follows the project when it changes; one picked by name
                 // is kept on the lead it makes.
@@ -26401,13 +26348,19 @@ impl App {
                 };
                 match project::open(&self.client, &dir, None, &pick).await {
                     Ok(lead) => {
-                        self.send_after = Some(file);
+                        let Some(who) =
+                            switch_draft::Identity::new(self.client.identity(), lead.created_id)
+                        else {
+                            break 'lead Err(format!(
+                                "could not confirm {}; the message was not sent",
+                                lead.bot
+                            ));
+                        };
+                        self.next_id = Some(who.id());
+                        self.first_to = Some(switch_draft::First { who, text: brief });
                         Ok(lead.bot)
                     }
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&file);
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 }
             }
             Some(place) => {
@@ -26698,15 +26651,18 @@ impl App {
     }
 
     fn begin_lookup(&mut self, name: String) {
-        let mut lookup = self.drafts.named(self.recipient.as_ref(), &name);
+        let mut lookup = self
+            .lookup
+            .take()
+            .unwrap_or_else(|| self.drafts.named(self.recipient.as_ref(), &name));
         // An entire paste or key burst may predate even the first
         // frame. No suffix of it may be dispatched back on the source.
         for event in std::mem::take(&mut self.typed_ahead) {
             if switch_draft::mute_key(&event) {
                 self.voice_mute();
             } else if switch_draft::escape(&event) {
-                self.drafts.unresolved(self.recipient.as_ref(), lookup);
-                self.switch_reading = None;
+                self.lookup = Some(lookup);
+                self.stay_here();
                 return;
             } else if !self.options.embedded {
                 lookup.edit(event);
@@ -26938,10 +26894,36 @@ impl App {
         self.switch_window(bot);
     }
 
-    fn stay_here(&mut self) {
-        if let Some(lookup) = self.lookup.take() {
-            self.drafts.unresolved(self.recipient.as_ref(), lookup);
+    /// A refusal is still a closed input lane. Even if the window is
+    /// full, no key already read may act on the agent behind it.
+    fn refuse_switch(&mut self, bot: String) {
+        self.quit = false;
+        self.switch_to = None;
+        self.switch_reading = None;
+        self.begin_lookup(bot);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.failed = Some("finish or clear your previous draft first".into());
         }
+    }
+
+    fn stay_here(&mut self) {
+        if let Some(voice) = &mut self.voice {
+            voice.drop_held("going to another agent was stopped");
+        }
+        if let Some(lookup) = self.lookup.take() {
+            let target = switch_draft::Identity::new(self.client.identity(), self.next_id);
+            self.drafts.abandon(
+                self.recipient.as_ref(),
+                target,
+                lookup,
+                self.first_to.take(),
+            );
+        }
+        self.first_to = None;
+        self.quit = false;
+        self.switch_to = None;
+        self.switching_to = None;
+        self.switch_reading = None;
         self.typed_ahead.clear();
         self.next_id = None;
         self.land_ask = None;
@@ -26975,8 +26957,7 @@ impl App {
             return;
         }
         if !self.drafts.may_leave(self) {
-            self.notice = Some("finish or clear this draft before switching".into());
-            self.stay_here();
+            self.refuse_switch(bot);
             return;
         }
         // Only the destination editor consumes the queued events.
@@ -27066,7 +27047,7 @@ impl App {
             || !self.fetching.is_empty()
             || !self.unsent.is_empty()
             || !self.shown.is_empty()
-            || self.send_after.is_some()
+            || self.first_to.is_some()
             || self.move_to.is_some()
             || self.boost.is_some()
             || self.switch.is_some()
@@ -30856,11 +30837,8 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         .request("inspect", json!({"bot": asked.bot}))
         .await
         .map_err(|e| e.to_string())?;
-    if asked.recipient.is_some()
-        && asked.recipient
-            != switch_draft::Identity::new(client.identity(), record["bot_id"].as_i64())
-    {
-        return Err("the store or agent changed; the message was not sent".into());
+    if let Some(recipient) = &asked.recipient {
+        recipient.check(client.identity(), record["bot_id"].as_i64())?;
     }
     let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0).await;
     let waiting = read_waiting(&client, &asked.bot, &asked.staged).await;
@@ -32476,7 +32454,6 @@ mod tests {
             embedded: false,
             window_place: None,
             lead: project::Pick::Last,
-            send: None,
             draft: None,
             reopened: false,
             updated_from: None,
@@ -32924,24 +32901,6 @@ mod tests {
                 .unwrap()
                 .starts_with("Sonny was upgraded; this window reopened on")
         );
-    }
-
-    #[test]
-    fn a_new_leads_first_message_is_kept_in_a_file_of_the_persons_own() {
-        use std::os::unix::fs::PermissionsExt;
-        let store = std::env::temp_dir().join(format!("sonny-first-{}", std::process::id()));
-        // Longer than one argument may be.
-        let brief = "x".repeat(200_000);
-        let file = first_message(&store, &brief).unwrap();
-        assert!(
-            file.display()
-                .to_string()
-                .starts_with(&store.display().to_string())
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), brief);
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        std::fs::remove_file(&file).unwrap();
     }
 
     #[tokio::test]

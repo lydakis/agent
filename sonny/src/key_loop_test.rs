@@ -254,7 +254,6 @@ fn window(client: Arc<Client>, socket: PathBuf) -> App {
         embedded: false,
         window_place: None,
         lead: project::Pick::Last,
-        send: None,
         draft: None,
         reopened: false,
         updated_from: None,
@@ -1301,6 +1300,96 @@ async fn escape_after_a_carry_is_ready_restores_the_source_and_only_defers_the_n
     back.carry_draft = true;
     let drafts = switch_draft::Drafts::leaving(&mut back, "beta.lead");
     assert_eq!(drafts.queued_text(), "new");
+}
+
+/// A new lead's first message can be too long for an argument. It
+/// belongs to exactly the lead made, and after Esc is only a draft.
+#[tokio::test]
+async fn a_new_leads_first_message_can_only_act_on_the_confirmed_creation_receipt() {
+    for end in ["ready", "cancel", "replaced", "other-store", "early-escape"] {
+        let (client, _events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        let brief = "x".repeat(200_000);
+        let target = switch_draft::Identity::new(client.identity(), Some(22)).unwrap();
+        source.next_id = Some(target.id());
+        source.first_to = Some(switch_draft::First {
+            who: target.clone(),
+            text: brief.clone(),
+        });
+        source.switch_to = Some("new".into());
+        source.quit = true;
+        let mut other = window(client.clone(), socket);
+        other.bot = "new".into();
+        other.recipient = match end {
+            "replaced" => switch_draft::Identity::new(client.identity(), Some(33)),
+            "other-store" => switch_draft::Identity::new(Some("other"), Some(22)),
+            _ => Some(target),
+        };
+        if end == "early-escape" {
+            source.lookup = Some(switch_draft::Opening::new("new".into(), Default::default()));
+            source.stay_here();
+            assert!(source.first_to.is_none() && source.switch_to.is_none() && !source.quit);
+            source.next_id = Some(33);
+            assert_eq!(
+                switch_draft::Drafts::leaving(&mut source, "unrelated").queued_text(),
+                ""
+            );
+        } else {
+            let mut drafts = switch_draft::Drafts::leaving(&mut source, "new");
+            let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+            let ((), mut arriving) = drafts
+                .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+                .await
+                .unwrap()
+                .unwrap();
+            if end == "cancel" {
+                send.send(key(KeyCode::Esc)).unwrap();
+            }
+            other.drafts = drafts;
+            let mut keys = arriving.keys.take().unwrap();
+            assert_eq!(arriving.land(&mut other, &mut keys), end == "ready");
+            other.beside_done().await;
+        }
+        let asked = asked.lock().unwrap();
+        let sends: Vec<_> = asked.iter().filter(|(_, q)| q["op"] == "submit").collect();
+        if end == "ready" {
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].1["bot_id"], 22);
+            assert_eq!(sends[0].1["prompt"], brief);
+        } else {
+            assert!(sends.is_empty() && other.lane.is_none() && source.lane.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn capacity_refusal_still_intercepts_enter_and_approval_keys_until_escape() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.recipient = switch_draft::Identity::new(app.client.identity(), Some(1));
+    app.input.set("source");
+    app.next_id = Some(2);
+    app.typed_ahead.push(key(KeyCode::Enter));
+    app.refuse_switch("other".into());
+    app.key(key(KeyCode::Char('y'))).await;
+    app.key(key(KeyCode::Enter)).await;
+    assert!(app.typed_ahead.is_empty() && app.switching_to.is_some());
+    assert!(app.switch_to.is_none() && app.lane.is_none() && app.writes.is_empty());
+    app.key(key(KeyCode::Esc)).await;
+    assert_eq!(&*app.input, "source");
+    assert!(app.switching_to.is_none() && app.next_id.is_none());
+    assert!(asked.lock().unwrap().iter().all(|(_, q)| !matches!(
+        q["op"].as_str(),
+        Some("submit" | "steer" | "approve" | "answer")
+    )));
+    app.next_id = Some(2);
+    assert_eq!(
+        switch_draft::Drafts::leaving(&mut app, "other").queued_text(),
+        "y"
+    );
 }
 
 /// Same backend and App drawing as a window on the PTY, including the

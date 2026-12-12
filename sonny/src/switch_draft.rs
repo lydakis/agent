@@ -21,6 +21,13 @@ impl Identity {
     pub(super) fn id(&self) -> i64 {
         self.1
     }
+    pub(super) fn check(&self, store: Option<&str>, id: Option<i64>) -> Result<(), String> {
+        if store != Some(self.0.as_str()) || id != Some(self.1) {
+            return Err("the store or agent changed; the message was not sent".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn new(store: Option<&str>, id: Option<i64>) -> Option<Self> {
         Some(Self(
             store.filter(|s| !s.is_empty())?.to_owned(),
@@ -127,6 +134,10 @@ impl Drafts {
         matching.next().is_none().then(|| who.clone())
     }
 
+    pub(super) fn room_for_first(&self, text: &str) -> bool {
+        self.bytes + text.len() + std::mem::size_of::<Draft>() <= SAVED_BYTES
+    }
+
     pub(super) fn may_leave(&self, app: &App) -> bool {
         if app.input.is_empty() && app.quotes.is_empty() {
             return true;
@@ -165,6 +176,36 @@ impl Drafts {
             if let Some(old) = self.unresolved.insert((from.clone(), opening.name), draft) {
                 self.bytes -= old.bytes();
             }
+        }
+    }
+
+    /// Dropping the operation destroys *all* permission to act. Keep
+    /// the words, including a cancelled new lead's first message, only
+    /// as an ordinary unsent draft under the original identity.
+    pub(super) fn abandon(
+        &mut self,
+        source: Option<&Identity>,
+        target: Option<Identity>,
+        mut opening: Opening,
+        first: Option<First>,
+    ) {
+        if let Some(first) = first {
+            let mut draft = Draft {
+                bound: opening.name.clone(),
+                ..Default::default()
+            };
+            draft.input.set(&first.text);
+            if Some(&first.who) == target.as_ref() {
+                opening = opening.resolve(draft);
+            } else {
+                self.keep(first.who, draft);
+            }
+        }
+        if let Some(who) = target {
+            opening.draft.bound = opening.name;
+            self.keep(who, opening.draft);
+        } else {
+            self.unresolved(source, opening);
         }
     }
 
@@ -330,7 +371,15 @@ impl Opening {
     }
 }
 
+/// The only automatic text action owned by a switch. Created from
+/// the receipt, not from a path, and never replayed on retry.
+pub(super) struct First {
+    pub(super) who: Identity,
+    pub(super) text: String,
+}
+
 struct Pending {
+    first: Option<First>,
     ahead: Vec<Event>,
     opening: Opening,
     target: Option<Identity>,
@@ -374,7 +423,23 @@ impl Arriving {
                 self.pending.opening.edit(event);
             }
         }
+        if self
+            .pending
+            .target
+            .as_ref()
+            .is_some_and(|who| Some(who) != app.recipient.as_ref())
+            || self
+                .pending
+                .first
+                .as_ref()
+                .is_some_and(|first| Some(&first.who) != app.recipient.as_ref())
+            || self.pending.opening.name != app.bot
+        {
+            app.drafts.cancel(*self.pending, keys, mute_left);
+            return false;
+        }
         let Pending {
+            first,
             mut opening,
             conflict,
             carry,
@@ -387,6 +452,17 @@ impl Arriving {
             opening = opening.resolve(draft);
         }
         opening.draft.land(app);
+        if let Some(first) = first {
+            // The already requested first message is plain text even
+            // when it starts with a command. No pending key can send.
+            let then = super::Then::Composed {
+                typed: first.text.clone(),
+                pictures: Vec::new(),
+                answering: None,
+                quotes: Vec::new(),
+            };
+            app.send(first.text, None, (false, false), &[], then);
+        }
         if let Some(why) = opening.warning {
             app.notice = Some(why.into());
         } else if conflict {
@@ -436,6 +512,7 @@ impl Drafts {
                 + opening.draft.input.len(),
         );
         drafts.next = Some(Box::new(Pending {
+            first: app.first_to.take(),
             ahead: std::mem::take(&mut app.typed_ahead),
             opening,
             target,
@@ -525,14 +602,11 @@ impl Drafts {
             opening,
             target,
             source,
+            first,
             back,
             ..
         } = pending;
-        if let Some(who) = target {
-            self.keep(who, opening.draft);
-        } else {
-            self.unresolved(source.as_ref(), opening);
-        }
+        self.abandon(source.as_ref(), target, opening, first);
         let name = back
             .windows(2)
             .find(|args| args[0] == "--agent")
@@ -556,6 +630,7 @@ impl Drafts {
             }
         }
         self.next = Some(Box::new(Pending {
+            first: None,
             ahead: Vec::new(),
             opening: returned,
             target: source.clone(),
@@ -722,6 +797,16 @@ mod tests {
         assert!(full.warning.is_some());
         assert!(full.draft.empty());
         assert_eq!(&*drafts.named(Some(&who), "beta0").draft.input, "yes");
+    }
+
+    #[test]
+    fn reconnect_checks_both_the_store_and_the_agent() {
+        let who = Identity("store".into(), 1);
+        assert!(who.check(Some("store"), Some(1)).is_ok());
+        assert!(who.check(Some("other"), Some(1)).is_err());
+        assert!(who.check(Some("store"), Some(2)).is_err());
+        assert!(who.check(None, Some(1)).is_err());
+        assert!(who.check(Some("store"), None).is_err());
     }
 
     #[test]

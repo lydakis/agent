@@ -1356,7 +1356,7 @@ daemon and the Sonny installed where it runs from is another program
 (`sonny upgrade`, or `brew upgrade` and install.sh run by hand), it reopens
 on that one in place, in the same terminal, with its own arguments, on the
 same agent, and with what was typed in its composer back in it unsent,
-pasted pictures and all, as `/new` hands its first message on in a file; the reopened window says
+pasted pictures and all; the reopened window says
 `Sonny was upgraded; this window reopened on VERSION`. A window that meets
 a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
@@ -2164,7 +2164,10 @@ the failure (`✗ could not read usage: why`) that can take its place.
   Unsent drafts stay in this terminal, not on disk. A store or agent
   replaced under the same name does not get its predecessor's draft.
   Ctrl+6 and alt+n still carry a message, except when both agents have
-  drafts: each keeps its own. In a pane the other agent opens in its
+  drafts: each keeps its own. If the saved drafts fill the allowance,
+  finish or clear one before putting another aside. Esc while opening a
+  newly made lead keeps its first message unsent on that lead, never as
+  a send for another window. In a pane the other agent opens in its
   parent window as before; keys typed meanwhile reach neither agent.
 - The new window reads only what its first frame draws before drawing it:
   it follows the agent, then reads the agent and its newest page of
