@@ -475,13 +475,14 @@ impl Failure {
             )
         });
         // A rate limit keeps the parser's classification, and so does a
-        // policy's refusal, as on the HTTP path; any other refusal with a
-        // status is that HTTP status, as on the HTTP path.
+        // policy's refusal. As on HTTP, a validation error identifying
+        // the effort is final, not a generic 400 to retry with less history.
         if let Some(status) = failure.status.filter(|status| !(200..300).contains(status))
             && !matches!(
                 failure.error.code.as_str(),
                 "provider_rate_limited" | "provider_refusal"
             )
+            && !(matches!(status, 400 | 422) && failure.error.code == "provider_effort_refused")
         {
             failure.error.code = format!("provider_http_{status}");
         }
@@ -608,6 +609,23 @@ mod tests {
         let headers = limited.headers.unwrap();
         assert_eq!(headers["retry-after"], "2");
         assert_eq!(headers["x-ratelimit-limit-requests"], "10");
+    }
+
+    #[test]
+    fn effort_refusals_are_final_with_or_without_an_http_status() {
+        for text in [
+            r#"{"type":"error","status":400,"error":{"param":"reasoning.effort","message":"Unsupported value: max"}}"#,
+            r#"{"type":"response.failed","response":{"error":{"message":"Unsupported reasoning effort: max"}}}"#,
+        ] {
+            let error = super::super::responses::State::default()
+                .frame(text.as_bytes())
+                .unwrap_err();
+            assert_eq!(error.code, "provider_effort_refused");
+            assert_eq!(
+                Failure::event(error, text).error.code,
+                "provider_effort_refused"
+            );
+        }
     }
 
     /// A policy's refusal wrapped in an error event with a status stays a

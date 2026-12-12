@@ -392,7 +392,7 @@ fn print_flags(flags: &str) {
             ),
             "--effort" => (
                 "LEVEL",
-                "Effort: low, medium, high, or xhigh; max on Claude and supported GPT-6.3 Astra routes. A new bot keeps it (default AGENT_EFFORT on AGENT_MODEL, else the model's own); on an existing bot, for this turn",
+                "Effort: low, medium, high, xhigh, or max (model may refuse). A new bot keeps it (default AGENT_EFFORT on AGENT_MODEL, else the model's own); on an existing bot, for this turn",
             ),
             "--request-id" => (
                 "ID",

@@ -159,6 +159,13 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 self.wfile.flush()
                 return
+            if refusal := getattr(self.server, 'effort_refusal', None):
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(refusal)))
+                self.end_headers()
+                self.wfile.write(refusal)
+                return
             refused = getattr(self.server, 'refused_reasoning', None)
             if refused and any(i.get('type') == 'reasoning' and i.get('encrypted_content') == refused
                                for i in request.get('input', [])):

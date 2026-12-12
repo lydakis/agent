@@ -213,6 +213,11 @@ impl State {
             "provider_overloaded"
         } else if named(|code| code == "server_error") {
             "provider_server_error"
+        } else if kind != "response.incomplete"
+            && (errors.iter().any(|e| super::effort_param(e))
+                || super::names_effort(detail.as_deref()))
+        {
+            "provider_effort_refused"
         } else if kind == "response.incomplete" || named(super::terminal) {
             "provider_incomplete"
         } else {
