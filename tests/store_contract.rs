@@ -12697,6 +12697,51 @@ fn steer_batches_bound_count_and_utf8_bytes_without_losing_the_remainder() {
 }
 
 #[test]
+fn a_deletion_is_published_before_a_replacement_in_the_same_commit() {
+    use agent_runtime::store::Publication;
+    let mut db = db();
+    db.create("Source", None, binding()).unwrap();
+    let (first, _) = db
+        .fork(
+            "Source",
+            "Bob",
+            Fork {
+                expire_ms: Some(900_000),
+                ..Fork::default()
+            },
+        )
+        .unwrap();
+    let mut watermark = db.last_event_id().unwrap();
+    let through = watermark;
+    // A rolled back deletion must leave no notice behind.
+    db.begin_group().unwrap();
+    db.delete_bot("Bob").unwrap();
+    db.abandon_group().unwrap();
+    db.begin_group().unwrap();
+    let piece = db
+        .delete_bot_piece("Bob", first.bot_id, Some(first.expires_at.unwrap()), 4)
+        .unwrap();
+    assert_eq!(piece["done"], true);
+    let (second, _) = db.create("Bob", None, binding()).unwrap();
+    db.commit_group().unwrap();
+    let mut seen = Vec::new();
+    db.publish_since(&mut watermark, |publication| {
+        seen.push(publication);
+        true
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            &seen[..],
+            [Publication::Deleted { bot, bot_id, expired: true, through: at }, Publication::Event(created)]
+                if bot == "Bob" && *bot_id == first.bot_id && *at == through
+                    && created["event"] == "created" && created["data"]["bot_id"] == second.bot_id
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
 fn the_worker_publishes_only_what_committed_in_commit_order() {
     use agent_runtime::store::Publication;
     let mut db = db();
@@ -12714,6 +12759,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
         .iter()
         .map(|p| match p {
             Publication::Event(e) => e["event"].as_str().unwrap(),
+            Publication::Deleted { .. } => "deleted",
             Publication::Through(_) => "through",
             Publication::Approval(_) => "approval",
             Publication::Finished { .. } => "finished",
@@ -12776,6 +12822,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
     db.publish_since(&mut watermark, |p| {
         order.push(match p {
             Publication::Event(e) => e["event"].as_str().unwrap().to_owned(),
+            Publication::Deleted { bot_id, .. } => format!("deleted:{bot_id}"),
             Publication::Through(through) => format!("through:{through}"),
             Publication::Approval(a) => format!("approval:{}", a.cursor),
             Publication::Finished { turn, .. } => format!("finished:{turn}"),

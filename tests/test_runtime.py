@@ -4471,7 +4471,8 @@ class RuntimeTests(ModelFixture):
         freed = client.request('delete', bot='Bob')['result']
         self.assertEqual(freed['turns'], 5)
         self.assertGreater(freed['nodes'], 0)
-        self.assertEqual(client.receive(lambda m: m.get('event') == 'deleted')['bot'], 'Bob')
+        notice = client.receive(lambda m: m.get('event') == 'deleted')
+        self.assertEqual((notice['bot'], notice['bot_id'], notice['durable']), ('Bob', freed['bot_id'], False))
         self.assertEqual(client.request('inspect', bot='Bob')['error'], 'bot_not_found')
         self.assertEqual(client.request('delete', bot='Bob')['error'], 'bot_not_found')
         self.assertEqual(client.request('bots')['result']['bots'], [])

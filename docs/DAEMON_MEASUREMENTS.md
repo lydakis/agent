@@ -17391,3 +17391,41 @@ dropped before each run.
 This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
+
+## Replay and deletion ordering (2026-12-11)
+
+Compared release builds of `365c37f0b` and the changes in `5ff72913`
+before merging `dd8555c9` on the same Linux x86_64 cloud machine
+(four CPUs, Rust 1.100.0, Python 3.12.14, psutil 7.2.2). The lifecycle
+runner recorded battery status as unknown because the host exposes no
+power supply directory. The release binary SHA-256 prefixes were
+`8cb6db41aced` and `9f0d59186fc4`, respectively.
+
+Two alternating rounds of the Perf workflow's four daemon benchmarks
+used a synthetic provider. Medians exclude warmups. Each build ran ten
+32-bot admission and completion bursts apiece, four 1,000-bot footprint
+runs and two 32-bot socket echo lifecycle runs. The lifecycle runs used
+`echo,shell,read,write,edit` and checked replay. These workloads measure
+general daemon costs. The regression tests separately check lock
+availability during the final SQLite read and delivery order on name reuse.
+
+| Benchmark | Measure | Base | Updated | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 33.999 | 38.654 | +13.7% |
+| admission | burst submit p99, ms | 3.825 | 3.944 | +3.1% |
+| completion | release to terminal p99, ms | 8.796 | 9.21 | +4.7% |
+| footprint | idle RSS, MiB | 16.92 | 17.016 | +0.6% |
+| footprint | per idle bot, KiB | 1.998 | 1.958 | -2.0% |
+| footprint | RSS after a turn each, MiB | 32.121 | 33.744 | +5.1% |
+| footprint | CPU per turn, ms | 0.715 | 0.711 | -0.5% |
+| footprint | written to disk per turn, KiB | 48.316 | 46.176 | -4.4% |
+| lifecycle | CPU, s | 0.495 | 0.435 | -12.1% |
+| lifecycle | p95 turn, ms | 589.788 | 578.997 | -1.8% |
+| lifecycle | peak RSS, MiB | 26.975 | 26.301 | -2.5% |
+
+Counted store operations were unchanged. The final replay check still
+uses one writer job. Deletion queues its notice in the last deletion
+job. Only the pretty CLI requests saved items during replay.
+The largest median increase was lone submit CPU (+13.7%). Runs ranged
+from 27.3 to 58.7 ms on the base and 34.1 to 47.8 ms on the updated build.
+The gate reported no failures or warnings.
