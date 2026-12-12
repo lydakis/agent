@@ -8133,11 +8133,11 @@ pub(crate) mod tests {
         );
         let (commit_trigger, commit_job) = read_trigger(&w.places.job("watch-repo")).unwrap();
         assert_eq!(commit_trigger.commit, Some(expected_repo));
+        let canon_repo = std::fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
         assert!(
-            commit_job
-                .watch
-                .as_deref()
-                .is_some_and(|p| p.ends_with("logs/HEAD") && p.starts_with(&repo_dir)),
+            commit_job.watch.as_deref().is_some_and(|p| {
+                p.ends_with("logs/HEAD") && (p.starts_with(&canon_repo) || p.starts_with(&repo_dir))
+            }),
             "{:?}",
             commit_job.watch
         );
