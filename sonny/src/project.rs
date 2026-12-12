@@ -1933,10 +1933,18 @@ mod tests {
             assert!(body.contains("Keep working on any request a note joins"), "{name}");
             assert!(body.contains("On noise alone, reply empty"), "{name}");
             assert_eq!(body.matches("end_turn alone").count(), 1, "{name}");
+            assert!(body.contains("Answer direct requests"), "{name}");
             if name == "task" {
                 assert!(body.contains("Send material lookout news to LEAD with send_message"));
             } else {
-                assert!(body.contains("only for what is worth interrupting them"));
+                assert!(body.contains("No routine updates"), "{name}");
+                assert!(body.contains("stay on topic"), "{name}");
+                assert!(body.contains("time-sensitive risk"), "{name}");
+                assert!(!body.contains("once back, give the rest"), "{name}");
+            }
+            if name == "superlead" {
+                assert!(body.contains("More subscriptions don't mean more reports"));
+                assert!(body.contains("every one the follows tool lists"));
             }
         }
     }
