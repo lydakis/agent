@@ -22,7 +22,10 @@ impl Identity {
         self.1
     }
     pub(super) fn new(store: Option<&str>, id: Option<i64>) -> Option<Self> {
-        Some(Self(store?.to_owned(), id?))
+        Some(Self(
+            store.filter(|s| !s.is_empty())?.to_owned(),
+            id.filter(|id| *id > 0)?,
+        ))
     }
 }
 
@@ -50,14 +53,9 @@ impl Draft {
 
     fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self.bound.len()
             + self.input.len()
-            + self
-                .pictures
-                .iter()
-                .flatten()
-                .map(|p| p.data.len())
-                .sum::<usize>()
-            + self.quotes.iter().map(|q| q.said.len()).sum::<usize>()
+            + attachments(&self.pictures, &self.quotes)
     }
 
     fn land(self, app: &mut App) {
@@ -68,6 +66,22 @@ impl Draft {
             app.quotes = self.quotes;
         }
     }
+}
+
+/// Saved drafts share a byte allowance. The active window and its one
+/// pending editor are separate. Never strand navigation on a full cache:
+/// an empty composer can always leave, including to reclaim a draft.
+const SAVED_BYTES: usize = 2 * attach::MOST_BYTES;
+
+fn attachments(pictures: &[Option<attach::Picture>], quotes: &[Quote]) -> usize {
+    std::mem::size_of_val(pictures)
+        + std::mem::size_of_val(quotes)
+        + pictures
+            .iter()
+            .flatten()
+            .map(|p| p.data.capacity())
+            .sum::<usize>()
+        + quotes.iter().map(|q| q.said.capacity()).sum::<usize>()
 }
 
 /// Only this terminal, only drafts with content. The visible composer
@@ -87,33 +101,42 @@ impl Drafts {
     fn keep(&mut self, who: Identity, mut draft: Draft) {
         if !draft.empty() {
             draft.input.forget_layout();
+            draft.pictures.shrink_to_fit();
+            draft.quotes.shrink_to_fit();
+            let prior = self.take(&who);
+            // Self-switches never run through this path. In particular,
+            // don't overwrite a prior draft by a reused name.
+            if let Some(mut prior) = prior {
+                prior.input.insert_pending(draft.input);
+                prior.quotes.extend(draft.quotes);
+                prior.pictures.extend(draft.pictures);
+                draft = prior;
+            }
             self.bytes += draft.bytes();
-            assert!(self.saved.insert(who, draft).is_none());
+            self.saved.insert(who, draft);
         }
     }
 
     fn remembered(&self, store: Option<&str>, name: &str) -> Option<Identity> {
         let store = store?;
-        self.saved
+        let mut matching = self
+            .saved
             .iter()
-            .find(|(who, draft)| who.0 == store && draft.bound == name)
-            .map(|(who, _)| who.clone())
+            .filter(|(who, draft)| who.0 == store && draft.bound == name);
+        let (who, _) = matching.next()?;
+        matching.next().is_none().then(|| who.clone())
     }
 
-    fn room(&self) -> bool {
-        self.saved.len() + self.unresolved.len() < 32 && self.bytes < 2 * attach::MOST_BYTES
-    }
-
-    pub(super) fn may_leave(&self, app: &App, to: &str) -> bool {
-        let keeping = !app.input.is_empty() || !app.quotes.is_empty();
-        let stored = self.remembered(app.client.identity(), to).is_some();
-        if !self.room() {
-            return !keeping && stored;
+    pub(super) fn may_leave(&self, app: &App) -> bool {
+        if app.input.is_empty() && app.quotes.is_empty() {
+            return true;
         }
-        !keeping
-            || app.input.len() <= agent_client::PROMPT_BYTES
-                && app.quotes.iter().map(|q| q.said.len()).sum::<usize>()
-                    <= agent_client::PROMPT_BYTES
+        self.bytes
+            + app.input.len()
+            + attachments(&app.pictures, &app.quotes)
+            + std::mem::size_of::<Draft>()
+            + app.bot.len()
+            <= SAVED_BYTES
     }
 
     pub(super) fn named(&mut self, from: Option<&Identity>, name: &str) -> Opening {
@@ -124,7 +147,10 @@ impl Drafts {
             self.bytes -= draft.bytes();
         }
         let mut lookup = Opening::new(name.to_owned(), draft);
-        lookup.full = !self.room();
+        lookup.limit = lookup.limit.min(
+            SAVED_BYTES.saturating_sub(self.bytes + lookup.draft.bytes() + name.len())
+                + lookup.draft.input.len(),
+        );
         lookup
     }
 
@@ -133,9 +159,12 @@ impl Drafts {
             && !opening.draft.empty()
         {
             let mut draft = opening.draft;
+            draft.bound = opening.name.clone();
             draft.input.forget_layout();
             self.bytes += draft.bytes();
-            self.unresolved.insert((from.clone(), opening.name), draft);
+            if let Some(old) = self.unresolved.insert((from.clone(), opening.name), draft) {
+                self.bytes -= old.bytes();
+            }
         }
     }
 
@@ -153,7 +182,7 @@ pub(super) struct Opening {
     draft: Draft,
     edited: bool,
     warning: Option<&'static str>,
-    full: bool,
+    limit: usize,
     pub(super) failed: Option<String>,
 }
 
@@ -165,12 +194,23 @@ impl Opening {
             edited: false,
             failed: None,
             warning: None,
-            full: false,
+            limit: agent_client::PROMPT_BYTES,
         }
     }
 
-    pub(super) fn recovered(&self) -> Option<Event> {
-        (!self.draft.input.is_empty()).then(|| Event::Paste(self.draft.input.to_string()))
+    pub(super) fn has_input(&self) -> bool {
+        self.visible() || !self.draft.empty()
+    }
+
+    /// A named lookup has no confirmed recipient yet. Only the edited
+    /// text can follow it, never Backspace, Delete or a queued Enter.
+    fn resolve(mut self, mut draft: Draft) -> Self {
+        if !draft.empty() {
+            draft.input.insert_pending(self.draft.input);
+            self.draft = draft;
+        }
+        self.limit = agent_client::PROMPT_BYTES;
+        self
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -195,10 +235,8 @@ impl Opening {
             },
             _ => 0,
         };
-        if added > 0
-            && (self.full || input.len().saturating_add(added) > agent_client::PROMPT_BYTES)
-        {
-            self.warning = Some(if self.full {
+        if added > 0 && input.len().saturating_add(added) > self.limit {
+            self.warning = Some(if self.limit < agent_client::PROMPT_BYTES {
                 "finish another draft first"
             } else {
                 "edit too long"
@@ -294,6 +332,10 @@ struct Pending {
     conflict: bool,
 }
 
+fn mute_key(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.code == KeyCode::F(9) && key.kind == KeyEventKind::Press)
+}
+
 pub(super) struct Arriving {
     pub(super) keys: Option<UnboundedReceiver<Event>>,
     opening: Opening,
@@ -313,7 +355,11 @@ impl Arriving {
         // The attach read has returned, but nothing seen by the person
         // yet: even these last keys still belong to the editor.
         while let Ok(event) = keys.try_recv() {
-            self.opening.edit(event);
+            if mute_key(&event) {
+                app.voice_mute();
+            } else {
+                self.opening.edit(event);
+            }
         }
         self.opening.draft.land(app);
         if self.conflict {
@@ -334,6 +380,12 @@ impl Drafts {
         if !back.iter().any(|arg| arg == "--agent") {
             back.extend(["--agent".into(), app.bot.clone()]);
         }
+        if let Some(before) = &app.options.before {
+            back.extend(["--before".into(), before.clone()]);
+        }
+        if let Some(place) = app.marker.as_ref().and_then(|marker| marker.known()) {
+            back.extend(["--window-place".into(), super::mux::Place::encode(&place)]);
+        }
         let mut draft = target
             .as_ref()
             .and_then(|who| drafts.take(who))
@@ -347,10 +399,20 @@ impl Drafts {
         } else if let Some(who) = &app.recipient {
             drafts.keep(who.clone(), source);
         }
-        draft.bound = other.to_owned();
+        let lookup = app
+            .lookup
+            .take()
+            .unwrap_or_else(|| drafts.named(app.recipient.as_ref(), other));
+        let mut opening = lookup.resolve(draft);
+        opening.name = other.to_owned();
+        opening.draft.bound = other.to_owned();
+        opening.limit = opening.limit.min(
+            SAVED_BYTES.saturating_sub(drafts.bytes + opening.draft.bytes())
+                + opening.draft.input.len(),
+        );
         drafts.next = Some(Box::new(Pending {
             ahead: std::mem::take(&mut app.typed_ahead),
-            opening: Opening::new(other.to_owned(), draft),
+            opening,
             target,
             back,
             conflict,
@@ -381,77 +443,23 @@ impl Drafts {
     }
 
     /// Own just one key reader from the handoff through the window's
-    /// life. On cancellation the opening future and its socket are dropped
-    /// with this runtime. No task can deliver a late result into a retry.
+    /// life. The old runtime and its sockets end together on cancellation.
     pub(super) async fn open<T>(
         &mut self,
         load: impl Future<Output = Result<T, String>>,
-    ) -> Result<Option<(T, Option<Arriving>)>, String> {
-        let Pending {
-            ahead,
-            mut opening,
-            target,
-            source,
-            back,
-            conflict,
-        } = *self.next.take().expect("switch target");
-        let (send, mut keys) = unbounded_channel();
-        for event in ahead {
+    ) -> Result<Option<(T, Arriving)>, String> {
+        let (send, keys) = unbounded_channel();
+        for event in std::mem::take(&mut self.next.as_mut().expect("switch target").ahead) {
             let _ = send.send(event);
         }
         tokio::spawn(read_keys(send));
-        tokio::pin!(load);
         let mut screen = None;
-        loop {
-            tokio::select! {
-                biased;
-                event = keys.recv() => {
-                    let Some(event) = event else { return Err("the terminal closed".into()) };
-                    if let Event::Key(key) = &event && key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL) && key.kind == KeyEventKind::Press
-                        && opening.failed.is_some() {
-                        return Err(opening.failed.take().expect("failed opening"));
-                    }
-                    if let Event::Key(key) = &event && key.code == KeyCode::Esc && key.kind == KeyEventKind::Press {
-                        if let Some(who) = target {
-                            opening.draft.bound = opening.name;
-                            self.keep(who, opening.draft);
-                        } else {
-                            self.unresolved(source.as_ref(), opening);
-                        }
-                        if let Some(mut voice) = super::voice::Voice::left() {
-                            voice.drop_held("going to another agent was stopped");
-                            voice.leave();
-                        }
-                        let name = back.windows(2).find(|args| args[0] == "--agent").expect("back to source")[1].clone();
-                        let draft = source.as_ref().and_then(|who| self.take(who)).unwrap_or_default();
-                        self.next = Some(Box::new(Pending {
-                            ahead: Vec::new(), opening: Opening::new(name, draft), target: source.clone(),
-                            source, back: back.clone(), conflict: false,
-                        }));
-                        *super::ARGS.lock().unwrap_or_else(|e| e.into_inner()) = back;
-                        return Ok(None);
-                    }
-                    if let Event::Key(key) = &event
-                        && key.code == KeyCode::F(9) && key.kind == KeyEventKind::Press
-                        && let Some(mut voice) = super::voice::Voice::left()
-                    {
-                        voice.mute(!voice.muted);
-                        voice.leave();
-                        continue;
-                    }
-                    if !opening.edit(event) && opening.warning.is_none() { continue; }
-                }
-                result = &mut load, if opening.failed.is_none() => match result {
-                    Ok(loaded) => return Ok(Some((loaded, Some(Arriving::new(opening, keys, conflict))))),
-                    Err(why) => opening.failed = Some(why),
-                },
-            }
+        let paint = |opening: &Opening| {
             let first = screen.is_none();
             if first {
                 screen = Some(Terminal::new(frames::Backend::screen()).map_err(|e| e.to_string())?);
             }
-            let terminal = screen.as_mut().unwrap();
+            let terminal = screen.as_mut().expect("opening terminal");
             frames::frame(|| {
                 if first {
                     wipe(terminal)?;
@@ -459,7 +467,115 @@ impl Drafts {
                 terminal.draw(|frame| opening.draw(frame))?;
                 Ok(())
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+        };
+        let result = self
+            .during(load, keys, paint, || {
+                if let Some(mut voice) = super::voice::Voice::left() {
+                    voice.mute(!voice.muted);
+                    voice.leave();
+                }
+            })
+            .await?;
+        if result.is_none() {
+            if let Some(mut voice) = super::voice::Voice::left() {
+                voice.drop_held("going to another agent was stopped");
+                voice.leave();
+            }
+            let back = &self.next.as_ref().expect("back to source").back;
+            *super::ARGS.lock().unwrap_or_else(|e| e.into_inner()) = back.clone();
+        }
+        Ok(result)
+    }
+
+    /// Race the whole attach, not merely the first history reply. Esc
+    /// drops this load; keys already read after it are for the return
+    /// trip's editor, not a send to either agent.
+    pub(super) async fn during<T>(
+        &mut self,
+        load: impl Future<Output = Result<T, String>>,
+        mut keys: UnboundedReceiver<Event>,
+        mut paint: impl FnMut(&Opening) -> Result<(), String>,
+        mut mute: impl FnMut(),
+    ) -> Result<Option<(T, Arriving)>, String> {
+        let Pending {
+            mut opening,
+            target,
+            source,
+            back,
+            conflict,
+            ..
+        } = *self.next.take().expect("switch target");
+        tokio::pin!(load);
+        if opening.visible() {
+            paint(&opening)?;
+        }
+        loop {
+            let event = tokio::select! {
+                biased;
+                event = keys.recv() => event.ok_or("the terminal closed")?,
+                result = &mut load, if opening.failed.is_none() => match result {
+                    Ok(loaded) => return Ok(Some((loaded, Arriving::new(opening, keys, conflict)))),
+                    Err(why) => {
+                        opening.failed = Some(why);
+                        paint(&opening)?;
+                        continue;
+                    }
+                },
+            };
+            if let Event::Key(key) = &event
+                && key.kind == KeyEventKind::Press
+            {
+                match key.code {
+                    KeyCode::F(9) => {
+                        mute();
+                        continue;
+                    }
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if let Some(error) = opening.failed.take() {
+                            return Err(error);
+                        }
+                    }
+                    KeyCode::Esc => {
+                        if let Some(who) = target {
+                            self.keep(who, opening.draft);
+                        } else {
+                            self.unresolved(source.as_ref(), opening);
+                        }
+                        let name = back
+                            .windows(2)
+                            .find(|args| args[0] == "--agent")
+                            .expect("back to source")[1]
+                            .clone();
+                        let draft = source
+                            .as_ref()
+                            .and_then(|who| self.take(who))
+                            .unwrap_or_default();
+                        let mut returned = Opening::new(name, draft);
+                        keys.close();
+                        while let Ok(event) = keys.try_recv() {
+                            if mute_key(&event) {
+                                mute();
+                            } else {
+                                returned.edit(event);
+                            }
+                        }
+                        self.next = Some(Box::new(Pending {
+                            ahead: Vec::new(),
+                            opening: returned,
+                            target: source.clone(),
+                            source,
+                            back,
+                            conflict: false,
+                        }));
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+            }
+            if opening.edit(event) || opening.warning.is_some() {
+                paint(&opening)?;
+            }
         }
     }
 }
@@ -521,6 +637,52 @@ mod tests {
     }
 
     #[test]
+    fn resolving_a_lookup_inserts_only_the_visible_segment_not_its_keys() {
+        let mut opening = Opening::new("beta".into(), Draft::default());
+        opening.edit(key(KeyCode::Backspace));
+        let mut before = Draft::default();
+        before.input.set("current");
+        let opening = opening.resolve(before);
+        assert_eq!(&*opening.draft.input, "current");
+
+        let mut lookup = Opening::new("beta".into(), Draft::default());
+        for _ in 0..16 {
+            lookup.edit(Event::Paste("x".repeat(4096)));
+            lookup.edit(Event::Key(super::super::event::KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            )));
+        }
+        lookup.edit(Event::Paste("abc".into()));
+        lookup.edit(key(KeyCode::Left));
+        lookup.edit(key(KeyCode::Enter));
+        let mut before = Draft::default();
+        before.input.set("prior");
+        before.input.select(0, 5);
+        let mut merged = lookup.resolve(before);
+        merged.edit(key(KeyCode::Char('X')));
+        assert_eq!(&*merged.draft.input, "priorabXc");
+    }
+
+    #[test]
+    fn a_draft_budget_is_not_a_count_of_previous_destinations() {
+        let who = Identity("store".into(), 1);
+        let mut drafts = Drafts::default();
+        for n in 0..64 {
+            let mut lookup = drafts.named(Some(&who), &format!("beta{n}"));
+            assert!(lookup.edit(Event::Paste("yes".into())));
+            drafts.unresolved(Some(&who), lookup);
+        }
+        assert_eq!(drafts.unresolved.len(), 64);
+        drafts.bytes = SAVED_BYTES;
+        let mut full = drafts.named(Some(&who), "another");
+        assert!(!full.edit(Event::Paste("rejected".into())));
+        assert!(full.warning.is_some());
+        assert!(full.draft.empty());
+        assert_eq!(&*drafts.named(Some(&who), "beta0").draft.input, "yes");
+    }
+
+    #[test]
     fn a_failed_lookup_retries_only_from_the_same_window_and_only_once() {
         let who = Identity("store".into(), 1);
         let mut drafts = Drafts::default();
@@ -529,15 +691,10 @@ mod tests {
         lookup.edit(key(KeyCode::Enter));
         drafts.unresolved(Some(&who), lookup);
         let elsewhere = Identity("store".into(), 2);
-        assert!(
-            drafts
-                .named(Some(&elsewhere), "other")
-                .recovered()
-                .is_none()
-        );
+        assert!(!drafts.named(Some(&elsewhere), "other").has_input());
         let back = drafts.named(Some(&who), "other");
-        assert_eq!(back.recovered(), Some(Event::Paste("please keep".into())));
-        assert!(drafts.named(Some(&who), "other").recovered().is_none());
+        assert_eq!(&*back.draft.input, "please keep");
+        assert!(!drafts.named(Some(&who), "other").has_input());
         assert_eq!(drafts.bytes, 0);
     }
 

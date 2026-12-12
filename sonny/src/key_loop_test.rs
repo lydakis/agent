@@ -180,7 +180,7 @@ async fn held_daemon_for(
             let (read, write) = stream.into_split();
             let write = Arc::new(tokio::sync::Mutex::new(write));
             let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL,
-                "providers": {}});
+                "store": {"identity":"held-store"}, "providers": {}});
             (write.lock().await)
                 .write_all(format!("{ready}\n").as_bytes())
                 .await
@@ -1032,7 +1032,8 @@ async fn a_key_while_going_to_another_agent_is_not_an_act_on_this_window() {
     // `/switch NAME` may read still shows.
     assert_eq!(app.acted, acted);
     assert!(app.input.is_empty());
-    assert_eq!(app.typed_ahead.len(), 1);
+    assert!(app.typed_ahead.is_empty());
+    assert!(app.lookup.as_ref().unwrap().visible());
     assert!(app.switching_to.is_some());
     // Esc stays here, and what was typed for the other agent goes.
     app.key(key(KeyCode::Esc)).await;
@@ -1092,6 +1093,119 @@ async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
         .retain(|asked| asked != "calc.fix");
 }
 
+/// One poll through the real switch race, while the writer of the next
+/// chunk still owns it. No scheduling delay is evidence of a paint.
+async fn still_opening<F: Future>(mut waiting: std::pin::Pin<&mut F>) {
+    std::future::poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_edit_and_mute_land_before_the_second_chunk_even_on_failure_or_escape() {
+    for end in ["open", "short", "cancel"] {
+        let (client, _events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.bot = "alpha.lead".into();
+        source.input.set("alpha-kept");
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        source.next_id = Some(22);
+        source.switch_picked("beta.lead".into());
+        assert!(source.quit);
+        let mut drafts = switch_draft::Drafts::leaving(&mut source, "beta.lead");
+        let mut destination = window(client.clone(), socket);
+        destination.bot = "beta.lead".into();
+        destination.recipient = switch_draft::Identity::new(client.identity(), Some(22));
+        assert_eq!(drafts.expected(), destination.recipient);
+        assert_eq!(drafts.store(), Some("held-store"));
+        let (last, rest) = tokio::sync::mpsc::channel(1);
+        destination.page = Some(Some(History {
+            after: 0,
+            every: false,
+            older: None,
+            nodes: (1..=DRAW_CHUNK as i64 + 1).collect(),
+            turns: HashMap::new(),
+            page: Some(PageRead {
+                rest: Some(rest),
+                ..Default::default()
+            }),
+        }));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::new(Probe {
+            screen: ratatui::backend::TestBackend::new(100, 30),
+            frames: frames.clone(),
+        })
+        .unwrap();
+        let mutes = std::cell::Cell::new(0);
+        let (keys, receive) = tokio::sync::mpsc::unbounded_channel();
+        let got = {
+            let load = async {
+                destination.draw_newest().await;
+                destination.confirm_history()
+            };
+            let draw = |opening: &switch_draft::Opening| {
+                terminal.draw(|frame| opening.draw(frame)).unwrap();
+                Ok(())
+            };
+            let waiting = drafts.during(load, receive, draw, || mutes.set(mutes.get() + 1));
+            tokio::pin!(waiting);
+            still_opening(waiting.as_mut()).await;
+            assert!(frames.lock().unwrap().is_empty());
+            keys.send(Event::Paste("guarded".into())).unwrap();
+            keys.send(key(KeyCode::F(9))).unwrap();
+            keys.send(key(KeyCode::Enter)).unwrap();
+            still_opening(waiting.as_mut()).await;
+            assert_eq!(mutes.get(), 1);
+            let echo = screen_now(&frames);
+            assert!(
+                echo.contains("beta.lead")
+                    && echo.contains("› guarded")
+                    && !echo.contains("alpha-kept")
+            );
+            if end != "cancel" {
+                last.send((Vec::new(), end == "short")).await.unwrap();
+            }
+            if end == "short" {
+                still_opening(waiting.as_mut()).await;
+                let failed = screen_now(&frames);
+                assert!(failed.contains("could not read") && failed.contains("› guarded"));
+            }
+            if end != "open" {
+                keys.send(key(KeyCode::Esc)).unwrap();
+                keys.send(Event::Paste("!".into())).unwrap();
+                keys.send(key(KeyCode::Enter)).unwrap();
+            }
+            waiting.await.unwrap()
+        };
+        if let Some(((), mut arriving)) = got {
+            assert_eq!(end, "open");
+            let mut keys = arriving.keys.take().unwrap();
+            arriving.land(&mut destination, &mut keys);
+            assert_eq!(&*destination.input, "guarded");
+            assert!(keys.is_empty());
+        } else {
+            assert_ne!(end, "open");
+            if end == "cancel" {
+                // Drop the cancelled App as the ending runtime does.
+                assert!(last.is_closed());
+            }
+            assert_eq!(drafts.queued_text(), "alpha-kept!");
+        }
+        assert!(
+            destination.typed_ahead.is_empty()
+                && destination.writes.is_empty()
+                && destination.lane.is_none()
+        );
+        assert!(asked.lock().unwrap().iter().all(|(_, q)| !matches!(
+            q["op"].as_str(),
+            Some("submit" | "steer" | "approve" | "answer")
+        )));
+    }
+}
+
 /// Same backend and App drawing as a window on the PTY, including the
 /// handoff of the input receiver. No sleeps or clock budget decide safety.
 #[tokio::test]
@@ -1124,10 +1238,6 @@ async fn first_edit_during_a_switch_is_unsent_until_a_fresh_key_in_the_new_windo
     pending.edit(key(KeyCode::Enter));
     terminal.draw(|frame| pending.draw(frame)).unwrap();
     assert_eq!(terminal.backend().screen.buffer(), &before_enter);
-    pending.failed = Some("history interrupted".into());
-    terminal.draw(|frame| pending.draw(frame)).unwrap();
-    assert!(screen_now(&frames).contains("› yes"));
-    pending.failed = None;
 
     let mut destination = window(client, socket);
     destination.bot = "beta.lead".into();
@@ -1204,6 +1314,10 @@ async fn a_failed_named_switch_keeps_input_out_of_the_source_and_its_actions() {
     app.draw(&mut terminal).unwrap();
     assert_eq!(&*app.input, "source");
     assert!(app.typed_ahead.is_empty() && app.switching_to.is_none());
+    assert!(
+        tell.send(Switching::To("calc.gone".into(), Some(22)))
+            .is_err()
+    );
     assert!(asked.lock().unwrap().iter().all(|(_, request)| !matches!(
         request["op"].as_str(),
         Some("submit" | "approve" | "answer")

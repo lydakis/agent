@@ -203,6 +203,19 @@ impl Prompt {
         }
     }
 
+    /// The words edited in an empty composer while looking up a name:
+    /// insert that segment once at this cursor. An unseen selection is
+    /// not consent to overwrite anything. Keep the segment's cursor.
+    pub fn insert_pending(&mut self, pending: Self) {
+        if !pending.is_empty() {
+            self.unselect();
+            let start = self.at;
+            self.insert(&pending);
+            self.at = start + pending.at;
+            self.settle();
+        }
+    }
+
     /// Typing over a selection replaces it.
     pub fn insert(&mut self, text: &str) {
         self.goal = None;
