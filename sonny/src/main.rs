@@ -141,6 +141,7 @@ mod usage;
 mod used;
 mod user_shell;
 mod voice;
+mod web_open;
 mod workflow;
 mod zen;
 
@@ -7821,6 +7822,8 @@ struct App {
     asked: Option<Value>,
     following: bool,
     notice: Option<String>,
+    /// Web links handed to the browser this window was given.
+    web: web_open::Opener,
     /// What this window opened without, and why: said on the notice line
     /// and told to its agent with its next model call.
     warnings: Vec<String>,
@@ -10280,6 +10283,7 @@ impl App {
             asked: None,
             following: true,
             notice: None,
+            web: web_open::Opener::new(std::env::var_os("BROWSER")),
             warnings: Vec::new(),
             paused,
             quit: false,
@@ -10917,6 +10921,10 @@ impl App {
                 _ = self.woken.notified() => {
                     changed = true;
                     heard = Instant::now();
+                }
+                Some(error) = self.web.failure() => {
+                    self.notice = Some(error);
+                    changed = true;
                 }
             }
             // What was read beside the window as it opened, before any
@@ -21071,7 +21079,8 @@ impl App {
     }
 
     /// A link clicked in the conversation: a file is shown in the pane, as
-    /// a preview, and anything else opened as the system opens it.
+    /// a preview. A web address goes to BROWSER when set, otherwise
+    /// to the system.
     fn follow(&mut self, link: &str) {
         if let Some(what) = link.strip_prefix(screen::BUTTON) {
             self.act(what);
@@ -21087,6 +21096,9 @@ impl App {
         }
         if link.starts_with("file://") {
             self.preview_file(link);
+            return;
+        }
+        if self.web.start(link) {
             return;
         }
         if let Err(error) = open(link) {
