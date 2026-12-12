@@ -135,10 +135,17 @@ pub fn choose(socket: &Path) -> Result<Option<Choice>, String> {
     if !fresh(&home, socket, &here) {
         return Err("Another setup started. Run sonny again.".into());
     }
-    std::fs::create_dir_all(home.join(".agent")).map_err(|e| e.to_string())?;
-    std::fs::create_dir(home.join(".agent/sonny"))
-        .map_err(|e| format!("Could not start setup: {e}"))?;
+    claim(&home).map_err(|e| format!("Could not start setup: {e}"))?;
     Ok(Some(choice))
+}
+
+fn claim(home: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut dir = std::fs::DirBuilder::new();
+    dir.mode(0o700)
+        .recursive(true)
+        .create(home.join(".agent"))?;
+    dir.recursive(false).create(home.join(".agent/sonny"))
 }
 
 fn ask(
@@ -252,6 +259,28 @@ mod tests {
         assert!(!home.join(".agent").exists());
         assert!(!code.join(".agents").exists());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn claiming_setup_makes_private_folders_and_leaves_existing_modes_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        for existing in [false, true] {
+            let home = home();
+            let parent = home.join(".agent");
+            let child = parent.join("sonny");
+            if existing {
+                std::fs::create_dir(&parent).unwrap();
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+            }
+            claim(&home).unwrap();
+            assert_eq!(mode(&parent), if existing { 0o750 } else { 0o700 });
+            assert_eq!(mode(&child), 0o700);
+            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o750)).unwrap();
+            assert!(claim(&home).is_err());
+            assert_eq!(mode(&child), 0o750);
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]
