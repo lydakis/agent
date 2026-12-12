@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -49,6 +50,12 @@ const OPENING_SECONDS: usize = 5;
 /// How long a stop waits for `session.closed`, within the two seconds
 /// the window gives a helper to stop.
 const CLOSING: Duration = Duration::from_secs(1);
+/// How long an event may wait to be written, and how many bytes of the
+/// window's and the setup's events may wait: past either the connection
+/// can't keep up with the talk, and the session ends rather than drop
+/// what can't be dropped.
+const BEHIND: Duration = Duration::from_secs(5);
+const BEHIND_BYTES: usize = 8 << 20;
 
 trait Io: AsyncRead + AsyncWrite + Send {}
 impl<T: AsyncRead + AsyncWrite + Send> Io for T {}
@@ -61,6 +68,9 @@ pub struct Endpoint {
     pub url: url::Url,
     pub key: String,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Holds the connection's writes while closed.
+    #[cfg(test)]
+    gate: Option<Arc<tests::Gate>>,
 }
 
 impl Endpoint {
@@ -77,7 +87,13 @@ impl Endpoint {
             "ws" => None,
             other => return Err(format!("{other} is no WebSocket scheme")),
         };
-        Ok(Endpoint { url, key, tls })
+        Ok(Endpoint {
+            url,
+            key,
+            tls,
+            #[cfg(test)]
+            gate: None,
+        })
     }
 
     async fn connect(&self) -> Result<Socket, Failure> {
@@ -99,6 +115,11 @@ impl Endpoint {
                 Box::pin(tls)
             }
             None => Box::pin(tcp),
+        };
+        #[cfg(test)]
+        let io: Pin<Box<dyn Io>> = match &self.gate {
+            Some(gate) => Box::pin(tests::Gated(io, gate.clone())),
+            None => io,
         };
         let mut request = (self.url.as_str().into_client_request())
             .map_err(|e| Failure::new("network", e.to_string()))?;
@@ -347,8 +368,8 @@ impl Live {
                         self.start.told().len()
                     );
                     let live_conn = LiveConn::new(ws, self.audio.from.max_capacity());
-                    if !live_conn.send(&hello) {
-                        return self.fail(Failure::new("network", "the connection closed"));
+                    if let Err(failure) = live_conn.send(&hello) {
+                        return self.fail(failure);
                     }
                     starting.as_mut().reset(Instant::now() + CONNECT);
                     conn = Some(live_conn);
@@ -415,8 +436,8 @@ impl Live {
                     match (conn.as_ref(), started) {
                         (Some(live_conn), true) => {
                             for event in sends {
-                                if !live_conn.send(&event) {
-                                    return self.fail(Failure::new("network", "the connection closed"));
+                                if let Err(failure) = live_conn.send(&event) {
+                                    return self.fail(failure);
                                 }
                             }
                         }
@@ -519,13 +540,13 @@ impl Live {
                             let opening = std::mem::take(&mut self.opening);
                             let queued = std::mem::take(&mut self.queued);
                             for samples in opening {
-                                if !live_conn.send(&mic_event(&samples)) {
-                                    return self.fail(Failure::new("network", "the connection closed"));
+                                if let Err(failure) = live_conn.send(&mic_event(&samples)) {
+                                    return self.fail(failure);
                                 }
                             }
                             for event in queued {
-                                if !live_conn.send(&event) {
-                                    return self.fail(Failure::new("network", "the connection closed"));
+                                if let Err(failure) = live_conn.send(&event) {
+                                    return self.fail(failure);
                                 }
                             }
                             self.show();
@@ -537,6 +558,10 @@ impl Live {
                     return self.fail(Failure::new("device_lost", "no audio came from the mic"));
                 }
                 _ = tick.tick() => {
+                    if let Some(failure) = conn.as_ref().and_then(LiveConn::behind) {
+                        note!("the connection fell behind: {}", failure.detail);
+                        return self.fail(failure);
+                    }
                     if self.speaking && Instant::now() >= self.played_by {
                         self.spoke();
                     }
@@ -666,11 +691,35 @@ impl Live {
 /// What goes up a GPT-Live WebSocket, in order, written by its dedicated
 /// uplink task so flushes never stall downlink speech reads. A live mic
 /// frame holds one of the uplink's mic seats until it is written.
+/// Pongs are tungstenite's own, sent as it reads a ping.
 enum LiveUp {
-    Text(String),
-    Mic(String, OwnedSemaphorePermit),
-    Pong(tungstenite::Bytes),
+    Event {
+        text: String,
+        seat: Option<OwnedSemaphorePermit>,
+    },
     Close,
+}
+
+/// What the writer has yet to write: the bytes of the events that can't
+/// be dropped, and when each event waiting was sent, oldest first.
+#[derive(Default)]
+struct Backlog {
+    bytes: AtomicUsize,
+    sent: std::sync::Mutex<VecDeque<Instant>>,
+}
+
+impl Backlog {
+    /// An event queued, `bytes` of it counted (none for a mic frame,
+    /// which its seat bounds): the bytes waiting now.
+    fn queued(&self, bytes: usize) -> usize {
+        self.sent.lock().unwrap().push_back(Instant::now());
+        self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes
+    }
+
+    fn written(&self, bytes: usize) {
+        self.sent.lock().unwrap().pop_front();
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// What comes down a GPT-Live WebSocket.
@@ -684,10 +733,11 @@ enum LiveDown {
 /// the session's loop goes on to the person's words and the window while
 /// the writer catches up. What it can't lose (the window's events, setup
 /// speech) queues in order; live mic frames past `mic`'s seats are dropped.
-/// A writer stalled past `CONNECT` closes the connection.
+/// A writer `BEHIND` ends the session.
 struct LiveConn {
     up: mpsc::UnboundedSender<LiveUp>,
     mic: Arc<Semaphore>,
+    backlog: Arc<Backlog>,
     down: mpsc::UnboundedReceiver<LiveDown>,
     tasks: [tokio::task::JoinHandle<()>; 2],
 }
@@ -698,20 +748,25 @@ impl LiveConn {
         let (up_tx, mut up_rx) = mpsc::unbounded_channel::<LiveUp>();
         let (down_tx, down_rx) = mpsc::unbounded_channel::<LiveDown>();
         let up_err = down_tx.clone();
+        let backlog = Arc::new(Backlog::default());
+        let written = backlog.clone();
         let up_task = tokio::spawn(async move {
             while let Some(item) = up_rx.recv().await {
                 // A mic frame keeps its seat until it is written.
-                let (message, _seat) = match item {
-                    LiveUp::Text(text) => (Message::text(text), None),
-                    LiveUp::Mic(text, seat) => (Message::text(text), Some(seat)),
-                    LiveUp::Pong(data) => (Message::Pong(data), None),
+                let (text, seat) = match item {
+                    LiveUp::Event { text, seat } => (text, seat),
                     LiveUp::Close => {
                         let _ = sink.close().await;
                         return;
                     }
                 };
-                let why = match tokio::time::timeout(CONNECT, sink.send(message)).await {
-                    Ok(Ok(())) => continue,
+                let bytes = if seat.is_some() { 0 } else { text.len() };
+                let why = match tokio::time::timeout(CONNECT, sink.send(Message::text(text))).await
+                {
+                    Ok(Ok(())) => {
+                        written.written(bytes);
+                        continue;
+                    }
                     Ok(Err(e)) => format!("send error: {e}"),
                     Err(_) => "send timed out".into(),
                 };
@@ -719,7 +774,6 @@ impl LiveConn {
                 return;
             }
         });
-        let pong_tx = up_tx.clone();
         let down_task = tokio::spawn(async move {
             loop {
                 match stream.next().await {
@@ -727,9 +781,6 @@ impl LiveConn {
                         if down_tx.send(LiveDown::Text(text.to_string())).is_err() {
                             return;
                         }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        let _ = pong_tx.send(LiveUp::Pong(data));
                     }
                     Some(Ok(Message::Close(frame))) => {
                         let _ = down_tx.send(LiveDown::Closed(format!("close frame: {frame:?}")));
@@ -750,26 +801,49 @@ impl LiveConn {
         LiveConn {
             up: up_tx,
             mic: Arc::new(Semaphore::new(depth)),
+            backlog,
             down: down_rx,
             tasks: [up_task, down_task],
         }
     }
 
     // Control events and speech captured during setup stay in order.
-    fn send(&self, event: &Value) -> bool {
-        self.up.send(LiveUp::Text(event.to_string())).is_ok()
+    fn send(&self, event: &Value) -> Result<(), Failure> {
+        let text = event.to_string();
+        if self.backlog.queued(text.len()) > BEHIND_BYTES {
+            return Err(Failure::new(
+                "network",
+                "the connection fell behind the talk",
+            ));
+        }
+        (self.up.send(LiveUp::Event { text, seat: None }))
+            .map_err(|_| Failure::new("network", "the connection closed"))
     }
 
     // Match the device queue: drop a live frame when the writer falls
     // behind, keeping downlink speech and window commands responsive.
     fn send_mic(&self, samples: &[i16]) -> bool {
         match self.mic.clone().try_acquire_owned() {
-            Ok(seat) => self
-                .up
-                .send(LiveUp::Mic(mic_event(samples).to_string(), seat))
-                .is_ok(),
+            Ok(seat) => {
+                self.backlog.queued(0);
+                let text = mic_event(samples).to_string();
+                self.up
+                    .send(LiveUp::Event {
+                        text,
+                        seat: Some(seat),
+                    })
+                    .is_ok()
+            }
             Err(_) => !self.up.is_closed(),
         }
+    }
+
+    /// The connection has fallen behind the talk: an event has waited
+    /// `BEHIND` to be written.
+    fn behind(&self) -> Option<Failure> {
+        let oldest = *self.backlog.sent.lock().unwrap().front()?;
+        (oldest.elapsed() >= BEHIND)
+            .then(|| Failure::new("network", "the connection fell behind the talk"))
     }
 
     /// Closes the session as OpenAI asks: `session.close`, then whatever
@@ -777,7 +851,7 @@ impl LiveConn {
     async fn close(mut self, started: bool) {
         if started {
             let close = json!({"type": "session.close", "event_id": "close"});
-            if self.up.send(LiveUp::Text(close.to_string())).is_ok() {
+            if self.send(&close).is_ok() {
                 let _ = tokio::time::timeout(CLOSING, async {
                     while let Some(item) = self.down.recv().await {
                         match item {
