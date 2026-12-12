@@ -15463,11 +15463,6 @@ impl App {
     /// ([`App::related`]).
     fn reread_own_asks(&mut self) {
         if std::mem::take(&mut self.own_asks_unread) {
-            // A failed initial read is retried for the cards, not for
-            // speech. It must never send itself on a later retry.
-            if self.asks_reading.is_none() {
-                self.voice_return_landed();
-            }
             self.asks_bring(false);
         }
     }
@@ -15524,7 +15519,12 @@ impl App {
         };
         match (&mut reading.job).await {
             Ok(Some((read, settled))) => self.take_asks(read, settled),
-            _ => self.own_asks_unread = true,
+            _ => {
+                // The cards can retry, but a failed or canceled read
+                // ends this send, even with a replacement already due.
+                self.voice_return_landed();
+                self.own_asks_unread = true;
+            }
         }
         if reading.again {
             self.asks_bring(false);
@@ -54570,6 +54570,39 @@ mod tests {
             let result = told(&mut hear).await;
             assert_eq!(result["id"], "t1");
             assert!(result["content"].as_str().unwrap().starts_with("not sent"));
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_speech_returns_before_a_queued_reread_can_send_it() {
+        for canceled in [false, true] {
+            let mut app = app(daemon_answering(|_| json!({"relations": []})).await);
+            let (voice, mut hear, _say) = mock_voice();
+            app.voice = Some(voice);
+            let go = delayed_voice(&mut app);
+            app.asks_bring(false);
+            assert!(app.asks_reading.as_ref().unwrap().again);
+            if canceled {
+                app.asks_reading.as_ref().unwrap().job.abort();
+            } else {
+                go.send(None).unwrap();
+            }
+            while !app.asks_in().await {
+                tokio::task::yield_now().await;
+            }
+            // The replacement is running before the window next checks
+            // for unread cards. The words must already be back.
+            assert!(app.asks_reading.is_some());
+            assert_eq!(app.input.trim(), "Wait until Friday.");
+            let result = told(&mut hear).await;
+            assert_eq!(result["id"], "t1");
+            assert!(result["content"].as_str().unwrap().starts_with("not sent"));
+            app.reread_own_asks();
+            asks_read(&mut app).await;
+            assert!(!app.own_asks_unread);
+            assert!(!app.voice_send_landed());
+            assert!(app.staged.is_empty());
+            assert_eq!(app.input.trim(), "Wait until Friday.");
         }
     }
 
