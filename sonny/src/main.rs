@@ -624,8 +624,9 @@ fn usage() -> String {
      first time; --lead opens another of the folder's leads, --new-lead makes one. A bare\n\
      sonny opens what [sonny] opens says: this folder's lead, the default, or one agent from\n\
      any folder; sonny . or sonny DIR opens that folder's lead either way. Sonny makes no\n\
-     project in your home folder. Its\n\
-     tasks open beside it in Rex, Herdr or cmux, each in a git worktree of its own. Type /status\n\
+     project in your home folder. A fresh launch in a terminal offers one workspace\n\
+     Superlead or a lead per folder. Tasks open beside it in Rex, Herdr or cmux, each in\n\
+     a git worktree of its own. Type /status\n\
      for the project's agents, /switch to open any agent, /new to start one.\n\
      Agents start tasks, put windows where the person looks, make projects\n\
      and follow agents in the lookout with tools Sonny gives them, which its tool host answers.\n\
@@ -4477,6 +4478,11 @@ async fn run() -> Result<bool, String> {
     // named, for the release opened to read its arguments from.
     let started_in = std::env::current_dir().ok();
     let options = parse()?;
+    let first = if held {
+        None
+    } else {
+        setup::first::choose(&options.socket)?
+    };
     if !held
         && options.side.is_none()
         && !options.embedded
@@ -4572,8 +4578,12 @@ async fn run() -> Result<bool, String> {
             if options.layout {
                 mux::install_skill();
             }
-            let lead =
-                project::open(&client, &dir, options.model.as_deref(), &options.lead).await?;
+            let lead = match first {
+                Some(choice) => project::first(&client, &choice).await?,
+                None => {
+                    project::open(&client, &dir, options.model.as_deref(), &options.lead).await?
+                }
+            };
             fresh = lead.new;
             moving = lead.moving;
             above = lead.above;

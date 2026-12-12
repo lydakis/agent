@@ -129,7 +129,7 @@ does. An agent named that is not there is said
 opens: it never falls back to the folder. `sonny .` or `sonny DIR` opens
 that folder's lead whatever the setting, as `code .` does; `--lead` and
 `--new-lead` are the start folder's leads either way, and a folder named as
-one of Sonny's commands is `./status`. Setup asks for it after the model
+one of Sonny's commands is `./status`. Interactive `sonny setup` asks after the model
 (this folder's lead, each lead on the daemon, or a name typed), `sonny
 setup --opens folder|AGENT` sets it without asking, and `/config` steps it
 between the folder and the agent its window shows.
@@ -404,6 +404,25 @@ skills and memory of the folder are the same for all of them.
 - **Model resolution for a new project:** `--model` → `.agents/project.toml` or profile → `AGENT_MODEL` → `config.toml` `model` → newest agent's model → interactive ranked picker.
 - **Model catalog:** Daemon startup refreshes `~/.agent/models.discovered`. Add/prioritize models or hide them (`-PROVIDER/MODEL`) in `~/.agent/models`.
 
+**First launch:** A bare `sonny` in a terminal offers a starting place before
+provider setup, including when launched from home. This is for new installations
+using the default store, with no saved config, store, running socket, Sonny state
+or existing project at the launch location. Explicit destinations, existing
+installs, scripts and ACP skip the choice. Running `sonny setup` first is still
+a separate path: it doesn’t make a project.
+
+“One workspace” asks for an existing projects folder, not home, a checkout,
+an existing project or a task folder. Check the resolved path and name before
+confirming. Sonny creates the folder’s first lead with the `superlead` profile
+and writes `.agents/project.toml`. It saves `[sonny] opens` only after verifying
+the lead. It doesn’t import projects, claim their folders, or add source feeds.
+The role watches direct child leads and can follow relevant signals. Roots
+in the same store do not isolate work, memory or sources. “Folder by folder”
+keeps the default above. Cancel at either destination picker before confirming
+and no setup runs; later provider setup saves its own choices as usual.
+
+![Confirm the Superlead’s folder and see what it follows before creating it](../docs/sonny/onboarding-check.png)
+
 **Interactive & scripted `sonny setup`:**
 
 First run automatically detects ChatGPT/Codex logins, AWS profiles (`~/.aws`), API keys, and MCP servers from Claude Code, Codex, OpenCode, and Kiro; installs Sonny's pinned `agent-browser` and `agent-desktop` (plus optional Chrome for Testing and `"Default"` signed-in browser profile); checks for `bubblewrap` and `ripgrep`; and offers to let an already-installed coding CLI run the `sonny-setup` skill if no provider is configured.
@@ -413,7 +432,7 @@ For non-interactive setup:
 ```sh
 sonny setup --provider chatgpt|anthropic|openai|openrouter|bedrock \
   [--key-stdin] [--profile AWS_PROFILE] \
-  --model PROVIDER/MODEL \
+  [--model PROVIDER/MODEL] [--opens folder|AGENT] \
   [--import-mcp codex,claude,opencode,kiro] \
   [--browser-signed-in] [--json]
 ```
