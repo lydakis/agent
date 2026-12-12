@@ -5737,6 +5737,8 @@ when it goes in, `compaction_failed` (one without `"fallback": true`)
 when it fails or is refused going in, or `compaction_skipped` when it
 comes to nothing without failing, with its `reason`:
 `nothing_to_summarize` when planned again it finds nothing to cut,
+`history_advanced` when the next turn extended the same history before
+an after-turn catch-up walk could choose its span (no call was sent),
 `parked` (with `until`, Unix milliseconds) when its pool held it,
 `paused` when a `pause` stopped it, or `shutdown` when the daemon was
 stopping before it sent its call. A client waiting for the view a

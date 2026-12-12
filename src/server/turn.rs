@@ -2217,12 +2217,17 @@ impl Turn {
             route,
             handle,
         } = after;
-        let bot = self.bot.clone();
+        let (bot, bot_id) = (self.bot.clone(), record.bot_id);
         let base = self
             .store
-            .read("inspect", move |db| db.inspect(&bot))
-            .await
-            .map(|bot| bot.compaction);
+            .read("inspect", move |db| {
+                let owner = db.inspect(&bot)?;
+                if owner.bot_id != bot_id || owner.status == "deleting" {
+                    return Err(Error::new("compaction_stale"));
+                }
+                Ok(owner.compaction)
+            })
+            .await;
         // What the summary is written under: the turn's record, which a
         // change made since does not reach.
         let setup = record.summary_setup();
@@ -2241,6 +2246,7 @@ impl Turn {
             Err(error) => (None, Err(error)),
             Ok(base) => (
                 Some(AfterTurn {
+                    bot_id,
                     turn: self.turn,
                     base,
                     setup,
@@ -2332,6 +2338,12 @@ impl Turn {
                 Ok(Summary::Skipped) => Some(json!({"reason": "shutdown"})),
                 Ok(Summary::Parked(until)) => Some(json!({"reason": "parked", "until": until})),
                 Err(error) if error.code == PAUSED => Some(json!({"reason": "paused"})),
+                // The next prompt won the race with the last planning
+                // read. No provider call or install started. The next
+                // boundary can plan on its own head when it needs to.
+                Err(error) if error.code == "compaction_history_advanced" => {
+                    Some(json!({"reason": "history_advanced"}))
+                }
                 Err(error) => {
                     let _ = self.compaction_failed(self.turn, error).await;
                     None
@@ -2761,10 +2773,10 @@ impl Turn {
             &summarizer(record),
         )?;
         let (max_bytes, max_items) = (limit.bytes as i64, limit.items as i64);
-        // Nodes are immutable and only this turn moves the bot's head, so
-        // the reader's snapshot plans what the worker would. A catch-up walk
-        // over a long backlog goes in pieces, so neither other bots' commits
-        // nor their context reads wait behind all of it.
+        // Nodes are immutable. A catch-up walk yields between pieces so
+        // other bots' commits and reads do not wait behind all of it.
+        // After a turn ends only, its successor can move the head during
+        // the walk: run_tail reports that as a skip, not a failed summary.
         let plan = match self
             .plan_compaction(keep, keep_items, max_bytes, max_items, again)
             .await
