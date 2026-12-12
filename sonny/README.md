@@ -72,19 +72,28 @@ Cargo builds require `AGENT_BIN` so Sonny never picks up an unrelated `agent` on
 
 ## First run
 
-Open Sonny inside your project directory:
+Run Sonny in a terminal, even from your home folder:
 
 ```sh
 sonny
 ```
 
-On first run, setup detects existing credentials (ChatGPT/Codex logins, AWS profiles, or API keys), ranks available models, and offers to import MCP servers from Claude Code, Codex, OpenCode, or Kiro. Revisit setup anytime with `sonny setup` or adjust settings with `/config`. See [provider setup](REFERENCE.md#provider-setup) for non-interactive flags.
+On a fresh install, choose where `sonny` starts:
+
+![One workspace or folder by folder](../docs/sonny/onboarding-first.png)
+
+- **One workspace** (recommended): choose an existing folder that holds your projects, such as `~/Code`. Confirm the folder and Sonny creates one Superlead there. Run `sonny` anywhere to reach it. It follows direct child leads and all current and future sources, respecting your filters and exclusions. Your projects share one store; separate folders don’t isolate private work.
+- **Folder by folder**: open a lead where you work. From home, choose your first project folder. Sonny won’t make your home a project.
+
+Press Esc at the choice or confirmation to leave without setting up. **`sonny .`** or **`sonny DIR`** always opens that folder’s lead. `sonny setup --opens folder` restores folder-by-folder startup.
+
+Setup detects existing credentials (ChatGPT/Codex logins, AWS profiles, or API keys), ranks available models, and offers to import MCP servers from Claude Code, Codex, OpenCode, or Kiro. Revisit setup anytime with `sonny setup` or adjust settings with `/config`. See [provider setup](REFERENCE.md#provider-setup) for non-interactive flags.
 
 Give your lead parallel work right away:
 
 > Fix the failing tests and have another agent check the README examples.
 
-Closing the window leaves the daemon and every running turn alive. Reopen `sonny` in the same folder anytime to return to the lead you last messaged.
+Closing the window leaves the daemon and every running turn alive. Reopen a folder with `sonny .` to return to the lead you last messaged there.
 
 <p align="center">
   <img src="../docs/sonny/task-ask-in-lead.png" width="760" alt="A task asks a question directly inside the lead's window with numbered options.">

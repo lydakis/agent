@@ -625,8 +625,9 @@ fn usage() -> String {
      first time; --lead opens another of the folder's leads, --new-lead makes one. A bare\n\
      sonny opens what [sonny] opens says: this folder's lead, the default, or one agent from\n\
      any folder; sonny . or sonny DIR opens that folder's lead either way. Sonny makes no\n\
-     project in your home folder. Its\n\
-     tasks open beside it in Rex, Herdr or cmux, each in a git worktree of its own. Type /status\n\
+     project in your home folder. A fresh launch in a terminal offers one workspace\n\
+     Superlead or a lead per folder. Tasks open beside it in Rex, Herdr or cmux, each in\n\
+     a git worktree of its own. Type /status\n\
      for the project's agents, /switch to open any agent, /new to start one.\n\
      Agents start tasks, put windows where the person looks, make projects\n\
      and follow agents in the lookout with tools Sonny gives them, which its tool host answers.\n\
@@ -3982,9 +3983,7 @@ fn parse() -> Result<Options, String> {
         None if bot.is_none() && lead == project::Pick::Last => {
             let opens = agent_client::config::load().map(|c| c.sonny.opens);
             if let Some(name) = opens.ok().and_then(setting_agent) {
-                let mut given = self::args();
-                given.extend(["--agent".into(), name.clone()]);
-                *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = given;
+                remember_agent(&ARGS, &name);
                 bot = Some(name);
                 by_setting = true;
             }
@@ -4036,6 +4035,16 @@ async fn setting_agent_there(client: &Client, bot: &str) -> Result<(), String> {
             "{bot} is not there; sonny . opens this folder's lead"
         )),
     }
+}
+
+/// A bare window can open somewhere other than its launch folder, both
+/// on the first choice and when reading that choice from the config.
+fn remember_agent(window: &std::sync::Mutex<Vec<String>>, name: &str) {
+    let mut given = window.lock().unwrap_or_else(|e| e.into_inner());
+    if given.is_empty() {
+        given.extend(std::env::args());
+    }
+    given.extend(["--agent".into(), name.to_owned()]);
 }
 
 /// What runs this Sonny again on `bot`, from the same folder: `sonny`
@@ -4519,6 +4528,11 @@ async fn run() -> Result<bool, String> {
     // named, for the release opened to read its arguments from.
     let started_in = std::env::current_dir().ok();
     let options = parse()?;
+    let first = if held {
+        None
+    } else {
+        setup::first::choose(&options.socket)?
+    };
     if !held
         && options.side.is_none()
         && !options.embedded
@@ -4614,8 +4628,16 @@ async fn run() -> Result<bool, String> {
             if options.layout {
                 mux::install_skill();
             }
-            let lead =
-                project::open(&client, &dir, options.model.as_deref(), &options.lead).await?;
+            let lead = match first {
+                Some(choice) => {
+                    let lead = project::first(&client, &choice).await?;
+                    remember_agent(&ARGS, &lead.bot);
+                    lead
+                }
+                None => {
+                    project::open(&client, &dir, options.model.as_deref(), &options.lead).await?
+                }
+            };
             fresh = lead.new;
             moving = lead.moving;
             above = lead.above;
@@ -54649,6 +54671,14 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         };
+        // Either choice on first launch from home needs the full name,
+        // not `--lead lead`, which would resolve against home.
+        for lead in ["Code.lead", "app.lead"] {
+            let window = std::sync::Mutex::new(given(&[]));
+            remember_agent(&window, lead);
+            let restart = reopen_from(&window.into_inner().unwrap(), lead);
+            assert_eq!(restart[..3], ["sonny", "--agent", lead]);
+        }
         // Opened by the setting, as `--agent NAME`: reopened on the agent
         // by its name, whatever folder the terminal is in.
         let again = reopen_from(&given(&["--no-sound", "--agent", "work.lead"]), "work.lead");

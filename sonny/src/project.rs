@@ -956,6 +956,47 @@ fn same_name(dir: &Path, name: &str) -> bool {
     default_name(&root).is_ok_and(|found| found == name)
 }
 
+/// The first launch has already chosen its destination. Never take a peer,
+/// adopt a lead of the same name or move one from a different folder.
+pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Result<Lead, String> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("set HOME")?)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    choice.recheck(&home)?;
+    let bot = format!("{}.lead", choice.name);
+    let profile = choice.workspace.then_some("superlead");
+    if !create(
+        client,
+        &choice.dir,
+        None,
+        None,
+        profile,
+        Some(&home),
+        Some(choice),
+    )
+    .await?
+    {
+        return Err(format!(
+            "project_exists: {bot} was already made. Run sonny again."
+        ));
+    }
+    if choice.workspace {
+        let record = find(client, &bot)
+            .await?
+            .ok_or_else(|| format!("Missing lead: {bot}"))?;
+        choice.finish(&home, &bot, &record).map_err(|e| {
+            format!("Made {bot}, but did not set it to open. {e} Open it with sonny --agent {bot}.")
+        })?;
+    }
+    Ok(Lead {
+        project: choice.name.clone(),
+        bot,
+        new: true,
+        moving: None,
+        above: above(&choice.dir),
+    })
+}
+
 /// The lead for `dir` that `pick` picks, made first when the folder is
 /// not a project yet or the pick is a new one.
 pub async fn open(
@@ -1021,7 +1062,7 @@ async fn open_in(
                 return Err(format!("lead_missing: {project} has no lead {name} yet"));
             }
         }
-        create(client, &dir, model, None, chosen, home).await?;
+        create(client, &dir, model, None, chosen, home, None).await?;
         return Ok(Lead {
             project,
             bot: first,
@@ -1050,7 +1091,7 @@ async fn open_in(
                 ));
             }
             // Made by another thread since the look above: theirs.
-            if !create(client, &dir, model, Some(&bot), chosen, home).await? {
+            if !create(client, &dir, model, Some(&bot), chosen, home, None).await? {
                 return Err(format!(
                     "lead_exists: {bot} is there already; /switch {} opens it",
                     lead_short(&bot)
@@ -1285,6 +1326,7 @@ async fn create(
     bot: Option<&str>,
     chosen: Option<&str>,
     home: Option<&Path>,
+    first: Option<&crate::setup::first::Choice>,
 ) -> Result<bool, String> {
     if is_home(dir, home) {
         return Err(
@@ -1323,7 +1365,7 @@ async fn create(
                 Some(model) => model,
                 None => match newest(client).await? {
                     Some(model) => model,
-                    None if crate::setup::interactive() => crate::setup::model(client).await?,
+                    None if crate::setup::interactive() => crate::setup::model(client, first.is_some()).await?,
                     None => return Err("model_required: no default model yet; set model in ~/.agent/config.toml or pass --model PROVIDER/MODEL once".into()),
                 },
             },
@@ -1337,6 +1379,9 @@ async fn create(
         web_search_off: config.web_search_off,
         ..Default::default()
     };
+    if let Some(first) = first {
+        first.recheck(home.ok_or("set HOME")?)?;
+    }
     let made = make(client, dir, &role, &picks, bot, chosen).await?;
     Ok(made["created"] == true)
 }
