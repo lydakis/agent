@@ -599,3 +599,27 @@ impl Lifts {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_guarded_paths_are_refused_before_any_sandbox_setup() {
+        let folder = DiskDirectory::capture(&std::env::temp_dir()).unwrap();
+        let mut replaced = folder.clone();
+        replaced.ino ^= 1;
+        let limits = agent_client::disk::Limits {
+            device: folder.dev,
+            min_free_bytes: 1,
+            bytes_per_active: 1,
+            max_parallel: 1,
+        };
+        for (root, workdir) in [(&replaced, &folder), (&folder, &replaced)] {
+            let stage = sample(root, workdir, limits, None, false, || {
+                panic!("attempted sandbox preparation on a replaced path")
+            });
+            assert!(matches!(stage, Err("disk_workspace_changed")));
+        }
+    }
+}

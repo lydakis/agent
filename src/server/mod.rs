@@ -13011,21 +13011,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_drain_or_shutdown_before_the_guarded_claim_leaves_the_wait_parked() {
-        for drain in [true, false] {
-            let dir = scratch(if drain { "disk-drain" } else { "disk-stop" });
+    async fn stopping_before_a_guarded_claim_or_rejection_leaves_the_wait_parked() {
+        for (stage, label) in [
+            ("disk-drain", "disk_claim"),
+            ("disk-stop", "disk_claim"),
+            ("disk-pause", "disk_end"),
+        ] {
+            let dir = scratch(stage);
             let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
             let service = bare_service(&store);
             let (held, gate) = hold(&store).await;
             let lifts = service.lifts();
-            let claim = lifts.claim_disk(
+            let claim = lifts.decide_disk(
+                label,
                 service.registry.cord(),
                 service.draining.clone(),
                 |_| -> Result<Option<()>> { panic!("unclaimed work consumed") },
             );
             tokio::pin!(claim);
             assert!(futures_util::poll!(&mut claim).is_pending());
-            if drain {
+            if stage == "disk-pause" {
+                service.registry.end_running();
+            } else if stage == "disk-drain" {
                 service
                     .draining
                     .store(true, std::sync::atomic::Ordering::Relaxed);
