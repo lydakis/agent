@@ -9,7 +9,7 @@ use crate::{Error, Result};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,11 +26,28 @@ use tokio_tungstenite::tungstenite::{
 const MAX_AGE: Duration = Duration::from_secs(55 * 60);
 /// An idle bot's connection is closed after this, like an idle pooled one.
 const IDLE: Duration = Duration::from_secs(60);
+/// Most idle WebSocket sessions kept across bots: past this, returning an idle
+/// session evicts the least-recently-used idle one so a large fleet cannot
+/// exhaust `RLIMIT_NOFILE`. Evicted bots transparently reconnect or fall back
+/// to HTTP/2 with full input.
+const MAX_IDLE: usize = 128;
 /// How often idle and aged connections are looked for.
 const SWEEP: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(10);
 /// Codex sends this with every socket; OpenAI's guide names no header.
 const BETA: &str = "responses_websockets=2026-02-06";
+
+/// Cap idle WebSocket sessions at `MAX_IDLE` and at a quarter of the process's
+/// open-file soft limit so constrained containers never exhaust descriptors.
+fn default_max_idle() -> usize {
+    // SAFETY: a zeroed rlimit is valid; getrlimit fills it.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid pointer to an rlimit this function owns.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        return ((limit.rlim_cur as usize) / 4).clamp(1, MAX_IDLE);
+    }
+    MAX_IDLE
+}
 
 trait Io: AsyncRead + AsyncWrite + Send {}
 impl<T: AsyncRead + AsyncWrite + Send> Io for T {}
@@ -73,8 +90,25 @@ pub(super) struct Plan {
     pub skip: usize,
 }
 
+#[derive(Default)]
+struct IdlePool {
+    by_bot: HashMap<Arc<str>, (u64, Session)>,
+    /// Idle sessions ordered oldest-used first so eviction is exact LRU even
+    /// when multiple `put()` calls land within one clock tick.
+    lru: BTreeMap<u64, Arc<str>>,
+    next_seq: u64,
+}
+impl IdlePool {
+    fn remove(&mut self, bot: &str) -> Option<Session> {
+        let (seq, session) = self.by_bot.remove(bot)?;
+        self.lru.remove(&seq);
+        Some(session)
+    }
+}
+
 pub struct Sockets {
-    by_bot: Mutex<HashMap<Box<str>, Session>>,
+    idle: Mutex<IdlePool>,
+    max_idle: usize,
     live: Arc<AtomicUsize>,
     tls: Arc<rustls::ClientConfig>,
 }
@@ -83,10 +117,15 @@ impl Sockets {
     /// Idle and aged connections are closed by a task that holds only a weak
     /// reference, so it ends with the provider.
     pub fn new() -> Result<Arc<Self>> {
+        Self::with_max_idle(default_max_idle())
+    }
+
+    fn with_max_idle(max_idle: usize) -> Result<Arc<Self>> {
         // The upgrade is an HTTP/1.1 request; HTTP/2 would refuse it.
         let tls = super::tls_config(&[b"http/1.1"])?;
         let sockets = Arc::new(Self {
-            by_bot: Mutex::new(HashMap::new()),
+            idle: Mutex::new(IdlePool::default()),
+            max_idle,
             live: Arc::new(AtomicUsize::new(0)),
             tls: Arc::new(tls),
         });
@@ -115,17 +154,18 @@ impl Sockets {
     fn sweep(&self, now: Instant) {
         let mut closed = Vec::new();
         {
-            let mut by_bot = self.by_bot.lock().unwrap();
-            let stale: Vec<Box<str>> = by_bot
+            let mut pool = self.idle.lock().unwrap();
+            let stale: Vec<Arc<str>> = pool
+                .by_bot
                 .iter()
-                .filter(|(_, session)| {
+                .filter(|(_, (_, session))| {
                     now.duration_since(session.used) >= IDLE
                         || now.duration_since(session.opened) >= MAX_AGE
                 })
                 .map(|(bot, _)| bot.clone())
                 .collect();
             for bot in stale {
-                closed.extend(by_bot.remove(&bot));
+                closed.extend(pool.remove(&bot));
             }
         }
         drop(closed);
@@ -133,28 +173,56 @@ impl Sockets {
 
     /// Close a deleted bot's connection now rather than at the next sweep.
     pub(super) fn forget(&self, bot: &str) {
-        let closed = self.by_bot.lock().unwrap().remove(bot);
+        let closed = self.idle.lock().unwrap().remove(bot);
         drop(closed);
     }
 
     /// Take a bot's connection for one call, unless it is near the age limit.
     pub(super) fn take(&self, bot: &str) -> Option<Session> {
-        let session = self.by_bot.lock().unwrap().remove(bot)?;
+        let session = self.idle.lock().unwrap().remove(bot)?;
         (session.opened.elapsed() < MAX_AGE).then_some(session)
     }
 
+    /// Park an idle session for reuse, evicting the least-recently-used idle
+    /// session(s) if the idle pool exceeds `max_idle`. Evicted sessions drop
+    /// outside the lock.
     pub(super) fn put(&self, bot: &str, mut session: Session) {
         session.used = Instant::now();
-        self.by_bot.lock().unwrap().insert(bot.into(), session);
+        let mut evicted = Vec::new();
+        {
+            let mut pool = self.idle.lock().unwrap();
+            if let Some(previous) = pool.remove(bot) {
+                evicted.push(previous);
+            }
+            if self.max_idle == 0 {
+                evicted.push(session);
+            } else {
+                let key: Arc<str> = Arc::from(bot);
+                let seq = pool.next_seq;
+                pool.next_seq += 1;
+                pool.by_bot.insert(key.clone(), (seq, session));
+                pool.lru.insert(seq, key);
+                while pool.by_bot.len() > self.max_idle {
+                    let Some((_, victim)) = pool.lru.pop_first() else {
+                        break;
+                    };
+                    if let Some((_, old)) = pool.by_bot.remove(&victim) {
+                        evicted.push(old);
+                    }
+                }
+            }
+        }
+        drop(evicted);
     }
 
     /// The caller recorded the last response's items as these window ids, so
     /// the next request that extends them can send only what follows.
     pub(super) fn recorded(&self, bot: &str, ids: &[i64]) {
-        let mut by_bot = self.by_bot.lock().unwrap();
-        if let Some(last) = by_bot
+        let mut pool = self.idle.lock().unwrap();
+        if let Some(last) = pool
+            .by_bot
             .get_mut(bot)
-            .and_then(|session| session.last.as_mut())
+            .and_then(|(_, session)| session.last.as_mut())
             .filter(|last| !last.armed)
         {
             last.baseline.extend_from_slice(ids);
@@ -653,5 +721,56 @@ mod tests {
         assert_eq!(overloaded.error.code, "provider_http_529");
         super::super::limit(&pace, &overloaded, false);
         assert!(pace.snapshot().4);
+    }
+
+    #[tokio::test]
+    async fn idle_cap_evicts_least_recently_used_without_dropping_active_sessions() {
+        let sockets = Sockets::with_max_idle(2).unwrap();
+        let make = |sockets: &Sockets| {
+            let live = sockets.live.clone();
+            async move {
+                let (client, _server) = tokio::io::duplex(64);
+                let socket = WebSocketStream::from_raw_socket(
+                    Box::pin(client) as Pin<Box<dyn Io>>,
+                    tungstenite::protocol::Role::Client,
+                    None,
+                )
+                .await;
+                let now = Instant::now();
+                live.fetch_add(1, Ordering::Relaxed);
+                Session {
+                    socket,
+                    opened: now,
+                    used: now,
+                    last: None,
+                    live,
+                    auth: 0,
+                }
+            }
+        };
+
+        // Keep one session checked out (active) while parking three idle ones.
+        let active = make(&sockets).await;
+        sockets.put("a", make(&sockets).await);
+        sockets.put("b", make(&sockets).await);
+        assert_eq!(sockets.open(), 3);
+
+        // Touching "a" (take + put) makes "b" the least recently used.
+        let reused_a = sockets.take("a").expect("a is idle");
+        sockets.put("a", reused_a);
+
+        // Parking "c" past cap=2 evicts "b" (oldest idle) while keeping "a", "c", and `active`.
+        sockets.put("c", make(&sockets).await);
+        assert_eq!(sockets.open(), 3);
+        assert!(sockets.take("b").is_none(), "oldest idle session evicted");
+        let a = sockets.take("a").expect("recently used session kept");
+        let c = sockets.take("c").expect("newest session kept");
+        assert_eq!(sockets.open(), 3);
+
+        drop(a);
+        drop(c);
+        assert_eq!(sockets.open(), 1, "active session remains open");
+        drop(active);
+        assert_eq!(sockets.open(), 0);
     }
 }

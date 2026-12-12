@@ -325,6 +325,9 @@ pub struct Turn {
     /// one a request of its own follows), so one run after it ended knows
     /// whether its end was told.
     pub failed: AtomicU32,
+    /// Per-turn timing state for daemon-wide `begin_to_call` and
+    /// `reply_to_finished` histograms.
+    pub trace: TurnTrace,
 }
 
 /// A steer waiting for the running turn's next boundary. Armed by `steer`
@@ -487,6 +490,101 @@ impl TokenTotals {
             "cache_hit":agent_runtime::store::cache_hit(cached as i64, input as i64),
             "timed_rounds":rounds,"timed_output_tokens":timed_output,"model_ms":model_ms,
             "first_token_ms":first_token_ms,"daemon_ms":daemon_ms})
+    }
+}
+
+/// Daemon-wide turn phase histograms, for `stats`: `begin_to_call` (turn
+/// spawn/begin -> provider request sent) and `reply_to_finished` (provider
+/// stream end -> terminal event published).
+#[derive(Default)]
+pub struct TurnTimings {
+    pub begin_to_call: agent_runtime::store::AtomicHistogram,
+    pub reply_to_finished: agent_runtime::store::AtomicHistogram,
+    /// Turns currently between provider stream end and terminal publication,
+    /// bounded by active turns.
+    finishing: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
+}
+impl TurnTimings {
+    /// Register when `turn`'s provider stream ended before its terminal commit
+    /// is queued, so `publish` can record `reply_to_finished` once published.
+    pub fn expect_finish(&self, turn: i64, reply_at: std::time::Instant) {
+        self.finishing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(turn, reply_at);
+    }
+    /// Clean up a turn whose finish commit did not land (e.g., shutdown).
+    pub fn cancel_finish(&self, turn: i64) {
+        self.finishing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&turn);
+    }
+    /// Record `reply_to_finished` once the publisher delivers `turn`'s
+    /// terminal event and resolves waiters.
+    pub fn note_finished(&self, turn: i64) {
+        let reply_at = self
+            .finishing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&turn);
+        if let Some(reply_at) = reply_at {
+            self.reply_to_finished.record(reply_at.elapsed());
+        }
+    }
+    pub fn snapshot(&self) -> Value {
+        json!({
+            "buckets_us": agent_runtime::store::BUCKETS_US,
+            "begin_to_call": self.begin_to_call.snapshot(),
+            "reply_to_finished": self.reply_to_finished.snapshot(),
+        })
+    }
+}
+
+/// Per-turn timing state (lock-free, fixed size).
+pub struct TurnTrace {
+    timings: Arc<TurnTimings>,
+    spawned_at: tokio::time::Instant,
+    called: AtomicBool,
+    /// Monotonic nanoseconds since `spawned_at` (+1, 0 = none) when the last
+    /// non-summary provider stream ended.
+    last_reply_ns: AtomicU64,
+}
+impl Default for TurnTrace {
+    fn default() -> Self {
+        Self::new(Arc::default())
+    }
+}
+impl TurnTrace {
+    pub fn new(timings: Arc<TurnTimings>) -> Self {
+        Self {
+            timings,
+            spawned_at: tokio::time::Instant::now(),
+            called: AtomicBool::new(false),
+            last_reply_ns: AtomicU64::new(0),
+        }
+    }
+    pub fn note_sent(&self, sent_at: tokio::time::Instant) {
+        if !self.called.swap(true, Relaxed) {
+            self.timings
+                .begin_to_call
+                .record(sent_at.saturating_duration_since(self.spawned_at));
+        }
+    }
+    pub fn note_reply_end(&self) {
+        let ns = self
+            .spawned_at
+            .elapsed()
+            .as_nanos()
+            .min(u64::MAX as u128 - 1) as u64;
+        self.last_reply_ns.store(ns + 1, Relaxed);
+    }
+    pub fn last_reply_at(&self) -> Option<std::time::Instant> {
+        let ns = self.last_reply_ns.load(Relaxed);
+        (ns != 0).then(|| self.spawned_at.into_std() + Duration::from_nanos(ns - 1))
+    }
+    pub fn timings(&self) -> &Arc<TurnTimings> {
+        &self.timings
     }
 }
 
@@ -4971,6 +5069,10 @@ impl Turn {
             // own call, whatever it was.
             if accounting.since.is_some() && !summary {
                 accounting.restart(self.side.summary_ms.load(Relaxed));
+            }
+            if !summary && let Some(sent_at) = sent.get() {
+                self.trace.note_sent(sent_at);
+                self.trace.note_reply_end();
             }
             let sent_ms = sent.get().map_or(0, epoch_ms);
             // This attempt's own time up to its send, less its pacing.
@@ -10385,6 +10487,7 @@ mod tests {
             tailing: Default::default(),
             failed: Default::default(),
             estimate: Default::default(),
+            trace: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -10579,6 +10682,7 @@ mod tests {
             tailing: Default::default(),
             failed: Default::default(),
             estimate: Default::default(),
+            trace: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -10751,6 +10855,7 @@ mod tests {
                 tailing: Default::default(),
                 failed: Default::default(),
                 estimate: Default::default(),
+                trace: Default::default(),
                 identity: 0,
                 bot: name.into(),
                 turn,
@@ -10921,6 +11026,7 @@ mod tests {
             tailing: Default::default(),
             failed: Default::default(),
             estimate: Default::default(),
+            trace: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -11146,6 +11252,7 @@ mod tests {
             tailing: Default::default(),
             failed: Default::default(),
             estimate: Default::default(),
+            trace: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn: 1,

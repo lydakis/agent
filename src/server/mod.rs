@@ -2668,6 +2668,12 @@ struct Service {
     ready_hint: bool,
     /// Provider-reported tokens since this daemon started, for `stats`.
     tokens: Arc<turn::TokenTotals>,
+    /// Turn phase histograms (`begin_to_call`, `reply_to_finished`), for `stats`.
+    turn_timings: Arc<turn::TurnTimings>,
+    /// Wake-to-poll scheduling lag of the service loop, for `stats`.
+    loop_stall: Arc<agent_runtime::store::AtomicHistogram>,
+    /// Time a ready message waited before `start_next_ready` spawned it, for `stats`.
+    ready_lag: agent_runtime::store::Histogram,
     /// How long the service loop held each kind of request, for `stats`.
     commands: Commands,
     chores: Commands,
@@ -3081,10 +3087,16 @@ async fn wake_load_parks(
 /// worker hands over what each job committed, in commit order, so a
 /// follower's cursors only ever rise and a committed batch is published
 /// whether or not the task that asked for it still lives.
-pub(crate) async fn publish(
+#[cfg(test)]
+pub(crate) async fn publish(publications: mpsc::Receiver<Publication>, hub: Hub, handles: Handles) {
+    publish_with(publications, hub, handles, None).await;
+}
+
+async fn publish_with(
     mut publications: mpsc::Receiver<Publication>,
     hub: Hub,
     handles: Handles,
+    turn_timings: Option<Arc<turn::TurnTimings>>,
 ) {
     while let Some(publication) = publications.recv().await {
         match publication {
@@ -3109,6 +3121,9 @@ pub(crate) async fn publish(
             Publication::Approval(message) => hub.approval(&message),
             Publication::Finished { bot, turn, outcome } => {
                 handles.turn_finished(&bot, turn, outcome);
+                if let Some(timings) = &turn_timings {
+                    timings.note_finished(turn);
+                }
             }
             Publication::Stepped(approval) => handles.stepped(approval),
         }
@@ -3646,7 +3661,14 @@ pub async fn run(config: Configuration) -> Result<()> {
         let _ = pool_wake_sender.send(woken);
     });
     transport.set_wake(wake);
-    let mut publisher = tokio::spawn(publish(publications, hub.clone(), handles.clone()));
+    hub.published_to(store.watermark());
+    let turn_timings: Arc<turn::TurnTimings> = Arc::default();
+    let mut publisher = tokio::spawn(publish_with(
+        publications,
+        hub.clone(),
+        handles.clone(),
+        Some(turn_timings.clone()),
+    ));
     // Every answered call's end, from the one place the store notes it, to
     // the run loop that stops its daemon steps.
     let ends = handles.clone();
@@ -3789,6 +3811,9 @@ pub async fn run(config: Configuration) -> Result<()> {
         // Queued turns that survived a restart start as capacity allows.
         ready_hint: true,
         tokens: Arc::default(),
+        turn_timings,
+        loop_stall: Arc::default(),
+        ready_lag: Default::default(),
         commands: Commands::noting(slow.clone()),
         chores: Commands::noting(slow),
         wakes,
@@ -3890,7 +3915,8 @@ pub async fn run(config: Configuration) -> Result<()> {
     // A fatal error still ends through the cleanup below, so queued
     // admissions are answered and their turns end like any other, unless
     // the stdio owner's output is what failed.
-    let served: Result<()> = async {
+    let loop_stall = service.loop_stall.clone();
+    let served = Box::pin(async {
         // When places a pool kept for woken turns lapse, oldest first.
         let mut ramp_lapses = std::collections::BTreeMap::<
             tokio::time::Instant,
@@ -3904,18 +3930,27 @@ pub async fn run(config: Configuration) -> Result<()> {
         // (Codex's worker); a bot that works again is unpacked at once.
         let due_at = |due: i64| {
             let now = handles::now_ms() as i64;
-            tokio::time::Instant::now() + std::time::Duration::from_millis((due - now).max(0) as u64)
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis((due - now).max(0) as u64)
         };
         let now = handles::now_ms() as i64;
         let mut pack_due = Some(due_at(
-            service.store.op("pack_due", move |db| db.pack_due(now)).await?,
+            service
+                .store
+                .op("pack_due", move |db| db.pack_due(now))
+                .await?,
         ));
-        let mut packing = tokio::task::JoinSet::<(bool, Result<std::result::Result<i64, i64>>)>::new();
+        let mut packing =
+            tokio::task::JoinSet::<(bool, Result<std::result::Result<i64, i64>>)>::new();
         // Where the pass goes on from, and whether packing waits for no
         // turn to run.
         let (mut pack_from, mut pack_on_quiet) = (0, false);
         loop {
-            if service.draining() && service.active.is_empty() && service.claims.is_empty() && landing.is_empty() {
+            if service.draining()
+                && service.active.is_empty()
+                && service.claims.is_empty()
+                && landing.is_empty()
+            {
                 break;
             }
             if pack_on_quiet && service.active.is_empty() {
@@ -3932,7 +3967,9 @@ pub async fn run(config: Configuration) -> Result<()> {
             let step_retry = service.steps.retry_at;
             // The oldest work set aside for claims goes once none it would
             // see is on its way; until the last is taken, no claim is made.
-            let landed = landing.front().is_some_and(|entry| !service.claim_pending(entry.bots().as_deref()));
+            let landed = landing
+                .front()
+                .is_some_and(|entry| !service.claim_pending(entry.bots().as_deref()));
             let claiming = landing.is_empty();
             tokio::select! {
                 _ = stdout_closed.wait_for(|closed| *closed), if stdio_owner => return fail("output_closed"),
@@ -4424,8 +4461,8 @@ pub async fn run(config: Configuration) -> Result<()> {
             }
         }
         Ok(())
-    }
-    .await;
+    });
+    let served: Result<()> = poll_stall(loop_stall, served).await;
     // Companions go with the daemon.
     service.companions.stop().await;
     // The stdio owner's output is gone: no one is left to answer, and a
@@ -4638,6 +4675,111 @@ fn runtime_stats() -> Value {
         "alive_tasks": metrics.num_alive_tasks(),
         "queued_tasks": metrics.global_queue_depth(),
     })
+}
+
+/// Lock-free wake timestamp for [`PollStall`]: stamps the first wake while the
+/// `Service` loop is parked so the next poll measures exact wake-to-poll
+/// scheduling lag without extra tasks or timers.
+struct WakeClock {
+    origin: std::time::Instant,
+    /// `0` = parked/armed; `1..WAKE_DURING_POLL` = woken at nanosecond offset;
+    /// `WAKE_POLLING` = currently polling; `WAKE_DURING_POLL` = woken mid-poll.
+    state: std::sync::atomic::AtomicU64,
+    inner: futures_util::task::AtomicWaker,
+}
+const WAKE_POLLING: u64 = u64::MAX;
+const WAKE_DURING_POLL: u64 = u64::MAX - 1;
+impl WakeClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            origin: std::time::Instant::now(),
+            state: std::sync::atomic::AtomicU64::new(0),
+            inner: futures_util::task::AtomicWaker::new(),
+        })
+    }
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        (self
+            .origin
+            .elapsed()
+            .as_nanos()
+            .min((WAKE_DURING_POLL - 1) as u128) as u64)
+            + 1
+    }
+}
+impl std::task::Wake for WakeClock {
+    #[inline]
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    #[inline]
+    fn wake_by_ref(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        match self.state.load(Acquire) {
+            0 => {
+                let _ = self
+                    .state
+                    .compare_exchange(0, self.now_ns(), AcqRel, Relaxed);
+            }
+            WAKE_POLLING => {
+                let _ =
+                    self.state
+                        .compare_exchange(WAKE_POLLING, WAKE_DURING_POLL, AcqRel, Relaxed);
+            }
+            _ => {}
+        }
+        self.inner.wake();
+    }
+}
+struct PollStall<F> {
+    clock: Arc<WakeClock>,
+    waker: std::task::Waker,
+    hist: Arc<agent_runtime::store::AtomicHistogram>,
+    inner: F,
+}
+impl<F: Future + Unpin> Future for PollStall<F> {
+    type Output = F::Output;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let this = self.get_mut();
+        let prev = this.clock.state.swap(WAKE_POLLING, AcqRel);
+        if prev != 0 && prev < WAKE_DURING_POLL {
+            this.hist
+                .record_ns(this.clock.now_ns().saturating_sub(prev));
+        }
+        this.clock.inner.register(cx.waker());
+        let mut sub_cx = std::task::Context::from_waker(&this.waker);
+        let out = std::pin::Pin::new(&mut this.inner).poll(&mut sub_cx);
+        if out.is_pending() {
+            if this
+                .clock
+                .state
+                .compare_exchange(WAKE_POLLING, 0, AcqRel, Acquire)
+                .is_err()
+            {
+                this.clock.state.store(this.clock.now_ns(), Release);
+            }
+        } else {
+            this.clock.state.store(0, Release);
+        }
+        out
+    }
+}
+fn poll_stall<F: Future + Unpin>(
+    hist: Arc<agent_runtime::store::AtomicHistogram>,
+    inner: F,
+) -> PollStall<F> {
+    let clock = WakeClock::new();
+    let waker = std::task::Waker::from(clock.clone());
+    PollStall {
+        clock,
+        waker,
+        hist,
+        inner,
+    }
 }
 
 /// What a turn's task came to once its end, if it ended, committed.
@@ -6124,19 +6266,30 @@ impl Service {
                 db.start_next_ready(|bot, model| validate_provider(&providers, bot, model))
             })
             .await?;
-        let (bot, turn, result) = match outcome {
+        let (bot, turn, result, ready_lag) = match outcome {
             NextReady::None => {
                 self.ready_hint = false;
                 return Ok(());
             }
-            NextReady::Started { bot, turn, steers } => {
+            NextReady::Started {
+                bot,
+                turn,
+                steers,
+                ready_lag,
+            } => {
                 // Claims made before the look have landed: their turns start first.
                 self.claims_landed().await?;
                 self.kept.remove(&bot);
+                self.ready_lag.record(ready_lag);
                 self.spawn(bot, turn, None, steers, false);
                 return Ok(());
             }
-            NextReady::Configure { bot, turn } => {
+            NextReady::Configure {
+                bot,
+                turn,
+                ready_lag,
+            } => {
+                let extra = std::time::Instant::now();
                 // Claims made before the look have landed: their turns start first.
                 self.claims_landed().await?;
                 self.kept.insert(bot.clone());
@@ -6151,16 +6304,26 @@ impl Service {
                         db.start(turn, |bot, model| validate_provider(&providers, bot, model))
                     })
                     .await;
-                (bot, turn, started.map(|(_, steers)| steers))
+                (
+                    bot,
+                    turn,
+                    started.map(|(_, steers)| steers),
+                    Some(ready_lag.saturating_add(extra.elapsed())),
+                )
             }
             NextReady::Failed { bot, turn, error } => {
                 // Claims made before the look have landed: their turns start first.
                 self.claims_landed().await?;
-                (bot, turn, Err(error))
+                (bot, turn, Err(error), None)
             }
         };
         match result {
-            Ok(steers) => self.spawn(bot, turn, None, steers, false),
+            Ok(steers) => {
+                if let Some(lag) = ready_lag {
+                    self.ready_lag.record(lag);
+                }
+                self.spawn(bot, turn, None, steers, false);
+            }
             Err(error) if error.code == "bot_busy" => {}
             // Nothing was written: the turn is still ready.
             Err(error) if error.code == "storage_error" => return Err(error),
@@ -6291,6 +6454,7 @@ impl Service {
             tailing: Default::default(),
             failed: Default::default(),
             estimate: Default::default(),
+            trace: turn::TurnTrace::new(self.turn_timings.clone()),
         };
         let task = Arc::new(task);
         let tails = self.tails.sender.clone();
@@ -6312,11 +6476,17 @@ impl Service {
             let result = match &exit {
                 turn::Exit::Finished(error) => {
                     slot.release();
+                    if let Some(reply_at) = task.trace.last_reply_at() {
+                        task.trace.timings().expect_finish(id, reply_at);
+                    }
                     // Its end says whether the summary it planned follows.
                     let after = task.has_after();
                     let committed =
                         commit_finish(&task.store, &bot, id, error.as_ref(), after, &mut cancelled)
                             .await;
+                    if committed.is_err() {
+                        task.trace.timings().cancel_finish(id);
+                    }
                     // The summary it planned as it ended starts once the
                     // end is committed, holding the turn's own record.
                     match task.take_after() {
@@ -8255,7 +8425,7 @@ impl Service {
             }
             Command::Stats => {
                 let (waiting, running, queued, paced, pending_bytes, approvals, held) = store
-                    .op("counts", |db| {
+                    .read("counts", |db| {
                         let (waiting, running, queued, paced) = db.counts()?;
                         Ok((
                             waiting,
@@ -8298,7 +8468,7 @@ impl Service {
                     .iter()
                     .map(|(name, provider)| (name.clone(), provider.status()))
                     .collect();
-                Ok(json!({
+                let mut stats = json!({
                     "sessions": self.sessions,
                     "active_turns": self.active.holding(),
                     "active_limit": self.limit_active,
@@ -8326,7 +8496,10 @@ impl Service {
                     // when it holds new commands back as one runs.
                     "load_gate": self.registry.load_shut()
                         .map(|shut| json!({"limit": self.limits.load, "shut": shut})),
-                    "transport": {"in_flight_by_shard": self.transport.loads()},
+                    "transport": {
+                        "in_flight_by_shard": self.transport.loads(),
+                        "max_shards": self.transport.connections(),
+                    },
                     "providers": providers,
                     "provider_reload": self.reload.as_ref().map(|reload| &reload.last),
                     "store": store_stats,
@@ -8345,9 +8518,9 @@ impl Service {
                     // commands share; inodes can run out with space to spare.
                     "temp": temp,
                     "runtime": runtime_stats(),
-                    // Events published and delivered to followers, and
-                    // followers dropped for falling behind.
-                    "hub": self.hub.stats(),
+                    // Events published and delivered to followers, subscribers,
+                    // publisher lag behind committed watermark, and fan-out latency.
+                    "hub": self.hub.stats_for(store.watermark()),
                     "commands": self.commands.snapshot(true),
                     // Requests by the program each session named in its
                     // `hello` (`agent` for a bot's own socket), and the
@@ -8370,7 +8543,15 @@ impl Service {
                     "claims": self.claims.behind.snapshot(),
                     "draining": self.draining(),
                     "paused": self.paused,
-                }))
+                });
+                // Wake-to-poll scheduling lag of the single-threaded run loop.
+                stats["loop_stall"] = self.loop_stall.snapshot_with_bounds();
+                // Turn lifecycle phase histograms: spawn -> provider request
+                // sent, and provider stream end -> terminal event published.
+                stats["turns"] = self.turn_timings.snapshot();
+                // Time a ready message waited before `start_next_ready` spawned it.
+                stats["ready_lag"] = self.ready_lag.snapshot_with_bounds();
+                Ok(stats)
             }
             Command::Answer {
                 bot,
@@ -10797,6 +10978,9 @@ mod tests {
             ready_hint: false,
             tokens: Arc::default(),
             commands: Commands::default(),
+            turn_timings: Arc::default(),
+            loop_stall: Arc::default(),
+            ready_lag: Default::default(),
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
@@ -11026,6 +11210,9 @@ mod tests {
             ready_hint: false,
             tokens: Arc::default(),
             commands: Commands::default(),
+            turn_timings: Arc::default(),
+            loop_stall: Arc::default(),
+            ready_lag: Default::default(),
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
@@ -11353,6 +11540,9 @@ mod tests {
             ready_hint: false,
             tokens: Arc::default(),
             commands: Commands::default(),
+            turn_timings: Arc::default(),
+            loop_stall: Arc::default(),
+            ready_lag: Default::default(),
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
@@ -11613,6 +11803,9 @@ mod tests {
             ready_hint: false,
             tokens: Arc::default(),
             commands: Commands::default(),
+            turn_timings: Arc::default(),
+            loop_stall: Arc::default(),
+            ready_lag: Default::default(),
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
@@ -15038,5 +15231,119 @@ mod tests {
         drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stats_reports_telemetry_fields_and_reads_counts_without_writer_jobs() {
+        let dir = scratch("stats-telemetry");
+        let path = dir.join("state.sqlite");
+        let (store, _publications) = Store::open(&path).await.unwrap();
+        let mut service = bare_service(&store);
+        let (output, _lines) = Output::in_process();
+        // Record one sample in each histogram and subscribe one follower so every
+        // telemetry section carries live values.
+        service.loop_stall.record(Duration::from_micros(300));
+        service.ready_lag.record(Duration::from_millis(2));
+        service
+            .turn_timings
+            .begin_to_call
+            .record(Duration::from_micros(750));
+        service
+            .turn_timings
+            .expect_finish(99, std::time::Instant::now());
+        service.turn_timings.note_finished(99);
+        let _sub = service.hub.subscribe("Bob", 1, output.clone(), 0, None);
+
+        let before = store.stats();
+        let before_groups_jobs = before["groups"]["jobs"].as_u64().unwrap();
+        let before_groups_count = before["groups"]["count"].as_u64().unwrap();
+
+        let stats = service
+            .dispatch(Command::Stats, 1, &output, json!(1), Bound::default())
+            .await
+            .unwrap();
+
+        // `counts` ran on a reader without adding a writer group or writer job.
+        assert_eq!(stats["store"]["groups"]["jobs"], before_groups_jobs);
+        assert_eq!(stats["store"]["groups"]["count"], before_groups_count);
+        assert_eq!(stats["store"]["operations"]["counts"]["count"], 1);
+        assert!(stats["store"]["writer_queued"].is_u64());
+        assert!(stats["store"]["writer_queued_peak"].is_u64());
+        assert!(stats["store"]["readers_queued"].is_u64());
+        assert!(stats["store"]["readers_queued_peak"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            stats["store"]["commit_fsync"]["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            14
+        );
+        assert_eq!(
+            stats["store"]["wal_hook_checkpoint"]["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            14
+        );
+
+        assert_eq!(stats["loop_stall"]["count"], 1);
+        assert_eq!(
+            stats["loop_stall"]["buckets_us"].as_array().unwrap().len(),
+            13
+        );
+        assert_eq!(stats["loop_stall"]["buckets"].as_array().unwrap().len(), 14);
+        assert_eq!(stats["ready_lag"]["count"], 1);
+        assert_eq!(stats["ready_lag"]["buckets"].as_array().unwrap().len(), 14);
+        assert_eq!(stats["turns"]["begin_to_call"]["count"], 1);
+        assert_eq!(stats["turns"]["reply_to_finished"]["count"], 1);
+        assert_eq!(stats["turns"]["buckets_us"].as_array().unwrap().len(), 13);
+
+        assert_eq!(stats["hub"]["subscribers"], 1);
+        assert_eq!(stats["hub"]["publisher_lag"], 0);
+        assert_eq!(
+            stats["hub"]["fan_out"]["buckets"].as_array().unwrap().len(),
+            14
+        );
+
+        assert_eq!(stats["transport"]["in_flight_by_shard"], json!([0]));
+        assert_eq!(stats["transport"]["max_shards"], 1);
+
+        for field in [
+            "ru_nvcsw",
+            "ru_nivcsw",
+            "ru_inblock",
+            "ru_oublock",
+            "ru_majflt",
+        ] {
+            assert!(stats["process"][field].is_u64(), "{field}: {stats}");
+        }
+
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn poll_stall_records_wake_to_poll_scheduling_lag() {
+        let hist = Arc::new(agent_runtime::store::AtomicHistogram::default());
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        // Spawn a task on the same current_thread runtime that wakes `rx` and
+        // immediately holds the thread for 15 ms before yielding.
+        let hog = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = tx.send(()).await;
+            std::thread::sleep(Duration::from_millis(15));
+        });
+        let waiter = std::pin::pin!(async {
+            rx.recv().await;
+        });
+        poll_stall(hist.clone(), waiter).await;
+        hog.await.unwrap();
+        let snap = hist.snapshot();
+        assert!(snap["count"].as_u64().unwrap() >= 1, "{snap}");
+        assert!(
+            snap["slowest_ms"].as_u64().unwrap() >= 10,
+            "expected >=10ms scheduling stall, got {snap}"
+        );
     }
 }

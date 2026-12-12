@@ -32,6 +32,11 @@ pub fn read() -> serde_json::Value {
         "rss_bytes": resident,
         "peak_rss_bytes": used.then_some(peak),
         "threads": threads,
+        "ru_nvcsw": used.then_some(usage.ru_nvcsw.max(0) as u64),
+        "ru_nivcsw": used.then_some(usage.ru_nivcsw.max(0) as u64),
+        "ru_inblock": used.then_some(usage.ru_inblock.max(0) as u64),
+        "ru_oublock": used.then_some(usage.ru_oublock.max(0) as u64),
+        "ru_majflt": used.then_some(usage.ru_majflt.max(0) as u64),
     })
 }
 
@@ -90,5 +95,14 @@ mod tests {
         let resident = footprint["rss_bytes"].as_u64().unwrap();
         assert!(resident > 0 && resident <= footprint["peak_rss_bytes"].as_u64().unwrap() * 2);
         assert!(footprint["threads"].as_u64() >= Some(1), "{footprint}");
+        for field in [
+            "ru_nvcsw",
+            "ru_nivcsw",
+            "ru_inblock",
+            "ru_oublock",
+            "ru_majflt",
+        ] {
+            assert!(footprint[field].is_u64(), "{field}: {footprint}");
+        }
     }
 }

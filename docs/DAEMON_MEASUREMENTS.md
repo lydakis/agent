@@ -17769,3 +17769,49 @@ The gate reported no failures or warnings and unchanged counted store
 operations. A steer rechecks the queued messages inside the existing
 resume job. Multiple steers in line for the same turn share a wake;
 a stale handle wake is dropped before submitting a job.
+
+## Daemon telemetry, lazy transport shards, and WebSocket session LRU (2026-12-12 UTC)
+
+Matched release builds on Linux x86_64 (`2e58871` base SHA-256 prefix
+`476df8a4697b` vs branch head SHA-256 prefix `cceba83c4304`, both protocol
+127), Python 3.12.16 and psutil 7.2.2. Medians over two alternating ABBA
+rounds (base/head, head/base) excluding warmups: ten 32-bot admission and
+completion bursts each, four 1,000-bot footprint runs, and two 32-bot socket
+echo lifecycle runs per build.
+
+| Benchmark | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 77.701 | 75.631 | -2.7% |
+| admission | burst submit p99, ms | 38.119 | 20.517 | -46.2% |
+| completion | release to terminal p99, ms | 57.426 | 49.907 | -13.1% |
+| footprint | idle RSS, MiB | 17.219 | 17.662 | +2.6% |
+| footprint | per idle bot, KiB | 2.118 | 2.384 | +12.6% |
+| footprint | RSS after a turn each, MiB | 29.385 | 31.312 | +6.6% |
+| footprint | CPU per turn, ms | 1.515 | 1.337 | -11.8% |
+| footprint | written to disk per turn, KiB | 29.854 | 30.142 | +1.0% |
+| lifecycle | CPU, s | 1.190 | 1.230 | +3.4% |
+| lifecycle | p95 turn, ms | 716.193 | 820.328 | +14.5% |
+| lifecycle | peak RSS, MiB | 27.338 | 26.961 | -1.4% |
+
+`bench.perf_gate` reported **0 failures and 0 warnings**, with identical
+counted store work per turn (`stats` `counts` moved from the writer onto the
+reader pool, eliminating the closing `stats` writer group commit in
+`admission_burst`).
+
+### Startup cost at high `--max-active` (lazy HTTP/2 transport shards)
+
+Five alternating ABBA daemon starts per `--max-active` setting (`base` vs
+`head`, reading `/proc/PID/status` right after `ready` + one `stats` reply):
+
+| `--max-active` | Active shards at start | `RssAnon` median, KiB | `VmRSS` median, MiB | Startup median, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 1 → 1 | 2,688 → 2,904 (+216) | 16.85 → 17.49 | 112.0 → 98.1 |
+| 4,096 | 64 → 1 | 3,040 → 2,708 (-332) | 17.26 → 17.56 | 102.5 → 95.6 |
+| 16,384 | 256 → 1 | 3,188 → 2,780 (-408) | 17.47 → 17.57 | 96.3 → 86.7 |
+
+With lazy shard creation, startup private heap (`RssAnon`) stays flat across
+`--max-active` caps instead of scaling with eagerly built `reqwest::Client`
+pools, saving 332 KiB at `--max-active 4096` (64-shard cap) and 408 KiB at
+`--max-active 16384` (256-shard cap). Total `VmRSS` includes file-backed
+executable pages (`RssFile`) whose page-cache footprint varies slightly with
+binary layout on this shared VM.
