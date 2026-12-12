@@ -383,7 +383,12 @@ fn reply(steps: &mut Steps, flight: &Flight, result: Result<Value>) {
     if flight.orphaned {
         return;
     }
-    let (output, request) = (flight.output.clone(), flight.request.clone());
+    respond(steps, flight.output.clone(), flight.request.clone(), result);
+}
+
+/// Answer `request` on `output`: at once, later within the daemon's bound
+/// when the session lags, or past it by closing the session.
+fn respond(steps: &mut Steps, output: Output, request: Value, result: Result<Value>) {
     match output.try_respond(request.clone(), result.clone()) {
         Err(error) if error.code == "output_lagged" => {
             let bytes = match &result {
@@ -480,20 +485,18 @@ impl Service {
         {
             // Taken from whoever asked for it last, as one owner at a time
             // waits on a step: an asker still there is told so.
-            if !flight.orphaned {
-                let taken = Error::with("step_rejoined", "another request took up this step");
-                let _ = flight
-                    .output
-                    .try_respond(flight.request.clone(), Err(taken));
-                if let Some(keys) = steps.by_session.get_mut(&flight.session) {
+            let asker = std::mem::replace(&mut flight.output, output.clone());
+            let asked = std::mem::replace(&mut flight.request, request);
+            let left = std::mem::replace(&mut flight.session, session);
+            let waiting = !std::mem::replace(&mut flight.orphaned, false);
+            flight.retold = matches!(flight.state, State::Ending);
+            if waiting {
+                if let Some(keys) = steps.by_session.get_mut(&left) {
                     keys.remove(&key);
                 }
+                let taken = Error::with("step_rejoined", "another request took up this step");
+                respond(steps, asker, asked, Err(taken));
             }
-            flight.orphaned = false;
-            flight.retold = matches!(flight.state, State::Ending);
-            flight.session = session;
-            flight.output = output.clone();
-            flight.request = request;
             steps.by_session.entry(session).or_default().insert(key);
             return Err(Error::new("deferred"));
         }
@@ -2408,6 +2411,54 @@ mod tests {
             None => End::Ran,
             Some(other) => panic!("answered {other}: {reply}"),
         }
+    }
+
+    /// A step taken from an asker whose session is not reading tells it
+    /// so once it reads again, or past the daemon's bound closes it: never
+    /// a request left unanswered. The step runs once, for whoever took it.
+    #[tokio::test]
+    async fn an_asker_that_lags_is_told_its_step_was_taken_or_closed() {
+        let root = std::env::temp_dir().join(format!("agent-step-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for overloaded in [false, true] {
+            let dir = root.join(overloaded.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut bench = bench(&dir, Phase::Running).await;
+            let asker = bench.service.steps.flights[&bench.key].output.clone();
+            // Its budget taken to the last byte any line could use.
+            let mut pads = 0;
+            for pad in [json!({"pad": "x".repeat(64 << 10)}), json!({})] {
+                while asker.try_send(pad.clone()).is_ok() {
+                    pads += 1;
+                }
+            }
+            if overloaded {
+                bench.service.steps.bytes = MAX_STEP_BYTES;
+            }
+            let (output, lines) = Output::in_process();
+            let ask = bench.service.steps.flights[&bench.key].ask.clone();
+            let rejoined = bench.service.rejoin_step(2, &output, json!(7), ask);
+            assert_eq!(rejoined.unwrap_err().code, "deferred");
+            let mut left = std::mem::replace(&mut bench.lines, lines);
+            go_on(&mut bench, Phase::Running);
+            assert_eq!(end(&mut bench).await, End::Ran);
+            let more = tokio::time::timeout(Duration::from_millis(100), bench.lines.next()).await;
+            assert!(more.is_err(), "answered once");
+            if overloaded {
+                assert!(*asker.subscribe_closed().borrow(), "closed past the bound");
+                continue;
+            }
+            for _ in 0..pads {
+                left.next().await.unwrap();
+            }
+            let told = tokio::time::timeout(Duration::from_secs(5), left.next()).await;
+            let told: Value = serde_json::from_slice(&told.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                (told["id"].clone(), told["error"].clone()),
+                (json!(7), json!("step_rejoined"))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

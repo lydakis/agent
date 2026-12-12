@@ -1357,6 +1357,22 @@ impl App {
         let pins = self.pins.names().to_vec();
         let mut state = std::mem::take(&mut open.state);
         open.job = Some(tokio::spawn(async move {
+            let mut listed = listed;
+            let Ok(extra) = standing::missing(
+                &client,
+                listed.iter().map(Arc::as_ref),
+                pins.iter().chain(waiting.keys()).map(String::as_str),
+            )
+            .await
+            else {
+                // A failed pin read must not mark the pin gone.
+                woken.notify_one();
+                return None;
+            };
+            if !extra.is_empty() {
+                listed.extend(extra.into_iter().map(Arc::new));
+                listed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            }
             let read = read_projects(
                 &client, &store, &listed, &bot, &asks, &approvals, &waiting, &pins, &mut state,
             )
@@ -37427,6 +37443,190 @@ mod tests {
         assert_eq!(pinned[0].bot, "tally.halves");
         assert_eq!(pinned[0].state, "done");
         assert_eq!(pinned[1].bot, "tally.lead");
+        if let Some(writing) = state.writing.take() {
+            writing.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn projects_dates_a_project_by_a_task_that_ran_this_week_and_closed() {
+        let home = std::env::temp_dir().join(unique("projects-closed-recent"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(&home).unwrap();
+        let recent = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+            .unwrap()
+            .as_millis() as u64
+            - 60_000;
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            // The lead last ran a month ago.
+            Some("bots") if request["open"] == true => json!({"bots": [
+                {"name": "tally.lead", "bot_id": 1,
+                 "last": {"turn": 1, "status": "completed", "finished_ms": 1_000}}
+            ]}),
+            // A task the person worked with yesterday, closed since.
+            Some("bots") if request["turn_since_ms"].is_i64() => json!({"bots": [
+                {"name": "tally.t1", "bot_id": 2, "created_by": "tally.lead", "closed_ms": 1,
+                 "last": {"turn": 5, "status": "completed", "finished_ms": recent}}
+            ]}),
+            _ => json!({"messages": [], "bots": [], "approvals": []}),
+        })
+        .await;
+        let listed: Vec<Arc<standing::Agent>> = standing::list_live(&client, "*.*")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let waiting = Default::default();
+        let mut state = ProjectsState::default();
+        let (found, _) = read_projects(
+            &client,
+            &store,
+            &listed,
+            "x.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].last, recent);
+        if let Some(writing) = state.writing.take() {
+            writing.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn projects_counts_a_working_tasks_helpers_open_or_run_this_week() {
+        // shop.build works today; one helper it made finished and closed
+        // yesterday, another eight days ago. Projects reads open agents and
+        // those with a turn in the last week, so it counts the first and not
+        // the second, where main, reading every agent, counted both.
+        let home = std::env::temp_dir().join(unique("projects-helpers-week"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(&home).unwrap();
+        let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+            .unwrap()
+            .as_millis() as u64;
+        let day = 24 * 60 * 60 * 1000;
+        let lead = json!({"name": "shop.lead", "bot_id": 1,
+            "last": {"turn": 1, "status": "completed", "finished_ms": now - 1_000}});
+        let build = json!({"name": "shop.build", "bot_id": 2, "created_by": "shop.lead",
+            "running_turn": 7});
+        let recent = json!({"name": "shop.helper2", "bot_id": 4, "created_by": "shop.build",
+            "closed_ms": now - day,
+            "last": {"turn": 3, "status": "completed", "finished_ms": now - day}});
+        let old = json!({"name": "shop.helper1", "bot_id": 3, "created_by": "shop.build",
+            "closed_ms": now - 8 * day,
+            "last": {"turn": 2, "status": "completed", "finished_ms": now - 8 * day}});
+        let (open, ran) = (json!([lead, build]), json!([build, recent]));
+        let all = json!([build, old, recent, lead]);
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            Some("bots") if request["open"] == true => json!({"bots": open}),
+            Some("bots") if request["turn_since_ms"].is_i64() => json!({"bots": ran}),
+            Some("bots") if request["name"] == "*.*" && request["after"].is_null() => {
+                json!({"bots": all})
+            }
+            _ => json!({"messages": [], "bots": [], "approvals": []}),
+        })
+        .await;
+        let helpers = |listed: Vec<standing::Agent>| {
+            let (client, store) = (client.clone(), store.clone());
+            async move {
+                let listed: Vec<Arc<standing::Agent>> = listed.into_iter().map(Arc::new).collect();
+                let mut state = ProjectsState::default();
+                let (found, _) = read_projects(
+                    &client,
+                    &store,
+                    &listed,
+                    "x.lead",
+                    &[],
+                    &[],
+                    &Default::default(),
+                    &[],
+                    &mut state,
+                )
+                .await
+                .unwrap();
+                if let Some(writing) = state.writing.take() {
+                    writing.await.unwrap();
+                }
+                (status::agents_drawn(&found[0].agents, None, 52).into_iter())
+                    .map(|(line, _)| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .filter(|line: &String| line.contains('└'))
+                    .collect::<Vec<String>>()
+            }
+        };
+        let full = helpers(standing::list(&client, "*.*").await.unwrap()).await;
+        let filtered = helpers(standing::list_live(&client, "*.*").await.unwrap()).await;
+        assert!(
+            full.len() == 1 && full[0].contains("└ 2 helpers"),
+            "{full:?}"
+        );
+        assert!(
+            filtered.len() == 1 && filtered[0].contains("└ 1 helper"),
+            "{filtered:?}"
+        );
+        assert!(!filtered[0].contains("helpers"), "{filtered:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn projects_open_snapshot_counts_a_closed_running_unpinned_task_as_working() {
+        let home = std::env::temp_dir().join(unique("projects-closed-running"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(&home).unwrap();
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("bots") if request["open"] == true => json!({"bots": [
+                {"name": "tally.lead", "bot_id": 1}
+            ]}),
+            Some("bots") if request["turn_since_ms"].is_i64() => json!({"bots": [
+                {"name": "tally.closing", "bot_id": 2, "created_by": "tally.mid", "running_turn": 9, "closed_ms": 1}
+            ]}),
+            Some("bots") if request["names"].is_array() => json!({"bots": [
+                {"name": "tally.mid", "bot_id": 3, "created_by": "tally.lead", "closed_ms": 1}
+            ]}),
+            _ => json!({"messages": [], "bots": [], "approvals": []}),
+        })
+        .await;
+        let mut listed: Vec<Arc<standing::Agent>> = standing::list_live(&client, "*.*")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let extra = standing::missing(
+            &client,
+            listed.iter().map(Arc::as_ref),
+            std::iter::empty::<&str>(),
+        )
+        .await
+        .unwrap();
+        listed.extend(extra.into_iter().map(Arc::new));
+        listed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let waiting = Default::default();
+        let mut state = ProjectsState::default();
+        let (found, _) = read_projects(
+            &client,
+            &store,
+            &listed,
+            "x.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lead, "tally.lead");
+        assert_eq!(found[0].counts.working, 1);
         if let Some(writing) = state.writing.take() {
             writing.await.unwrap();
         }
