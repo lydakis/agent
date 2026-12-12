@@ -5621,7 +5621,7 @@ struct MarginReading {
 /// [`App::asks_bring`]'s read of the window's own questions.
 struct AsksReading {
     job: tokio::task::JoinHandle<Option<(needs::Read, needs::Settled)>>,
-    /// An ask it did not draw was put while it was read: read again once in.
+    /// The questions or their answers changed since this read began.
     again: bool,
 }
 
@@ -6499,6 +6499,8 @@ struct TasksAsked {
     seen: HashMap<String, (i64, Seen)>,
     /// The newest node of a running task when it was last read.
     heads: HashMap<String, i64>,
+    /// The fleet's generation for each task before this read.
+    stirred: HashMap<String, u64>,
     /// The tasks that waited on the person when last read.
     waited: std::collections::HashSet<String>,
     /// The window's project and lead, which name an agent a task waits on.
@@ -6516,6 +6518,7 @@ struct TasksRead {
 
 /// What the tasks themselves were found doing.
 struct TasksPass {
+    stirred: HashMap<String, u64>,
     needs: needs::Needs,
     /// Whether the calls waiting could be listed.
     listed: bool,
@@ -6537,6 +6540,7 @@ impl TasksAsked {
             named,
             mut seen,
             heads,
+            stirred,
             waited,
             project,
             lead,
@@ -6661,6 +6665,7 @@ impl TasksAsked {
             states.insert(bot, state);
         }
         came.pass = Some(TasksPass {
+            stirred,
             needs,
             listed: held.is_ok(),
             read,
@@ -6674,9 +6679,8 @@ impl TasksAsked {
     }
 }
 
-/// The question `bot`'s turn `last` ended on: as `seen` kept it, else read
-/// now and kept, there and in what `came`. Either way its question may
-/// have an answer waiting in its line, ready for a turn, read with it.
+/// Questions held at the end of `bot`'s turn `last`, including any
+/// answers waiting in its line. Reuse only an empty read.
 async fn settled_read(
     client: &Client,
     bot: &str,
@@ -6684,12 +6688,13 @@ async fn settled_read(
     seen: &mut HashMap<String, (i64, Seen)>,
     came: &mut TasksRead,
 ) -> Option<needs::Read> {
-    if let Some((_, kept)) = seen.get(bot).filter(|(at, _)| *at == last) {
-        let in_line = needs::in_line_of(client, bot, &kept.asks).await?;
-        return Some(needs::Read {
-            seen: kept.clone(),
-            in_line: Some(in_line),
-        });
+    // A lead can withdraw an idle task's question at its current
+    // head. Its last turn alone cannot prove it still waits.
+    if seen
+        .get(bot)
+        .is_some_and(|(at, kept)| *at == last && kept.asks.is_empty())
+    {
+        return Some(needs::Read::default());
     }
     let read = needs::scan(client, bot).await?;
     seen.insert(bot.to_owned(), (last, read.seen.clone()));
@@ -9540,11 +9545,28 @@ impl Fleet {
 
     /// What a read elsewhere found of what waits on the person, in place of
     /// what was kept: the calls of the agents `calls` names, and the
-    /// questions of those `asks` does, but of none an event left unsure.
-    fn adopt(&mut self, read: &needs::Needs, calls: Option<&[String]>, asks: &[String]) {
+    /// questions of those `asks` does unless an event overtook the
+    /// read. Status can seed a question from its cache only until the
+    /// fleet's own events take over.
+    fn adopt(
+        &mut self,
+        read: &needs::Needs,
+        calls: Option<&[String]>,
+        asks: &[String],
+        before: Option<&HashMap<String, u64>>,
+    ) {
         let mine = |bots: &[String], sure: bool| -> Vec<String> {
             (bots.iter())
-                .filter(|bot| self.below(bot) && (!sure || !self.needs.unsure(bot)))
+                .filter(|bot| {
+                    self.below(bot)
+                        && (!sure
+                            || (!self.needs.unsure(bot)
+                                && self.needs.stirred(bot)
+                                    == before
+                                        .and_then(|at| at.get(*bot))
+                                        .copied()
+                                        .unwrap_or_default()))
+                })
                 .cloned()
                 .collect()
         };
@@ -13332,6 +13354,12 @@ impl App {
             heads: (bots.iter())
                 .filter_map(|bot| Some((bot.clone(), *self.running_heads.get(bot)?)))
                 .collect(),
+            stirred: (bots.iter())
+                .filter_map(|bot| {
+                    let version = self.fleet.as_ref()?.needs.stirred(bot);
+                    (version != 0).then(|| (bot.clone(), version))
+                })
+                .collect(),
             waited: (bots.iter())
                 .filter(|bot| self.task_needs.waits(bot))
                 .cloned()
@@ -13360,7 +13388,12 @@ impl App {
             self.running_heads.extend(pass.heads);
             let listed: &[String] = if pass.listed { &pass.read } else { &[] };
             if let Some(fleet) = &mut self.fleet {
-                fleet.adopt(&pass.needs, pass.listed.then_some(listed), &pass.ended);
+                fleet.adopt(
+                    &pass.needs,
+                    pass.listed.then_some(listed),
+                    &pass.ended,
+                    Some(&pass.stirred),
+                );
             }
             // A running task not read again this pass keeps what it asked;
             // the calls waiting are as listed, when they could be.
@@ -15419,6 +15452,11 @@ impl App {
         if changed {
             self.settle_asks();
         }
+        for answer in read.in_line.into_iter().flatten() {
+            if !self.answers_in_line.contains(&answer) {
+                self.answer_in_line(answer);
+            }
+        }
         for ask in read.seen.asks {
             self.pin_open(ask);
         }
@@ -15482,12 +15520,15 @@ impl App {
         else {
             return false;
         };
+        // An event can settle an off-page question before this
+        // window has a card to match it to. Never pin the older result.
+        if reading.again {
+            self.asks_bring(false);
+            return true;
+        }
         match (&mut reading.job).await {
             Ok(Some((read, settled))) => self.take_asks(read, settled),
             _ => self.own_asks_unread = true,
-        }
-        if reading.again {
-            self.asks_bring(false);
         }
         true
     }
@@ -15861,6 +15902,14 @@ impl App {
                             unpaired.push((node, item));
                             continue;
                         };
+                        // An unpaired result carried back from the next
+                        // page isn't in this page's turn map. Its call is.
+                        // On reconnect only the result may be local.
+                        let at = call_nodes.remove(id);
+                        let turn = at
+                            .and_then(|node| turns.get(&node))
+                            .or_else(|| turns.get(&node))
+                            .copied();
                         let (output, mut failed) = output(&item);
                         match denial(&item) {
                             Some(reason) => {
@@ -15870,15 +15919,11 @@ impl App {
                                     self.commit_denied(&name, &arguments, &reason);
                                 }
                             }
-                            None => {
-                                let turn = turns.get(&node).copied();
-                                self.commit_call(id, turn, &name, &arguments, &output, failed)
-                            }
+                            None => self.commit_call(id, turn, &name, &arguments, &output, failed),
                         }
                         // A card a page read later draws, unless answered or
                         // closed after it, is open, and pinned.
                         if older && name == asks::TOOL && !failed {
-                            let turn = turns.get(&node).copied();
                             self.pin_unless_settled(&Self::ask_id(turn, id));
                         }
                         if older {
@@ -15894,8 +15939,7 @@ impl App {
                             );
                         }
                         if name == asks::TOOL && !failed && !reactions::refused(&item) {
-                            let at = call_nodes.get(id).copied();
-                            self.asked_at(id, turns.get(&node).copied(), at, &arguments);
+                            self.asked_at(id, turn, at, &arguments);
                         }
                     }
                     _ => {}
@@ -18763,7 +18807,7 @@ impl App {
         // from its last few items here, so its events keep theirs.
         if let Some(fleet) = &mut self.fleet {
             let calls = read.listed.then_some(&read.read[..]);
-            fleet.adopt(&read.needs, calls, &read.idle);
+            fleet.adopt(&read.needs, calls, &read.idle, None);
         }
         self.reads_unkept |= read.fresh;
         // The head names the project by its title, else its name.
@@ -24262,6 +24306,9 @@ impl App {
         let Some(state) = asks::state_of(relation) else {
             return;
         };
+        if let Some(reading) = &mut self.asks_reading {
+            reading.again = true;
+        }
         if let Some(id) = self.own_ask(node, call) {
             self.settle(&id, state);
             self.settle_asks();
@@ -24309,6 +24356,9 @@ impl App {
     /// An answer of the person's that waits in this agent's line: its
     /// question answered, not read yet.
     fn answer_in_line(&mut self, answer: asks::InLine) {
+        if let Some(reading) = &mut self.asks_reading {
+            reading.again = true;
+        }
         if let Some(key) = self.own_ask(answer.node, &answer.call) {
             self.settle(&key, answer.state());
             let keys = self.sent_in_line.entry(answer.message).or_default();
@@ -24323,11 +24373,20 @@ impl App {
     /// person's `read` by a turn answers its question, read now; one
     /// that ended unread leaves it open again, as its history says.
     fn answer_left_line(&mut self, message: i64, read: bool) {
+        // A take-back can beat the first scan to discover this
+        // pending answer. A take also carries a settlement event.
+        if !read && let Some(reading) = &mut self.asks_reading {
+            reading.again = true;
+        }
         let mut keys = self.sent_in_line.remove(&message).unwrap_or_default();
         if let Some(at) = (self.answers_in_line.iter()).position(|answer| answer.message == message)
         {
             let answer = self.answers_in_line.remove(at);
-            keys.extend(self.own_ask(answer.node, &answer.call));
+            let question = self.own_ask(answer.node, &answer.call);
+            // A scan may first see the answer and the off-page
+            // question together, so there was never a pin to restore.
+            self.own_asks_unread |= !read && question.is_none();
+            keys.extend(question);
         }
         for key in keys {
             let Some(asks::State::InLine(answer)) = self.settled.get(&key).cloned() else {
@@ -24536,9 +24595,18 @@ impl App {
             let key = ask.key();
             let known = (self.asks.iter().chain(&self.unpinned)).any(|have| have.key() == key)
                 || self.task_answers.iter().any(|answer| answer.key == key);
-            // The person's answer, once read, is final: whatever lists the
-            // question again, it stays answered.
-            if !known && !matches!(self.settled.get(&key), Some(asks::State::Answered(_))) {
+            // A settled question can still take an explicit late pick,
+            // but a stale listing must not put it back in focus.
+            if !known
+                && !matches!(
+                    self.settled.get(&key),
+                    Some(
+                        asks::State::Answered(_)
+                            | asks::State::Recorded { .. }
+                            | asks::State::Withdrawn(_)
+                    )
+                )
+            {
                 // Pinned again, as an answer taken back unread: open anew.
                 self.settled.remove(&key);
                 // The task asking is there: its name opens it at once.
@@ -42652,6 +42720,9 @@ mod tests {
                 if asked["node"].is_null() {
                     scanned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
+                if scanned.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+                    return json!({"relations":[]});
+                }
                 json!({"relations": [opened("calc.ask", 3, "a1", 1)]})
             }
             Some("history_nodes") => json!({"nodes": [{"node": 3, "turn": 1}]}),
@@ -42671,10 +42742,14 @@ mod tests {
         app.commit_call("c", Some(1), served::START, &arguments, "calc.ask/1", false);
         app.read_tasks_through().await;
         assert_eq!(drawn(&mut app)[1], "  ? Fix ask  ask  needs you");
-        // Its questions are read once for the turn it ended.
+        // Withdrawn by its lead at the same head: a positive
+        // read must be rechecked. The empty result can be kept.
         app.tasks_read = None;
         app.read_tasks_through().await;
-        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!app.task_needs.waits("calc.ask"));
+        app.tasks_read = None;
+        app.read_tasks_through().await;
+        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -46175,6 +46250,100 @@ mod tests {
         assert_eq!(fleet.needs.due(), vec![("calc.ask".to_owned(), Some(2))]);
     }
 
+    #[tokio::test]
+    async fn an_idle_tasks_withdrawal_outlives_the_roster_read() {
+        let (client, events) = daemon_with_events(json!({}), |q| match q["op"].as_str() {
+            Some("inspect") => json!({"name":"calc.ask","head":17}),
+            Some("turns") => json!({"turns":[{"turn":4,"status":"completed"}]}),
+            Some("approvals") => json!({"approvals":[]}),
+            Some("messages") => json!({"messages":[]}),
+            _ => history_read(&asked_history(false, false), q).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client.clone());
+        app.bot = "calc.lead".into();
+        app.width = 80;
+        let mut fleet = Fleet::in_memory(client, events, "calc", "calc.lead");
+        fleet.lineage.insert("calc.ask".into());
+        app.fleet = Some(fleet);
+        app.commit_call(
+            "c",
+            Some(1),
+            served::START,
+            &json!({"name":"ask","brief":"Ask"}),
+            "calc.ask/1",
+            false,
+        );
+        drawn(&mut app);
+        app.read_tasks_through().await;
+        app.pin_task_asks();
+        assert_eq!(app.asking().unwrap().key(), "@calc.ask/ask:4/c1");
+        app.tasks_read = None;
+        app.read_tasks().await;
+        let older = app.tasking.take().unwrap().await.unwrap();
+        let close = related_at(16, asks::closed_relation("c1", 17, "withdrawn"));
+        app.fleet
+            .as_mut()
+            .unwrap()
+            .event(&json!({"event":"related","bot":"calc.ask","data":close}));
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        app.tasks_came(older);
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        assert!(!app.fleet.as_ref().unwrap().needs.waits("calc.ask"));
+    }
+
+    #[tokio::test]
+    async fn an_off_page_question_first_seen_in_line_can_be_taken_back() {
+        let history = asked_history(false, false);
+        let mut app =
+            app(daemon_answering(move |q| history_read(&history, q).unwrap_or_default()).await);
+        let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
+        ask.node = Some(16);
+        let answer = asks::InLine {
+            message: 30,
+            node: 16,
+            call: "c1".into(),
+            words: "Now".into(),
+        };
+        app.take_asks(
+            needs::Read {
+                seen: Seen { asks: vec![ask] },
+                in_line: Some(vec![answer]),
+            },
+            Vec::new(),
+        );
+        assert!(app.asking().is_none());
+        app.answer_left_line(30, false);
+        app.reread_own_asks();
+        asks_read(&mut app).await;
+        assert_eq!(app.asking().unwrap().id, "ask:4/c1");
+    }
+
+    #[tokio::test]
+    async fn a_remote_answer_overtaking_the_first_read_never_takes_focus() {
+        let history = asked_history(true, false);
+        let client = daemon_answering(move |request| {
+            history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let mut app = app(client);
+        let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
+        ask.node = Some(16);
+        let old = needs::Read::from(Seen { asks: vec![ask] });
+        let job = tokio::spawn(async move { Some((old, Vec::new())) });
+        app.asks_reading = Some(AsksReading { job, again: false });
+        app.related(&related_at(16, asks::answer_relation("c1", 18, "Now")));
+        while !app.asks_in().await {
+            tokio::task::yield_now().await;
+        }
+        assert!(app.asking().is_none());
+        assert!(app.asks_reading.is_some(), "scheduled a fresh read");
+        asks_read(&mut app).await;
+        assert!(app.asking().is_none());
+    }
+
     /// A task at rest whose question was kept from its last turn, and whose
     /// answer waits in its line ready for a turn, waits on nobody: the
     /// lead's refresh reads the line with the kept question.
@@ -46185,6 +46354,8 @@ mod tests {
                 "inspect" => json!({"name": "calc.fix", "head": 9}),
                 "turns" => json!({"turns": [{"turn": 4, "status": "completed"}]}),
                 "approvals" => json!({"approvals": []}),
+                "relations" => json!({"relations":[opened("calc.fix",8,"q1",4)]}),
+                "history_items" => json!({"items":[{"node":8,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":ship_it().to_string()}}]}),
                 "messages" if waits => json!({"messages": [{"message": 30, "bot": "calc.fix",
                     "status": "ready", "relates_to": {"kind": "answer",
                     "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
@@ -46204,6 +46375,7 @@ mod tests {
                 named: HashMap::new(),
                 seen: HashMap::from([("calc.fix".to_owned(), (4, kept))]),
                 heads: HashMap::new(),
+                stirred: HashMap::new(),
                 waited: Default::default(),
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -49966,11 +50138,19 @@ mod tests {
     /// page comes back before the answer's.
     #[tokio::test]
     async fn a_question_answered_on_a_page_home_walks_past_is_drawn_answered() {
+        for size in [201, 251, 400] {
+            answered_across_pages(size).await;
+        }
+    }
+
+    // 201 and 251 split the call from its result at the initial
+    // and older page boundaries. A bare call ID must never take focus.
+    async fn answered_across_pages(size: i64) {
         let said = |text: String| {
             json!({"type": "message", "role": "assistant",
                 "content": [{"type": "output_text", "text": text}]})
         };
-        let mut history: Vec<(i64, i64, Value)> = (3..=400)
+        let mut history: Vec<(i64, i64, Value)> = (3..=size)
             .rev()
             .map(|node| match node {
                 150 => (
@@ -50060,6 +50240,7 @@ mod tests {
         assert!(app.asking().is_none());
         // Kept cut to its line, as the page that said it was not drawn.
         let card = app.cards[&asks::id(1, "c1")].1.clone();
+        assert!(!app.cards.contains_key("c1"));
         assert_eq!(app.card_state(&card), asks::State::Answered("Now".into()));
     }
 
