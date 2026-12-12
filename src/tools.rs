@@ -1220,6 +1220,7 @@ pub struct DiskLaunch {
     pub checked: std::time::Instant,
     pub expires: Option<i64>,
     pub approval: bool,
+    pub held: Option<crate::sandbox::Hold>,
 }
 
 impl DiskLaunch {
@@ -3501,13 +3502,19 @@ impl Registry {
                         slot = registry.admitted_slot() => slot,
                     },
                 };
-                let disk = queued.disk.take().map(|launch| *launch);
+                let mut disk = queued.disk.take().map(|launch| *launch);
                 drop(queued);
                 // The slot and the sandbox's hold go once the command is
                 // done.
                 let (mut stdout, mut stderr, exit, elapsed) = {
                     let slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
-                    let mut held = crate::sandbox::hold_for(sandbox.as_deref()).await;
+                    let mut held = match disk.as_mut() {
+                        Some(launch) if launch.held.is_some() == sandbox.is_some() => {
+                            launch.held.take()
+                        }
+                        Some(_) => return fail("sandbox_unavailable"),
+                        None => crate::sandbox::hold_for(sandbox.as_deref()).await,
+                    };
                     shell(
                         &command,
                         &workspace,
@@ -6168,6 +6175,11 @@ async fn shell(
     // Its sandbox is held until it is gone, not only the command.
     drop(process);
     if let Some(held) = held {
+        if disk.is_some()
+            && let Some(policy) = sandbox
+        {
+            held.arm(policy);
+        }
         held.waits_for(ended);
     }
     let started = tokio::time::Instant::now();

@@ -39,20 +39,31 @@ fn sample(
     limits: agent_client::disk::Limits,
     expires: Option<i64>,
     approval: bool,
+    sandbox: Option<&Policy>,
 ) -> std::result::Result<Option<DiskLaunch>, &'static str> {
+    let held = sandbox.map(agent_runtime::sandbox::Hold::prepare);
     let root = root.reopen().map_err(|_| "disk_workspace_changed")?;
     let folder = folder.reopen().map_err(|_| "disk_workspace_changed")?;
     let checked = std::time::Instant::now();
     let run = agent_client::config::run().ok_or("disk_unavailable")?;
     let permit =
         agent_client::disk::claim(&run, &folder, limits).map_err(|_| "disk_unavailable")?;
-    Ok(permit.map(|permit| DiskLaunch {
+    let Some(permit) = permit else {
+        // Already off-thread; do not start a cleanup thread for every
+        // unsuccessful reading of a confined volume.
+        if let Some(hold) = held {
+            hold.release();
+        }
+        return Ok(None);
+    };
+    Ok(Some(DiskLaunch {
         root,
         folder,
         permit,
         checked,
         expires,
         approval,
+        held,
     }))
 }
 
@@ -122,6 +133,7 @@ impl Lifts {
                     limits,
                     launch_until.map(|at| at as i64),
                     true,
+                    sandbox.as_deref(),
                 )
                 .map_err(Error::new)?
             } else {
@@ -389,6 +401,7 @@ impl Lifts {
                         candidate.limits,
                         Some(candidate.expires),
                         candidate.approval,
+                        sandbox.as_deref(),
                     )
                     .map(|grant| grant.map(|disk| (environment_key(&registry), disk, sandbox)))
                 })

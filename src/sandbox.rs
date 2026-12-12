@@ -2742,6 +2742,22 @@ pub struct Hold(
 /// would be open to it. One that cannot be made is left to fail its
 /// command, closed.
 pub async fn hold(policy: &Policy) -> Hold {
+    let (paths, walled, hidden) = hold_paths(policy);
+    let left = policy
+        .roots
+        .iter()
+        .flat_map(|root| root.left.iter().cloned())
+        .collect();
+    let held = match paths.is_empty() && walled.is_empty() && hidden.is_empty() {
+        true => Vec::new(),
+        false => tokio::task::spawn_blocking(move || keep_paths(paths, walled, hidden))
+            .await
+            .unwrap_or_default(),
+    };
+    Hold(held, left, policy.listening.clone(), Vec::new())
+}
+
+fn hold_paths(policy: &Policy) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let (paths, walled): (Vec<PathBuf>, Vec<PathBuf>) = match cfg!(target_os = "linux") {
         true => (
             policy
@@ -2754,27 +2770,18 @@ pub async fn hold(policy: &Policy) -> Hold {
         false => (Vec::new(), Vec::new()),
     };
     let hidden = policy.unreadable.clone();
-    let left = policy
-        .roots
-        .iter()
-        .flat_map(|root| root.left.iter().cloned())
-        .collect();
-    let held = match paths.is_empty() && walled.is_empty() && hidden.is_empty() {
-        true => Vec::new(),
-        false => tokio::task::spawn_blocking(move || {
-            use std::os::unix::fs::DirBuilderExt;
-            for folder in (walled.iter().chain(&hidden)).filter(|folder| !folder.is_dir()) {
-                let _ = std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(folder);
-            }
-            paths.iter().filter_map(|path| Held::take(path)).collect()
-        })
-        .await
-        .unwrap_or_default(),
-    };
-    Hold(held, left, policy.listening.clone(), Vec::new())
+    (paths, walled, hidden)
+}
+
+fn keep_paths(paths: Vec<PathBuf>, walled: Vec<PathBuf>, hidden: Vec<PathBuf>) -> Vec<Held> {
+    use std::os::unix::fs::DirBuilderExt;
+    for folder in (walled.iter().chain(&hidden)).filter(|folder| !folder.is_dir()) {
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder);
+    }
+    paths.iter().filter_map(|path| Held::take(path)).collect()
 }
 
 /// [`hold`] for a call that may run unconfined.
@@ -2786,6 +2793,28 @@ pub async fn hold_for(policy: Option<&Policy>) -> Option<Hold> {
 }
 
 impl Hold {
+    /// Blocking, for a guarded launch worker before it competes for disk
+    /// or process capacity. Drop releases its own placeholders, never a
+    /// file a command might leave behind: no command has run.
+    pub fn prepare(policy: &Policy) -> Self {
+        let (paths, walled, hidden) = hold_paths(policy);
+        Hold(
+            keep_paths(paths, walled, hidden),
+            Vec::new(),
+            policy.listening.clone(),
+            Vec::new(),
+        )
+    }
+
+    /// Only a successful spawn may arm cleanup of command-created files.
+    pub(crate) fn arm(&mut self, policy: &Policy) {
+        self.1 = policy
+            .roots
+            .iter()
+            .flat_map(|root| root.left.iter().cloned())
+            .collect();
+    }
+
     /// Let go only once `ended`'s sandbox is gone. Its command's end isn't
     /// enough: bubblewrap's init, which holds the placeholders' locks too,
     /// dies only after it, and a placeholder let go while init still holds
