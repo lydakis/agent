@@ -806,8 +806,11 @@ mod tests {
         let (devices, high) = db.disk_devices(None).unwrap();
         assert_eq!(devices.len(), PROCESSES_PAGE as usize);
         assert_eq!(devices[0], 1000);
+        // An unexamined device is inclusive; a consumed page advances.
+        let last = *devices.last().unwrap();
+        assert_eq!(db.disk_devices(Some((last, high))).unwrap().0[0], last);
         let (tail, _) = db
-            .disk_devices(Some((*devices.last().unwrap(), high)))
+            .disk_devices(Some((last.checked_add(1).unwrap(), high)))
             .unwrap();
         assert_eq!(tail, [1000 + PROCESSES_PAGE]);
         assert_eq!(
@@ -868,5 +871,26 @@ mod tests {
         let tail = db.disk_candidates(1000, page.after).unwrap();
         assert_eq!(tail.heads[0].process, 2 * PROCESSES_PAGE);
         assert_eq!(tail.after, None);
+
+        // Discovering one stalled volume must seek over its other heads,
+        // not walk them to look for a second device.
+        let discovery = || {
+            let mut query = db.conn.prepare(DEVICE_PAGE).unwrap();
+            let ids = query
+                .query_map(params![i64::MIN, i64::MAX, PROCESSES_PAGE], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(ids, [1000]);
+            query.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let many = discovery();
+        db.conn
+            .execute("DELETE FROM disk_probes WHERE process<>1", [])
+            .unwrap();
+        let one = discovery();
+        assert!(many <= one + 8, "one head {one} vs a page plus one {many}");
     }
 }

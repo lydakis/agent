@@ -29071,15 +29071,48 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.sqlite");
         let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
-        db.conn.execute_batch(
-            "PRAGMA foreign_keys=OFF;
+        db.conn
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
              DROP TRIGGER disk_promote;
              DROP TABLE disk_probes;
-             INSERT INTO disk_waits(process,bot,root,folder,limits,expires,approval,confined,request,size,head)
-             VALUES(1,'Bob','{}','{}','{}',100,0,0,'not json',17,1);
-             INSERT INTO disk_usage VALUES(1,1,17);
-             PRAGMA user_version=132;"
-        ).unwrap();
+             PRAGMA user_version=132;",
+            )
+            .unwrap();
+        let folder = DiskDirectory::capture(&dir).unwrap();
+        let limits = serde_json::to_string(&agent_client::disk::Limits {
+            device: folder.dev,
+            min_free_bytes: 1,
+            bytes_per_active: 1,
+            max_parallel: 1,
+        })
+        .unwrap();
+        let folder = serde_json::to_string(&folder).unwrap();
+        let good = serde_json::to_string(&DiskCommand {
+            command: "true".into(),
+            timeout_ms: None,
+            confined: false,
+            model: "test".into(),
+            effort: None,
+            speed: None,
+            authority: vec![1; 32],
+            environment: vec![2; 32],
+        })
+        .unwrap();
+        let mut total = 0;
+        // The second, non-head row fails only after the first pin was written.
+        for (id, body) in [(1, good.as_str()), (2, "not json")] {
+            let size = (3 + 2 * folder.len() + limits.len() + body.len()) as i64;
+            total += size;
+            db.conn.execute(
+                "INSERT INTO disk_waits(process,bot,root,folder,limits,expires,approval,confined,request,size,head)
+                 VALUES(?1,'Bob',?2,?2,?3,100,0,0,?4,?5,?6)",
+                params![id, folder, limits, body, size, id == 1],
+            ).unwrap();
+        }
+        db.conn
+            .execute("INSERT INTO disk_usage VALUES(1,2,?)", [total])
+            .unwrap();
         drop(db);
         assert!(Database::initialize(Connection::open(&path).unwrap()).is_err());
         let old = Connection::open(&path).unwrap();
@@ -29089,9 +29122,10 @@ mod tests {
             132
         );
         assert_eq!(
-            old.query_row("SELECT request FROM disk_waits", [], |r| r
-                .get::<_, String>(0))
-                .unwrap(),
+            old.query_row("SELECT request FROM disk_waits WHERE process=2", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
             "not json"
         );
         assert!(
