@@ -3017,14 +3017,16 @@ class RuntimeTests(ModelFixture):
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
                        settings={'sandbox': 'workspace-write'})
         ticks = self.path / 'ticks'
+        # Even if pause fails, the loop must exit when cleanup removes its folder.
         turn = client.request('submit', bot='Bob', request_id='loop',
-                              prompt=f'detach:while :; do echo x >> {ticks}; sleep .05; done')['result']['message']
+                              prompt=f'detach:while echo x >> {ticks}; do sleep .05; done')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         deadline = time.monotonic() + 5
         while (not ticks.exists() or ticks.stat().st_size < 4) and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertGreaterEqual(ticks.stat().st_size, 4)
-        client.request('pause', reason='the loop is sending mail', by='calc.a')
+        paused = client.request('pause', reason='the loop is sending mail', by='calc.a')
+        self.assertIn('result', paused, paused)
         time.sleep(.5)
         before = ticks.stat().st_size
         time.sleep(.5)
