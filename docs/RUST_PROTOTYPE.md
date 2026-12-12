@@ -4726,9 +4726,13 @@ for whichever worker replays the workflow. When that session closes (its
 tool host restarted or gave way to another build), its steps run on, in
 line, on a gate or running, for as long as their calls wait, and are told
 to no one. `{"op":"rejoin_step","bot","turn","call_id","step"}` takes one
-up again: still in flight, it is the new session's, answered once it ends;
-ended, it is answered at once with `{"call_id","output","failed"}`, its
-output as its call keeps it. `step_not_started` says the daemon never
+up again: still in flight, it is the new session's, answered once it ends,
+and a session still waiting on it is answered `step_rejoined` (a host's
+request connection can outlive its event connection); ended, it is
+answered at once with `{"call_id","output","failed"}`, its output as its
+call keeps it, a command's stream kept apart null and named
+(`STREAM_artifact` or `STREAM_file`) as its script's reply had it.
+`step_not_started` says the daemon never
 started that step, as for one sent as the daemon stopped, so the client may
 run it now; `tool_outcome_unknown` says it started and its end was lost, as
 for one a crashed daemon was running. It is admitted as

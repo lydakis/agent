@@ -1016,8 +1016,9 @@ enum Command {
     /// the client that asked for it (`run_step`) left: a script its tool
     /// host runs again after it restarted asks for the step it was running.
     /// A step whose asker left runs on for as long as its call waits;
-    /// rejoined, it is this client's, answered once it ends, or at once
-    /// with how it ended, as its call keeps it (`step_not_started` when
+    /// rejoined, it is this client's, answered once it ends (a client
+    /// still waiting on it is answered `step_rejoined`), or at once with
+    /// how it ended, as its call keeps it (`step_not_started` when
     /// the daemon never started it, `tool_outcome_unknown` when it started
     /// and its end was lost).
     RejoinStep {

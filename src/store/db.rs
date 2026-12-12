@@ -15121,6 +15121,28 @@ impl Database {
                 false => fail_with("step_not_started", format!("step {id} never started")),
             };
         };
+        // A command's stream kept apart from its output is null in what its
+        // script read, with where it is kept, as its reply said.
+        let output = match serde_json::from_str::<Value>(&output) {
+            Ok(mut read @ Value::Object(_)) => {
+                let kept: Vec<(String, Option<String>)> = (self.conn)
+                    .prepare_cached("SELECT stream,file FROM artifacts WHERE turn=? AND call_id=?")?
+                    .query_map(params![turn, id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (stream, file) in kept {
+                    read[&stream] = Value::Null;
+                    match file {
+                        Some(file) => read[format!("{stream}_file")] = json!(file),
+                        None => {
+                            read[format!("{stream}_artifact")] =
+                                json!(format!("{turn}/{id}/{stream}"))
+                        }
+                    }
+                }
+                read.to_string()
+            }
+            _ => output,
+        };
         Ok(json!({"call_id":id,"output":output,"failed":failed}))
     }
     /// Record how a step its gates allowed ended once its client ran it,

@@ -147,6 +147,9 @@ struct Flight {
     /// Its asker left: it runs on for as long as its call waits, told to
     /// no one until a client rejoins it (`rejoin_step`).
     orphaned: bool,
+    /// Rejoined while its end was being kept, its reply perhaps framed for
+    /// the asker before: told its end as the store keeps it instead.
+    retold: bool,
 }
 
 impl Flight {
@@ -174,6 +177,7 @@ impl Flight {
             state,
             stopped: None,
             orphaned: false,
+            retold: false,
         }
     }
 }
@@ -457,8 +461,9 @@ impl Service {
     /// Take a `rejoin_step`: step `step` of `bot`'s call, which a client
     /// asked for and left, as a script run again after its tool host
     /// restarted asks for its step again. Still running, or waiting on its
-    /// gate or for a place, it is this client's now, answered once it ends;
-    /// ended, it is answered with how it ended, as its call keeps it.
+    /// gate or for a place, it is this client's now, answered once it ends,
+    /// and a client still waiting on it is told `step_rejoined`; ended, it
+    /// is answered with how it ended, as its call keeps it.
     pub(super) fn rejoin_step(
         &mut self,
         session: u64,
@@ -470,11 +475,22 @@ impl Service {
         let key: Key = (ask.turn, ask.call_id.as_str().into());
         let steps = &mut self.steps;
         if let Some(flight) = steps.flights.get_mut(&key)
-            && flight.orphaned
             && flight.ask.step == ask.step
             && flight.ask.bot == ask.bot
         {
+            // Taken from whoever asked for it last, as one owner at a time
+            // waits on a step: an asker still there is told so.
+            if !flight.orphaned {
+                let taken = Error::with("step_rejoined", "another request took up this step");
+                let _ = flight
+                    .output
+                    .try_respond(flight.request.clone(), Err(taken));
+                if let Some(keys) = steps.by_session.get_mut(&flight.session) {
+                    keys.remove(&key);
+                }
+            }
             flight.orphaned = false;
+            flight.retold = matches!(flight.state, State::Ending);
             flight.session = session;
             flight.output = output.clone();
             flight.request = request;
@@ -583,6 +599,16 @@ impl Service {
                 };
                 self.steps.ran += 1;
                 match closed {
+                    Ok(Answer::Line(_)) if flight.retold && !flight.orphaned => {
+                        let (bot, id, store) =
+                            (flight.ask.bot.clone(), flight.ask.id(), self.store.clone());
+                        let (output, request) = (flight.output.clone(), flight.request.clone());
+                        tokio::spawn(async move {
+                            let ended =
+                                store.op("step_end", move |db| db.step_end(&bot, key.0, &id));
+                            let _ = output.respond(request, ended.await).await;
+                        });
+                    }
                     Ok(Answer::Line(frame)) => send_line(&mut self.steps, &flight, frame),
                     Ok(Answer::Value(value)) => reply(&mut self.steps, &flight, Ok(value)),
                     Err(error) => reply(&mut self.steps, &flight, Err(error)),
@@ -2251,6 +2277,7 @@ mod tests {
                 state,
                 stopped: None,
                 orphaned: false,
+                retold: false,
             },
         );
         steps.index(&key);

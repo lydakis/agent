@@ -841,6 +841,32 @@ class DaemonStepTests(ModelFixture):
         self.assertEqual(daemon.request('stats')['result']['steps']['in_flight'], 0)
         self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
 
+    def test_a_step_rejoined_while_its_asker_waits_is_taken_from_it_and_read_as_its_script_reads_it(self):
+        daemon, turn = self.script_for_others('echo,shell')
+        asker = Connection(daemon.socket_path)
+        self.addCleanup(asker.close)
+        asker.socket.sendall((json.dumps(dict(id=1, op='run_step', bot='Lead', turn=turn, call_id='script-0',
+                                              step='1', name='shell',
+                                              arguments={'command': 'sleep 1; seq 1 60000'})) + '\n').encode())
+        deadline = time.monotonic() + 5
+        while not daemon.request('stats')['result']['steps']['commands']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        rejoin = dict(bot='Lead', turn=turn, call_id='script-0', step='1')
+        rejoined = daemon.request('rejoin_step', **rejoin)['result']
+        # The asker still there is told another took it up.
+        self.assertEqual(asker.receive(lambda m: m.get('id') == 1)['error'], 'step_rejoined')
+        # Its reply is its script's, its stdout whole.
+        whole = ''.join(f'{n}\n' for n in range(1, 60001))
+        self.assertTrue(json.loads(rejoined['output'])['stdout'] == whole)
+        # Rejoined once ended, the stream kept apart reads null and named,
+        # never cut as the history shows it.
+        read = json.loads(daemon.request('rejoin_step', **rejoin)['result']['output'])
+        self.assertIsNone(read['stdout'], read.keys())
+        self.assertTrue(read.get('stdout_artifact') or read.get('stdout_file'), read.keys())
+        self.assertIn('result', daemon.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='ok'))
+        self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
+
     def test_a_terminal_step_its_asker_left_in_its_yield_is_read_by_the_client_that_rejoins_it(self):
         daemon, turn = self.script_for_others('echo,shell,write_stdin')
         def listed():
