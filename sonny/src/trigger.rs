@@ -3045,12 +3045,25 @@ pub struct Caller {
     pub store: Option<String>,
 }
 
+/// Pre-resolved target bot and daemon store identity for adding an automation
+/// in-process from the tool host.
+#[derive(Debug, Clone)]
+pub struct ResolvedAdd {
+    pub bot: String,
+    pub bot_id: i64,
+    pub store_id: String,
+}
+
 /// The agent's shell an automation is added from: its agent, by name and
-/// id. A shell's own, from its variables, or the one a call of Sonny's
-/// tool names.
+/// id, plus optional working folder, daemon paths, and pre-resolved target
+/// identity when called in-process from the tool host. A shell's own reads
+/// from its process variables and working folder.
 #[derive(Debug, Clone, Default)]
 pub struct Shell {
     pub agent: Option<(String, i64)>,
+    pub dir: Option<PathBuf>,
+    pub daemon: Option<Daemon>,
+    pub resolved: Option<Result<ResolvedAdd, String>>,
 }
 
 impl Shell {
@@ -3065,7 +3078,10 @@ impl Shell {
             )),
             _ => None,
         };
-        Ok(Self { agent })
+        Ok(Self {
+            agent,
+            ..Self::default()
+        })
     }
 }
 
@@ -3429,6 +3445,38 @@ async fn bot_id(client: &Client, name: &str) -> Result<i64, String> {
         .ok_or_else(|| "the daemon named no bot id".into())
 }
 
+/// Resolve the target bot and daemon `store_id` for adding an automation on
+/// an already-connected `client`.
+pub(crate) async fn resolve_add(
+    client: &Client,
+    shell: Option<(String, i64)>,
+    asked_bot: Option<String>,
+) -> Result<ResolvedAdd, String> {
+    // The shell's agent, which it is pinned to as its adder, and as
+    // its agent when it names none, must still be that agent.
+    if let Some((bot, id)) = &shell
+        && bot_id(client, bot).await? != *id
+    {
+        return Err("bot_not_found: the shell's bot identity no longer exists".into());
+    }
+    let (bot, bot_id) = match (&asked_bot, &shell) {
+        (Some(bot), _) => (bot.clone(), bot_id(client, bot).await?),
+        (None, Some(shell)) => shell.clone(),
+        (None, None) => {
+            return Err("invalid_automation: --agent NAME, or run it from an agent's shell".into());
+        }
+    };
+    let store_id = client
+        .store()
+        .map(str::to_owned)
+        .ok_or_else(|| "the daemon announced no store identity".to_owned())?;
+    Ok(ResolvedAdd {
+        bot,
+        bot_id,
+        store_id,
+    })
+}
+
 /// A one-off `name` at `at` (`YYYY-MM-DD HH:MM`) that Sonny adds for the
 /// shell's agent with a gate Sonny wrote, as an ask's deadline is: its gate
 /// runs as the person, not in the agent's sandbox, since the agent wrote
@@ -3479,7 +3527,10 @@ fn add_as(
         (Some((bot, id)), true) => Writer::Agent(bot.clone(), *id),
         _ => Writer::Person,
     });
-    let daemon = Daemon::current()?;
+    let daemon = match &from.daemon {
+        Some(daemon) => daemon.clone(),
+        None => Daemon::current()?,
+    };
     if let Some(watch) = &asked.when.watch {
         // A watched file could be the store, which every send writes: one
         // whose store is not known cannot be told apart from it.
@@ -3498,35 +3549,19 @@ fn add_as(
         .or_else(|| asked.bot.clone())
         .or_else(|| shell.as_ref().map(|s| s.0.clone()))
         .ok_or("invalid_automation: --agent NAME, or run it from an agent's shell")?;
-    let ((bot, bot_id), store_id) = runtime()?.block_on(async {
-        let client = connect(&socket, &daemon).await?;
-        let resolved = async {
-            // The shell's agent, which it is pinned to as its adder, and as
-            // its agent when it names none, must still be that agent.
-            if let Some((bot, id)) = &shell
-                && bot_id(&client, bot).await? != *id
-            {
-                return Err("bot_not_found: the shell's bot identity no longer exists".into());
-            }
-            let target = match (&asked.bot, &shell) {
-                (Some(bot), _) => (bot.clone(), bot_id(&client, bot).await?),
-                (None, Some(shell)) => shell.clone(),
-                (None, None) => {
-                    return Err(
-                        "invalid_automation: --agent NAME, or run it from an agent's shell".into(),
-                    );
-                }
-            };
-            let store_id = client
-                .store()
-                .map(str::to_owned)
-                .ok_or_else(|| "the daemon announced no store identity".to_owned())?;
-            Ok::<_, String>((target, store_id))
-        }
-        .await;
-        client.close().await;
-        resolved
-    })?;
+    let ResolvedAdd {
+        bot,
+        bot_id,
+        store_id,
+    } = match &from.resolved {
+        Some(resolved) => resolved.clone()?,
+        None => runtime()?.block_on(async {
+            let client = connect(&socket, &daemon).await?;
+            let resolved = resolve_add(&client, shell.clone(), asked.bot.clone()).await;
+            client.close().await;
+            resolved
+        })?,
+    };
     let trigger = Trigger {
         generation: format!(
             "{}-{}",
@@ -3549,12 +3584,13 @@ fn add_as(
             .then(|| asked.when.watch.clone())
             .flatten(),
         commit: asked.commit,
-        dir: asked
-            .gate
-            .is_some()
-            .then(std::env::current_dir)
-            .transpose()
-            .map_err(|e| e.to_string())?,
+        dir: match asked.gate.is_some() {
+            true => Some(match &from.dir {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir().map_err(|e| e.to_string())?,
+            }),
+            false => None,
+        },
         gate: asked.gate,
         gate_by,
         gate_timeout: asked.gate_timeout,

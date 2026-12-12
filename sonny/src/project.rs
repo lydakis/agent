@@ -1369,43 +1369,82 @@ fn lead_policy(
 
 /// A `new_project` call of `caller`'s: the project Sonny makes for a
 /// folder, on the caller's daemon (`created: false` when it was there
-/// already), its lead opened in a workspace of its own.
-pub async fn add(caller: &str, model: Option<&str>, arguments: &Value) -> Result<Value, String> {
-    let (dir, mut picks) = picks(arguments, model)?;
-    if is_home(&dir, std::env::var_os("HOME").as_deref().map(Path::new)) {
-        return Err(format!(
-            "home_folder: {} is the person's home folder, not a project; name a project's folder",
-            dir.display()
-        ));
-    }
-    let config = agent_client::config::load()?;
-    if picks.effort.is_none() {
-        picks.effort = config.sonny.lead_effort;
-    }
-    if picks.speed.is_none() {
-        picks.speed = config.sonny.lead_speed;
-    }
-    picks.web_search = config.web_search;
-    picks.web_search_off = config.web_search_off;
-    let socket = std::env::var_os("AGENT_SOCKET")
-        .map(PathBuf::from)
-        .ok_or("AGENT_SOCKET is not set")?;
-    let (client, _events) = Client::connect(&socket)
-        .await
-        .map_err(|e| format!("{}: {}", e.code, e.detail.unwrap_or_default()))?;
-    let mut made = make(&client, &dir, &role(&dir, None)?, &picks, None, None).await;
+/// already), its lead opened in a workspace of its own. Reuses `client`,
+/// daemon paths, and `pwd` when called in-process from the tool host.
+pub async fn add(
+    client: Option<&Client>,
+    store: Option<&Path>,
+    socket: Option<&Path>,
+    pwd: Option<&Path>,
+    caller: &str,
+    model: Option<&str>,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let (arguments_owned, model_owned, pwd_owned) = (
+        arguments.clone(),
+        model.map(str::to_owned),
+        pwd.map(Path::to_path_buf),
+    );
+    let (dir, picks, role) = tokio::task::spawn_blocking(move || {
+        let (dir, mut picks) =
+            picks_in(pwd_owned.as_deref(), &arguments_owned, model_owned.as_deref())?;
+        if is_home(&dir, std::env::var_os("HOME").as_deref().map(Path::new)) {
+            return Err(format!(
+                "home_folder: {} is the person's home folder, not a project; name a project's folder",
+                dir.display()
+            ));
+        }
+        let config = agent_client::config::load()?;
+        if picks.effort.is_none() {
+            picks.effort = config.sonny.lead_effort;
+        }
+        if picks.speed.is_none() {
+            picks.speed = config.sonny.lead_speed;
+        }
+        picks.web_search = config.web_search;
+        picks.web_search_off = config.web_search_off;
+        let role = role(&dir, None)?;
+        Ok::<_, String>((dir, picks, role))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let socket = match socket {
+        Some(socket) => socket.to_path_buf(),
+        None => std::env::var_os("AGENT_SOCKET")
+            .map(PathBuf::from)
+            .ok_or("AGENT_SOCKET is not set")?,
+    };
+    let owned = match client {
+        Some(_) => None,
+        None => Some(
+            Client::connect(&socket)
+                .await
+                .map_err(|e| format!("{}: {}", e.code, e.detail.unwrap_or_default()))?
+                .0,
+        ),
+    };
+    let active = client.or(owned.as_deref()).unwrap();
+    let mut made = make(active, &dir, &role, &picks, None, None).await;
     if let Ok(made) = &mut made {
-        open_new_lead(&client, &socket, caller, made).await;
+        open_new_lead(active, &socket, store, caller, made).await;
         made.as_object_mut().map(|m| m.remove("record"));
     }
-    client.close().await;
+    if let Some(owned) = owned {
+        owned.close().await;
+    }
     made
 }
 
 /// A lead made for another agent opens in a workspace of its own, a Herdr or
 /// cmux workspace or a Rex session beside the caller's, as the person would
 /// otherwise ask; `opened_in` says where, or `not_opened` why not.
-async fn open_new_lead(client: &Client, socket: &Path, caller: &str, made: &mut Value) {
+async fn open_new_lead(
+    client: &Client,
+    socket: &Path,
+    store: Option<&Path>,
+    caller: &str,
+    made: &mut Value,
+) {
     let Some(project) = made["project"].as_str() else {
         return;
     };
@@ -1413,22 +1452,38 @@ async fn open_new_lead(client: &Client, socket: &Path, caller: &str, made: &mut 
         return;
     }
     let like = crate::project_of(client, caller).await;
-    let store = std::env::var_os("AGENT_STORE").map(PathBuf::from);
-    let opened = crate::named::me()
-        .map_err(|e| e.to_string())
-        .and_then(|me| {
-            let bot = format!("{project}.lead");
-            crate::open_lead(socket, store.as_deref(), project, &bot, &like, &me)
-        });
+    let store = store
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from));
+    let (socket, project) = (socket.to_path_buf(), project.to_owned());
+    let opened = tokio::task::spawn_blocking(move || {
+        crate::named::me()
+            .map_err(|e| e.to_string())
+            .and_then(|me| {
+                let bot = format!("{project}.lead");
+                crate::open_lead(&socket, store.as_deref(), &project, &bot, &like, &me)
+            })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     match opened {
         Ok((home, _, _)) => made["opened_in"] = json!(home),
         Err(error) => made["not_opened"] = json!(error),
     }
 }
 
+#[cfg(test)]
+fn picks(
+    arguments: &Value,
+    model: Option<&str>,
+) -> Result<(PathBuf, agent_client::project::Picks), String> {
+    picks_in(None, arguments, model)
+}
+
 /// The folder and picks a `new_project` call names: the caller's model
 /// when it names none.
-fn picks(
+fn picks_in(
+    pwd: Option<&Path>,
     arguments: &Value,
     model: Option<&str>,
 ) -> Result<(PathBuf, agent_client::project::Picks), String> {
@@ -1468,7 +1523,12 @@ fn picks(
             in_project,
         });
     }
-    let dir = Path::new(&folder)
+    let path = Path::new(&folder);
+    let target = match (path.is_relative(), pwd) {
+        (true, Some(pwd)) => pwd.join(path),
+        _ => path.to_path_buf(),
+    };
+    let dir = target
         .canonicalize()
         .map_err(|e| format!("project_invalid: {folder}: {e}"))?;
     if !dir.is_dir() {
@@ -1983,7 +2043,9 @@ mod tests {
         };
         // Refused before any daemon is reached.
         let named = json!({"folder": home, "title": "Home"});
-        let error = add("work.lead", Some("a/b"), &named).await.unwrap_err();
+        let error = add(None, None, None, None, "work.lead", Some("a/b"), &named)
+            .await
+            .unwrap_err();
         assert!(error.starts_with("home_folder: "), "{error}");
         assert!(error.contains("the person's home folder"), "{error}");
     }

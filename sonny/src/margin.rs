@@ -207,9 +207,16 @@ pub async fn answer(
 ) -> Result<String, (&'static str, String)> {
     let unread = |why: String| ("margin_unread", why);
     // As the person's config says now; one that does not read, the defaults.
-    let sonny = agent_client::config::load()
-        .map(|config| config.sonny)
-        .unwrap_or_default();
+    let store_owned = store.to_path_buf();
+    let (sonny, store) = tokio::task::spawn_blocking(move || {
+        let sonny = agent_client::config::load()
+            .map(|config| config.sonny)
+            .unwrap_or_default();
+        let store = std::fs::canonicalize(&store_owned).unwrap_or(store_owned);
+        (sonny, store)
+    })
+    .await
+    .map_err(|e| unread(e.to_string()))?;
     set_limits(sonny.margin_notes, sonny.margin_note_lines);
     let page = (client
         .request("bots", json!({"name": bot, "limit": 1}))
@@ -224,9 +231,11 @@ pub async fn answer(
     let workspace = (record["workspace"].as_str())
         .map(PathBuf::from)
         .unwrap_or_default();
-    let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_owned());
     let key = crate::reactions::key(&store, id);
-    let mut margin = Margin::load(Some(&answers(&key)));
+    let cache_path = answers(&key);
+    let mut margin = tokio::task::spawn_blocking(move || Margin::load(Some(&cache_path)))
+        .await
+        .map_err(|e| unread(e.to_string()))?;
     let short = || unread(format!("{bot}'s margin was read short"));
     let mut brought = relations(client, bot, margin.cursor())
         .await
@@ -252,20 +261,26 @@ pub async fn answer(
     }
     match live(arguments) {
         Some(template) if shown_as_template(arguments) => {
-            let data = crate::template::Data {
-                store: Some(store),
-                // The ones the person set up, as the window has them: the
-                // commons keeps nothing a blank reads.
-                sources: crate::template::configured_sources(),
-                folder: workspace,
-                now: SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64),
-                // The host does not read where the tasks stand: a blank
-                // that names one is filled in the window.
-                tasks: Default::default(),
-            };
-            filled(template, &data)
+            let template = template.to_owned();
+            let max_lines = most_lines();
+            tokio::task::spawn_blocking(move || {
+                let data = crate::template::Data {
+                    store: Some(store),
+                    // The ones the person set up, as the window has them: the
+                    // commons keeps nothing a blank reads.
+                    sources: crate::template::configured_sources(),
+                    folder: workspace,
+                    now: SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64),
+                    // The host does not read where the tasks stand: a blank
+                    // that names one is filled in the window.
+                    tasks: Default::default(),
+                };
+                filled_to(&template, &data, max_lines)
+            })
+            .await
+            .map_err(|e| unread(e.to_string()))?
         }
         _ => Ok("In the margin.".into()),
     }
@@ -723,7 +738,16 @@ fn shown_as_template(arguments: &Value) -> bool {
 /// source the person has not set up, does not fill now, or fills to more
 /// rows than a note draws ([`rows`]); else what it shows now, or why it
 /// does not fill yet, as a blank that names a task the window fills.
+#[cfg(test)]
 fn filled(template: &str, data: &crate::template::Data) -> Result<String, (&'static str, String)> {
+    filled_to(template, data, most_lines())
+}
+
+fn filled_to(
+    template: &str,
+    data: &crate::template::Data,
+    max_lines: usize,
+) -> Result<String, (&'static str, String)> {
     // Whole or not at all: a template cut short would read as another.
     if template.len() > NOTE_BYTES {
         return Err((
@@ -746,14 +770,13 @@ fn filled(template: &str, data: &crate::template::Data) -> Result<String, (&'sta
             which only the window knows, so it does not fill here."
             .to_owned()),
         Err(why) => Ok(format!("In the margin; it does not fill here yet ({why}).")),
-        Ok(text) if rows(&text) > most_lines() => Err((
+        Ok(text) if rows(&text) > max_lines => Err((
             "margin_note_too_long",
             format!(
-                "the template fills to {} rows in the margin and a note holds at most {}: \
+                "the template fills to {} rows in the margin and a note holds at most {max_lines}: \
                  a note is state in a few rows, so show less of what it reads, such as a \
                  source's newest few events or the lines of a file that matter",
                 rows(&text),
-                most_lines()
             ),
         )),
         Ok(text) => Ok(format!(

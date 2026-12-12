@@ -2200,7 +2200,16 @@ pub async fn served_close(arguments: &Value, bot: &str) -> Result<String, String
     let daemon = crate::trigger::Daemon::current()?;
     let socket = daemon.socket()?;
     let client = crate::trigger::connect(&socket, &daemon).await?;
-    let (settled, closed) = close(&client, arguments, bot).await;
+    served_close_on(&client, arguments, bot).await
+}
+
+/// [`served_close`] on an already-connected `client`.
+pub async fn served_close_on(
+    client: &agent_client::Client,
+    arguments: &Value,
+    bot: &str,
+) -> Result<String, String> {
+    let (settled, closed) = close(client, arguments, bot).await;
     if let Some((asker, asked)) = settled {
         let _ = tokio::task::spawn_blocking(move || let_deadline_go(&asker, &asked)).await;
     }
