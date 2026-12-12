@@ -177,6 +177,10 @@ struct Inner {
     disk_due: bool,
     disk_running: bool,
     disk_again: bool,
+    // Devices still being serviced and the first device that had no
+    // worker. Keep the cursor, never a task or permit waiting for room.
+    disk_devices: BTreeSet<i64>,
+    disk_cursor: Option<(i64, i64)>,
     // The earliest expiry is independent of a slow or paused sweep.
     disk_deadline: Option<u64>,
     disk_expired: bool,
@@ -198,6 +202,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct Handles {
     inner: Arc<Mutex<Inner>>,
+    disk_width: usize,
     resume: mpsc::UnboundedSender<(String, i64, WakeFor)>,
     /// Told when the schedule's first entry comes sooner, or a step is
     /// stepped: the run loop's sleep is out of date.
@@ -205,6 +210,29 @@ pub struct Handles {
     /// Told when a turn became ready away from the run loop, as one that
     /// tells a bot its background command ended does.
     ready: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+pub(super) struct ProbeFull;
+
+/// A running probe keeps its device even across pause and expiry, until
+/// the blocking work really returns. It owns no process or store permit.
+pub(super) struct Probe {
+    handles: Handles,
+    device: i64,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let resume = {
+            let mut inner = self.handles.inner.lock().unwrap();
+            inner.disk_devices.remove(&self.device);
+            inner.disk_cursor.is_some()
+        };
+        if resume {
+            self.handles.disk_changed();
+        }
+    }
 }
 
 impl Handles {
@@ -216,6 +244,11 @@ impl Handles {
         };
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            // Like store reads, one per available CPU. Leave room for
+            // another device on a single CPU; never submit more than a
+            // page of workers, even on machines with hundreds of CPUs.
+            disk_width: agent_runtime::store::default_readers()
+                .clamp(2, agent_runtime::store::PROCESSES_PAGE as usize),
             resume,
             sooner,
             ready: Default::default(),
@@ -252,6 +285,35 @@ impl Handles {
             unlist(&mut inner.by_session, session, waiter);
         }
         Some(waiting)
+    }
+
+    /// Some: a lane, None: this device is already being looked at.
+    /// Err: all workers busy; resume a sweep here on the next release.
+    /// Zero-wait requests pass no cursor and never join the sweep.
+    pub(super) fn probe(
+        &self,
+        device: i64,
+        cursor: Option<(i64, i64)>,
+    ) -> std::result::Result<Option<Probe>, ProbeFull> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.disk_devices.contains(&device) {
+            return Ok(None);
+        }
+        if inner.disk_devices.len() >= self.disk_width {
+            if let Some(cursor) = cursor {
+                inner.disk_cursor = Some(cursor);
+            }
+            return Err(ProbeFull);
+        }
+        inner.disk_devices.insert(device);
+        Ok(Some(Probe {
+            handles: self.clone(),
+            device,
+        }))
+    }
+
+    pub(super) fn disk_cursor(&self) -> Option<(i64, i64)> {
+        self.inner.lock().unwrap().disk_cursor.take()
     }
 
     /// Insert only an earlier expiry. An old wake after cancellation or

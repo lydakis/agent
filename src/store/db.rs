@@ -5051,7 +5051,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 132;
+    pub const SCHEMA: i32 = 133;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5601,6 +5601,13 @@ impl Database {
             CREATE INDEX IF NOT EXISTS disk_heads ON disk_waits(process) WHERE head;
             CREATE INDEX IF NOT EXISTS disk_bot ON disk_waits(bot);
             CREATE INDEX IF NOT EXISTS disk_due ON disk_waits(expires);
+            CREATE TABLE IF NOT EXISTS disk_probes(
+                process INTEGER PRIMARY KEY REFERENCES disk_waits(process) ON DELETE CASCADE,
+                device INTEGER NOT NULL, head INTEGER NOT NULL,
+                authority BLOB NOT NULL CHECK(typeof(authority)='blob' AND length(authority)=32));
+            CREATE INDEX IF NOT EXISTS disk_devices ON disk_probes(device,process) WHERE head;
+            CREATE TRIGGER IF NOT EXISTS disk_promote AFTER UPDATE OF head ON disk_waits
+                BEGIN UPDATE disk_probes SET head=NEW.head WHERE process=NEW.process; END;
             CREATE TABLE IF NOT EXISTS disk_usage(
                 id INTEGER PRIMARY KEY, pending INTEGER NOT NULL, bytes INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS disk_release AFTER DELETE ON disk_waits
@@ -5647,6 +5654,9 @@ impl Database {
         if version != Self::SCHEMA {
             if (1..130).contains(&version) {
                 migrate_workspace_processes(&tx)?;
+            }
+            if version == 132 {
+                disk::project_waits(&tx)?;
             }
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
         }
@@ -24943,6 +24953,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
+    133,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.

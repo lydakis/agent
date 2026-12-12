@@ -67,6 +67,16 @@ fn sample(
     }))
 }
 
+fn not_started() -> Outcome {
+    let mut outcome = Outcome::text(
+        json!({"error":"disk_not_started","ran":false,"retryable":true,
+                        "detail":"No immediate disk and process capacity. Nothing ran."})
+        .to_string(),
+    );
+    outcome.failed = true;
+    outcome
+}
+
 pub(in crate::server) fn receipt(id: i64) -> Outcome {
     Outcome::text(json!({"handle":format!("proc:{id}"),"background":true}).to_string())
 }
@@ -94,7 +104,18 @@ impl Lifts {
         let expected_hold = capture.bot.settings.hold_ms();
         let root = root.to_owned();
         let registry = self.registry.clone();
+        let lane = if expected_hold == 0 {
+            match self.handles.probe(limits.device as i64, None) {
+                Ok(Some(lane)) => Some(lane),
+                _ => return Ok(not_started()),
+            }
+        } else {
+            None
+        };
         let prepare = tokio::task::spawn_blocking(move || {
+            // Even a cancelled zero-hold step cannot detach a blocking
+            // worker and let a duplicate probe in on the same volume.
+            let _lane = lane;
             let root =
                 DiskDirectory::capture(&root).map_err(|_| Error::new("disk_workspace_unknown"))?;
             let folder = DiskDirectory::capture(&folder)
@@ -177,13 +198,7 @@ impl Lifts {
             let (id, run, stopper, queued) = match attempt {
                 Ok(start) => start,
                 Err(error) if error.code == "disk_not_started" => {
-                    let mut outcome = Outcome::text(
-                        json!({"error":error.code,"ran":false,"retryable":true,
-                        "detail":"No immediate disk and process capacity. Nothing ran."})
-                        .to_string(),
-                    );
-                    outcome.failed = true;
-                    return Ok(outcome);
+                    return Ok(not_started());
                 }
                 Err(error) => return Err(error),
             };
@@ -333,24 +348,75 @@ impl Lifts {
         Ok(run.map(|run| (run, recording)))
     }
 
+    /// Dispatch each volume independently. Never join the whole page:
+    /// a hung syscall retains only its own device and worker. When all
+    /// workers are occupied, the first release resumes at the saved key.
     async fn sweep_disk(&self, cord: Cord, draining: Arc<AtomicBool>) -> Result<Option<u64>> {
-        let mut next = u64::MAX;
+        let mut cursor = self.handles.disk_cursor();
+        loop {
+            let (devices, high) = self
+                .store
+                .read("disk_devices", move |db| db.disk_devices(cursor))
+                .await?;
+            if devices.is_empty() {
+                return Ok(cursor.map(|_| now_ms() + 2000));
+            }
+            for device in devices {
+                if cord.check().is_err() || draining.load(Relaxed) {
+                    return Ok(None);
+                }
+                let lane = self.handles.probe(device, Some((device, high)));
+                if device < high {
+                    cursor = Some((device + 1, high));
+                } else {
+                    cursor = None;
+                }
+                let lane = match lane {
+                    Err(_) => return Ok(None),
+                    Ok(None) => continue,
+                    Ok(Some(lane)) => lane,
+                };
+                let (lifts, cord, draining) = (self.clone(), cord.clone(), draining.clone());
+                tokio::spawn(async move {
+                    let result = lifts.probe_device(device, cord, draining).await;
+                    drop(lane);
+                    match result {
+                        Ok(true) => lifts.handles.disk_changed(),
+                        Ok(false) => {}
+                        Err(error) => {
+                            let _ = lifts.failures.send(error);
+                        }
+                    }
+                });
+            }
+            if cursor.is_none() {
+                return Ok(Some(now_ms() + 2000));
+            }
+        }
+    }
+
+    async fn probe_device(
+        &self,
+        device: i64,
+        cord: Cord,
+        draining: Arc<AtomicBool>,
+    ) -> Result<bool> {
+        let mut progress = false;
         let mut after = None;
         loop {
             let page = self
                 .store
-                .read("disk_candidates", move |db| db.disk_candidates(after))
+                .read("disk_candidates", move |db| {
+                    db.disk_candidates(device, after)
+                })
                 .await?;
-            if page.heads.is_empty() && after.is_none() {
-                return Ok(None);
-            }
             for candidate in page.heads {
                 if candidate.expires <= now_ms() as i64 {
                     self.handles.disk_deadline(0);
                     continue;
                 }
                 if cord.check().is_err() || draining.load(Relaxed) {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let process = candidate.process;
                 if !self.registry.admits() {
@@ -407,12 +473,17 @@ impl Lifts {
                 })
                 .await
                 .unwrap_or(Err("disk_unavailable"));
+                // Discard even an error from a worker a pause outlived.
+                // Success rechecks expiry, owner and stop at the writer.
+                if cord.check().is_err() || draining.load(Relaxed) {
+                    return Ok(false);
+                }
                 let (environment, disk, sandbox) = match sample {
                     Ok(Some(disk)) => disk,
                     Ok(None) => continue,
                     Err(why) => {
                         self.reject_disk(process, why).await?;
-                        next = now_ms();
+                        progress = true;
                         continue;
                     }
                 };
@@ -426,7 +497,8 @@ impl Lifts {
                         let Some(queued) = registry.disk_slot(disk) else {
                             return Ok(None);
                         };
-                        let Some(run) = db.disk_claim(process, &environment, confined)? else {
+                        let Some(run) = db.disk_claim(process, &environment, confined, device)?
+                        else {
                             return Ok(None);
                         };
                         Ok(Some((run, registry.stopper(process), queued)))
@@ -453,7 +525,7 @@ impl Lifts {
                             },
                         )
                         .await?;
-                        next = now_ms();
+                        progress = true;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -469,12 +541,11 @@ impl Lifts {
                     folder,
                     sandbox,
                 );
-                next = now_ms();
+                progress = true;
             }
             after = page.after;
             if after.is_none() {
-                // A long sweep must not keep the next one permanently due.
-                return Ok(Some(next.min(now_ms() + 2000)));
+                return Ok(progress);
             }
         }
     }

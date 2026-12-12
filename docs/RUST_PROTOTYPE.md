@@ -271,7 +271,7 @@ A tool call may finish later than the model call that made it. The following ope
 ### Disk admission
 
 `run_step` accepts an optional `disk` object **beside** `arguments` for
-an explicitly background shell (preliminary protocol 143, schema 132). Any client
+an explicitly background shell (preliminary protocol 143, schema 133). Any client
 can provide it. Select `"wait":"hold"` explicitly and give `limits`.
 The four unsigned integer fields in `limits` are required:
 `device` is the working directory's filesystem device number; the other
@@ -322,7 +322,24 @@ competes for nonblocking kernel locks under `~/.agent/run/disk-HEX.lock`,
 shared by stores with the same home directory. A stricter threshold cannot prevent a less
 restrictive request on that device from being considered. Existing commands
 keep permits through group teardown. A reading over two seconds old
-cannot authorize a launch.
+cannot authorize a launch. A confined command prepares its sandbox and
+shared placeholder locks before either grant. Only a successful spawn
+arms cleanup of files that the command might leave.
+
+A slow sample keeps one device busy, not the sweep. At most one worker
+per device and one per available CPU (at least two lanes and at most
+one 128-entry page) use the existing blocking pool. A full pass resumes
+at the first unexamined device when a lane frees. If all workers stall,
+no fresh grant is promised; deadlines and stops still run independently.
+Different limits on one device are considered in the same finite pass.
+
+Schema 133 projects the device, queue head bit and 32-byte authority
+digest into a disposable lookup per wait. A 132 upgrade streams the
+bounded queue once in the opening transaction; no whole-store backup or
+command rewrite. The wait itself stays authoritative. Going back to 132
+drops only the projection, while going back to 131 requires an empty
+queue. A confined probe reads the pin and bot settings, not the command;
+the launch writer checks the original command, device and authority.
 
 This is cooperative admission, not a reservation or a limit on bytes.
 It considers the actual workdir filesystem, not redirected writes, a

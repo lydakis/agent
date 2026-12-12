@@ -123,6 +123,9 @@ impl DiskCommand {
         )
     }
     fn valid(&self, bot: &Bot) -> Result<bool> {
+        Self::authorized(bot, &self.authority)
+    }
+    fn authorized(bot: &Bot, authority: &[u8]) -> Result<bool> {
         // Host refreshes also update display and pricing settings. Only
         // a pending change to authority invalidates a queued shell.
         let pending = bot.configure_pending.as_ref().is_some_and(|change| {
@@ -158,7 +161,7 @@ impl DiskCommand {
             && bot.status != "deleting"
             && !pending
             && bot.calls("shell")
-            && self.authority == Self::authority(bot)?)
+            && authority == Self::authority(bot)?)
     }
 }
 
@@ -190,11 +193,86 @@ pub struct Page {
     pub after: Option<(i64, i64)>,
 }
 
+const DEVICE_PAGE: &str = "WITH RECURSIVE devices(id) AS (
+               SELECT min(device) FROM disk_probes INDEXED BY disk_devices WHERE head AND device>=?1 AND device<=?2
+               UNION ALL
+               SELECT (SELECT min(device) FROM disk_probes INDEXED BY disk_devices
+                       WHERE head AND device>devices.id AND device<=?2)
+               FROM devices WHERE id IS NOT NULL LIMIT ?3
+             ) SELECT id FROM devices WHERE id IS NOT NULL";
+
 // Process ids increase. Only the first of each distinct set of limits
 // is runnable; the delete trigger promotes the next, even on a cascade.
 const INSERT: &str =
     "INSERT INTO disk_waits(process,bot,root,folder,limits,expires,request,size,approval,confined,head)
     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NOT EXISTS(SELECT 1 FROM disk_waits WHERE limits=?5))";
+
+/// SQLite's signed INTEGER holds the device's exact 64 bits. Its order
+/// matters only to the cursor, not to the filesystem.
+fn project(conn: &Connection, process: i64, device: u64, authority: &[u8]) -> Result<()> {
+    let added = conn
+        .prepare_cached(
+            "INSERT INTO disk_probes(process,device,head,authority)
+         SELECT process,?2,head,?3 FROM disk_waits WHERE process=?1",
+        )?
+        .execute(params![process, device as i64, authority])?;
+    if added != 1 {
+        return fail("invalid_disk_wait");
+    }
+    Ok(())
+}
+
+/// Schema 132 alone can already hold requests. Read each of those once,
+/// leaving the original bytes in place. No copy of the store or queue in
+/// memory. Reject malformed or misaccounted input before trusting it.
+pub(super) fn project_waits(conn: &Connection) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT process,bot,root,folder,limits,request,size,confined,
+            head=(process=(SELECT min(q.process) FROM disk_waits q WHERE q.limits=d.limits)),
+            length(CAST(bot AS BLOB))+length(CAST(root AS BLOB))+length(CAST(folder AS BLOB))
+            +length(CAST(limits AS BLOB))+length(CAST(request AS BLOB))
+         FROM disk_waits d ORDER BY process",
+    )?;
+    let mut rows = statement.query([])?;
+    let (mut count, mut bytes) = (0i64, 0i64);
+    while let Some(row) = rows.next()? {
+        let size: i64 = row.get(6)?;
+        if size <= 0
+            || size > QUEUE_BYTES as i64 - bytes
+            || row.get::<_, i64>(9)? != size
+            || !row.get::<_, bool>(8)?
+        {
+            return fail("invalid_disk_wait");
+        }
+        let process = row.get(0)?;
+        let _: DiskDirectory = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let folder: DiskDirectory = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let limits: agent_client::disk::Limits = serde_json::from_str(&row.get::<_, String>(4)?)?;
+        let request: DiskCommand = serde_json::from_str(&row.get::<_, String>(5)?)?;
+        if !limits.valid()
+            || limits.device != folder.dev
+            || request.authority.len() != 32
+            || request.environment.len() != 32
+            || request.confined != row.get::<_, bool>(7)?
+        {
+            return fail("invalid_disk_wait");
+        }
+        project(conn, process, limits.device, &request.authority)?;
+        count += 1;
+        bytes += size;
+    }
+    let usage: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT pending,bytes FROM disk_usage WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if (count, bytes) != usage.unwrap_or_default() {
+        return fail("invalid_disk_wait");
+    }
+    Ok(())
+}
 
 impl Database {
     /// Read in the first decision job, before any gate or path lookup.
@@ -303,6 +381,7 @@ impl Database {
         if !request.valid(&bot)? {
             return fail("disk_authority_changed");
         }
+        let device = limits.device;
         let (root, folder, limits, body) = (
             serde_json::to_string(root)?,
             serde_json::to_string(folder)?,
@@ -348,6 +427,7 @@ impl Database {
                 request.confined
             ],
         )?;
+        project(&tx, id, device, &request.authority)?;
         tx.commit()?;
         Ok((id, expires))
     }
@@ -382,27 +462,43 @@ impl Database {
     /// Only confined candidates need a policy before a probe. Construct
     /// it from an authorized snapshot. Claim rechecks the same authority.
     pub fn disk_sandbox(&self, process: i64) -> Result<Option<(Settings, i64)>> {
-        let row: Option<(String, String)> = self
+        let row: Option<(String, Vec<u8>)> = self
             .conn
             .prepare_cached(
-                "SELECT bot,request FROM disk_waits WHERE process=? AND head AND confined",
+                "SELECT d.bot,p.authority FROM disk_probes p JOIN disk_waits d ON d.process=p.process
+                 WHERE p.process=? AND p.head AND d.head AND d.confined",
             )?
             .query_row([process], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some((name, bytes)) = row else {
+        let Some((name, authority)) = row else {
             return Ok(None);
         };
         let bot = self.inspect(&name)?;
-        let request: DiskCommand = serde_json::from_str(&bytes)?;
-        if !request.confined || !request.valid(&bot)? {
+        if !DiskCommand::authorized(&bot, &authority)? {
             return fail("disk_authority_changed");
         }
         Ok(Some((bot.settings, bot.bot_id)))
     }
 
-    /// Page by ascending process id over indexed heads, ending at the
-    /// last id when the sweep began. Never read waiting command bodies.
-    pub fn disk_candidates(&self, after: Option<(i64, i64)>) -> Result<Page> {
+    /// A finite pass across devices, not a full scan of every limit on
+    /// a stalled volume. Seek to the next distinct device in the partial
+    /// index. The cursor includes its lower bound so a full worker set
+    /// can resume at exactly the first device not yet attempted.
+    pub fn disk_devices(&self, cursor: Option<(i64, i64)>) -> Result<(Vec<i64>, i64)> {
+        let (first, high) = match cursor {
+            Some(cursor) => cursor,
+            None => (i64::MIN, self.conn.prepare_cached(
+                "SELECT coalesce(max(device),0) FROM disk_probes INDEXED BY disk_devices WHERE head"
+            )?.query_row([], |row| row.get(0))?),
+        };
+        let mut statement = self.conn.prepare_cached(DEVICE_PAGE)?;
+        let ids = statement.query_map(params![first, high, PROCESSES_PAGE], |row| row.get(0))?;
+        Ok((ids.collect::<rusqlite::Result<_>>()?, high))
+    }
+
+    /// Page by ascending process id over this device's indexed heads,
+    /// ending at its last id when the pass began. Never read command bodies.
+    pub fn disk_candidates(&self, device: i64, after: Option<(i64, i64)>) -> Result<Page> {
         let mut page = Page {
             heads: Vec::new(),
             after: None,
@@ -412,17 +508,18 @@ impl Database {
             None => (
                 0,
                 self.conn.query_row(
-                    "SELECT coalesce(max(process),0) FROM disk_waits",
-                    [],
+                    "SELECT coalesce(max(process),0) FROM disk_probes INDEXED BY disk_devices WHERE head AND device=?",
+                    [device],
                     |r| r.get(0),
                 )?,
             ),
         };
         let mut first = self.conn.prepare_cached(
-            "SELECT process,root,folder,expires,limits,approval,confined FROM disk_waits INDEXED BY disk_heads
-             WHERE head AND process>? AND process<=? ORDER BY process LIMIT ?",
+            "SELECT p.process,d.root,d.folder,d.expires,d.limits,d.approval,d.confined
+             FROM disk_probes p INDEXED BY disk_devices CROSS JOIN disk_waits d ON d.process=p.process
+             WHERE p.head AND p.device=? AND p.process>? AND p.process<=? ORDER BY p.process LIMIT ?",
         )?;
-        let mut rows = first.query(params![after, until, PROCESSES_PAGE])?;
+        let mut rows = first.query(params![device, after, until, PROCESSES_PAGE])?;
         while let Some(row) = rows.next()? {
             page.heads.push(DiskCandidate {
                 process: row.get(0)?,
@@ -451,11 +548,25 @@ impl Database {
         process: i64,
         environment: &[u8],
         confined: bool,
+        device: i64,
     ) -> Result<Option<DiskRun>> {
-        type Row = (String, i64, String, String, bool, i64, bool);
+        type Row = (
+            String,
+            i64,
+            String,
+            String,
+            bool,
+            i64,
+            bool,
+            String,
+            Vec<u8>,
+            i64,
+        );
         let mut statement = self.conn.prepare_cached(
-            "SELECT d.bot,p.turn,p.call_id,d.request,d.closed IS NOT NULL,d.expires,d.approval
-             FROM disk_waits d JOIN processes p ON p.id=d.process WHERE d.process=? AND p.status='running'",
+            "SELECT d.bot,p.turn,p.call_id,d.request,d.closed IS NOT NULL,d.expires,d.approval,
+                    d.limits,g.authority,g.device
+             FROM disk_waits d JOIN processes p ON p.id=d.process JOIN disk_probes g ON g.process=d.process
+             WHERE d.process=? AND d.head AND g.head AND p.status='running'",
         )?;
         let row: Option<Row> = statement
             .query_row([process], |r| {
@@ -467,11 +578,26 @@ impl Database {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
                 ))
             })
             .optional()?;
         drop(statement);
-        let Some((name, turn, call_id, bytes, closed, expires, approval)) = row else {
+        let Some((
+            name,
+            turn,
+            call_id,
+            bytes,
+            closed,
+            expires,
+            approval,
+            limits,
+            authority,
+            indexed,
+        )) = row
+        else {
             return Ok(None);
         };
         if closed {
@@ -486,7 +612,11 @@ impl Database {
         }
         let bot = self.inspect(&name)?;
         let request: DiskCommand = serde_json::from_str(&bytes)?;
-        if request.confined != confined
+        let limits: agent_client::disk::Limits = serde_json::from_str(&limits)?;
+        if indexed != device
+            || limits.device != device as u64
+            || request.authority != authority
+            || request.confined != confined
             || request.environment != environment
             || !request.valid(&bot)?
         {
@@ -550,6 +680,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn projection_backfill_preserves_unsigned_bits_and_rejects_duplicate_pins() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let mut folder = DiskDirectory::capture(&std::env::temp_dir()).unwrap();
+        let mut total = 0;
+        let devices = [0, i64::MAX as u64, 1 << 63, u64::MAX];
+        for (n, device) in devices.into_iter().enumerate() {
+            folder.dev = device;
+            let path = serde_json::to_string(&folder).unwrap();
+            let limits = serde_json::to_string(&agent_client::disk::Limits {
+                device,
+                min_free_bytes: 1,
+                bytes_per_active: 1,
+                max_parallel: 1,
+            })
+            .unwrap();
+            let body = serde_json::to_string(&DiskCommand {
+                command: "x".repeat(512 * 1024),
+                timeout_ms: None,
+                confined: true,
+                model: "test".into(),
+                effort: None,
+                speed: None,
+                authority: vec![n as u8; 32],
+                environment: vec![1; 32],
+            })
+            .unwrap();
+            let size = (2 * path.len() + limits.len() + body.len() + "test".len()) as i64;
+            total += size;
+            db.conn
+                .execute(
+                    INSERT,
+                    params![
+                        n as i64 + 1,
+                        "test",
+                        path,
+                        path,
+                        limits,
+                        900,
+                        body,
+                        size,
+                        false,
+                        true
+                    ],
+                )
+                .unwrap();
+        }
+        db.conn
+            .execute("INSERT INTO disk_usage VALUES(1,4,?)", [total])
+            .unwrap();
+        project_waits(&db.conn).unwrap();
+        for (n, device) in devices.into_iter().enumerate() {
+            let (stored, pin): (i64, Vec<u8>) = db
+                .conn
+                .query_row(
+                    "SELECT device,authority FROM disk_probes WHERE process=?",
+                    [n as i64 + 1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored as u64, device);
+            assert_eq!(pin, vec![n as u8; 32]);
+        }
+        assert_eq!(
+            db.disk_devices(None).unwrap().0,
+            [i64::MIN, -1, 0, i64::MAX]
+        );
+        assert!(project_waits(&db.conn).is_err());
+    }
+
+    #[test]
     fn pages_skip_identical_limits_and_surface_deadlines_behind_them() {
         let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
         // Synthetic queue only: one blocked device and a page of others.
@@ -575,25 +776,33 @@ mod tests {
                 .execute(
                     INSERT,
                     params![
-                        process,
-                        "test",
-                        dir,
-                        dir,
-                        limits,
-                        900,
-                        "",
-                        100,
-                        false,
-                        false,
-                        device as i64
+                        process, "test", dir, dir, limits, 900, "", 100, false, false
                     ],
                 )
                 .unwrap();
+            project(&db.conn, process, device, &[0; 32]).unwrap();
         }
         db.conn
             .execute("UPDATE disk_waits SET expires=5 WHERE process=2", [])
             .unwrap();
         assert_eq!(db.disk_deadline().unwrap(), Some(5));
+        let plan = db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {DEVICE_PAGE}"))
+            .unwrap()
+            .query_map(params![i64::MIN, i64::MAX, PROCESSES_PAGE], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .filter(|line| line.contains("SEARCH disk_probes") && line.contains("disk_devices"))
+                .count()
+                >= 2,
+            "{plan:?}"
+        );
         let (devices, high) = db.disk_devices(None).unwrap();
         assert_eq!(devices.len(), PROCESSES_PAGE as usize);
         assert_eq!(devices[0], 1000);
@@ -628,17 +837,31 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(head(), 2);
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM disk_probes", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            255
+        );
         assert_eq!(usage(), (255, 25500));
         db.conn
             .execute_batch("ROLLBACK TO sim; RELEASE sim;")
             .unwrap();
         assert_eq!(head(), 1);
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM disk_probes", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            256
+        );
         assert_eq!(usage(), (256, 25600));
 
         // Distinct limits on the same device share one lane, not one
         // attempt. A blocked stricter threshold cannot hide a later page.
         db.conn
-            .execute("UPDATE disk_waits SET device=1000", [])
+            .execute("UPDATE disk_probes SET device=1000", [])
             .unwrap();
         let page = db.disk_candidates(1000, None).unwrap();
         assert_eq!(page.heads.len(), PROCESSES_PAGE as usize);
