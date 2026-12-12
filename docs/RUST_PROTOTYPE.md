@@ -4433,7 +4433,7 @@ on someone rather than on work still ends on a steer at once: a `wait`
 (`steered: true`, its handles pending), a call waiting for its approval,
 and a client's call one of whose steps waits on a gate, each lifted to
 the background as before (one its client yields is yielded, protocol
-128); parked, a steer resumes the turn only for
+129); parked, a steer resumes the turn only for
 those, and a step that starts waiting on a gate while a steer waits wakes
 it (or the live turn) then. What a client may yield is declared
 `"yields": true` in place of `lift`.
@@ -4458,7 +4458,7 @@ call of a tool declared `yields` (protocol 92; `lift` before) yields: any
 other tool's is `call_not_yieldable`, and one answered, lifted or out of time already is
 `no_pending_call`.
 
-Protocol version 128 has a steer yield such a call where it lifted it:
+Protocol version 129 has a steer yield such a call where it lifted it:
 a call of a tool declared `yields`, one of whose steps waits on a gate,
 is no longer answered with the bare `{"handle","background":true,
 "steered":true,"waits_for":"answer"}`, which told the model nothing of

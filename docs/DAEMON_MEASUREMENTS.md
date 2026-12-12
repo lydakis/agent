@@ -17517,7 +17517,7 @@ the section above.
 
 ## A steer yields a script waiting on a gate (2026-12-12)
 
-Matched daemon screen of `f5b90d0` (PR #1792, protocol 128) against main
+Matched daemon screen of `f5b90d0` (PR #1792, protocol 129) against main
 `29d3957` (release binaries SHA-256 prefixes `03fa7f776137` head and
 `df79d539c0ad` base, Rust 1.100.0, 4-core x86_64 Linux container). Two
 alternating base/head rounds of the Perf workflow's daemon workloads;
