@@ -1007,8 +1007,8 @@ pub struct Needs {
     version: u64,
 }
 
-/// An agent's questions open: the call that asked the newest, when an
-/// event said, and each question whole, oldest first, once read, as a
+/// An agent's questions open: the newest ask call still running, and
+/// each question whole, oldest first, once read, as a
 /// window that answers it shows it.
 #[derive(Clone, Debug, Default)]
 struct Open {
@@ -1382,6 +1382,12 @@ impl Needs {
                     // Sonny took it as: read now, not when the turn ends,
                     // as a turn may go on meanwhile.
                     if asking && !refused && kind == "tool_completed" {
+                        // The call no longer holds a place of its own.
+                        // Otherwise settling the last question leaves an
+                        // empty Open counting as a question yet to read.
+                        if let Some(open) = self.asks.get_mut(bot) {
+                            open.call = None;
+                        }
                         self.due.push((bot.to_owned(), event["turn"].as_i64()));
                     }
                 }
@@ -2427,6 +2433,26 @@ mod tests {
         // Closed, none is open.
         assert!(!needs.read("p.fix", &seen(&["Tag it?"]), true, false));
         assert!(!needs.waits("p.fix"));
+    }
+
+    #[test]
+    fn a_completed_call_does_not_keep_its_settled_question_waiting() {
+        let mut needs = Needs::default();
+        let bot = "p.fix";
+        needs.event(&event(bot, 6, "tool_started", ask("q", "Ship it?")));
+        needs.event(&event(bot, 6, "tool_completed", json!({"call_id":"q"})));
+        needs.due();
+        needs.asked(bot, vec![whole_at("Ship it?", 7, "q")]);
+        needs.event(&answer_queued(bot, 40, 7, "q"));
+        assert!(!needs.waits(bot));
+        needs.event(&event(
+            bot,
+            6,
+            "related",
+            json!({"kind":"answer","node":7,"call_id":"q","body":{"words":"Yes"}}),
+        ));
+        assert!(!needs.waits(bot) && !needs.answering(bot));
+        assert!(needs.due().is_empty());
     }
 
     #[test]

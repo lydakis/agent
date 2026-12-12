@@ -13,15 +13,19 @@ comes from the caller's environment and is never printed or stored.
 """
 import argparse
 import json
+import math
 import os
 import queue
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
 
+from .events import percentiles
 from .runtime_client import Client
 from .targets import file_hash
 
@@ -30,14 +34,9 @@ ENDPOINTS = {'openai': ('responses', 'https://api.openai.com/v1', 'OPENAI_API_KE
              'anthropic': ('anthropic', 'https://api.anthropic.com/v1', 'ANTHROPIC_API_KEY')}
 
 
-def percentile(values, p):
-    if not values:
-        return None
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, int(len(ordered) * p) - 1))]
-
-
 def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_turns=None):
+    if window_seconds <= 0:
+        raise ValueError('--window-seconds must be positive')
     store = out / 'state.sqlite'
     workspace = out / 'workspace'
     workspace.mkdir(parents=True)
@@ -50,22 +49,56 @@ def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_tu
                     env=os.environ.copy(), provider=provider, family=family,
                     settings={'context_items': context_items,
                               **({'keep_turns': keep_turns} if keep_turns else {})})
+    try:
+        result = measure(client, agent, out, workspace, bots, minutes, model, context_items, window_seconds, keep_turns)
+    except BaseException:
+        client.close(kill=True)
+        raise
+    client.close()
+    # Read retained usage after shutdown so reporting cannot prolong paid work.
+    # A turn unfinished at the cutoff might have finished during shutdown.
+    unfinished = set(result['unfinished'].values())
+    totals = dict(completed=0, failed={}, input_tokens=0, output_tokens=0, turns=0)
+    with closing(sqlite3.connect(f'{store.resolve().as_uri()}?mode=ro', uri=True)) as db:
+        for turn, status, inputs, outputs in db.execute(
+                'SELECT id, status, input_tokens, output_tokens FROM turns WHERE finished_ms IS NOT NULL'):
+            if turn in unfinished:
+                continue
+            totals['turns'] += 1
+            totals['input_tokens'] += inputs
+            totals['output_tokens'] += outputs
+            if status == 'completed':
+                totals['completed'] += 1
+            else:
+                totals['failed'][status] = totals['failed'].get(status, 0) + 1
+    result['totals'] = totals
+    return result
+
+
+def measure(client, agent, out, workspace, bots, minutes, model, context_items, window_seconds, keep_turns):
     daemon = psutil.Process(client.process.pid)
     for index in range(bots):
-        client.request('create', bot=f'b{index}', workspace=str(workspace), effort='low')
+        created = client.request('create', bot=f'b{index}', workspace=str(workspace), effort='low')
+        if 'error' in created:
+            raise RuntimeError(f"create failed: {created['error']}")
     started = time.monotonic()
-    deadline = started + minutes * 60
-    submitted_at, sequence = {}, {}
-    windows, samples = [], []
-    current = None
-
-    def new_window():
-        return dict(start_s=round(time.monotonic() - started, 1), completed=0, failed={}, latency_ms=[])
+    elapsed = minutes * 60
+    deadline = started + elapsed
+    in_flight, sequence = {}, {}
+    samples = []
+    windows = [dict(start_s=i * window_seconds, completed=0, failed={}, latency_ms=[])
+               for i in range(math.ceil(elapsed / window_seconds))]
 
     def submit(bot):
+        sent = time.monotonic()
+        if sent >= deadline:
+            return
         sequence[bot] = sequence.get(bot, 0) + 1
-        submitted_at[bot] = time.monotonic()
-        client.request('submit', bot=bot, request_id=f's{sequence[bot]}', prompt=PROMPT)
+        reply = client.request('submit', bot=bot, request_id=f's{sequence[bot]}', prompt=PROMPT)
+        if 'error' in reply:
+            # A refused submission has no terminal event to wait for.
+            raise RuntimeError(f"submit failed: {reply['error']}")
+        in_flight[bot] = (sent, reply['result']['message'])
 
     def sample():
         try:
@@ -76,76 +109,69 @@ def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_tu
             pass
 
     def handle(message):
+        if message is None:
+            raise RuntimeError('daemon exited')
         if message.get('event') != 'turn_finished':
             return
         bot = message['bot']
         data = message['data']
-        latency = (time.monotonic() - submitted_at.pop(bot)) * 1000
+        received = message['_received_at']
+        if received >= deadline:
+            return
+        current = windows[int((received - started) // window_seconds)]
+        sent, _ = in_flight.pop(bot)
+        latency = (received - sent) * 1000
         if data['status'] == 'completed':
             current['completed'] += 1
             current['latency_ms'].append(latency)
         else:
             code = data.get('error') or data['status']
             current['failed'][code] = current['failed'].get(code, 0) + 1
-        if time.monotonic() < deadline:
-            submit(bot)
+        submit(bot)
 
-    current = new_window()
     sample()
     for index in range(bots):
         submit(f'b{index}')
-    next_window = started + window_seconds
     next_sample = started + 10
-    while submitted_at:
-        for message in client.saved:
-            handle(message)
-        client.saved.clear()
-        try:
-            handle(client.queue.get(timeout=.2))
-        except queue.Empty:
-            pass
+    while in_flight:
         now = time.monotonic()
-        if now >= next_window:
-            windows.append(current)
-            current = new_window()
-            next_window += window_seconds
+        if now >= deadline:
+            break
         if now >= next_sample:
             sample()
             next_sample += 10
-    windows.append(current)
+        elif client.saved:
+            saved, client.saved = client.saved, []
+            for message in saved:
+                handle(message)
+        else:
+            try:
+                handle(client.queue.get(timeout=min(next_sample, deadline) - now))
+            except queue.Empty:
+                pass
     sample()
-    elapsed = time.monotonic() - started
-    totals = dict(completed=0, failed={}, input_tokens=0, output_tokens=0, turns=0)
-    for index in range(bots):
-        after = 0
-        while True:
-            page = client.request('turns', bot=f'b{index}', after=after, limit=256)['result']
-            for turn in page['turns']:
-                totals['turns'] += 1
-                totals['input_tokens'] += turn['input_tokens']
-                totals['output_tokens'] += turn['output_tokens']
-                if turn['status'] == 'completed':
-                    totals['completed'] += 1
-                else:
-                    totals['failed'][turn['status']] = totals['failed'].get(turn['status'], 0) + 1
-            if not page['turns'] or page.get('next_after') is None:
-                break
-            after = page['next_after']
+    # The shutdown reply follows all events already queued by the reader.
+    # Count those received before the cutoff, even if handled after it.
     client.request('shutdown')
-    client.close()
+    for message in client.saved:
+        handle(message)
+    unfinished = {bot: message for bot, (_, message) in in_flight.items()}
     for window in windows:
         latency = window.pop('latency_ms')
-        window.update(p50_ms=round(percentile(latency, .5) or 0), p95_ms=round(percentile(latency, .95) or 0),
-                      max_ms=round(max(latency) if latency else 0), turns_per_s=round(window['completed'] / window_seconds, 2))
+        times = percentiles(latency)
+        duration = min(window_seconds, elapsed - window['start_s'])
+        window.update(p50_ms=round(times['p50'] or 0), p95_ms=round(times['p95'] or 0),
+                      max_ms=round(max(latency, default=0)),
+                      turns_per_s=round(window['completed'] / duration, 2) if duration > 0 else None)
     failed_by_code = {}
     for window in windows:
         for code, count in window['failed'].items():
             failed_by_code[code] = failed_by_code.get(code, 0) + count
-    return dict(schema='sustained_v1', created_at=datetime.now(timezone.utc).isoformat(), model=model, bots=bots,
+    return dict(schema='sustained_v2', created_at=datetime.now(timezone.utc).isoformat(), model=model, bots=bots,
                 minutes=minutes, context_items=context_items, keep_turns=keep_turns, prompt=PROMPT,
                 binary_sha256=file_hash(agent),
                 elapsed_seconds=round(elapsed, 1), window_seconds=window_seconds, windows=windows,
-                failed_by_code=failed_by_code, totals=totals, samples=samples,
+                failed_by_code=failed_by_code, unfinished=unfinished, samples=samples,
                 host=dict(system=os.uname().sysname, machine=os.uname().machine))
 
 
@@ -166,6 +192,8 @@ def main():
         parser.error('run from the repository root with a new output directory under .local')
     if not (1 <= args.bots <= 1024) or not (0.1 <= args.minutes <= 60):
         parser.error('--bots must be 1 to 1024 and --minutes 0.1 to 60')
+    if args.window_seconds <= 0:
+        parser.error('--window-seconds must be positive')
     result = run(args.binary.resolve(), out, args.bots, args.minutes, args.model, args.context_items,
                  args.window_seconds, args.keep_turns)
     (out / 'result.json').write_text(json.dumps(result, indent=2))

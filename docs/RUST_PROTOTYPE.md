@@ -788,6 +788,11 @@ A model reference is `PROVIDER/MODEL`. A provider spec is
 | `responses` | OpenAI Responses API, streaming SSE | `openai` → `https://api.openai.com/v1`, `OPENAI_API_KEY`; `openrouter` → `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`; `chatgpt` → `https://api.openai.com/v1`, the ChatGPT plan login `agent login chatgpt` saved; `bedrock-openai` → `https://bedrock-mantle.{region}.api.aws/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK`; `bedrock-openai-runtime` → `https://bedrock-runtime.{region}.amazonaws.com/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 | `anthropic` | Anthropic Messages API, streaming SSE | `anthropic` → `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`; `bedrock` → `https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 
+Protocol 127: use `ready.providers.NAME.efforts` or `provider_models`'s
+`efforts` for the whole family. The provider decides whether a given model
+accepts the requested level. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
+separates batch-only entries; they are not listed as Responses models.
+
 A Responses request carries the bot's instructions as the input's first
 item, a `developer` message, rather than in the top-level `instructions`
 field: from GPT-6.2 on, OpenAI places that field after the input, outside
@@ -1039,7 +1044,7 @@ to recognize arbitrary encodings of secrets or unknown credentials.
 History items are stored in the family's native encoding and streamed into
 requests by reference, without translation. A bot is therefore bound to its
 provider family at creation; `create` accepts `model`, `instructions`, and
-`effort` (`low`, `medium`, `high`, `xhigh`, and on Anthropic `max`), and a
+`effort` (`low`, `medium`, `high`, `xhigh`, `max`), and a
 fork inherits its source's binding.
 A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
@@ -1280,6 +1285,21 @@ stay as they are.
 `effort` (`low`, `medium`, `high`, `xhigh`, `max`) maps to Responses
 `reasoning.effort` with summaries requested, and to Anthropic adaptive thinking
 (`thinking.type: adaptive` with summarized display) plus `output_config.effort`.
+Both families offer these levels; the model decides which it accepts.
+A Responses validation error (HTTP 400 or 422 or in-stream) naming
+`reasoning.effort` or `effort` in `param` is final as `provider_effort_refused`.
+A generic 400 may retry without replayed reasoning; it keeps the requested
+level. Message wording never identifies an effort refusal.
+
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+(checked 2026-12-12) is `openai/gpt-6.3-astra`, `chatgpt/gpt-6.3-astra`
+or `openrouter/openai/gpt-6.3-astra`. The model supports fixed efforts through
+`max`. The OpenAI API speed catalog lists [Fast](https://developers.openai.com/api/docs/guides/fast-mode)
+(priority); the ChatGPT
+plan uses its own catalog and listing. [Bedrock](BEDROCK.md#gpt-63-astra)
+uses the profile or model id it lists. These are fixed efforts, not the
+separate experimental Persistent API.
+
 A turn at another effort than its bot's, on a model that takes a change of
 effort inside the conversation, keeps the bot's effort on every request, so
 the history's cache holds: where each turn whose effort differs from the one
@@ -1301,8 +1321,7 @@ holds (schema 113: the prompt node keeps its turn's effort, so a fork keeps
 it after its source is deleted), the same every time, so they stay in place.
 On a model that takes marks, a window and a summary's copy of it keep room
 for its marks within `context_bytes` and `context_items`, each at the
-longest mark's size. A level the model's family does not take, as `max`
-from before a switch to Responses, runs at the bot's own. A prompt from
+longest mark's size. A `max` mark survives a family switch. A prompt from
 before schema 113 holds no effort and gets no mark, as its request had
 none; the migration gives a turn still running or parked its own. Other models, a
 fallback to one, and a bot without an effort of its own run the turn at its
@@ -2456,7 +2475,10 @@ the message's number and handle at once, and `wait`, `messages`, and
   going unheard; one that arrives after the last boundary starts as an
   ordinary turn when its place in the line comes, as does a steer on an idle
   bot. Waiting on a steer's handle resolves at absorption; wait on its `turn`
-  for the answer. Rounds spent on steers count toward the turn's round limit.
+  for the answer. Steers taken together wake a parked wait once. Neither
+  their wake-ups nor a result collected as the turn resumed can end a
+  later wait in that turn. Rounds spent on steers count toward the turn's
+  round limit.
   A steer joins whatever workspace, model, effort or speed it names, as Codex
   steers any input into its running turn: the turn goes on with its own,
   and each message records the effort it ran at. What the steer named

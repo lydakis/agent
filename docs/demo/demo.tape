@@ -16,7 +16,7 @@ Set Theme "Catppuccin Mocha"
 Set TypingSpeed 35ms
 
 Hide
-Type "source docs/demo/setup.sh 2>/dev/null; clear" Enter
+Type "source docs/demo/setup.sh || exit 1; clear" Enter
 Sleep 2s
 Show
 

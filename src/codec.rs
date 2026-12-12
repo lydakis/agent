@@ -150,8 +150,7 @@ impl Family {
     /// provider's to say.
     pub fn efforts(self) -> &'static [&'static str] {
         match self {
-            Family::Responses => &["low", "medium", "high", "xhigh"],
-            Family::Anthropic => &["low", "medium", "high", "xhigh", "max"],
+            Family::Responses | Family::Anthropic => &["low", "medium", "high", "xhigh", "max"],
         }
     }
     /// Refuse a level this family does not take, naming the ones it does.

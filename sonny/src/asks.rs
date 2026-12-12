@@ -1803,19 +1803,23 @@ pub async fn under(
 /// `bot`, say so of the ask's own call, as its message's `relates_to`, so
 /// the card reads its answer there: the words of the answer, cut to what
 /// a card shows of them. `node` is the call's, when known; otherwise it is
-/// looked up.
+/// looked up. If the target cannot be named, nothing must be sent.
 pub async fn relate_answer(
     client: &agent_client::Client,
     bot: &str,
     asked: &str,
     node: Option<i64>,
     submitted: &mut Value,
-) {
+) -> Result<(), String> {
     let Some((_, call)) = named(asked) else {
-        return;
+        return Err("could not identify that question".into());
     };
-    let Some((_, answer)) = split(submitted["prompt"].as_str().unwrap_or("")) else {
-        return;
+    let Some((_, _, answer)) = submitted["prompt"]
+        .as_str()
+        .and_then(parts)
+        .filter(|(id, ..)| *id == asked)
+    else {
+        return Err("could not read the answer to that question".into());
     };
     let words = kept_words(answer.trim());
     // A script step's ask was read at the script's result: its answer
@@ -1824,10 +1828,12 @@ pub async fn relate_answer(
         Some(node) => Some(node),
         None => call_node(client, bot, asked).await,
     };
-    if let Some(node) = node {
-        submitted["relates_to"] = json!({"kind": ANSWERED,
-            "target": {"node": node, "call_id": call}, "body": {"words": words}, "lower": FLAG});
-    }
+    // A plain message would spend the answer's one request ID
+    // without settling the question. Let the sender try again instead.
+    let node = node.ok_or("could not find that question; answer not sent")?;
+    submitted["relates_to"] = json!({"kind": ANSWERED,
+        "target": {"node": node, "call_id": call}, "body": {"words": words}, "lower": FLAG});
+    Ok(())
 }
 
 /// The most of an answer's words, or a close's note, its relation keeps:
@@ -5071,9 +5077,18 @@ mod tests {
                 "call_id": "script-0", "name": "exec", "arguments": "{}"}}]}),
         })
         .await;
+        let mut other = json!({"prompt":"You asked (ask:5/c1): Ship?\n\nYes"});
+        assert!(
+            relate_answer(&client, "shop", "ask:4/c1", Some(7), &mut other)
+                .await
+                .is_err()
+        );
+        assert!(other.get("relates_to").is_none());
         for (asked, read_at, node) in [("ask:4/c1", 7, 7), ("ask:4/script-0/1", 3, 2)] {
             let mut submitted = json!({"prompt": format!("You asked ({asked}): Ship?\n\nYes")});
-            relate_answer(&client, "shop", asked, Some(read_at), &mut submitted).await;
+            relate_answer(&client, "shop", asked, Some(read_at), &mut submitted)
+                .await
+                .unwrap();
             let call = asked.split_once('/').unwrap().1;
             assert_eq!(
                 submitted["relates_to"]["target"],

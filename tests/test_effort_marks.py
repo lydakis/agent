@@ -118,6 +118,28 @@ class ResponsesEffortMarkTests(Turns, ModelFixture):
         self.assertTrue(any(i.get('type') == 'configuration_update' for r in work for i in r['input']))
         self.assertTrue(all(len(r['input']) <= 6 for r in work), [len(r['input']) for r in work])
 
+    def test_max_is_sent_and_a_refusal_does_not_strip_the_replayed_reasoning(self):
+        client = self.responses('synthetic-model')
+        reasoning = {'type': 'reasoning', 'summary': [], 'encrypted_content': 'opaque'}
+        self.model.history_reasoning = reasoning
+        self.turn(client, 'first')
+        self.model.history_reasoning = None
+        for name, refusal in [
+                ('param', b'{"error":{"param":"reasoning.effort","message":"Unsupported value: max"}}'),
+                ('root', b'{"param":"effort","message":"Unsupported value"}')]:
+            self.model.effort_refusal = refusal
+            turn = client.request('submit', bot='Bob', request_id=name, prompt=name, effort='max')['result']['message']
+            end = client.finished(turn)['data']
+            self.assertEqual((end['status'], end['error']), ('failed', 'provider_effort_refused'))
+            sent = self.model.requests.get(timeout=3)
+            self.assertEqual(sent['reasoning']['effort'], 'max')
+            self.assertIn(reasoning, sent['input'])
+            self.assertTrue(self.model.requests.empty())
+        self.model.effort_refusal = None
+        back = self.turn(client, 'again')
+        self.assertEqual(back['reasoning']['effort'], 'high')
+        self.assertIn(reasoning, back['input'])
+
     def test_an_earlier_model_runs_the_turn_at_its_own_effort(self):
         client = self.responses('synthetic-model')
         self.turn(client, 'one')
@@ -131,7 +153,7 @@ class SwitchedEffortMarkTests(unittest.TestCase):
     start = test_runtime.SwitchFamilyTests.start
     run_turn = test_runtime.SwitchFamilyTests.run_turn
 
-    def test_a_level_the_new_family_does_not_take_runs_at_the_bots_own(self):
+    def test_max_marks_survive_a_switch_to_responses(self):
         client, openai, anthropic, path = self.start()
         openai.models = ('gpt-6-sol',)
         client.request('create', bot='Bob', workspace=str(path), model='anthropic/claude-opus-5-5', effort='high')
@@ -142,7 +164,8 @@ class SwitchedEffortMarkTests(unittest.TestCase):
         self.run_turn(client, '3', 'three')
         request = openai.requests.get(timeout=3)
         self.assertEqual(request['reasoning']['effort'], 'high')
-        self.assertFalse([i for i in request['input'] if i.get('type') == 'configuration_update'])
+        self.assertEqual([i['reasoning']['effort'] for i in request['input'] if i.get('type') == 'configuration_update'],
+                         ['max', 'high'])
 
 
 if __name__ == '__main__':

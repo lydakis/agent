@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import nearest_rank  # noqa: E402
 from bench.runtime_client import serve_args  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 from bench.targets import clean_env  # noqa: E402
@@ -73,8 +74,7 @@ def pss(pid):
 
 
 def pct(values, p):
-    values = sorted(values)
-    return round(values[min(len(values) - 1, int(len(values) * p / 100))], 2) if values else None
+    return round(nearest_rank(values, p), 2) if values else None
 
 
 class Daemon:
@@ -203,6 +203,8 @@ def run(binary, url, fleet, case, seconds, work, shim=None, slow_ms=0):
         took = time.monotonic() - began
         stop.set()
         prober.join()
+        held.sort()
+        latencies.sort()
         after = proc(pid)
         slow.unlink(missing_ok=True)
         files = sum(1 for _ in outputs.iterdir()) if outputs.exists() else 0
@@ -216,7 +218,7 @@ def run(binary, url, fleet, case, seconds, work, shim=None, slow_ms=0):
             'hwm_mib': round(after['hwm_kib'] / 1024, 1), 'pss_mib': round(pss(pid) / 1024, 1),
             'threads': after['threads'],
             'probe_p50_ms': pct(held, 50), 'probe_p99_ms': pct(held, 99),
-            'probe_max_ms': round(max(held), 2) if held else None,
+            'probe_max_ms': round(held[-1], 2) if held else None,
             'turn_p50_ms': pct(latencies, 50), 'turn_p99_ms': pct(latencies, 99),
         }
     finally:

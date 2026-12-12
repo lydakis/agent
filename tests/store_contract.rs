@@ -7112,12 +7112,12 @@ fn a_turn_runs_at_its_own_effort_or_its_bots() {
     };
     // Only the levels the bot's family takes, named as at creation.
     let refused = db
-        .begin("Bob", "r0", "work", true, &at("max"), allow_provider)
+        .begin("Bob", "r0", "work", true, &at("ultra"), allow_provider)
         .unwrap_err();
     assert_eq!(refused.code, "invalid_effort");
     assert_eq!(
         refused.facts.unwrap()["efforts"],
-        json!(["low", "medium", "high", "xhigh"])
+        json!(["low", "medium", "high", "xhigh", "max"])
     );
     let low = db
         .begin("Bob", "r1", "work", true, &at("low"), allow_provider)
@@ -29075,4 +29075,179 @@ fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
         piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
     }
     assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+}
+
+#[test]
+fn next_expiry_handles_empty_expired_future_both_and_deleting() {
+    let mut db = db();
+    // Empty store.
+    assert_eq!(db.next_expiry(1_000).unwrap(), (None, false));
+
+    db.create("src", Some("/synthetic"), binding()).unwrap();
+    converse(&mut db, "src", 1);
+    assert_eq!(db.next_expiry(1_000).unwrap(), (None, false));
+
+    for (name, expire_ms) in [
+        ("f1", 10_000),
+        ("f2", 20_000),
+        ("f3", 30_000),
+        ("f4", 40_000),
+    ] {
+        db.fork(
+            "src",
+            name,
+            Fork {
+                expire_ms: Some(expire_ms),
+                ..Fork::default()
+            },
+        )
+        .unwrap();
+        // Give each fork own turns so `start_delete_bot(..., 1)` leaves it in `deleting`.
+        for n in 1..=3 {
+            converse(&mut db, name, n);
+        }
+    }
+    let at = |db: &Database, name: &str| db.inspect(name).unwrap().expires_at.unwrap();
+    let (t1, t2, t3, t4) = (at(&db, "f1"), at(&db, "f2"), at(&db, "f3"), at(&db, "f4"));
+    assert!(t1 < t2 && t2 < t3 && t3 < t4, "{t1} {t2} {t3} {t4}");
+
+    // Future only.
+    assert_eq!(db.next_expiry(t1 - 1).unwrap(), (Some(t1), false));
+    // Boundary: f1 == now is due; next future is f2.
+    assert_eq!(db.next_expiry(t1).unwrap(), (Some(t2), true));
+    // Both expired (f1, f2) and future (f3, f4).
+    assert_eq!(db.next_expiry(t2 + 1).unwrap(), (Some(t3), true));
+    // Expired only.
+    assert_eq!(db.next_expiry(t4).unwrap(), (None, true));
+    assert_eq!(db.next_expiry(t4 + 10_000).unwrap(), (None, true));
+
+    // Mark earliest due (f1) and earliest future (f3) as deleting: both excluded.
+    for name in ["f1", "f3"] {
+        let (_, piece) = db.start_delete_bot(name, 1).unwrap();
+        assert_eq!(piece["done"], false, "{name} should stay deleting");
+    }
+    // At now=t1, only deleting f1 is <= now, so due=false and next=f2.
+    assert_eq!(db.next_expiry(t1).unwrap(), (Some(t2), false));
+    // At now=t2, f2 is due, deleting f3 is skipped, next=f4.
+    assert_eq!(db.next_expiry(t2).unwrap(), (Some(t4), true));
+    // Mark remaining expiring bots as deleting -> empty result.
+    for name in ["f2", "f4"] {
+        let (_, piece) = db.start_delete_bot(name, 1).unwrap();
+        assert_eq!(piece["done"], false, "{name} should stay deleting");
+    }
+    assert_eq!(db.next_expiry(t2).unwrap(), (None, false));
+}
+
+#[test]
+fn relations_matching_handles_prefix_exact_and_wildcard_with_forks() {
+    let mut db = db();
+    for src in ["p1.src", "p2.src"] {
+        db.create(src, Some("/synthetic"), binding()).unwrap();
+        converse(&mut db, src, 1);
+        let head = db.inspect(src).unwrap().head.unwrap();
+        db.relate(
+            src,
+            head,
+            agent_runtime::store::RelatesTo {
+                kind: "note".into(),
+                node: Some(head),
+                call_id: None,
+                body: Some(json!({"src": src}).to_string()),
+                flag: None,
+            },
+            &format!("rel-{src}"),
+        )
+        .unwrap();
+    }
+    db.fork("p1.src", "p1.fork", Fork::default()).unwrap();
+    db.fork("p1.src", "p1.del", Fork::default()).unwrap();
+    for n in 1..=3 {
+        converse(&mut db, "p1.del", n);
+    }
+    let (_, piece) = db.start_delete_bot("p1.del", 1).unwrap();
+    assert_eq!(piece["done"], false, "p1.del should stay deleting");
+    db.fork("p2.src", "p2.fork", Fork::default()).unwrap();
+    db.fork("p1.src", "other.fork", Fork::default()).unwrap();
+
+    let kinds = vec!["note".to_owned()];
+    let bots_in = |pattern: &str| {
+        let page = db.relations(pattern, &kinds, None, None, 64).unwrap();
+        let mut bots: Vec<String> = page["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["bot"].as_str().unwrap_or(pattern).to_owned())
+            .collect();
+        bots.sort();
+        bots
+    };
+
+    // Prefix glob seeks bots(name) and includes forks in p1.*, excluding deleting.
+    assert_eq!(bots_in("p1.*"), vec!["p1.fork", "p1.src"]);
+    assert_eq!(bots_in("p2.*"), vec!["p2.fork", "p2.src"]);
+    assert_eq!(bots_in("other.*"), vec!["other.fork"]);
+    // Exact name lookup (single-bot path).
+    assert_eq!(bots_in("p1.fork"), vec!["p1.fork"]);
+    // Wildcard and prefixless glob scan forks directly.
+    assert_eq!(
+        bots_in("*"),
+        vec!["other.fork", "p1.fork", "p1.src", "p2.fork", "p2.src"]
+    );
+    assert_eq!(bots_in("*.fork"), vec!["other.fork", "p1.fork", "p2.fork"]);
+}
+
+#[test]
+fn page_without_records_resolves_shared_tool_lists_for_tool_choice_bots() {
+    let mut db = db();
+    let make = |name: &str| Declared {
+        name: name.into(),
+        description: format!("{name} tool"),
+        parameters: json!({"type":"object"}),
+        result: "ok".into(),
+        inherit: Inherit::All,
+        answered_by: None,
+        expire_ms: None,
+        grammar: None,
+        steps: false,
+        gate_daemon_steps: false,
+        yields: false,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    let set_tools = ToolList::new(vec![make("shared_set_tool")]).unwrap();
+    db.declare_set("core", &set_tools, true).unwrap();
+    let own_a = ToolList::new(vec![make("own_a")]).unwrap();
+    let own_b = ToolList::new(vec![make("own_b")]).unwrap();
+    let sets = vec!["core".to_owned()];
+
+    for i in 0..8 {
+        let mut b = binding();
+        b.declared = Some(if i % 2 == 0 { &own_a } else { &own_b });
+        b.sets = Some(&sets);
+        db.create(&format!("w{i:02}"), Some("/synthetic"), b)
+            .unwrap();
+    }
+
+    // Drop local references so weak ToolList interning does not mask DB reloads.
+    drop(own_a);
+    drop(own_b);
+
+    let light = db.list(None, 32, None, false, None, false, None).unwrap();
+    let full = db.records(None, 32, None, false, false).unwrap();
+    let light_bots = light["bots"].as_array().unwrap();
+    let full_bots = full["bots"].as_array().unwrap();
+    assert_eq!(light_bots.len(), 8);
+    assert_eq!(full_bots.len(), 8);
+    for (i, (l, f)) in light_bots.iter().zip(full_bots.iter()).enumerate() {
+        assert_eq!(l["declared_digest"], f["declared_digest"], "bot {i}");
+        assert!(l["declared_digest"].as_str().is_some(), "bot {i}");
+        assert_eq!(l["sets"], json!(["core"]), "bot {i}");
+        let want = if i % 2 == 0 {
+            json!(["shared_set_tool", "own_a"])
+        } else {
+            json!(["shared_set_tool", "own_b"])
+        };
+        assert_eq!(f["declared"], want, "bot {i}");
+    }
 }

@@ -6,15 +6,7 @@ import time
 import unittest
 
 from bench.targets import clean_env
-from tests.test_runtime import ModelFixture
-
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+from tests.test_runtime import ModelFixture, alive
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')

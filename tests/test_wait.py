@@ -587,6 +587,63 @@ class WaitTests(ModelFixture):
         self.assertEqual(tail[0]['type'], 'function_call_output')
         self.assertEqual(tail[1]['content'][0]['text'], 'steer:look')
 
+    def test_steers_taken_together_do_not_wake_the_next_wait(self):
+        client = self.client('wait', extra=('--max-active', '2'))
+        for bot in ('Alice', 'Bob', 'Carol'):
+            client.request('create', bot=bot, workspace=str(self.path))
+        gates = {}
+
+        def respond(request, user):
+            if user in gates:
+                entered, release = gates[user]
+                entered.set()
+                release.wait(timeout=10)
+                return 'done'
+
+        self.model.respond = respond
+
+        def hold(bot):
+            entered, release = gates[bot] = threading.Event(), threading.Event()
+            self.addCleanup(release.set)
+            sent = client.request('submit', bot=bot, request_id='run', prompt=bot, delivery='queue')
+            self.assertTrue(entered.wait(timeout=5))
+            return sent['result']['handle'], release
+
+        anchor, alice = hold('Alice')
+        bob = client.request('submit', bot='Bob', request_id='wait', prompt='rewait:' + anchor)['result']['turn']
+
+        def parked(call):
+            client.receive(lambda e: e.get('event') == 'turn_waiting' and e.get('turn') == bob
+                           and e['data']['call_id'] == call)
+
+        def steer(key):
+            return client.request('submit', bot='Bob', request_id=key,
+                                  prompt='steer:' + key, delivery='steer')['result']['message']
+
+        parked('wait-1')
+        # Alice and Carol occupy both slots. Neither steer can wake Bob
+        # before both arrive, so both are taken at the same boundary.
+        _, carol = hold('Carol')
+        first, second = steer('one'), steer('two')
+        carol.set()
+        for message in (first, second):
+            self.assertEqual(client.finished(message)['data']['turn'], bob)
+        parked('wait-2')
+        # A poll's resume queues behind any stray wake still in the line.
+        poll = client.request('submit', bot='Carol', request_id='poll', delivery='queue',
+                              prompt='waitt:0:' + anchor)['result']['message']
+        self.assertEqual(client.finished(poll)['data']['status'], 'completed')
+        view = client.request('inspect', bot='Bob')['result']
+        self.assertEqual(view['waiting_on']['call_id'], 'wait-2')
+        # A fresh steer must still wake the second wait.
+        self.assertEqual(client.finished(steer('three'))['data']['turn'], bob)
+        parked('wait-3')
+        alice.set()
+        self.assertEqual(client.finished(bob)['data']['status'], 'completed')
+        for call in ('wait-1', 'wait-2'):
+            self.assertTrue(self.tool_output(client, 'Bob', call)['steered'])
+        self.assertEqual(self.tool_output(client, 'Bob', 'wait-3')['pending'], [])
+
     def test_an_attached_note_leaves_a_parked_wait_and_a_running_command_alone(self):
         client = self.client('echo,shell,wait')
         client.request('create', bot='Bob', workspace=str(self.path))
