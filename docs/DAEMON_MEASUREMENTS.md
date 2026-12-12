@@ -18082,6 +18082,44 @@ turns. Its RSS after a turn each moves more between runs than between
 builds here: six more single runs gave 48.0 to 50.3 MiB on main and 50.8
 to 51.6 MiB on the branch.
 
+## Shared admission at protocol 133: initial guardrail (2026-12-12)
+
+[Perf job 150784706853](https://github.com/lydakis/agent/actions/runs/49021729358/job/150784706853)
+compared base `63336d668687d53369f7270ddf7b146c9b959506` with the PR #1810
+merge checkout `cd8e5d879b48accb3b5bc820f5924057671127ab` (topic
+`ba49ab377fa1a312cb84a27738f7f812bc41a743`). Both locked release builds
+on one hosted Ubuntu 24.04 runner. Two rounds, base then merge each
+round. Medians excluding warmups from `bench.perf_gate`; per round each
+side ran `bench.admission_burst` and `bench.completion_burst` five times,
+`bench.footprint` twice and `bench.lifecycle` once (32-bot socket echo).
+
+| Bench | Measure | Base | Merge | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.849 | 34.522 | -0.9% |
+| admission | burst submit p99, ms | 3.534 | 3.516 | -0.5% |
+| completion | release to terminal p99, ms | 8.719 | 8.963 | +2.8% |
+| footprint | idle RSS, MiB | 21.451 | 21.586 | +0.6% |
+| footprint | per idle bot, KiB | 2.170 | 2.086 | -3.9% |
+| footprint | RSS after a turn each, MiB | 38.371 | 38.074 | -0.8% |
+| footprint | CPU per turn, ms | 0.737 | 0.754 | +2.3% |
+| footprint | written to disk per turn, KiB | 36.830 | 37.646 | +2.2% |
+| lifecycle | CPU, s | 0.520 | 0.490 | -5.8% |
+| lifecycle | p95 turn, ms | 595.315 | 617.544 | +3.7% |
+| lifecycle | peak RSS, MiB | 32.816 | 33.861 | +3.2% |
+
+The counted-operation gate passed. Footprint recorded 6.008–6.010
+store jobs per turn on each side. The separate Sonny screen reported
+quiet-window CPU of 0.390 versus 0.575 ms/s (+47.4%) and reads of
+0 versus 0.085 KiB/s; two rounds cannot attribute either difference.
+
+These are ordinary-workload guardrails only. They do not measure
+contention, nested throughput or tail latency at scale. This initial
+checkout failed correctness tests and predates durable admission
+parking; do not treat these numbers as a screen of that correction.
+A park adds one suspension job before tool start and the existing
+resume job when woken, not a job per waiting sibling. The corrected
+tree needs its own matched screen before acceptance.
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
