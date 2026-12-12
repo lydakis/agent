@@ -2654,6 +2654,7 @@ async fn hand_in(client: &Client, serving: &Serving, key: &(i64, String)) -> boo
         if let Some(journals) = serving.lock().unwrap().journals.clone() {
             crate::exec::forget(&journals, key);
         }
+        crate::exec::unask(key);
     }
     taken
 }
