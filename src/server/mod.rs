@@ -7775,17 +7775,26 @@ impl Service {
                 {
                     return selector();
                 }
-                let mut answer = match (bot, names) {
+                // The in-memory wake can be absent while expiry runs or
+                // registration commits. Check revocation in the closing
+                // writer itself; an indexed min, not another store job.
+                let close =
+                    move |db: &agent_runtime::store::Database,
+                          closing: &agent_runtime::store::Closing<'_>| {
+                        let answer = db.close_all(closing, by, at)?;
+                        Ok((answer, db.disk_deadline()? == Some(0)))
+                    };
+                let (mut answer, revoked) = match (bot, names) {
                     (Some(name), None) if !pattern => {
                         // One bot by name: one not there, or not the
                         // caller's, is refused outright.
                         let names = vec![name];
-                        let answer = store
+                        let (answer, revoked) = store
                             .op("close", move |db| {
                                 if bot_id.is_some() {
                                     db.identity(&names[0], bot_id)?;
                                 }
-                                db.close_all(&agent_runtime::store::Closing::Names(&names), by, at)
+                                close(db, &agent_runtime::store::Closing::Names(&names))
                             })
                             .await?;
                         if let Some(refused) = answer["refused"].get(0) {
@@ -7795,7 +7804,7 @@ impl Service {
                                 None => Error::new(code),
                             });
                         }
-                        answer
+                        (answer, revoked)
                     }
                     (Some(pattern), None) => {
                         let (after, limit) = (after.unwrap_or_default(), limit.unwrap_or(64));
@@ -7807,20 +7816,22 @@ impl Service {
                                     after: &after,
                                     limit,
                                 };
-                                db.close_all(&closing, by, at)
+                                close(db, &closing)
                             })
                             .await?
                     }
                     (None, Some(names)) => {
                         store
                             .op("close", move |db| {
-                                db.close_all(&agent_runtime::store::Closing::Names(&names), by, at)
+                                close(db, &agent_runtime::store::Closing::Names(&names))
                             })
                             .await?
                     }
                     _ => return selector(),
                 };
-                self.handles.disk_revoked();
+                if revoked {
+                    self.handles.disk_deadline(0);
+                }
                 // The turn each ran as it was marked stops, as `interrupt`
                 // stops it; one that ended meanwhile stopped nothing. A bot
                 // closing itself is marked, and the turn asking runs on.

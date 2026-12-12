@@ -172,7 +172,7 @@ struct Inner {
     lifted: HashMap<i64, u64>,
     /// Lifted calls whose time came, by command, for the run loop to check.
     lifted_due: Vec<i64>,
-    /// One wake-up for the entire disk queue, never one per command.
+    /// One sweep wake for the entire queue, never one per command.
     disk_at: Option<u64>,
     disk_due: bool,
     disk_running: bool,
@@ -180,6 +180,7 @@ struct Inner {
     // The earliest expiry is independent of a slow or paused sweep.
     disk_deadline: Option<u64>,
     disk_expired: bool,
+    disk_expiring: bool,
     /// Each command's own call's time on the schedule, by its number.
     commands: HashMap<u64, u64>,
     /// Commands' calls whose time came, for the run loop to check.
@@ -263,14 +264,18 @@ impl Handles {
         if let Some(old) = inner.disk_deadline.replace(at) {
             inner.schedule.remove(&(old, Due::DiskExpiry));
         }
-        Self::schedule_locked(&mut inner, &self.sooner, at, Due::DiskExpiry);
+        if !inner.disk_expiring {
+            Self::schedule_locked(&mut inner, &self.sooner, at, Due::DiskExpiry);
+        }
     }
 
-    /// Closing marks queued rows due immediately in the closing writer.
-    /// Nothing to do when there cannot be a waiting command.
-    pub fn disk_revoked(&self) {
-        if self.inner.lock().unwrap().disk_deadline.is_some() {
-            self.disk_deadline(0);
+    pub fn disk_expiry_checked(&self, next: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.disk_expiring = false;
+        let at = inner.disk_deadline.into_iter().chain(next).min();
+        inner.disk_deadline = at;
+        if let Some(at) = at {
+            Self::schedule_locked(&mut inner, &self.sooner, at, Due::DiskExpiry);
         }
     }
 
@@ -442,6 +447,7 @@ impl Handles {
                 Due::DiskExpiry => {
                     inner.disk_deadline = None;
                     inner.disk_expired = true;
+                    inner.disk_expiring = true;
                 }
                 Due::Disk => {
                     inner.disk_at = None;

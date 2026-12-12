@@ -102,6 +102,19 @@ impl Lifts {
                 authority,
                 environment: environment_key(&registry),
             };
+            let sandbox = if expected_hold == 0 && confined {
+                Some(Arc::new(
+                    bot_sandbox(
+                        &capture.bot.settings,
+                        &root.path,
+                        capture.bot.bot_id,
+                        registry.daemon(),
+                    )?
+                    .ok_or_else(|| Error::new("sandbox_unavailable"))?,
+                ))
+            } else {
+                None
+            };
             let grant = if expected_hold == 0 {
                 sample(
                     &root,
@@ -114,9 +127,9 @@ impl Lifts {
             } else {
                 None
             };
-            Ok::<_, Error>((root, folder, request, grant))
+            Ok::<_, Error>((root, folder, request, grant, sandbox))
         });
-        let (root, folder, request, grant) = tokio::select! {
+        let (root, folder, request, grant, sandbox) = tokio::select! {
             biased;
             why = &mut stopping => return Err(Error::with("step_stopped", why.unwrap_or("its call ended"))),
             ready = cord.clone().until_pulled(async { prepare.await.map_err(|_| Error::new("disk_workspace_unknown"))? }) => ready?,
@@ -171,8 +184,8 @@ impl Lifts {
                 cord,
                 root.path,
                 folder.path,
-            )
-            .await;
+                sandbox,
+            );
             return Ok(receipt(id));
         }
         let (id, expires) = self
@@ -242,11 +255,9 @@ impl Lifts {
                 .await;
             match expired {
                 Ok((ended, deadline)) => {
-                    if let Some(at) = deadline {
-                        self.handles.disk_deadline(at);
-                        if !ended.is_empty() {
-                            self.handles.disk_changed();
-                        }
+                    self.handles.disk_expiry_checked(deadline);
+                    if deadline.is_some() && !ended.is_empty() {
+                        self.handles.disk_changed();
                     }
                     for (process, result, ready) in ended {
                         self.handles.process_finished(process, result);
@@ -336,7 +347,42 @@ impl Lifts {
                 let folder = candidate.folder.path.clone();
                 let root = candidate.root.path.clone();
                 let registry = self.registry.clone();
+                let policy = if candidate.confined {
+                    match self
+                        .store
+                        .read("disk_sandbox", move |db| db.disk_sandbox(process))
+                        .await
+                    {
+                        Ok(Some(policy)) => Some(policy),
+                        Ok(None) => continue,
+                        Err(error)
+                            if matches!(
+                                error.code.as_str(),
+                                "disk_authority_changed" | "bot_not_found"
+                            ) =>
+                        {
+                            self.reject_disk(process, "disk_authority_changed").await?;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
                 let sample = tokio::task::spawn_blocking(move || {
+                    // Finish all potentially blocking sandbox work before
+                    // acquiring either the shared lease or a process slot.
+                    let sandbox = match policy {
+                        Some((settings, id)) => {
+                            let policy =
+                                bot_sandbox(&settings, &candidate.root.path, id, registry.daemon())
+                                    .ok()
+                                    .flatten()
+                                    .ok_or("sandbox_unavailable")?;
+                            Some(Arc::new(policy))
+                        }
+                        None => None,
+                    };
                     sample(
                         &candidate.root,
                         &candidate.folder,
@@ -344,11 +390,11 @@ impl Lifts {
                         Some(candidate.expires),
                         candidate.approval,
                     )
-                    .map(|grant| grant.map(|disk| (environment_key(&registry), disk)))
+                    .map(|grant| grant.map(|disk| (environment_key(&registry), disk, sandbox)))
                 })
                 .await
                 .unwrap_or(Err("disk_unavailable"));
-                let (environment, disk) = match sample {
+                let (environment, disk, sandbox) = match sample {
                     Ok(Some(disk)) => disk,
                     Ok(None) => continue,
                     Err(why) => {
@@ -358,6 +404,7 @@ impl Lifts {
                     }
                 };
                 let registry = self.registry.clone();
+                let confined = sandbox.is_some();
                 let claim = self
                     .claim_disk(cord.clone(), draining.clone(), move |db| {
                         if disk.checked.elapsed() >= Duration::from_secs(2) {
@@ -366,7 +413,7 @@ impl Lifts {
                         let Some(queued) = registry.disk_slot(disk) else {
                             return Ok(None);
                         };
-                        let Some(run) = db.disk_claim(process, &environment)? else {
+                        let Some(run) = db.disk_claim(process, &environment, confined)? else {
                             return Ok(None);
                         };
                         Ok(Some((run, registry.stopper(process), queued)))
@@ -407,8 +454,8 @@ impl Lifts {
                     cord.clone(),
                     root,
                     folder,
-                )
-                .await;
+                    sandbox,
+                );
                 next = now_ms();
             }
             after = page.after;
@@ -420,7 +467,7 @@ impl Lifts {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn launch_disk(
+    fn launch_disk(
         &self,
         process: i64,
         run: DiskRun,
@@ -430,6 +477,7 @@ impl Lifts {
         cord: Cord,
         root: PathBuf,
         folder: PathBuf,
+        sandbox: Option<Arc<Policy>>,
     ) {
         let DiskRun {
             bot,
@@ -444,24 +492,6 @@ impl Lifts {
             &bot.name, turn, process, &call_id, receiver, outputs, None, false,
         );
         drop(recording);
-        let sandbox = if request.confined {
-            let (settings, daemon, id) = (
-                bot.settings.clone(),
-                self.registry.daemon().clone(),
-                bot.bot_id,
-            );
-            match tokio::task::spawn_blocking(move || bot_sandbox(&settings, &root, id, &daemon))
-                .await
-            {
-                Ok(Ok(Some(policy))) => Some(Arc::new(policy)),
-                _ => {
-                    let _ = sender.send(fail("sandbox_unavailable"));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
         let environment = commands_environment(
             &bot,
             &request.model,

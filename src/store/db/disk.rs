@@ -169,6 +169,7 @@ pub struct DiskCandidate {
     pub limits: agent_client::disk::Limits,
     pub expires: i64,
     pub approval: bool,
+    pub confined: bool,
 }
 
 pub struct DiskRun {
@@ -192,8 +193,8 @@ pub struct Page {
 // Process ids increase. Only the first of each distinct set of limits
 // is runnable; the delete trigger promotes the next, even on a cascade.
 const INSERT: &str =
-    "INSERT INTO disk_waits(process,bot,root,folder,limits,expires,request,size,approval,head)
-    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NOT EXISTS(SELECT 1 FROM disk_waits WHERE limits=?5))";
+    "INSERT INTO disk_waits(process,bot,root,folder,limits,expires,request,size,approval,confined,head)
+    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NOT EXISTS(SELECT 1 FROM disk_waits WHERE limits=?5))";
 
 impl Database {
     /// Read in the first decision job, before any gate or path lookup.
@@ -343,7 +344,8 @@ impl Database {
                 expires as i64,
                 body,
                 size as i64,
-                approval
+                approval,
+                request.confined
             ],
         )?;
         tx.commit()?;
@@ -377,6 +379,27 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Only confined candidates need a policy before a probe. Construct
+    /// it from an authorized snapshot. Claim rechecks the same authority.
+    pub fn disk_sandbox(&self, process: i64) -> Result<Option<(Settings, i64)>> {
+        let row: Option<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT bot,request FROM disk_waits WHERE process=? AND head AND confined",
+            )?
+            .query_row([process], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((name, bytes)) = row else {
+            return Ok(None);
+        };
+        let bot = self.inspect(&name)?;
+        let request: DiskCommand = serde_json::from_str(&bytes)?;
+        if !request.confined || !request.valid(&bot)? {
+            return fail("disk_authority_changed");
+        }
+        Ok(Some((bot.settings, bot.bot_id)))
+    }
+
     /// Page by ascending process id over indexed heads, ending at the
     /// last id when the sweep began. Never read waiting command bodies.
     pub fn disk_candidates(&self, after: Option<(i64, i64)>) -> Result<Page> {
@@ -396,7 +419,7 @@ impl Database {
             ),
         };
         let mut first = self.conn.prepare_cached(
-            "SELECT process,root,folder,expires,limits,approval FROM disk_waits INDEXED BY disk_heads
+            "SELECT process,root,folder,expires,limits,approval,confined FROM disk_waits INDEXED BY disk_heads
              WHERE head AND process>? AND process<=? ORDER BY process LIMIT ?",
         )?;
         let mut rows = first.query(params![after, until, PROCESSES_PAGE])?;
@@ -407,6 +430,7 @@ impl Database {
                 folder: serde_json::from_str(&row.get::<_, String>(2)?)?,
                 expires: row.get(3)?,
                 approval: row.get(5)?,
+                confined: row.get(6)?,
                 limits: serde_json::from_str(&row.get::<_, String>(4)?)?,
             });
         }
@@ -422,7 +446,12 @@ impl Database {
     /// Recheck owner and authority in the storage job that consumes the
     /// row and installs the live stopper. A cancellation orders either
     /// before the claim (no row) or after it (the stopper is present).
-    pub fn disk_claim(&mut self, process: i64, environment: &[u8]) -> Result<Option<DiskRun>> {
+    pub fn disk_claim(
+        &mut self,
+        process: i64,
+        environment: &[u8],
+        confined: bool,
+    ) -> Result<Option<DiskRun>> {
         type Row = (String, i64, String, String, bool, i64, bool);
         let mut statement = self.conn.prepare_cached(
             "SELECT d.bot,p.turn,p.call_id,d.request,d.closed IS NOT NULL,d.expires,d.approval
@@ -457,7 +486,10 @@ impl Database {
         }
         let bot = self.inspect(&name)?;
         let request: DiskCommand = serde_json::from_str(&bytes)?;
-        if request.environment != environment || !request.valid(&bot)? {
+        if request.confined != confined
+            || request.environment != environment
+            || !request.valid(&bot)?
+        {
             return fail("disk_authority_changed");
         }
         let tx = self.conn.savepoint()?;
@@ -542,7 +574,9 @@ mod tests {
             db.conn
                 .execute(
                     INSERT,
-                    params![process, "test", dir, dir, limits, 900, "", 100, false],
+                    params![
+                        process, "test", dir, dir, limits, 900, "", 100, false, false
+                    ],
                 )
                 .unwrap();
         }

@@ -5595,7 +5595,7 @@ impl Database {
                 process INTEGER PRIMARY KEY REFERENCES processes(id) ON DELETE CASCADE,
                 bot TEXT NOT NULL, root TEXT NOT NULL,
                 folder TEXT NOT NULL, limits TEXT NOT NULL, expires INTEGER NOT NULL,
-                approval INTEGER NOT NULL, request TEXT NOT NULL,
+                approval INTEGER NOT NULL, confined INTEGER NOT NULL, request TEXT NOT NULL,
                 size INTEGER NOT NULL, head INTEGER NOT NULL, closed INTEGER);
             CREATE INDEX IF NOT EXISTS disk_limits ON disk_waits(limits,process);
             CREATE INDEX IF NOT EXISTS disk_heads ON disk_waits(process) WHERE head;
