@@ -678,31 +678,60 @@ async fn split_send_and_recv_delivers_downlink_speech_during_large_uplink_burst(
     assert_eq!(received, big);
 }
 
-#[tokio::test]
-async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
-    let (up, mut pending) = mpsc::channel(1);
+fn stalled(seats: usize) -> (live::LiveConn, mpsc::UnboundedReceiver<live::LiveUp>) {
+    let (up, pending) = mpsc::unbounded_channel();
     let (_down, down) = mpsc::unbounded_channel();
     let conn = live::LiveConn {
         up,
+        mic: Arc::new(tokio::sync::Semaphore::new(seats)),
         down,
         tasks: [tokio::spawn(async {}), tokio::spawn(async {})],
     };
+    (conn, pending)
+}
+
+/// What the writer takes next, written (its mic seat freed) as it is taken.
+fn written(pending: &mut mpsc::UnboundedReceiver<live::LiveUp>) -> String {
+    match pending.try_recv() {
+        Ok(live::LiveUp::Text(text) | live::LiveUp::Mic(text, _)) => text,
+        _ => panic!("expected an event"),
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
+    let (conn, mut pending) = stalled(1);
     assert!(conn.send_mic(&[1]));
     for _ in 0..100 {
         assert!(conn.send_mic(&[2]));
     }
-    let Some(live::LiveUp::Text(first)) = pending.recv().await else {
-        panic!("expected a microphone event")
-    };
-    assert_eq!(first, live::mic_event(&[1]).to_string());
+    assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
     assert!(pending.is_empty());
     assert!(conn.send_mic(&[3]));
-    let Some(live::LiveUp::Text(next)) = pending.recv().await else {
-        panic!("expected a microphone event")
-    };
-    assert_eq!(next, live::mic_event(&[3]).to_string());
+    assert_eq!(written(&mut pending), live::mic_event(&[3]).to_string());
     drop(pending);
     assert!(!conn.send_mic(&[4]));
+}
+
+/// A writer stalled with its mic seat taken: the window's events go on
+/// without waiting for it, none dropped, in the order sent among the
+/// mic frames, and the loop is free meanwhile (sending is not async, so
+/// it can't hold the loop that hears the person's words and flushes).
+#[tokio::test]
+async fn a_stalled_writer_never_holds_the_window_s_events() {
+    let (conn, mut pending) = stalled(1);
+    assert!(conn.send_mic(&[1]));
+    let first = json!({"type": "session.commentary.append", "content": "one"});
+    let second = json!({"type": "session.commentary.append", "content": "two"});
+    assert!(conn.send(&first));
+    assert!(conn.send_mic(&[2]));
+    assert!(conn.send(&second));
+    assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
+    assert_eq!(written(&mut pending), first.to_string());
+    assert_eq!(written(&mut pending), second.to_string());
+    assert!(pending.is_empty());
+    assert!(conn.send_mic(&[3]));
+    assert_eq!(written(&mut pending), live::mic_event(&[3]).to_string());
 }
 
 /// End-to-end synthetic GPT-Live latency from 48 kHz mic capture through the
