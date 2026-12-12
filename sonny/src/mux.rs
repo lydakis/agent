@@ -182,6 +182,12 @@ pub trait Backend: Send {
     /// The home's blocks, in the multiplexer's order, or why they could
     /// not be read.
     fn blocks(&self) -> Result<Vec<Block>, String>;
+    /// Resolve identities over the raw listing, including on a cache hit:
+    /// a program switch need not change any multiplexer label. When Some,
+    /// only these confirmed block IDs may be closed as tasks.
+    fn identify(&self, _listed: &mut [Block]) -> Option<HashSet<String>> {
+        None
+    }
     /// What a [`window`](Self::window) opened `block` in, which counts and
     /// closes as one against a lead's [`Room`]: its window, where a window
     /// holds blocks side by side (Rex's windows, Herdr's tabs).
@@ -189,6 +195,9 @@ pub trait Backend: Send {
         block.window.clone()
     }
     fn close_block(&self, block: &str);
+    /// Once a replacement exists, don't keep using a block we are
+    /// about to close as the session selector.
+    fn replaced(&mut self, _old: &str, _new: &str) {}
     fn rename_block(&self, block: &str, label: &str);
     fn rename_window(&self, window: &str, name: &str);
     /// A new window named `name` whose one block, labelled `label`, runs
@@ -246,6 +255,9 @@ pub enum Heard {
     Changed,
     /// Nothing that moves a block, said by a stream that is up.
     Same,
+    /// The terminal moved to another home. Start the watch there when
+    /// the layout is next used.
+    Moved,
     /// The stream will say no more.
     Over,
 }
@@ -255,6 +267,7 @@ pub enum Heard {
 #[derive(Default)]
 struct News {
     up: AtomicBool,
+    moved: AtomicBool,
     changes: AtomicU64,
 }
 
@@ -310,6 +323,8 @@ pub enum Place {
         workspace: String,
     },
     Rex {
+        /// Rex accepts the window's full block ID as a session selector.
+        /// Keep that, not a snapshot of the session it happened to be in.
         session: String,
         host: Option<String>,
     },
@@ -588,19 +603,30 @@ impl Marker {
         Some(Self::new(Place::file(socket, project)?, bot, place, false))
     }
 
-    /// The window of one of the project's agents, not its lead: `here`
-    /// when it runs in a multiplexer, so in the home its lead's window
-    /// laid out there.
+    /// The window of one of the project's agents, not its lead.
     /// `given` is the place of the window this one replaced in the same
     /// terminal (`/switch`), which is this one's too.
     pub fn agent(
         socket: &Path,
         project: &str,
         bot: &str,
-        here: bool,
+        layout: bool,
+        host: Option<&str>,
         given: Option<Option<Place>>,
     ) -> Option<Self> {
-        let follows = here && given.is_none();
+        let here = layout.then(|| current(host)).flatten();
+        // A new Rex tab has its own block. It can move independently
+        // of the lead whose place it received at launch.
+        let given = match (&here, host, given) {
+            (_, _, place @ Some(Some(Place::Rex { host: Some(_), .. }))) => place,
+            (Some(Kind::Rex(_)), None, _) => Some(crate::rex::block().map(|session| Place::Rex {
+                session,
+                host: None,
+            })),
+            (None, None, Some(Some(Place::Rex { .. }))) if layout => Some(None),
+            (_, _, place) => place,
+        };
+        let follows = here.is_some() && given.is_none();
         Some(Self::new(
             Place::file(socket, project)?,
             bot,
@@ -724,6 +750,7 @@ pub struct Layout {
     backend: Box<dyn Backend>,
     /// Each task's block, by bot name.
     blocks: HashMap<String, String>,
+    closable: Option<HashSet<String>>,
     /// The blocks a home made just now came with, closed once something
     /// is placed in it.
     spare: Vec<String>,
@@ -767,6 +794,7 @@ impl Layout {
         Self {
             backend,
             blocks: HashMap::new(),
+            closable: None,
             spare,
             listed: None,
             placed: None,
@@ -842,10 +870,12 @@ impl Layout {
                 }
                 following.stream = Some(stream);
             }
+            let mut moved = false;
             for line in lines.lines() {
                 let Ok(line) = line else { break };
                 let said = serde_json::from_str(&line).map_or(Heard::Changed, |line| heard(&line));
-                if said == Heard::Over {
+                if matches!(said, Heard::Over | Heard::Moved) {
+                    moved = said == Heard::Moved;
                     break;
                 }
                 // Up just now: what was read before it may have missed a
@@ -856,12 +886,26 @@ impl Layout {
             }
             news.up.store(false, Ordering::Release);
             news.changed();
+            if moved {
+                let stream = following
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stream
+                    .take();
+                if let Some(stream) = stream {
+                    stream.close();
+                }
+                news.moved.store(true, Ordering::Release);
+            }
         });
     }
 
     /// Ready for a batch of work: with no news followed, what was read
     /// before may be out of date, so it is read again when next asked.
     pub fn fresh(&mut self) {
+        if self.news.moved.swap(false, Ordering::AcqRel) {
+            self.watch();
+        }
         if !self.news.up.load(Ordering::Acquire) {
             self.listed = None;
             self.placed = None;
@@ -871,17 +915,27 @@ impl Layout {
     /// The home's blocks, as last read unless the home changed since. A
     /// read that failed is none, and tried again when next asked.
     fn listed(&mut self) -> Vec<Block> {
+        self.try_listed().unwrap_or_default()
+    }
+
+    fn try_listed(&mut self) -> Result<Vec<Block>, String> {
         let now = self.news.changes();
-        if let Some((at, blocks)) = &self.listed
-            && *at == now
-        {
-            return blocks.clone();
-        }
-        let Ok(blocks) = self.backend.blocks() else {
-            return Vec::new();
+        let mut blocks = match &self.listed {
+            Some((at, blocks)) if *at == now => blocks.clone(),
+            _ => {
+                let blocks = self.backend.blocks()?;
+                self.listed = Some((now, blocks.clone()));
+                blocks
+            }
         };
-        self.listed = Some((now, blocks.clone()));
-        blocks
+        self.closable = self.backend.identify(&mut blocks);
+        if self.closable.is_some() {
+            // A block ID kept across /switch is no longer the old agent's.
+            let identities: HashMap<_, _> = blocks.iter().map(|b| (&b.id, &b.label)).collect();
+            self.blocks
+                .retain(|bot, id| identities.get(&*id) == Some(&bot));
+        }
+        Ok(blocks)
     }
 
     /// What Sonny itself changes is read again after.
@@ -893,8 +947,10 @@ impl Layout {
     /// A close or rename is not confirmed by its multiplexer, so the
     /// home is read again after rather than guessed.
     fn close_block(&mut self, block: &str) {
-        self.backend.close_block(block);
-        self.forget();
+        if self.closable.as_ref().is_none_or(|ids| ids.contains(block)) {
+            self.backend.close_block(block);
+            self.forget();
+        }
     }
 
     fn rename_block(&mut self, block: &str, label: &str) {
@@ -906,7 +962,9 @@ impl Layout {
     /// something of its own.
     fn tidy(&mut self) {
         for block in std::mem::take(&mut self.spare) {
-            self.close_block(&block);
+            // A new session's initial shell, not a task identified by name.
+            self.backend.close_block(&block);
+            self.forget();
         }
     }
 
@@ -1022,7 +1080,12 @@ impl Layout {
         let tabs: Vec<String> = listed.iter().map(|block| self.backend.tab(block)).collect();
         for (block, tab) in listed.iter().zip(&tabs) {
             let label = block.label.as_str();
-            if !task(label) {
+            if !task(label)
+                || self
+                    .closable
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&block.id))
+            {
                 others.insert(tab);
                 continue;
             }
@@ -1079,7 +1142,9 @@ impl Layout {
         command: &[String],
         placement: &Placement,
     ) -> Result<(), String> {
-        let listed = self.listed();
+        // A failed listing is not an empty home. Do not create a duplicate
+        // or try to mutate a session that cannot be identified.
+        let listed = self.try_listed()?;
         // What it stands beside is found before its own block closes, so a
         // split with nothing to stand beside leaves the agent's window open.
         let anchor = match placement {
@@ -1092,16 +1157,39 @@ impl Layout {
                     .ok_or(format!("no block labelled {beside} in {}", self.home()))?,
             ),
         };
-        for old in listed.iter().filter(|b| b.label == bot) {
-            self.close_block(&old.id);
+        let prior = || {
+            listed
+                .iter()
+                .filter(|b| b.label == bot && Some(&b.id) != anchor.as_ref())
+        };
+        // A Rex block may be the selector for the whole operation.
+        // Leave it in place if the replacement cannot be opened.
+        let rex = matches!(self.kept(), Place::Rex { .. });
+        if !rex {
+            for old in prior() {
+                self.close_block(&old.id);
+            }
         }
-        let block = match (placement, anchor) {
+        let block = match (placement, anchor.as_deref()) {
             (Placement::Split { side, .. }, Some(anchor)) => match side.as_str() {
-                FLOAT => (self.backend).float(&anchor, bot, command)?,
-                side => (self.backend).split(&anchor, side, bot, command)?,
+                FLOAT => (self.backend).float(anchor, bot, command)?,
+                side => (self.backend).split(anchor, side, bot, command)?,
             },
             _ => self.backend.window(bot, name, command)?,
         };
+        if rex {
+            for old in prior().filter(|old| old.id != block) {
+                if self
+                    .closable
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&old.id))
+                {
+                    continue;
+                }
+                self.backend.replaced(&old.id, &block);
+                self.close_block(&old.id);
+            }
+        }
         self.forget();
         self.blocks.insert(bot.to_owned(), block);
         self.tidy();
@@ -1145,8 +1233,8 @@ impl Layout {
 
     /// Bring the bot's block into view where the person watches.
     pub fn focus(&mut self, bot: &str) -> Result<(), String> {
-        let known = self.blocks.get(bot).cloned();
         let listed = self.listed();
+        let known = self.blocks.get(bot).cloned();
         let block = (listed.iter())
             .find(|b| Some(&b.id) == known.as_ref())
             .or_else(|| listed.iter().find(|b| b.label == bot))
@@ -1168,11 +1256,11 @@ impl Layout {
         let Some(own) = own else {
             return;
         };
-        let own = own.id.clone();
-        if !listed.iter().any(|b| b.id == own && b.label == bot) {
-            self.rename_block(&own, bot);
+        // A Rex pane may already have a name the person gave it.
+        if own.label != bot && !matches!(self.kept(), Place::Rex { .. }) {
+            self.rename_block(&own.id, bot);
         }
-        self.blocks.insert(bot.to_owned(), own);
+        self.blocks.insert(bot.to_owned(), own.id.clone());
     }
 
     /// Close the block this Sonny runs in, when it is `bot`'s, as its lead
@@ -1183,6 +1271,20 @@ impl Layout {
         let Some(mine) = self.backend.own_block() else {
             return false;
         };
+        if matches!(self.kept(), Place::Rex { .. }) {
+            // The terminal itself knows its current bot. Only its own
+            // original task label, never another pane with the same name.
+            if self
+                .backend
+                .blocks()
+                .is_ok_and(|blocks| blocks.iter().any(|b| b.id == mine && b.label == bot))
+            {
+                self.backend.close_block(&mine);
+                self.forget();
+                return true;
+            }
+            return false;
+        }
         if !(self.listed().iter()).any(|b| b.id == mine && b.label == bot) {
             return false;
         }
@@ -1193,11 +1295,11 @@ impl Layout {
     /// Close every other block labelled with the bot's name, as one Sonny
     /// opened for the task while this one placed it.
     pub fn close_others(&mut self, bot: &str) {
+        let listed = self.listed();
         let Some(mine) = self.blocks.get(bot).cloned() else {
             return;
         };
-        for other in self
-            .listed()
+        for other in listed
             .into_iter()
             .filter(|b| b.label == bot && b.id != mine)
         {
@@ -1207,11 +1309,12 @@ impl Layout {
 
     /// Close a task's block, as when it is done or its bot is deleted.
     pub fn close(&mut self, bot: &str) {
+        let listed = self.listed();
         let known = self.blocks.remove(bot);
         self.used.remove(bot);
         self.set_aside(bot, false);
         for block in
-            (self.listed().into_iter()).filter(|b| b.label == bot || Some(&b.id) == known.as_ref())
+            (listed.into_iter()).filter(|b| b.label == bot || Some(&b.id) == known.as_ref())
         {
             self.close_block(&block.id);
         }
@@ -1388,22 +1491,21 @@ fn current(host: Option<&str>) -> Option<Kind> {
     if host.is_none() && crate::cmux::surface().is_some() {
         return crate::cmux::find().map(Kind::Cmux);
     }
-    let rex = std::env::var_os("REX_SESSION").is_some() || host.is_some();
+    let rex = host.is_some() || crate::rex::block().is_some();
     rex.then(crate::rex::find).flatten().map(Kind::Rex)
-}
-
-/// Whether Sonny runs in a multiplexer it lays work out in.
-pub fn inside(host: Option<&str>) -> bool {
-    current(host).is_some()
 }
 
 /// The project's home in the multiplexer Sonny runs in, from the person's
 /// terminal; its window's [`Marker`] keeps it as the place its agents'
 /// work goes while it is the window the person used last. None when Sonny
 /// runs in none; tasks then run out of sight, in /status.
-pub fn here(project: &str, host: Option<&str>) -> Option<Layout> {
+pub fn here(socket: &Path, project: &str, bot: &str, host: Option<&str>) -> Option<Layout> {
     let backend: Box<dyn Backend> = match current(host)? {
-        Kind::Rex(bin) => Box::new(crate::rex::Rex::open(bin, host, project, true, None).ok()?),
+        Kind::Rex(bin) => Box::new(
+            crate::rex::Rex::here(bin, host, project)
+                .ok()?
+                .showing(Some(bot.to_owned()), Place::file(socket, project)),
+        ),
         Kind::Herdr(bin) => {
             let pane = crate::herdr::pane();
             Box::new(crate::herdr::Herdr::open(bin, project, pane.as_deref(), None).ok()?)
@@ -1433,7 +1535,9 @@ pub enum Aim {
     Rex {
         bin: PathBuf,
         host: Option<String>,
-        session: Option<String>,
+        session: Option<crate::rex::Resolved>,
+        /// Which agent the terminal shows, even with a custom pane name.
+        showing: Option<String>,
     },
 }
 
@@ -1452,7 +1556,7 @@ impl Aim {
             },
             Self::Rex { host, session, .. } => {
                 let home = match session {
-                    Some(session) => format!("Rex, session {session}"),
+                    Some(session) => format!("Rex, session {}", session.id),
                     None => format!("Rex, {}", own("session")),
                 };
                 match host {
@@ -1472,8 +1576,8 @@ impl Aim {
 /// Herdr or cmux when the project's lead is in a Herdr pane or a cmux tab,
 /// else in the multiplexer project `like`'s home is in. With none of
 /// these, the lead is in no multiplexer, and neither is anything it would
-/// see. Reads the project's places file, and asks a multiplexer only when
-/// no window of the project's is known.
+/// see. Read the window's place and, for Rex, resolve its block now:
+/// it may have moved to another session since the last keystroke.
 pub fn aim(
     socket: &Path,
     project: &str,
@@ -1520,15 +1624,15 @@ fn aimed(
     found: Found,
     has_lead: impl Fn(Kind) -> bool,
 ) -> Result<Aim, String> {
-    let kept = match window {
+    let (kept, showing) = match window {
         Some((Window { place: None, .. }, true)) => {
             return Err(format!(
                 "{project}'s Sonny was used last in a terminal outside Rex, Herdr and cmux, \
                  so nothing opened in one would be seen there"
             ));
         }
-        Some((window, _)) => window.place,
-        None => None,
+        Some((window, open)) => (window.place, open.then_some(window.bot)),
+        None => (None, None),
     };
     let Found { herdr, cmux, rex } = found;
     Ok(match (kept, herdr, cmux, rex) {
@@ -1541,10 +1645,12 @@ fn aimed(
             workspace: Some(workspace),
         },
         (Some(Place::Rex { session, host }), _, _, Some(bin)) => Aim::Rex {
+            session: Some(crate::rex::resolve(&bin, host.as_deref(), &session)?),
+            showing,
             bin,
             host,
-            session: Some(session),
         },
+        (Some(Place::Rex { .. }), _, _, None) => return Err("rex: CLI not found".into()),
         (_, Some(bin), _, _)
             if matches!(like, Some(Place::Herdr { .. })) || has_lead(Kind::Herdr(bin.clone())) =>
         {
@@ -1565,6 +1671,7 @@ fn aimed(
             bin,
             host,
             session: None,
+            showing: None,
         },
         // A home no one watches would hide what it runs: the person
         // reads this project's work in its lead's Sonny instead.
@@ -1597,15 +1704,39 @@ pub fn for_agent(
             None,
             workspace.as_deref(),
         )?),
-        Aim::Rex { bin, host, session } => Box::new(crate::rex::Rex::open(
+        Aim::Rex {
             bin,
-            host.as_deref(),
-            project,
-            false,
-            session.as_deref(),
-        )?),
+            host,
+            session,
+            showing,
+        } => Box::new(
+            crate::rex::Rex::open(bin, host.as_deref(), project, session)?
+                .showing(showing, Place::file(socket, project)),
+        ),
     };
     Ok(Layout::new(backend))
+}
+
+/// Every live window in this project on the same server. Stale labels
+/// must not win just because a window switched without changing its pane.
+pub fn rex_windows(file: &Path, host: Option<&str>) -> Vec<(String, String)> {
+    windows(file)
+        .into_iter()
+        .filter_map(|window| {
+            if let Some(Place::Rex {
+                session,
+                host: server,
+            }) = window.place
+                && server.as_deref() == host
+                && session.starts_with("block:")
+                && alive(window.pid)
+            {
+                Some((session, window.bot))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The project's own home, for another project's agent to open its lead
@@ -1621,9 +1752,10 @@ pub fn own_home(
     let backend: Box<dyn Backend> = match aim(socket, project, chain, like)? {
         Aim::Herdr { bin, .. } => Box::new(crate::herdr::Herdr::own(bin, project)?),
         Aim::Cmux { bin, .. } => Box::new(crate::cmux::Cmux::own(bin, project)?),
-        Aim::Rex { bin, host, .. } => {
-            Box::new(crate::rex::Rex::own(bin, host.as_deref(), project)?)
-        }
+        Aim::Rex { bin, host, .. } => Box::new(
+            crate::rex::Rex::own(bin, host.as_deref(), project)?
+                .showing(None, Place::file(socket, project)),
+        ),
     };
     Ok(Layout::new(backend))
 }
@@ -1697,6 +1829,51 @@ pub fn in_memory(blocks: &[(&str, &str)]) -> Layout {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn rex_needs_its_own_block_and_yields_to_inner_multiplexers() {
+        // Exercise the real environment checks with private values and
+        // dummy CLI paths: finding a terminal runs no command.
+        if let Ok(want) = std::env::var("SONNY_TEST_KIND") {
+            let got = match current(None) {
+                Some(Kind::Rex(_)) => "rex",
+                Some(Kind::Herdr(_)) => "herdr",
+                Some(Kind::Cmux(_)) => "cmux",
+                None => "none",
+            };
+            assert_eq!(got, want);
+            assert!(matches!(current(Some("elsewhere")), Some(Kind::Rex(_))));
+            return;
+        }
+        let name = "mux::tests::rex_needs_its_own_block_and_yields_to_inner_multiplexers";
+        for (want, block, key) in [
+            ("none", "", "SSH_CONNECTION"),
+            ("none", "abcd", "REX_SERVER"),
+            ("none", "block:mine", "TMUX"),
+            ("rex", "block:mine", "TERM"),
+            ("rex", "block:mine", "SSH_CONNECTION"),
+            ("herdr", "block:mine", "HERDR_PANE_ID"),
+            ("cmux", "block:mine", "CMUX_SURFACE_ID"),
+        ] {
+            let output = agent_client::process::output(
+                Command::new(std::env::current_exe().unwrap())
+                    .env_clear()
+                    .env("SONNY_TEST_KIND", want)
+                    .env("REX", "/fake/rex")
+                    .env("HERDR", "/fake/herdr")
+                    .env("CMUX_BUNDLED_CLI_PATH", "/fake/cmux")
+                    .env("REX_BLOCK", block)
+                    .env(key, "present")
+                    .args(["--exact", name]),
+            )
+            .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        }
+    }
 
     /// A multiplexer in memory: its blocks, and Sonny's own.
     #[derive(Default)]

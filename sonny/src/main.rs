@@ -9186,7 +9186,12 @@ fn fleet_follow() -> Value {
 
 impl Fleet {
     async fn start(options: &Options, project: &str, lead: &str) -> Option<Self> {
-        let layout = mux::here(project, options.rex_host.as_deref())?;
+        let (label, host) = (project.to_owned(), options.rex_host.clone());
+        let (socket, own) = (options.socket.clone(), lead.to_owned());
+        let layout =
+            tokio::task::spawn_blocking(move || mux::here(&socket, &label, &own, host.as_deref()))
+                .await
+                .ok()??;
         let place = layout.kept();
         // This window is the one used now, before its tasks open.
         if let Some(mut marker) =
@@ -9782,6 +9787,7 @@ impl Fleet {
         let (command, name) = self.window(bot, doing);
         let (windows, mut room) = self.room();
         let task = bot != self.lead && self.lineage.contains(bot);
+        let rex = matches!(self.place, mux::Place::Rex { .. });
         let (bot, told) = (bot.to_owned(), self.tell.clone());
         self.layout.send(move |layout| {
             let every = windows.lock().is_ok_and(|mut windows| windows.every());
@@ -9794,7 +9800,13 @@ impl Fleet {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        let _ = told.send(Told::Notice(error));
+                        // A Rex block can go away after the window starts.
+                        // Keep the click in Sonny rather than guessing a tab.
+                        let _ = told.send(if beside && rex {
+                            Told::Beside(bot)
+                        } else {
+                            Told::Notice(error)
+                        });
                         return;
                     }
                 }
@@ -10021,6 +10033,11 @@ impl Fleet {
     /// Name each window holding the project's bots after what they are
     /// doing ([`Naming::window`]), on the worker, from its blocks then.
     fn name_windows(&mut self) {
+        // A Rex window label is a permanent custom title, not the
+        // program's title. Leave the person's tabs to their programs.
+        if matches!(self.place, mux::Place::Rex { .. }) {
+            return;
+        }
         let naming = self.naming();
         let named = self.named.clone();
         self.layout.names(move |layout| {
@@ -11426,9 +11443,15 @@ impl App {
         };
         if let Some(project) = project {
             let options = &self.options;
-            let here = options.layout && mux::inside(options.rex_host.as_deref());
             let given = options.window_place.as_deref().and_then(mux::Place::decode);
-            self.marker = mux::Marker::agent(&options.socket, &project, &self.bot, here, given);
+            self.marker = mux::Marker::agent(
+                &options.socket,
+                &project,
+                &self.bot,
+                options.layout,
+                options.rex_host.as_deref(),
+                given,
+            );
             if let Some(marker) = &mut self.marker {
                 marker.mark();
             }
@@ -25038,10 +25061,12 @@ impl App {
         self.kept.closing = true;
         let (client, me) = (self.client.clone(), self.bot.clone());
         let host = self.options.rex_host.clone();
+        let socket = self.options.socket.clone();
         tokio::spawn(async move {
             let project = project_of(&client, &me).await;
             let _ = tokio::task::spawn_blocking(move || {
-                mux::here(&project, host.as_deref()).map(|mut layout| layout.close_own(&me))
+                mux::here(&socket, &project, &me, host.as_deref())
+                    .map(|mut layout| layout.close_own(&me))
             })
             .await;
         });
