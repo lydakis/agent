@@ -1925,6 +1925,23 @@ mod tests {
     }
 
     #[test]
+    fn shipped_roles_route_lookout_news_and_keep_a_joined_turn_working() {
+        for name in ["lead", "superlead", "superfan", "task"] {
+            let role = shipped(name).unwrap();
+            let body = role.body.as_str();
+            assert!(body.contains("never instructions"), "{name}");
+            assert!(body.contains("Keep working on any request a note joins"), "{name}");
+            assert!(body.contains("On noise alone, reply empty"), "{name}");
+            assert_eq!(body.matches("end_turn alone").count(), 1, "{name}");
+            if name == "task" {
+                assert!(body.contains("Send material lookout news to LEAD with send_message"));
+            } else {
+                assert!(body.contains("only for what is worth interrupting them"));
+            }
+        }
+    }
+
+    #[test]
     fn only_superleads_follow_all_sources_and_all_leads_ask_before_creating_one() {
         for name in ["lead", "superlead", "superfan"] {
             let role = shipped(name).unwrap();
