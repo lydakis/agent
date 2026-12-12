@@ -29,6 +29,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -337,12 +338,29 @@ def stack(db, copier, leads):
                    (off['node'], off['message'], lead))
 
 
+def folder(path=None, prefix='bench-'):
+    """A folder made for this run alone and private to it: `path`, refused
+    if anything is there, or a new one under the temporary folder. A run
+    removes only folders it made this way, and only once it ends."""
+    if path is None:
+        return Path(tempfile.mkdtemp(prefix=prefix))
+    path = Path(path)
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        raise SystemExit(f'{path} already exists: a bench run never removes what it finds; name another') from None
+    return path
+
+
 def make(agent, out, root, projects=2, tasks=SEED_TASKS, seed_turns=12, lead=None, per=None, k=1, seeds=None):
     """A store at `out`: the seed (kept under `seeds` once grown), then
-    the axes asked for."""
+    the axes asked for. A store already at `out` is refused, never
+    replaced."""
     out = Path(out)
-    for old in out.parent.glob(out.name + '*'):
-        shutil.rmtree(old) if old.is_dir() else old.unlink()
+    for path in (out, *(out.with_name(out.name + end) for end in ('-wal', '-shm', '-journal'))):
+        if path.exists() or path.is_symlink():
+            raise SystemExit(f'{path} already exists: a bench run never removes what it finds; name another')
+    out.parent.mkdir(parents=True, exist_ok=True)
     cached = Path(seeds) / f'seed-{projects}-{tasks}-{seed_turns}.sqlite' if seeds else None
     if cached and cached.exists():
         shutil.copy(cached, out)
