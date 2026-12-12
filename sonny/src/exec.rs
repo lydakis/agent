@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 pub const NAME: &str = "exec";
 
@@ -72,10 +73,12 @@ const OUTPUT_TOKENS: usize = 10_000;
 /// outside its memory cap, whatever its budget: past them, its first and
 /// last halves, as Codex keeps a command's. The whole goes to a file.
 const OUTPUT_BYTES: usize = 1 << 20;
-/// A script's tool calls in flight at once; the rest wait their turn, so
-/// the results held outside its memory cap are at most these many of
-/// `RESULT_BYTES`.
-const CALLS: usize = 8;
+/// Half the script heap for queued argument copies and half for
+/// outstanding replies outside it. Charge daemon frames by their wire
+/// limit; MCP and linked results can be much larger.
+const IN_FLIGHT_BYTES: usize = MEMORY / 2;
+const DAEMON_FRAME: usize = 1 << 20;
+const CALLS: usize = IN_FLIGHT_BYTES / crate::mcp::RESULT_BYTES;
 /// The bytes of servers' own words and tool declarations the description
 /// holds, about 3,000 tokens as Pi's code mode allows; the rest are found
 /// from the script. Bounded whole, since the daemon caps an agent's
@@ -969,8 +972,6 @@ pub struct Steps {
     /// one, which the agent's judge would take as reviewed already.
     run: String,
     next: std::sync::atomic::AtomicU64,
-    /// The one step of the call the daemon runs at a time.
-    one: tokio::sync::Mutex<()>,
     /// A call a command made, through `sonny mcp exec`: its script is
     /// shown the MCP tools alone and is never handed back.
     commanded: bool,
@@ -1085,7 +1086,6 @@ impl Steps {
                 ANSWERINGS.fetch_add(1, Ordering::Relaxed)
             ),
             next: Default::default(),
-            one: Default::default(),
             commanded: false,
             own: None,
             journal: None,
@@ -1161,15 +1161,12 @@ impl Steps {
         }
     }
 
-    /// Run the agent's own tool `name` as a step of this call: its daemon
-    /// decides it as the same call from the model, runs it and records it,
-    /// and the result comes back as an MCP `CallToolResult`. Steps of one
-    /// call go one at a time, as the daemon takes them. The journal keeps
-    /// the step's id as the script's call `n` before it is sent, so a host
-    /// that runs the script again can rejoin it ([`Steps::rejoin`]).
-    pub async fn run(
+    /// Send a local step in issue order. The frame receipt, not the
+    /// eventual answer, lets the next submission proceed. Only Agent
+    /// decides whether either handler can run beside another.
+    async fn run(
         &self,
-        n: u64,
+        issue: Issue,
         name: &str,
         arguments: Value,
     ) -> Result<crate::mcp::Called, String> {
@@ -1182,7 +1179,22 @@ impl Steps {
         else {
             return Err(format!("tools.{name} runs only on this machine"));
         };
-        let _one = self.one.lock().await;
+        let Issue { n, replay, sent } = issue;
+        let began = Instant::now();
+        if let Some(step) = replay {
+            let asked = json!({"bot":bot,"turn":turn,"call_id":call_id,"step":step});
+            return match self.answer("rejoin_step", client, asked, sent).await {
+                Ok(reply) => Ok(step_ended(name, &reply, began)),
+                // Even a known absent effect cannot be inserted after
+                // later siblings that may already have run.
+                Err(error) if error.code == "step_not_started" => Err(format!(
+                    "tools.{name} was interrupted before it ran; later operations may already have run"
+                )),
+                Err(error) => Err(format!(
+                    "tools.{name} could not rejoin its step: {error}; it may have run"
+                )),
+            };
+        }
         let step = format!(
             "{}.{}",
             self.run,
@@ -1193,8 +1205,9 @@ impl Steps {
         }
         let asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
             "step": step, "name": name, "arguments": arguments});
-        let began = Instant::now();
-        let reply = (self.answer("run_step", client, asked).await)
+        let reply = self
+            .answer("run_step", client, asked, sent)
+            .await
             .map_err(|error| format!("tools.{name} did not run {}: {error}", after(began)))?;
         Ok(step_ended(name, &reply, began))
     }
@@ -1207,8 +1220,9 @@ impl Steps {
         op: &str,
         client: &Client,
         asked: Value,
+        sent: Option<oneshot::Sender<()>>,
     ) -> Result<Value, agent_client::Error> {
-        match client.request(op, asked).await {
+        match client.request_sent(op, asked, sent).await {
             Err(error)
                 if self.journal.is_some()
                     && matches!(
@@ -1220,35 +1234,6 @@ impl Steps {
             }
             answered => answered,
         }
-    }
-
-    /// Rejoin `step`, which ran `name` for this call when the host that
-    /// answered it before this one stopped: the daemon keeps a step
-    /// running while its call waits, or keeps its end, and tells it here
-    /// as [`Steps::run`] would have. None when the daemon never started
-    /// it, which may run now; an error when it started and its end is lost.
-    pub async fn rejoin(
-        &self,
-        step: &str,
-        name: &str,
-    ) -> Result<Option<crate::mcp::Called>, String> {
-        let Via::Daemon {
-            client,
-            bot,
-            turn,
-            call_id,
-        } = &self.via
-        else {
-            return Err(format!("tools.{name} runs only on this machine"));
-        };
-        let _one = self.one.lock().await;
-        let asked = json!({"bot": bot, "turn": turn, "call_id": call_id, "step": step});
-        let began = Instant::now();
-        let reply = match self.answer("rejoin_step", client, asked).await {
-            Err(error) if error.code == "step_not_started" => return Ok(None),
-            reply => reply.map_err(|e| e.to_string())?,
-        };
-        Ok(Some(step_ended(name, &reply, began)))
     }
 
     /// Why the agent's daemon refuses `name` as a step of this call, in
@@ -1835,6 +1820,7 @@ async fn run_keeping(
         journal: journal.clone(),
         shared: Arc::new(Shared {
             made: Mutex::default(),
+            queued: Default::default(),
             count: AtomicU64::new(0),
             now_ms: AtomicU64::new(now),
             seed,
@@ -2991,6 +2977,7 @@ struct Shared {
     /// The calls it made since the host last looked: number, tool and
     /// arguments.
     made: Mutex<Vec<(u64, String, String)>>,
+    queued: std::sync::atomic::AtomicUsize,
     /// The calls it made in all.
     count: AtomicU64,
     /// Its clock, in ms since the epoch: when it began, then when it was
@@ -3364,7 +3351,10 @@ impl Run {
             return ended;
         }
         let (given, mut results) = tokio::sync::mpsc::unbounded_channel();
-        let mut flying: HashMap<u64, Abort<()>> = HashMap::new();
+        let mut flying: HashMap<u64, (Abort<()>, usize, usize)> = HashMap::new();
+        let mut pending = VecDeque::new();
+        let mut after: Option<oneshot::Receiver<()>> = None;
+        let mut reserved = 0usize;
         // The calls running when the host stopped, to be told so once the
         // journal is used up.
         let mut cut = VecDeque::new();
@@ -3383,6 +3373,11 @@ impl Run {
                     Some(error) => Ended::Failed(error),
                 };
             }
+            if self.shared.queued.load(Ordering::Relaxed) > IN_FLIGHT_BYTES {
+                return Ended::Terminated(
+                    "too many pending tool arguments; await earlier operations".into(),
+                );
+            }
             let made = std::mem::take(&mut *self.shared.made.lock().unwrap());
             let (mut fresh, mut rejoined) = (Vec::new(), Vec::new());
             {
@@ -3400,9 +3395,18 @@ impl Run {
                         Some(((was, hashed), answered)) if *was == tool && *hashed == hash => {
                             let step = replay.as_ref().and_then(|replay| replay.steps.get(&n));
                             match step {
-                                _ if answered => {}
-                                Some(step) => rejoined.push((n, tool, arguments, step.clone())),
-                                None => cut.push_back((n, tool)),
+                                Some(step) if !answered => {
+                                    rejoined.push((n, tool, arguments, Some(step.clone())))
+                                }
+                                _ => {
+                                    self.shared.queued.fetch_sub(
+                                        pending_cost(&tool, &arguments),
+                                        Ordering::Relaxed,
+                                    );
+                                    if !answered {
+                                        cut.push_back((n, tool));
+                                    }
+                                }
                             }
                         }
                         Some(_) => return diverged(&format!("tools.{tool}")),
@@ -3422,24 +3426,55 @@ impl Run {
                         .collect();
                     journal.calls(&made);
                 }
-                for (n, tool, arguments, _) in fresh {
+            }
+            pending.extend(rejoined);
+            pending.extend(
+                fresh
+                    .into_iter()
+                    .map(|(n, tool, arguments, _)| (n, tool, arguments, None)),
+            );
+            let replayed = self
+                .journal
+                .as_ref()
+                .and_then(|journal| journal.next_result());
+            // No effects from the live frontier until replay has handed
+            // back the entire observed result sequence and checked hashes.
+            if replayed.is_none() {
+                while let Some((_, tool, arguments, _)) = pending.front() {
+                    let local = self
+                        .nested
+                        .get(tool)
+                        .is_some_and(|n| n.runs == Runs::Daemon)
+                        && !linked(arguments);
+                    let bytes = if local {
+                        DAEMON_FRAME
+                    } else {
+                        crate::mcp::RESULT_BYTES
+                    };
+                    if reserved + bytes > IN_FLIGHT_BYTES {
+                        break;
+                    }
+                    let (n, tool, arguments, replay) = pending.pop_front().expect("queued call");
+                    let cost = pending_cost(&tool, &arguments);
+                    let (previous, sent) = if local || replay.is_some() {
+                        let (sent, received) = oneshot::channel();
+                        (after.replace(received), Some(sent))
+                    } else {
+                        (None, None)
+                    };
                     let (caller, given) = (self.caller(), given.clone());
                     let call = self.host.spawn(async move {
-                        let (raw, counted, place) = caller.call(n, tool, arguments).await;
+                        if let Some(previous) = previous {
+                            let _ = previous.await;
+                        }
+                        let issue = Issue { n, replay, sent };
+                        let (raw, counted, place) = caller.call(issue, tool, arguments).await;
                         let _ = given.send((n, raw, counted, place));
                     });
-                    flying.insert(n, Abort(call));
+                    reserved += bytes;
+                    flying.insert(n, (Abort(call), bytes, cost));
                 }
             }
-            for (n, tool, arguments, step) in rejoined {
-                let (caller, given) = (self.caller(), given.clone());
-                let call = self.host.spawn(async move {
-                    let (raw, counted, place) = caller.rejoin(n, tool, arguments, step).await;
-                    let _ = given.send((n, raw, counted, place));
-                });
-                flying.insert(n, Abort(call));
-            }
-            let replayed = (self.journal.as_ref()).and_then(|journal| journal.next_result());
             let next = match replayed {
                 Some(None) => {
                     return Ended::Terminated(
@@ -3477,7 +3512,10 @@ impl Run {
                                 _ = clock.run_out() => return Ended::Terminated("it ran out of time".into()),
                                 _ = halt.stopped() => return Ended::Terminated("its turn ended".into()),
                             };
-                            flying.remove(&call);
+                            let (_, bytes, cost) =
+                                flying.remove(&call).expect("result of a running call");
+                            self.shared.queued.fetch_sub(cost, Ordering::Relaxed);
+                            reserved -= bytes;
                             held = place;
                             Given {
                                 call,
@@ -3553,7 +3591,10 @@ impl Run {
             "__start",
             Function::new(ctx.clone(), move |id: String, arguments: String| -> f64 {
                 let n = shared.count.fetch_add(1, Ordering::SeqCst) + 1;
-                shared.made.lock().unwrap().push((n, id, arguments));
+                let bytes = pending_cost(&id, &arguments);
+                if shared.queued.fetch_add(bytes, Ordering::Relaxed) + bytes <= IN_FLIGHT_BYTES {
+                    shared.made.lock().unwrap().push((n, id, arguments));
+                }
                 n as f64
             })?,
         )?;
@@ -3658,6 +3699,27 @@ fn said_of(result: Result<String, String>) -> String {
     .to_string()
 }
 
+/// Only the top-level machine field chooses the link. In particular a
+/// word in a command, a path or a nested object never changes ordering.
+fn linked(arguments: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Target {
+        machine: Option<String>,
+    }
+    serde_json::from_str::<Target>(arguments).is_ok_and(|target| target.machine.is_some())
+}
+
+fn pending_cost(tool: &str, arguments: &str) -> usize {
+    std::mem::size_of::<(u64, String, String, Option<String>)>() + tool.len() + arguments.len()
+}
+
+/// A ticket issued by the JS driver, never a signal of tool authority.
+struct Issue {
+    n: u64,
+    replay: Option<String>,
+    sent: Option<oneshot::Sender<()>>,
+}
+
 /// A script's way to its tools.
 #[derive(Clone)]
 struct Caller {
@@ -3680,59 +3742,24 @@ impl Caller {
     /// calls, if it reached a tool.
     async fn call(
         &self,
-        n: u64,
+        issue: Issue,
         id: String,
         arguments: String,
     ) -> (String, Option<String>, Option<Place>) {
+        // A restored daemon step must never turn into a client-side
+        // operation simply because the tools available now changed.
+        if issue.replay.is_some() && !self.nested.get(&id).is_some_and(|n| n.runs == Runs::Daemon) {
+            return (cut_off(&id), None, None);
+        }
         let (mut counted, mut place) = (None, None);
         let raw = match self
-            .called(n, id, arguments, &mut counted, &mut place)
+            .called(issue, id, arguments, &mut counted, &mut place)
             .await
         {
             Ok(called) => format!("{{\"ok\":{}}}", called.json),
             Err(error) => json!({"error": error}).to_string(),
         };
         (raw, counted, place)
-    }
-
-    /// Rejoin daemon `step`, which ran call `n` of `tool` when the host
-    /// that ran the script before stopped: its result as [`Caller::call`]
-    /// gives it. One the daemon never started runs now, with `arguments`;
-    /// one whose end it lost is told the line a call cut off by the
-    /// restart is.
-    async fn rejoin(
-        &self,
-        n: u64,
-        tool: String,
-        arguments: String,
-        step: String,
-    ) -> (String, Option<String>, Option<Place>) {
-        let Some(steps) = self.steps.clone() else {
-            return (cut_off(&tool), None, None);
-        };
-        let place = self.place().await.ok();
-        let stopped = self.clock.stop();
-        let name = tool.clone();
-        let rejoined = Abort(
-            self.host
-                .spawn(async move { steps.rejoin(&step, &name).await }),
-        )
-        .await;
-        drop(stopped);
-        match rejoined
-            .map_err(|e| e.to_string())
-            .and_then(|rejoined| rejoined)
-        {
-            Ok(Some(called)) => {
-                *self.calls.lock().unwrap().entry(tool.clone()).or_default() += 1;
-                (format!("{{\"ok\":{}}}", called.json), Some(tool), place)
-            }
-            Ok(None) => {
-                drop(place);
-                self.call(n, tool, arguments).await
-            }
-            Err(_) => (cut_off(&tool), None, place),
-        }
     }
 
     /// A place among the script's calls in flight.
@@ -3742,7 +3769,7 @@ impl Caller {
 
     async fn called(
         &self,
-        n: u64,
+        issue: Issue,
         id: String,
         arguments: String,
         counted: &mut Option<String>,
@@ -3758,13 +3785,19 @@ impl Caller {
             return self.sonny(id, arguments, counted, place).await;
         }
         // The agent's own tool: its daemon decides, runs and records it as
-        // a step of this call, one at a time.
+        // a step of this call. Local results have already reserved
+        // their bytes; linked handlers take a peer result place.
         if nested.runs == Runs::Daemon {
             let steps = self
                 .steps
                 .clone()
                 .ok_or("the agent's own tools run only for its own calls")?;
-            *place = Some(self.place().await?);
+            if arguments["machine"].is_string() {
+                if issue.replay.is_some() {
+                    return Err("cannot rejoin a local step on a link".into());
+                }
+                *place = Some(self.place().await?);
+            }
             self.halt.refuse(&named)?;
             *self.calls.lock().unwrap().entry(id.clone()).or_default() += 1;
             *counted = Some(id.clone());
@@ -3784,7 +3817,7 @@ impl Caller {
                     Some(machine) => {
                         (steps.run_on(&machine, &id, arguments, schema.as_deref())).await
                     }
-                    None => steps.run(n, &id, arguments).await,
+                    None => steps.run(issue, &id, arguments).await,
                 }
             }))
             .await;
@@ -4556,6 +4589,22 @@ mod tests {
                 let write = Arc::clone(&write);
                 let go = go.clone();
                 tokio::spawn(async move {
+                    if request["op"] == "rejoin_step" {
+                        let reply = match request["step"].as_str().unwrap() {
+                            "absent" => json!({"id":request["id"], "error":"step_not_started"}),
+                            "lost" => json!({"id":request["id"], "error":"tool_outcome_unknown"}),
+                            _ => {
+                                json!({"id":request["id"], "result":{"failed":false,"output":"kept"}})
+                            }
+                        };
+                        write
+                            .lock()
+                            .await
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        return;
+                    }
                     // The daemon refuses one of its tools that runs only
                     // as a direct call as a step, in its own words.
                     if request["op"] == "run_step" && request["name"] == "wait" {
@@ -6343,6 +6392,89 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
     /// What a script printed, past its head.
     fn printed(said: &str) -> &str {
         said.split_once("Output:\n").unwrap().1
+    }
+
+    #[tokio::test]
+    async fn replay_rejoins_only_missing_results_without_inserting_late_effects() {
+        let dir = scratch("replay-siblings");
+        let hub = hub(&dir).await;
+        let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
+        let path = journal::path(&dir.join("journals"), 7, "c1");
+        let script = r#"const r = await Promise.all(["a","b","c","d"].map(
+            command => tools.shell({command}).then(x => x.content[0].text, e => e.message)));
+            text(r.join(";"));"#;
+        let run = |journal| {
+            let (client, dir, hub) = (client.clone(), dir.clone(), hub.clone());
+            async move {
+                let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+                run_keeping(
+                    &hub,
+                    Some(&dir),
+                    &Whole::Saved(Some(&dir)),
+                    "shop.lead",
+                    script,
+                    Duration::from_secs(30),
+                    Some(steps),
+                    Some(journal),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let first = run(Journal::begin(path.clone()).unwrap()).await;
+        assert!(first.as_str().unwrap().ends_with("ran a;ran b;ran c;ran d"));
+        let mut issued = vec![];
+        while let Ok(ask) = asked.try_recv() {
+            if ask["op"] == "run_step" {
+                issued.push(ask["arguments"]["command"].clone());
+            }
+        }
+        assert_eq!(issued, ["a", "b", "c", "d"]);
+        // Only B was delivered; A never started, C lost its end, D
+        // finished while the old recipient was gone.
+        rewrite(&path, |line| match line["t"].as_str() {
+            Some("end") => None,
+            Some("result") if line["n"] != 2 => None,
+            Some("step") => {
+                let mut line = line.clone();
+                let n = line["n"].as_u64().unwrap() as usize;
+                line["step"] = json!(["", "absent", "delivered", "lost", "finished"][n]);
+                Some(line)
+            }
+            _ => Some(line.clone()),
+        });
+        let Claim::Taken(journal) = Journal::claim(&path) else {
+            panic!("unclaimed")
+        };
+        let second = run(*journal).await;
+        let said = second.as_str().unwrap();
+        assert!(said.contains("interrupted before it ran"), "{said}");
+        assert!(
+            said.contains(";ran b;") && said.contains("may have run") && said.ends_with(";kept"),
+            "{said}"
+        );
+        let mut rejoined = vec![];
+        while let Ok(ask) = asked.try_recv() {
+            assert_ne!(ask["op"], "run_step", "{ask}");
+            if ask["op"] == "rejoin_step" {
+                rejoined.push(ask["step"].clone());
+            }
+        }
+        assert_eq!(rejoined, ["absent", "lost", "finished"]);
+        // Interrupted/unknown answers are durable too.
+        rewrite(&path, |line| (line["t"] != "end").then(|| line.clone()));
+        let Claim::Taken(journal) = Journal::claim(&path) else {
+            panic!("unclaimed")
+        };
+        let third = run(*journal).await;
+        assert_eq!(printed(third.as_str().unwrap()), printed(said));
+        while let Ok(ask) = asked.try_recv() {
+            assert!(!matches!(
+                ask["op"].as_str(),
+                Some("run_step" | "rejoin_step")
+            ));
+        }
+        hub.stop().await;
     }
 
     #[tokio::test]

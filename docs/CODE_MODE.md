@@ -719,9 +719,16 @@ Built since: Sonny's journal and rerun (#1292), and the daemon's part
 (protocol 132). A step outlives the session that asked for it, bound to its
 call as Temporal binds an activity to its workflow: the journal records
 each step's id with the call that made it, and a script run again after
-its host restarted rejoins the step it was running (`rejoin_step`),
-reading its real result, or how it ended, kept with its call; one the
-daemon never started runs then. A host that loses the daemon runs its
+its host restarted rejoins each step it was running (`rejoin_step`),
+reading its real result, or how it ended, kept with its call. Protocol
+133 uses one JS driver: local submissions follow invocation order, not
+the order host tasks first run. Completion order is journaled before
+JS observes it, and replay follows that order, not step numbers. A
+missing step is reported as interrupted before execution, never inserted
+after later effects; an unknown one may have run and is never repeated.
+The caller can inspect what was kept and proceed in a new turn. A script
+that ends early can leave effects already made; the parent answer stops
+its other live children. Disconnect alone does not. A host that loses the daemon runs its
 scripts again the same way once it connects again, so a command a daemon
 restart ended answers with its output so far, as Pi Durable tells a call
 cut off.

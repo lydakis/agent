@@ -824,7 +824,19 @@ impl Client {
     }
 
     pub async fn request(&self, op: &str, params: Value) -> Result<Value> {
-        let line = self.exchange(op, params).await?;
+        self.request_sent(op, params, None).await
+    }
+
+    /// Request with a receipt for the complete frame being written. A
+    /// caller can order submissions without ordering replies. No receipt
+    /// says the operation was admitted, approved or executed.
+    pub async fn request_sent(
+        &self,
+        op: &str,
+        params: Value,
+        sent: Option<oneshot::Sender<()>>,
+    ) -> Result<Value> {
+        let line = self.exchange(op, params, sent).await?;
         let message =
             serde_json::from_str::<Value>(&line).map_err(|_| Error::new("daemon_disconnected"))?;
         answer(message)
@@ -843,7 +855,7 @@ impl Client {
             error: Option<serde::de::IgnoredAny>,
             result: Option<T>,
         }
-        let line = self.exchange(op, params).await?;
+        let line = self.exchange(op, params, None).await?;
         match serde_json::from_str::<Answer<T>>(&line) {
             Ok(Answer {
                 error: None,
@@ -859,7 +871,12 @@ impl Client {
     }
 
     /// Send `op` with `params` and wait for its reply's line.
-    async fn exchange(&self, op: &str, mut params: Value) -> Result<String> {
+    async fn exchange(
+        &self,
+        op: &str,
+        mut params: Value,
+        sent: Option<oneshot::Sender<()>>,
+    ) -> Result<String> {
         if !(params.is_object() || params.is_null()) {
             return Err(Error::with(
                 "invalid_request",
@@ -903,6 +920,9 @@ impl Client {
             };
             writer.write_all(&line).await?;
             frame.complete = true;
+        }
+        if let Some(sent) = sent {
+            let _ = sent.send(());
         }
         receiver
             .await

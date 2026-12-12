@@ -4750,8 +4750,10 @@ answered at once with `{"call_id","output","failed"}`, its output as its
 call keeps it, a command's stream kept apart null and named
 (`STREAM_artifact` or `STREAM_file`) as its script's reply had it.
 `step_not_started` says the daemon never
-started that step, as for one sent as the daemon stopped, so the client may
-run it now; `tool_outcome_unknown` says it started and its end was lost, as
+started that step, as for one sent as the daemon stopped. A client
+must not splice a new effect after siblings that depended on it;
+Sonny reports an interruption instead of retrying it.
+`tool_outcome_unknown` says it started and its end was lost, as
 for one a crashed daemon was running. It is admitted as
 `run_step` is. Rejoining one child neither replaces the reply sink of
 a sibling nor starts another copy of its effect. A foreground command step the daemon's stop ends now ends as a
