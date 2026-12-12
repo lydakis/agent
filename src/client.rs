@@ -635,26 +635,10 @@ fn parse(args: &[String]) -> Result<Options> {
             _ => options.positional.push(arg.clone()),
         }
     }
-    let explicit_store = store.is_some();
-    let home_store = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".agent").join("state.sqlite"));
-    options.store = match store.or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from)) {
-        Some(store) => store,
-        None => home_store
-            .clone()
-            .ok_or(Error::with("usage", "set --store, AGENT_STORE, or HOME"))?,
-    };
-    options.socket = match socket.or_else(|| {
-        if explicit_store {
-            None
-        } else {
-            std::env::var_os("AGENT_SOCKET").map(PathBuf::from)
-        }
-    }) {
-        Some(socket) => socket,
-        None => crate::client_path::default_socket(&options.store)?,
-    };
-    options.target = target(&options.store, &options.socket, home_store.as_deref());
+    let paths = crate::client_path::resolve(store, socket)?;
+    options.store = paths.store;
+    options.socket = paths.socket;
+    options.target = target(&options.store, &options.socket, paths.home_store.as_deref());
     if options.providers.is_empty() {
         options.providers =
             environment_providers(&|name| std::env::var(name).ok(), &|| Ok(config()?.provider))?;

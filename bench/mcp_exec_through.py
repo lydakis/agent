@@ -19,13 +19,13 @@ import json
 import os
 import shutil
 import socket
-import statistics
 import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
 
+from bench.events import nearest_rank
 from bench.targets import clean_env
 from tests import test_served
 from tests.test_served import ServedFixture
@@ -33,11 +33,6 @@ from tests.test_served import ServedFixture
 IDLE = int(os.environ.get('IDLE', '0'))
 RUNS = int(os.environ.get('RUNS', '20'))
 SCRIPT = 'text((await tools.mcp__test__echo({text: "x"})).content[0].text);'
-
-
-def percentile(values, share):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(share * len(ordered)))]
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
@@ -99,9 +94,10 @@ class McpExecThrough(ServedFixture):
             times[way].append(int(us) / 1000)
         result = {'idle': IDLE, 'runs': RUNS, 'idle_made_s': round(made, 1)}
         for way, ms in times.items():
-            result[way] = {'p50_ms': round(statistics.median(ms), 1),
-                           'p90_ms': round(percentile(ms, .9), 1),
-                           'min_ms': round(min(ms), 1), 'max_ms': round(max(ms), 1)}
+            ms.sort()
+            result[way] = {'p50_ms': round(nearest_rank(ms, 50), 1),
+                           'p90_ms': round(nearest_rank(ms, 90), 1),
+                           'min_ms': round(ms[0], 1), 'max_ms': round(ms[-1], 1)}
         print(json.dumps(result), flush=True)
 
 

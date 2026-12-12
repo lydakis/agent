@@ -1,8 +1,12 @@
 """Fleet outcomes, measured latency boundaries, and viable parking configuration."""
 import os
+import queue
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -30,7 +34,7 @@ class FleetScreenTests(unittest.TestCase):
             return {'result': {'message': index + 1, 'turn': index + 1}}
 
         screen.client = SimpleNamespace(request=submit)
-        screen.pump = lambda: now.__setitem__(0, now[0] + 1.0)
+        screen.pump = lambda timeout: now.__setitem__(0, now[0] + 1.0)
         screen.sample = lambda label: {}
         with patch('bench.fleet_screen.time.monotonic', side_effect=lambda: now[0]):
             result = screen.run_all('test', 'hello')
@@ -52,7 +56,7 @@ class FleetScreenTests(unittest.TestCase):
                     outstanding.append(turn)
                     return {'result': {'message': turn, 'turn': turn}}
 
-                def pump():
+                def pump(timeout):
                     batches.append(len(outstanding))
                     for turn in outstanding:
                         screen.absorb({'event': 'turn_finished', 'turn': turn,
@@ -67,6 +71,62 @@ class FleetScreenTests(unittest.TestCase):
                 self.assertEqual(result['completed'], 5)
                 self.assertEqual(batches, expected_batches)
                 self.assertEqual(result['peak_in_flight'], max(expected_batches))
+
+    def test_burst_deadline_applies_during_submission_and_uses_receipt_time(self):
+        screen = Screen.__new__(Screen)
+        screen.bots, screen.max_active = 4, 0
+        screen.finished = {}
+        now = [0.0]
+
+        def submit(op, *, bot, **kwargs):
+            message = {'b0': 11, 'b1': 12, 'b2': 13}[bot]
+            if bot == 'b2':
+                # The last submission overlaps the cutoff. Two finishes are
+                # already queued when the controller gets the reply.
+                now[0] = 1.5
+                for turn, at in [(11, .75), (12, 1.0)]:
+                    screen.client.queue.put({'event': 'turn_finished', 'turn': turn,
+                                             'data': {'status': 'completed'}, '_received_at': at})
+            return {'result': {'message': message}}
+
+        screen.client = SimpleNamespace(request=submit, saved=[], queue=Queue())
+        screen.sample = lambda label: {}
+        with patch('bench.fleet_screen.time.monotonic', side_effect=lambda: now[0]):
+            result = screen.run_all('burst', 'hello', timeout=1)
+        self.assertTrue(result['timed_out'])
+        self.assertEqual(result['unfinished'], {'b1': 12, 'b2': 13})
+        self.assertEqual(result['unsubmitted'], ['b3'])
+        self.assertEqual((result['finished'], result['failed'], result['max_ms']), (1, 0, 750))
+        self.assertEqual((result['seconds'], result['turns_per_second']), (1, 1))
+
+    def test_held_turn_only_waits_for_the_remaining_burst_time(self):
+        screen = Screen.__new__(Screen)
+        screen.bots = screen.max_active = 1
+        screen.finished = {}
+        screen.sample = lambda label: {}
+        screen.client = Mock()
+        screen.client.request.return_value = {'result': {'message': 7}}
+        now = [0.0]
+
+        def pump(timeout):
+            self.assertEqual(timeout, .01 - now[0])
+            now[0] += timeout
+
+        screen.pump = pump
+        with patch('bench.fleet_screen.time.monotonic', side_effect=lambda: now[0]):
+            result = screen.run_all('burst', 'hold:', timeout=.01)
+        self.assertEqual(result['unfinished'], {'b0': 7})
+        self.assertEqual(result['unsubmitted'], [])
+        self.assertIsNone(result['p95_ms'])
+        self.assertEqual(result['failed'], 0)
+
+    def test_burst_timeout_must_be_positive_and_finite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'screen'
+            for timeout in (0, -1, float('nan'), float('inf')):
+                with self.subTest(timeout=timeout), self.assertRaisesRegex(ValueError, 'burst-timeout'):
+                    Screen(Path('agent'), out, 2, 2, None, 0, 0, burst_timeout=timeout)
+                self.assertFalse(out.exists())
 
     def test_permanent_errors_do_not_retry_forever(self):
         screen = Screen.__new__(Screen)
@@ -149,7 +209,8 @@ class LiveMeasurementTests(unittest.TestCase):
                                      'data': {'status': 'completed'}})
                 if kw['bot'] == 'b1':
                     now[0] = 6.0
-            return {'result': {'turns': []}}
+                return {'result': {'message': 1 + int(kw['bot'][1:])}}
+            return {'result': {}}
 
         client.request.side_effect = request
         with tempfile.TemporaryDirectory() as directory, patch('bench.sustained.time.monotonic', side_effect=lambda: now[0]):
@@ -157,6 +218,48 @@ class LiveMeasurementTests(unittest.TestCase):
             result = sustained.measure(client, Path(__file__), out, out, 2, .1, 'openai/synthetic', 8, 4, None)
         self.assertEqual([(w['start_s'], w['p95_ms'], w['turns_per_s']) for w in result['windows']],
                          [(0, 1000, .25), (4, 5000, .5)])
+        self.assertEqual(result['unfinished'], {})
+
+    def test_sustained_stops_at_the_deadline_with_a_held_turn_and_a_late_finish(self):
+        now = [0.0]
+
+        def wait(timeout):
+            self.assertEqual(timeout, 6.0)
+            now[0] += timeout
+            raise queue.Empty
+
+        def request(op, **kw):
+            if op == 'submit':
+                return {'result': {'message': 1 + int(kw['bot'][1:])}}
+            if op == 'shutdown':
+                # The reader received one finish in time, the other at the cutoff.
+                for bot, at in [('b0', 5.9), ('b1', 6.0)]:
+                    client.saved.append({'event': 'turn_finished', 'bot': bot, '_received_at': at,
+                                         'data': {'status': 'completed'}})
+            return {'result': {}}
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, OPENAI_API_KEY='synthetic'), \
+                patch('bench.sustained.Client') as make, patch('bench.sustained.time.monotonic', side_effect=lambda: now[0]):
+            client = make.return_value
+            client.process.pid = os.getpid()
+            client.saved = []
+            client.queue.get.side_effect = wait
+            client.request.side_effect = request
+            out = Path(directory)
+            with closing(sqlite3.connect(out / 'state.sqlite')) as db:
+                db.executescript("""
+                    CREATE TABLE turns(id, status, input_tokens, output_tokens, finished_ms);
+                    INSERT INTO turns VALUES (1, 'completed', 10, 2, 5900),
+                                             (2, 'completed', 20, 4, 6000),
+                                             (3, 'paced', 0, 0, NULL);
+                """)
+            result = sustained.run(Path(__file__), out, 3, .1, 'openai/synthetic', 8, 4)
+        client.queue.get.assert_called_once()
+        client.close.assert_called_once_with()
+        self.assertEqual(result['unfinished'], {'b1': 2, 'b2': 3})
+        self.assertEqual(result['failed_by_code'], {})
+        self.assertEqual([w['completed'] for w in result['windows']], [0, 1])
+        self.assertEqual(result['totals'], dict(turns=1, completed=1, failed={}, input_tokens=10, output_tokens=2))
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')

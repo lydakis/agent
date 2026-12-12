@@ -147,7 +147,7 @@ pub struct Marking {
 /// Where a window's turns change effort, and to what: each turn's prompt
 /// (by its index in the window) whose effort differs from the one before
 /// it, the first against the bot's own. A turn that asked for none, or for
-/// a level the model does not take (one from before a switch of model),
+/// a level the family does not take (one from before a switch of family),
 /// runs at the bot's own.
 fn mark_levels<'a>(
     window: &'a agent_runtime::store::Window,

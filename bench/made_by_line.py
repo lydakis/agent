@@ -21,7 +21,8 @@ from pathlib import Path
 
 import psutil
 
-from .approval_overhead import percentile, start
+from .events import percentiles
+from .approval_overhead import start
 from .runtime_client import serve_args
 from .socket_client import Connection
 from .targets import clean_env
@@ -133,8 +134,8 @@ def run(binary, agents, rounds, arm):
     reviewed = [line for line in lines if line.get('event') == 'reviewed']
     review_ms = [line['review_ms'] for line in reviewed]
     return {'agents': agents, 'arm': arm, 'rounds': len(reviewed),
-            'review_ms': {q: percentile(review_ms, f) for q, f in (('p50', .5), ('p95', .95))},
-            'latency_ms': {q: round(percentile(latency, f), 1) for q, f in (('p50', .5), ('p95', .95))},
+            'review_ms': percentiles(review_ms, (50, 95)),
+            'latency_ms': {k: round(v, 1) for k, v in percentiles(latency, (50, 95)).items()},
             'approver_cpu_ms_per_round': round(cpu * 1000 / rounds, 2)}
 
 

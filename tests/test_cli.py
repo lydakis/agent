@@ -846,6 +846,10 @@ class SocketAndCliTests(ModelFixture):
                 result = self.agent(*args)
                 self.assertIn('Usage:', result.stdout)
                 self.assertEqual(result.stderr, '')
+        tool = self.agent('tool', '--help').stdout
+        self.assertIn('--workdir DIR', tool)
+        self.assertNotIn('--store', tool)
+        self.assertNotIn('--socket', tool)
         # One line per command, and a new bot's settings apart from run's everyday flags.
         top = self.agent('--help').stdout
         self.assertRegex(top, r'\n  wait {7}A turn.s or command.s result: status, text, usage; --timeout 0 polls\n')
