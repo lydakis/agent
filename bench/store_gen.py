@@ -333,12 +333,43 @@ def stack(db, copier, leads):
                    (off['node'], off['message'], lead))
 
 
+# Marks a folder a bench run made, so a later run may empty it.
+MARK = '.made-by-bench'
+
+
+def scratch(path):
+    """An empty folder at `path` for this run: made now, or emptied when
+    an earlier bench run made it. Anything else already there is refused,
+    never removed."""
+    path = Path(path)
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or not (path / MARK).is_file():
+            raise SystemExit(f'{path} already exists and no bench run made it: remove it or name another')
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+    (path / MARK).write_text('Made by a bench run, which empties it on the next run.\n')
+    return path
+
+
+def clear(out):
+    """Room for a store at `out`. In a folder a bench run made, the files
+    named after an earlier store there go (its WAL, Sonny's files beside
+    it); anywhere else, anything named so already there is refused."""
+    out = Path(out)
+    there = list(out.parent.glob(out.name + '*'))
+    if there and not (out.parent / MARK).is_file():
+        raise SystemExit(f'{there[0]} already exists outside a folder a bench run made: remove it or name another')
+    for old in there:
+        shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
+
+
 def make(agent, out, root, projects=2, tasks=8, seed_turns=12, lead=None, per=None, k=1, seeds=None):
     """A store at `out`: the seed (kept under `seeds` once grown), then
     the axes asked for."""
     out = Path(out)
-    for old in out.parent.glob(out.name + '*'):
-        shutil.rmtree(old) if old.is_dir() else old.unlink()
+    if not out.parent.exists():
+        scratch(out.parent)
+    clear(out)
     cached = Path(seeds) / f'seed-{projects}-{tasks}-{seed_turns}.sqlite' if seeds else None
     if cached and cached.exists():
         shutil.copy(cached, out)

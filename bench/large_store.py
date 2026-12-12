@@ -53,12 +53,13 @@ def main():
     args.agent, args.sonny, args.counted = Path(args.agent).resolve(), Path(args.sonny).resolve(), None
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    stores = store_gen.scratch(out / 'stores')
     size = sizes(args.scale)
     results, stores, turns = {}, {}, {}
     lead = size['lead']
     for name, k in (('1x', 1), (f'{args.k}x', args.k)):
         # A lead's history doubles as it grows, so K times is of what 1x got.
-        store = store_gen.make(args.agent, out / f'{name}.sqlite', args.root, projects=size['projects'],
+        store = store_gen.make(args.agent, stores / f'{name}.sqlite', args.root, projects=size['projects'],
                                seeds=out / 'seeds', lead=lead * (k if args.deep else 1), per=size['per'], k=k)
         stores[name] = store.stat().st_size
         with closing(sqlite3.connect(store)) as db:

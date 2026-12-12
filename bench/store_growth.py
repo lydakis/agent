@@ -40,7 +40,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -152,9 +151,7 @@ def statements(path):
 def run(args, store, root, name):
     """The steps on one store; each step's counts."""
     # Absolute: the window runs in a project's folder.
-    work = Path(args.out).resolve() / name
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = store_gen.scratch(Path(args.out).resolve() / name)
     home = work / 'home'
     (home / '.agent').mkdir(parents=True)
     (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
@@ -319,7 +316,8 @@ def main():
     args.sonny, args.counted = Path(args.sonny).resolve(), Path(args.counted).resolve()
     out, root = Path(args.out).resolve(), Path(args.root)
     out.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(root, ignore_errors=True)
+    store_gen.scratch(root)
+    stores = store_gen.scratch(out / 'stores')
     seeds = out / 'seeds'
     sizes = {'N': {}, 'lead': {'lead': N['lead_turns'] * args.k}, 'agents': {'per': N['agents'] * args.k},
              'store': {'k': args.k}}
@@ -328,11 +326,11 @@ def main():
     for name in ['N', 'grown'] + axes:
         if name == 'grown':
             # N grown by the daemon alone, which the generated N must match.
-            store = store_gen.make(args.agent, out / 'grown.sqlite', root, projects=N['projects'],
+            store = store_gen.make(args.agent, stores / 'grown.sqlite', root, projects=N['projects'],
                                    tasks=N['agents'] - 1, seed_turns=N['lead_turns'])
         else:
             given = {'lead': N['lead_turns'], 'per': N['agents'], 'k': 1, **sizes[name]}
-            store = store_gen.make(args.agent, out / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
+            store = store_gen.make(args.agent, stores / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
                                    **given)
         results[name] = run(args, store, root, name)
         print(f'{name}: ' + ', '.join(f'{s} {sum(v["requests"].values())} requests' for s, v in results[name].items()),
