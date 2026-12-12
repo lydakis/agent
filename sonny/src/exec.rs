@@ -1941,13 +1941,19 @@ pub fn yield_now(call: &(i64, String)) {
     }
 }
 
-/// Let go of an ask for `call` that no script of it took, once its answer
-/// is handed in.
+/// Let go of an ask for `call` that no script of it took, once the call
+/// is let go: answered, stopped, or its turn ended.
 pub fn unask(call: &(i64, String)) {
     let mut asked = ASKED.lock().unwrap();
     if asked.get(call).is_some_and(Option::is_none) {
         asked.remove(call);
     }
+}
+
+/// Whether `call` was asked to yield before a script of it listened.
+#[cfg(test)]
+pub fn asked_early(call: &(i64, String)) -> bool {
+    ASKED.lock().unwrap().get(call).is_some_and(Option::is_none)
 }
 
 /// Await `answer`, that of a script `steps` lent to another machine,
