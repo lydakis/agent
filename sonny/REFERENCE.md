@@ -2988,9 +2988,11 @@ apart from the conversation in any theme and what you write looks as it will onc
 sent; without colour (`NO_COLOR`) a rule above it does the same. The footer sits
 under the band and keeps to the same column, so its right edge is the band's. The conversation is Sonny's
 to draw, so it rewraps when the window changes size and the wheel scrolls
-it, older messages loading as you go past the first; rows that arrive
-while you have scrolled back leave the view still, and PgDn or Enter
-takes you back to the latest. Copying needs no key held:
+it, older messages loading as you go past the first. While you read
+back, the first row stays put as a reply streams, a live block grows
+below it or you type another line. Scroll or page down to the bottom,
+press End with an empty composer or send a message to follow the reply again.
+Copying needs no key held:
 a drag selects and copies when you let go, a double click takes a word and
 a triple click its line, Ctrl+C copies a selection instead of
 interrupting, and Esc clears it. With the keys in the pane and nothing
