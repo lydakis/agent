@@ -197,6 +197,18 @@ const INSERT: &str =
     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NOT EXISTS(SELECT 1 FROM disk_waits WHERE limits=?5))";
 
 impl Database {
+    /// Read in the first decision job, before any gate or path lookup.
+    /// Closing even a lifted call's owner revokes this generation.
+    pub fn disk_generation(&self, name: &str) -> Result<i64> {
+        self.conn
+            .prepare_cached(
+                "SELECT coalesce(last_close_cursor,0) FROM bots WHERE name=? AND closed_ms IS NULL",
+            )?
+            .query_row([name], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::new("disk_authority_changed"))
+    }
+
     /// One transaction accounts for capacity, creates the handle and
     /// registers its wait. As for Registry::queue, zero removes the
     /// count ceiling. Cascading deletes release usage too.
@@ -211,12 +223,18 @@ impl Database {
         folder: &DiskDirectory,
         request: &DiskCommand,
         launch_until: Option<u64>,
+        generation: i64,
         budget: usize,
     ) -> Result<i64> {
         let name: String = self
             .conn
-            .prepare_cached("SELECT bot FROM turns WHERE id=?")?
-            .query_row([turn], |r| r.get(0))?;
+            .prepare_cached(
+                "SELECT t.bot FROM turns t JOIN bots b ON b.name=t.bot
+             WHERE t.id=? AND coalesce(b.last_close_cursor,0)=?",
+            )?
+            .query_row(params![turn, generation], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::new("disk_authority_changed"))?;
         let bot = self.inspect(&name)?;
         if !request.valid(&bot)? {
             return fail("disk_authority_changed");

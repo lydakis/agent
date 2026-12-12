@@ -47,12 +47,14 @@ impl Lifts {
         confined: bool,
         launch_until: Option<u64>,
         limits: agent_client::disk::Limits,
+        generation: i64,
         cord: Cord,
+        mut stopping: oneshot::Receiver<&'static str>,
     ) -> Result<Outcome> {
         let budget = self.registry.process_budget();
         let root = root.to_owned();
         let registry = self.registry.clone();
-        let (root, folder, request) = tokio::task::spawn_blocking(move || {
+        let prepare = tokio::task::spawn_blocking(move || {
             let root =
                 DiskDirectory::capture(&root).map_err(|_| Error::new("disk_workspace_unknown"))?;
             let folder = DiskDirectory::capture(&folder)
@@ -72,44 +74,61 @@ impl Lifts {
                 environment: environment_key(&registry),
             };
             Ok::<_, Error>((root, folder, request))
+        });
+        let (root, folder, request) = tokio::select! {
+            biased;
+            why = &mut stopping => return Err(Error::with("step_stopped", why.unwrap_or("its call ended"))),
+            ready = cord.clone().until_pulled(async { prepare.await.map_err(|_| Error::new("disk_workspace_unknown"))? }) => ready?,
+        };
+        let (parent, call) = (parent.to_owned(), call_id.to_owned());
+        self.register_disk(cord, stopping, move |db| {
+            db.disk_enqueue(
+                turn,
+                &parent,
+                &call,
+                limits,
+                &root,
+                &folder,
+                &request,
+                launch_until,
+                generation,
+                budget,
+            )
         })
         .await
-        .map_err(|_| Error::new("disk_workspace_unknown"))??;
-        let parent = parent.to_owned();
-        let (store, handles, call) = (self.store.clone(), self.handles.clone(), call_id.to_owned());
-        // Even if the turn goes away after submitting the storage job,
-        // the committed handle must wake the scheduler.
-        let id = tokio::spawn(async move {
-            let id = store
-                .op("disk_enqueue", move |db| {
-                    cord.check()?;
-                    db.disk_enqueue(
-                        turn,
-                        &parent,
-                        &call,
-                        limits,
-                        &root,
-                        &folder,
-                        &request,
-                        launch_until,
-                        budget,
-                    )
-                })
-                .await?;
-            handles.disk_changed();
-            Ok::<_, Error>(id)
-        })
-        .await
-        .map_err(|_| Error::new("storage_error"))??;
+    }
+
+    /// Cancellation is ordered at the writer. After the check, wait for
+    /// the registration's commit even when a pause reaches the step.
+    pub(in crate::server) async fn register_disk(
+        &self,
+        cord: Cord,
+        mut stopping: oneshot::Receiver<&'static str>,
+        put: impl FnOnce(&mut Database) -> Result<i64> + Send + 'static,
+    ) -> Result<Outcome> {
+        let id = self
+            .store
+            .op("disk_enqueue", move |db| {
+                use tokio::sync::oneshot::error::TryRecvError;
+                match stopping.try_recv() {
+                    Ok(why) => return Err(Error::with("step_stopped", why)),
+                    Err(TryRecvError::Closed) => return Err(Error::new("step_stopped")),
+                    Err(TryRecvError::Empty) => {}
+                }
+                cord.check()?;
+                put(db)
+            })
+            .await?;
+        self.handles.disk_changed();
         Ok(Outcome::text(
             json!({"handle":format!("proc:{id}"),"background":true}).to_string(),
         ))
     }
 
-    pub(in crate::server) fn check_disk(self) {
+    pub(in crate::server) fn check_disk(self, draining: Arc<AtomicBool>) {
         let cord = self.registry.cord();
         tokio::spawn(async move {
-            match self.sweep_disk(cord).await {
+            match self.sweep_disk(cord, draining).await {
                 Ok(next) => self.handles.disk_checked(next),
                 Err(error) => {
                     self.handles.disk_checked(None);
@@ -133,7 +152,28 @@ impl Lifts {
         Ok(())
     }
 
-    async fn sweep_disk(&self, cord: Cord) -> Result<Option<u64>> {
+    /// Register the hand-off before submitting the writer job. Until a
+    /// collector takes over, the daemon waits for this registration too.
+    pub(in crate::server) async fn claim_disk<T: Send + 'static>(
+        &self,
+        cord: Cord,
+        draining: Arc<AtomicBool>,
+        claim: impl FnOnce(&mut Database) -> Result<Option<T>> + Send + 'static,
+    ) -> Result<Option<(T, agent_runtime::tools::Recorded)>> {
+        let recording = self.registry.recording();
+        let run = self
+            .store
+            .op("disk_claim", move |db| {
+                if cord.check().is_err() || draining.load(Relaxed) {
+                    return Ok(None);
+                }
+                claim(db)
+            })
+            .await?;
+        Ok(run.map(|run| (run, recording)))
+    }
+
+    async fn sweep_disk(&self, cord: Cord, draining: Arc<AtomicBool>) -> Result<Option<u64>> {
         let mut next = u64::MAX;
         let mut after = None;
         loop {
@@ -163,7 +203,7 @@ impl Lifts {
                 next = next.min(at as u64);
             }
             for candidate in page.heads {
-                if cord.pulled() {
+                if cord.check().is_err() || draining.load(Relaxed) {
                     return Ok(None);
                 }
                 let process = candidate.process;
@@ -211,11 +251,9 @@ impl Lifts {
                     }
                 };
                 let registry = self.registry.clone();
-                let pulled = cord.clone();
                 let claim = self
-                    .store
-                    .op("disk_claim", move |db| {
-                        if pulled.pulled() || disk.checked.elapsed() >= Duration::from_secs(2) {
+                    .claim_disk(cord.clone(), draining.clone(), move |db| {
+                        if disk.checked.elapsed() >= Duration::from_secs(2) {
                             return Ok(None);
                         }
                         let Some(queued) = registry.disk_slot(disk) else {
@@ -228,14 +266,17 @@ impl Lifts {
                     })
                     .await;
                 let (
-                    DiskRun {
-                        bot,
-                        turn,
-                        call_id,
-                        request,
-                    },
-                    stopper,
-                    queued,
+                    (
+                        DiskRun {
+                            bot,
+                            turn,
+                            call_id,
+                            request,
+                        },
+                        stopper,
+                        queued,
+                    ),
+                    recording,
                 ) = match claim {
                     Ok(Some(run)) => run,
                     Ok(None) => continue,
@@ -265,6 +306,7 @@ impl Lifts {
                 self.collect(
                     &bot.name, turn, process, &call_id, receiver, outputs, None, false,
                 );
+                drop(recording);
                 let sandbox = if request.confined {
                     let (settings, daemon, id) = (
                         bot.settings.clone(),

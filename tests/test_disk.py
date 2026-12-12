@@ -320,8 +320,8 @@ class DiskTests(ModelFixture):
             self.assertEqual(db.execute('SELECT count(*) FROM processes').fetchone(), (0,))
 
     def test_a_lifted_gate_cannot_enqueue_after_close_and_reopen(self):
-        client = self.start()
-        turn = self.script(client, settings={'approval_hold_ms': 0}, approve=['shell'], approver='auto')
+        client = self.start(settings={'approval_hold_ms': 0})
+        turn = self.script(client, approve=['shell'], approver='auto')
         client.next_id += 1
         request = client.next_id
         step = dict(op='run_step', id=request, bot='Build', turn=turn, call_id='script-0',

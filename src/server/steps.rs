@@ -133,6 +133,7 @@ pub(super) struct Steps {
 
 #[derive(Clone)]
 struct Guard {
+    generation: i64,
     limits: agent_client::disk::Limits,
     expires: Option<u64>,
 }
@@ -220,7 +221,7 @@ enum State {
 
 /// What a job brings back to the run loop.
 pub(super) enum Done {
-    Opened(Result<StepOpened>),
+    Opened(Result<StepOpened>, i64),
     Ran(Result<Outcome>),
     /// A poll or a wait to park until `deadline_ms`, if any, or its
     /// handles' ends.
@@ -467,6 +468,7 @@ impl Service {
         let mut flight = Flight::new(session, output, request, ask, Some(prepared), State::Asked);
         flight.disk = disk.map(|limits| {
             Box::new(Guard {
+                generation: 0,
                 limits,
                 expires: None,
             })
@@ -548,6 +550,7 @@ impl Service {
             flight.state = State::Deciding;
             steps.storing += 1;
             let (asked, serial) = (flight.ask.clone(), flight.serial);
+            let guarded = flight.disk.is_some();
             let captured = steps.captured.get(&key).cloned();
             let store = self.store.clone();
             steps.jobs.spawn(async move {
@@ -557,25 +560,32 @@ impl Service {
                 if let Some(capture) = &captured {
                     learn_links(capture, &mut asked).await;
                 }
-                let open = |asked: StepAsk, captured| {
+                let open = |asked: StepAsk, captured, first| {
                     store.op("step_open", move |db| {
-                        db.step_open(&asked, captured, handles_now())
+                        let generation = if guarded && first {
+                            db.disk_generation(&asked.bot)?
+                        } else {
+                            0
+                        };
+                        Ok((db.step_open(&asked, captured, handles_now())?, generation))
                     })
                 };
-                let opened = match open(asked.clone(), captured).await {
-                    Ok(StepOpened::Learn { capture }) => {
+                let (opened, generation) = match open(asked.clone(), captured, true).await {
+                    Ok((StepOpened::Learn { capture }, generation)) => {
                         learn_links(&capture, &mut asked).await;
-                        match open(asked, Some(capture)).await {
-                            Ok(StepOpened::Learn { .. }) => Err(Error::with(
+                        let opened = match open(asked, Some(capture), false).await {
+                            Ok((StepOpened::Learn { .. }, _)) => Err(Error::with(
                                 "invalid_step",
                                 "the step's links could not be read",
                             )),
-                            opened => opened,
-                        }
+                            opened => opened.map(|(opened, _)| opened),
+                        };
+                        (opened, generation)
                     }
-                    opened => opened,
+                    Ok((opened, generation)) => (Ok(opened), generation),
+                    Err(error) => (Err(error), 0),
                 };
-                (key, serial, Done::Opened(opened))
+                (key, serial, Done::Opened(opened, generation))
             });
         }
     }
@@ -596,7 +606,7 @@ impl Service {
             self.pump_steps();
             return;
         }
-        if matches!(done, Done::Opened(_) | Done::Closed(..)) {
+        if matches!(done, Done::Opened(..) | Done::Closed(..)) {
             self.steps.storing -= 1;
             self.ask_steps();
         }
@@ -604,7 +614,12 @@ impl Service {
             return;
         }
         match done {
-            Done::Opened(opened) => self.step_opened(key, opened),
+            Done::Opened(opened, generation) => {
+                if let Some(guard) = &mut self.steps.flights.get_mut(&key).expect("a flight").disk {
+                    guard.generation = generation;
+                }
+                self.step_opened(key, opened);
+            }
             Done::Ran(ran) => self.step_ran(key, ran),
             Done::Parks { parks, deadline_ms } => self.step_parks(key, parks, deadline_ms),
             Done::Closed(closed, resumed) => {
@@ -613,7 +628,9 @@ impl Service {
                 }
                 let flight = self.steps.take(&key).expect("a flight");
                 let closed = match flight.stopped {
-                    Some(why) if closed.is_ok() => Err(stopped(why)),
+                    // The writer decided a guarded registration. A pause
+                    // racing its commit cannot turn its receipt into a failure.
+                    Some(why) if flight.disk.is_none() && closed.is_ok() => Err(stopped(why)),
                     _ => closed,
                 };
                 self.steps.ran += 1;
@@ -1418,9 +1435,39 @@ async fn run(
         lifts,
         providers,
     } = running;
+    let workspace = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
+    if let Some(disk) = disk {
+        let Prepared::Shell {
+            command,
+            timeout_ms,
+            background: true,
+            workdir,
+        } = prepared
+        else {
+            return Err(Error::new("invalid_step"));
+        };
+        return lifts
+            .guard(
+                capture,
+                turn,
+                parent,
+                &step_name(&id),
+                &workspace,
+                Prepared::folder(&workspace, workdir.as_deref()),
+                command,
+                timeout_ms,
+                confined,
+                disk.expires,
+                disk.limits,
+                disk.generation,
+                cord,
+                stopping,
+            )
+            .await
+            .map(Ran::Ended);
+    }
     let mut stopping = futures_util::FutureExt::fuse(stopping);
     let bot = &capture.bot;
-    let workspace = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
     let root = workspace.clone();
     // A change to files runs to its end once begun, a stop or not: cut
     // off, it could be half made. Its end is recorded as it happened.
@@ -1437,7 +1484,7 @@ async fn run(
         }
     );
     let ready = async {
-        Ok::<_, Error>(match confined && disk.is_none() {
+        Ok::<_, Error>(match confined {
             true => {
                 let (settings, daemon, id, root) = (
                     bot.settings.clone(),
@@ -1583,30 +1630,6 @@ async fn run(
                         started,
                         spill,
                         slot,
-                    )
-                    .await
-            }
-            Prepared::Shell {
-                command,
-                timeout_ms,
-                background: true,
-                workdir,
-            } if disk.is_some() => {
-                let disk = disk.expect("guarded background shell");
-                lifts
-                    .guard(
-                        capture.clone(),
-                        turn,
-                        parent,
-                        &step_name(&id),
-                        &workspace,
-                        Prepared::folder(&workspace, workdir.as_deref()),
-                        command,
-                        timeout_ms,
-                        confined,
-                        disk.expires,
-                        disk.limits,
-                        held.clone(),
                     )
                     .await
             }
@@ -2421,7 +2444,7 @@ mod tests {
                     capture: bench.capture.clone(),
                     confined: false,
                 };
-                service.step_done(key, serial, Done::Opened(Ok(opened)));
+                service.step_done(key, serial, Done::Opened(Ok(opened), 0));
             }
             Phase::Gated => service.step_gated(key, Ok(json!({"decision":"allow"}))),
             Phase::Running => service.step_done(key, serial, Done::Ran(Ok(ran()))),

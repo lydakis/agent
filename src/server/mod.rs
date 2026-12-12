@@ -4162,7 +4162,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                         if service.held().is_some() {
                             service.handles.disk_checked(None);
                         } else {
-                            service.lifts().check_disk();
+                            service.lifts().check_disk(service.draining.clone());
                         }
                     }
                     for serial in service.handles.take_commands_due() {
@@ -12947,6 +12947,41 @@ mod tests {
             .unwrap();
         running.await.unwrap();
         (held, gate)
+    }
+
+    #[tokio::test]
+    async fn a_drain_or_shutdown_before_the_guarded_claim_leaves_the_wait_parked() {
+        for drain in [true, false] {
+            let dir = scratch(if drain { "disk-drain" } else { "disk-stop" });
+            let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+            let service = bare_service(&store);
+            let (held, gate) = hold(&store).await;
+            let lifts = service.lifts();
+            let claim = lifts.claim_disk(
+                service.registry.cord(),
+                service.draining.clone(),
+                |_| -> Result<Option<()>> { panic!("unclaimed work consumed") },
+            );
+            tokio::pin!(claim);
+            assert!(futures_util::poll!(&mut claim).is_pending());
+            if drain {
+                service
+                    .draining
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                service.registry.end_background();
+            }
+            let recorded = service.registry.recorded(Duration::from_secs(10));
+            tokio::pin!(recorded);
+            assert!(futures_util::poll!(&mut recorded).is_pending());
+            gate.send(()).unwrap();
+            held.await.unwrap();
+            assert!(claim.await.unwrap().is_none());
+            tokio::time::timeout(Duration::from_secs(1), recorded)
+                .await
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
