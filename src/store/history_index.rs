@@ -1,0 +1,258 @@
+//! The history index: a trigram index over history items, so
+//! `history_search` finds text without reading the history it searches.
+//!
+//! The index is derived data in a file of its own beside the store
+//! (`STORE-index`), with its own lock and WAL. One thread writes it, woken
+//! after the store's commits, so a turn's commit never writes it and never
+//! waits on it. The thread indexes nodes in ID order, old and new alike, and
+//! keeps `indexed_to`: every node up to that ID is in the index. A search
+//! reads the nodes past `indexed_to` as it always has and asks the index
+//! for the rest. A store with no index yet is indexed the same way, in the
+//! background, while its searches read as before.
+//!
+//! Searches stay exact. The index uses FTS5's `trigram` tokenizer without
+//! positions (`detail=none`): it names the items that hold every three
+//! characters of a query, folding case at least as far as a search does,
+//! and each item's view then decides, as it does without the index. A
+//! query under three characters is searched as before. A node's view never
+//! changes once written and a node ID is never used twice, so an indexed
+//! row stays true. A freed node's row stays until the index is built again,
+//! and a search passes over it.
+use crate::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// The index's layout. A file with another is built again from the start.
+const VERSION: i32 = 1;
+/// View bytes indexed in one write of the index file.
+const STEP_BYTES: usize = 4 << 20;
+/// The least time between two rounds of indexing, and how long the index
+/// stays open after one for the next.
+const IDLE: Duration = Duration::from_secs(1);
+
+/// The index file of the store at `store`.
+pub fn path(store: &Path) -> PathBuf {
+    let mut path = store.as_os_str().to_os_string();
+    path.push("-index");
+    path.into()
+}
+
+/// Make the index of the store `conn` has open readable from `conn`, as
+/// schema `history_index`. A store in memory has none.
+pub(super) fn attach(conn: &Connection) -> Result<()> {
+    if let Some(store) = conn.path().filter(|p| !p.is_empty()) {
+        conn.execute(
+            "ATTACH DATABASE ? AS history_index",
+            [path(Path::new(store)).to_string_lossy()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every node up to this ID is in the index; None when `conn` has no index
+/// to read (a store in memory, or an index not made yet).
+pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
+    let attached = conn
+        .prepare_cached("SELECT 1 FROM pragma_database_list WHERE name='history_index'")?
+        .exists([])?;
+    // The file is made into an index by the indexer, after readers attach it.
+    if !attached
+        || !conn
+            .prepare_cached("SELECT 1 FROM history_index.sqlite_schema WHERE name='progress'")?
+            .exists([])?
+    {
+        return Ok(None);
+    }
+    Ok(conn
+        .prepare_cached("SELECT indexed_to FROM history_index.progress")?
+        .query_row([], |r| r.get(0))
+        .optional()?)
+}
+
+/// The FTS5 query that finds the items holding `query`: each of its
+/// three-character pieces, quoted. None under three characters.
+pub(super) fn query(query: &str) -> Option<String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut pieces: Vec<String> = chars
+        .windows(3)
+        .map(|w| format!("\"{}\"", w.iter().collect::<String>().replace('"', "\"\"")))
+        .collect();
+    pieces.sort();
+    pieces.dedup();
+    (!pieces.is_empty()).then(|| pieces.join(" AND "))
+}
+
+/// The one writer of a store's index.
+pub struct Indexer {
+    pub(super) conn: Connection,
+}
+
+impl Indexer {
+    /// Open the index of the store at `store` to keep it. An index of
+    /// another layout, or one that reaches past the store's newest node (a
+    /// store put back to an older copy), is built again from the start.
+    pub fn open(store: &Path) -> Result<Self> {
+        let conn = Connection::open(store)?;
+        super::pack::unpacking(&conn)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        attach(&conn)?;
+        conn.execute_batch(
+            "PRAGMA history_index.journal_mode=WAL; PRAGMA history_index.synchronous=NORMAL;",
+        )?;
+        let version: i32 = conn.query_row("PRAGMA history_index.user_version", [], |r| r.get(0))?;
+        let ahead = version == VERSION && {
+            let indexed: i64 =
+                conn.query_row("SELECT indexed_to FROM history_index.progress", [], |r| {
+                    r.get(0)
+                })?;
+            indexed >= super::db::next_node(&conn)?
+        };
+        if version != VERSION || ahead {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                 DROP TABLE IF EXISTS history_index.trigrams;
+                 DROP TABLE IF EXISTS history_index.progress;
+                 CREATE VIRTUAL TABLE history_index.trigrams USING fts5(view,
+                    content='', tokenize='trigram', detail=none);
+                 CREATE TABLE history_index.progress(
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    indexed_to INTEGER NOT NULL, merged INTEGER NOT NULL);
+                 INSERT INTO history_index.progress VALUES (1,0,0);
+                 PRAGMA history_index.user_version={VERSION};
+                 COMMIT;"
+            ))?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Index the next nodes past `indexed_to`, up to `STEP_BYTES` of their
+    /// views, in one write. Once the index first reaches the newest node,
+    /// merge it into one part, a step at a time, each a write of its own:
+    /// a build over a long history leaves it in many parts, and a search
+    /// looks each piece of its query up in every part. FTS5 merges what
+    /// comes after as it goes. False when there was nothing to do.
+    pub fn step(&self) -> Result<bool> {
+        let (from, merged): (i64, bool) = self.conn.query_row(
+            "SELECT indexed_to,merged FROM history_index.progress",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // The store is read in a read of its own, so no snapshot of it is
+        // held while the index is written.
+        let read = self.conn.unchecked_transaction()?;
+        let views = super::db::history_views(&self.conn, from, STEP_BYTES)?;
+        read.commit()?;
+        let write = self.conn.unchecked_transaction()?;
+        if let Some(&(last, _)) = views.last() {
+            let mut insert = self
+                .conn
+                .prepare_cached("INSERT INTO history_index.trigrams(rowid,view) VALUES (?,?)")?;
+            for (id, view) in &views {
+                insert.execute(params![id, view])?;
+            }
+            self.conn
+                .prepare_cached("UPDATE history_index.progress SET indexed_to=?")?
+                .execute([last])?;
+        } else if !merged {
+            let before = self.conn.total_changes();
+            self.conn.execute(
+                "INSERT INTO history_index.trigrams(trigrams,rank) VALUES('merge',-4000)",
+                [],
+            )?;
+            // A merge that wrote nothing found one part left.
+            if self.conn.total_changes() - before < 2 {
+                self.conn
+                    .execute("UPDATE history_index.progress SET merged=1", [])?;
+            }
+        } else {
+            return Ok(false);
+        }
+        write.commit()?;
+        Ok(true)
+    }
+}
+
+/// The thread keeping a store's index; it stops when this is dropped.
+pub(super) struct Running(Option<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>);
+
+impl Running {
+    /// Start keeping the index of the store at `store`, whose index file
+    /// exists already with the store's own permissions. It indexes what the
+    /// store holds now, then what each [`Running::wake`] brings.
+    pub fn start(store: PathBuf) -> Result<Self> {
+        let (wake, woken) = mpsc::sync_channel(1);
+        let _ = wake.try_send(());
+        let thread = std::thread::Builder::new()
+            .name("agent-history-index".into())
+            .spawn(move || keep(&store, &woken))?;
+        Ok(Self(Some((wake, thread))))
+    }
+
+    /// The store has new nodes, maybe: the index takes them within `IDLE`.
+    pub fn wake(&self) {
+        if let Some((wake, _)) = &self.0 {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some((wake, thread)) = self.0.take() {
+            drop(wake);
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Keep the index of the store at `store` until the sender of `woken`
+/// goes. Each wake starts a round that indexes everything new, and rounds
+/// come at most once each `IDLE`. Once a round has passed with no wake
+/// after it, the index is let go until the next one, so a quiet daemon
+/// holds no connection for it and does nothing on a timer. A step that
+/// fails (a busy or full disk) is tried again in the next round.
+fn keep(store: &Path, woken: &mpsc::Receiver<()>) {
+    while woken.recv().is_ok() {
+        let mut indexer = None;
+        loop {
+            if indexer.is_none() {
+                indexer = Indexer::open(store).ok();
+            }
+            if let Some(indexer) = &indexer {
+                while let Ok(true) = indexer.step() {
+                    if let Err(mpsc::TryRecvError::Disconnected) = woken.try_recv() {
+                        return;
+                    }
+                }
+            }
+            // Rest; a wake meanwhile starts the next round after it.
+            let (rested, mut again) = (std::time::Instant::now() + IDLE, false);
+            loop {
+                match woken
+                    .recv_timeout(rested.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(()) => again = true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if !again {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_query_is_its_three_character_pieces() {
+        assert_eq!(query("ab"), None);
+        assert_eq!(query("abcab").unwrap(), "\"abc\" AND \"bca\" AND \"cab\"");
+        assert_eq!(query("a\"bc").unwrap(), "\"\"\"bc\" AND \"a\"\"b\"");
+        assert_eq!(query("été").unwrap(), "\"été\"");
+    }
+}

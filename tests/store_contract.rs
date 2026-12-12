@@ -7,6 +7,7 @@ use agent_runtime::{
         Counts, Database, Decision, Delivery, Fork, Gate, Gated, Halt, Halted, Joined, Lifted,
         Limit, PACK_IDLE_MS, Pack, Planning, ProcessKind, QuoteRef, Reclaim, Retained, Settings,
         Store, Strip, Switch, Trailer, TurnBudget, TurnOptions, Unproven, Waiting, Wake,
+        history_index,
     },
     tools::{Declared, Inherit, Outcome, ToolList},
 };
@@ -10774,9 +10775,88 @@ fn searched_turn(db: &mut Database, bot: &str, key: &str, prompt: &str, reply: &
     }
 }
 
+/// Where a test's history searches read: the walk through the store
+/// alone, or the history index too, as the daemon's readers read it, with
+/// the index `lag` nodes behind the newest.
+struct Searches {
+    lag: Option<i64>,
+    path: std::path::PathBuf,
+}
+impl Searches {
+    /// Every way a search reads: the walk, and the index at each lag.
+    fn every() -> impl Iterator<Item = Searches> {
+        [
+            None,
+            Some(0),
+            Some(1),
+            Some(3),
+            Some(7),
+            Some(20),
+            Some(100),
+            Some(1000),
+        ]
+        .into_iter()
+        .map(|lag| {
+            let dir = std::env::temp_dir().join(format!(
+                "agent-searches-{}-{}",
+                std::process::id(),
+                STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Searches {
+                lag,
+                path: dir.join("state.sqlite"),
+            }
+        })
+    }
+    fn db(&self) -> Database {
+        Database::initialize(Connection::open(&self.path).unwrap()).unwrap()
+    }
+    fn search(
+        &self,
+        db: &Database,
+        bot: &str,
+        query: &str,
+        before: Option<i64>,
+        own: bool,
+    ) -> Result<Value> {
+        let Some(lag) = self.lag else {
+            return db.history_search(bot, query, before, own);
+        };
+        let index = history_index::path(&self.path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", index.display()));
+        }
+        let indexer = history_index::Indexer::open(&self.path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+        Connection::open(&index)
+            .unwrap()
+            .execute("UPDATE progress SET indexed_to=max(0,indexed_to-?)", [lag])
+            .unwrap();
+        let reader = Database::reader(Connection::open(&self.path).unwrap(), db.shared()).unwrap();
+        reader.history_search(bot, query, before, own)
+    }
+}
+impl Drop for Searches {
+    fn drop(&mut self) {
+        remove_store(&self.path);
+    }
+}
+static STORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[test]
 fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
-    let mut db = db();
+    for searches in Searches::every() {
+        finds_text_newest_first_and_continues_before_a_turn(&searches);
+    }
+}
+fn finds_text_newest_first_and_continues_before_a_turn(searches: &Searches) {
+    let mut db = searches.db();
+    let search = |db: &Database, bot: &str, query: &str, before: Option<i64>, own: bool| {
+        searches.search(db, bot, query, before, own)
+    };
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     for n in 1..=30 {
         let reply = if n % 2 == 0 {
@@ -10793,7 +10873,7 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
             true,
         );
     }
-    let found = db.history_search("Bob", "needle", None, false).unwrap();
+    let found = search(&db, "Bob", "needle", None, false).unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()
@@ -10808,7 +10888,7 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
     assert!(first["text"].as_str().unwrap().contains("the NEEDLE is 30"));
     // A turn with more than one match lists each; past 20 the search ends
     // at a turn's start and names it to continue from.
-    let found = db.history_search("Bob", "task 2", None, false).unwrap();
+    let found = search(&db, "Bob", "task 2", None, false).unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()
@@ -10816,21 +10896,19 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
         .map(|m| m["turn"].as_i64().unwrap())
         .collect();
     assert_eq!(turns, vec![29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 2]);
-    let found = db.history_search("Bob", "is", None, false).unwrap();
+    let found = search(&db, "Bob", "is", None, false).unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 20);
     assert_eq!(found["done"], false);
     assert_eq!(found["next_before"], 11);
-    let older = db.history_search("Bob", "is", Some(11), false).unwrap();
+    let older = search(&db, "Bob", "is", Some(11), false).unwrap();
     assert_eq!(older["matches"][0]["turn"], 10);
     assert_eq!(older["done"], true);
     assert_eq!(
-        db.history_search("Bob", "is", Some(31), false)
-            .unwrap_err()
-            .code,
+        search(&db, "Bob", "is", Some(31), false).unwrap_err().code,
         "turn_not_in_history"
     );
     assert_eq!(
-        db.history_search("Bob", "", None, false).unwrap_err().code,
+        search(&db, "Bob", "", None, false).unwrap_err().code,
         "invalid_history_search"
     );
     // A search of the caller's own history leaves out the turn it runs in,
@@ -10843,16 +10921,24 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
         "searching for needle",
         false,
     );
-    let own = db.history_search("Bob", "needle", None, true).unwrap();
+    let own = search(&db, "Bob", "needle", None, true).unwrap();
     assert_eq!(own["matches"][0]["turn"], 30);
-    let other = db.history_search("Bob", "needle", None, false).unwrap();
+    let other = search(&db, "Bob", "needle", None, false).unwrap();
     assert_eq!(other["matches"][0]["turn"], 31);
     assert_eq!(other["matches"][1]["turn"], 31);
 }
 
 #[test]
 fn history_search_follows_the_lineage_of_a_fork() {
-    let mut db = db();
+    for searches in Searches::every() {
+        follows_the_lineage_of_a_fork(&searches);
+    }
+}
+fn follows_the_lineage_of_a_fork(searches: &Searches) {
+    let mut db = searches.db();
+    let search = |db: &Database, bot: &str, query: &str, before: Option<i64>, own: bool| {
+        searches.search(db, bot, query, before, own)
+    };
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     searched_turn(&mut db, "Bob", "k1", "shared fact", "ok", true);
     db.fork(
@@ -10865,7 +10951,7 @@ fn history_search_follows_the_lineage_of_a_fork() {
     )
     .unwrap();
     searched_turn(&mut db, "branch", "k2", "branch fact", "ok", true);
-    let found = db.history_search("branch", "fact", None, false).unwrap();
+    let found = search(&db, "branch", "fact", None, false).unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()
@@ -10888,9 +10974,14 @@ fn history_search_follows_the_lineage_of_a_fork() {
     let item = "{\n  \"type\": \"message\",\n  \"role\": \"assistant\",\n  \"content\": [{\"type\": \"output_text\", \"text\": \"spaced\"}]\n}";
     db.append(turn, vec![Bytes::from(item)], &[], None).unwrap();
     db.finish(turn, None).unwrap();
-    let found = db
-        .history_search("branch", r#""role":"assistant","content""#, None, false)
-        .unwrap();
+    let found = search(
+        &db,
+        "branch",
+        r#""role":"assistant","content""#,
+        None,
+        false,
+    )
+    .unwrap();
     assert_eq!(found["matches"][0]["turn"], 3);
     assert!(
         found["matches"][0]["text"]
@@ -10898,21 +10989,144 @@ fn history_search_follows_the_lineage_of_a_fork() {
             .unwrap()
             .contains("spaced")
     );
-    let source = db.history_search("Bob", "branch", None, false).unwrap();
+    let source = search(&db, "Bob", "branch", None, false).unwrap();
     assert!(source["matches"].as_array().unwrap().is_empty());
     assert_eq!(
-        db.history_search("nobody", "fact", None, false)
-            .unwrap_err()
-            .code,
+        search(&db, "nobody", "fact", None, false).unwrap_err().code,
         "bot_not_found"
     );
 }
 
+/// The index keeps up with a store as it changes: a deleted bot's newest
+/// nodes leave IDs the next nodes never take, so what was indexed of them
+/// never stands for a later node's text.
+#[test]
+fn the_history_index_keeps_up_with_freed_nodes() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.create("Cy", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    for n in 1..=3 {
+        searched_turn(
+            &mut db,
+            "Cy",
+            &format!("k{n}"),
+            "Cy's turn",
+            "nothing",
+            true,
+        );
+    }
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    db.delete_bot("Cy").unwrap();
+    searched_turn(&mut db, "Bob", "k2", "second", "another needle", true);
+    while indexer.step().unwrap() {}
+    let reader = Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+    let found = reader.history_search("Bob", "needle", None, false).unwrap();
+    let turns: Vec<i64> = (found["matches"].as_array().unwrap().iter())
+        .map(|m| m["turn"].as_i64().unwrap())
+        .collect();
+    assert_eq!(turns, vec![2, 1]);
+}
+
+/// An index of another layout, or one that reaches past the store's newest
+/// node (a store put back to an older copy), is built again from the
+/// start, and searches read the store as before until it is.
+#[test]
+fn an_index_that_does_not_fit_its_store_is_built_again() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    let index = history_index::path(&searches.path);
+    let indexed = || -> i64 {
+        Connection::open(&index)
+            .unwrap()
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .unwrap()
+    };
+    for change in [
+        "UPDATE progress SET indexed_to=indexed_to+1",
+        "PRAGMA user_version=99",
+    ] {
+        let indexer = history_index::Indexer::open(&searches.path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+        assert!(indexed() > 0);
+        Connection::open(&index)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        let indexer = history_index::Indexer::open(&searches.path).unwrap();
+        assert_eq!(indexed(), 0, "{change}");
+        let reader =
+            Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+        let found = reader.history_search("Bob", "needle", None, false).unwrap();
+        assert_eq!(found["matches"][0]["turn"], 1);
+        drop(indexer);
+    }
+}
+
+/// The daemon's store keeps its index by itself: made beside it, the
+/// store's user's alone, indexed to the newest node in the background,
+/// and read by every search.
+#[tokio::test]
+async fn a_store_keeps_its_history_index_in_the_background() {
+    use std::os::unix::fs::PermissionsExt;
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=5 {
+        searched_turn(
+            &mut db,
+            "Bob",
+            &format!("k{n}"),
+            "a turn",
+            &format!("needle {n}"),
+            true,
+        );
+    }
+    drop(db);
+    let (store, _publications) = Store::open(&searches.path).await.unwrap();
+    let index = history_index::path(&searches.path);
+    let mode = std::fs::metadata(&index).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+    let newest: i64 = Connection::open(&searches.path)
+        .unwrap()
+        .query_row("SELECT max(id) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let indexed = || -> Option<i64> {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .ok()
+    };
+    let started = std::time::Instant::now();
+    while indexed() != Some(newest) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found["matches"].as_array().unwrap().len(), 5);
+    drop(store);
+}
+
 #[test]
 fn a_long_history_search_reads_in_pieces_and_misses_nothing() {
+    for searches in Searches::every() {
+        reads_in_pieces_and_misses_nothing(&searches);
+    }
+}
+fn reads_in_pieces_and_misses_nothing(searches: &Searches) {
     // More nodes than one piece of the walk (256), matches spread through
     // them: every one is found, newest first, for one bot and a pattern.
-    let mut db = db();
+    let mut db = searches.db();
     db.create("p.lead", Some("/synthetic"), binding()).unwrap();
     db.create("p.task", Some("/synthetic"), binding()).unwrap();
     for n in 1..=200 {
@@ -10945,7 +11159,9 @@ fn a_long_history_search_reads_in_pieces_and_misses_nothing() {
             true,
         );
     }
-    let found = db.history_search("p.lead", "needle", None, false).unwrap();
+    let found = searches
+        .search(&db, "p.lead", "needle", None, false)
+        .unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()

@@ -17,6 +17,7 @@ pub mod audit;
 pub use pack::IDLE_MS as PACK_IDLE_MS;
 mod context;
 mod db;
+pub mod history_index;
 mod pack;
 pub use context::{
     ContextPrefix, ContextUsage, STOPPED, pinned_item, thinking_bytes, without_thinking,
@@ -918,7 +919,12 @@ impl Store {
             .name("agent-storage".into())
             .spawn(move || {
                 #[allow(clippy::type_complexity)]
-                let opened: Result<(Database, File, std::path::PathBuf)> = (|| {
+                let opened: Result<(
+                    Database,
+                    File,
+                    std::path::PathBuf,
+                    history_index::Running,
+                )> = (|| {
                     if let Some(parent) = path.parent() {
                         // A folder made here is the daemon's user's alone;
                         // one that exists keeps the mode its maker gave it.
@@ -988,11 +994,16 @@ impl Store {
                     owner_only(&path)?;
                     let mut db = Database::initialize(Connection::open(&path)?)?;
                     db.durability(durability)?;
+                    // The history index is kept beside the store by a
+                    // thread of its own; its file is made here, the
+                    // store's user's alone, before any reader attaches it.
+                    owner_only(&history_index::path(&path))?;
+                    let indexing = history_index::Running::start(path.clone())?;
                     checkpoints(&mut db, worker_pool, worker_counters.clone())?;
-                    Ok((db, lock, path))
+                    Ok((db, lock, path, indexing))
                 })();
                 match opened {
-                    Ok((mut db, _lock, path)) => {
+                    Ok((mut db, _lock, path, indexing)) => {
                         let mut watermark = match db.last_event_id() {
                             Ok(id) => id,
                             Err(error) => {
@@ -1094,10 +1105,13 @@ impl Store {
                             let _ = db.publish_since(&mut watermark, |publication| {
                                 publisher.blocking_send(publication).is_ok()
                             });
+                            indexing.wake();
                         }
                         // What it holds for calls still running is kept,
-                        // and it closes, before the owner lock is let go.
+                        // and it and its index close, before the owner lock
+                        // is let go.
                         let _ = db.keep_held_steps();
+                        drop(indexing);
                         drop(db);
                     }
                     Err(error) => {

@@ -17769,3 +17769,118 @@ The gate reported no failures or warnings and unchanged counted store
 operations. A steer rechecks the queued messages inside the existing
 resume job. Multiple steers in line for the same turn share a wake;
 a stale handle wake is dropped before submitting a job.
+
+## History search through a trigram index (schema 128), 2026-12-12
+
+`history_search` read a bot's history newest first until it had 20
+matches or had read 64 MiB, so an old or rare phrase cost a read of the
+whole history, page after page. The daemon now keeps a trigram index of
+every node's view in a file beside the store (`STORE-index`), written by a
+thread of its own that the store wakes after its commits. A search reads
+the nodes the index has not reached yet as before, and asks the index for
+the rest. Matches stay exact: the index only names candidates, and each
+one's view decides as the walk decides. Queries under three characters,
+and searches across a pattern of bots, still walk. Freed node IDs are no
+longer used again, so an indexed row never stands for a newer node. Turns
+never write the index and never wait on it.
+
+### Search on a grown store
+
+`bench.history_search`, release builds of main 611388d and the branch, in a
+4-CPU cloud container. One store grown by `bench.grow_store` to 5,000
+agents (50 leads of 4,000 turns, the rest coding-shaped tasks): 116,000
+turns, 945,000 nodes, 3.25 GB, copied for the branch, which brought it to
+schema 128 and built the index in the background. The search is the
+longest history's (`lead-00100`, 4,000 turns) through the daemon, as the
+history tool asks. Cold drops the store and index files from the page cache
+and starts the daemon again before each query; warm is the median of three
+after that. Every query here is one page. Milliseconds:
+
+| Query | Matches | main cold | main warm | branch cold | branch warm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One turn's own words, newest turn | 1 | 1,223.9 | 180.4 | 30.9 | 1.2 |
+| Same, 10% back | 1 | 1,262.3 | 180.2 | 36.3 | 1.7 |
+| Same, 50% back | 1 | 1,173.7 | 173.2 | 30.7 | 1.6 |
+| Same, 99% back | 1 | 1,286.4 | 178.4 | 40.4 | 2.0 |
+| Text in no turn | 0 | 1,312.7 | 179.5 | 35.1 | 1.6 |
+| Common word (`store`) | 20 | 26.0 | 1.4 | 30.5 | 1.5 |
+| Common phrase (`the migration must`) | 20 | 215.9 | 31.2 | 115.7 | 23.5 |
+| Inside words (`igratio`) | 20 | 29.8 | 1.4 | 31.7 | 2.2 |
+
+A rare phrase now costs the same at any depth. A common word, found in the
+newest few turns, costs up to 0.8 ms more warm and up to 5 ms more cold: the
+index is asked before the newest turns are read. The same store at
+2,000 agents (92,889 turns, 2.4 GB) took 0.9 to 1.2 s cold on main for the
+rare phrases and 22 to 27 ms on the branch.
+
+The index took 127 s to build on one core from nothing, including a final
+merge into one part, and is 423 MB beside the 3.25 GB store (13%). The
+store's searches read as before while it builds.
+
+### Turns
+
+`bench.disk_writes`, 10 bots taking one-reply turns one at a time, fresh
+and with 3,000 turns before, two rounds alternating builds:
+
+| Store | Measure | main | branch |
+| --- | --- | ---: | ---: |
+| Fresh | Turn p50 / p99, ms | 45.7, 48.0 / 50.1, 52.0 | 44.7, 44.2 / 49.3, 49.4 |
+| | Written per turn, KiB | 258.9, 259.0 | 259.7, 260.2 |
+| 3,000 turns | Turn p50 / p99, ms | 50.9, 48.3 / 60.5, 57.0 | 48.2, 48.2 / 53.5, 54.6 |
+| | Written per turn, KiB | 297.0, 294.4 | 297.2, 299.1 |
+
+That bench's text repeats one letter, which the index stores in a few
+bytes, so the same turns were also run with coding-shaped text: 300 agents
+(three leads of 120 turns, the rest a few turns each), 2,091 turns with
+shell rounds against `bench.coding_model`, 16 at a time, two runs a build,
+counting what the index thread wrote in the five seconds after the last
+turn:
+
+| Measure | main | branch |
+| --- | ---: | ---: |
+| Turn p50, ms | 162.3, 168.5 | 164.2, 166.7 |
+| Turn p95, ms | 367.0, 371.4 | 370.3, 374.9 |
+| Turn p99, ms | 390.1, 411.0 | 393.9, 394.8 |
+| Written per turn, KiB | 670.8, 681.6 | 705.2, 705.5 |
+| Daemon CPU, s | 19.3, 22.9 | 23.0, 23.8 |
+
+Turn latency is even. Bytes written per turn rose 4%, all of it the index
+thread's own writes after the turns' commits, and daemon CPU rose 0.9 to
+3.7 s over the run, the indexing itself. The Dec 3 prototype measured
+21-29% more bytes a turn on other text; George accepted up to that.
+
+### Memory and an idle daemon
+
+The index thread holds about 1.5 MiB of heap once it has run: started ten
+times on an empty store, the daemon's anonymous memory two seconds after
+start was 2.65 MiB on main and 4.11 to 4.25 MiB on the branch, with the
+same reading six seconds after start. Total RSS moves by up to 3 MiB
+between two builds of the same code here (the binary's own pages), so the
+anonymous count is the one to compare. An idle daemon does nothing for the
+index: the thread sleeps until a commit wakes it, and lets its connection
+go one second after its last round.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), two rounds reversing build
+order, base main 611388d, same container:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.325 | 37.197 | +8.4% |
+| admission | burst submit p99, ms | 4.045 | 3.858 | -4.6% |
+| completion | release to terminal p99, ms | 10.07 | 9.821 | -2.5% |
+| footprint | idle RSS, MiB | 23.334 | 25.127 | +7.7% |
+| footprint | per idle bot, KiB | 1.544 | 1.254 | -18.8% |
+| footprint | RSS after a turn each, MiB | 42.982 | 50.748 | +18.1% |
+| footprint | CPU per turn, ms | 0.987 | 1.144 | +15.9% |
+| footprint | written to disk per turn, KiB | 44.548 | 46.768 | +5.0% |
+| lifecycle | CPU, s | 0.67 | 0.705 | +5.2% |
+| lifecycle | p95 turn, ms | 580.184 | 589.74 | +1.6% |
+| lifecycle | peak RSS, MiB | 31.818 | 34.127 | +7.3% |
+
+Counted store work per turn was the same, and the screen warned on
+nothing. Footprint's CPU per turn includes the index thread indexing those
+turns. Its RSS after a turn each moves more between runs than between
+builds here: six more single runs gave 48.0 to 50.3 MiB on main and 50.8
+to 51.6 MiB on the branch.
