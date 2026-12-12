@@ -659,6 +659,9 @@ fn usage() -> String {
 /// is none, never the caller's), running that lead's Sonny, unless it is
 /// there already; the answer says when the home was made.
 async fn show(
+    client: Option<&Client>,
+    store: Option<&std::path::Path>,
+    socket: Option<&std::path::Path>,
     caller: &str,
     bot: &str,
     split: Option<String>,
@@ -669,45 +672,88 @@ async fn show(
             "{side:?} is not a side: right, left, above, below or float"
         ));
     }
-    let (socket, project, chain) = agents_project(caller).await?;
+    let (socket, project, chain) = match (client, socket) {
+        (Some(client), Some(socket)) => {
+            let socket = std::path::absolute(socket).map_err(|e| e.to_string())?;
+            let (project, chain) = tokio::join!(project_of(client, caller), makers(client, caller));
+            (socket, project, chain)
+        }
+        _ => agents_project(caller).await?,
+    };
     let me = named::me().map_err(|e| e.to_string())?;
     if split.is_none()
         && let Some(other) = project::lead_project(bot).filter(|p| *p != project)
     {
-        let store = std::env::var_os("AGENT_STORE").map(PathBuf::from);
-        let (home, opened, made) = open_lead(&socket, store.as_deref(), other, bot, &project, &me)?;
+        let store = store
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from));
+        let (other, bot_owned) = (other.to_owned(), bot.to_owned());
+        let (home, opened, made) = agent_client::cancel::spawn_blocking_mutation(move || {
+            if agent_client::cancel::is_cancelled() {
+                return Err("cancelled".into());
+            }
+            open_lead(&socket, store.as_deref(), &other, &bot_owned, &project, &me)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let mut answer = json!({"bot": bot, "in": home, "opened": opened});
         if made {
-            answer["made"] = json!(format!("{home} was made for {other}, as it had none"));
+            answer["made"] = json!(format!(
+                "{home} was made for {}, as it had none",
+                project::lead_project(bot).unwrap_or_default()
+            ));
         }
         return Ok(answer);
     }
-    let mut layout = mux::for_agent(&socket, &project, &chain, None)?;
-    // Opened in this home, the agent's window knows it is there.
-    let command = [
-        me.to_string_lossy().into_owned(),
-        "--socket".into(),
-        socket.to_string_lossy().into_owned(),
-        "--no-sound".into(),
-        "--window-place".into(),
-        mux::Place::encode(&Some(layout.kept())),
-        "--agent".into(),
-        bot.to_owned(),
-    ];
-    let short = bot.strip_prefix(&format!("{project}.")).unwrap_or(bot);
-    let placement = match split {
-        Some(side) => mux::Placement::Split {
-            side,
-            beside: beside.unwrap_or_else(|| caller.to_owned()),
-        },
-        None => mux::Placement::Window,
-    };
-    layout.place(bot, short, &command, &placement)?;
+    let bot_owned = bot.to_owned();
+    let caller_owned = caller.to_owned();
+    let mut layout = agent_client::cancel::spawn_blocking_mutation(move || {
+        if agent_client::cancel::is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let mut layout = mux::for_agent(&socket, &project, &chain, None)?;
+        // Opened in this home, the agent's window knows it is there.
+        let command = [
+            me.to_string_lossy().into_owned(),
+            "--socket".into(),
+            socket.to_string_lossy().into_owned(),
+            "--no-sound".into(),
+            "--window-place".into(),
+            mux::Place::encode(&Some(layout.kept())),
+            "--agent".into(),
+            bot_owned.clone(),
+        ];
+        let short = bot_owned
+            .strip_prefix(&format!("{project}."))
+            .unwrap_or(&bot_owned);
+        let placement = match split {
+            Some(side) => mux::Placement::Split {
+                side,
+                beside: beside.unwrap_or(caller_owned),
+            },
+            None => mux::Placement::Window,
+        };
+        if agent_client::cancel::is_cancelled() {
+            return Err("cancelled".into());
+        }
+        layout.place(&bot_owned, short, &command, &placement)?;
+        Ok::<_, String>(layout)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     // The lead's Sonny opens a window for a task whose turn starts, maybe
     // while this placed it: what it opened then goes.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    layout.close_others(bot);
-    Ok(json!({"bot": bot, "in": layout.home()}))
+    let bot_owned = bot.to_owned();
+    let home = agent_client::cancel::spawn_blocking_mutation(move || {
+        if !agent_client::cancel::is_cancelled() {
+            layout.close_others(&bot_owned);
+        }
+        layout.home()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(json!({"bot": bot, "in": home}))
 }
 
 /// A failed `turn` with why it failed, which `turns` leaves out, as

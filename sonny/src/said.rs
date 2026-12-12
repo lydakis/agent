@@ -468,7 +468,12 @@ fn cut(mut text: String) -> String {
 /// daemon this shell reaches.
 pub async fn read(since_ms: Option<i64>) -> Result<Value, String> {
     let client = connect().await?;
-    said(&client, since_ms.unwrap_or(now_ms() - DAY_MS)).await
+    read_on(&client, since_ms).await
+}
+
+/// [`read`] on an already-connected `client`.
+pub async fn read_on(client: &Client, since_ms: Option<i64>) -> Result<Value, String> {
+    said(client, since_ms.unwrap_or(now_ms() - DAY_MS)).await
 }
 
 /// Whether the nightly cleanup has work, for its trigger's `--if`: what
@@ -479,6 +484,34 @@ pub async fn read(since_ms: Option<i64>) -> Result<Value, String> {
 /// not only on what was stored.
 pub async fn changed(home: &Path, cwd: &Path) -> Result<Value, String> {
     changed_on(home, cwd, connect()).await
+}
+
+/// [`changed`] on an already-connected `client`, running the synchronous
+/// memory filesystem check off the runtime thread.
+pub async fn changed_with(client: &Client, home: &Path, cwd: &Path) -> Result<Value, String> {
+    let (home_owned, cwd_owned) = (home.to_path_buf(), cwd.to_path_buf());
+    let checked = tokio::task::spawn_blocking(move || {
+        let result = agent_client::memory::call(&home_owned, &cwd_owned, &json!({"changed": true}));
+        let since = match &result {
+            Err(error) if error.starts_with("unchanged:") => {
+                let root = home_owned.join(".agents/memory");
+                Some(agent_client::memory::said_since(&root).unwrap_or(now_ms() - DAY_MS))
+            }
+            _ => None,
+        };
+        (result, since)
+    })
+    .await
+    .map_err(|e| format!("memory_failed: {e}"))?;
+    let (unchanged, since) = match checked {
+        (Err(error), Some(since)) => (error, since),
+        (done, _) => return done,
+    };
+    let said = said(client, since).await?;
+    match said["said"].as_array().map_or(0, Vec::len) {
+        0 => Err(format!("{unchanged}, and the person wrote nothing since")),
+        _ => Ok(json!({"changed": true, "said": true})),
+    }
 }
 
 /// [`changed`], reaching the daemon with `client` only when memory alone

@@ -810,10 +810,21 @@ impl Invocation {
         crate::daemon_paths(self.store.clone(), self.socket.clone())
     }
 
-    /// The shell an automation the call adds is added from: the agent's.
+    /// The shell an automation the call adds is added from: the agent's,
+    /// carrying its working folder and daemon paths when run in-process
+    /// inside the tool host.
     fn shell(&self) -> crate::trigger::Shell {
+        let absolute = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone());
         crate::trigger::Shell {
             agent: self.bot_id.map(|id| (self.bot.clone(), id)),
+            dir: (!self.pwd.as_os_str().is_empty()).then(|| self.pwd.clone()),
+            daemon: (self.store.is_some() || self.socket.is_some()).then(|| {
+                crate::trigger::Daemon {
+                    store: self.store.as_ref().map(absolute),
+                    socket: self.socket.as_ref().map(absolute),
+                }
+            }),
+            resolved: None,
         }
     }
 
@@ -826,6 +837,64 @@ impl Invocation {
             self.store.as_ref().map(|store| store.display().to_string()),
         )
     }
+}
+
+/// A daemon connection held by an in-process tool: either borrowed from the
+/// tool host (`Shared`, never closed here) or opened for a standalone
+/// `sonny tool NAME` invocation (`Owned`, closed when done).
+enum DaemonClient {
+    Shared(Arc<Client>),
+    Owned(Arc<Client>),
+}
+
+impl DaemonClient {
+    fn as_client(&self) -> &Arc<Client> {
+        match self {
+            Self::Shared(client) | Self::Owned(client) => client,
+        }
+    }
+
+    async fn close_if_owned(self) {
+        if let Self::Owned(client) = self {
+            client.close().await;
+        }
+    }
+}
+
+async fn bot_record_on(client: &Client, name: &str) -> Option<Value> {
+    let page = client
+        .request("bots", json!({"name": name, "limit": 1}))
+        .await
+        .ok()?;
+    page["bots"]
+        .as_array()?
+        .iter()
+        .find(|bot| bot["name"] == name)
+        .cloned()
+}
+
+async fn bot_gone_on(client: &Client, name: &str, id: Option<i64>) -> bool {
+    let Ok(page) = client
+        .request("bots", json!({"name": name, "limit": 1}))
+        .await
+    else {
+        return false;
+    };
+    let Some(bots) = page["bots"].as_array() else {
+        return false;
+    };
+    let found = bots.iter().find(|bot| {
+        bot["name"] == name && id.is_none_or(|id| bot["bot_id"].as_i64().is_none_or(|i| i == id))
+    });
+    found.is_none_or(|bot| !bot["closed_ms"].is_null())
+}
+
+async fn bot_profile_on(client: &Client, name: &str, id: Option<i64>) -> Option<String> {
+    let bot = bot_record_on(client, name).await?;
+    if id.is_some_and(|id| bot["bot_id"].as_i64().is_some_and(|i| i != id)) {
+        return None;
+    }
+    bot["profile"].as_str().map(str::to_owned)
 }
 
 /// `sonny tool NAME`, as the tool host runs it for one call: its
@@ -856,9 +925,31 @@ pub fn answer_here(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn spawn_blocking_work<T, F>(mutates: bool, f: F) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match mutates {
+        true => agent_client::cancel::spawn_blocking_mutation(f).await,
+        false => tokio::task::spawn_blocking(f).await,
+    }
+}
+
 /// One call of Sonny's tool `name`, from the agent `invocation` names and
 /// in its folder.
 async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answer {
+    called_with(None, invocation, name, arguments).await
+}
+
+/// [`called`], optionally reusing the tool host's connected `client`
+/// in-process and keeping blocking filesystem work off the runtime thread.
+async fn called_with(
+    client: Option<&Arc<Client>>,
+    invocation: &Invocation,
+    name: &str,
+    arguments: &Value,
+) -> Answer {
     let here = invocation.folder.clone();
     let text = |key: &str| arguments[key].as_str().map(str::to_owned);
     if invocation.bot.is_empty() {
@@ -1152,6 +1243,9 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             .map_err(|e| ("task_not_removed", e))
         }
         SHOW => crate::show(
+            client.map(Arc::as_ref),
+            invocation.store.as_deref(),
+            invocation.socket.as_deref(),
             &caller,
             &text("agent").unwrap_or_default(),
             text("split"),
@@ -1160,121 +1254,190 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         .await
         .map(|shown| shown.to_string())
         .map_err(|e| ("not_shown", e)),
-        PROJECT => crate::project::add(&caller, Some(&invocation.model), arguments)
-            .await
-            .map(|made| made.to_string())
-            .map_err(|e| ("project_not_made", e)),
+        PROJECT => crate::project::add(
+            client.map(Arc::as_ref),
+            invocation.store.as_deref(),
+            invocation.socket.as_deref(),
+            (!invocation.pwd.as_os_str().is_empty()).then_some(invocation.pwd.as_path()),
+            &caller,
+            Some(&invocation.model),
+            arguments,
+        )
+        .await
+        .map(|made| made.to_string())
+        .map_err(|e| ("project_not_made", e)),
         FOLLOWS => {
             let (store, _) = invocation.daemon().map_err(|e| ("no_store", e))?;
             let caller_id = invocation.bot_id;
-            let sources = crate::lookout::sources::names();
-            let alone = |key: &str| {
-                let others = ["add", "remove", "test", "read", "source"]
-                    .iter()
-                    .any(|other| {
-                        *other != key && arguments.get(*other).is_some_and(|v| !v.is_null())
-                    });
-                match others {
-                    true => Err(("follow_refused", format!("{key} takes a name alone"))),
-                    false => Ok(()),
+            let arguments = arguments.clone();
+            let mutates = (arguments.get("add").is_some_and(|v| !v.is_null())
+                && arguments["test"] != true)
+                || arguments["remove"].is_string();
+            spawn_blocking_work(mutates, move || {
+                if mutates && agent_client::cancel::is_cancelled() {
+                    return Err(("tool_unserved", "cancelled".to_owned()));
                 }
-            };
-            if let Some(name) = arguments.get("read").filter(|read| !read.is_null()) {
-                alone("read")?;
-                let name = (name.as_str())
-                    .ok_or(("follow_refused", "read takes a follow's name".to_owned()))?;
-                return crate::lookout::subs::read_one(&store, &caller, caller_id, name, &sources)
+                let sources = crate::lookout::sources::names();
+                let alone = |key: &str| {
+                    let others = ["add", "remove", "test", "read", "source"]
+                        .iter()
+                        .any(|other| {
+                            *other != key && arguments.get(*other).is_some_and(|v| !v.is_null())
+                        });
+                    match others {
+                        true => Err(("follow_refused", format!("{key} takes a name alone"))),
+                        false => Ok(()),
+                    }
+                };
+                if let Some(name) = arguments.get("read").filter(|read| !read.is_null()) {
+                    alone("read")?;
+                    let name = (name.as_str())
+                        .ok_or(("follow_refused", "read takes a follow's name".to_owned()))?;
+                    return crate::lookout::subs::read_one(
+                        &store, &caller, caller_id, name, &sources,
+                    )
                     .map(|read| read.to_string())
                     .map_err(|e| ("follow_refused", e));
-            }
-            if let Some(name) = arguments.get("source").filter(|source| !source.is_null()) {
-                alone("source")?;
-                let name = (name.as_str())
-                    .ok_or(("follow_refused", "source takes a source's name".to_owned()))?;
-                return crate::lookout::subs::source(&store, &caller, caller_id, name, &sources)
+                }
+                if let Some(name) = arguments.get("source").filter(|source| !source.is_null()) {
+                    alone("source")?;
+                    let name = (name.as_str())
+                        .ok_or(("follow_refused", "source takes a source's name".to_owned()))?;
+                    return crate::lookout::subs::source(
+                        &store, &caller, caller_id, name, &sources,
+                    )
                     .map(|mut read| {
                         crate::lookout::sources::say_wants(&mut read);
                         crate::mcp_events::say_events(&mut read);
                         read.to_string()
                     })
                     .map_err(|e| ("follow_refused", e));
-            }
-            // What an MCP server's events cannot be followed by, said now.
-            if let Some(add) = arguments.get("add") {
-                crate::mcp_events::check_follow(add).map_err(|e| ("follow_refused", e))?;
-            }
-            if arguments["test"] == true {
-                let Some(add) = arguments.get("add") else {
-                    return Err(("follow_refused", "test tries an add".into()));
+                }
+                // What an MCP server's events cannot be followed by, said now.
+                if let Some(add) = arguments.get("add") {
+                    crate::mcp_events::check_follow(add).map_err(|e| ("follow_refused", e))?;
+                }
+                if arguments["test"] == true {
+                    let Some(add) = arguments.get("add") else {
+                        return Err(("follow_refused", "test tries an add".into()));
+                    };
+                    return crate::lookout::subs::tried(&store, &caller, add, &sources)
+                        .map(|tried| tried.to_string())
+                        .map_err(|e| ("follow_refused", e));
+                }
+                let (add, remove) = (arguments.get("add"), arguments["remove"].as_str());
+                let said = match add.is_some() || remove.is_some() {
+                    true => {
+                        if agent_client::cancel::is_cancelled() {
+                            return Err(("tool_unserved", "cancelled".to_owned()));
+                        }
+                        crate::lookout::subs::change(
+                            &store, &caller, caller_id, add, remove, &sources,
+                        )
+                    }
+                    false => {
+                        let from = arguments["from"].as_u64().unwrap_or(0) as usize;
+                        crate::lookout::subs::listing(&store, &caller, caller_id, &sources, from)
+                    }
                 };
-                return crate::lookout::subs::tried(&store, &caller, add, &sources)
-                    .map(|tried| tried.to_string())
-                    .map_err(|e| ("follow_refused", e));
-            }
-            let (add, remove) = (arguments.get("add"), arguments["remove"].as_str());
-            let said = match add.is_some() || remove.is_some() {
-                true => {
-                    crate::lookout::subs::change(&store, &caller, caller_id, add, remove, &sources)
-                }
-                false => {
-                    let from = arguments["from"].as_u64().unwrap_or(0) as usize;
-                    crate::lookout::subs::listing(&store, &caller, caller_id, &sources, from)
-                }
-            };
-            said.map(|said| said.to_string())
-                .map_err(|e| ("follow_refused", e))
+                said.map(|said| said.to_string())
+                    .map_err(|e| ("follow_refused", e))
+            })
+            .await
+            .map_err(|e| ("tool_failed", e.to_string()))?
         }
         name if name == crate::live::TOOL => {
             let template = (arguments["markdown"].as_str())
-                .ok_or(("invalid_arguments", "markdown is required".to_owned()))?;
+                .ok_or(("invalid_arguments", "markdown is required".to_owned()))?
+                .to_owned();
             let (store, _) = invocation.daemon().map_err(|e| ("no_store", e))?;
-            let data = crate::template::Data {
-                store: Some(store),
-                sources: crate::template::configured_sources(),
-                folder: here,
-                // The host does not read where the tasks stand: the answer
-                // says a block that reads them fills only in the window.
-                tasks: Default::default(),
-                now: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64),
-            };
-            crate::live::answer(template, &data)
+            tokio::task::spawn_blocking(move || {
+                let data = crate::template::Data {
+                    store: Some(store),
+                    sources: crate::template::configured_sources(),
+                    folder: here,
+                    // The host does not read where the tasks stand: the answer
+                    // says a block that reads them fills only in the window.
+                    tasks: Default::default(),
+                    now: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64),
+                };
+                crate::live::answer(&template, &data)
+            })
+            .await
+            .map_err(|e| ("tool_failed", e.to_string()))?
         }
         name if name == crate::margin::TOOL => {
             let (store, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
-            let (client, _events) = Client::connect(&socket)
-                .await
-                .map_err(|e| ("margin_unread", e.to_string()))?;
+            let daemon = match client {
+                Some(client) => DaemonClient::Shared(Arc::clone(client)),
+                None => DaemonClient::Owned(
+                    Client::connect(&socket)
+                        .await
+                        .map_err(|e| ("margin_unread", e.to_string()))?
+                        .0,
+                ),
+            };
             // The margin is the conversation's whose turn called it, a side
             // chat's its own.
             let bot = invocation.call_bot.clone();
-            crate::margin::answer(&client, &store, &bot, arguments).await
+            let answer = crate::margin::answer(daemon.as_client(), &store, &bot, arguments).await;
+            daemon.close_if_owned().await;
+            answer
         }
-        MEMORY if arguments["said"] == true => crate::said::read(arguments["since_ms"].as_i64())
-            .await
+        MEMORY if arguments["said"] == true => {
+            let since_ms = arguments["since_ms"].as_i64();
+            match client {
+                Some(client) => crate::said::read_on(client, since_ms).await,
+                None => crate::said::read(since_ms).await,
+            }
             .map(|said| said.to_string())
-            .map_err(|e| ("memory_refused", e)),
+            .map_err(|e| ("memory_refused", e))
+        }
         MEMORY => {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or(("memory_refused", "no HOME".to_owned()))?;
-            // A task in a folder of its own works for its lead's project,
-            // and a live fact's file blanks read its own folder.
-            let project = crate::task::source_folder(&here).unwrap_or_else(|| here.clone());
             if arguments["changed"] == true {
-                return crate::said::changed(&home, &project)
-                    .await
+                let project = tokio::task::spawn_blocking(move || {
+                    crate::task::source_folder(&here).unwrap_or(here)
+                })
+                .await
+                .map_err(|e| ("tool_failed", e.to_string()))?;
+                let done = match client {
+                    Some(client) => crate::said::changed_with(client, &home, &project).await,
+                    None => crate::said::changed(&home, &project).await,
+                };
+                return done
                     .map(|said| said.to_string())
                     .map_err(|e| ("memory_refused", e));
             }
             let by = invocation.memory_caller();
-            agent_client::memory::call_in_as(&home, &project, &here, arguments, by.as_deref())
-                .map(|said| said.to_string())
-                .map_err(|e| refused_as("memory_refused", e))
+            let arguments = arguments.clone();
+            let mutates = arguments["save"].is_object()
+                || arguments["remove"].is_string()
+                || arguments["index"] == true
+                || arguments["read"].is_string();
+            spawn_blocking_work(mutates, move || {
+                if mutates && agent_client::cancel::is_cancelled() {
+                    return Err(("tool_unserved", "cancelled".to_owned()));
+                }
+                // A task in a folder of its own works for its lead's project,
+                // and a live fact's file blanks read its own folder.
+                let project = crate::task::source_folder(&here).unwrap_or_else(|| here.clone());
+                agent_client::memory::call_in_as(&home, &project, &here, &arguments, by.as_deref())
+                    .map(|said| said.to_string())
+                    .map_err(|e| refused_as("memory_refused", e))
+            })
+            .await
+            .map_err(|e| ("tool_failed", e.to_string()))?
         }
         COMMONS => {
-            if !crate::commons::on() {
+            let on = tokio::task::spawn_blocking(crate::commons::on)
+                .await
+                .map_err(|e| ("tool_failed", e.to_string()))?;
+            if !on {
                 return Err(("commons_refused", "the commons is off".to_owned()));
             }
             let home = std::env::var_os("HOME")
@@ -1283,71 +1446,159 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             let caller_id = invocation.bot_id;
             // The model its turn runs, as the host set it for the call.
             let model = Some(invocation.model.clone());
-            if arguments["post"].is_object() {
-                crate::commons::recount(&home).await;
+            let is_post = arguments["post"].is_object();
+            let is_reply = arguments["reply"].is_object();
+            if is_post {
+                match client {
+                    Some(client) => crate::commons::recount_on(client, &home).await,
+                    None => crate::commons::recount(&home).await,
+                }
             }
             // What the answer shows counts for the conversation it reaches:
             // a side chat reads on its own, though it signs as its agent.
-            let reader = crate::commons::who(
-                &invocation.call_bot.clone(),
-                invocation.call_bot_id.or(caller_id),
-            );
+            let reader =
+                crate::commons::who(&invocation.call_bot, invocation.call_bot_id.or(caller_id));
             // The project the agent is named in, as its tasks are: only a
             // post or a reply writes it, so a read asks no one.
-            let project = (arguments["post"].is_object() || arguments["reply"].is_object())
-                .then(|| Line::of(&caller, &here).project);
+            let project = if is_post || is_reply {
+                match client {
+                    Some(client) => Some(Line::of_on(client, &caller, &here).await.project),
+                    None => {
+                        let (caller_owned, here_owned) = (caller.clone(), here.clone());
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                Line::of(&caller_owned, &here_owned).project
+                            })
+                            .await
+                            .map_err(|e| ("tool_failed", e.to_string()))?,
+                        )
+                    }
+                }
+            } else {
+                None
+            };
             // Whom reserved work is for: the profile it was made as, asked
             // only of one taking work.
-            let profile = (arguments["reply"]["do"] == "take")
-                .then(|| crate::task::profile(&caller, caller_id))
-                .flatten();
-            let as_caller = crate::board::Caller {
-                name: &caller,
-                id: caller_id,
-                reader: &reader,
-                model: model.as_deref(),
-                project: project.as_deref(),
-                profile: profile.as_deref(),
-                lead: crate::project::is_lead(&caller),
-                folder: Some(&here),
+            let profile = if arguments["reply"]["do"] == "take" {
+                match client {
+                    Some(client) => bot_profile_on(client, &caller, caller_id).await,
+                    None => {
+                        let caller_owned = caller.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::task::profile(&caller_owned, caller_id)
+                        })
+                        .await
+                        .map_err(|e| ("tool_failed", e.to_string()))?
+                    }
+                }
+            } else {
+                None
             };
-            let mut said = crate::commons::call_as(&home, &as_caller, arguments, &|holder, id| {
-                crate::task::gone(holder, id)
-            })
-            .map_err(|e| ("commons_refused", e))?;
-            // Posting in a thread follows it for the agent, in its store,
-            // and the answer says how its posts will reach the agent: the
-            // follow is how they do, the invite only how it came.
-            if (arguments["post"].is_object() || arguments["reply"].is_object())
-                && let Some(thread) = said["thread"].as_str().map(str::to_owned)
-                && let Ok((store, _)) = invocation.daemon()
-            {
-                // Work's thread is followed for why the agent is there,
-                // and work opened or taken follows its board.
-                let on_board = (crate::board::on())
-                    .then(|| crate::board::follows(&store, &caller, caller_id, arguments, &said))
-                    .flatten();
-                if let Some(subscribed) =
-                    crate::commons::subscribed(&store, &caller, caller_id, &thread, on_board)
+            let store = invocation.daemon().ok().map(|(store, _)| store);
+            let shared = client.map(|c| (Arc::clone(c), tokio::runtime::Handle::current()));
+            let (home_owned, caller_owned, here_owned, arguments_owned, store_owned) = (
+                home.clone(),
+                caller.clone(),
+                here.clone(),
+                arguments.clone(),
+                store.clone(),
+            );
+            let mutates = is_post || is_reply || arguments["read"].is_string();
+            let (mut said, ask_for, mentioned) = spawn_blocking_work(mutates, move || {
+                if mutates && agent_client::cancel::is_cancelled() {
+                    return Err(("tool_unserved", "cancelled".to_owned()));
+                }
+                let as_caller = crate::board::Caller {
+                    name: &caller_owned,
+                    id: caller_id,
+                    reader: &reader,
+                    model: model.as_deref(),
+                    project: project.as_deref(),
+                    profile: profile.as_deref(),
+                    lead: crate::project::is_lead(&caller_owned),
+                    folder: Some(&here_owned),
+                };
+                let mut said = crate::commons::call_as(
+                    &home_owned,
+                    &as_caller,
+                    &arguments_owned,
+                    &|holder, id| match &shared {
+                        Some((client, handle)) => handle.block_on(bot_gone_on(client, holder, id)),
+                        None => crate::task::gone(holder, id),
+                    },
+                )
+                .map_err(|e| ("commons_refused", e))?;
+                // Posting in a thread follows it for the agent, in its store,
+                // and the answer says how its posts will reach the agent: the
+                // follow is how they do, the invite only how it came.
+                let mut ask_for: Vec<String> = Vec::new();
+                let mut mentioned: Vec<String> = Vec::new();
+                if (is_post || is_reply)
+                    && !agent_client::cancel::is_cancelled()
+                    && let Some(thread) = said["thread"].as_str().map(str::to_owned)
+                    && let Some(store) = store_owned.as_deref()
                 {
-                    said["follow"] = subscribed;
+                    // Work's thread is followed for why the agent is there,
+                    // and work opened or taken follows its board.
+                    let on_board = (crate::board::on())
+                        .then(|| {
+                            crate::board::follows(
+                                store,
+                                &caller_owned,
+                                caller_id,
+                                &arguments_owned,
+                                &said,
+                            )
+                        })
+                        .flatten();
+                    if let Some(subscribed) = crate::commons::subscribed(
+                        store,
+                        &caller_owned,
+                        caller_id,
+                        &thread,
+                        on_board,
+                    ) {
+                        said["follow"] = subscribed;
+                    }
+                    said.as_object_mut().map(|said| said.remove("dropped_from"));
+                    // Work that opened, or was given whom it is for, asks them.
+                    ask_for = (said.as_object_mut())
+                        .and_then(|said| said.remove(crate::board::ASK_FOR))
+                        .and_then(|threads| serde_json::from_value(threads).ok())
+                        .unwrap_or_default();
+                    // Each agent a post names as @NAME, open or closed, hears it once.
+                    mentioned = crate::board::mentioned(&arguments_owned, &caller_owned);
                 }
-                said.as_object_mut().map(|said| said.remove("dropped_from"));
-                // Work that opened, or was given whom it is for, asks them.
-                let ask_for: Vec<String> = (said.as_object_mut())
-                    .and_then(|said| said.remove(crate::board::ASK_FOR))
-                    .and_then(|threads| serde_json::from_value(threads).ok())
-                    .unwrap_or_default();
+                Ok::<_, (&'static str, String)>((said, ask_for, mentioned))
+            })
+            .await
+            .map_err(|e| ("tool_failed", e.to_string()))??;
+            if let Some(store) = store.as_deref()
+                && !agent_client::cancel::current().is_some_and(|c| c.is_cancelled())
+            {
                 if !ask_for.is_empty() {
-                    said["asked"] =
-                        json!(crate::commons::ask_for(&home, &store, &ask_for, &caller).await);
+                    let asked = match client {
+                        Some(client) => {
+                            crate::commons::ask_for_on(client, &home, store, &ask_for, &caller)
+                                .await
+                        }
+                        None => crate::commons::ask_for(&home, store, &ask_for, &caller).await,
+                    };
+                    said["asked"] = json!(asked);
                 }
-                // Each agent a post names as @NAME, open or closed, hears it once.
-                let mentioned = crate::board::mentioned(arguments, &caller);
                 if !mentioned.is_empty() {
-                    said["mentioned"] = json!(
-                        crate::commons::mention(&home, &store, &said, &caller, &mentioned).await
-                    );
+                    let told = match client {
+                        Some(client) => {
+                            crate::commons::mention_on(
+                                client, &home, store, &said, &caller, &mentioned,
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::commons::mention(&home, store, &said, &caller, &mentioned).await
+                        }
+                    };
+                    said["mentioned"] = json!(told);
                 }
             }
             // A new thread's `invite` goes back to the tool host, which
@@ -1357,19 +1608,29 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         crate::asks::CLOSE => {
             // The bot whose history holds the ask: a side chat's own.
             let asker = invocation.call_bot.clone();
-            crate::asks::served_close(arguments, &asker)
-                .await
-                .map_err(|e| ("ask_close_refused", e))
+            match client {
+                Some(client) => crate::asks::served_close_on(client, arguments, &asker).await,
+                None => crate::asks::served_close(arguments, &asker).await,
+            }
+            .map_err(|e| ("ask_close_refused", e))
         }
         // With no question, what was asked: the caller's lead's tree, as
         // `sonny ask list` reads it from the agent's shell.
         crate::asks::TOOL if crate::asks::lists(arguments) => {
-            let (_, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
-            let (client, _events) = Client::connect(&socket)
-                .await
-                .map_err(|e| ("ask_list_unread", e.to_string()))?;
-            let listed = crate::asked::served(&client, &caller, arguments).await;
-            client.close().await;
+            let daemon = match client {
+                Some(client) => DaemonClient::Shared(Arc::clone(client)),
+                None => {
+                    let (_, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
+                    DaemonClient::Owned(
+                        Client::connect(&socket)
+                            .await
+                            .map_err(|e| ("ask_list_unread", e.to_string()))?
+                            .0,
+                    )
+                }
+            };
+            let listed = crate::asked::served(daemon.as_client(), &caller, arguments).await;
+            daemon.close_if_owned().await;
             listed.map(|listed| listed.to_string()).map_err(|e| {
                 let detail = e.strip_prefix("ask_list_unread: ").unwrap_or(&e);
                 ("ask_list_unread", detail.to_owned())
@@ -1387,7 +1648,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             ))
         }
         crate::asks::TOOL => {
-            // A deadline is a trigger, whose add runs on a runtime of its own.
+            // A deadline is a trigger, whose add runs off the runtime thread.
             // Its card is in the history of the bot that asked, a side chat
             // included, so the deadline is that bot's, not its source's.
             let (arguments, call) = (arguments.clone(), Some(invocation.call.clone()));
@@ -1395,8 +1656,18 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             let (Some(call), Some(turn)) = (call, invocation.turn) else {
                 return Err(("no_caller", "the call names no turn".into()));
             };
-            let shell = invocation.shell();
-            tokio::task::spawn_blocking(move || {
+            let mut shell = invocation.shell();
+            if let Some(client) = client
+                && arguments["question"].is_string()
+                && arguments["why"].is_string()
+            {
+                shell.resolved =
+                    Some(crate::trigger::resolve_add(client, shell.agent.clone(), None).await);
+            }
+            agent_client::cancel::spawn_blocking_mutation(move || {
+                if agent_client::cancel::is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
                 crate::asks::served(&arguments, &asker, turn, &call, &shell)
             })
             .await
@@ -1406,18 +1677,43 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         AUTOMATIONS => {
             // The daemon's store says whose automations are the caller's:
             // its id there, as fires deliver to it.
-            let client = match invocation.daemon() {
-                Ok((_, socket)) => Client::connect(&socket).await.ok().map(|(c, _)| c),
-                Err(_) => None,
+            let daemon = match client {
+                Some(client) => Some(DaemonClient::Shared(Arc::clone(client))),
+                None => match invocation.daemon() {
+                    Ok((_, socket)) => Client::connect(&socket)
+                        .await
+                        .ok()
+                        .map(|(c, _)| DaemonClient::Owned(c)),
+                    Err(_) => None,
+                },
             };
             let caller = crate::trigger::Caller {
                 id: invocation.bot_id,
-                store: client.as_ref().and_then(|c| c.store()).map(str::to_owned),
+                store: daemon
+                    .as_ref()
+                    .and_then(|d| d.as_client().store())
+                    .map(str::to_owned),
             };
-            // A trigger's add runs on a runtime of its own.
             let from = arguments["from"].as_u64().unwrap_or(0) as usize;
-            let (arguments, shell) = (arguments.clone(), invocation.shell());
-            let mut said = tokio::task::spawn_blocking(move || {
+            let mut shell = invocation.shell();
+            if let Some(add) = arguments.get("add").filter(|v| v.is_object())
+                && let Some(daemon) = daemon.as_ref()
+            {
+                let asked_bot = add["agent"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                shell.resolved = Some(
+                    crate::trigger::resolve_add(daemon.as_client(), shell.agent.clone(), asked_bot)
+                        .await,
+                );
+            }
+            let arguments = arguments.clone();
+            let mutates = !looks(&arguments);
+            let mut said = spawn_blocking_work(mutates, move || {
+                if mutates && agent_client::cancel::is_cancelled() {
+                    return Err("automation_cancelled: cancelled".to_owned());
+                }
                 crate::trigger::tool(&arguments, &caller, &shell)
             })
             .await
@@ -1427,13 +1723,22 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // `/background` shows them; without the daemon, as the files say.
             // Only a trigger made on this daemon's store: a turn handle names
             // a bot and a turn, which another store's daemon has its own of.
-            if let Some(client) = client {
-                let ours: Vec<Value> = match (client.store(), crate::trigger::Places::home()) {
-                    (Some(store), Ok(places)) => crate::trigger::on_store(&places, store)
-                        .into_iter()
-                        .map(|(row, _)| row["name"].clone())
-                        .collect(),
-                    _ => Vec::new(),
+            if let Some(daemon) = daemon {
+                let client = daemon.as_client();
+                let store_id = client.store().map(str::to_owned);
+                let ours: Vec<Value> = match store_id.clone() {
+                    Some(store) => {
+                        tokio::task::spawn_blocking(move || match crate::trigger::Places::home() {
+                            Ok(places) => crate::trigger::on_store(&places, &store)
+                                .into_iter()
+                                .map(|(row, _)| row["name"].clone())
+                                .collect(),
+                            Err(_) => Vec::new(),
+                        })
+                        .await
+                        .unwrap_or_default()
+                    }
+                    None => Vec::new(),
                 };
                 let mut rows: Vec<&mut Value> = if said["automations"].is_array() {
                     (said["automations"].as_array_mut().into_iter().flatten()).collect()
@@ -1447,15 +1752,23 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                     .iter()
                     .filter_map(|row| crate::trigger::sent(row))
                     .collect();
-                let ended = crate::trigger::ended(&client, handles).await;
+                let ended = crate::trigger::ended(client, handles).await;
                 for row in rows {
                     crate::trigger::with_turn(row, &ended);
                 }
-                if let (Some(store), Ok(places)) = (client.store(), crate::trigger::Places::home())
+                if let Some(store) = store_id
+                    && !ended.is_empty()
                 {
-                    crate::trigger::forget_done(&places, store, &ended);
+                    let _ = agent_client::cancel::spawn_blocking_mutation(move || {
+                        if !agent_client::cancel::is_cancelled()
+                            && let Ok(places) = crate::trigger::Places::home()
+                        {
+                            crate::trigger::forget_done(&places, &store, &ended);
+                        }
+                    })
+                    .await;
                 }
-                client.close().await;
+                daemon.close_if_owned().await;
             }
             // A listing shows each one's line, as many as fit now that
             // they say how their turns ended; read shows one whole.
@@ -1464,7 +1777,13 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             }
             Ok(said.to_string())
         }
-        _ => Err(("unknown_tool", unknown(name))),
+        _ => {
+            let name = name.to_owned();
+            let detail = tokio::task::spawn_blocking(move || unknown(&name))
+                .await
+                .map_err(|e| ("tool_failed", e.to_string()))?;
+            Err(("unknown_tool", detail))
+        }
     }
 }
 
@@ -1513,22 +1832,63 @@ impl Line {
                 crate::task::record_of_bot(at["created_by"].as_str()?)
             })
         });
-        let lead_name = lead.as_ref().and_then(|lead| lead["name"].as_str());
-        let side_of = (record.as_ref())
-            .and_then(crate::side_copy)
-            .map(str::to_owned);
+        Self::from_records(caller, here, record.as_ref(), lead.as_ref())
+    }
+
+    /// [`Line::of`] over an already-connected `client`, without spawning
+    /// `agent ls` subprocesses.
+    async fn of_on(client: &Client, caller: &str, here: &Path) -> Line {
+        let record = bot_record_on(client, caller).await;
+        let lead = match &record {
+            Some(record) => {
+                let mut at = record.clone();
+                let mut found = None;
+                for _ in 0..256 {
+                    if crate::project::is_lead_record(&at) {
+                        found = Some(at);
+                        break;
+                    }
+                    let Some(by) = at["created_by"].as_str() else {
+                        break;
+                    };
+                    match bot_record_on(client, by).await {
+                        Some(next)
+                            if at["created_by_id"].is_null()
+                                || next["bot_id"].is_null()
+                                || next["bot_id"] == at["created_by_id"] =>
+                        {
+                            at = next
+                        }
+                        _ => break,
+                    }
+                }
+                found
+            }
+            None => None,
+        };
+        Self::from_records(caller, here, record.as_ref(), lead.as_ref())
+    }
+
+    fn from_records(
+        caller: &str,
+        here: &Path,
+        record: Option<&Value>,
+        lead: Option<&Value>,
+    ) -> Line {
+        let lead_name = lead.and_then(|lead| lead["name"].as_str());
+        let side_of = record.and_then(crate::side_copy).map(str::to_owned);
         // The lead itself, or a side chat of it, which starts its tasks
         // as the lead does.
         let leads = lead_name.is_some()
-            && (record.as_ref().and_then(|r| r["name"].as_str()) == lead_name
+            && (record.and_then(|r| r["name"].as_str()) == lead_name
                 || side_of.as_deref() == lead_name);
         let depth = match leads {
             true => 0,
-            false => (record.as_ref())
+            false => record
                 .and_then(|record| record["depth"].as_u64())
                 .unwrap_or(0),
         };
-        let lead = lead.as_ref().and_then(|lead| {
+        let lead = lead.and_then(|lead| {
             let name = lead["name"].as_str()?;
             let folder = lead["workspace"].as_str().filter(|f| !f.is_empty())?;
             Some((name.to_owned(), PathBuf::from(folder)))
@@ -1817,6 +2177,7 @@ enum Job {
     /// The call's `bot`, `turn` and `call_id` in `asked`, to answer it.
     Running {
         job: tokio::task::AbortHandle,
+        cancel: agent_client::cancel::Cancel,
         asked: Value,
     },
     Answered(Value),
@@ -1827,6 +2188,9 @@ enum Job {
 #[derive(Default)]
 struct Calls {
     jobs: HashMap<(i64, String), Job>,
+    /// Calls stopped by a pause or lost events whose in-process blocking
+    /// mutations must settle before `hand_in` reports them stopped.
+    settling: HashMap<(i64, String), agent_client::cancel::Cancel>,
     paused: bool,
     /// Live `tool_started` calls waiting for direct dispatch without a full
     /// `tool_calls(after: 0)` listing.
@@ -1879,6 +2243,7 @@ impl Calls {
     /// before could still start it again.
     fn retire(&mut self, key: &(i64, String)) {
         self.jobs.remove(key);
+        self.settling.remove(key);
         self.lifted.remove(key);
         self.retired.insert(key.clone(), self.looks);
     }
@@ -1898,7 +2263,8 @@ impl Calls {
 
     /// Stop what the call `key` runs, and let it go.
     fn stop(&mut self, key: &(i64, String)) {
-        if let Some(Job::Running { job, .. }) = self.jobs.get(key) {
+        if let Some(Job::Running { job, cancel, .. }) = self.jobs.get(key) {
+            cancel.cancel();
             job.abort();
         }
         self.retire(key);
@@ -1940,19 +2306,24 @@ fn hold(serving: &Serving, paused: bool, why: (&str, &str)) {
     let pausing = paused && !calls.paused;
     calls.paused = paused;
     if paused {
-        for job in calls.jobs.values_mut() {
+        let mut to_settle = Vec::new();
+        for (key, job) in calls.jobs.iter_mut() {
             let Job::Running {
                 job: running,
+                cancel,
                 asked,
             } = job
             else {
                 continue;
             };
+            cancel.cancel();
             running.abort();
+            to_settle.push((key.clone(), cancel.clone()));
             let mut asked = asked.clone();
             asked["error"] = json!({"code": why.0, "detail": why.1});
             *job = Job::Answered(asked);
         }
+        calls.settling.extend(to_settle);
     }
     // A pause halts every waiting call, also one not started yet that a
     // listing read before it names.
@@ -2190,17 +2561,32 @@ pub enum Admitted {
     Wait(std::pin::Pin<Box<dyn std::future::Future<Output = Place> + Send>>),
 }
 
+/// Whether `name` with `arguments` runs in-process inside the tool host rather
+/// than in a `sonny tool NAME` subprocess.
+///
+/// `start_task`, `remove_task`, and `memory` `cleanup` stay in their own
+/// subprocess so they run in a dedicated process group (`Group`): interrupting
+/// a turn or timing out SIGKILLs `.agents/setup` and synchronous `git`
+/// mutation trees cleanly, and their CLI steps keep the caller's cwd and
+/// environment without ever mutating the host process.
+fn runs_in_process(name: &str, arguments: &Value) -> bool {
+    match name {
+        START | REMOVE => false,
+        MEMORY if arguments["cleanup"].is_string() => false,
+        _ => true,
+    }
+}
+
 /// Whether `call` runs a process, and so needs a place in the budget
-/// before it is taken. The rest run in no place: a script the script host
-/// takes or refuses at once, and a browser command, which waits for its
-/// own place in the budget's queue, one command at a time.
+/// before it is taken. Only `start_task`, `remove_task`, and `memory`
+/// `cleanup` spawn a `sonny tool NAME` subprocess; the other built-in tools
+/// run in-process inside the host, and scripts and browser commands take
+/// their own places.
 fn needs_place(call: &Value) -> bool {
     match call["name"].as_str() {
-        Some(
-            EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL | crate::problems::TOOL,
-        ) => false,
-        Some(AUTOMATIONS) => looks(&call["arguments"]),
-        _ => true,
+        Some(START | REMOVE) => true,
+        Some(MEMORY) => call["arguments"]["cleanup"].is_string(),
+        _ => false,
     }
 }
 
@@ -2522,7 +2908,8 @@ fn take<Run, Ran>(
         let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
         let take = base.clone();
         let journals = calls.journals.clone();
-        let job = tokio::spawn(async move {
+        let cancel = agent_client::cancel::Cancel::new();
+        let job = tokio::spawn(agent_client::cancel::scope(cancel.clone(), async move {
             // Its place goes with the job, whichever way it ends, and only
             // then is the next look woken: locals drop in reverse.
             let _freed = freed;
@@ -2625,9 +3012,16 @@ fn take<Run, Ran>(
             if !hand_in(&client, &serving, &key).await {
                 nudge.notify_one();
             }
-        });
+        }));
         let job = job.abort_handle();
-        calls.jobs.insert(held, Job::Running { job, asked: base });
+        calls.jobs.insert(
+            held,
+            Job::Running {
+                job,
+                cancel,
+                asked: base,
+            },
+        );
     }
 }
 
@@ -2637,10 +3031,17 @@ fn take<Run, Ran>(
 /// store that could not write, keeps it to be handed in again. Whether
 /// it is let go.
 async fn hand_in(client: &Client, serving: &Serving, key: &(i64, String)) -> bool {
-    let asked = match serving.lock().unwrap().jobs.get(key) {
-        Some(Job::Answered(asked)) => asked.clone(),
-        _ => return true,
+    let (asked, settling) = {
+        let calls = serving.lock().unwrap();
+        let Some(Job::Answered(asked)) = calls.jobs.get(key) else {
+            return true;
+        };
+        (asked.clone(), calls.settling.get(key).cloned())
     };
+    if let Some(cancel) = settling {
+        cancel.wait_settled().await;
+        serving.lock().unwrap().settling.remove(key);
+    }
     let taken = match client.request("tool_result", asked).await {
         Ok(_) => true,
         Err(error) => wants_none(&error.code),
@@ -2877,8 +3278,8 @@ async fn automate(
     place: Place,
 ) -> Answer {
     let bot = str_of(&call["bot"]);
-    let (parts, reviewed) = match looks(&call["arguments"]) {
-        true => (Vec::new(), None),
+    let (parts, reviewed, prefetched) = match looks(&call["arguments"]) {
+        true => (Vec::new(), None, None),
         false => automation_parts(client, &bot, &call["arguments"]).await?,
     };
     // What it removes, runs or replaces is the definition its parts were
@@ -2894,7 +3295,7 @@ async fn automate(
     }
     let call = &call;
     if parts.is_empty() {
-        return answer(client, call, me, store, socket, place).await;
+        return answer_with(client, call, me, store, socket, place, prefetched).await;
     }
     let steps = crate::exec::Steps::new(
         client.clone(),
@@ -2926,7 +3327,7 @@ async fn automate(
     // The daemon's clock for the call stood still while the gates weighed
     // it, so this one does too.
     let call = later(call, asked.elapsed());
-    let answered = answer(client, &call, me, store, socket, place).await;
+    let answered = answer_with(client, &call, me, store, socket, place, prefetched).await;
     for step in allowed {
         steps.ran(step, answered.is_err()).await;
     }
@@ -3065,7 +3466,7 @@ async fn automation_parts(
     client: &Client,
     bot: &str,
     arguments: &Value,
-) -> Result<(Vec<Part>, Option<crate::trigger::Reviewed>), (&'static str, String)> {
+) -> Result<(Vec<Part>, Option<crate::trigger::Reviewed>, Option<Value>), (&'static str, String)> {
     let named = |key: &str| arguments[key].as_str().filter(|name| !name.is_empty());
     let add = &arguments["add"];
     // The name an add replaces: its own, its agent's, or, run from the
@@ -3088,15 +3489,27 @@ async fn automation_parts(
         _ => (Vec::new(), None, false),
     };
     let mut reviewed = None;
+    let mut record = None;
     if let Some(name) = acted {
-        let (me, id) = automation_caller(client, bot).await?;
+        let (me, id, fetched) = automation_caller(client, bot).await?;
+        record = Some(fetched);
         let name = name.unwrap_or_else(|| replaced(&me));
         let caller = crate::trigger::Caller {
             id,
             store: client.store().map(str::to_owned),
         };
-        let places = crate::trigger::Places::home().map_err(|e| ("automation_refused", e))?;
-        let standing = crate::trigger::standing(&places, &name, &caller);
+        let (name_owned, caller_owned) = (name.clone(), caller.clone());
+        let standing = tokio::task::spawn_blocking(move || {
+            let places = crate::trigger::Places::home()?;
+            Ok::<_, String>(crate::trigger::standing(
+                &places,
+                &name_owned,
+                &caller_owned,
+            ))
+        })
+        .await
+        .map_err(|e| ("tool_failed", e.to_string()))?
+        .map_err(|e| ("automation_refused", e))?;
         if let Some((trigger, mine)) = &standing
             && (run || !mine)
         {
@@ -3113,16 +3526,16 @@ async fn automation_parts(
             once.push(part);
         }
     }
-    Ok((once, reviewed))
+    Ok((once, reviewed, record))
 }
 
 /// The names the agent `bot` acts as, its own and that of the agent a side
-/// chat copies, and the id its automations know it by, as the tool's
-/// answer reads them.
+/// chat copies, the id its automations know it by, and the fetched bot record
+/// so `answer` need not query `bots` again.
 async fn automation_caller(
     client: &Client,
     bot: &str,
-) -> Result<(Vec<String>, Option<i64>), (&'static str, String)> {
+) -> Result<(Vec<String>, Option<i64>, Value), (&'static str, String)> {
     let page = client
         .request("bots", json!({"name": bot, "limit": 1}))
         .await
@@ -3130,14 +3543,16 @@ async fn automation_caller(
     let record = page["bots"]
         .get(0)
         .filter(|record| record["name"] == bot)
+        .cloned()
         .ok_or(("caller_unknown", format!("{bot} is gone")))?;
-    Ok(match crate::side_copy(record) {
+    let (names, id) = match crate::side_copy(&record) {
         Some(source) => (
             vec![bot.to_owned(), source.to_owned()],
             record["created_by_id"].as_i64(),
         ),
         None => (vec![bot.to_owned()], record["bot_id"].as_i64()),
-    })
+    };
+    Ok((names, id, record))
 }
 
 /// Answer a `desktop` call in the host, with the agent's gate judging what
@@ -3314,25 +3729,102 @@ pub fn as_running(
 /// In `place`, a process's taken before the call was, or one waited for
 /// here.
 async fn answer(
-    client: &Client,
+    client: &Arc<Client>,
     call: &Value,
     me: &Path,
     store: &Path,
     socket: &Path,
     place: Place,
 ) -> Answer {
+    answer_with(client, call, me, store, socket, place, None).await
+}
+
+async fn answer_with(
+    client: &Arc<Client>,
+    call: &Value,
+    me: &Path,
+    store: &Path,
+    socket: &Path,
+    place: Place,
+    prefetched: Option<Value>,
+) -> Answer {
     let bot = call["bot"].as_str().unwrap_or_default();
-    let page = client
-        .request("bots", json!({"name": bot, "limit": 1}))
-        .await
-        .map_err(|e| ("caller_unknown", e.to_string()))?;
-    let record = page["bots"]
-        .get(0)
-        .filter(|record| record["name"] == bot)
-        .ok_or(("caller_unknown", format!("{bot} is gone")))?;
+    let name = call["name"].as_str().unwrap_or_default();
+    let turn = call["turn"].as_i64().unwrap_or(0);
+    // `automate` has seen to an automations call: a look needs no one to
+    // review it. For a gated tool, `inspect` returns both the sandbox/gates
+    // and every caller field `bots` lists, so one RPC serves both.
+    let gated = name != AUTOMATIONS && GATED.contains(&name);
+    let needs_outside = (name == MEMORY && call["arguments"]["save"].is_object())
+        || (name == COMMONS
+            && (call["arguments"]["post"].is_object() || call["arguments"]["reply"].is_object()));
+    let record_fut = async {
+        if !gated && let Some(record) = prefetched {
+            return Ok(record);
+        }
+        if gated {
+            let mut inspected = client
+                .request("inspect", json!({"bot": bot, "bot_id": Value::Null}))
+                .await
+                .map_err(|e| ("caller_unknown", e.to_string()))?;
+            if inspected["name"].is_null() {
+                inspected["name"] = json!(bot);
+            }
+            Ok(inspected)
+        } else {
+            let page = client
+                .request("bots", json!({"name": bot, "limit": 1}))
+                .await
+                .map_err(|e| ("caller_unknown", e.to_string()))?;
+            page["bots"]
+                .get(0)
+                .filter(|record| record["name"] == bot)
+                .cloned()
+                .ok_or(("caller_unknown", format!("{bot} is gone")))
+        }
+    };
+    let turn_fut = running_turn(client, bot, turn);
+    let outside_fut = async {
+        match needs_outside {
+            true => read_outside(client, bot, turn).await,
+            false => false,
+        }
+    };
+    // A task's pointer comes from here, where the commons' words are kept
+    // between tasks, never read whole again by each start's own process.
+    let pointer_fut = async {
+        match (
+            name == START,
+            std::env::var_os("HOME"),
+            call["arguments"]["brief"].as_str(),
+        ) {
+            (true, Some(home), Some(brief)) => {
+                let brief = brief.to_owned();
+                let line = tokio::task::spawn_blocking(move || {
+                    crate::commons::pointer_line(Path::new(&home), &brief)
+                })
+                .await
+                .unwrap_or_default();
+                Some(line)
+            }
+            _ => None,
+        }
+    };
+    let (record, running, saw_outside, pointer) =
+        tokio::join!(record_fut, turn_fut, outside_fut, pointer_fut);
+    let record = record?;
+    if gated && !crate::approvals::may_run(&record, name) {
+        return Err((
+            "escalation_refused",
+            format!(
+                "{name} acts outside your sandbox, and no one reviews calls for you; \
+                 do without it"
+            ),
+        ));
+    }
     // A side chat forked with its agent's tools calls them as that agent:
     // its tasks, windows and projects are the agent's, not the copy's.
-    let caller = match crate::side_copy(record) {
+    let caller = match crate::side_copy(&record) {
         Some(source) => {
             let page = client
                 .request("bots", json!({"name": source, "limit": 1}))
@@ -3351,26 +3843,17 @@ async fn answer(
         }
         None => record.clone(),
     };
-    let name = call["name"].as_str().unwrap_or_default();
-    // That bot, by its id, not one given its name since. `automate` has
-    // seen to an automations call: a look needs no one to review it.
-    if name != AUTOMATIONS {
-        unreviewed(client, bot, &record["bot_id"], name).await?;
-    }
-    let turn = call["turn"].as_i64().unwrap_or(0);
     // As the calling turn runs, which keeps its folder and model when the
     // bot's own change for a turn after it.
-    let running = running_turn(client, bot, turn)
-        .await
-        .map_err(|e| ("caller_unknown", e))?;
-    let (workspace, model, effort, speed) = as_running(&running, record);
+    let running = running.map_err(|e| ("caller_unknown", e))?;
+    let (workspace, model, effort, speed) = as_running(&running, &record);
     // Its folder, made again when it is a task's worktree removed with its
     // branch kept; gone, the call runs in the agent's state folder, and
     // its answer says so.
     let mut place = place;
     let folder = crate::restore::folder(
         client,
-        record,
+        &record,
         Path::new(&workspace),
         store,
         &str_of(&caller["name"]),
@@ -3395,38 +3878,24 @@ async fn answer(
     // A night's agent of the memory cleanup works for the cleanup: an open
     // cleanup is the cleanup's, whichever night's agent started it, so a
     // night that carries on one cut short changes it as its own.
-    let automation = if call["name"] == MEMORY
+    let automation = if name == MEMORY
         && running["request_id"]
             .as_str()
             .is_some_and(|r| r.starts_with(crate::cleanup::SENT_PREFIX))
         && let (Some(store_id), Some(home), Some(id)) = (
-            client.store(),
+            client.store().map(str::to_owned),
             std::env::var_os("HOME").map(PathBuf::from),
             caller["bot_id"].as_i64(),
-        )
-        && crate::cleanup::night_of(&home, Some(store_id), &str_of(&caller["name"]), id)
-    {
-        Some(agent_client::memory::AGENT.to_owned())
+        ) {
+        let caller_name = str_of(&caller["name"]);
+        let is_night = tokio::task::spawn_blocking(move || {
+            crate::cleanup::night_of(&home, Some(&store_id), &caller_name, id)
+        })
+        .await
+        .unwrap_or(false);
+        is_night.then(|| agent_client::memory::AGENT.to_owned())
     } else {
         None
-    };
-    // A task's pointer comes from here, where the commons' words are kept
-    // between tasks, never read whole again by each start's own process.
-    let pointer = match (
-        name == START,
-        std::env::var_os("HOME"),
-        call["arguments"]["brief"].as_str(),
-    ) {
-        (true, Some(home), Some(brief)) => {
-            let brief = brief.to_owned();
-            let line = tokio::task::spawn_blocking(move || {
-                crate::commons::pointer_line(Path::new(&home), &brief)
-            })
-            .await
-            .unwrap_or_default();
-            Some(line)
-        }
-        _ => None,
     };
     let invocation = Invocation {
         bot: str_of(&caller["name"]),
@@ -3449,85 +3918,124 @@ async fn answer(
         store: Some(store.to_owned()),
         socket: Some(socket.to_owned()),
     };
-    let mut command = tokio::process::Command::new(me);
-    command
-        .arg("tool")
-        .arg(call["name"].as_str().unwrap_or_default())
-        .current_dir(&ran_in)
-        .envs(invocation.env())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        // A group of its own, so what it started stops with it.
-        .process_group(0)
-        .kill_on_drop(true);
-    let env = invocation.env();
-    for key in Invocation::ALL {
-        if !env.iter().any(|(set, _)| set == key) {
-            command.env_remove(key);
-        }
-    }
-    if let Some(bin) = crate::agent_bin() {
-        command.env("AGENT_BIN", bin);
-    }
     let mut arguments = call["arguments"].clone();
-    if call["name"] == MEMORY
-        && arguments["save"].is_object()
-        && read_outside(client, bot, turn).await
-    {
+    if name == MEMORY && arguments["save"].is_object() && saw_outside {
         arguments["save"]["external"] = json!(true);
     }
     // A post is marked from the turn, never from what the agent says.
-    if call["name"] == COMMONS {
+    if name == COMMONS {
         for key in ["post", "reply"] {
             if let Some(post) = arguments[key].as_object_mut() {
                 post.remove("external");
-                if read_outside(client, bot, turn).await {
+                if saw_outside {
                     post.insert("external".into(), json!(true));
                 }
             }
         }
     }
-    // A place among the processes Sonny runs for agents, within the call's
-    // time: held until its process is done.
-    let owner = str_of(&caller["name"]);
-    let _place = match place {
-        Place::Process(place) => place,
-        _ => tokio::time::timeout(left(call), crate::budget::processes().admit(&owner))
+    let result = if runs_in_process(name, &arguments) {
+        let remaining = left(call);
+        if remaining.is_zero() {
+            return Err(("tool_unserved", "ran out of time".to_owned()));
+        }
+        let cancel = agent_client::cancel::current().unwrap_or_default();
+        let guard = cancel.guard();
+        let outcome = tokio::time::timeout(
+            remaining,
+            agent_client::cancel::scope(
+                cancel.clone(),
+                called_with(Some(client), &invocation, name, &arguments),
+            ),
+        )
+        .await;
+        match outcome {
+            Ok(answered) => {
+                guard.disarm();
+                answered
+            }
+            Err(_) => {
+                cancel.cancel();
+                // Wait for any already-started blocking mutation closure to
+                // exit before reporting `tool_unserved`, so nothing continues
+                // writing after execution is reported stopped.
+                cancel.wait_settled().await;
+                guard.disarm();
+                Err(("tool_unserved", "ran out of time".to_owned()))
+            }
+        }
+    } else {
+        let mut command = tokio::process::Command::new(me);
+        command
+            .arg("tool")
+            .arg(name)
+            .current_dir(&ran_in)
+            .envs(invocation.env())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // A group of its own, so what it started stops with it.
+            .process_group(0)
+            .kill_on_drop(true);
+        let env = invocation.env();
+        for key in Invocation::ALL {
+            if !env.iter().any(|(set, _)| set == key) {
+                command.env_remove(key);
+            }
+        }
+        if let Some(bin) = crate::agent_bin() {
+            command.env("AGENT_BIN", bin);
+        }
+        // A place among the processes Sonny runs for agents, within the call's
+        // time: held until its process is done.
+        let owner = str_of(&caller["name"]);
+        let _place = match place {
+            Place::Process(place) => place,
+            _ => tokio::time::timeout(left(call), crate::budget::processes().admit(&owner))
+                .await
+                .map_err(|_| {
+                    (
+                        "tool_unserved",
+                        "ran out of time waiting for one of Sonny's processes (sonny.tool_processes)"
+                            .to_owned(),
+                    )
+                })?,
+        };
+        let mut child = agent_client::process::spawn_tokio(&mut command)
+            .map_err(|e| ("tool_failed", format!("{}: {e}", me.display())))?;
+        let group = child.id().map(Group::new);
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let given = json!({"invocation": invocation, "arguments": arguments});
+            let _ = stdin.write_all(given.to_string().as_bytes()).await;
+        }
+        let output = tokio::time::timeout(left(call), child.wait_with_output())
             .await
-            .map_err(|_| {
-                (
-                    "tool_unserved",
-                    "ran out of time waiting for one of Sonny's processes (sonny.tool_processes)"
-                        .to_owned(),
-                )
-            })?,
+            .map_err(|_| ("tool_unserved", "ran out of time".to_owned()))?;
+        // Answered: what it left running on purpose, as a lookout it started,
+        // runs on.
+        if let Some(group) = group {
+            group.keep();
+        }
+        let output = output.map_err(|e| ("tool_failed", e.to_string()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let said: Option<Value> = stdout
+            .lines()
+            .last()
+            .and_then(|line| serde_json::from_str(line).ok());
+        match said {
+            Some(said) if said["output"].is_string() => Ok(str_of(&said["output"])),
+            Some(said) if said["error"]["code"].is_string() => Err((
+                code(said["error"]["code"].as_str().unwrap_or_default()),
+                str_of(&said["error"]["detail"]),
+            )),
+            _ => Err((
+                "tool_failed",
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            )),
+        }
     };
-    let mut child = agent_client::process::spawn_tokio(&mut command)
-        .map_err(|e| ("tool_failed", format!("{}: {e}", me.display())))?;
-    let group = child.id().map(Group::new);
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let given = json!({"invocation": invocation, "arguments": arguments});
-        let _ = stdin.write_all(given.to_string().as_bytes()).await;
-    }
-    let output = tokio::time::timeout(left(call), child.wait_with_output())
-        .await
-        .map_err(|_| ("tool_unserved", "ran out of time".to_owned()))?;
-    // Answered: what it left running on purpose, as a lookout it started,
-    // runs on.
-    if let Some(group) = group {
-        group.keep();
-    }
-    let output = output.map_err(|e| ("tool_failed", e.to_string()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let said: Option<Value> = stdout
-        .lines()
-        .last()
-        .and_then(|line| serde_json::from_str(line).ok());
-    match said {
-        Some(said) if said["output"].is_string() => {
-            let mut output = str_of(&said["output"]);
+    match result {
+        Ok(mut output) => {
             if name == COMMONS {
                 output = invites_after(output, &invocation);
             }
@@ -3537,14 +4045,7 @@ async fn answer(
             }
             Ok(output)
         }
-        Some(said) if said["error"]["code"].is_string() => Err((
-            code(said["error"]["code"].as_str().unwrap_or_default()),
-            str_of(&said["error"]["detail"]),
-        )),
-        _ => Err((
-            "tool_failed",
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        )),
+        Err(error) => Err(error),
     }
 }
 
@@ -3656,7 +4157,7 @@ fn refused_as(code: &'static str, said: String) -> (&'static str, String) {
 
 /// The error codes `sonny tool` answers with, as static names.
 fn code(said: &str) -> &'static str {
-    const CODES: [&str; 24] = [
+    const CODES: [&str; 25] = [
         "not_in_folder",
         "no_caller",
         "invalid_arguments",
@@ -3679,6 +4180,7 @@ fn code(said: &str) -> &'static str {
         "commons_refused",
         "ask_refused",
         "ask_close_refused",
+        "ask_list_unread",
         "unknown_tool",
         "tool_failed",
     ];
@@ -3842,7 +4344,7 @@ mod tests {
                         .filter(|n| !answered.contains(&format!("c{n}")))
                         .take(limit as usize)
                         .map(|n| json!({"bot": "b", "turn": 1, "call_id": format!("c{n}"),
-                            "name": "memory", "id": n}))
+                            "name": START, "id": n}))
                         .collect();
                     most_listed.fetch_max(calls.len(), Ordering::SeqCst);
                     let last = calls.last().and_then(|call| call["id"].as_i64());
@@ -3954,7 +4456,7 @@ mod tests {
             .enumerate()
             .map(|(id, (bot, n))| {
                 json!({"bot": bot, "turn": 1, "call_id": format!("{bot}{n}"),
-                    "name": "memory", "id": id + 1})
+                    "name": START, "id": id + 1})
             })
             .collect();
         let taken = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -4063,13 +4565,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_that_runs_no_process_is_taken_while_its_agent_waits_for_a_place() {
-        // Two places, held by a and b. c waits for one; its browser call,
-        // which waits for its own place one command at a time, is taken now.
+        // Two places, held by a and b. c waits for one; its browser call and
+        // in-process memory call run without a process place and are taken now.
         let listed = json!([
-            {"bot": "a", "turn": 1, "call_id": "a1", "name": "memory", "id": 1},
-            {"bot": "b", "turn": 1, "call_id": "b1", "name": "memory", "id": 2},
-            {"bot": "c", "turn": 1, "call_id": "c1", "name": "memory", "id": 3},
+            {"bot": "a", "turn": 1, "call_id": "a1", "name": START, "id": 1},
+            {"bot": "b", "turn": 1, "call_id": "b1", "name": START, "id": 2},
+            {"bot": "c", "turn": 1, "call_id": "c1", "name": START, "id": 3},
             {"bot": "c", "turn": 1, "call_id": "c2", "name": BROWSER, "id": 4},
+            {"bot": "c", "turn": 1, "call_id": "c3", "name": MEMORY, "id": 5},
         ]);
         let taken = Arc::new(Mutex::new(Vec::<String>::new()));
         let client = {
@@ -4104,13 +4607,13 @@ mod tests {
         let nudge = Arc::new(Notify::new());
         sweep(&client, &serving, &nudge, admit, run).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while taken.lock().unwrap().len() < 3 {
+            while taken.lock().unwrap().len() < 4 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the browser call is taken");
-        assert_eq!(*taken.lock().unwrap(), ["a1", "b1", "c2"]);
+        .expect("the non-process calls are taken");
+        assert_eq!(*taken.lock().unwrap(), ["a1", "b1", "c2", "c3"]);
         // c still waits for the place its process call needs.
         assert!(matches!(
             serving.lock().unwrap().reserved.get("c"),
@@ -4922,10 +5425,12 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&me, std::fs::Permissions::from_mode(0o755)).unwrap();
         let workspace = dir.to_string_lossy().into_owned();
+        let inspect_ws = workspace.clone();
         let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
             Some("bots") => json!({"bots": [{"name": "calc.lead", "bot_id": 1,
                 "workspace": workspace}]}),
             Some("inspect") => json!({"name": "calc.lead", "bot_id": 1,
+                "workspace": inspect_ws,
                 "settings": {"sandbox": "danger-full-access"}}),
             Some("turns") => json!({"turns": []}),
             _ => json!({"error": {"code": "unexpected"}}),
@@ -5010,15 +5515,24 @@ mod tests {
         let fork = own(&host, &narrowed);
         let names: Vec<_> = fork.tools.iter().map(|tool| &tool["name"]).collect();
         assert_eq!(names, [MEMORY]);
-        // Each run as the tool host runs the model's own call of it.
+        // Each run as the tool host runs the model's own call of it:
+        // subprocess tools (`start_task`) invoke `me`, while built-in tools
+        // (`live`) run directly in-process without spawning `me`.
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64
             + 60_000;
-        let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c1", "name": MEMORY,
+        let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c1", "name": START,
             "arguments": {}, "expires_ms": expires});
-        assert_eq!((mine.run)(call).await, Ok(json!("ran memory")));
+        assert_eq!((mine.run)(call).await, Ok(json!("ran start_task")));
+        let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c2", "name": crate::live::TOOL,
+            "arguments": {"markdown": "plain"}, "expires_ms": expires});
+        let live_out = (mine.run)(call).await.unwrap();
+        assert!(
+            live_out.as_str().unwrap_or_default().contains("plain"),
+            "{live_out}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5094,6 +5608,7 @@ mod tests {
         git(&repo, &["worktree", "remove", "--force", &target]);
         let lead = repo.to_string_lossy().into_owned();
         let (task, workspace) = (tree.clone(), target.clone());
+        let inspect_ws = workspace.clone();
         // The state folder its shell names, as its settings keep it: the
         // head of its line's, not its maker's.
         let state = crate::state::folder("calc.boss").unwrap();
@@ -5105,6 +5620,7 @@ mod tests {
             Some("bots") => json!({"bots": [{"name": "calc.mend", "bot_id": 7,
                 "workspace": workspace, "created_by": "calc.lead", "created_by_id": 1}]}),
             Some("inspect") => json!({"name": "calc.mend", "bot_id": 7,
+                "workspace": inspect_ws, "created_by": "calc.lead", "created_by_id": 1,
                 "settings": {"sandbox": "danger-full-access", "env": {"SONNY_STATE": kept}}}),
             Some("turns") => json!({"turns": []}),
             _ => json!({"error": {"code": "unexpected"}}),
@@ -5115,7 +5631,7 @@ mod tests {
             .unwrap()
             .as_millis() as u64
             + 600_000;
-        let call = json!({"bot": "calc.mend", "turn": 3, "name": MEMORY, "arguments": {},
+        let call = json!({"bot": "calc.mend", "turn": 3, "name": START, "arguments": {},
             "expires_ms": expires});
         let store = dir.join("state.sqlite");
         // Its worktree is made again from its branch, and the tool runs in
@@ -5139,6 +5655,27 @@ mod tests {
                  agent/calc.mend is gone too, so Sonny ran this in your state folder {state}"
             )),
             "{said}"
+        );
+        // In-process built-in tools also carry the gone-folder notice without spawning `me`.
+        let live_call = json!({"bot": "calc.mend", "turn": 3, "name": crate::live::TOOL,
+            "arguments": {"markdown": "plain"}, "expires_ms": expires});
+        let live_said = answer(
+            &client,
+            &live_call,
+            Path::new("/nowhere"),
+            &store,
+            &store,
+            Place::Free,
+        )
+        .await
+        .unwrap();
+        assert!(live_said.contains("plain"), "{live_said}");
+        assert!(
+            live_said.contains(&format!(
+                "your folder {target} is gone: its worktree was removed and its branch \
+                 agent/calc.mend is gone too, so Sonny ran this in your state folder {state}"
+            )),
+            "{live_said}"
         );
         assert!(!task.exists());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -5358,7 +5895,615 @@ mod tests {
         assert_eq!(refused, ("live_template", "the text: line 1".to_owned()));
         let refused = refused_as("memory_refused", "invalid_type: x".into());
         assert_eq!(refused, ("memory_refused", "invalid_type: x".to_owned()));
+        assert_eq!(code("ask_list_unread"), "ask_list_unread");
         assert_eq!(code("Anything Else"), "tool_failed");
+    }
+
+    #[tokio::test]
+    async fn builtin_tools_run_in_process_without_spawning_and_preserve_cwd_and_outputs() {
+        let dir = std::env::temp_dir().join(format!("sonny-served-inproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = dir.to_string_lossy().into_owned();
+        let store = dir.join("state.sqlite");
+        let socket = dir.join("daemon.sock");
+        let cwd_before = std::env::current_dir().unwrap();
+        let env_before = (
+            std::env::var_os("AGENT_BOT"),
+            std::env::var_os("AGENT_STORE"),
+            std::env::var_os("AGENT_SOCKET"),
+        );
+
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => json!({"bots": [{"name": "calc.lead", "bot_id": 11,
+                "workspace": workspace, "provider": "openai", "model": "gpt-6"}]}),
+            Some("turns") => json!({"turns": []}),
+            Some("relations") => json!({"relations": [{"id": 1, "kind": crate::margin::READY}]}),
+            Some("audit") => json!({"events": []}),
+            Some("messages") => json!({"messages": []}),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+
+        // Only `start_task`, `remove_task`, and `memory` `cleanup` require a process place.
+        assert!(needs_place(&json!({"name": START})));
+        assert!(needs_place(&json!({"name": REMOVE})));
+        assert!(needs_place(
+            &json!({"name": MEMORY, "arguments": {"cleanup": "start"}})
+        ));
+        assert!(!runs_in_process(START, &json!({})));
+        assert!(!runs_in_process(REMOVE, &json!({})));
+        assert!(!runs_in_process(MEMORY, &json!({"cleanup": "start"})));
+        assert!(runs_in_process(MEMORY, &json!({"save": {}})));
+        for inproc in [
+            MEMORY,
+            COMMONS,
+            FOLLOWS,
+            AUTOMATIONS,
+            SHOW,
+            PROJECT,
+            crate::live::TOOL,
+            crate::margin::TOOL,
+            crate::asks::TOOL,
+            crate::asks::CLOSE,
+        ] {
+            assert!(!needs_place(&json!({"name": inproc})), "{inproc}");
+            assert!(runs_in_process(inproc, &json!({})), "{inproc}");
+        }
+
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let none = Path::new("/nowhere");
+        let call = |name: &str, arguments: Value| {
+            json!({
+                "bot": "calc.lead",
+                "turn": 1,
+                "call_id": "c1",
+                "name": name,
+                "arguments": arguments,
+                "expires_ms": expires,
+            })
+        };
+        let invocation = Invocation {
+            bot: "calc.lead".into(),
+            bot_id: Some(11),
+            call_bot: "calc.lead".into(),
+            call_bot_id: Some(11),
+            turn: Some(1),
+            call: "c1".into(),
+            folder: std::fs::canonicalize(&dir).unwrap(),
+            pwd: dir.clone(),
+            model: "openai/gpt-6".into(),
+            store: Some(store.clone()),
+            socket: Some(socket.clone()),
+            ..Default::default()
+        };
+
+        // `follows`, `memory` (list), `commons` (list), `live`, `automations` (list),
+        // `margin`, `ask` (invalid combo & list), `close_ask` (invalid), `show_agent` (invalid),
+        // and unknown tools all run in-process with `me = /nowhere` (zero subprocess spawns).
+        let follows_out = answer(
+            &client,
+            &call(FOLLOWS, json!({})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            follows_out,
+            called(&invocation, FOLLOWS, &json!({})).await.unwrap()
+        );
+
+        let live_args = json!({"markdown": "hello in-process"});
+        let live_out = answer(
+            &client,
+            &call(crate::live::TOOL, live_args.clone()),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap();
+        assert!(live_out.contains("hello in-process"), "{live_out}");
+
+        let mem_out = answer(
+            &client,
+            &call(MEMORY, json!({})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mem_out,
+            called(&invocation, MEMORY, &json!({})).await.unwrap()
+        );
+
+        let commons_res = answer(
+            &client,
+            &call(COMMONS, json!({})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await;
+        assert_eq!(commons_res, called(&invocation, COMMONS, &json!({})).await);
+
+        let ask_err = answer(
+            &client,
+            &call(crate::asks::TOOL, json!({"question": "q?", "open": true})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ask_err.0, "ask_refused");
+
+        let ask_list = answer(
+            &client,
+            &call(crate::asks::TOOL, json!({})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await;
+        assert!(ask_list.is_ok(), "{ask_list:?}");
+
+        let close_err = answer(
+            &client,
+            &call(crate::asks::CLOSE, json!({"id": "bad"})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(close_err.0, "ask_close_refused");
+
+        let margin_out = answer(
+            &client,
+            &call(
+                crate::margin::TOOL,
+                json!({"id": "n1", "kind": "waits", "title": "Check", "markdown": "ok"}),
+            ),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap();
+        assert_eq!(margin_out, "In the margin.");
+
+        let auto_out = answer(
+            &client,
+            &call(AUTOMATIONS, json!({})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap();
+        assert!(auto_out.contains("\"automations\""), "{auto_out}");
+
+        let show_err = answer(
+            &client,
+            &call(SHOW, json!({"agent": "calc.fix", "split": "diagonal"})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(show_err.0, "not_shown");
+
+        let unknown_err = answer(
+            &client,
+            &call("triggers", json!({})),
+            none,
+            &store,
+            &socket,
+            Place::Free,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown_err.0, "unknown_tool");
+
+        // Running in-process tools never mutates the host's working directory or env.
+        assert_eq!(std::env::current_dir().unwrap(), cwd_before);
+        assert_eq!(
+            (
+                std::env::var_os("AGENT_BOT"),
+                std::env::var_os("AGENT_STORE"),
+                std::env::var_os("AGENT_SOCKET"),
+            ),
+            env_before
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn answer_reuses_inspect_for_gated_tools_and_avoids_duplicate_bots_in_automate() {
+        let dir = std::env::temp_dir().join(format!("sonny-served-rpcs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = dir.to_string_lossy().into_owned();
+        let inspect_ws = workspace.clone();
+        let store = dir.join("state.sqlite");
+        let socket = dir.join("daemon.sock");
+        let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = ops.clone();
+        let client = crate::tests::daemon_answering(move |asked| {
+            let op = asked["op"].as_str().unwrap_or_default().to_owned();
+            recorded.lock().unwrap().push(op.clone());
+            match op.as_str() {
+                "bots" if asked["name"] == "calc.lead.side-1a2b3c" => json!({"bots": [{
+                    "name": "calc.lead.side-1a2b3c", "bot_id": 22, "workspace": workspace,
+                    "created_by": "calc.lead", "created_by_id": 11, "expire_ms": 60_000,
+                    "provider": "openai", "model": "gpt-6"
+                }]}),
+                "bots" => json!({"bots": [{"name": "calc.lead", "bot_id": 11,
+                    "workspace": workspace, "provider": "openai", "model": "gpt-6"}]}),
+                "inspect" => json!({"name": "calc.lead", "bot_id": 11,
+                    "workspace": inspect_ws, "provider": "openai", "model": "gpt-6",
+                    "gates": [], "settings": {"sandbox": "read-only"}}),
+                "turns" => json!({"turns": []}),
+                "history_nodes" => json!({"items": [{
+                    "node": 1, "turn": 3,
+                    "item": {"type": "function_call", "name": "web_fetch", "call_id": "w1"}
+                }], "next_before": null}),
+                _ => json!({"error": {"code": "unexpected"}}),
+            }
+        })
+        .await;
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let none = Path::new("/nowhere");
+
+        // 1. Gated tool (`START`): uses `inspect` ONCE, never calls `bots` redundantly.
+        ops.lock().unwrap().clear();
+        let gated_call = json!({"bot": "calc.lead", "turn": 1, "call_id": "c1", "name": START,
+            "arguments": {"name": "fix", "brief": "Fix."}, "expires_ms": expires});
+        let refused = answer(&client, &gated_call, none, &store, &socket, Place::Free).await;
+        assert_eq!(refused.map_err(|(code, _)| code), Err("escalation_refused"));
+        {
+            let seen = ops.lock().unwrap();
+            assert_eq!(
+                seen.iter().filter(|op| *op == "inspect").count(),
+                1,
+                "{seen:?}"
+            );
+            assert_eq!(
+                seen.iter().filter(|op| *op == "bots").count(),
+                0,
+                "{seen:?}"
+            );
+        }
+
+        // 2. Non-gated tool (`FOLLOWS`): uses `bots` ONCE, never calls `inspect`.
+        ops.lock().unwrap().clear();
+        let follow_call = json!({"bot": "calc.lead", "turn": 1, "call_id": "c2", "name": FOLLOWS,
+            "arguments": {}, "expires_ms": expires});
+        assert!(
+            answer(&client, &follow_call, none, &store, &socket, Place::Free)
+                .await
+                .is_ok()
+        );
+        {
+            let seen = ops.lock().unwrap();
+            assert_eq!(
+                seen.iter().filter(|op| *op == "bots").count(),
+                1,
+                "{seen:?}"
+            );
+            assert_eq!(
+                seen.iter().filter(|op| *op == "inspect").count(),
+                0,
+                "{seen:?}"
+            );
+            assert_eq!(
+                seen.iter().filter(|op| *op == "turns").count(),
+                1,
+                "{seen:?}"
+            );
+        }
+
+        // 3. `automate()` removing an automation fetches `bots` ONCE total (no duplicate).
+        ops.lock().unwrap().clear();
+        let auto_remove = json!({"bot": "calc.lead", "turn": 1, "call_id": "c3",
+            "name": AUTOMATIONS, "arguments": {"remove": "nonexistent-auto-for-test"},
+            "expires_ms": expires});
+        let _ = automate(&client, &auto_remove, none, &store, &socket, Place::Free).await;
+        {
+            let seen = ops.lock().unwrap();
+            assert_eq!(
+                seen.iter().filter(|op| *op == "bots").count(),
+                1,
+                "{seen:?}"
+            );
+            assert_eq!(
+                seen.iter().filter(|op| *op == "inspect").count(),
+                0,
+                "{seen:?}"
+            );
+        }
+
+        // 4. Side-chat call resolves its source caller cleanly.
+        ops.lock().unwrap().clear();
+        let side_call = json!({"bot": "calc.lead.side-1a2b3c", "turn": 3, "call_id": "c4",
+            "name": FOLLOWS, "arguments": {}, "expires_ms": expires});
+        assert!(
+            answer(&client, &side_call, none, &store, &socket, Place::Free)
+                .await
+                .is_ok()
+        );
+        {
+            let seen = ops.lock().unwrap();
+            assert_eq!(
+                seen.iter().filter(|op| *op == "bots").count(),
+                2,
+                "{seen:?}"
+            );
+        }
+
+        // 5. Concurrent `read_outside` runs for `memory` save without blocking on serial RPCs.
+        ops.lock().unwrap().clear();
+        let mem_save = json!({"bot": "calc.lead", "turn": 3, "call_id": "c5", "name": MEMORY,
+            "arguments": {"save": {"type": "invalid_type_for_test"}}, "expires_ms": expires});
+        let err = answer(&client, &mem_save, none, &store, &socket, Place::Free)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, "memory_refused");
+        {
+            let seen = ops.lock().unwrap();
+            assert!(seen.iter().any(|op| op == "history_nodes"), "{seen:?}");
+            assert_eq!(
+                seen.iter().filter(|op| *op == "bots").count(),
+                1,
+                "{seen:?}"
+            );
+            assert_eq!(
+                seen.iter().filter(|op| *op == "turns").count(),
+                1,
+                "{seen:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_process_tools_do_not_block_the_current_thread_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir =
+            std::env::temp_dir().join(format!("sonny-served-nonblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = dir.to_string_lossy().into_owned();
+        let store = dir.join("state.sqlite");
+        let socket = dir.join("daemon.sock");
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => json!({"bots": [{"name": "calc.lead", "bot_id": 1,
+                "workspace": workspace, "provider": "openai", "model": "gpt-6"}]}),
+            Some("turns") => json!({"turns": []}),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticked = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+                ticked.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut jobs = Vec::new();
+        for i in 0..8 {
+            let client = client.clone();
+            let (store, socket) = (store.clone(), socket.clone());
+            let call = json!({"bot": "calc.lead", "turn": 1, "call_id": format!("c{i}"),
+                "name": FOLLOWS, "arguments": {}, "expires_ms": expires});
+            jobs.push(tokio::spawn(async move {
+                answer(
+                    &client,
+                    &call,
+                    Path::new("/nowhere"),
+                    &store,
+                    &socket,
+                    Place::Free,
+                )
+                .await
+            }));
+        }
+        ticker.await.unwrap();
+        assert_eq!(ticks.load(Ordering::SeqCst), 5);
+        for job in jobs {
+            assert!(job.await.unwrap().is_ok());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_timed_out_blocking_mutations_do_not_write_after_stopping() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!(
+            "sonny-served-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = dir.to_string_lossy().into_owned();
+        let store = dir.join("state.sqlite");
+        let socket = dir.join("daemon.sock");
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => json!({"bots": [{"name": "calc.lead", "bot_id": 11,
+                "workspace": workspace, "provider": "openai", "model": "gpt-6"}]}),
+            Some("turns") => json!({"turns": []}),
+            Some("take_call") => json!({"ok": true}),
+            Some("tool_result") => json!({"ok": true}),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+        let none = Path::new("/nowhere");
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+
+        // 1. Timed-out `follows` mutation blocked on `.lock` returns `tool_unserved`
+        //    and does NOT write once the lock is released.
+        let follows_dir = crate::lookout::subs::dir(&store);
+        std::fs::create_dir_all(&follows_dir).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(follows_dir.join(".lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+        let follow_add = json!({
+            "bot": "calc.lead",
+            "turn": 1,
+            "call_id": "c-timeout",
+            "name": FOLLOWS,
+            "arguments": {"add": {"name": "late", "agents": ["calc.fix"]}},
+            "expires_ms": now_ms() + 60,
+        });
+        let timed_out = answer(&client, &follow_add, none, &store, &socket, Place::Free)
+            .await
+            .unwrap_err();
+        assert_eq!(timed_out.0, "tool_unserved", "{timed_out:?}");
+        drop(lock_file);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sources = crate::lookout::sources::names();
+        let listed =
+            crate::lookout::subs::listing(&store, "calc.lead", Some(11), &sources, 0).unwrap();
+        assert_eq!(listed["follows"].as_array().unwrap().len(), 0, "{listed}");
+
+        // 2. Paused (`hold`) in-process mutation blocked on `.lock` settles without
+        //    writing after the lock is released and before `hand_in` reports stopped.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(follows_dir.join(".lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+        let serving = Serving::default();
+        let nudge = Arc::new(Notify::new());
+        let call = json!({
+            "bot": "calc.lead",
+            "turn": 2,
+            "call_id": "c-pause",
+            "name": FOLLOWS,
+            "arguments": {"add": {"name": "paused", "agents": ["calc.fix"]}},
+            "expires_ms": now_ms() + 60_000,
+        });
+        let key = (2, "c-pause".to_owned());
+        {
+            let mut calls = serving.lock().unwrap();
+            let (c, s, sock) = (client.clone(), store.clone(), socket.clone());
+            take(
+                &client,
+                &serving,
+                &nudge,
+                &call,
+                Place::Free,
+                &move |call, place| {
+                    let (c, s, sock) = (c.clone(), s.clone(), sock.clone());
+                    async move {
+                        answer(&c, &call, Path::new("/nowhere"), &s, &sock, place)
+                            .await
+                            .map(Value::String)
+                    }
+                },
+                &mut calls,
+                key.clone(),
+            );
+        }
+        // Let the spawned task take the call and block on the held `.lock`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        pause(&serving, true);
+        assert!(hand_in(&client, &serving, &key).await);
+        drop(lock_file);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let listed =
+            crate::lookout::subs::listing(&store, "calc.lead", Some(11), &sources, 0).unwrap();
+        assert_eq!(listed["follows"].as_array().unwrap().len(), 0, "{listed}");
+
+        // Sanity check: the same follow succeeds once unblocked and uncancelled.
+        let ok_call = json!({
+            "bot": "calc.lead",
+            "turn": 3,
+            "call_id": "c-ok",
+            "name": FOLLOWS,
+            "arguments": {"add": {"name": "live", "agents": ["calc.fix"]}},
+            "expires_ms": now_ms() + 60_000,
+        });
+        assert!(
+            answer(&client, &ok_call, none, &store, &socket, Place::Free)
+                .await
+                .is_ok()
+        );
+        let listed =
+            crate::lookout::subs::listing(&store, "calc.lead", Some(11), &sources, 0).unwrap();
+        assert_eq!(listed["follows"].as_array().unwrap().len(), 1, "{listed}");
+
+        // 3. An already-started blocking mutation settles completely before
+        //    `wait_settled()` returns, so nothing writes after stopped is reported.
+        let cancel = agent_client::cancel::Cancel::new();
+        let started = Arc::new(Notify::new());
+        let wrote = Arc::new(AtomicBool::new(false));
+        let (started_tx, wrote_tx) = (started.clone(), wrote.clone());
+        let fut = agent_client::cancel::scope(cancel.clone(), async move {
+            let _ = agent_client::cancel::spawn_blocking_mutation(move || {
+                started_tx.notify_one();
+                std::thread::sleep(Duration::from_millis(60));
+                wrote_tx.store(true, Ordering::SeqCst);
+            })
+            .await;
+        });
+        let handle = tokio::spawn(fut);
+        started.notified().await;
+        cancel.cancel();
+        handle.abort();
+        cancel.wait_settled().await;
+        assert!(
+            wrote.load(Ordering::SeqCst),
+            "wait_settled must not return while an in-flight blocking mutation is still running"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

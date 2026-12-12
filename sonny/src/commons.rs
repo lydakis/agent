@@ -472,7 +472,7 @@ pub(crate) fn lock(dir: &Path) -> Result<std::fs::File, String> {
         .write(true)
         .open(dir.join(".lock"))
         .map_err(failed)?;
-    file.lock().map_err(failed)?;
+    agent_client::cancel::lock(&file).map_err(failed)?;
     Ok(file)
 }
 
@@ -649,8 +649,20 @@ pub async fn recount(home: &Path) {
     let Ok((client, _events)) = agent_client::Client::connect(&socket).await else {
         return;
     };
-    if let Some(agents) = active(&client).await {
-        counted(&dir(home), agents);
+    recount_on(&client, home).await;
+    client.close().await;
+}
+
+/// [`recount`] on an already-connected `client`.
+pub async fn recount_on(client: &agent_client::Client, home: &Path) {
+    if let Some(agents) = active(client).await {
+        let dir = dir(home);
+        let _ = agent_client::cancel::spawn_blocking_mutation(move || {
+            if !agent_client::cancel::is_cancelled() {
+                counted(&dir, agents);
+            }
+        })
+        .await;
     }
 }
 
@@ -1409,26 +1421,46 @@ pub async fn mention(
     author: &str,
     named: &[String],
 ) -> Vec<String> {
-    let thread = said["thread"].as_str().unwrap_or_default().to_owned();
-    let n = said["posts"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
-    let Ok(posts) = posts(&dir(home).join(format!("{thread}.jsonl"))) else {
-        return Vec::new();
-    };
-    let Some(post) = posts.get(n) else {
-        return Vec::new();
-    };
-    let title = posts[0]["title"].as_str().unwrap_or_default();
-    let text = post["text"].as_str().unwrap_or_default();
-    let board = (said["work"]["board"].as_str()).or(said["board"].as_str());
     let Ok((_, socket)) = crate::daemon_paths(None, None) else {
         return Vec::new();
     };
     let Ok((client, _events)) = agent_client::Client::connect(&socket).await else {
         return Vec::new();
     };
+    let told = mention_on(&client, home, store, said, author, named).await;
+    client.close().await;
+    told
+}
+
+/// [`mention`] on an already-connected `client`.
+pub async fn mention_on(
+    client: &agent_client::Client,
+    home: &Path,
+    store: &Path,
+    said: &Value,
+    author: &str,
+    named: &[String],
+) -> Vec<String> {
+    let thread = said["thread"].as_str().unwrap_or_default().to_owned();
+    let n = said["posts"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
+    let path = dir(home).join(format!("{thread}.jsonl"));
+    let Ok(posts) = tokio::task::spawn_blocking(move || posts(&path))
+        .await
+        .unwrap_or_else(|_| Err(String::new()))
+    else {
+        return Vec::new();
+    };
+    let Some(post) = posts.get(n) else {
+        return Vec::new();
+    };
+    let title = posts[0]["title"].as_str().unwrap_or_default().to_owned();
+    let text = post["text"].as_str().unwrap_or_default().to_owned();
+    let board = (said["work"]["board"].as_str())
+        .or(said["board"].as_str())
+        .map(str::to_owned);
     let mut told = Vec::new();
     for name in named {
-        let Some(record) = known(&client, name).await else {
+        let Some(record) = known(client, name).await else {
             continue;
         };
         let news = Addressed {
@@ -1441,10 +1473,16 @@ pub async fn mention(
             to_id: record["bot_id"].as_i64(),
             from: Some(author.to_owned()),
             thread: thread.clone(),
-            board: board.map(str::to_owned),
+            board: board.clone(),
             text: format!("{author} named {name} in {thread}, \"{title}\": {text}"),
         };
-        if address(home, store, &news) {
+        let (home_owned, store_owned) = (home.to_path_buf(), store.to_path_buf());
+        if agent_client::cancel::spawn_blocking_mutation(move || {
+            !agent_client::cancel::is_cancelled() && address(&home_owned, &store_owned, &news)
+        })
+        .await
+        .unwrap_or(false)
+        {
             told.push(name.clone());
         }
     }
@@ -1578,10 +1616,27 @@ pub async fn ask_for(home: &Path, store: &Path, threads: &[String], author: &str
     let Ok((client, _events)) = agent_client::Client::connect(&socket).await else {
         return Vec::new();
     };
+    let said = ask_for_on(&client, home, store, threads, author).await;
+    client.close().await;
+    said
+}
+
+/// [`ask_for`] on an already-connected `client`.
+pub async fn ask_for_on(
+    client: &agent_client::Client,
+    home: &Path,
+    store: &Path,
+    threads: &[String],
+    author: &str,
+) -> Vec<Value> {
     let mut projects: HashMap<String, Vec<Value>> = HashMap::new();
     let mut said = Vec::new();
     for thread in threads {
-        let Ok(posts) = posts(&dir(home).join(format!("{thread}.jsonl"))) else {
+        let path = dir(home).join(format!("{thread}.jsonl"));
+        let Ok(posts) = tokio::task::spawn_blocking(move || posts(&path))
+            .await
+            .unwrap_or_else(|_| Err(String::new()))
+        else {
             continue;
         };
         let Some(work) = crate::board::standing(&posts) else {
@@ -1593,14 +1648,14 @@ pub async fn ask_for(home: &Path, store: &Path, threads: &[String], author: &str
         let board = work["board"].as_str().unwrap_or_default();
         let project = crate::board::project_of(board).to_owned();
         if !projects.contains_key(&project) {
-            let live = live_in(&client, &project).await;
+            let live = live_in(client, &project).await;
             projects.insert(project.clone(), live);
         }
         // Named like the project is not of it: shop.web.review is
         // shop.web's, by the lead its line leads to.
         let mut named = Vec::new();
         for (name, id) in eligible(&work, &projects[&project], author) {
-            if project_by_line(&client, &name).await == project {
+            if project_by_line(client, &name).await == project {
                 named.push((name, id));
             }
         }
@@ -1610,11 +1665,14 @@ pub async fn ask_for(home: &Path, store: &Path, threads: &[String], author: &str
         }
         let mut told = Vec::new();
         for (name, id) in named {
-            if address(
-                home,
-                store,
-                &asked(author, &name, id, thread, &posts, &work),
-            ) {
+            let news = asked(author, &name, id, thread, &posts, &work);
+            let (home_owned, store_owned) = (home.to_path_buf(), store.to_path_buf());
+            if agent_client::cancel::spawn_blocking_mutation(move || {
+                !agent_client::cancel::is_cancelled() && address(&home_owned, &store_owned, &news)
+            })
+            .await
+            .unwrap_or(false)
+            {
                 told.push(name);
             }
         }

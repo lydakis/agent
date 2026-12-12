@@ -328,7 +328,7 @@ fn place_new(
 /// says, in worktrees). A folder whose file names a model keeps the file's
 /// settings instead, and the picks are not used, except an effort or a
 /// speed the file does not name.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Picks {
     /// What the person calls the project, written to a new file; a folder
     /// with a file keeps its own, or none.
@@ -343,7 +343,7 @@ pub struct Picks {
     pub web_search_off: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TaskPicks {
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -384,7 +384,10 @@ pub async fn create(
     picks: &Picks,
     lead: Option<&str>,
 ) -> Result<Value, String> {
-    let info = read(dir)?;
+    let dir_owned = dir.to_path_buf();
+    let info = tokio::task::spawn_blocking(move || read(&dir_owned))
+        .await
+        .map_err(|e| e.to_string())??;
     let (name, coordinator) = (
         info["name"].as_str().unwrap_or_default(),
         lead.unwrap_or(info["lead"].as_str().unwrap_or_default()),
@@ -533,21 +536,34 @@ pub async fn create(
         Err(error) => return Err(coded(error)),
     };
     if !file {
-        let t = picks.tasks.as_ref();
-        write(
-            dir,
-            name,
-            picks.title.as_deref(),
-            model,
-            effort,
-            speed,
-            &Tasks {
-                model: t.and_then(|t| t.model.as_deref()),
-                effort: t.and_then(|t| t.effort.as_deref()),
-                speed: t.and_then(|t| t.speed.as_deref()),
-                in_project: t.is_some_and(|t| t.in_project),
-            },
-        )?;
+        let dir_owned = dir.to_path_buf();
+        let name_owned = name.to_owned();
+        let title_owned = picks.title.clone();
+        let model_owned = model.to_owned();
+        let effort_owned = effort.map(str::to_owned);
+        let speed_owned = speed.map(str::to_owned);
+        let tasks_owned = picks.tasks.clone();
+        crate::cancel::spawn_blocking_mutation(move || {
+            if crate::cancel::is_cancelled() {
+                return Err("project_cancelled: cancelled".into());
+            }
+            write(
+                &dir_owned,
+                &name_owned,
+                title_owned.as_deref(),
+                &model_owned,
+                effort_owned.as_deref(),
+                speed_owned.as_deref(),
+                &Tasks {
+                    model: tasks_owned.as_ref().and_then(|t| t.model.as_deref()),
+                    effort: tasks_owned.as_ref().and_then(|t| t.effort.as_deref()),
+                    speed: tasks_owned.as_ref().and_then(|t| t.speed.as_deref()),
+                    in_project: tasks_owned.as_ref().is_some_and(|t| t.in_project),
+                },
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
     Ok(made(true, record))
 }

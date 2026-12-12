@@ -960,10 +960,25 @@ pub(crate) fn escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn absolute_in(dir: Option<&Path>, value: &str) -> std::io::Result<PathBuf> {
+    let path = Path::new(value);
+    match dir {
+        Some(base) if !value.is_empty() && !path.is_absolute() => {
+            std::path::absolute(base.join(path))
+        }
+        _ => std::path::absolute(path),
+    }
+}
+
 /// `--file PATH`: a write to the file, or a file added to or removed from
 /// it when it is a folder. It need not exist yet.
+#[cfg(test)]
 pub fn file(value: &str) -> Result<When, String> {
-    let path = std::path::absolute(value).map_err(|e| format!("invalid_file: {value}: {e}"))?;
+    file_in(None, value)
+}
+
+fn file_in(dir: Option<&Path>, value: &str) -> Result<When, String> {
+    let path = absolute_in(dir, value).map_err(|e| format!("invalid_file: {value}: {e}"))?;
     watchable(&path).map_err(|why| format!("invalid_file: {value}: {why}"))?;
     Ok(When {
         text: format!("file {}", path.display()),
@@ -1056,8 +1071,13 @@ fn head(repo: &Path) -> Option<String> {
 /// log, in the repository's own git folder (a worktree has its own), for
 /// every move, so launchd watches that; the fire sends only when the commit
 /// is not the one the trigger last saw.
+#[cfg(test)]
 pub fn commit(value: &str) -> Result<(When, PathBuf), String> {
-    let repo = std::path::absolute(value).map_err(|e| format!("invalid_commit: {value}: {e}"))?;
+    commit_in(None, value)
+}
+
+fn commit_in(dir: Option<&Path>, value: &str) -> Result<(When, PathBuf), String> {
+    let repo = absolute_in(dir, value).map_err(|e| format!("invalid_commit: {value}: {e}"))?;
     let git_dir = git(&repo, &["rev-parse", "--absolute-git-dir"])
         .ok_or_else(|| format!("invalid_commit: {value}: not a git repository"))?;
     let log = PathBuf::from(git_dir).join("logs/HEAD");
@@ -1977,16 +1997,28 @@ struct Lock {
 
 impl Lock {
     fn take(places: &Places) -> Result<Self, String> {
-        Self::flock(places, libc::LOCK_EX)
+        let (path, file) = Self::open(places)?;
+        agent_client::cancel::lock(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { _held: file })
     }
 
     /// The lock now, or an error when another holds it, for work that can
     /// wait for a later turn rather than hold up who asked.
     fn try_take(places: &Places) -> Result<Self, String> {
-        Self::flock(places, libc::LOCK_EX | libc::LOCK_NB)
+        let (path, file) = Self::open(places)?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a descriptor this struct owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(format!(
+                "{}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { _held: file })
     }
 
-    fn flock(places: &Places, how: libc::c_int) -> Result<Self, String> {
+    fn open(places: &Places) -> Result<(PathBuf, std::fs::File), String> {
         std::fs::create_dir_all(&places.state)
             .map_err(|e| format!("{}: {e}", places.state.display()))?;
         let path = places.state.join(".lock");
@@ -1996,16 +2028,7 @@ impl Lock {
             .write(true)
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        use std::os::fd::AsRawFd;
-        // SAFETY: flock on a descriptor this struct owns.
-        if unsafe { libc::flock(file.as_raw_fd(), how) } != 0 {
-            return Err(format!(
-                "{}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Self { _held: file })
+        Ok((path, file))
     }
 }
 
@@ -2108,10 +2131,10 @@ fn fired(places: &Places, name: &str, file: &str, wait: Duration) -> Value {
         if let Some(received) = received.filter(|r| r["outcome"].is_string()) {
             break came(&received);
         }
-        if std::time::Instant::now() > until {
+        if agent_client::cancel::is_cancelled() || std::time::Instant::now() > until {
             break json!({"name": name, "ran": true, "pending": true});
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     };
     let _ = std::fs::remove_file(&receipt);
     came
@@ -2702,7 +2725,12 @@ struct Add {
     message: String,
 }
 
+#[cfg(test)]
 fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
+    parse_add_in(args, now, None)
+}
+
+fn parse_add_in(args: &[String], now: i64, dir: Option<&Path>) -> Result<Add, String> {
     let bad = |what: String| format!("invalid_automation: {what}\n{USAGE}");
     let mut v = std::collections::HashMap::<String, String>::new();
     let (mut when, mut commit, mut replace) = (None, None, false);
@@ -2726,9 +2754,9 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
             "--in" => after(value, now)?,
             "--at" => at(value, now)?,
             "--cron" => cron(value)?,
-            "--file" => file(value)?,
+            "--file" => file_in(dir, value)?,
             "--commit" => {
-                let (when, repo) = self::commit(value)?;
+                let (when, repo) = commit_in(dir, value)?;
                 commit = Some(repo);
                 when
             }
@@ -3045,12 +3073,25 @@ pub struct Caller {
     pub store: Option<String>,
 }
 
+/// Pre-resolved target bot and daemon store identity for adding an automation
+/// in-process from the tool host.
+#[derive(Debug, Clone)]
+pub struct ResolvedAdd {
+    pub bot: String,
+    pub bot_id: i64,
+    pub store_id: String,
+}
+
 /// The agent's shell an automation is added from: its agent, by name and
-/// id. A shell's own, from its variables, or the one a call of Sonny's
-/// tool names.
+/// id, plus optional working folder, daemon paths, and pre-resolved target
+/// identity when called in-process from the tool host. A shell's own reads
+/// from its process variables and working folder.
 #[derive(Debug, Clone, Default)]
 pub struct Shell {
     pub agent: Option<(String, i64)>,
+    pub dir: Option<PathBuf>,
+    pub daemon: Option<Daemon>,
+    pub resolved: Option<Result<ResolvedAdd, String>>,
 }
 
 impl Shell {
@@ -3065,7 +3106,10 @@ impl Shell {
             )),
             _ => None,
         };
-        Ok(Self { agent })
+        Ok(Self {
+            agent,
+            ..Self::default()
+        })
     }
 }
 
@@ -3429,6 +3473,38 @@ async fn bot_id(client: &Client, name: &str) -> Result<i64, String> {
         .ok_or_else(|| "the daemon named no bot id".into())
 }
 
+/// Resolve the target bot and daemon `store_id` for adding an automation on
+/// an already-connected `client`.
+pub(crate) async fn resolve_add(
+    client: &Client,
+    shell: Option<(String, i64)>,
+    asked_bot: Option<String>,
+) -> Result<ResolvedAdd, String> {
+    // The shell's agent, which it is pinned to as its adder, and as
+    // its agent when it names none, must still be that agent.
+    if let Some((bot, id)) = &shell
+        && bot_id(client, bot).await? != *id
+    {
+        return Err("bot_not_found: the shell's bot identity no longer exists".into());
+    }
+    let (bot, bot_id) = match (&asked_bot, &shell) {
+        (Some(bot), _) => (bot.clone(), bot_id(client, bot).await?),
+        (None, Some(shell)) => shell.clone(),
+        (None, None) => {
+            return Err("invalid_automation: --agent NAME, or run it from an agent's shell".into());
+        }
+    };
+    let store_id = client
+        .store()
+        .map(str::to_owned)
+        .ok_or_else(|| "the daemon announced no store identity".to_owned())?;
+    Ok(ResolvedAdd {
+        bot,
+        bot_id,
+        store_id,
+    })
+}
+
 /// A one-off `name` at `at` (`YYYY-MM-DD HH:MM`) that Sonny adds for the
 /// shell's agent with a gate Sonny wrote, as an ask's deadline is: its gate
 /// runs as the person, not in the agent's sandbox, since the agent wrote
@@ -3470,7 +3546,18 @@ fn add_as(
     reviewed: Option<&Reviewed>,
     from: &Shell,
 ) -> Result<Value, String> {
-    let asked = parse_add(args, now())?;
+    add_as_with(places, args, agents_gate, reviewed, from, &ring)
+}
+
+fn add_as_with(
+    places: &Places,
+    args: &[String],
+    agents_gate: bool,
+    reviewed: Option<&Reviewed>,
+    from: &Shell,
+    ring: Ring,
+) -> Result<Value, String> {
+    let asked = parse_add_in(args, now(), from.dir.as_deref())?;
     // The shell's own agent, when it is an agent's shell.
     let shell = from.agent.clone();
     // A gate an agent wrote runs in its sandbox, as Codex runs what an
@@ -3479,7 +3566,10 @@ fn add_as(
         (Some((bot, id)), true) => Writer::Agent(bot.clone(), *id),
         _ => Writer::Person,
     });
-    let daemon = Daemon::current()?;
+    let daemon = match &from.daemon {
+        Some(daemon) => daemon.clone(),
+        None => Daemon::current()?,
+    };
     if let Some(watch) = &asked.when.watch {
         // A watched file could be the store, which every send writes: one
         // whose store is not known cannot be told apart from it.
@@ -3498,35 +3588,19 @@ fn add_as(
         .or_else(|| asked.bot.clone())
         .or_else(|| shell.as_ref().map(|s| s.0.clone()))
         .ok_or("invalid_automation: --agent NAME, or run it from an agent's shell")?;
-    let ((bot, bot_id), store_id) = runtime()?.block_on(async {
-        let client = connect(&socket, &daemon).await?;
-        let resolved = async {
-            // The shell's agent, which it is pinned to as its adder, and as
-            // its agent when it names none, must still be that agent.
-            if let Some((bot, id)) = &shell
-                && bot_id(&client, bot).await? != *id
-            {
-                return Err("bot_not_found: the shell's bot identity no longer exists".into());
-            }
-            let target = match (&asked.bot, &shell) {
-                (Some(bot), _) => (bot.clone(), bot_id(&client, bot).await?),
-                (None, Some(shell)) => shell.clone(),
-                (None, None) => {
-                    return Err(
-                        "invalid_automation: --agent NAME, or run it from an agent's shell".into(),
-                    );
-                }
-            };
-            let store_id = client
-                .store()
-                .map(str::to_owned)
-                .ok_or_else(|| "the daemon announced no store identity".to_owned())?;
-            Ok::<_, String>((target, store_id))
-        }
-        .await;
-        client.close().await;
-        resolved
-    })?;
+    let ResolvedAdd {
+        bot,
+        bot_id,
+        store_id,
+    } = match &from.resolved {
+        Some(resolved) => resolved.clone()?,
+        None => runtime()?.block_on(async {
+            let client = connect(&socket, &daemon).await?;
+            let resolved = resolve_add(&client, shell.clone(), asked.bot.clone()).await;
+            client.close().await;
+            resolved
+        })?,
+    };
     let trigger = Trigger {
         generation: format!(
             "{}-{}",
@@ -3549,12 +3623,13 @@ fn add_as(
             .then(|| asked.when.watch.clone())
             .flatten(),
         commit: asked.commit,
-        dir: asked
-            .gate
-            .is_some()
-            .then(std::env::current_dir)
-            .transpose()
-            .map_err(|e| e.to_string())?,
+        dir: match asked.gate.is_some() {
+            true => Some(match &from.dir {
+                Some(dir) => dir.clone(),
+                None => std::env::current_dir().map_err(|e| e.to_string())?,
+            }),
+            false => None,
+        },
         gate: asked.gate,
         gate_by,
         gate_timeout: asked.gate_timeout,
@@ -3589,6 +3664,9 @@ fn add_as(
             .map(|(_, agent)| (AGENT_BIN, agent.clone()));
         environment.extend(kept);
     }
+    if agent_client::cancel::is_cancelled() {
+        return Err("automation_cancelled: cancelled".into());
+    }
     match install_as(
         places,
         &app,
@@ -3596,7 +3674,7 @@ fn add_as(
         &asked.when,
         &environment,
         asked.replace,
-        &ring,
+        ring,
         reviewed,
     )? {
         Some(there) => {
@@ -7973,5 +8051,98 @@ pub(crate) mod tests {
         // No automations: the scheduler is not asked.
         let none = with_read(json!({"automations": []}), || panic!("asked"));
         assert!(none.get(NOT_RUNNING).is_none() && none.get(STATE_UNKNOWN).is_none());
+    }
+
+    #[test]
+    fn relative_file_and_commit_watch_paths_resolve_against_shell_dir() {
+        let w = World::new("rel-shell-dir");
+        let agent_dir = w.root.join("agent-folder");
+        let repo_dir = agent_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let cwd_before = std::env::current_dir().unwrap();
+        assert_ne!(cwd_before, agent_dir);
+        assert!(!cwd_before.join("repo").join(".git").exists());
+
+        let run_git = |args: &[&str]| {
+            assert!(
+                agent_client::process::output(
+                    std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&repo_dir)
+                        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                        .args(args)
+                )
+                .unwrap()
+                .status
+                .success(),
+                "{args:?}"
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        let shell = Shell {
+            agent: Some(("p.lead".into(), 1)),
+            dir: Some(agent_dir.clone()),
+            daemon: Some(Daemon {
+                store: Some(w.root.join("store.sqlite")),
+                socket: Some(w.root.join("daemon.sock")),
+            }),
+            resolved: Some(Ok(ResolvedAdd {
+                bot: "p.lead".into(),
+                bot_id: 1,
+                store_id: "store-1".into(),
+            })),
+        };
+        let noop = || Ok(());
+        let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+
+        // Relative --file resolves against shell.dir, not host process cwd.
+        let added_file = add_as_with(
+            &w.places,
+            &words("--name watch-notes --file notes/todo.md -- check notes"),
+            true,
+            None,
+            &shell,
+            &noop,
+        )
+        .unwrap();
+        let expected_file = std::path::absolute(agent_dir.join("notes/todo.md")).unwrap();
+        assert_eq!(
+            added_file["when"],
+            format!("file {}", expected_file.display())
+        );
+        let (file_trigger, file_job) = read_trigger(&w.places.job("watch-notes")).unwrap();
+        assert_eq!(file_trigger.file, Some(expected_file.clone()));
+        assert_eq!(file_job.watch, Some(expected_file));
+
+        // Relative --commit resolves against shell.dir, finding the git repo there.
+        let added_commit = add_as_with(
+            &w.places,
+            &words("--name watch-repo --commit repo -- check commits"),
+            true,
+            None,
+            &shell,
+            &noop,
+        )
+        .unwrap();
+        let expected_repo = std::path::absolute(&repo_dir).unwrap();
+        assert_eq!(
+            added_commit["when"],
+            format!("commit {}", expected_repo.display())
+        );
+        let (commit_trigger, commit_job) = read_trigger(&w.places.job("watch-repo")).unwrap();
+        assert_eq!(commit_trigger.commit, Some(expected_repo));
+        let canon_repo = std::fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        assert!(
+            commit_job.watch.as_deref().is_some_and(|p| {
+                p.ends_with("logs/HEAD") && (p.starts_with(&canon_repo) || p.starts_with(&repo_dir))
+            }),
+            "{:?}",
+            commit_job.watch
+        );
+
+        // Shared process working directory was never mutated.
+        assert_eq!(std::env::current_dir().unwrap(), cwd_before);
     }
 }

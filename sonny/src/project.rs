@@ -1274,31 +1274,43 @@ async fn make(
     bot: Option<&str>,
     chosen: Option<&str>,
 ) -> Result<Value, String> {
-    let instructions = folder(dir, role, &memory(dir)?)?.text;
-    // Writing its own state folder, by the name it is made under.
-    let lead = (bot.map(str::to_owned)).or_else(|| {
-        let info = read(dir).ok()?;
-        info["lead"].as_str().map(str::to_owned)
-    });
-    let state = lead.as_deref().and_then(crate::state::folder);
-    // As in `create`: a config that does not read is said where the lead
-    // opens, and the defaults stand until it reads.
-    let config = agent_client::config::load().unwrap_or_default();
-    let given = Given {
-        config: &config,
-        rules: crate::rules::given(),
-        mode: crate::approvals::default(),
-        providers: client.providers(),
-    };
-    let policy = lead_policy(
-        &given,
-        dir,
-        role,
-        picks,
-        state.as_deref(),
-        chosen,
-        instructions,
+    let (dir_owned, role_owned, picks_owned, bot_owned, chosen_owned, providers) = (
+        dir.to_path_buf(),
+        role.clone(),
+        picks.clone(),
+        bot.map(str::to_owned),
+        chosen.map(str::to_owned),
+        client.providers().clone(),
     );
+    let policy = tokio::task::spawn_blocking(move || {
+        let instructions = folder(&dir_owned, &role_owned, &memory(&dir_owned)?)?.text;
+        // Writing its own state folder, by the name it is made under.
+        let lead = bot_owned.or_else(|| {
+            let info = read(&dir_owned).ok()?;
+            info["lead"].as_str().map(str::to_owned)
+        });
+        let state = lead.as_deref().and_then(crate::state::folder);
+        // As in `create`: a config that does not read is said where the lead
+        // opens, and the defaults stand until it reads.
+        let config = agent_client::config::load().unwrap_or_default();
+        let given = Given {
+            config: &config,
+            rules: crate::rules::given(),
+            mode: crate::approvals::default(),
+            providers: &providers,
+        };
+        Ok::<_, String>(lead_policy(
+            &given,
+            &dir_owned,
+            &role_owned,
+            &picks_owned,
+            state.as_deref(),
+            chosen_owned.as_deref(),
+            instructions,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     agent_client::project::create(client, dir, &policy, client.providers(), picks, bot).await
 }
 
@@ -1369,43 +1381,82 @@ fn lead_policy(
 
 /// A `new_project` call of `caller`'s: the project Sonny makes for a
 /// folder, on the caller's daemon (`created: false` when it was there
-/// already), its lead opened in a workspace of its own.
-pub async fn add(caller: &str, model: Option<&str>, arguments: &Value) -> Result<Value, String> {
-    let (dir, mut picks) = picks(arguments, model)?;
-    if is_home(&dir, std::env::var_os("HOME").as_deref().map(Path::new)) {
-        return Err(format!(
-            "home_folder: {} is the person's home folder, not a project; name a project's folder",
-            dir.display()
-        ));
-    }
-    let config = agent_client::config::load()?;
-    if picks.effort.is_none() {
-        picks.effort = config.sonny.lead_effort;
-    }
-    if picks.speed.is_none() {
-        picks.speed = config.sonny.lead_speed;
-    }
-    picks.web_search = config.web_search;
-    picks.web_search_off = config.web_search_off;
-    let socket = std::env::var_os("AGENT_SOCKET")
-        .map(PathBuf::from)
-        .ok_or("AGENT_SOCKET is not set")?;
-    let (client, _events) = Client::connect(&socket)
-        .await
-        .map_err(|e| format!("{}: {}", e.code, e.detail.unwrap_or_default()))?;
-    let mut made = make(&client, &dir, &role(&dir, None)?, &picks, None, None).await;
+/// already), its lead opened in a workspace of its own. Reuses `client`,
+/// daemon paths, and `pwd` when called in-process from the tool host.
+pub async fn add(
+    client: Option<&Client>,
+    store: Option<&Path>,
+    socket: Option<&Path>,
+    pwd: Option<&Path>,
+    caller: &str,
+    model: Option<&str>,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let (arguments_owned, model_owned, pwd_owned) = (
+        arguments.clone(),
+        model.map(str::to_owned),
+        pwd.map(Path::to_path_buf),
+    );
+    let (dir, picks, role) = tokio::task::spawn_blocking(move || {
+        let (dir, mut picks) =
+            picks_in(pwd_owned.as_deref(), &arguments_owned, model_owned.as_deref())?;
+        if is_home(&dir, std::env::var_os("HOME").as_deref().map(Path::new)) {
+            return Err(format!(
+                "home_folder: {} is the person's home folder, not a project; name a project's folder",
+                dir.display()
+            ));
+        }
+        let config = agent_client::config::load()?;
+        if picks.effort.is_none() {
+            picks.effort = config.sonny.lead_effort;
+        }
+        if picks.speed.is_none() {
+            picks.speed = config.sonny.lead_speed;
+        }
+        picks.web_search = config.web_search;
+        picks.web_search_off = config.web_search_off;
+        let role = role(&dir, None)?;
+        Ok::<_, String>((dir, picks, role))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let socket = match socket {
+        Some(socket) => socket.to_path_buf(),
+        None => std::env::var_os("AGENT_SOCKET")
+            .map(PathBuf::from)
+            .ok_or("AGENT_SOCKET is not set")?,
+    };
+    let owned = match client {
+        Some(_) => None,
+        None => Some(
+            Client::connect(&socket)
+                .await
+                .map_err(|e| format!("{}: {}", e.code, e.detail.unwrap_or_default()))?
+                .0,
+        ),
+    };
+    let active = client.or(owned.as_deref()).unwrap();
+    let mut made = make(active, &dir, &role, &picks, None, None).await;
     if let Ok(made) = &mut made {
-        open_new_lead(&client, &socket, caller, made).await;
+        open_new_lead(active, &socket, store, caller, made).await;
         made.as_object_mut().map(|m| m.remove("record"));
     }
-    client.close().await;
+    if let Some(owned) = owned {
+        owned.close().await;
+    }
     made
 }
 
 /// A lead made for another agent opens in a workspace of its own, a Herdr or
 /// cmux workspace or a Rex session beside the caller's, as the person would
 /// otherwise ask; `opened_in` says where, or `not_opened` why not.
-async fn open_new_lead(client: &Client, socket: &Path, caller: &str, made: &mut Value) {
+async fn open_new_lead(
+    client: &Client,
+    socket: &Path,
+    store: Option<&Path>,
+    caller: &str,
+    made: &mut Value,
+) {
     let Some(project) = made["project"].as_str() else {
         return;
     };
@@ -1413,22 +1464,41 @@ async fn open_new_lead(client: &Client, socket: &Path, caller: &str, made: &mut 
         return;
     }
     let like = crate::project_of(client, caller).await;
-    let store = std::env::var_os("AGENT_STORE").map(PathBuf::from);
-    let opened = crate::named::me()
-        .map_err(|e| e.to_string())
-        .and_then(|me| {
-            let bot = format!("{project}.lead");
-            crate::open_lead(socket, store.as_deref(), project, &bot, &like, &me)
-        });
+    let store = store
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from));
+    let (socket, project) = (socket.to_path_buf(), project.to_owned());
+    let opened = agent_client::cancel::spawn_blocking_mutation(move || {
+        if agent_client::cancel::is_cancelled() {
+            return Err("cancelled".into());
+        }
+        crate::named::me()
+            .map_err(|e| e.to_string())
+            .and_then(|me| {
+                let bot = format!("{project}.lead");
+                crate::open_lead(&socket, store.as_deref(), &project, &bot, &like, &me)
+            })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     match opened {
         Ok((home, _, _)) => made["opened_in"] = json!(home),
         Err(error) => made["not_opened"] = json!(error),
     }
 }
 
+#[cfg(test)]
+fn picks(
+    arguments: &Value,
+    model: Option<&str>,
+) -> Result<(PathBuf, agent_client::project::Picks), String> {
+    picks_in(None, arguments, model)
+}
+
 /// The folder and picks a `new_project` call names: the caller's model
 /// when it names none.
-fn picks(
+fn picks_in(
+    pwd: Option<&Path>,
     arguments: &Value,
     model: Option<&str>,
 ) -> Result<(PathBuf, agent_client::project::Picks), String> {
@@ -1468,7 +1538,12 @@ fn picks(
             in_project,
         });
     }
-    let dir = Path::new(&folder)
+    let path = Path::new(&folder);
+    let target = match (path.is_relative(), pwd) {
+        (true, Some(pwd)) => pwd.join(path),
+        _ => path.to_path_buf(),
+    };
+    let dir = target
         .canonicalize()
         .map_err(|e| format!("project_invalid: {folder}: {e}"))?;
     if !dir.is_dir() {
@@ -1983,7 +2058,9 @@ mod tests {
         };
         // Refused before any daemon is reached.
         let named = json!({"folder": home, "title": "Home"});
-        let error = add("work.lead", Some("a/b"), &named).await.unwrap_err();
+        let error = add(None, None, None, None, "work.lead", Some("a/b"), &named)
+            .await
+            .unwrap_err();
         assert!(error.starts_with("home_folder: "), "{error}");
         assert!(error.contains("the person's home folder"), "{error}");
     }
@@ -2319,5 +2396,66 @@ mod tests {
             with_model("name = \"shop\"\nmodels_note = \"x\"\n", "openai/a", None),
             "name = \"shop\"\nmodels_note = \"x\"\nmodel = \"openai/a\"\n"
         );
+    }
+
+    #[tokio::test]
+    async fn new_project_offloads_make_and_create_off_current_thread_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!(
+            "sonny-project-offload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("alpha");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = root.join("state.sqlite");
+        let socket = root.join("daemon.sock");
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => json!({"bots": []}),
+            Some("create") => json!({
+                "name": asked["bot"],
+                "workspace": asked["workspace"],
+                "bot_id": 7
+            }),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let ticked = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+                ticked.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let args = json!({
+            "folder": "alpha",
+            "title": "Alpha",
+            "model": "openai/gpt-6",
+        });
+        let made = add(
+            Some(&client),
+            Some(&store),
+            Some(&socket),
+            Some(&root),
+            "caller.lead",
+            Some("openai/gpt-6"),
+            &args,
+        )
+        .await
+        .unwrap();
+        ticker.await.unwrap();
+
+        assert_eq!(ticks.load(Ordering::SeqCst), 5);
+        assert_eq!(made["created"], true);
+        assert_eq!(made["project"], "alpha");
+        assert!(dir.join(agent_client::project::FILE).is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

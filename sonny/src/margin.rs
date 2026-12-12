@@ -207,9 +207,16 @@ pub async fn answer(
 ) -> Result<String, (&'static str, String)> {
     let unread = |why: String| ("margin_unread", why);
     // As the person's config says now; one that does not read, the defaults.
-    let sonny = agent_client::config::load()
-        .map(|config| config.sonny)
-        .unwrap_or_default();
+    let store_owned = store.to_path_buf();
+    let (sonny, store) = tokio::task::spawn_blocking(move || {
+        let sonny = agent_client::config::load()
+            .map(|config| config.sonny)
+            .unwrap_or_default();
+        let store = std::fs::canonicalize(&store_owned).unwrap_or(store_owned);
+        (sonny, store)
+    })
+    .await
+    .map_err(|e| unread(e.to_string()))?;
     set_limits(sonny.margin_notes, sonny.margin_note_lines);
     let page = (client
         .request("bots", json!({"name": bot, "limit": 1}))
@@ -224,9 +231,11 @@ pub async fn answer(
     let workspace = (record["workspace"].as_str())
         .map(PathBuf::from)
         .unwrap_or_default();
-    let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_owned());
     let key = crate::reactions::key(&store, id);
-    let mut margin = Margin::load(Some(&answers(&key)));
+    let cache_path = answers(&key);
+    let mut margin = tokio::task::spawn_blocking(move || Margin::load(Some(&cache_path)))
+        .await
+        .map_err(|e| unread(e.to_string()))?;
     let short = || unread(format!("{bot}'s margin was read short"));
     let mut brought = relations(client, bot, margin.cursor())
         .await
@@ -241,8 +250,23 @@ pub async fn answer(
             .await
             .ok_or_else(short)?;
     }
-    if margin.bring(brought).is_none() {
+    let Some((_, dirty)) = margin.apply_brought(brought) else {
         return Err(short());
+    };
+    if dirty {
+        let (kept_margin, cancelled) = agent_client::cancel::spawn_blocking_mutation(move || {
+            if agent_client::cancel::is_cancelled() {
+                return (margin, true);
+            }
+            margin.keep();
+            (margin, false)
+        })
+        .await
+        .map_err(|e| unread(e.to_string()))?;
+        if cancelled {
+            return Err(("tool_unserved", "cancelled".to_owned()));
+        }
+        margin = kept_margin;
     }
     if let Some((code, why)) = margin.refusal(arguments) {
         return Err((code, why));
@@ -252,20 +276,26 @@ pub async fn answer(
     }
     match live(arguments) {
         Some(template) if shown_as_template(arguments) => {
-            let data = crate::template::Data {
-                store: Some(store),
-                // The ones the person set up, as the window has them: the
-                // commons keeps nothing a blank reads.
-                sources: crate::template::configured_sources(),
-                folder: workspace,
-                now: SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64),
-                // The host does not read where the tasks stand: a blank
-                // that names one is filled in the window.
-                tasks: Default::default(),
-            };
-            filled(template, &data)
+            let template = template.to_owned();
+            let max_lines = most_lines();
+            tokio::task::spawn_blocking(move || {
+                let data = crate::template::Data {
+                    store: Some(store),
+                    // The ones the person set up, as the window has them: the
+                    // commons keeps nothing a blank reads.
+                    sources: crate::template::configured_sources(),
+                    folder: workspace,
+                    now: SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64),
+                    // The host does not read where the tasks stand: a blank
+                    // that names one is filled in the window.
+                    tasks: Default::default(),
+                };
+                filled_to(&template, &data, max_lines)
+            })
+            .await
+            .map_err(|e| unread(e.to_string()))?
         }
         _ => Ok("In the margin.".into()),
     }
@@ -723,7 +753,16 @@ fn shown_as_template(arguments: &Value) -> bool {
 /// source the person has not set up, does not fill now, or fills to more
 /// rows than a note draws ([`rows`]); else what it shows now, or why it
 /// does not fill yet, as a blank that names a task the window fills.
+#[cfg(test)]
 fn filled(template: &str, data: &crate::template::Data) -> Result<String, (&'static str, String)> {
+    filled_to(template, data, most_lines())
+}
+
+fn filled_to(
+    template: &str,
+    data: &crate::template::Data,
+    max_lines: usize,
+) -> Result<String, (&'static str, String)> {
     // Whole or not at all: a template cut short would read as another.
     if template.len() > NOTE_BYTES {
         return Err((
@@ -746,14 +785,13 @@ fn filled(template: &str, data: &crate::template::Data) -> Result<String, (&'sta
             which only the window knows, so it does not fill here."
             .to_owned()),
         Err(why) => Ok(format!("In the margin; it does not fill here yet ({why}).")),
-        Ok(text) if rows(&text) > most_lines() => Err((
+        Ok(text) if rows(&text) > max_lines => Err((
             "margin_note_too_long",
             format!(
-                "the template fills to {} rows in the margin and a note holds at most {}: \
+                "the template fills to {} rows in the margin and a note holds at most {max_lines}: \
                  a note is state in a few rows, so show less of what it reads, such as a \
                  source's newest few events or the lines of a file that matter",
                 rows(&text),
-                most_lines()
             ),
         )),
         Ok(text) => Ok(format!(
@@ -1431,6 +1469,17 @@ impl Margin {
     /// note it put up or changed last. One whose bot's notes from before
     /// relations are not written yet stays as it was: none.
     pub fn bring(&mut self, read: Relations) -> Option<Option<String>> {
+        let (changed, dirty) = self.apply_brought(read)?;
+        if dirty {
+            self.keep();
+        }
+        Some(changed)
+    }
+
+    /// Apply `read` in memory without touching the cache file on disk,
+    /// returning the last posted/updated note id and whether the kept
+    /// notes or cursor changed.
+    fn apply_brought(&mut self, read: Relations) -> Option<(Option<String>, bool)> {
         if !read.ready {
             return None;
         }
@@ -1470,11 +1519,11 @@ impl Margin {
             self.changes += 1;
         }
         let cursor = read.newest.or(self.kept.cursor);
-        if moved || cursor != self.kept.cursor {
+        let dirty = moved || cursor != self.kept.cursor;
+        if dirty {
             self.kept.cursor = cursor;
-            self.keep();
         }
-        Some(changed)
+        Some((changed, dirty))
     }
 
     /// The notes that show another bot's: each note's id, the bot, and
@@ -1722,12 +1771,20 @@ impl Margin {
         let Some(file) = &self.file else {
             return;
         };
+        if agent_client::cancel::is_cancelled() {
+            return;
+        }
+        #[cfg(test)]
+        tests::on_keep(file);
         // Kept for the next window; a margin not kept is still shown here.
         let _ = (|| -> std::io::Result<()> {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
             let json = serde_json::to_vec(&self.kept.json()).map_err(std::io::Error::other)?;
+            if agent_client::cancel::is_cancelled() {
+                return Ok(());
+            }
             let next = file.with_extension("json.next");
             std::fs::write(&next, json)?;
             std::fs::rename(&next, file)
@@ -3927,6 +3984,189 @@ mod tests {
         assert!(
             rows.iter().any(|row| row.contains("more lines")),
             "{rows:#?}"
+        );
+    }
+
+    type KeepHook = Arc<dyn Fn(std::thread::ThreadId) + Send + Sync>;
+
+    static KEEP_HOOKS: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, KeepHook>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    pub(super) fn on_keep(file: &Path) {
+        let hook = KEEP_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(file)
+            .cloned();
+        if let Some(hook) = hook {
+            hook(std::thread::current().id());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn answer_offloads_cache_writes_and_obeys_cancellation_settlement() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime_thread = std::thread::current().id();
+        let dir = std::env::temp_dir().join(format!(
+            "sonny-margin-offload-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        std::fs::write(&store, b"").unwrap();
+        let canonical_store = std::fs::canonicalize(&store).unwrap();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let bot_id = 41_i64;
+        let cache_file = home.join(format!(
+            ".agent/sonny/margin/{}.json",
+            answers(&crate::reactions::key(&canonical_store, bot_id))
+        ));
+        let _ = std::fs::remove_file(&cache_file);
+        let _ = std::fs::remove_file(cache_file.with_extension("json.next"));
+
+        struct Cleanup {
+            dir: PathBuf,
+            cache_file: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                KEEP_HOOKS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.cache_file);
+                let _ = std::fs::remove_file(&self.cache_file);
+                let _ = std::fs::remove_file(self.cache_file.with_extension("json.next"));
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _cleanup = Cleanup {
+            dir: dir.clone(),
+            cache_file: cache_file.clone(),
+        };
+
+        let workspace = dir.to_string_lossy().into_owned();
+        let relations_reply = || {
+            json!({
+                "relations": [
+                    {
+                        "id": 2,
+                        "kind": RELATED,
+                        "call_id": "c0",
+                        "node": 10,
+                        "body": {"id": "n0", "kind": "waits", "title": "Old", "markdown": "before"}
+                    },
+                    {"id": 1, "kind": READY}
+                ],
+                "next_before": null
+            })
+        };
+        let ws = workspace.clone();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => {
+                json!({"bots": [{"name": "calc.lead", "bot_id": bot_id, "workspace": ws}]})
+            }
+            Some("relations") => relations_reply(),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+        let note = json!({"id": "n1", "kind": "waits", "title": "New", "markdown": "ok"});
+
+        // 1. Normal cache write runs off the current_thread runtime and persists the cache.
+        let write_thread = Arc::new(Mutex::new(None::<std::thread::ThreadId>));
+        let seen_thread = Arc::clone(&write_thread);
+        KEEP_HOOKS.lock().unwrap().insert(
+            cache_file.clone(),
+            Arc::new(move |tid| {
+                *seen_thread.lock().unwrap() = Some(tid);
+            }),
+        );
+        let out = answer(&client, &store, "calc.lead", &note).await.unwrap();
+        assert_eq!(out, "In the margin.");
+        let tid = write_thread
+            .lock()
+            .unwrap()
+            .expect("Margin::keep must run when relations advance");
+        assert_ne!(
+            tid, runtime_thread,
+            "Margin::keep cache write must not execute on the shared current_thread runtime"
+        );
+        assert!(cache_file.exists(), "cache file must be written on disk");
+
+        // 2. Cancellation before the blocking cache write skips writing and returns tool_unserved.
+        std::fs::remove_file(&cache_file).unwrap();
+        let pre_cancel = agent_client::cancel::Cancel::new();
+        let cancel_on_relations = pre_cancel.clone();
+        let ws = workspace.clone();
+        let cancelling_client =
+            crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+                Some("bots") => {
+                    json!({"bots": [{"name": "calc.lead", "bot_id": bot_id, "workspace": ws}]})
+                }
+                Some("relations") => {
+                    cancel_on_relations.cancel();
+                    relations_reply()
+                }
+                _ => json!({"error": {"code": "unexpected"}}),
+            })
+            .await;
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_hook = Arc::clone(&entered);
+        KEEP_HOOKS.lock().unwrap().insert(
+            cache_file.clone(),
+            Arc::new(move |_| {
+                entered_hook.store(true, Ordering::SeqCst);
+            }),
+        );
+        let err = agent_client::cancel::scope(
+            pre_cancel,
+            answer(&cancelling_client, &store, "calc.lead", &note),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, "tool_unserved", "{err:?}");
+        assert!(!entered.load(Ordering::SeqCst));
+        assert!(!cache_file.exists());
+
+        // 3. An in-flight blocking cache write is tracked by Cancel::wait_settled and
+        //    does not block the current_thread runtime while sleeping.
+        let live_cancel = agent_client::cancel::Cancel::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let (started_tx, finished_tx) = (Arc::clone(&started), Arc::clone(&finished));
+        KEEP_HOOKS.lock().unwrap().insert(
+            cache_file.clone(),
+            Arc::new(move |tid| {
+                assert_ne!(tid, runtime_thread);
+                started_tx.notify_one();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                finished_tx.store(true, Ordering::SeqCst);
+            }),
+        );
+        let (c, s, n) = (client.clone(), store.clone(), note.clone());
+        let handle = tokio::spawn(agent_client::cancel::scope(
+            live_cancel.clone(),
+            async move {
+                let _ = answer(&c, &s, "calc.lead", &n).await;
+            },
+        ));
+        started.notified().await;
+        live_cancel.cancel();
+        handle.abort();
+        live_cancel.wait_settled().await;
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "wait_settled must wait until the in-flight Margin::keep blocking closure exits"
+        );
+        assert!(
+            !cache_file.exists(),
+            "cancelled Margin::keep must not write the cache file after cancellation"
         );
     }
 }
