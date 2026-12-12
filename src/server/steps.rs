@@ -131,8 +131,15 @@ pub(super) struct Steps {
     parked: HashMap<Waiter, (Key, u64)>,
 }
 
+#[derive(Clone)]
+struct Guard {
+    limits: agent_client::disk::Limits,
+    expires: Option<u64>,
+}
+
 /// One step, from its asking to its reply.
 struct Flight {
+    disk: Option<Box<Guard>>,
     serial: u64,
     session: u64,
     output: Output,
@@ -167,6 +174,7 @@ impl Flight {
             + ask.bot.len()
             + STEP_OVERHEAD;
         Flight {
+            disk: None,
             serial: 0,
             session,
             output: output.clone(),
@@ -243,6 +251,7 @@ fn waiter_key() -> Key {
 
 /// What a step's tool runs with: its sandbox, folder and environment.
 struct Running {
+    disk: Option<Box<Guard>>,
     capture: Arc<Capture>,
     confined: bool,
     prepared: Prepared,
@@ -447,6 +456,7 @@ impl Service {
         request: Value,
         ask: StepAsk,
         prepared: Prepared,
+        disk: Option<agent_client::disk::Limits>,
     ) -> Result<Value> {
         if let Some(held) = self.held() {
             return fail_with(
@@ -454,10 +464,16 @@ impl Service {
                 "no step runs while the daemon is held; ask again after resume",
             );
         }
-        let (key, serial) = self.steps.fly(
-            Flight::new(session, output, request, ask, Some(prepared), State::Asked),
-            self.registry.wide(turn::PARALLEL_CALLS),
-        )?;
+        let mut flight = Flight::new(session, output, request, ask, Some(prepared), State::Asked);
+        flight.disk = disk.map(|limits| {
+            Box::new(Guard {
+                limits,
+                expires: None,
+            })
+        });
+        let (key, serial) = self
+            .steps
+            .fly(flight, self.registry.wide(turn::PARALLEL_CALLS))?;
         self.steps.asking.push(key, serial);
         self.ask_steps();
         Err(Error::new("deferred"))
@@ -683,6 +699,9 @@ impl Service {
                     unreachable!("a step put to a gate waits")
                 };
                 let flight = self.steps.flights.get_mut(&key).expect("a flight");
+                if let Some(disk) = &mut flight.disk {
+                    disk.expires = expires_ms;
+                }
                 flight.state = State::Gated { confined };
                 self.handles.step_lapses(approval, expires_ms);
                 if let Some(notify) = notify {
@@ -868,6 +887,7 @@ impl Service {
 
     /// Start a lined step, with its process slot when it takes one.
     fn start_step(&mut self, key: Key, slot: Option<Slot>) {
+        let lifts = self.lifts();
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
         let State::Lined {
             capture,
@@ -888,6 +908,7 @@ impl Service {
             self.steps.commands += 1;
         }
         let running = Running {
+            disk: flight.disk.clone(),
             capture,
             confined,
             prepared,
@@ -896,12 +917,7 @@ impl Service {
             turn: key.0,
             id: flight.ask.id(),
             store: self.store.clone(),
-            lifts: turn::Lifts {
-                store: self.store.clone(),
-                registry: self.registry.clone(),
-                handles: self.handles.clone(),
-                failures: self.background_failures.clone(),
-            },
+            lifts,
             providers: self.providers.clone(),
         };
         let (registry, serial) = (self.registry.clone(), flight.serial);
@@ -1046,6 +1062,7 @@ impl Service {
         let envelope = ENVELOPE
             + agent_runtime::output::encoded_len(&flight.request).unwrap_or(usize::MAX / 2);
         let shell = flight.ask.tool == "shell";
+        let durable = flight.disk.is_some();
         let request = flight.request.clone();
         let capture = self.steps.captured.get(&key).cloned();
         let outputs = capture.as_ref().and_then(|capture| {
@@ -1147,7 +1164,14 @@ impl Service {
             };
             let closed = store
                 .op("step_close", move |db| {
-                    db.step_close(turn, &id, &outcome, error.as_deref(), handles_now())
+                    db.step_close(
+                        turn,
+                        &id,
+                        &outcome,
+                        error.as_deref(),
+                        handles_now(),
+                        durable,
+                    )
                 })
                 .await;
             let (closed, resumed) = match closed {
@@ -1382,6 +1406,7 @@ async fn run(
     parent: &str,
 ) -> Result<Ran> {
     let Running {
+        disk,
         capture,
         confined,
         prepared,
@@ -1412,7 +1437,7 @@ async fn run(
         }
     );
     let ready = async {
-        Ok::<_, Error>(match confined {
+        Ok::<_, Error>(match confined && disk.is_none() {
             true => {
                 let (settings, daemon, id, root) = (
                     bot.settings.clone(),
@@ -1558,6 +1583,30 @@ async fn run(
                         started,
                         spill,
                         slot,
+                    )
+                    .await
+            }
+            Prepared::Shell {
+                command,
+                timeout_ms,
+                background: true,
+                workdir,
+            } if disk.is_some() => {
+                let disk = disk.expect("guarded background shell");
+                lifts
+                    .guard(
+                        capture.clone(),
+                        turn,
+                        parent,
+                        &step_name(&id),
+                        &workspace,
+                        Prepared::folder(&workspace, workdir.as_deref()),
+                        command,
+                        timeout_ms,
+                        confined,
+                        disk.expires,
+                        disk.limits,
+                        held.clone(),
                     )
                     .await
             }
@@ -2272,6 +2321,7 @@ mod tests {
         steps.flights.insert(
             key.clone(),
             Flight {
+                disk: None,
                 serial,
                 session: 1,
                 output,

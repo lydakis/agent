@@ -120,6 +120,7 @@ Use `await tools.tool_search({query: "...", limit: 8})` for BM25-ranked discover
 /// would be.
 const DAEMON_TOOLS: &str = r#"# This agent's own tools
 Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to a `CallToolResult` whose text is what the tool returns (`tools.shell`'s is JSON with `stdout`, `stderr` and `exit_code`, each stream whole: one too large for the reply is `null`, and `stdout_file` or `stderr_file` names the file that holds it, or `stdout_artifact` or `stderr_artifact` its copy for `tools.read`'s `artifact`, with `stdout_dropped` or `stderr_dropped` counting the bytes none holds); one that fails resolves with `isError: true`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once to its `proc:N` handle, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once to its handle and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves to what it wrote within `yield_time_ms`, with its handle while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
+For a local disk-intensive build, use `background: true, disk_intensive: true` on `tools.shell` and wait on its handle. It waits for disk headroom on the workdir volume before starting; unmarked commands do not.
 Your agent tools are on `tools` too: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent` and `tools.close_agent`, as far as you have them. Each is the same call as its direct one, which you still have.
 ```ts
 declare const tools: {
@@ -140,7 +141,7 @@ declare const tools: {
 
 /// `tools.shell` in [`DAEMON_TOOLS`], for an agent that works in a sandbox
 /// and one that doesn't.
-const SHELL: &str = "shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<CallToolResult>;";
+const SHELL: &str = "shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; disk_intensive?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<CallToolResult>;";
 
 /// `tools.shell` for an agent in a sandbox, with the fields that ask to
 /// leave it, in Codex's words, as its daemon declares them on the same
@@ -150,6 +151,7 @@ const SHELL_ESCALATING: &str = r#"shell(args: {
     workdir?: string;
     timeout_ms?: number;
     background?: boolean;
+    disk_intensive?: boolean;
     detach?: boolean;
     tty?: boolean;
     yield_time_ms?: number;
@@ -1188,11 +1190,33 @@ impl Steps {
             self.run,
             self.next.fetch_add(1, Ordering::SeqCst) + 1
         );
+        let mut asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
+            "step": step, "name": name, "arguments": arguments});
+        if name == "shell"
+            && let Some(marked) = asked["arguments"]
+                .as_object_mut()
+                .and_then(|args| args.remove("disk_intensive"))
+        {
+            let marked = marked.as_bool().ok_or("disk_intensive must be a boolean")?;
+            if marked {
+                let args = &asked["arguments"];
+                if args["background"] != true || args["tty"] == true || args["detach"] == true {
+                    return Err("disk_intensive requires a local background shell".into());
+                }
+                let running = crate::served::running_turn(client, bot, *turn).await?;
+                let root = running["workspace"]
+                    .as_str()
+                    .ok_or("turn workspace unavailable")?;
+                let path = Path::new(root).join(args["workdir"].as_str().unwrap_or_default());
+                let limits = tokio::task::spawn_blocking(move || crate::disk::limits(&path))
+                    .await
+                    .map_err(|_| "disk measurement unavailable")??;
+                asked["disk"] = json!(limits);
+            }
+        }
         if let Some(journal) = &self.journal {
             journal.step(n, &step);
         }
-        let asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
-            "step": step, "name": name, "arguments": arguments});
         let began = Instant::now();
         let reply = (self.answer("run_step", client, asked).await)
             .map_err(|error| format!("tools.{name} did not run {}: {error}", after(began)))?;
@@ -1289,6 +1313,9 @@ impl Steps {
         arguments: Value,
         parameters: Option<&Value>,
     ) -> Result<crate::mcp::Called, String> {
+        if name == "shell" && arguments.get("disk_intensive").is_some() {
+            return Err("disk_intensive is only available on local background shells".into());
+        }
         if !matches!(self.via, Via::Daemon { .. }) {
             return Err(format!(
                 "tools.{name} runs on another machine only from this one"
@@ -4330,7 +4357,7 @@ mod tests {
         assert!(confined.contains("prefix_rule?: string[];"));
         assert!(confined.contains("// Reusable approval prefix for `command`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"]."));
         let free = description(&none.0, &none.1, &[], &[], true, false);
-        assert!(free.contains("shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<CallToolResult>;"));
+        assert!(free.contains("shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; disk_intensive?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<CallToolResult>;"));
         assert!(free.contains("write_stdin(args: { handle: string; chars?: string; yield_time_ms?: number; kill?: boolean }): Promise<CallToolResult>;"));
         for field in ["sandbox_permissions", "justification", "prefix_rule"] {
             assert!(!free.contains(field), "{field}");
@@ -4643,6 +4670,22 @@ mod tests {
         let dir = scratch("elsewhere");
         let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
         let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        let marked = json!({"command":"ls","disk_intensive":true,"background":true});
+        assert!(
+            matches!(steps.run_on("nowhere-linked","shell",marked,None).await,
+            Err(s) if s.contains("local background"))
+        );
+        for args in [
+            json!({"command":"ls","disk_intensive":true}),
+            json!({"command":"ls","disk_intensive":true,"background":true,"tty":true}),
+            json!({"command":"ls","disk_intensive":true,"background":true,"detach":true}),
+            json!({"command":"ls","disk_intensive":null,"background":true}),
+        ] {
+            assert!(
+                matches!(steps.run(1,"shell",args).await,Err(s) if s.contains("disk_intensive"))
+            );
+        }
+        assert!(asked.try_recv().is_err());
         let arguments = json!({"command": "ls", "machine": "nowhere-linked"});
         let shell = json!({"type": "object", "properties": {"command": {"type": "string"}},
             "required": ["command"], "additionalProperties": false});

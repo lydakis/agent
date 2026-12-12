@@ -268,6 +268,76 @@ A tool call may finish later than the model call that made it. The following ope
   anything is pending or errored. Inside a shell tool that command is refused,
   because a blocked client would hold a process-budget unit.
 
+### Disk admission
+
+`run_step` accepts an optional `disk` object **beside** `arguments` for
+an explicitly background shell (preliminary protocol 143, schema 132). Any client
+can provide it. The four unsigned integer fields are required:
+`device` is the working directory's filesystem device number; the other
+three are positive. Example fragment (device numbers are local):
+
+```json
+{"name":"shell","arguments":{"command":"make all","background":true},
+ "disk":{"device":10,"min_free_bytes":9663676416,
+         "bytes_per_active":4294967296,"max_parallel":2}}
+```
+
+Each command waits for `min_free_bytes` plus `bytes_per_active` per
+already-held permit, and fewer than `max_parallel` held. Here,
+the first can start at 9 GiB, the second at 13 GiB. Each request keeps
+its own limits, including across restart. The agent supplies no policy,
+does not read thresholds or event files, and needs no observer. There is
+no admission flag on the direct shell tool.
+
+The normal approval, sandbox and rule checks still apply. The step
+returns `{"background":true,"handle":"proc:N"}`. While `processes` lists
+`kind: "disk"`, nothing has launched. No process slot, per-command task,
+or timer is held. The bot can `wait`, do lighter work, or cancel with
+`write_stdin` and `kill: true`. Only launch starts the command timeout.
+A returned handle is durable for `rejoin_step` while its call still waits.
+If the daemon stops before confirming the enqueue, an unknown step outcome
+is not permission to repeat it. Read `processes` and the turn's history.
+
+The occupied queue has one wake on the existing run-loop schedule
+(every two seconds, sooner on arrival, progress or an approval deadline).
+The oldest request per distinct set of limits (including device) gets
+a fresh off-thread reading and
+competes for nonblocking kernel locks under `~/.agent/run/disk-HEX.lock`,
+shared by stores with the same home directory. A stricter threshold cannot prevent a less
+restrictive request on that device from being considered. Existing commands
+keep permits through group teardown. A reading over two seconds old
+cannot authorize a launch.
+
+This is cooperative admission, not a reservation or a limit on bytes.
+It considers the actual workdir filesystem, not redirected writes, a
+separate temp or cache volume, or other mounts that share physical space.
+An unmarked shell, personal command, task creation or setup, detached
+command, terminal, or work on another machine isn't covered. Active
+commands aren't killed on pressure, nor are files or worktrees removed.
+
+As for the ordinary background queue, the process budget is also the
+maximum number waiting per store (zero removes that limit). Each line has
+its own count, so a full disk queue cannot fill the ordinary one. Even
+without a process limit, at most 8 MiB of serialized queue payload can
+wait; this bounds the extra copy while short of space, not history, SQLite
+pages or the WAL. A full queue refuses only the new step with
+`capacity_exhausted`, without creating a handle. Sweeps page through
+indexed queue heads; a closed or expired owner need not reach the head.
+
+Capture directory identities including birth times, and digests rather
+than copies of environment values. Fail closed on unknown
+identity, changed workspace or authority, a closed owner even if reopened,
+or unreadable admission state. A gate with an expiry also
+bounds a delayed start: the earliest original announcement deadline,
+never a fresh lifetime. Cancellation before claim
+reports `ran:false`. The claim consumes the durable queue row and installs
+supervision before launch. Restart can resume only an unclaimed request;
+a claimed command, even if exec was uncertain, is never replayed. A hard
+daemon kill can leave a child running after the daemon's lease is gone;
+as with any `process_lost`, inspect the workspace before starting more.
+
+### Background completion
+
 A command no wait collected is told to the bot that started it once no turn
 of the bot's is running: at once when the command ends with none running, or at
 the end of the turn that was running while it did. The daemon submits one `steer` from
@@ -3232,7 +3302,7 @@ GLOB pattern of names, or for every bot (protocol 72): each background
 command, terminal and detached command still running, and each call a
 message lifted that waits on, by bot and oldest first, as `{processes:
 [{handle, bot, turn, call_id, kind, command, started_ms, pid}]}`. `kind` is `background`,
-`terminal`, `detached` or `call`; `command` is the command's first 512
+`terminal`, `detached`, `call` or `disk` (waiting to start); `command` is the command's first 512
 bytes (a lifted call's, or its tool's name); `pid` is a detached
 command's, which leads its session and process group, so it is the one
 pid outside a sandbox's namespace that names it. The rows come from the

@@ -121,6 +121,7 @@ pub fn line(
     };
     let kind = match row["kind"].as_str().unwrap_or("call") {
         "background" => "bg",
+        "disk" => "disk",
         "terminal" => "tty",
         "detached" => "detached",
         _ => "waiting",

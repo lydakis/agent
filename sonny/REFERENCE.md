@@ -1546,8 +1546,11 @@ Opens the project's agents in the side pane grouped by **Needs you**, **Failed**
 
 Lists everything running without active typing: **Automations**, **Follows**, and **Background commands/processes** (failures appear first with `✗`).
 
+- `disk` marks a command waiting for disk headroom. It becomes `bg` on launch. Press `x` to cancel before it runs.
 - Press `Enter`/`→` on any row to inspect its detail page (schedule, `--if` check status, live source topics, follow filters, or live 10-line command output) with the owning agent as the first link.
 - Press `r` to run an automation immediately, `x` (confirmed with `Enter`) to remove an automation/follow or kill a command tree, or `Ctrl+F` to filter.
+
+![/background: a queued build (disk) and the same command once running (bg)](../docs/sonny/disk-commands.png)
 
 ![/background's Commands: its lead's detached docs server, with its pid, and a background test watcher](../docs/sonny/background-commands.png)
 
@@ -1959,6 +1962,12 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   never an inode warning. Only Sonny reads `[sonny.disk]` watermarks;
   invalid settings show up here, without affecting Agent. Nothing is removed.
 
+  For a large build, a local code-mode agent can request
+  `background: true, disk_intensive: true` on `tools.shell` and
+  `wait` on the returned handle. Sonny passes [fixed numeric limits](../docs/CODE_MODE.md#disk-intensive-commands)
+  for the working volume. Unmarked commands and task creation do not wait.
+  No files are removed, and running builds are never stopped for pressure.
+
   ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
 
   When all is well it
@@ -1973,7 +1982,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   lookout's follows, with how many checks each asked for in the last
   day, and last the commands the agents left running, as Codex's `/ps`
   shows its background terminals: each background command, terminal,
-  detached service and call waiting on its approval, oldest first, with
+  guarded command waiting for disk, detached service and call waiting on
+  its approval, oldest first, with
   its agent, how long it has run, a detached one's pid and the start of
   its command, read from the daemon's `processes` every two seconds while
   it is open. `↑`/`↓` picks one, and Enter, `→` or a click opens it as a

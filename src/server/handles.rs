@@ -138,6 +138,7 @@ enum Due {
     Wait(Waiter, u64),
     Step(i64),
     Lifted(i64),
+    Disk,
     Command(u64),
 }
 struct Retained {
@@ -170,6 +171,11 @@ struct Inner {
     lifted: HashMap<i64, u64>,
     /// Lifted calls whose time came, by command, for the run loop to check.
     lifted_due: Vec<i64>,
+    /// One wake-up for the entire disk queue, never one per command.
+    disk_at: Option<u64>,
+    disk_due: bool,
+    disk_running: bool,
+    disk_again: bool,
     /// Each command's own call's time on the schedule, by its number.
     commands: HashMap<u64, u64>,
     /// Commands' calls whose time came, for the run loop to check.
@@ -243,6 +249,35 @@ impl Handles {
         Some(waiting)
     }
 
+    /// New work, or the end of a sweep. Coalesce registrations that
+    /// race an in-flight read. Only an occupied queue has a clock.
+    pub fn disk_changed(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.disk_running {
+            inner.disk_again = true;
+            return;
+        }
+        if let Some(old) = inner.disk_at.take() {
+            inner.schedule.remove(&(old, Due::Disk));
+        }
+        let at = now_ms();
+        inner.disk_at = Some(at);
+        Self::schedule_locked(&mut inner, &self.sooner, at, Due::Disk);
+    }
+    pub fn disk_checked(&self, next: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.disk_running = false;
+        let next = if std::mem::take(&mut inner.disk_again) {
+            Some(now_ms())
+        } else {
+            next
+        };
+        if let Some(at) = next {
+            inner.disk_at = Some(at);
+            Self::schedule_locked(&mut inner, &self.sooner, at, Due::Disk);
+        }
+    }
+
     /// Put a waiting step's lapse on the schedule, in place of any it had:
     /// none when no gate of it lapses, or once it is decided.
     pub fn step_lapses(&self, approval: i64, at: Option<u64>) {
@@ -289,8 +324,11 @@ impl Handles {
     }
 
     /// The lifted calls whose time came, for the run loop to check.
-    pub fn take_lifted(&self) -> Vec<i64> {
-        std::mem::take(&mut self.inner.lock().unwrap().lifted_due)
+    pub fn take_launches(&self) -> (Vec<i64>, bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let disk = std::mem::take(&mut inner.disk_due);
+        inner.disk_running |= disk;
+        (std::mem::take(&mut inner.lifted_due), disk)
     }
 
     /// A waiting step was answered, or its turn or call ended: the run
@@ -371,6 +409,10 @@ impl Handles {
                 Due::Lifted(process) => {
                     inner.lifted.remove(&process);
                     inner.lifted_due.push(process);
+                }
+                Due::Disk => {
+                    inner.disk_at = None;
+                    inner.disk_due = true;
                 }
                 Due::Command(serial) => {
                     inner.commands.remove(&serial);
@@ -1101,6 +1143,27 @@ mod tests {
         holder.await.unwrap().unwrap();
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_arrivals_coalesce_even_during_the_last_sweep() {
+        let handles = Handles::new(mpsc::unbounded_channel().0);
+        for _ in 0..256 {
+            handles.disk_changed();
+        }
+        assert_eq!(handles.inner.lock().unwrap().schedule.len(), 1);
+        assert!(handles.take_due(u64::MAX).is_empty());
+        assert!(handles.take_launches().1);
+        for _ in 0..256 {
+            handles.disk_changed();
+        }
+        assert!(handles.inner.lock().unwrap().schedule.is_empty());
+        handles.disk_checked(None);
+        assert_eq!(handles.inner.lock().unwrap().schedule.len(), 1);
+        assert!(handles.take_due(u64::MAX).is_empty());
+        assert!(handles.take_launches().1);
+        handles.disk_checked(None);
+        assert!(handles.inner.lock().unwrap().schedule.is_empty());
     }
 
     #[tokio::test]

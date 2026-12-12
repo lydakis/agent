@@ -1,5 +1,7 @@
+mod disk;
 mod message_pairs;
 mod workspace;
+pub use disk::{DiskCommand, DiskDirectory, DiskRun};
 pub use workspace::WorkspaceClaim;
 
 use super::{artifact, audit};
@@ -5049,7 +5051,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 131;
+    pub const SCHEMA: i32 = 132;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5589,6 +5591,26 @@ impl Database {
             WHEN OLD.status='running' AND NEW.status<>'running' BEGIN
                 DELETE FROM workspace_processes WHERE process=NEW.id;
             END;
+            CREATE TABLE IF NOT EXISTS disk_waits(
+                process INTEGER PRIMARY KEY REFERENCES processes(id) ON DELETE CASCADE,
+                bot TEXT NOT NULL, root TEXT NOT NULL,
+                folder TEXT NOT NULL, limits TEXT NOT NULL, expires INTEGER, request TEXT NOT NULL,
+                size INTEGER NOT NULL, head INTEGER NOT NULL, closed INTEGER);
+            CREATE INDEX IF NOT EXISTS disk_limits ON disk_waits(limits,process);
+            CREATE INDEX IF NOT EXISTS disk_heads ON disk_waits(process) WHERE head;
+            CREATE INDEX IF NOT EXISTS disk_bot ON disk_waits(bot);
+            CREATE INDEX IF NOT EXISTS disk_due ON disk_waits(expires) WHERE expires IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS disk_usage(
+                id INTEGER PRIMARY KEY, pending INTEGER NOT NULL, bytes INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS disk_release AFTER DELETE ON disk_waits
+                BEGIN
+                    UPDATE disk_usage SET pending=pending-1,bytes=bytes-OLD.size WHERE id=1;
+                    UPDATE disk_waits SET head=1 WHERE OLD.head AND process=(
+                        SELECT min(process) FROM disk_waits WHERE limits=OLD.limits);
+                END;
+            CREATE TRIGGER IF NOT EXISTS disk_close AFTER UPDATE OF closed_ms ON bots
+                WHEN NEW.closed_ms IS NOT NULL AND OLD.closed_ms IS NULL
+                BEGIN UPDATE disk_waits SET closed=1,expires=0 WHERE bot=NEW.name; END;
             CREATE INDEX IF NOT EXISTS processes_turn ON processes(turn);
             CREATE INDEX IF NOT EXISTS processes_untold ON processes(bot,id)
                 WHERE told IS NULL AND delivered IS NULL AND status<>'running';
@@ -5649,6 +5671,7 @@ impl Database {
         let rows: Vec<(LostRow, bool, bool)> = tx
             .prepare(
                 "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
+                 AND id NOT IN (SELECT process FROM disk_waits)
                  AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
                  AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)
                  RETURNING id,bot,turn,call_id,kind='background',call IS NOT NULL",
@@ -15164,6 +15187,7 @@ impl Database {
         outcome: &Outcome,
         error: Option<&str>,
         now_ms: u64,
+        durable: bool,
     ) -> Result<Option<Resumed>> {
         let parent = step_parent(id).ok_or(Error::new("invalid_step"))?;
         let tx = Quick::savepoint(&self.conn)?;
@@ -15177,6 +15201,11 @@ impl Database {
             )?
             .query_row(params![turn, parent], |r| r.get(0))?;
         if waiting {
+            // A handle for work that survives a restart must itself be
+            // retrievable through rejoin_step before its reply goes out.
+            if durable {
+                keep_steps(&tx, &mut self.held_steps, turn, HeldOf::Step(id))?;
+            }
             for (stream, data) in &outcome.artifacts {
                 artifact::put(&tx, turn, id, stream, data)?;
             }
@@ -18750,7 +18779,7 @@ impl Database {
         kind: ProcessKind,
         command: &str,
     ) -> Result<i64> {
-        self.register_process(turn, None, call_id, kind, command)
+        self.register_process(turn, None, call_id, kind.name(), command)
     }
     /// Registration can complete after the task that asked for it has
     /// gone. A step needs its own still-live parent, not a process with
@@ -18763,23 +18792,23 @@ impl Database {
         kind: ProcessKind,
         command: &str,
     ) -> Result<i64> {
-        if self
-            .live
-            .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(parent) || live.taken.contains(parent))
-        {
-            return fail("call_already_answered");
-        }
-        self.register_process(turn, Some(parent), call_id, kind, command)
+        self.register_process(turn, Some(parent), call_id, kind.name(), command)
     }
     fn register_process(
-        &mut self,
+        &self,
         turn: i64,
         parent: Option<&str>,
         call_id: &str,
-        kind: ProcessKind,
+        kind: &str,
         command: &str,
     ) -> Result<i64> {
+        if let Some(parent) = parent
+            && self.live.get(&turn).is_some_and(|live| {
+                live.answers.contains_key(parent) || live.taken.contains(parent)
+            })
+        {
+            return fail("call_already_answered");
+        }
         // The same writer statement proves the workspace is still
         // protected and registers its successor. No finished turn can
         // regain a path released to a workspace reservation in between.
@@ -18798,9 +18827,9 @@ impl Database {
             .execute(params![
                 turn,
                 call_id,
-                kind.name(),
+                kind,
                 listed_command(command),
-                epoch_ms(),
+                (kind != "disk").then(epoch_ms),
                 parent,
             ])?
             != 1
@@ -19461,10 +19490,10 @@ impl Database {
     }
     /// How many commands run now: a call a message lifted that still
     /// waits for its verdict or its client's answer runs nothing here, and
-    /// outlives a restart, so it is not one.
+    /// outlives a restart, so it is not one. Neither is a disk wait.
     pub fn running_processes(&self) -> Result<i64> {
         Ok(self.conn.query_row(
-            "SELECT count(*) FROM processes p WHERE p.status='running'
+            "SELECT count(*) FROM processes p WHERE p.status='running' AND p.kind IS NOT 'disk'
              AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.process=p.id)
              AND NOT EXISTS (SELECT 1 FROM answers w WHERE w.process=p.id)",
             [],
@@ -19942,21 +19971,24 @@ impl Database {
     /// answer goes, and the command ends as stopped, never run. `None` when
     /// it waits on neither: it runs, or it ended.
     pub fn lifted_stop(&mut self, bot: &str, process: i64) -> Result<Option<Lifted>> {
-        let waiting: Option<(i64, String, Option<i64>, bool)> = self
+        let waiting: Option<(i64, String, Option<i64>, bool, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT p.turn,p.call_id,a.id,w.process IS NOT NULL FROM processes p
+                "SELECT p.turn,p.call_id,a.id,w.process IS NOT NULL,p.kind IS 'disk' FROM processes p
                  LEFT JOIN approvals a ON a.process=p.id AND a.step_of IS NULL
                  LEFT JOIN answers w ON w.process=p.id
                  WHERE p.id=? AND p.bot=? AND p.status='running'",
             )?
             .query_row(params![process, bot], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?))
             })
             .optional()?;
-        let Some((turn, call_id, approval, answering)) = waiting else {
+        let Some((turn, call_id, approval, answering, disk)) = waiting else {
             return Ok(None);
         };
+        if disk {
+            return self.disk_end(process, Some(bot), "stopped");
+        }
         // Whether it may have run, so the agent knows whether a retry
         // repeats it: only one still waiting for its verdict surely did
         // not. Its client may run one it answers without taking it first.
@@ -24909,7 +24941,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26714,6 +26746,7 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     {
         conn.execute("ALTER TABLE bots ADD COLUMN last_close_cursor INTEGER", [])?;
     }
+    // 131 -> 132 adds the disk wait queue and triggers in the common DDL.
     Ok(())
 }
 

@@ -36,6 +36,7 @@ pub use db::{
     Waiting, Wake, Window, WindowStart, Work, WorkspaceClaim, cache_hit, glob, listed_command,
     share, unserved,
 };
+pub use db::{DiskCommand, DiskDirectory, DiskRun};
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;
 

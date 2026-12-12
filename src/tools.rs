@@ -1210,10 +1210,38 @@ fn binary(bytes: &[u8]) -> Option<&'static str> {
 /// A process slot, held while a command or a sandbox's helper runs.
 pub type Slot = tokio::sync::OwnedSemaphorePermit;
 
+/// The last measurement belongs to this command alone. Keep both the
+/// lease and open directories until exec; carry the lease through group
+/// teardown. No cooperative reservation is a guarantee of free blocks.
+pub struct DiskLaunch {
+    pub permit: agent_client::disk::Permit,
+    pub root: std::fs::File,
+    pub folder: std::fs::File,
+    pub checked: std::time::Instant,
+    pub expires: Option<i64>,
+}
+
+impl DiskLaunch {
+    fn check(checked: std::time::Instant, expires: Option<i64>) -> Result<()> {
+        if checked.elapsed() >= Duration::from_secs(2) {
+            return fail("disk_reading_stale");
+        }
+        if expires.is_some_and(|at| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(true, |now| now.as_millis() >= at.max(0) as u128)
+        }) {
+            return fail("approval_expired");
+        }
+        Ok(())
+    }
+}
+
 /// A background command's admission: a slot taken at once when one was
 /// free, otherwise a counted place in line released when it gets a slot
 /// or is dropped before starting.
 pub struct Queued {
+    disk: Option<Box<DiskLaunch>>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     pending: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
@@ -2145,6 +2173,7 @@ impl Registry {
             && let Ok(permit) = self.slots.clone().try_acquire_owned()
         {
             return Ok(Queued {
+                disk: None,
                 permit: Some(permit),
                 pending: None,
             });
@@ -2154,10 +2183,31 @@ impl Registry {
         }
         self.pending.fetch_add(1, Relaxed);
         Ok(Queued {
+            disk: None,
             permit: None,
             pending: Some(self.pending.clone()),
         })
     }
+    /// Disk waits have their own durable queue. Never join the process
+    /// line or hold a lease behind a load or process waiter.
+    pub fn disk_slot(&self, disk: DiskLaunch) -> Option<Queued> {
+        let _line = self.load_line.try_lock().ok()?;
+        if !self.admits() {
+            return None;
+        }
+        Some(Queued {
+            permit: Some(self.try_slot()?),
+            pending: None,
+            disk: Some(Box::new(disk)),
+        })
+    }
+
+    /// Also bounds unstarted, durable requests independently. They must
+    /// not occupy this registry's line or consume runnable slots.
+    pub fn process_budget(&self) -> usize {
+        self.budget
+    }
+
     /// Background commands accepted but not yet running, for `stats`.
     pub fn pending(&self) -> usize {
         self.pending.load(std::sync::atomic::Ordering::Relaxed)
@@ -3386,6 +3436,7 @@ impl Registry {
                     spill.as_ref(),
                     Some(&place.peek),
                     slot,
+                    None,
                 )
                 .await?
             };
@@ -3445,6 +3496,7 @@ impl Registry {
                         slot = registry.admitted_slot() => slot,
                     },
                 };
+                let disk = queued.disk.take().map(|launch| *launch);
                 drop(queued);
                 // The slot and the sandbox's hold go once the command is
                 // done.
@@ -3462,6 +3514,7 @@ impl Registry {
                         spill.as_ref(),
                         Some(&peek),
                         slot,
+                        disk,
                     )
                     .await?
                 };
@@ -5980,6 +6033,7 @@ struct ProcessGroup {
     /// Its process slot, given back once its group is killed, after a
     /// stop's grace too: a command that outlives its call still counts.
     slot: Option<Slot>,
+    disk: Option<agent_client::disk::Permit>,
 }
 
 #[cfg(unix)]
@@ -6032,6 +6086,7 @@ impl Drop for ProcessGroup {
                 sandboxed: self.sandboxed,
                 grace: false,
                 slot: self.slot.take(),
+                disk: self.disk.take(),
             };
             drop(runtime.spawn(stopping.stop()));
             return;
@@ -6062,6 +6117,7 @@ async fn shell(
     spill: Option<&Spill>,
     peek: Option<&Peek>,
     slot: Slot,
+    disk: Option<DiskLaunch>,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     use std::process::Stdio;
     if let Some(peek) = peek {
@@ -6081,6 +6137,21 @@ async fn shell(
         sandbox,
         false,
     )?;
+    if let Some(launch) = &disk {
+        DiskLaunch::check(launch.checked, launch.expires)?;
+        use std::os::fd::AsRawFd;
+        let fd = launch.folder.as_raw_fd();
+        // SAFETY: the live descriptor pins the verified workdir through
+        // spawn. fchdir is async-signal-safe, with no allocation or lock.
+        unsafe {
+            process.pre_exec(move || {
+                if libc::fchdir(fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -6106,6 +6177,7 @@ async fn shell(
         sandboxed: sandbox.is_some(),
         grace: true,
         slot: Some(slot),
+        disk: disk.map(|launch| launch.permit),
     };
     let stdout = (owned.stdout.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
     let stderr = (owned.stderr.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
@@ -6211,6 +6283,7 @@ async fn shell(
     _: Option<&Spill>,
     _: Option<&Peek>,
     _: Slot,
+    _: Option<DiskLaunch>,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     fail("shell_platform_unsupported")
 }
@@ -7010,6 +7083,21 @@ mod tests {
                 ..
             })
         ));
+    }
+    #[test]
+    fn guarded_exec_rejects_stale_measurements_and_expired_authority() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            super::DiskLaunch::check(now - Duration::from_secs(3), None)
+                .unwrap_err()
+                .code,
+            "disk_reading_stale"
+        );
+        assert_eq!(
+            super::DiskLaunch::check(now, Some(1)).unwrap_err().code,
+            "approval_expired"
+        );
+        assert!(super::DiskLaunch::check(now, None).is_ok());
     }
     #[cfg(unix)]
     #[test]

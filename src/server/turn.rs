@@ -8231,6 +8231,8 @@ pub struct Lifts {
     pub failures: mpsc::UnboundedSender<Error>,
 }
 
+mod disk;
+
 impl Lifts {
     /// Check the calls a message lifted, by their commands, off the run
     /// loop, and act on what each comes to: its time on the schedule, its

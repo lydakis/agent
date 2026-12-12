@@ -196,6 +196,7 @@ restart. Override both thresholds together in `~/.agent/config.toml`:
 [sonny.disk]
 critical_bytes = 5368709120
 resume_bytes = 9663676416
+max_parallel = 2 # optional additional cap on local guarded commands
 ```
 
 Events carry `resource: "disk"`, `event` (`initial`, `changed`, `recovered`),
