@@ -37484,6 +37484,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn projects_counts_a_working_tasks_helpers_open_or_run_this_week() {
+        // shop.build works today; one helper it made finished and closed
+        // yesterday, another eight days ago. Projects reads open agents and
+        // those with a turn in the last week, so it counts the first and not
+        // the second, where main, reading every agent, counted both.
+        let home = std::env::temp_dir().join(unique("projects-helpers-week"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(&home).unwrap();
+        let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+            .unwrap()
+            .as_millis() as u64;
+        let day = 24 * 60 * 60 * 1000;
+        let lead = json!({"name": "shop.lead", "bot_id": 1,
+            "last": {"turn": 1, "status": "completed", "finished_ms": now - 1_000}});
+        let build = json!({"name": "shop.build", "bot_id": 2, "created_by": "shop.lead",
+            "running_turn": 7});
+        let recent = json!({"name": "shop.helper2", "bot_id": 4, "created_by": "shop.build",
+            "closed_ms": now - day,
+            "last": {"turn": 3, "status": "completed", "finished_ms": now - day}});
+        let old = json!({"name": "shop.helper1", "bot_id": 3, "created_by": "shop.build",
+            "closed_ms": now - 8 * day,
+            "last": {"turn": 2, "status": "completed", "finished_ms": now - 8 * day}});
+        let (open, ran) = (json!([lead, build]), json!([build, recent]));
+        let all = json!([build, old, recent, lead]);
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            Some("bots") if request["open"] == true => json!({"bots": open}),
+            Some("bots") if request["turn_since_ms"].is_i64() => json!({"bots": ran}),
+            Some("bots") if request["name"] == "*.*" && request["after"].is_null() => {
+                json!({"bots": all})
+            }
+            _ => json!({"messages": [], "bots": [], "approvals": []}),
+        })
+        .await;
+        let helpers = |listed: Vec<standing::Agent>| {
+            let (client, store) = (client.clone(), store.clone());
+            async move {
+                let listed: Vec<Arc<standing::Agent>> = listed.into_iter().map(Arc::new).collect();
+                let mut state = ProjectsState::default();
+                let (found, _) = read_projects(
+                    &client,
+                    &store,
+                    &listed,
+                    "x.lead",
+                    &[],
+                    &[],
+                    &Default::default(),
+                    &[],
+                    &mut state,
+                )
+                .await
+                .unwrap();
+                if let Some(writing) = state.writing.take() {
+                    writing.await.unwrap();
+                }
+                (status::agents_drawn(&found[0].agents, None, 52).into_iter())
+                    .map(|(line, _)| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .filter(|line: &String| line.contains('└'))
+                    .collect::<Vec<String>>()
+            }
+        };
+        let full = helpers(standing::list(&client, "*.*").await.unwrap()).await;
+        let filtered = helpers(standing::list_live(&client, "*.*").await.unwrap()).await;
+        assert!(
+            full.len() == 1 && full[0].contains("└ 2 helpers"),
+            "{full:?}"
+        );
+        assert!(
+            filtered.len() == 1 && filtered[0].contains("└ 1 helper"),
+            "{filtered:?}"
+        );
+        assert!(!filtered[0].contains("helpers"), "{filtered:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
     async fn projects_open_snapshot_counts_a_closed_running_unpinned_task_as_working() {
         let home = std::env::temp_dir().join(unique("projects-closed-running"));
         let store = home.join("state.sqlite");
