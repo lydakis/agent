@@ -734,22 +734,73 @@ mod tests {
         assert_eq!(pipe::read_from(&mut huge.as_slice()).await, None);
     }
 
-    #[test]
-    fn flush_preempts_queued_speak_chunks_while_preserving_mute_and_post_flush_speech() {
-        let mut pending = std::collections::VecDeque::new();
-        enqueue_to_audio(&mut pending, ToAudio::Speak(vec![1, 2]));
-        enqueue_to_audio(&mut pending, ToAudio::Mute(true));
-        enqueue_to_audio(&mut pending, ToAudio::Speak(vec![3, 4]));
-        enqueue_to_audio(&mut pending, ToAudio::Flush);
-        enqueue_to_audio(&mut pending, ToAudio::Speak(vec![5, 6]));
-        assert_eq!(
-            pending.into_iter().collect::<Vec<_>>(),
-            vec![
-                ToAudio::Mute(true),
-                ToAudio::Flush,
-                ToAudio::Speak(vec![5, 6]),
-            ]
-        );
+    #[tokio::test]
+    async fn flush_preempts_queued_speak_chunks_while_preserving_mute_and_post_flush_speech() {
+        let (mut tell, mut writer) = remote_queue();
+        tell.send(ToAudio::Speak(vec![1, 2]));
+        tell.send(ToAudio::Mute(true));
+        tell.send(ToAudio::Speak(vec![3, 4]));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![5, 6]));
+        drop(tell);
+        assert_eq!(writer.next().await, Some(ToAudio::Mute(true)));
+        assert_eq!(writer.next().await, Some(ToAudio::Flush));
+        assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![5, 6])));
+        assert_eq!(writer.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn remote_speech_takes_one_command_per_chunk_without_looking_ahead() {
+        let (mut tell, mut writer) = remote_queue();
+        for sample in 0..1024 {
+            tell.send(ToAudio::Speak(vec![sample]));
+        }
+        // The channel has no peek or scan. Each call must leave the entire
+        // tail there, even as more speech keeps coming.
+        for sample in 0..1024 {
+            tell.send(ToAudio::Speak(vec![1024 + sample]));
+            assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![sample])));
+            assert_eq!(writer.commands.len(), 1024);
+        }
+        drop(tell);
+        for sample in 1024..2048 {
+            assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![sample])));
+            assert_eq!(writer.commands.len(), 2047 - sample as usize);
+        }
+        assert_eq!(writer.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn remote_flushes_during_a_write_spare_only_the_started_frame_and_new_speech() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut tell, writer) = remote_queue();
+        let (mut reader, pipe) = tokio::io::duplex(1);
+        tell.send(ToAudio::Speak(vec![1]));
+        tell.send(ToAudio::Speak(vec![2]));
+        let writing = tokio::spawn(writer.write_to(pipe));
+        // One byte crossed. The first frame must finish, but its writer
+        // cannot take another command until we read the rest.
+        let mut bytes = vec![reader.read_u8().await.unwrap()];
+        tell.send(ToAudio::Mute(true));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![3]));
+        tell.send(ToAudio::Mute(false));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![4]));
+        drop(tell);
+        reader.read_to_end(&mut bytes).await.unwrap();
+        writing.await.unwrap();
+        let expected = [
+            ToAudio::Speak(vec![1]),
+            ToAudio::Mute(true),
+            ToAudio::Flush,
+            ToAudio::Mute(false),
+            ToAudio::Flush,
+            ToAudio::Speak(vec![4]),
+        ];
+        let wire: Vec<_> = expected.iter().flat_map(pipe::encode_to).collect();
+        assert_eq!(bytes, wire);
     }
 
     /// Cost of reading 1,000 one-second (48 KiB) PCM frames from the audio pipe.
