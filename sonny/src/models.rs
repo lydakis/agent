@@ -9,7 +9,7 @@ pub struct Picker {
     /// Typed to narrow the list.
     pub filter: String,
     pick: usize,
-    /// Provider defaults and exact provider/id overrides; no effort first.
+    /// Each provider's effort levels, no effort first: its default.
     efforts: std::collections::HashMap<String, Vec<Option<String>>>,
     /// The effort picked; the picked model's provider default when that
     /// provider has no such level.
@@ -79,39 +79,32 @@ impl Picker {
                     models.push(format!("{name}/{id}"));
                 }
             }
-            let binding = if answer["efforts"].is_array() {
-                answer
-            } else {
-                &providers[name.as_str()]
+            let levels = match &answer["efforts"] {
+                Value::Null => &providers[name.as_str()]["efforts"],
+                levels => levels,
             };
-            let levels = |levels: &Value| {
-                std::iter::once(None)
-                    .chain(
-                        (levels.as_array().into_iter().flatten())
-                            .filter_map(Value::as_str)
-                            .map(|e| Some(e.to_owned())),
-                    )
-                    .collect::<Vec<_>>()
-            };
-            efforts.insert(name.clone(), levels(&binding["efforts"]));
-            for (id, exceptions) in binding["model_efforts"].as_object().into_iter().flatten() {
-                efforts.insert(format!("{name}/{id}"), levels(exceptions));
-            }
+            let levels = std::iter::once(None)
+                .chain(
+                    (levels.as_array().into_iter().flatten())
+                        .filter_map(Value::as_str)
+                        .map(|e| Some(e.to_owned())),
+                )
+                .collect::<Vec<_>>();
+            efforts.insert(name.clone(), levels);
         }
         models.retain(|m| m == current || !hidden.contains(m));
         if !models.iter().any(|m| m == current) {
             models.insert(0, current.to_owned());
         }
         let pick = models.iter().position(|m| m == current).unwrap_or(0);
-        // An unlisted current effort belongs only to this model, never
-        // all its siblings at the provider.
-        if let Some(effort) = effort {
-            let own = efforts.get(current).or_else(|| efforts.get(provider));
-            if own.is_none_or(|levels| !levels.iter().any(|e| e.as_deref() == Some(effort))) {
-                let mut levels = own.cloned().unwrap_or_else(|| vec![None]);
-                levels.push(Some(effort.to_owned()));
-                efforts.insert(current.to_owned(), levels);
-            }
+        // The lead's own effort, offered on its provider even unlisted.
+        let own = efforts
+            .entry(provider.to_owned())
+            .or_insert_with(|| vec![None]);
+        if let Some(effort) = effort
+            && !own.iter().any(|e| e.as_deref() == Some(effort))
+        {
+            own.push(Some(effort.to_owned()));
         }
         Picker {
             models,
@@ -130,11 +123,10 @@ impl Picker {
     /// The effort levels of the picked model's provider, no effort first.
     fn levels(&self) -> &[Option<String>] {
         let shown = self.shown();
-        let model = shown.get(self.at()).copied().unwrap_or_default();
-        self.efforts
-            .get(model)
-            .or_else(|| self.efforts.get(provider(model)?))
-            .map_or(&[None], Vec::as_slice)
+        let provider = (shown.get(self.at()).copied())
+            .and_then(provider)
+            .unwrap_or_default();
+        self.efforts.get(provider).map_or(&[None], Vec::as_slice)
     }
 
     /// Where the effort picked is among the picked model's levels.
@@ -257,15 +249,6 @@ impl Picker {
         let model = self.shown().get(self.at())?.to_string();
         Some((model, self.effort().map(str::to_owned)))
     }
-}
-
-/// Fixed levels of this exact model, else its provider's defaults.
-pub fn efforts<'a>(providers: &'a Value, model: &str) -> &'a Value {
-    let (name, id) = model.split_once('/').unwrap_or((model, ""));
-    let binding = &providers[name];
-    binding["model_efforts"]
-        .get(id)
-        .unwrap_or(&binding["efforts"])
 }
 
 /// The provider of a model as the daemon names it, `provider/id`: the
@@ -466,27 +449,6 @@ mod tests {
             Some(("anthropic/claude-opus-5-5".into(), None))
         );
         assert_eq!(listed.speed, "standard");
-    }
-
-    #[test]
-    fn astra_max_is_an_exact_model_option_even_after_reload() {
-        let listing = json!({"providers":{"alias":{"family":"responses",
-            "efforts":["high"], "model_efforts":{"openai/gpt-6.3-astra":["high","max"]},
-            "models":[{"id":"openai/gpt-6.3-astra"},{"id":"other"}]}}});
-        let mut picker = Picker::new(
-            &listing,
-            &Value::Null,
-            &Default::default(),
-            "alias/openai/gpt-6.3-astra",
-            Some("high"),
-        );
-        picker.more();
-        assert_eq!(picker.effort(), Some("max"));
-        picker.down();
-        assert_eq!(picker.effort(), None);
-        picker.more();
-        picker.more();
-        assert_eq!(picker.effort(), Some("high"));
     }
 
     #[test]

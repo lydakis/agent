@@ -1824,25 +1824,39 @@ pub fn who(name: &str, id: Option<i64>) -> String {
     }
 }
 
-/// How many of `thread`'s posts `bot` (as `who` names it) has been shown.
-fn shown(dir: &Path, thread: &str, bot: &str) -> usize {
-    let shown = json_file(&dir.join(SHOWN));
+fn shown_in(shown: &serde_json::Map<String, Value>, thread: &str, bot: &str) -> usize {
     shown
         .get(thread)
         .map_or(0, |by| by[bot].as_u64().unwrap_or(0)) as usize
 }
 
+/// How many of `thread`'s posts `bot` (as `who` names it) has been shown.
+fn shown(dir: &Path, thread: &str, bot: &str) -> usize {
+    shown_in(&json_file(&dir.join(SHOWN)), thread, bot)
+}
+
 /// `bot` has been shown `thread`'s first `upto` posts, under the lock
 /// the caller holds; never fewer than before.
 fn show(dir: &Path, thread: &str, bot: &str, upto: usize) {
-    if bot.is_empty() || upto <= shown(dir, thread, bot) {
+    advance_shown(dir, thread, bot, |_| upto);
+}
+
+/// Read the old count and publish its advance from the same locked snapshot.
+fn advance_shown(dir: &Path, thread: &str, bot: &str, next: impl FnOnce(usize) -> usize) {
+    if bot.is_empty() {
         return;
     }
-    let mut shown = json_file(&dir.join(SHOWN));
+    let path = dir.join(SHOWN);
+    let mut shown = json_file(&path);
+    let before = shown_in(&shown, thread, bot);
+    let upto = next(before);
+    if upto <= before {
+        return;
+    }
     let by = shown.entry(thread).or_insert_with(|| json!({}));
     by[bot] = json!(upto);
     let _ = agent_client::files::replace_mode(
-        &dir.join(SHOWN),
+        &path,
         Value::Object(shown).to_string().as_bytes(),
         0o600,
     );
@@ -1863,15 +1877,16 @@ pub fn told(home: &Path, bot: &str, thread: &str, told: &[usize]) {
     };
     let mut told = told.to_vec();
     told.sort_unstable();
-    let mut upto = shown(&dir, thread, bot);
-    for n in told {
-        match n.cmp(&upto) {
-            std::cmp::Ordering::Less => {}
-            std::cmp::Ordering::Equal => upto += 1,
-            std::cmp::Ordering::Greater => break,
+    advance_shown(&dir, thread, bot, |mut upto| {
+        for n in told {
+            match n.cmp(&upto) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => upto += 1,
+                std::cmp::Ordering::Greater => break,
+            }
         }
-    }
-    show(&dir, thread, bot, upto);
+        upto
+    });
 }
 
 fn saw(dir: &Path, thread: &str, bot: &str) -> u64 {

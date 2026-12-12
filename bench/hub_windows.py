@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import percentiles  # noqa: E402
 from bench.ends import connect, need  # noqa: E402
 from bench.lookout_scale import cpu_seconds, rss_mib  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
@@ -54,11 +55,6 @@ def anon_mib(pid):
     except (FileNotFoundError, ProcessLookupError):
         pass
     return 0.0
-
-
-def quantile(values, q):
-    values = sorted(values)
-    return values[min(len(values) - 1, int(round(q * (len(values) - 1))))]
 
 
 def main():
@@ -207,7 +203,7 @@ def run(args, work):
             os.write(first.fd, ESC)
             first.wait('conversation', lambda line: 'Message' in line, 30)
             time.sleep(.5)
-        result['open_s'] = {'p50': quantile(shown, .5), 'p99': quantile(shown, .99), 'max': max(shown)}
+        result['open_s'] = {**percentiles(shown, (50, 99)), 'max': max(shown)}
         result['open_each_s'] = [round(s, 3) for s in shown]
         print('opens', result['open_s'], file=sys.stderr)
         os.write(first.fd, LEFT)

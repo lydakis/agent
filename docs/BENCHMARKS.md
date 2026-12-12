@@ -22,6 +22,17 @@ adapter dependencies are pinned in `bench/adapters/package.json` and its pnpm
 lockfile. These are benchmark dependencies, not a selection of the product runtime.
 No profiler is installed globally and no model credentials are needed.
 
+## Reading nearest-rank percentiles
+
+For a field labeled p50, p90, p95 or p99, sort the samples from smallest to
+largest and take rank `ceil(count × percent / 100)`, counting from one.
+For example, with 99 reads at 10 ms and one at 1,000 ms, p99 is 10 ms and
+the maximum is 1,000 ms. With two samples, p50 is the lower one. A median
+across runs still averages the two middle values for an even count.
+
+Earlier reports used different percentile rules. For comparisons, measure
+both builds with the same version of the benchmark driver.
+
 ## Run and compare
 
 Run from the repository root on macOS or Linux with Python 3.11 or later
@@ -487,6 +498,20 @@ for completions. Positive values cap outstanding submissions at that value.
 Earlier screens using zero incorrectly serialized submissions; discard those
 zero-limit runs as concurrency evidence. This is a driver correction.
 
+The burst waits for all bots by default. Set `--burst-timeout SECONDS` to
+limit the burst, including submissions and retries. The clock starts after
+bot creation. A submission already sent can take time to acknowledge, and
+shutdown takes additional time. Only finishes received before the deadline
+count toward results.
+
+With a timeout set, `phases.burst` in `result.json` includes `timeout_s`,
+`timed_out`, an `unfinished` map from bot to accepted message number, and
+an `unsubmitted` list of bots still waiting for admission. Neither group
+counts as failed. Latencies are null if nothing finished. On timeout the
+driver skips parking and restart, shuts down the daemon, writes the report
+and exits with status 1. Reopening the store can resume unfinished turns
+and incur provider charges.
+
 Results use `fleet_screen_v5`. The `completed` field counts only successful turns,
 `failed` counts all other terminal outcomes, and `finished` is their sum.
 `turns_per_second` measures successful work; `finished_per_second` includes
@@ -563,14 +588,25 @@ the pacer, as Bedrock does.
 one daemon against a real provider, resubmitting each bot as soon as its turn
 finishes whatever the outcome. It records completed and failed turns by error
 code per 30 s window with latency percentiles, daemon RSS, threads, and open
-files every 10 s, store growth, and token totals from the retained turn records.
-The reader timestamps completions, so time spent processing earlier replies
-does not affect the window or latency. The last window uses its actual
-duration. A refused submission ends the run because it has no completion
-event. Fleet, sustained and soak runs use nearest-rank percentiles.
+files every 10 s, and store growth. The reader timestamps completions, so
+time spent processing earlier replies does not affect the window or latency.
+The last window uses its actual duration. A refused submission ends the run
+because it has no completion event. Fleet, sustained and soak runs use
+nearest-rank percentiles.
+
+At the end of `--minutes` the driver shuts down the daemon without waiting
+for outstanding turns to finish. Only finishes received before the cutoff
+count. The `unfinished` object maps each remaining bot to its message number.
+These turns do not count as failures. The store keeps their history, and
+reopening it can resume work and incur provider charges. After shutdown the
+driver reads `totals` from turns that finished within the window.
+`--keep-turns` prunes older events and tool records. The turn rows used for
+these totals stay in the store.
+
 `--context-items` (default 8) keeps requests the same size as histories grow.
-Paid and explicitly invoked; results are `sustained_v1` records with the
-binary hash. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
+This paid check runs only when invoked. Results use `sustained_v2` and
+include the binary hash. The older `sustained_v1` runs waited for outstanding
+turns and could include later finishes. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
 
 ```sh
 .local/venv/bin/python -m bench.sustained --bots 64 --minutes 5 \
@@ -917,6 +953,52 @@ groups include the admitted turns' own start-up jobs. One warmup and three
 measured runs are the default. Alternate builds, and compare them under the
 same durability settings; a burst on one connection is not the same arrival
 pattern as many clients, and this is not a capacity measurement.
+
+## Mixed Sonny session
+
+From the repository root with Python 3.11+ and `bench/requirements.txt` installed:
+
+```sh
+cargo build --locked --release -p agent-runtime -p sonny --bin agent --bin sonny
+python3 -m bench.mixed_session --build .local/target/release --smoke
+python3 -m bench.mixed_session --build .local/target/release > .local/mixed.json
+```
+
+This creates a fresh temporary UI fleet with one turn per stored bot,
+including closed tasks. Two leads get 24 additional synthetic turns each.
+One Sonny PTY alternates between them 100 times through Projects while
+another shows /sky. The default is 5,000 bots (`--size 10000` for more).
+Smoke uses 50 bots, four extra turns per lead, eight workers and six switches.
+
+Workers run outside the two foreground projects so task notifications
+do not scroll the expected reply out of view. All 64 workers must reach the loopback provider before the first batch
+is released. Each bot then gets another delayed reply (200–360 ms) after
+its previous result is observed. Initial concurrency is verified, ongoing
+concurrency varies. Halfway through, a socket follower of one worker
+disconnects across a submission and resumes from its last durable cursor.
+The report compares that bot's observed events with replay and checks
+accepted and finished events against submitted turn IDs. This covers
+one follower, not Sonny connection recovery or the whole fleet.
+Counts include the initial batch and the final drain. Unfinished handles
+are those still pending after a ten-second drain budget. Failures,
+unfinished work or a failed audit give a nonzero exit.
+
+The PTY reader timestamps the chunk that first shows each expected
+change on the emulated screen. Each switch contributes one sample to
+each of three independent timings.
+
+- `projects_ms` runs from Left to Projects showing the current lead highlighted.
+- `selected_ms` runs from Down or Up to the destination being highlighted.
+- `switch_ms` runs from Enter to the destination's newest reply with Projects closed.
+
+`key_ms` runs from each typed key to the exact composer prefix. Clearing
+text and the reconnect barrier are outside these latency samples.
+CPU seconds and maximum RSS sampled once per
+switch are per process over the interactive interval, excluding setup
+and drain. The Python provider and screen readers share the machine.
+These are synthetic end-to-end observations, without physical display
+timing or internal event-loop probes. Compare identical driver versions,
+profiles and machines. Smoke tails are usually the maximum.
 
 ## Mixed-workload soak
 

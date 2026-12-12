@@ -20,7 +20,9 @@ permissions:
 
 concurrency:
   group: test-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A push to main never cancels the run in progress, so main always gets
+  # a finished run; a newer push only replaces one still waiting.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:

@@ -13,6 +13,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::links::Citation;
 use crate::screen::Screen;
 
 /// The key that moves the keys between the conversation and the pane, and
@@ -65,6 +66,8 @@ pub struct Pane {
     /// The file's address, as its link held it, opened outside Sonny
     /// when the title is clicked.
     link: Option<String>,
+    /// First cited row, to hold in view when code rewraps.
+    cited: Option<usize>,
     /// The folder the file is in, which paths in it are read from.
     folder: Option<PathBuf>,
     pub screen: Screen,
@@ -167,7 +170,7 @@ pub fn to_tab(key: &ratatui::crossterm::event::KeyEvent) -> bool {
 
 impl Pane {
     /// A file's preview, from a `file://` address as a link holds it,
-    /// with a `#L…` line to show, at `width`. Paths are shown from
+    /// with `#L…` lines to show, at `width`. Paths are shown from
     /// `workspace` when they are in it.
     pub fn preview(url: &str, workspace: &Path, width: usize) -> Result<Self, String> {
         let (path, line) = file_url(url).ok_or_else(|| format!("{url} is no file"))?;
@@ -180,7 +183,7 @@ impl Pane {
             }
             path
         });
-        let title = match path.strip_prefix(workspace) {
+        let mut title = match path.strip_prefix(workspace) {
             Ok(inside) if !inside.as_os_str().is_empty() => inside.display().to_string(),
             _ => path.display().to_string(),
         };
@@ -189,6 +192,11 @@ impl Pane {
         let tree = std::fs::metadata(&path)
             .is_ok_and(|meta| meta.is_dir())
             .then(|| crate::tree::Tree::new(&path));
+        if tree.is_none()
+            && let Some(range) = line.filter(|r| r.first != r.last)
+        {
+            title.push_str(&format!(":{}–{}", range.first, range.last));
+        }
         // A tree reads at the conversation's width, its marks near its names.
         let width = match tree {
             Some(_) => width.min(crate::measure()),
@@ -214,6 +222,9 @@ impl Pane {
         Ok(Self {
             title,
             link: Some(link.to_owned()),
+            cited: line
+                .filter(|range| tree.is_none() && range.first <= MOST_LINES)
+                .map(|range| range.first - 1),
             folder: match path.is_dir() {
                 true => Some(path.clone()),
                 false => path.parent().map(Path::to_path_buf),
@@ -440,6 +451,7 @@ impl Pane {
         Self {
             title: title.to_owned(),
             link: None,
+            cited: None,
             folder: None,
             screen: Screen::default(),
             area: Rect::default(),
@@ -480,6 +492,7 @@ impl Pane {
         Self {
             title: title.to_owned(),
             link: None,
+            cited: None,
             folder: None,
             screen: Screen::default(),
             area: Rect::default(),
@@ -701,6 +714,11 @@ impl Pane {
             },
             false => area,
         };
+        if self.area.width != area.width
+            && let Some(row) = self.cited
+        {
+            self.screen.hold_line(row);
+        }
         self.area = area;
         if area.height == 0 {
             return None;
@@ -945,6 +963,9 @@ impl Pane {
         if coloring.cut {
             screen.push(vec![Line::default(), past_shown()]);
         }
+        if let Some(row) = self.cited {
+            self.screen.hold_line(row);
+        }
         self.screen.restyle(screen);
         true
     }
@@ -1024,12 +1045,12 @@ fn fit_keys(keys: &str, room: usize) -> String {
     said(&crate::hint::fit(&keys, room.saturating_sub(3)))
 }
 
-/// The path and line a `file://` address names, its `%XX` escapes read.
-pub fn file_url(url: &str) -> Option<(PathBuf, Option<usize>)> {
+/// The path and lines a `file://` address names, its `%XX` escapes read.
+pub fn file_url(url: &str) -> Option<(PathBuf, Option<Citation>)> {
     let rest = url.strip_prefix("file://")?;
-    let (path, line) = match rest.split_once("#L") {
-        Some((path, line)) => (path, line.parse().ok()),
-        None => (rest.split('#').next().unwrap_or(rest), None),
+    let (path, line) = match rest.split_once('#') {
+        Some((path, fragment)) => (path, fragment.strip_prefix('L').and_then(Citation::parse)),
+        None => (rest, None),
     };
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1081,12 +1102,13 @@ fn drawn(
 }
 
 /// `path` written into `screen` at `width`: a picture drawn, Markdown
-/// as replies read, code in its colors with its line numbers. The row to show first: that of `line`, if any; and
+/// as replies read, code in its colors with its line numbers. The row to
+/// show first: the start of `citation`, if any; and
 /// whether its rows are prose, to be read no wider than the conversation.
 fn preview(
     path: &Path,
     width: usize,
-    line: Option<usize>,
+    citation: Option<Citation>,
     screen: &mut Screen,
     coloring: &mut Option<Coloring>,
 ) -> Result<(usize, bool), String> {
@@ -1152,6 +1174,9 @@ fn preview(
             return Ok((0, false));
         }
     };
+    // Clamp only the scroll position, never the mark: a citation beyond
+    // the preview should not highlight its last line.
+    let line = citation.map(|range| range.first);
     // Drawn only where pictures can be, as tall as the pane; elsewhere,
     // or when it cannot be drawn, its source, and why.
     if line.is_none() && crate::term::graphics() {
@@ -1215,7 +1240,7 @@ fn preview(
         prose = code.is_none();
         let numbered = Numbered {
             digits: shown.max(1).to_string().len(),
-            target,
+            citation,
         };
         // Colored now as far as a screen past the line to show, which is
         // what opens; the rest, its colors read from the top down, beside
@@ -1287,11 +1312,11 @@ fn screen_rows() -> usize {
     ratatui::crossterm::terminal::size().map_or(50, |(_, rows)| rows as usize)
 }
 
-/// A code file's lines, numbered, the one to show marked.
+/// A code file's lines, numbered, the cited lines marked.
 #[derive(Clone, Copy)]
 struct Numbered {
     digits: usize,
-    target: Option<usize>,
+    citation: Option<Citation>,
 }
 
 impl Numbered {
@@ -1300,13 +1325,24 @@ impl Numbered {
     fn push(&self, screen: &mut Screen, at: usize, spans: Vec<Span<'static>>) {
         let digits = self.digits;
         let number = format!("{:>digits$}  ", at + 1);
-        let number = match Some(at) == self.target {
-            true => Span::raw(number).reversed().bold(),
-            false => Span::raw(number).dim(),
+        let marked = self
+            .citation
+            .is_some_and(|r| (r.first..=r.last).contains(&(at + 1)));
+        // The number's band runs down the gutter through blank lines
+        // and continuations, changing neither code nor copied text.
+        let (number, rest) = match marked {
+            true => (
+                Span::raw(number).reversed().bold(),
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::raw(" ".repeat(digits + 2)).reversed(),
+                ]),
+            ),
+            false => (Span::raw(number).dim(), Line::from(" ".repeat(digits + 3))),
         };
         let mut row = vec![Span::raw(" "), number];
         row.extend(spans);
-        screen.push_hanging(Line::from(row), Line::from(" ".repeat(digits + 3)));
+        screen.push_hanging(Line::from(row), rest);
     }
 }
 
@@ -1460,7 +1496,7 @@ mod tests {
             .map(|n| format!("fn f{n}() -> u32 {{ /* {n} */ {n} }}\n"))
             .collect();
         std::fs::write(&long, source).unwrap();
-        let url = format!("file://{}#L2000", long.display());
+        let url = format!("file://{}#L2000-L2999", long.display());
         let mut pane = Pane::preview(&url, &dir, 80).unwrap();
         assert!(
             pane.coloring.is_some(),
@@ -1478,6 +1514,13 @@ mod tests {
         assert_eq!(pane.screen.texts(), words);
         assert_eq!(pane.screen.going_to(), going);
         assert!(pane.coloring.is_none() && !pane.colored());
+        // The end was colored on the worker. It keeps the same mark.
+        pane.screen.show_row(2998, 0);
+        let area = Rect::new(0, 0, 80, 4);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, "tab", |_| None);
+        assert!(buf[(1, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(1, 3)].modifier.contains(Modifier::REVERSED));
         // Read again, as when a drawing it waited for fails and its source
         // shows instead: the rest comes colored beside the loop again.
         assert!(pane.read_again(&long, 80, 80, 24));
@@ -1602,7 +1645,13 @@ mod tests {
     fn an_address_reads_back_as_its_path_and_line() {
         let (path, line) = file_url("file:///w/a%20b.rs#L12").unwrap();
         assert_eq!(path, PathBuf::from("/w/a b.rs"));
-        assert_eq!(line, Some(12));
+        assert_eq!(
+            line,
+            Some(Citation {
+                first: 12,
+                last: 12
+            })
+        );
         assert_eq!(file_url("file:///w/c.rs").unwrap().1, None);
         // The title opens the file by the address as the link wrote it.
         let dir = std::env::temp_dir().join(format!("sonny-url-{}", std::process::id()));
@@ -1659,6 +1708,94 @@ mod tests {
         // Three rows above the line linked to, so it reads in place.
         assert_eq!(shown[2], " 17  let x17 = 17;");
         assert_eq!(shown[5], " 20  let x20 = 20;");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_citation_marks_only_the_gutter_through_wraps_and_empty_lines() {
+        let dir = std::env::temp_dir().join(format!("sonny-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tax.rs");
+        let source = "fn total() {\n    let sum = invoices.iter().map(amount).sum();\n\n    charge(sum);\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let url = crate::links::file_line(&dir, "tax.rs#L2-L4").unwrap();
+        let mut cited = Pane::preview(&url, &dir, 80).unwrap();
+        let whole = crate::links::file_url(&path).unwrap();
+        let mut plain = Pane::preview(&whole, &dir, 80).unwrap();
+        assert_eq!(cited.title(), "tax.rs:2–4");
+        assert_eq!(cited.url(), Some(whole));
+        assert_eq!(cited.screen.texts(), plain.screen.texts());
+        for width in [80, 28, 80] {
+            let area = Rect::new(0, 0, width, 12);
+            let paint = |pane: &mut Pane| {
+                let mut buf = Buffer::empty(area);
+                pane.render(area, &mut buf, true, "tab", |_| None);
+                buf
+            };
+            let mut buf = paint(&mut cited);
+            let other = paint(&mut plain);
+            let end = (3..12).find(|&y| buf[(1, y)].symbol() == "5").unwrap();
+            assert_eq!(end > 6, width == 28);
+            for y in 2..12 {
+                for x in 4..width {
+                    assert_eq!(buf[(x, y)], other[(x, y)], "code at {x},{y}");
+                }
+            }
+            crate::look::Look::Plain.finish(&mut buf);
+            for y in 2..12 {
+                for x in 1..4 {
+                    assert_eq!(
+                        buf[(x, y)].modifier.contains(Modifier::REVERSED),
+                        (3..end).contains(&y),
+                        "gutter at {x},{y} in {width}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_citation_never_marks_an_unrelated_line_past_the_end() {
+        let dir = std::env::temp_dir().join(format!("sonny-bounds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let url = crate::links::file_url(&path).unwrap();
+        for count in [0, 3, MOST_LINES + 1] {
+            std::fs::write(&path, "text\n".repeat(count)).unwrap();
+            let last = count.min(MOST_LINES);
+            for first in [last.max(1), last + 1, usize::MAX] {
+                let link = format!("{url}#L{first}-L{}", usize::MAX);
+                let mut pane = Pane::preview(&link, &dir, 80).unwrap();
+                let area = Rect::new(0, 0, 80, 10);
+                let mut buf = Buffer::empty(area);
+                pane.render(area, &mut buf, true, "tab", |_| None);
+                let marks = (2..10)
+                    .filter(|&y| buf[(1, y)].modifier.contains(Modifier::REVERSED))
+                    .count();
+                assert_eq!(marks, usize::from(first == last), "{link}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_cited_line_stays_put_when_lines_below_it_rewrap_and_on_back() {
+        let dir = std::env::temp_dir().join(format!("sonny-anchor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let source =
+            "short\n".repeat(9) + "start\n" + &"long ".repeat(30) + "\n" + &"tail\n".repeat(20);
+        std::fs::write(&path, source).unwrap();
+        let url = crate::links::file_line(&dir, "a.txt#L10-L11").unwrap();
+        let mut pane = Pane::preview(&url, &dir, 80).unwrap();
+        assert_eq!(rows(&mut pane, 80, 8)[5], " 10  start");
+        assert_eq!(rows(&mut pane, 24, 8)[5], " 10  start");
+        pane = Pane::card("next", "esc close").after(pane).go(true);
+        assert_eq!(rows(&mut pane, 80, 8)[5], " 10  start");
+        pane.screen.latest();
+        rows(&mut pane, 80, 8);
+        assert_eq!(rows(&mut pane, 24, 8)[7], " 31  tail");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
