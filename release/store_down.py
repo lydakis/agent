@@ -658,8 +658,9 @@ def down(store, to, dry=False):
                 if not dry and to < 126 <= at:
                     publish_relations(store, "flags")
                     # Sonny's record of raising its flags from what its
-                    # relations said: forward again raises them again.
-                    markers.extend(("ask-flags", "ask-flags-2"))
+                    # relations said, and of withdrawing those closed
+                    # agents left open: forward again does both again.
+                    markers.extend(("ask-flags", "ask-flags-2", "ask-flags-closed"))
                 if not dry and to < 124 <= at:
                     publish_relations(store)
                     # Sonny's record of writing what its histories said

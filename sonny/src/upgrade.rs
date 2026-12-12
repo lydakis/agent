@@ -117,6 +117,14 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::asks::FLAGGED,
         retire: "0.15.0",
     },
+    // The questions closed agents left flagged open are withdrawn once
+    // (`asks::withdraw_all_closed`), after the flags are raised, as a
+    // close withdraws them from then on; `release/store_down.py` clears
+    // the record going back. It goes with the flags' step.
+    Migration {
+        id: crate::asks::CLOSED_WITHDRAWN,
+        retire: "0.15.0",
+    },
     // The questions the sky, the store's follow and `/switch` kept read
     // beside a store go, as every surface reads them from the store's
     // relations.

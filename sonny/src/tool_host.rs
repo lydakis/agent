@@ -23,14 +23,16 @@ const USAGE: &str = "usage: sonny tool-host [--store PATH] [--socket PATH]";
 const GONE_AFTER: Duration = Duration::from_secs(30);
 
 /// The events that tell the host a call waits, that a turn whose calls
-/// it runs ended, or that a turn started, whose task's worktree it makes
-/// again if it was removed. The calls themselves it reads from the daemon.
-const KINDS: [&str; 5] = [
+/// it runs ended, that a turn started, whose task's worktree it makes
+/// again if it was removed, or that an agent was closed, whose open
+/// questions it withdraws. The calls themselves it reads from the daemon.
+const KINDS: [&str; 6] = [
     "accepted",
     "tool_started",
     "turn_finished",
     "call_lifted",
     "lifted_ended",
+    "closed",
 ];
 
 /// How often the host's place in the stream is saved, when it moved: every
@@ -118,6 +120,14 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
                                 server.event(&event);
+                                if event["event"] == "closed"
+                                    && let Some(bot) = event["bot"].as_str()
+                                {
+                                    let (client, bot) = (client.clone(), bot.to_owned());
+                                    tokio::spawn(async move {
+                                        crate::asks::withdraw_closed(&client, &bot).await
+                                    });
+                                }
                                 if let Some(at) = event["cursor"].as_i64()
                                     && at > cursor
                                 {
@@ -261,8 +271,10 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     // What the store's histories said of their asks, written once as
     // relations, beside the rest.
     // Then the asks they hold open flagged so, once.
+    // Then those left open on agents closed before a close withdrew them.
     let related = crate::upgrade::done(&record, crate::asks::RELATED);
-    if !related || !crate::upgrade::done(&record, crate::asks::FLAGGED) {
+    let flagged = crate::upgrade::done(&record, crate::asks::FLAGGED);
+    if !related || !flagged || !crate::upgrade::done(&record, crate::asks::CLOSED_WITHDRAWN) {
         let (client, record) = (client.clone(), record.clone());
         tokio::spawn(async move {
             let started = Instant::now();
@@ -275,9 +287,18 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
                     "ms": started.elapsed().as_millis() as u64}));
             }
             let started = Instant::now();
-            if crate::asks::raise_open(&client).await {
+            if !related || !flagged {
+                if !crate::asks::raise_open(&client).await {
+                    return;
+                }
                 crate::upgrade::add(&record, &[crate::asks::FLAGGED.to_owned()]);
                 say(json!({"event": "asks_flagged",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+            let started = Instant::now();
+            if crate::asks::withdraw_all_closed(&client).await {
+                crate::upgrade::add(&record, &[crate::asks::CLOSED_WITHDRAWN.to_owned()]);
+                say(json!({"event": "asks_of_closed_withdrawn",
                     "ms": started.elapsed().as_millis() as u64}));
             }
         });

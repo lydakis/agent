@@ -2158,6 +2158,17 @@ pub async fn standing(
     turn: i64,
     call: &str,
 ) -> agent_client::Result<Option<(Ask, State)>> {
+    Ok(standing_of_call(client, bot, turn, call).await?.flatten())
+}
+
+/// [`standing`], told apart: `Some(None)` when that call put no question
+/// (the tool refused it), none when its history holds no such call.
+pub async fn standing_of_call(
+    client: &agent_client::Client,
+    bot: &str,
+    turn: i64,
+    call: &str,
+) -> agent_client::Result<Option<Option<(Ask, State)>>> {
     let mut reading = Standing {
         ledger: Ledger::of(&id(turn, call)),
         ..Standing::default()
@@ -2182,9 +2193,8 @@ pub async fn standing(
             }
         }
     }
-    let mut found = found.flatten();
     // Open by its history, an answer may wait in line for it.
-    if let Some((ask, state @ State::Open)) = &mut found
+    if let Some(Some((ask, state @ State::Open))) = &mut found
         && let Some(answer) =
             (in_line(client, bot).await?.iter()).find(|answer| answer.answers(ask))
     {
@@ -2909,6 +2919,62 @@ pub async fn raise_open(client: &agent_client::Client) -> bool {
         };
         let open = open.remove(&bot).unwrap_or_default();
         if flag(client, &bot, &open, &raised).await.is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The note a question is withdrawn with when its agent is closed.
+const AGENT_CLOSED: &str = "its agent was closed";
+
+/// The one-time step withdrawing the questions agents closed before this
+/// Sonny left flagged open ([`withdraw_all_closed`]): once a store.
+pub const CLOSED_WITHDRAWN: &str = "ask-flags-closed";
+
+/// Withdraws the questions `bot` has open while it is closed, as Codex
+/// drops a closed agent's pending questions: each closed, outcome
+/// withdrawn, with the note [`AGENT_CLOSED`] and its flag lowered, at the
+/// agent's newest entry. One read of its flags when it has none open.
+/// Whether every read and write came through.
+pub async fn withdraw_closed(client: &agent_client::Client, bot: &str) -> bool {
+    let Some(open) = flagged_of(client, bot).await else {
+        return false;
+    };
+    if open.is_empty() {
+        return true;
+    }
+    let record = match client.request("inspect", json!({"bot": bot})).await {
+        Ok(record) => record,
+        Err(error) => return error.code == "bot_not_found",
+    };
+    // Opened again since: what it asks is its own again.
+    if record["closed_ms"].is_null() {
+        return true;
+    }
+    let body = closed_body(&State::Withdrawn(AGENT_CLOSED.to_owned()));
+    for (node, call) in open {
+        let relate = json!({"bot": bot, "at": record["head"],
+            "request_id": format!("agent-closed.{node}.{:016x}", hashed(&call)),
+            "kind": CLOSED, "target": {"node": node, "call_id": call}, "body": body,
+            "lower": FLAG});
+        match client.request("relate", relate).await {
+            Ok(_) => {}
+            Err(error) if error.code == "item_not_in_bot_history" => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// [`withdraw_closed`] for every agent with a question flagged open:
+/// once a store, for those closed before a close withdrew them.
+pub async fn withdraw_all_closed(client: &agent_client::Client) -> bool {
+    let Some(flagged) = crate::needs::flagged(client, "*", |_| true).await else {
+        return false;
+    };
+    for bot in flagged.keys() {
+        if !withdraw_closed(client, bot).await {
             return false;
         }
     }
@@ -5123,6 +5189,76 @@ mod tests {
         })
         .await;
         assert!(waits(&client, "shop.w.1", 1_000).await.unwrap());
+    }
+
+    /// A closed agent's open questions are withdrawn, their flags lowered,
+    /// at its newest entry; an agent opened again keeps its own, and one
+    /// with none open is not read further.
+    #[tokio::test]
+    async fn closing_an_agent_withdraws_its_open_questions() {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let flags = std::sync::Mutex::new(vec![
+            ("calc.fork", 3, "c1"),
+            ("calc.fork", 5, "c2"),
+            ("calc.lead", 7, "c3"),
+        ]);
+        let client = crate::tests::daemon_answering(move |request| {
+            heard.lock().unwrap().push(request.clone());
+            let bot = request["bot"].as_str().unwrap_or_default();
+            match request["op"].as_str().unwrap_or_default() {
+                "flagged" => {
+                    let flagged: Vec<Value> = (flags.lock().unwrap().iter())
+                        .filter(|(of, ..)| bot == "*" || bot == *of)
+                        .map(|(of, node, call)| {
+                            json!({"bot": of, "node": node, "call_id": call,
+                                "relation": {"by": {"from": {"turn": 1}}}})
+                        })
+                        .collect();
+                    json!({"flagged": flagged, "next_after": null})
+                }
+                "relations" => json!({"relations": [], "next_before": null}),
+                // The fork closed, the lead opened again since.
+                "inspect" => json!({"name": bot, "head": 9,
+                    "closed_ms": (bot == "calc.fork").then_some(1_000)}),
+                "relate" => {
+                    let (of, node) = (bot.to_owned(), request["target"]["node"].as_i64());
+                    let mut flags = flags.lock().unwrap();
+                    flags.retain(|(by, at, _)| (*by, Some(*at)) != (of.as_str(), node));
+                    json!({"relation": {}})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        assert!(withdraw_all_closed(&client).await);
+        let related: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|request| request["op"] == "relate")
+            .cloned()
+            .collect();
+        let withdrawn: Vec<_> = (related.iter())
+            .map(|relate| (relate["bot"].clone(), relate["target"]["call_id"].clone()))
+            .collect();
+        assert_eq!(withdrawn.len(), 2, "{related:?}");
+        assert!(withdrawn.contains(&(json!("calc.fork"), json!("c1"))));
+        assert!(withdrawn.contains(&(json!("calc.fork"), json!("c2"))));
+        for relate in &related {
+            assert_eq!(
+                (&relate["kind"], &relate["at"], &relate["lower"]),
+                (&json!(CLOSED), &json!(9), &json!(FLAG))
+            );
+            assert_eq!(
+                state_of(&json!({"kind": CLOSED, "body": relate["body"]})),
+                Some(State::Withdrawn(AGENT_CLOSED.into()))
+            );
+        }
+        // Closed again, none left open: one read of its flags, nothing else.
+        asked.lock().unwrap().clear();
+        assert!(withdraw_closed(&client, "calc.fork").await);
+        let ops: Vec<Value> = (asked.lock().unwrap().iter())
+            .map(|request| request["op"].clone())
+            .collect();
+        assert_eq!(ops, [json!("flagged")]);
     }
 
     /// Once a store, each agent's asks its relations hold open are
