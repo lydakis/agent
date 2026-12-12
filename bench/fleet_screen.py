@@ -22,6 +22,7 @@ prompt from the fleet check is used there.
 """
 import argparse
 import json
+import math
 import os
 import queue
 import signal
@@ -44,7 +45,9 @@ ENDPOINTS = {'openai': ('responses', 'https://api.openai.com/v1', 'OPENAI_API_KE
 
 
 class Screen:
-    def __init__(self, binary, out, bots, max_active, model, parked, delay_ms, restart=True):
+    def __init__(self, binary, out, bots, max_active, model, parked, delay_ms, restart=True, burst_timeout=None):
+        if burst_timeout is not None and not (0 < burst_timeout < math.inf):
+            raise ValueError('--burst-timeout must be a positive finite number of seconds')
         if max_active < 0 or delay_ms < 0 or parked < 0:
             raise ValueError('--max-active, --delay-ms and --parked must be nonnegative')
         if not model and parked >= bots:
@@ -53,6 +56,7 @@ class Screen:
             raise ValueError('parking requires --max-active of at least 2 (or 0 for unbounded)')
         self.binary, self.out, self.bots, self.max_active, self.parked = binary, out, bots, max_active, parked
         self.delay_ms, self.with_restart = delay_ms, restart
+        self.burst_timeout = burst_timeout
         self.store = out / 'state.sqlite'
         self.workspace = out / 'workspace'
         self.workspace.mkdir(parents=True)
@@ -100,7 +104,7 @@ class Screen:
         elif message.get('event') == 'turn_waiting':
             self.waiting.add(message['turn'])
 
-    def pump(self, timeout=.05):
+    def pump(self, timeout):
         """Absorb every queued daemon message, blocking up to `timeout` for one."""
         for message in self.client.saved:
             self.absorb(message)
@@ -109,11 +113,10 @@ class Screen:
             self.absorb(self.client.queue.get(timeout=timeout))
         except queue.Empty:
             return
-        while True:
-            try:
-                self.absorb(self.client.queue.get_nowait())
-            except queue.Empty:
-                return
+        # Only this thread consumes the queue. Drain a snapshot so a busy
+        # stream cannot postpone the next deadline check.
+        for _ in range(self.client.queue.qsize()):
+            self.absorb(self.client.queue.get_nowait())
 
     def create_all(self):
         started = time.monotonic()
@@ -125,39 +128,42 @@ class Screen:
         self.phases['create'] = dict(bots=self.bots, seconds=round(seconds, 2),
                                      per_second=round(self.bots / seconds), sample=self.sample('after create'))
 
-    def run_all(self, label, prompt):
-        """Submit every bot once, retrying refusals as turns finish."""
+    def run_all(self, label, prompt, timeout=None):
+        """Submit every bot once, retrying refusals until the burst deadline."""
         pending = deque(range(self.bots))
         peak = 0
         in_flight, done, completed, refused, latency, samples = {}, 0, 0, {}, [], []
         started = time.monotonic()
+        deadline = started + timeout if timeout is not None else math.inf
         next_sample = started
         submission_limit = self.max_active or self.bots
 
-        def submit(index):
-            submitted_at = time.monotonic()
-            response = self.client.request('submit', bot=f'b{index}', request_id=f'{label}', prompt=prompt)
-            if 'error' in response:
-                if response['error'] != 'active_agent_limit':
-                    raise RuntimeError(f"submission failed: {response['error']}")
-                refused[response['error']] = refused.get(response['error'], 0) + 1
-                pending.append(index)
-                return False
-            in_flight[response['result']['message']] = submitted_at
-            return True
-
-        # Fill to the bound, then keep it full as turns finish. A refusal
-        # just means the bound is full; the bot goes back to the end of the line.
         while pending or in_flight:
             while pending and len(in_flight) < submission_limit:
-                if not submit(pending.popleft()):
+                submitted_at = time.monotonic()
+                if submitted_at >= deadline:
+                    break
+                index = pending.popleft()
+                bot = f'b{index}'
+                response = self.client.request('submit', bot=bot, request_id=label, prompt=prompt)
+                if 'error' in response:
+                    if response['error'] != 'active_agent_limit':
+                        raise RuntimeError(f"submission failed: {response['error']}")
+                    refused[response['error']] = refused.get(response['error'], 0) + 1
+                    pending.append(index)
                     break  # the bound is full; wait for a finish before trying again
-            # Count accepted submissions before draining even a fast batch.
+                in_flight[response['result']['message']] = (bot, submitted_at)
+
             peak = max(peak, len(in_flight))
-            self.pump()
+            # Drain queued replies once more at the cutoff without blocking.
+            remaining = deadline - time.monotonic()
+            self.pump(max(0, min(.05, remaining)))
             for turn in self.finished.keys() & in_flight.keys():
                 event = self.finished.pop(turn)
-                latency.append((event['_received_at'] - in_flight.pop(turn)) * 1000)
+                if event['_received_at'] >= deadline:
+                    continue
+                _, sent = in_flight.pop(turn)
+                latency.append((event['_received_at'] - sent) * 1000)
                 done += 1
                 data = event['data']
                 if data['status'] == 'completed':
@@ -165,19 +171,29 @@ class Screen:
                 else:
                     code = 'finished:' + (data.get('error') or data['status'])
                     refused[code] = refused.get(code, 0) + 1
-            now = time.monotonic()
+            now = min(time.monotonic(), deadline)
             if now >= next_sample:
                 samples.append(dict(t_s=round(now - started, 1), in_flight=len(in_flight), done=done,
                                     **self.sample('run')))
                 next_sample = now + 2
-        seconds = time.monotonic() - started
+            if remaining <= 0:
+                break
+        seconds = min(time.monotonic(), deadline) - started
         times = percentiles(latency)
-        return dict(seconds=round(seconds, 2), finished=done, completed=completed, failed=done - completed,
-                    turns_per_second=round(completed / seconds, 1) if seconds else None,
-                    finished_per_second=round(done / seconds, 1) if seconds else None,
-                    refusals=refused, p50_ms=round(times['p50'] or 0), p95_ms=round(times['p95'] or 0),
-                    max_ms=round(max(latency) if latency else 0), peak_in_flight=peak,
-                    samples=samples)
+        result = {
+            'seconds': round(seconds, 2), 'finished': done, 'completed': completed, 'failed': done - completed,
+            'turns_per_second': round(completed / seconds, 1) if seconds else None,
+            'finished_per_second': round(done / seconds, 1) if seconds else None,
+            'refusals': refused, 'peak_in_flight': peak, 'samples': samples,
+            'p50_ms': round(times['p50']) if latency else None,
+            'p95_ms': round(times['p95']) if latency else None,
+            'max_ms': round(max(latency)) if latency else None,
+        }
+        if timeout is not None:
+            result.update(timeout_s=timeout, timed_out=bool(pending or in_flight),
+                          unfinished={bot: message for message, (bot, _) in in_flight.items()},
+                          unsubmitted=[f'b{i}' for i in pending])
+        return result
 
     def park(self):
         response = self.client.request('submit', bot='b0', request_id='anchor', prompt='hold:')
@@ -284,9 +300,10 @@ class Screen:
         self.create_all()
         print('created', self.phases['create'], file=sys.stderr)
         prompt = LIVE_PROMPT if self.model else f'delay:{self.delay_ms}'
-        self.phases['burst'] = self.run_all('burst', prompt)
-        print('burst', {k: v for k, v in self.phases['burst'].items() if k != 'samples'}, file=sys.stderr)
-        if not self.model:
+        burst = self.run_all('burst', prompt, timeout=self.burst_timeout)
+        self.phases['burst'] = burst
+        print('burst', phase_summary(burst), file=sys.stderr)
+        if not self.model and not burst.get('timed_out'):
             if self.parked:
                 self.park()
                 print('park', self.phases['park'], file=sys.stderr)
@@ -295,7 +312,7 @@ class Screen:
                 print('restart', self.phases['restart'], file=sys.stderr)
         result = dict(schema='fleet_screen_v5', created_at=datetime.now(timezone.utc).isoformat(),
                       binary_sha256=file_hash(self.binary), bots=self.bots, max_active=self.max_active,
-                      model=self.model or 'synthetic', parked=self.parked if not self.model else 0,
+                      model=self.model or 'synthetic', parked=self.parked if 'park' in self.phases else 0,
                       delay_ms=self.delay_ms if not self.model else None,
                       provider_requests=self.server.requests if self.server else None, phases=self.phases,
                       host=dict(system=os.uname().sysname, machine=os.uname().machine))
@@ -303,6 +320,14 @@ class Screen:
         self.client.close()
         self.client = None
         return result
+
+
+def phase_summary(phase):
+    summary = {k: v for k, v in phase.items() if k != 'samples'}
+    for key in ('unfinished', 'unsubmitted'):
+        if key in summary:
+            summary[f'{key}_count'] = len(summary.pop(key))
+    return summary
 
 
 def main():
@@ -313,6 +338,8 @@ def main():
     parser.add_argument('--max-active', type=int, default=1024)
     parser.add_argument('--parked', type=int, default=5000, help='bots parked on one anchor (synthetic only)')
     parser.add_argument('--model', default=None, help='PROVIDER/MODEL for a paid burst; synthetic when omitted')
+    parser.add_argument('--burst-timeout', type=float, metavar='SECONDS',
+                        help='stop the burst after this many seconds and report unfinished work (default: unlimited)')
     parser.add_argument('--delay-ms', type=int, default=500, help='synthetic reply delay so turns overlap at the bound')
     parser.add_argument('--no-restart', action='store_true', help='skip the kill-and-recover phase (a heap profile is written only at a clean exit)')
     args = parser.parse_args()
@@ -324,15 +351,15 @@ def main():
         parser.error('--bots must be 1 to 100000')
     try:
         screen = Screen(args.binary.resolve(), out, args.bots, args.max_active, args.model, args.parked, args.delay_ms,
-                        restart=not args.no_restart)
+                        restart=not args.no_restart, burst_timeout=args.burst_timeout)
     except ValueError as error:
         parser.error(str(error))
     result = screen.run()
     (out / 'result.json').write_text(json.dumps(result, indent=2))
     summary = {k: v for k, v in result.items() if k != 'phases'}
-    summary['phases'] = {name: {k: v for k, v in phase.items() if k != 'samples'} for name, phase in result['phases'].items()}
+    summary['phases'] = {name: phase_summary(phase) for name, phase in result['phases'].items()}
     print(json.dumps(summary))
-    return 0
+    return 1 if result['phases']['burst'].get('timed_out') else 0
 
 
 if __name__ == '__main__':
