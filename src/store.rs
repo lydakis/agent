@@ -877,6 +877,11 @@ impl From<rusqlite::Error> for Error {
 }
 
 impl Store {
+    /// Bot reader seats, excluding the extra one reserved for a person.
+    pub fn read_width(&self) -> usize {
+        self.reader.0.most
+    }
+
     /// Cache namespace for this physical store file. The persisted lineage
     /// survives a copy; the file identity keeps live copies from sharing a
     /// provider cache lane while preserving affinity across daemon restarts.

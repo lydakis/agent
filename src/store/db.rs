@@ -162,6 +162,11 @@ impl Plan {
     pub fn free(&self) -> bool {
         !self.gated && !self.unasked && matches!(self.ruling, Ok(Ruling::None | Ruling::Allow))
     }
+    /// Shared by direct calls and steps. A sandboxed command that asked
+    /// to leave it is never part of a group, even if a rule allowed it.
+    pub fn may_overlap(&self, tool: &str) -> bool {
+        self.free() && (tool != "shell" || !self.sandboxed || self.confines)
+    }
     /// It runs in the bot's sandbox, or fails rather than run unconfined.
     /// An escape runs unconfined only once a gate allowed it, and a
     /// command a rule allows runs unconfined, as in Codex.
@@ -2592,6 +2597,7 @@ pub enum StepOpened {
     Run {
         capture: Arc<Capture>,
         confined: bool,
+        may_overlap: bool,
     },
     /// Refused before it ran, recorded so: what its asker reads.
     Refused { capture: Arc<Capture>, reply: Value },
@@ -14970,7 +14976,11 @@ impl Database {
         decided["approvals"] = json!([]);
         event(&tx, &bot.name, Some(turn), "step_decided", decided)?;
         tx.commit()?;
-        Ok(StepOpened::Run { capture, confined })
+        Ok(StepOpened::Run {
+            capture,
+            confined,
+            may_overlap: plan.may_overlap(&ask.tool),
+        })
     }
     /// What a call captures at its first daemon step: see [`Capture`]. The
     /// turn's own folder, model and effort, else the bot's as it was while

@@ -2763,7 +2763,7 @@ class RuntimeTests(ModelFixture):
         slow = f'sleep 1; echo x >> {self.path / "ran"}'
         self.model.call_script = [[('shell', {'command': slow}) for _ in range(4)]
                                   + [('shell', {'command': f'echo y > {self.path / "late"}'})]]
-        client = self.client('shell')
+        client = self.client('shell', extra=('--max-processes', '8'))
         self.addCleanup(lambda: client.close(kill=True))
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'])
         turn = client.request('submit', bot='Bob', request_id='wide', prompt='script')['result']['message']

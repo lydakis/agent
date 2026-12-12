@@ -709,7 +709,7 @@ class WaitTests(ModelFixture):
         self.assertEqual(tail[1]['content'][0]['text'], 'steer:look')
 
     def test_commands_in_one_response_run_together_and_record_in_order(self):
-        client = self.client('echo,shell,wait')
+        client = self.client('echo,shell,wait', extra=('--max-processes', '8'))
         client.request('create', bot='Bob', workspace=str(self.path))
         # The first ends last: results still go in call order.
         commands = ['sleep .9; printf 1'] + [f'sleep .6; printf {n}' for n in range(2, 7)]

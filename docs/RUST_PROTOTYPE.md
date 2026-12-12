@@ -4694,21 +4694,38 @@ apply, and its own audit row. Output past the preview is an artifact under
 `CALL/STEP`, read with `artifact` while the call waits, and dropped when the
 call ends.
 
-A step waits for its decision, and then, when it takes a process slot,
-for its place, in daemon-wide lines, first come first served, holding its
-request and no task or timer. One that takes none (`echo`, `read`,
-`web_fetch`, an unconfined change to files, a background, detached or
-terminal command, `write_stdin`) starts once allowed, never
-behind a command waiting for a slot. At most 64 steps' store jobs are under way at once, so a fleet's
-steps share the store with other bots' turns rather than fill its queue.
+Protocol 133 admits distinct outstanding steps of one call, without
+changing the request shape. A client may pipeline independent steps;
+for dependent work, **wait for the earlier answer before submitting**.
+This is ordinary Agent protocol: no script engine, particular client
+or opt-in flag required. The daemon checks every step against the same
+captured authority, even when it admits several. No ordering or overlap
+is inferred from shell text. Foreground commands may run together and
+their filesystem effects can race. No client-side handler is scheduled
+by this protocol.
+
+Direct rounds and daemon steps use the same prepared-tool and plan
+rules. A group of eligible foreground commands, file reads or history
+pages can run concurrently. Gates, sandbox escapes, changes to files
+and unknown effects do not join a group. A queued write fences later
+reads in the same call. History has a separate lane, so a file change
+waiting on approval need not block it. Direct results enter the
+transcript in request order; history results spend the remaining
+context in that order. Step replies carry their own IDs and can arrive
+out of order. A bot's queued steps, across lifted calls too, take turns
+on its resource shares. Command groups take at most half a positive
+process budget (at least one); file groups follow available CPUs and
+history groups follow configured readers. Each group also fits the
+number of full frames in the step byte budget. Waiting steps hold queue
+entries, not a timer or task. The shared decision window admits up to
+64 concurrent store jobs; step completions make progress separately.
 A step that needs a process slot takes one from the semaphore the
 turns' commands share before its task exists; while none is free, one
 waiter for the whole line stands in that semaphore's fair line, and a
 command also waits for the load gate. A step stopped in line is passed
 over where it stands, so a bulk stop costs one pass. Refused at once: while the daemon is held (`daemon_paused`,
-`daemon_draining`), a second step of a call while one is in flight
-(`step_in_flight`), a bot's steps past the width of one round
-(`steps_full`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
+`daemon_draining`), a duplicate in-flight step ID
+(`step_in_flight`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
 A reply its session has no room for waits in the coordinator, its bytes
 counted. A step is stopped, and answered `step_stopped` with why, when its
 call is answered, runs out of time or is interrupted with its turn, when a
@@ -4736,8 +4753,8 @@ call keeps it, a command's stream kept apart null and named
 started that step, as for one sent as the daemon stopped, so the client may
 run it now; `tool_outcome_unknown` says it started and its end was lost, as
 for one a crashed daemon was running. It is admitted as
-`run_step` is (`step_in_flight` while another step of the call is in
-flight). A foreground command step the daemon's stop ends now ends as a
+`run_step` is. Rejoining one child neither replaces the reply sink of
+a sibling nor starts another copy of its effect. A foreground command step the daemon's stop ends now ends as a
 direct call's does, with what it wrote and `daemon_shutdown`, so a script
 run again after the daemon restarted reads the command's output so far.
 

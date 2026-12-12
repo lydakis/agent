@@ -29,6 +29,14 @@ class SiblingTests(ModelFixture):
                                   ('history', {'handle': f'Ann/{turns[1]}', 'bot': 'Ann'})]
         turn = client.request('submit', bot='Bob', request_id='b', prompt='script')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        # Same-response history calls start as one group, then record
+        # in original call order, including a failed lookup. An invalid
+        # shape after the three breaks the group.
+        events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+        tools = [(e['event'], e['data']['call_id']) for e in events
+                 if e['event'] in ('tool_started', 'tool_completed')]
+        self.assertEqual(tools[:6], [(kind, f'script-{i}')
+                                     for kind in ('tool_started', 'tool_completed') for i in range(3)])
         # Newest first, numbered as Ann's history numbers them.
         listed = self.output(client, 'Bob', 'script-0')
         self.assertEqual(listed['bot'], 'Ann')

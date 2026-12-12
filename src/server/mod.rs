@@ -7,6 +7,7 @@ mod handles;
 mod hub;
 mod lane;
 mod reload;
+mod schedule;
 mod session;
 mod socket;
 mod steps;
@@ -2119,7 +2120,7 @@ struct Stepping {
     again: bool,
     /// A daemon step, by its call: its decision goes to the step
     /// coordinator, which runs it or answers.
-    daemon: Option<(i64, Box<str>)>,
+    daemon: Option<(steps::Key, u64)>,
 }
 /// What a parked turn's claim found: it runs (with what it waited for,
 /// and whether a steer waits and lifts its call), waits again (until its
@@ -5871,8 +5872,8 @@ impl Service {
             self.handles.step_lapses(approval, None);
             let stepping = self.stepping.remove(&approval).expect("a waiting step");
             self.command_call_stepped(stepping.turn, &stepping.id);
-            if let Some(key) = stepping.daemon {
-                self.step_gated(key, result);
+            if let Some((key, serial)) = stepping.daemon {
+                self.step_gated(key, serial, result);
                 continue;
             }
             if !stepping.gone

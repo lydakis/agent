@@ -10,6 +10,7 @@
 use super::{
     handles::{Completion, Handle, Handles, Waiter, now_ms, wait_result},
     hub::Hub,
+    schedule::Class,
 };
 use agent_runtime::{
     Error, Result,
@@ -519,9 +520,6 @@ impl Default for FolderRead {
 /// The last lines of output a command that yields reports, as Codex hands
 /// back what a yielded command wrote so far.
 const YIELD_LINES: usize = 20;
-/// The most of one round's calls a bot runs at once. Each command also
-/// waits for the daemon's process budget, so this is a bot's share of it.
-pub(super) const PARALLEL_CALLS: usize = 4;
 
 /// A tool's result, or the command, which ran past its call's
 /// timeout_ms, moved to the background.
@@ -5667,13 +5665,17 @@ impl Turn {
             let together = match self.parallel(record, &call, workspace) {
                 Some(first)
                     if (calls.as_slice().first())
-                        .is_some_and(|next| self.parallel(record, next, workspace).is_some()) =>
+                        .and_then(|next| self.parallel(record, next, workspace))
+                        .is_some_and(|second| Class::of(&first) == Class::of(&second)) =>
                 {
                     let mut batch = vec![(call.clone(), first)];
                     for next in calls.as_slice() {
                         let Some(prepared) = self.parallel(record, next, workspace) else {
                             break;
                         };
+                        if Class::of(&prepared) != Class::of(&batch[0].1) {
+                            break;
+                        }
                         batch.push((next.clone(), prepared));
                     }
                     Some(batch)
@@ -6189,8 +6191,9 @@ impl Turn {
     }
 
     /// The call prepared, when it may run beside others: an ungated
-    /// command in the foreground or a file read, which the bot may call. Codex
-    /// runs these together too; a change to a file runs alone, in order.
+    /// command in the foreground, a file read or a history page. A
+    /// change to a file runs alone, in order, as do context-dependent
+    /// result or artifact reads.
     /// A sandboxed bot's command runs beside others only inside its
     /// sandbox; one that asks to leave it goes the lone way, to be refused.
     fn parallel(
@@ -6199,7 +6202,7 @@ impl Turn {
         call: &ToolCall,
         workspace: &std::path::Path,
     ) -> Option<Prepared> {
-        if !matches!(call.name.as_str(), "shell" | "read")
+        if !matches!(call.name.as_str(), "shell" | "read" | "history")
             || record.declared(&call.name).is_some()
             || !record.calls(&call.name)
             || record.steps_only(&call.name)
@@ -6207,27 +6210,15 @@ impl Turn {
             return None;
         }
         let plan = record.plan(call, workspace, &self.ruled());
-        if !plan.free() || (call.name == "shell" && record.sandboxed() && !plan.confines) {
+        if !plan.may_overlap(&call.name) {
             return None;
         }
-        match self.registry.prepare(&call.name, &call.arguments) {
-            // A stored stream or result is paged to fit the context left,
-            // which a read beside it would spend too: it runs alone.
-            Ok(
-                prepared @ (Prepared::Shell {
-                    background: false, ..
-                }
-                | Prepared::Read {
-                    source: ReadSource::Path(_),
-                    ..
-                }),
-            ) => Some(prepared),
-            _ => None,
-        }
+        let prepared = self.registry.prepare(&call.name, &call.arguments).ok()?;
+        Class::of(&prepared).shared().then_some(prepared)
     }
 
     /// Run a batch of calls [`Self::parallel`] admits together, up to
-    /// [`PARALLEL_CALLS`] at a time and no more than half the process
+    /// the resource's share at a time and no more than half the process
     /// budget: all started in one commit, each result recorded in call
     /// order as soon as it and those before it are done. Each command
     /// yields at its own timeout_ms, as a lone one does; a steer moves
@@ -6246,12 +6237,14 @@ impl Turn {
         // writes only.
         let ruled = self.ruled();
         let allowed = |call: &ToolCall| record.ruling(call, &ruled) == Ok(Ruling::Allow);
+        let class = Class::of(&batch[0].1);
+        let width = class.width(&self.store, &self.registry);
         let starting: Vec<(ToolCall, bool, bool)> = batch
             .iter()
             .map(|(call, _)| {
                 (
                     call.clone(),
-                    record.sandboxed() && !allowed(call),
+                    class != Class::History && record.sandboxed() && !allowed(call),
                     allowed(call),
                 )
             })
@@ -6263,6 +6256,15 @@ impl Turn {
                 })
             })
             .await?;
+        if class == Class::History {
+            return match self
+                .run_tool(self.parallel_histories(batch, width), None)
+                .await?
+            {
+                Ran::Done(result) => result,
+                Ran::Yielded(..) => unreachable!("a batch does not yield whole"),
+            };
+        }
         let shells = batch
             .iter()
             .any(|(call, prepared)| matches!(prepared, Prepared::Shell { .. }) && !allowed(call));
@@ -6300,7 +6302,7 @@ impl Turn {
             // per call in the batch.
             let (done, mut recorded) = tokio::sync::mpsc::unbounded_channel();
             let run = async move {
-                let mut results = stream::iter(runs).buffered(self.registry.wide(PARALLEL_CALLS));
+                let mut results = stream::iter(runs).buffered(width);
                 while let Some((id, outcome)) = results.next().await {
                     let _ = done.send((id, outcome?));
                 }
@@ -6940,6 +6942,84 @@ impl Turn {
             HISTORY_PAGE_BYTES.min(budget),
         )
         .await?;
+        Self::fit_history(read, call_id, offset, family, budget)
+    }
+
+    /// The read pool fetches independent pages concurrently. Only the
+    /// ordered consumer spends context: a page's actual encoded envelope
+    /// plus its comma, never one copy of the same allowance per sibling.
+    async fn parallel_histories(
+        &self,
+        batch: Vec<(ToolCall, Prepared)>,
+        width: usize,
+    ) -> Result<()> {
+        let (bot, turn) = (self.bot.clone(), self.turn);
+        let (family, mut used) = self
+            .store
+            .read("history_usage", move |db| db.history_usage(&bot, turn))
+            .await?;
+        let allowance = self.input_limit();
+        let pages = batch.into_iter().map(|(call, tool)| async move {
+            let Prepared::History {
+                bot,
+                turn,
+                handle,
+                offset,
+            } = tool
+            else {
+                unreachable!()
+            };
+            let read = if self.stopping.load(Relaxed) {
+                Err(Error::with(
+                    SHUTDOWN,
+                    "the daemon stopped before this history read",
+                ))
+            } else {
+                history_read(
+                    &self.store,
+                    &self.bot,
+                    bot,
+                    turn,
+                    handle,
+                    offset,
+                    HISTORY_PAGE_BYTES,
+                )
+                .await
+            };
+            (call.call_id, offset, read)
+        });
+        let mut pages = stream::iter(pages).buffered(width);
+        let mut written = stream::FuturesOrdered::new();
+        while let Some((id, offset, read)) = pages.next().await {
+            let budget = allowance.bytes.saturating_sub(used.bytes + 1) / 2;
+            let result = if used.items >= allowance.items || budget < 256 {
+                fail("history_context_exhausted")
+            } else {
+                read.and_then(|page| Self::fit_history(page, &id, offset, family, budget))
+            };
+            let outcome = result.unwrap_or_else(failure);
+            used.items += 1;
+            used.bytes += family.tool_result_item(&id, false, &outcome.output)?.len() + 1;
+            written.push_back(self.store.slot().await?.op("tool_finish", move |db| {
+                db.tool_finish(turn, &id, &outcome).map(drop)
+            }));
+            if written.len() == width {
+                written.next().await.expect("a write")?;
+            }
+        }
+        while let Some(answer) = written.next().await {
+            answer?;
+        }
+        Ok(())
+    }
+
+    fn fit_history(
+        read: HistoryRead,
+        call_id: &str,
+        offset: u64,
+        family: agent_runtime::codec::Family,
+        budget: usize,
+    ) -> Result<Outcome> {
         let mut page = match read {
             HistoryRead::Turns(listed) => {
                 let output = listed.to_string();

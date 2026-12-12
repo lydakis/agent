@@ -493,6 +493,14 @@ step of that call is decided and run against them. A pause, an interrupt
 or the call's end takes permission away; nothing adds any while a script
 runs.
 
+**One call, many children (protocol 133).** Agent can decide and run
+concurrent siblings for any client using `run_step`. Send distinct IDs,
+and await dependencies, especially between shell commands that may
+affect one another. The daemon, not the script or a client, applies the
+[eligibility and ordering rules](RUST_PROTOTYPE.md). Each step has its
+own gate, reply target and rejoin identity. An ended call stops every
+live child; a disconnected client leaves them running for rejoin.
+
 **The life of a step.**
 
 | State | What holds it | Leaves when |
@@ -504,8 +512,8 @@ runs.
 | Ended | Its events and audit row | Kept as a direct call's are |
 
 - **Refused at once:** the daemon is held; the call is not waiting for its
-  answer; the tool is not one the bot may run as a step; the call already
-  has a step in flight; the line is full.
+  answer; the tool is not one the bot may run as a step; the same
+  step ID is already in flight; the line is full.
 - **Decided in one store job,** before any place is taken: the call is
   checked, the decision is made, the audit row and an event are written,
   and the step is marked started. Every daemon step writes that event,
