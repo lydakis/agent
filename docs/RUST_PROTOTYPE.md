@@ -4526,7 +4526,7 @@ asks over the event stream its client already reads (`call_lifted`,
 `lifted_ended`) rather than through a step's own `approve_step` reply,
 which must stay open for the verdict; a client that never yields leaves
 the call to yield on its own time, as Codex's older code-mode hosts do.
-Protocol version 133 has `tool_calls` list such a call with
+Protocol version 134 has `tool_calls` list such a call with
 `"yield_asked":true` until it yields, so a client that read the ask and
 lost its connection before yielding, and so follows on from past it,
 still yields the call it takes again, and the daemon asks no second time.
