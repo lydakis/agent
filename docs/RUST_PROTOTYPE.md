@@ -4432,8 +4432,8 @@ a client's call when its client yields it (`yield_call`, below; Sonny's
 on someone rather than on work still ends on a steer at once: a `wait`
 (`steered: true`, its handles pending), a call waiting for its approval,
 and a client's call one of whose steps waits on a gate, each lifted to
-the background as before (one its client yields is yielded, running or
-not, protocol 129); parked, a steer resumes the turn only for
+the background as before (one its client yields is yielded, protocol
+129, and while it runs too, protocol 130); parked, a steer resumes the turn only for
 those, and a step that starts waiting on a gate while a steer waits wakes
 it (or the live turn) then. What a client may yield is declared
 `"yields": true` in place of `lift`.
@@ -4458,11 +4458,12 @@ call of a tool declared `yields` (protocol 92; `lift` before) yields: any
 other tool's is `call_not_yieldable`, and one answered, lifted or out of time already is
 `no_pending_call`.
 
-Protocol version 129 has a steer yield such a call: a call of a tool
-declared `yields` still waiting for its answer, running or with a step
-waiting on a gate, has its client asked to yield it. Before, a steer left
-a running script alone until its `yield_time_ms`, and lifted one whose
-step waited on a gate with the bare `{"handle","background":true,
+Protocol version 129 has a steer yield such a call, and 130 one that
+runs too: a call of a tool declared `yields` still waiting for its
+answer, running (130) or with a step waiting on a gate (129), has its
+client asked to yield it. Before, a steer left a running script alone
+until its `yield_time_ms`, and lifted one whose step waited on a gate
+with the bare `{"handle","background":true,
 "steered":true,"waits_for":"answer"}`, which told the model nothing of
 what the script had done, so it learned which of a script's sends had
 gone only from a later `wait`. The daemon writes `yield_asked`
