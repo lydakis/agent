@@ -37,7 +37,7 @@
 use agent_client::Client;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `sonny away`: what the scheduler runs once the person is away.
@@ -490,12 +490,14 @@ pub async fn back(bot: Option<String>) {
     }
 }
 
-/// The person answered `asker`'s question just now, from a window: back
-/// for the lead it belongs to, the asker when it is a lead, else the lead
-/// up its line, as if they looked at it, off the caller's thread. Only
-/// that lead hears so. With no lead away, nothing is read of the daemon.
-/// An answer through `sonny acp` is not one: they may be on their phone.
-pub fn answered(asker: &str) {
+/// The person answered `asker`'s question just now, in a window on the
+/// daemon at `socket` (`client`): back for the lead it belongs to, the
+/// asker when it is a lead, else the lead up its line, as if they looked
+/// at it, off the caller's thread. Only that lead hears so, and only when
+/// the leads told they are away are that daemon's. With no lead away,
+/// nothing is read of the daemon. An answer through `sonny acp` is not
+/// one: they may be on their phone.
+pub fn answered(client: std::sync::Arc<Client>, socket: PathBuf, asker: &str) {
     if cfg!(test) {
         return;
     }
@@ -508,18 +510,18 @@ pub fn answered(asker: &str) {
             let _lock = lock().ok()?;
             read_away()
         };
-        let Ok(Some(away)) = tokio::task::spawn_blocking(locked).await else {
-            return;
-        };
-        if let Ok(client) = connect(&away.socket).await {
-            let _ = back_for(&client, &asker, &away).await;
+        if let Ok(Some(away)) = tokio::task::spawn_blocking(locked).await {
+            let _ = back_for(&client, &socket, &asker, &away).await;
         }
     });
 }
 
-/// Tell the lead `asker` belongs to that the person is back, when it is
-/// one told they are away ([`answered`]).
-async fn back_for(client: &Client, asker: &str, away: &Away) -> Result<(), String> {
+/// Tell the lead `asker` belongs to, on the daemon at `socket`, that the
+/// person is back, when it is one told they are away ([`answered`]).
+async fn back_for(client: &Client, socket: &Path, asker: &str, away: &Away) -> Result<(), String> {
+    if away.socket != socket {
+        return Ok(());
+    }
     let lead = match away.leads.contains_key(asker) {
         true => asker.to_owned(),
         false => (crate::asked::lead(client, asker).await?["name"].as_str())
@@ -780,10 +782,18 @@ mod tests {
             leads: BTreeMap::from([("shop.lead".into(), lead), ("calc.lead".into(), lead)]),
             socket: PathBuf::from("/tmp/agent.sock"),
         };
+        let socket = Path::new("/tmp/agent.sock");
         // Answered from the superlead's window, a helper of a task's.
-        back_for(&client, "shop.check", &away).await.unwrap();
+        back_for(&client, socket, "shop.check", &away)
+            .await
+            .unwrap();
         // web.lead was not told they went: nothing to say.
-        back_for(&client, "web.fix", &away).await.unwrap();
+        back_for(&client, socket, "web.fix", &away).await.unwrap();
+        // A window on another daemon with a shop.lead of its own: the
+        // leads away are this daemon's, which hear nothing of it.
+        back_for(&client, Path::new("/tmp/other.sock"), "shop.lead", &away)
+            .await
+            .unwrap();
         let submitted = submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1, "{submitted:?}");
         assert_eq!(submitted[0]["bot"], "shop.lead");

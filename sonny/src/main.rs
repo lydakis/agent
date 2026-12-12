@@ -24913,7 +24913,8 @@ impl App {
     /// takes it in. The person is back for the asker's lead
     /// ([`crate::away::answered`]), whichever window they answered from.
     fn answered(&mut self, ask: &asks::Ask, answer: &str, waits: Option<i64>) {
-        crate::away::answered(ask.task.as_ref().map_or(&self.bot, |task| &task.bot));
+        let asker = ask.task.as_ref().map_or(&self.bot, |task| &task.bot);
+        crate::away::answered(self.client.clone(), self.options.socket.clone(), asker);
         let answer = asks::split(answer).map_or(answer, |(_, answer)| answer);
         let answer = answer.trim().to_owned();
         let state = match waits {
