@@ -37,8 +37,8 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{from}': ('name > ?1', "name >= max(?1 || char(1), ?5) AND name < ?5 || CAST(x'ff' AS TEXT) AND name GLOB ?3",
                        'name > ?1 AND name IN (SELECT value FROM json_each(?6))'),
             '{maker}': ('', ' AND created_by_id = ?4'),
-            '{running}': ('', ' AND running_turn IS NOT NULL'),
-            '{open}': ('', ' AND closed_ms IS NULL'),
+            '{activity}': ('', ' AND closed_ms IS NULL', ' AND running_turn IS NOT NULL',
+                           ' AND running_turn IS NOT NULL AND +closed_ms IS NULL'),
             '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
             '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "

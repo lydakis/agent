@@ -24,7 +24,7 @@ class QueryPlanTests(unittest.TestCase):
         self.assertEqual(len(bots), 48)
         self.assertEqual(len([q for q in bots if ',settings,fallback,compaction_model' in q]), 24)
         self.assertTrue(any('name IN (SELECT value FROM json_each(?6))' in q for q in bots))
-        self.assertTrue(any('running_turn IS NOT NULL AND closed_ms IS NULL ORDER BY name' in q
+        self.assertTrue(any('running_turn IS NOT NULL AND +closed_ms IS NULL ORDER BY name' in q
                             for q in bots))
         self.assertTrue(any('name GLOB ?3 AND running_turn IS NOT NULL ORDER BY name' in q for q in bots))
         self.assertTrue(any('name GLOB ?3 AND created_by_id = ?4 AND running_turn IS NOT NULL' in q

@@ -5046,7 +5046,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 128;
+    pub const SCHEMA: i32 = 129;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5587,6 +5587,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS bots_deleting ON bots(name) WHERE status='deleting';
             CREATE INDEX IF NOT EXISTS bots_running ON bots(name) WHERE running_turn IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_maker ON bots(created_by_id, name) WHERE created_by_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS bots_open ON bots(name) WHERE closed_ms IS NULL;
+            CREATE INDEX IF NOT EXISTS bots_open_maker ON bots(created_by_id, name)
+                WHERE closed_ms IS NULL AND created_by_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_expiring ON bots(expires_at) WHERE expires_at IS NOT NULL;")?;
         if version != Self::SCHEMA {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
@@ -7760,21 +7763,22 @@ impl Database {
         if names.is_some() {
             values.push(&listed);
         }
-        let running = if active {
-            " AND running_turn IS NOT NULL"
-        } else {
-            ""
+        // Open pages seek just open names, within a maker when given.
+        // For active pages keep the running or maker index: unary + leaves
+        // the null test intact without offering SQLite the wider open range.
+        let activity = match (active, open) {
+            (false, false) => "",
+            (false, true) => " AND closed_ms IS NULL",
+            (true, false) => " AND running_turn IS NOT NULL",
+            (true, true) => " AND running_turn IS NOT NULL AND +closed_ms IS NULL",
         };
-        // Closed agents only when asked for: a filter on the rows the
-        // name's range reads, which no index needs.
-        let open = if open { " AND closed_ms IS NULL" } else { "" };
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT name,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,tools,
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
                     tool_choice{record}
-             FROM bots WHERE {from}{maker}{running}{open} ORDER BY name LIMIT ?2",
+             FROM bots WHERE {from}{maker}{activity} ORDER BY name LIMIT ?2",
             record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;
@@ -24684,7 +24688,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26474,6 +26478,7 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // store (see history_index.rs), built in the background. An older
     // release does neither, so it opens the store only once
     // release/store_down.py has taken it back and removed the index.
+    // 128 -> 129 adds only the two open-bot indexes in the common DDL.
 
     Ok(())
 }
@@ -28774,7 +28779,10 @@ mod tests {
         assert!(ADDS_ONLY.contains(&129));
         for (name, sql) in [
             ("bots_open", "name > '' AND closed_ms IS NULL"),
-            ("bots_open_maker", "created_by_id = 1 AND name > '' AND closed_ms IS NULL"),
+            (
+                "bots_open_maker",
+                "created_by_id = 1 AND name > '' AND closed_ms IS NULL",
+            ),
             ("bots_maker", "created_by_id = 1 AND name > ''"),
         ] {
             let plan: String = db.conn.query_row(

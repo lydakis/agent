@@ -8090,7 +8090,9 @@ fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() 
     }
     db.close("lead.a", 11).unwrap();
     db.close("lead.c", 12).unwrap();
-    let first = db.list(None, 1, None, false, Some(lead), true, None).unwrap();
+    let first = db
+        .list(None, 1, None, false, Some(lead), true, None)
+        .unwrap();
     assert_eq!(first["bots"][0]["name"], "lead.b");
     assert_eq!(first["next_after"], "lead.b");
     let rest = db
@@ -8119,7 +8121,9 @@ fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() 
         assert_eq!(page["bots"][0]["name"], "lead.c");
         assert!(page["next_after"].is_null());
     }
-    let all = db.list(None, 8, None, false, Some(lead), false, None).unwrap();
+    let all = db
+        .list(None, 8, None, false, Some(lead), false, None)
+        .unwrap();
     assert_eq!(all["bots"].as_array().unwrap().len(), 4);
 }
 
@@ -17325,6 +17329,7 @@ fn merged_schema_preserves_stores_from_both_published_branches() {
                     .unwrap();
                 conn.older(
                     "DROP INDEX bots_maker;
+                    DROP INDEX bots_open_maker;
                     ALTER TABLE bots DROP COLUMN created_by;
                     ALTER TABLE bots DROP COLUMN created_by_id;
                     PRAGMA user_version=24;",
@@ -26784,7 +26789,9 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "ALTER TABLE bots DROP COLUMN closed_ms;
+        "DROP INDEX bots_open;
+         DROP INDEX bots_open_maker;
+         ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';
          UPDATE bots SET tools='shell,read' WHERE name='Carol';
          PRAGMA user_version=104;",

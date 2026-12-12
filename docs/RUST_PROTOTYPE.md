@@ -2085,7 +2085,10 @@ keeps the bots the bot with that id made, read from a partial index by maker
 and name (`bots_maker`), so a client watching its own children reads only
 them however many other bots the store holds; it combines with `name` and
 `active`. An id, not a name, so a maker that reuses an earlier one's name
-sees none of that one's. Filtered pages page and bound like any
+sees none of that one's. With `open: true`, schema 129 adds partial
+indexes on just open names and on open names by maker (`bots_open`,
+`bots_open_maker`). Active pages keep their running or maker index and
+check openness on the rows it finds. Filtered pages page and bound like any
 other. `bots` and `turns` run on the store's reader connections, beside the
 service loop ([observation reads](#observation-reads)), so a listing never
 waits behind, or holds up, the writer or another client.
