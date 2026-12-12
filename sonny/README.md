@@ -82,7 +82,7 @@ On a fresh install, choose where `sonny` starts:
 
 ![One workspace or folder by folder](../docs/sonny/onboarding-first.png)
 
-- **One workspace** (recommended): choose an existing folder that holds your projects, such as `~/Code`. Confirm the folder and Sonny creates one Superlead there. Run `sonny` anywhere to reach it. It follows the leads directly below it. Your projects share one store; separate folders don’t isolate private work.
+- **One workspace** (recommended): choose an existing folder that holds your projects, such as `~/Code`. Confirm the folder and Sonny creates one Superlead there. Run `sonny` anywhere to reach it. It follows direct child leads and all current and future sources, respecting your filters and exclusions. Your projects share one store; separate folders don’t isolate private work.
 - **Folder by folder**: open a lead where you work. From home, choose your first project folder. Sonny won’t make your home a project.
 
 Press Esc at the choice or confirmation to leave without setting up. **`sonny .`** or **`sonny DIR`** always opens that folder’s lead. `sonny setup --opens folder` restores folder-by-folder startup.

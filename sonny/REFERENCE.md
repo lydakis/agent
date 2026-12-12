@@ -416,8 +416,14 @@ an existing project or a task folder. Check the resolved path and name before
 confirming. Sonny creates the folder’s first lead with the `superlead` profile
 and writes `.agents/project.toml`. It saves `[sonny] opens` only after verifying
 the lead. It doesn’t import projects, claim their folders, or add source feeds.
-The role watches direct child leads and can follow relevant signals. Roots
-in the same store do not isolate work, memory or sources. “Folder by folder”
+The built-in Superlead follows its direct child leads and all existing and
+newly added sources by default, including those outside the workspace.
+That’s coverage of sources, not every event from each one. Your filters
+and exclusions still apply. The picker itself adds no subscriptions.
+Leads start broadly within their remit and use what proves useful to refine
+filters. They ask before creating a source and when uncertainty, scope or
+cost calls for a decision. Roots in the same store do not isolate work,
+memory or sources. “Folder by folder”
 keeps the default above. Cancel at either destination picker before confirming
 and no setup runs; later provider setup saves its own choices as usual.
 

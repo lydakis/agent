@@ -61,6 +61,15 @@ impl Choice {
         })
     }
 
+    fn scope(&self) -> Option<&'static str> {
+        self.workspace.then_some(
+            "Your Superlead follows direct child leads and all current and future sources.\n\
+             That doesn’t mean every event. Your filters and exclusions still apply.\n\
+             Projects share a store. Separate folders don’t isolate private work.\n\
+             Use `sonny .` to open the local lead instead.",
+        )
+    }
+
     /// Never point future launches at a lead we failed to make.
     pub fn finish(&self, home: &Path, bot: &str, record: &serde_json::Value) -> Result<(), String> {
         let info = project::read(&self.dir)?;
@@ -192,10 +201,8 @@ fn ask(
             "\n{}.lead  ·  {dir}\nSonny will write {dir}/.agents/project.toml.",
             choice.name
         );
-        if workspace {
-            println!(
-                "Your Superlead follows direct child leads and relevant signals.\nProjects share a store. Separate folders don’t isolate private work.\nUse `sonny .` to open the local lead instead."
-            );
+        if let Some(scope) = choice.scope() {
+            println!("{scope}");
         }
         let yes = if workspace {
             "Create Superlead"
@@ -250,11 +257,16 @@ mod tests {
         inputs.extend([Row(1), Row(1), Typed("~/Code/app".into()), Row(0)]);
         let folder = start(&home, inputs).unwrap();
         assert!(!folder.workspace);
+        assert_eq!(folder.scope(), None);
         assert_eq!(folder.dir, code.join("app"));
         let mut inputs = workspace();
         inputs.push(Row(0));
         let lead = start(&code.join("app"), inputs).unwrap();
         assert!(lead.workspace);
+        let scope = lead.scope().unwrap();
+        assert!(scope.contains("direct child leads and all current and future sources"));
+        assert!(scope.contains("doesn’t mean every event"));
+        assert!(scope.contains("filters and exclusions"));
         assert_eq!(lead.dir, code);
         assert!(!home.join(".agent").exists());
         assert!(!code.join(".agents").exists());
