@@ -3026,6 +3026,11 @@ pub struct View {
     /// When the folder's first read was asked for, until it comes: the
     /// list says it is reading, with no count before it is read.
     unread: Option<std::time::Instant>,
+    /// Bumped whenever the view's state changes, so [`View::fresh`] skips
+    /// rebuilding the card on frames where nothing moved.
+    changed: u64,
+    /// `(width, changed, tick, reading_phase)` last drawn.
+    drawn: Option<(usize, u64, i64, Option<u64>)>,
 }
 
 /// What a read of the commons folder found, made beside the window
@@ -3158,13 +3163,42 @@ impl View {
             notice: None,
             boards_on: crate::board::on(),
             unread: Some(std::time::Instant::now()),
+            changed: 0,
+            drawn: None,
         }
+    }
+
+    /// Whether the card at `width` differs from the one last drawn.
+    pub fn fresh(&mut self, width: usize) -> bool {
+        let waiting = self.unread.map(crate::reading::phase);
+        let now = Self::now();
+        let sub_minute = self.boards.iter().any(|b| now - b.last < 60)
+            || self.items.iter().any(|item| now - item.at < 60)
+            || self.threads.iter().any(|thread| {
+                let name = thread["thread"].as_str().unwrap_or_default();
+                let at = self
+                    .known
+                    .get(name)
+                    .map_or(0, |(_, kept)| kept["at"].as_i64().unwrap_or(0));
+                at > 0 && now - at < 60
+            });
+        let tick = match sub_minute {
+            true => now,
+            false => now / 60,
+        };
+        let state = (width, self.changed, tick, waiting);
+        let fresh = self.drawn != Some(state);
+        self.drawn = Some(state);
+        fresh
     }
 
     /// The agents this window's project lists now, as its count knows
     /// them: a holder of this project not among them is closed.
     pub fn set_present(&mut self, present: crate::board_view::Present) {
-        self.present = present;
+        if self.present != present {
+            self.present = present;
+            self.changed = self.changed.wrapping_add(1);
+        }
     }
 
     /// Read it all again: each thread only once it changed, the pick kept
@@ -3212,6 +3246,7 @@ impl View {
 
     /// What [`View::reader`] read, taken in.
     pub fn read_came(&mut self, read: Read) {
+        self.changed = self.changed.wrapping_add(1);
         let Read {
             listed,
             known,
@@ -3496,6 +3531,7 @@ impl View {
     }
 
     pub fn key(&mut self, key: KeyEvent, in_view: std::ops::Range<usize>) -> Key {
+        self.changed = self.changed.wrapping_add(1);
         self.notice = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let code = match key.code {
@@ -3765,6 +3801,7 @@ impl View {
     /// An arrow on a thread's page, with `posts` the screen it is drawn
     /// on: see [`View::step_link`].
     pub fn arrow(&mut self, down: bool, posts: &mut crate::screen::Screen) -> Key {
+        self.changed = self.changed.wrapping_add(1);
         let in_view = posts.in_view();
         self.step_link(down, in_view, Some(posts))
     }
@@ -3835,6 +3872,7 @@ impl View {
     /// A click on one of the page's links, `what` past [`BUTTON`]: the
     /// address to follow when it leaves the view.
     pub fn click(&mut self, what: &str) -> Option<String> {
+        self.changed = self.changed.wrapping_add(1);
         let at: usize = what.strip_prefix("link/")?.parse().ok()?;
         let Some(Page::Thread { link, links, .. }) = self.pages.last_mut() else {
             return None;
@@ -3851,6 +3889,9 @@ impl View {
     /// was one to leave.
     pub fn back(&mut self) -> bool {
         let left = self.pages.pop().is_some();
+        if left {
+            self.changed = self.changed.wrapping_add(1);
+        }
         self.settle();
         left
     }
@@ -3858,6 +3899,7 @@ impl View {
     /// The thread `name` opened, as a link elsewhere names it, and picked
     /// in the list it goes back to.
     pub fn open_thread(&mut self, name: &str) {
+        self.changed = self.changed.wrapping_add(1);
         self.pages.clear();
         self.pick = Some(Pick::Thread(name.to_owned()));
         self.open_thread_page(name.to_owned());
@@ -3873,6 +3915,7 @@ impl View {
         if let Some(row) = rows.get(at) {
             let pick = self.pick_of(*row);
             self.set_pick(Some(pick));
+            self.changed = self.changed.wrapping_add(1);
         }
     }
 
@@ -3883,6 +3926,7 @@ impl View {
         };
         find.paste(text);
         self.found();
+        self.changed = self.changed.wrapping_add(1);
         true
     }
 

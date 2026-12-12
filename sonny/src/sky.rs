@@ -305,19 +305,37 @@ struct Fed(Feed, Option<tokio::sync::OwnedSemaphorePermit>);
 struct Feeder {
     send: mpsc::UnboundedSender<Fed>,
     room: std::sync::Arc<tokio::sync::Semaphore>,
+    wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl Feeder {
+    #[cfg(test)]
     fn new() -> (Self, mpsc::UnboundedReceiver<Fed>) {
+        Self::with_wake(None)
+    }
+
+    fn with_wake(
+        wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    ) -> (Self, mpsc::UnboundedReceiver<Fed>) {
         let (send, feed) = mpsc::unbounded_channel();
         let room = tokio::sync::Semaphore::new(agent_client::QUEUE_BYTES);
         let room = std::sync::Arc::new(room);
-        (Feeder { send, room }, feed)
+        (Feeder { send, room, wake }, feed)
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
+        }
     }
 
     /// Send what answers a read of the follow's own.
     fn send(&self, feed: Feed) -> Result<(), mpsc::error::SendError<Fed>> {
-        self.send.send(Fed(feed, None))
+        let sent = self.send.send(Fed(feed, None));
+        if sent.is_ok() {
+            self.wake();
+        }
+        sent
     }
 
     /// Send what an event of `bytes`, as it came, brings, once the view
@@ -328,7 +346,11 @@ impl Feeder {
             room = self.room.clone().acquire_many_owned(Self::size(bytes)) => room.ok(),
             _ = self.send.closed() => return false,
         };
-        self.send.send(Fed(feed, room)).is_ok()
+        let sent = self.send.send(Fed(feed, room)).is_ok();
+        if sent {
+            self.wake();
+        }
+        sent
     }
 
     /// Room for an event of `bytes` the follow holds back a while before
@@ -342,7 +364,11 @@ impl Feeder {
 
     /// Send what an event brings with the room held for it.
     fn held(&self, feed: Feed, room: tokio::sync::OwnedSemaphorePermit) -> bool {
-        self.send.send(Fed(feed, Some(room))).is_ok()
+        let sent = self.send.send(Fed(feed, Some(room))).is_ok();
+        if sent {
+            self.wake();
+        }
+        sent
     }
 
     fn size(bytes: usize) -> u32 {
@@ -843,6 +869,9 @@ pub struct View {
     /// The stars still setting, by agent, and since when: a few at most,
     /// so a frame with none looks at no agent for them.
     settings: Vec<(usize, Instant)>,
+    /// Optional notifier woken when feed messages arrive, so Sonny does not
+    /// have to poll an idle sky at high frequency.
+    wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 /// What the haiku's file work sends back, none of it on the thread that
@@ -1169,10 +1198,27 @@ impl Drop for View {
 
 impl View {
     pub fn open(socket: PathBuf, store: PathBuf) -> Self {
-        let (send, feed) = Feeder::new();
+        Self::open_with_wake(socket, store, None)
+    }
+
+    pub fn open_waking(
+        socket: PathBuf,
+        store: PathBuf,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self::open_with_wake(socket, store, Some(wake))
+    }
+
+    fn open_with_wake(
+        socket: PathBuf,
+        store: PathBuf,
+        wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    ) -> Self {
+        let (send, feed) = Feeder::with_wake(wake.clone());
         let task = tokio::spawn(follow(socket.clone(), store.clone(), send));
         let mut view = Self::with(socket, feed, task);
         view.resolved = store;
+        view.wake = wake;
         view
     }
 
@@ -1263,6 +1309,7 @@ impl View {
             bookings: HashMap::new(),
             told: HashMap::new(),
             settings: Vec::new(),
+            wake: None,
         }
     }
 
@@ -1287,7 +1334,7 @@ impl View {
     fn restart(&mut self) {
         self.task.abort();
         self.scans = None;
-        let (send, feed) = Feeder::new();
+        let (send, feed) = Feeder::with_wake(self.wake.clone());
         self.feed = feed;
         self.task = match &mut self.replay {
             Some(replay) => {
@@ -1352,6 +1399,71 @@ impl View {
     /// follows again.
     pub fn down(&self) -> bool {
         self.down.is_some()
+    }
+
+    /// Whether anything in the sky is animating at `now` (glides, sparks,
+    /// ripples, twinkles, glows, breathing working stars, pulses, cord,
+    /// haiku streaming/fading, setting stars, opening, or an active replay).
+    pub fn moving(&self, now: Instant) -> bool {
+        if self.opening()
+            || !self.feed.is_empty()
+            || !self.heard.1.is_empty()
+            || self.replay.as_ref().is_some_and(|replay| replay.playing)
+            || !self.sparks.is_empty()
+            || self
+                .moved
+                .is_some_and(|at| now.saturating_duration_since(at) < GLIDE)
+            || self.cord.is_some()
+            || self.fading.is_some()
+            || !self.settings.is_empty()
+            || self
+                .verse
+                .as_ref()
+                .is_some_and(|verse| self.verse_moving(verse, now))
+        {
+            return true;
+        }
+        self.agents.iter().any(|agent| {
+            agent.in_sky()
+                && (agent.running.is_some()
+                    || agent
+                        .ripple
+                        .is_some_and(|(at, _)| now.saturating_duration_since(at) < RIPPLE)
+                    || agent
+                        .twinkle
+                        .is_some_and(|(at, _, _)| now.saturating_duration_since(at) < TWINKLE)
+                    || agent
+                        .fired
+                        .is_some_and(|at| now.saturating_duration_since(at) < TICK_FLASH)
+                    || (agent.state() == Some(State::NeedsYou)
+                        && agent.asked.is_some_and(|at| {
+                            crate::look::beating(now.saturating_duration_since(at))
+                        }))
+                    || agent.glow(now) > 0.08
+                    || agent.heated.is_some_and(|at| {
+                        0.5f32.powf(now.saturating_duration_since(at).as_secs_f32() / HALF_LIFE)
+                            > 0.08
+                    }))
+        })
+    }
+
+    fn verse_moving(&self, verse: &Verse, now: Instant) -> bool {
+        if now < verse.from {
+            return true;
+        }
+        let t = match (verse.story, &self.replay) {
+            (Some(at), Some(replay)) => ((replay.at - at as f64) / 1000.0).max(0.0) as f32,
+            _ => now.saturating_duration_since(verse.from).as_secs_f32(),
+        };
+        let mut word = 0usize;
+        let mut last = 0.0f32;
+        for (row, line) in verse.lines.iter().enumerate() {
+            for _ in line.split_whitespace() {
+                last = word as f32 * WORD + row as f32 * LINE_BREATH;
+                word += 1;
+            }
+        }
+        t < last + LINE_BREATH
     }
 
     /// Take what the follow brought, and let what landed light up.
@@ -11075,5 +11187,46 @@ mod scale {
             tape_rss as i64 - live_gone as i64
         );
         drop(replay);
+    }
+
+    #[tokio::test]
+    async fn sky_moving_is_false_at_rest_and_true_while_animating() {
+        let (send, feed) = Feeder::new();
+        let mut view = View::with(PathBuf::new(), feed, tokio::spawn(std::future::pending()));
+        // Keep the test deterministic: do not depend on any ambient haiku on
+        // disk or spawn async background haiku/schedule reads from card().
+        view.verse = None;
+        view.reading = true;
+        view.booking = true;
+        let now = Instant::now();
+        // Opening until Ready lands.
+        assert!(view.moving(now));
+        send.send(Feed::Roll(vec![json!({"name": "shop.lead", "model": "m"})]))
+            .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        // Settle initial layout glide by advancing `now` past GLIDE.
+        view.card(80, 24);
+        let settled = Instant::now() + GLIDE + Duration::from_secs(5);
+        assert!(
+            !view.moving(settled),
+            "idle sky must not claim to be moving"
+        );
+
+        // An active glide animates until GLIDE elapses.
+        view.moved = Some(settled);
+        assert!(view.moving(settled));
+        assert!(!view.moving(settled + GLIDE));
+
+        // A running agent breathes continuously.
+        view.agents[0].running = Some(1);
+        assert!(view.moving(settled + GLIDE));
+        view.agents[0].running = None;
+        assert!(!view.moving(settled + GLIDE));
+
+        // A commons ripple animates until RIPPLE elapses.
+        view.agents[0].ripple = Some((settled, 0.4));
+        assert!(view.moving(settled));
+        assert!(!view.moving(settled + RIPPLE));
     }
 }

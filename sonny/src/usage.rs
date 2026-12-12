@@ -206,6 +206,11 @@ pub struct View {
     /// The daemon's own state from its last two `stats` reads, which a
     /// read beside the window fills in ([`stats`]).
     daemon: Arc<std::sync::Mutex<Readings>>,
+    /// Bumped whenever the view's state changes, so [`View::fresh`] skips
+    /// rebuilding the card on frames where nothing moved.
+    changed: u64,
+    /// `(width, changed, daemon_version, reading_phase)` last drawn.
+    drawn: Option<(usize, u64, u64, Option<u64>)>,
 }
 
 struct Read {
@@ -233,7 +238,23 @@ impl View {
             prices: Vec::new(),
             scroll: 0,
             daemon: Arc::default(),
+            changed: 0,
+            drawn: None,
         }
+    }
+
+    /// Whether the card at `width` differs from the one last drawn.
+    pub fn fresh(&mut self, width: usize) -> bool {
+        let daemon = self
+            .daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .version;
+        let waiting = self.at.is_none().then(|| reading::phase(self.asked));
+        let now = (width, self.changed, daemon, waiting);
+        let fresh = self.drawn != Some(now);
+        self.drawn = Some(now);
+        fresh
     }
 
     /// Whether it should be read again now.
@@ -279,6 +300,7 @@ impl View {
         usage: Result<Value, String>,
         prices: Vec<(String, Prices)>,
     ) {
+        self.changed = self.changed.wrapping_add(1);
         self.at = Some(Instant::now());
         self.prices = prices;
         match usage {
@@ -300,6 +322,7 @@ impl View {
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Key {
+        self.changed = self.changed.wrapping_add(1);
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -1020,12 +1043,14 @@ pub struct Readings {
     before: Option<Reading>,
     error: Option<String>,
     asked: bool,
+    version: u64,
 }
 
 impl Readings {
     /// What a `stats` read came back with.
     pub fn came(&mut self, read: Result<Value, String>) {
         self.asked = false;
+        self.version = self.version.wrapping_add(1);
         let reading = match read {
             Ok(stats) => Reading::of(&stats).ok_or_else(|| "no uptime".to_owned()),
             Err(error) => Err(error),

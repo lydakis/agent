@@ -59,6 +59,26 @@ pub fn changes_at(since: Instant) -> Instant {
     }
 }
 
+fn note_change(since: Instant) {
+    let at = changes_at(since);
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    *next = Some(next.map_or(at, |next| next.min(at)));
+}
+
+/// The phase of a read out since `since` that changes whenever [`word`]
+/// does: 0 before [`SHOW_AFTER`], 1 before [`CLOCK_AFTER`], then its
+/// whole seconds. Checking it also arms the next-change wakeup, so views
+/// that skip redrawing while waiting still wake when the sign changes.
+pub fn phase(since: Instant) -> u64 {
+    note_change(since);
+    let out = since.elapsed();
+    match out {
+        out if out < SHOW_AFTER => 0,
+        out if out < CLOCK_AFTER => 1,
+        out => out.as_secs(),
+    }
+}
+
 /// The soonest instant a sign drawn since the last call changes, taken.
 pub fn next_change() -> Option<Instant> {
     NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -68,10 +88,7 @@ pub fn next_change() -> Option<Instant> {
 /// [`SHOW_AFTER`], then the word, and past [`CLOCK_AFTER`] its time by the
 /// second. Drawing it asks for a frame when it next changes.
 pub fn word(since: Instant) -> String {
-    let at = changes_at(since);
-    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
-    *next = Some(next.map_or(at, |next| next.min(at)));
-    drop(next);
+    note_change(since);
     let out = since.elapsed();
     match out {
         out if out < SHOW_AFTER => String::new(),
