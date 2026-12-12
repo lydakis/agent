@@ -1482,24 +1482,33 @@ async fn session(
                     },
                     None => break "its SSH session ended".to_owned(),
                 };
+                // The protocol its hello says, or its ping, from its first
+                // word: one that says none is of this protocol before pings
+                // said it.
+                let there = match said.value.get("hello") {
+                    Some(hello) => Some(hello["protocol"].as_u64()),
+                    None => said.value.get("ping").and(said.value.get("protocol")).map(Value::as_u64),
+                };
+                // Kept on, so the machine still learns the build here and
+                // upgrades to it, but with no socket to call it by.
+                if let Some(there) = there
+                    && there != Some(PROTOCOL)
+                    && !refused.load(Ordering::Relaxed)
+                {
+                    refuse(dir, machine, prior, &apart(there));
+                    refused.store(true, Ordering::Relaxed);
+                    if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    ours = None;
+                }
                 let shut = refused.load(Ordering::Relaxed);
                 if !shut && crate::scheduler::due(told, Duration::from_secs(10)) {
                     told = Some(Instant::now());
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
                 }
                 if let Some(hello) = said.value.get_mut("hello") {
-                    let there = hello["protocol"].as_u64();
-                    // Kept on, so the machine still learns the build here
-                    // and upgrades to it, but with no socket to call it by.
-                    if there != Some(PROTOCOL) && !shut {
-                        refuse(dir, machine, prior, &apart(there));
-                        refused.store(true, Ordering::Relaxed);
-                        if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                        ours = None;
-                    }
-                    if !refused.load(Ordering::Relaxed) {
+                    if !shut {
                         if let Some(most) = hello["lends"]["calls"].as_u64() {
                             calls.store(most, Ordering::Relaxed);
                         }
@@ -2511,7 +2520,9 @@ async fn dial(
                 }
             }
             _ = ping.tick() => {
-                out.tell(&json!({"ping": true}));
+                // With its protocol, so a host on another refuses it at
+                // once instead of counting it connected until its hello.
+                out.tell(&json!({"ping": true, "protocol": PROTOCOL}));
                 // Said again while the session is up, so how the link
                 // stands follows the session whatever wrote it last.
                 if told.is_some() && refused.is_none() {
@@ -3800,6 +3811,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ping_on_another_protocol_is_refused_before_its_hello() {
+        let dir = scratch("ping-protocol");
+        let cursor = dir.join("cursor");
+        std::fs::write(dir.join("m.json"), "{}").unwrap();
+        assert!(news_in(&dir, &cursor).mark_read());
+        let (session, writes, mut reads) = dialed(&dir);
+        let (out, writing) = Out::to(writes);
+        reads.recv().await.unwrap().unwrap();
+        out.tell(&json!({"ping": true, "protocol": PROTOCOL + 1}));
+        until(|| !dir.join("m.sock").exists()).await;
+        // Never up, and nothing told, before its hello or after.
+        assert!(!up_in(&dir, "m") && seen_in(&dir, "m").is_none());
+        assert!(news_in(&dir, &cursor).lines.is_empty());
+        out.tell(&json!({"hello": {"protocol": PROTOCOL + 1, "lends": {"browser": true}}}));
+        out.tell(&json!({"ping": true, "protocol": PROTOCOL + 1}));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!up_in(&dir, "m") && seen_in(&dir, "m").is_none());
+        assert!(news_in(&dir, &cursor).lines.is_empty());
+        assert_eq!(
+            why_down(&dir, "m").as_deref(),
+            Some("it runs a newer Sonny (link protocol 3, here 2): run the same Sonny on both")
+        );
+        drop((out, writing));
+        let ended = tokio::time::timeout(Duration::from_secs(10), session).await;
+        ended.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn a_machine_on_this_protocol_is_connected_once_heard() {
         let dir = scratch("protocol-same");
         let cursor = dir.join("cursor");
@@ -3808,7 +3847,7 @@ mod tests {
         let (session, writes, mut reads) = dialed(&dir);
         let (out, writing) = Out::to(writes);
         reads.recv().await.unwrap().unwrap();
-        out.tell(&json!({"ping": true}));
+        out.tell(&json!({"ping": true, "protocol": PROTOCOL}));
         until(|| up_in(&dir, "m")).await;
         out.tell(&json!({"hello": {"protocol": PROTOCOL, "lends": {"browser": true}}}));
         until(|| std::fs::read_to_string(dir.join("m.json")).unwrap() != "{}").await;
