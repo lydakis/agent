@@ -2855,6 +2855,7 @@ defined further on, waits until it can be drawn as it will stay.
 
 - **Column width:** Conversation stays at `text_width = 100` columns (set `0` for full width) so replies remain comfortable to read while leaving room for the side pane.
 - **Selection & scroll:** Drag to select and copy unwrapped text, double-click word, triple-click line, mouse wheel to scroll back (`Home`/`End` or `PgDn` jump to start/bottom; `Ctrl+F` searches conversation; `Ctrl+L` redraws).
+- **Catching up:** When you return to a conversation, including through Projects or `/switch`, `─ New ─` marks the first reply after your last viewing position. It uses the blank line above the reply. It never scrolls for you. If the line is above the screen, scroll up to it.
 - **Rich file pane:** Clicking any file path (`src/main.rs:120`), directory, image, Mermaid diagram, or HTML fence opens it beside the chat with syntax highlighting, git status markers, rendered Markdown/math, and browser-style history (`Ctrl+[` / `Ctrl+]`, `←`/`→`).
 - **Focus switching:** `Ctrl+\` (or `Tab` on an empty composer) toggles focus between chat and pane.
 
@@ -2872,6 +2873,21 @@ shares the window with it half and half (in a window under 81 columns, one at a 
 flipping between the two).
 
 ![A reply at text_width = 0 filling a 170-column window, as Claude Code's does](../docs/sonny/text-width-0.png)
+
+![A build conversation on two returns, with New above the first reply since each visit](../docs/sonny/first-unseen.gif)
+
+The line stays put during a visit. It marks a display position, not a read
+receipt. Sonny remembers a reply only after a successful conversation
+draw with focus or recent input. Just opening a window, seeing a step or
+preview, or looking at a picker doesn't count. Once there's a position,
+showing a newer reply doesn't skip an unseen one above it.
+
+The first visit sets a baseline. If Sonny can't establish the boundary
+from the pages already loaded, or the gap is occupied, it leaves the line
+out rather than guessing. A position is local to the store and agent,
+including the particular incarnation of a reused name. It's kept beside
+the store in `<store>.read-positions/` as a history node number, not a
+copy of the conversation. No agent is notified.
 
 The composer sits on the same
 tinted band as your messages, a row of it above and below the words, so it stays
