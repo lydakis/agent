@@ -165,6 +165,58 @@ class QueryPlanTests(unittest.TestCase):
                 "SELECT id FROM bots WHERE name GLOB ?1 AND name >= ?2 AND name < ?2 || CAST(x'ff' AS TEXT)"))
             conn.close()
 
+    def test_open_bot_listings_use_partial_open_indexes(self):
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        conn = connect(':memory:')
+        conn.executescript(ddl)
+        bots = [q for q in statements(source)
+                if q.startswith('SELECT name,head,') and ' FROM bots WHERE name ' in q
+                and 'closed_ms IS NULL' in q and 'json_each' not in q and 'running_turn IS NOT NULL' not in q]
+        self.assertGreaterEqual(len(bots), 4)
+        for query in bots:
+            want = 'bots_open_maker' if 'created_by_id = ?4' in query else 'bots_open'
+            params = ('', 64, 'a*', 1, 'a') if '?5' in query else (('', 64, None, 1) if '?4' in query else ('', 64))
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, params)]
+            self.assertTrue(any(f'SEARCH bots USING INDEX {want}' in s for s in steps), (query, steps))
+            self.assertFalse(any(s.startswith('SCAN bots') for s in steps), (query, steps))
+
+    def test_ready_pickers_use_unheld_and_held_partial_indexes(self):
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        conn = connect(':memory:')
+        conn.executescript(ddl)
+        queries = list(statements(source))
+        [unheld] = [q for q in queries if 'INDEXED BY messages_unheld_ready' in q]
+        [held_probe] = [q for q in queries if 'INDEXED BY messages_held' in q]
+        [held_fallback] = [q for q in queries if 'INDEXED BY messages_ready' in q]
+        self.assertIn('ORDER BY id LIMIT 1', unheld)
+        self.assertIn('LIMIT ?2', held_probe)
+        self.assertNotIn('MIN(id)', held_probe)
+        self.assertIn('AND id<?2 ORDER BY id LIMIT 1', held_fallback)
+        unheld_steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + unheld)]
+        self.assertEqual(unheld_steps, ['SCAN messages USING INDEX messages_unheld_ready'])
+        probe_steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + held_probe, (1000, 65))]
+        self.assertEqual(probe_steps, ['SEARCH messages USING INDEX messages_held (due_ms<?)'])
+        fallback_steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + held_fallback, (1000, 500))]
+        self.assertEqual(fallback_steps, ['SEARCH messages USING INDEX messages_ready (id<?)'])
+
+    def test_events_matching_by_kinds_uses_covering_events_kind_bot_cursor(self):
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        conn = connect(':memory:')
+        conn.executescript(ddl)
+        single = ("SELECT id,turn,kind,data,bot,written_ms,message FROM events WHERE id IN "
+                  "(SELECT id FROM events INDEXED BY events_kind_bot_cursor "
+                  "WHERE kind=?3 AND id>?1 AND id<=?5 AND bot GLOB ?4 ORDER BY id LIMIT ?2) "
+                  "ORDER BY id LIMIT ?2")
+        steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + single, (0, 64, 'done', 'p1.*', 1000))]
+        self.assertIn('SEARCH events USING COVERING INDEX events_kind_bot_cursor (kind=? AND id>? AND id<?)', steps)
+        self.assertIn('SEARCH events USING INTEGER PRIMARY KEY (rowid=?)', steps)
+
 
 if __name__ == '__main__':
     unittest.main()

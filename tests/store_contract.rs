@@ -17024,6 +17024,7 @@ fn merged_schema_preserves_stores_from_both_published_branches() {
                     .unwrap();
                 conn.older(
                     "DROP INDEX bots_maker;
+                    DROP INDEX bots_open_maker;
                     ALTER TABLE bots DROP COLUMN created_by;
                     ALTER TABLE bots DROP COLUMN created_by_id;
                     PRAGMA user_version=24;",
@@ -26483,7 +26484,9 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "ALTER TABLE bots DROP COLUMN closed_ms;
+        "DROP INDEX bots_open;
+         DROP INDEX bots_open_maker;
+         ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';
          UPDATE bots SET tools='shell,read' WHERE name='Carol';
          PRAGMA user_version=104;",
@@ -29250,4 +29253,436 @@ fn page_without_records_resolves_shared_tool_lists_for_tool_choice_bots() {
         };
         assert_eq!(f["declared"], want, "bot {i}");
     }
+}
+
+#[test]
+fn open_bot_pages_use_partial_indexes_and_skip_closed_bots() {
+    let path = std::env::temp_dir().join(format!("agent-open-idx-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let lead = db
+        .create("lead", Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    for i in 0..20 {
+        let mut b = binding();
+        b.created_by = Some("lead");
+        b.created_by_id = Some(lead);
+        let name = format!("lead.t{i:02}");
+        db.create(&name, Some("/synthetic"), b).unwrap();
+        if i % 5 != 0 {
+            db.close(&name, 100).unwrap();
+        }
+    }
+    let open = db.list(None, 64, None, false, None, true, None).unwrap();
+    let open_names: Vec<&str> = open["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        open_names,
+        vec!["lead", "lead.t00", "lead.t05", "lead.t10", "lead.t15"]
+    );
+    let open_by_lead = db
+        .list(None, 64, None, false, Some(lead), true, None)
+        .unwrap();
+    let by_lead_names: Vec<&str> = open_by_lead["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        by_lead_names,
+        vec!["lead.t00", "lead.t05", "lead.t10", "lead.t15"]
+    );
+    let raw = Connection::open(&path).unwrap();
+    let plan = |sql: &str| -> String {
+        raw.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join(" | ")
+    };
+    let open_plan =
+        plan("SELECT name FROM bots WHERE name > '' AND closed_ms IS NULL ORDER BY name LIMIT 10");
+    assert!(open_plan.contains("bots_open"), "{open_plan}");
+    let maker_plan = plan(
+        "SELECT name FROM bots WHERE name > '' AND created_by_id = 1 AND closed_ms IS NULL ORDER BY name LIMIT 10",
+    );
+    assert!(maker_plan.contains("bots_open_maker"), "{maker_plan}");
+    drop(raw);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn next_ready_and_start_next_ready_pick_earliest_unheld_or_due_held() {
+    let path = std::env::temp_dir().join(format!("agent-ready-idx-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    // Create 40 held ready turns (not yet due) plus an unheld ready turn and
+    // verify next_ready/start_next_ready pick the unheld one, then a newly
+    // due held turn with an earlier id overtakes a later unheld turn.
+    let mut held_ids = Vec::new();
+    for i in 0..40 {
+        let name = format!("h{i:02}");
+        db.create(&name, Some("/synthetic"), binding()).unwrap();
+        let started = db
+            .begin(
+                &name,
+                &format!("r-{i}"),
+                "wait",
+                false,
+                &queue(),
+                allow_provider,
+            )
+            .unwrap();
+        db.hold(started.turn, &Error::new("provider_unavailable"))
+            .unwrap();
+        held_ids.push((name, started.turn));
+    }
+    assert_eq!(db.next_ready().unwrap(), None);
+
+    db.create("unheld", Some("/synthetic"), binding()).unwrap();
+    let unheld_id = db
+        .begin("unheld", "r-unheld", "go", false, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    assert_eq!(
+        db.next_ready().unwrap(),
+        Some(("unheld".to_owned(), unheld_id))
+    );
+
+    // Make an earlier held turn due: it must win by lower id over unheld.
+    let (first_bot, first_id) = held_ids[0].clone();
+    let raw = Connection::open(&path).unwrap();
+    raw.execute("UPDATE messages SET due_ms = 0 WHERE id = ?", [first_id])
+        .unwrap();
+    assert_eq!(
+        db.next_ready().unwrap(),
+        Some((first_bot.clone(), first_id))
+    );
+
+    match db.start_next_ready(allow_provider).unwrap() {
+        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
+            assert_eq!(bot, first_bot);
+            assert_eq!(turn, first_id);
+        }
+        _ => panic!("expected first due held turn to start"),
+    }
+    // Next pick must now be the unheld turn (skipping the 39 non-due held ones).
+    assert_eq!(
+        db.next_ready().unwrap(),
+        Some(("unheld".to_owned(), unheld_id))
+    );
+    drop(raw);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn next_ready_and_start_next_ready_order_all_due_non_due_and_mixed_held() {
+    // 1. Non-due-held + all-due (retry_held(None)) at scale (2,000 held turns).
+    let mut mem = db();
+    let mut held_ids = Vec::with_capacity(2_000);
+    for i in 0..2_000 {
+        let name = format!("h{i:04}");
+        mem.create(&name, Some("/synthetic"), binding()).unwrap();
+        let started = mem
+            .begin(
+                &name,
+                &format!("r-{i}"),
+                "wait",
+                false,
+                &queue(),
+                allow_provider,
+            )
+            .unwrap();
+        mem.hold(started.turn, &Error::new("provider_unavailable"))
+            .unwrap();
+        held_ids.push((name, started.turn));
+    }
+    // 2,000 future-due held turns ahead of 1 unheld turn: unheld wins immediately.
+    mem.create("unheld", Some("/synthetic"), binding()).unwrap();
+    let unheld_id = mem
+        .begin("unheld", "r-unheld", "go", false, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    assert_eq!(
+        mem.next_ready().unwrap(),
+        Some(("unheld".to_owned(), unheld_id))
+    );
+    match mem.start_next_ready(allow_provider).unwrap() {
+        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
+            assert_eq!(bot, "unheld");
+            assert_eq!(turn, unheld_id);
+        }
+        _ => panic!("expected unheld to start ahead of non-due held"),
+    }
+    assert_eq!(mem.next_ready().unwrap(), None);
+
+    // Release all 2,000 held turns at once via retry_held(None) and verify exact
+    // ascending-id picking across both next_ready and start_next_ready.
+    let (_, lined) = mem.retry_held(None).unwrap();
+    assert_eq!(lined, 2_000);
+    for (want_bot, want_id) in held_ids.iter().take(10) {
+        assert_eq!(
+            mem.next_ready().unwrap(),
+            Some((want_bot.clone(), *want_id))
+        );
+        match mem.start_next_ready(allow_provider).unwrap() {
+            agent_runtime::store::NextReady::Started { bot, turn, .. } => {
+                assert_eq!(&bot, want_bot);
+                assert_eq!(turn, *want_id);
+            }
+            _ => panic!("expected {want_bot}/{want_id} to start"),
+        }
+    }
+
+    // 2. Mixed future-due + small due-held (<= 64) + >64 fallback with reversed due_ms
+    // + unheld earlier than >64 due-held rows.
+    let path =
+        std::env::temp_dir().join(format!("agent-ready-mixed-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut disk = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..180 {
+        let name = format!("m{i:03}");
+        disk.create(&name, Some("/synthetic"), binding()).unwrap();
+        let id = disk
+            .begin(
+                &name,
+                &format!("rm-{i}"),
+                "wait",
+                false,
+                &queue(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        disk.hold(id, &Error::new("provider_unavailable")).unwrap();
+        ids.push((name, id));
+    }
+    disk.create("u-mid", Some("/synthetic"), binding()).unwrap();
+    let u_mid = disk
+        .begin("u-mid", "ru-mid", "go", false, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    // Add 70 held turns AFTER u-mid.
+    let mut late_ids = Vec::new();
+    for i in 0..70 {
+        let name = format!("l{i:03}");
+        disk.create(&name, Some("/synthetic"), binding()).unwrap();
+        let id = disk
+            .begin(
+                &name,
+                &format!("rl-{i}"),
+                "wait",
+                false,
+                &queue(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        disk.hold(id, &Error::new("provider_unavailable")).unwrap();
+        late_ids.push((name, id));
+    }
+
+    let raw = Connection::open(&path).unwrap();
+    // Make all 70 late held turns due: even though >64 due held turns trigger
+    // the fallback, u_mid has a lower id and must win.
+    for (_, id) in &late_ids {
+        raw.execute("UPDATE messages SET due_ms = 10 WHERE id = ?", [id])
+            .unwrap();
+    }
+    assert_eq!(
+        disk.next_ready().unwrap(),
+        Some(("u-mid".to_owned(), u_mid))
+    );
+
+    // Reset late held turns to future, then make exactly 64 earlier turns due
+    // with descending due_ms so the lowest id (ids[80]) is last in due_ms order.
+    for (_, id) in &late_ids {
+        raw.execute(
+            "UPDATE messages SET due_ms = 9000000000000 WHERE id = ?",
+            [id],
+        )
+        .unwrap();
+    }
+    for (offset, (_, id)) in ids[80..144].iter().enumerate() {
+        raw.execute(
+            "UPDATE messages SET due_ms = ?1 WHERE id = ?2",
+            rusqlite::params![200 - offset as i64, id],
+        )
+        .unwrap();
+    }
+    assert_eq!(disk.next_ready().unwrap(), Some(ids[80].clone()));
+
+    // Now make one earlier turn (ids[25]) due with a larger due_ms (still <= now),
+    // bringing total due held turns to 65 so ids[25] sits past the first 64 entries
+    // of messages_held; the id-ordered fallback must still pick ids[25].
+    raw.execute("UPDATE messages SET due_ms = 500 WHERE id = ?", [ids[25].1])
+        .unwrap();
+    assert_eq!(disk.next_ready().unwrap(), Some(ids[25].clone()));
+    match disk.start_next_ready(allow_provider).unwrap() {
+        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
+            assert_eq!(bot, ids[25].0);
+            assert_eq!(turn, ids[25].1);
+        }
+        _ => panic!("expected fallback to start ids[25]"),
+    }
+    // Next pick returns to ids[80] (now 64 due held rows remaining).
+    assert_eq!(disk.next_ready().unwrap(), Some(ids[80].clone()));
+
+    drop(raw);
+    drop(disk);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn events_matching_by_kinds_uses_covering_index() {
+    let mut db = db();
+    for i in 0..10 {
+        let name = if i % 2 == 0 {
+            format!("p1.w{i}")
+        } else {
+            format!("p2.w{i}")
+        };
+        db.create(&name, Some("/synthetic"), binding()).unwrap();
+        converse(&mut db, &name, i + 1);
+    }
+    let page = db
+        .events_matching("p1.*", Some(&["accepted", "turn_finished"]), 0, 64)
+        .unwrap();
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 10);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["bot"].as_str().unwrap().starts_with("p1."))
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e["event"].as_str(), Some("accepted" | "turn_finished")))
+    );
+}
+
+#[test]
+fn usage_fused_scan_matches_finished_timed_clocks_across_buckets_and_origins() {
+    let path = std::env::temp_dir().join(format!("agent-usage-fuse-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("a", Some("/synthetic"), binding()).unwrap();
+    db.create("b", Some("/synthetic"), binding()).unwrap();
+    // Finished timed turns on bot a across two origins/buckets, plus an
+    // unfinished turn on bot b (counts in total turns, NOT in clock time).
+    let t1 = db
+        .begin(
+            "a",
+            "ra-1",
+            "one",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(t1, vec![assistant("ok")], &[], None).unwrap();
+    db.finish(t1, None).unwrap();
+    let t2 = db
+        .begin(
+            "a",
+            "ra-2",
+            "two",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(t2, vec![assistant("ok")], &[], None).unwrap();
+    db.finish(t2, None).unwrap();
+    let t3 = db
+        .begin(
+            "b",
+            "rb-1",
+            "still running",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let raw = Connection::open(&path).unwrap();
+    raw.execute("UPDATE messages SET origin='cli' WHERE id=?1", [t1])
+        .unwrap();
+    raw.execute("UPDATE messages SET origin='hook' WHERE id=?1", [t2])
+        .unwrap();
+    raw.execute(
+        "UPDATE turns SET started_ms=1000, finished_ms=1500, tool_calls=2, tool_ms=80,
+            paced_ms=10, summary_ms=5, daemon_ms=15, timed_rounds=1, timed_output_tokens=40,
+            model_ms=300, first_token_ms=50 WHERE id=?1",
+        [t1],
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE turns SET started_ms=2000, finished_ms=2800, tool_calls=3, tool_ms=120,
+            paced_ms=20, summary_ms=15, daemon_ms=25, timed_rounds=2, timed_output_tokens=60,
+            model_ms=500, first_token_ms=70 WHERE id=?1",
+        [t2],
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE turns SET started_ms=2100, finished_ms=NULL, daemon_ms=9, timed_rounds=1,
+            model_ms=999 WHERE id=?1",
+        [t3],
+    )
+    .unwrap();
+
+    let report = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 500,
+            until_ms: Some(4000),
+            bucket_ms: Some(1000),
+            limit: 64,
+        })
+        .unwrap();
+    assert_eq!(report["turns"], 3);
+    assert_eq!(report["daemon_ms"], 15 + 25 + 9);
+    // Clock totals must reflect ONLY the 2 finished timed turns (t1 + t2),
+    // merged across both buckets and both origins, excluding unfinished t3.
+    assert_eq!(
+        report["time"],
+        json!({
+            "turns": 2,
+            "turn_ms": 500 + 800,
+            "tool_calls": 5,
+            "tool_ms": 200,
+            "paced_ms": 30,
+            "summary_ms": 20,
+            "daemon_ms": 40,
+            "timed_rounds": 3,
+            "timed_output_tokens": 100,
+            "model_ms": 800,
+            "first_token_ms": 120,
+        })
+    );
+    let bots = report["bots"].as_array().unwrap();
+    let bot_a = bots.iter().find(|b| b["bot"] == "a").unwrap();
+    let bot_b = bots.iter().find(|b| b["bot"] == "b").unwrap();
+    assert_eq!(bot_a["time"], report["time"]);
+    assert_eq!(bot_b["time"]["turns"], 0);
+    assert_eq!(bot_b["time"]["model_ms"], 0);
+    drop(raw);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
 }

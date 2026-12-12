@@ -4828,12 +4828,12 @@ pub const EVENT_PAGE_KINDS: usize = 64;
 /// Every bot's next events of one kind (`?3`) after `?1`, at most `?2`,
 /// from the kind's place in the index.
 const KINDS_PAGE: &str = "SELECT id,turn,kind,data,bot,written_ms,message FROM events WHERE id IN
-    (SELECT id FROM events INDEXED BY events_kind_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2)
+    (SELECT id FROM events INDEXED BY events_kind_bot_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2)
     ORDER BY id LIMIT ?2";
-const KIND_CURSORS: &str = "SELECT id FROM events INDEXED BY events_kind_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2";
+const KIND_CURSORS: &str = "SELECT id FROM events INDEXED BY events_kind_bot_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2";
 /// One kind's cursors as an arm of a compound, which takes no `LIMIT` of
 /// its own unless wrapped (SQLite flattens the wrapper).
-const KIND_ARM: &str = "SELECT * FROM (SELECT id FROM events INDEXED BY events_kind_cursor
+const KIND_ARM: &str = "SELECT * FROM (SELECT id FROM events INDEXED BY events_kind_bot_cursor
     WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2)";
 /// A kind's cursors of the bots a pattern matches, up to the newest
 /// event when the page started, in place of `id>?1`.
@@ -5021,7 +5021,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 127;
+    pub const SCHEMA: i32 = 128;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5134,9 +5134,11 @@ impl Database {
     ///
     /// Every checkpoint is noted in `log`. One that copied nothing new
     /// while frames were left found the log pinned by a reader, and no
-    /// checkpoint gets further until that reader moves on: the asks and
-    /// the writer's own tries then wait for twice the growth each time,
-    /// and go back to every [`CHECKPOINT_PAGES`] once one moves.
+    /// PASSIVE checkpoint gets further until that reader moves on: while
+    /// pinned, the writer never blocks on `running` or runs its own
+    /// checkpoint, and async asks wait for twice the growth each time up
+    /// to [`CHECKPOINT_HELD`], going back to every [`CHECKPOINT_PAGES`]
+    /// once one moves.
     pub fn checkpoint_aside(
         &mut self,
         running: Arc<std::sync::Mutex<()>>,
@@ -5158,7 +5160,7 @@ impl Database {
                     log.started_over();
                 }
                 last = pages;
-                if pages >= own_at {
+                if !log.pinned() && pages >= own_at {
                     let _running = (pages >= CHECKPOINT_PRESSED)
                         .then(|| running.lock().unwrap_or_else(|e| e.into_inner()));
                     let started = std::time::Instant::now();
@@ -5192,7 +5194,7 @@ impl Database {
                     }
                 } else if pages >= asked.saturating_add(ask_step) {
                     ask_step = if log.pinned() {
-                        ask_step.saturating_mul(2)
+                        ask_step.saturating_mul(2).min(CHECKPOINT_HELD)
                     } else {
                         CHECKPOINT_PAGES
                     };
@@ -5462,6 +5464,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS messages_due ON messages(due_ms) WHERE status='attached' AND due_ms IS NOT NULL;
             CREATE INDEX IF NOT EXISTS messages_held ON messages(due_ms) WHERE status='ready' AND held IS NOT NULL;
             CREATE INDEX IF NOT EXISTS messages_ready ON messages(id) WHERE status='ready';
+            CREATE INDEX IF NOT EXISTS messages_unheld_ready ON messages(id) WHERE status='ready' AND held IS NULL;
             CREATE INDEX IF NOT EXISTS messages_ready_bot ON messages(bot) WHERE status='ready';
             CREATE TABLE IF NOT EXISTS message_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_id INTEGER NOT NULL CHECK(last_id>=0));
@@ -5546,7 +5549,7 @@ impl Database {
             INSERT OR IGNORE INTO event_retention VALUES (1,0);
             CREATE INDEX IF NOT EXISTS events_bot_cursor ON events(bot,id);
             CREATE INDEX IF NOT EXISTS events_turn_kind_cursor ON events(turn,kind,id);
-            CREATE INDEX IF NOT EXISTS events_kind_cursor ON events(kind,id);
+            CREATE INDEX IF NOT EXISTS events_kind_bot_cursor ON events(kind,id,bot);
             CREATE INDEX IF NOT EXISTS events_message ON events(message) WHERE message IS NOT NULL;
             CREATE INDEX IF NOT EXISTS events_in_line ON events(bot,message)
                 WHERE turn IS NULL AND message IS NOT NULL;
@@ -5559,8 +5562,10 @@ impl Database {
             CREATE INDEX IF NOT EXISTS processes_bot_running ON processes(bot,id) WHERE status='running';
             CREATE INDEX IF NOT EXISTS answers_lifted ON answers(process) WHERE process IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_deleting ON bots(name) WHERE status='deleting';
+            CREATE INDEX IF NOT EXISTS bots_open ON bots(name) WHERE closed_ms IS NULL;
             CREATE INDEX IF NOT EXISTS bots_running ON bots(name) WHERE running_turn IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_maker ON bots(created_by_id, name) WHERE created_by_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS bots_open_maker ON bots(created_by_id, name) WHERE closed_ms IS NULL AND created_by_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_expiring ON bots(expires_at) WHERE expires_at IS NOT NULL;")?;
         if version != Self::SCHEMA {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
@@ -7739,8 +7744,8 @@ impl Database {
         } else {
             ""
         };
-        // Closed agents only when asked for: a filter on the rows the
-        // name's range reads, which no index needs.
+        // Closed agents only when asked for: `bots_open` / `bots_open_maker`
+        // keep open-only listings off closed rows.
         let open = if open { " AND closed_ms IS NULL" } else { "" };
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT name,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,tools,
@@ -11655,6 +11660,55 @@ impl Database {
         self.start_loaded(turn, queued, false, validate)?
             .ok_or(Error::new("stale_turn"))
     }
+    /// Cap on how many due held messages `next_ready_id` probes in `due_ms`
+    /// order before switching to an `id`-ordered probe of `messages_ready`.
+    /// Keeps both extremes O(1): few due held rows behind many non-due held
+    /// rows finish in `<= 64` covering-index steps, while a mass release
+    /// (such as `retry_held(None)`) switches after 65 index steps and finds
+    /// the lowest `id` immediately.
+    const DUE_HELD_PROBE_LIMIT: usize = 64;
+    const NEXT_UNHELD_READY_SQL: &str = "SELECT id FROM messages INDEXED BY messages_unheld_ready
+         WHERE status='ready' AND held IS NULL ORDER BY id LIMIT 1";
+    const DUE_HELD_PROBE_SQL: &str = "SELECT id FROM messages INDEXED BY messages_held
+         WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1 LIMIT ?2";
+    const EARLIEST_DUE_HELD_BEFORE_SQL: &str = "SELECT id FROM messages INDEXED BY messages_ready
+         WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1 AND id<?2
+         ORDER BY id LIMIT 1";
+
+    fn next_ready_id(&self, now: i64) -> Result<Option<i64>> {
+        let unheld: Option<i64> = self
+            .conn
+            .prepare_cached(Self::NEXT_UNHELD_READY_SQL)?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        let mut probe_stmt = self.conn.prepare_cached(Self::DUE_HELD_PROBE_SQL)?;
+        let mut rows = probe_stmt.query(params![now, (Self::DUE_HELD_PROBE_LIMIT + 1) as i64])?;
+        let mut due_min: Option<i64> = None;
+        let mut due_count = 0usize;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            due_min = Some(due_min.map_or(id, |min| min.min(id)));
+            due_count += 1;
+        }
+        drop(rows);
+        drop(probe_stmt);
+        let best = match (unheld, due_min) {
+            (Some(u), Some(h)) => Some(u.min(h)),
+            (Some(u), None) => Some(u),
+            (None, h) => h,
+        };
+        if due_count > Self::DUE_HELD_PROBE_LIMIT
+            && let Some(bound) = best
+            && let Some(earlier) = self
+                .conn
+                .prepare_cached(Self::EARLIEST_DUE_HELD_BEFORE_SQL)?
+                .query_row(params![now, bound], |r| r.get::<_, i64>(0))
+                .optional()?
+        {
+            return Ok(Some(earlier));
+        }
+        Ok(best)
+    }
     /// Find the oldest due ready message and start it in one writer job,
     /// deferring to the service only when the bot has a pending `configure`
     /// that must be taken before the turn begins.
@@ -11662,17 +11716,17 @@ impl Database {
         &mut self,
         validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<NextReady> {
-        let Some((turn, queued)) = self
+        let Some(turn) = self.next_ready_id(epoch_ms())? else {
+            return Ok(NextReady::None);
+        };
+        let Some(queued) = self
             .conn
             .prepare_cached(
-                "SELECT id,bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
+                "SELECT bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
                     length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
-                 FROM messages WHERE status='ready' AND (held IS NULL OR due_ms<=?)
-                 ORDER BY id LIMIT 1",
+                 FROM messages WHERE id=?",
             )?
-            .query_row([epoch_ms()], |r| {
-                Ok((r.get::<_, i64>(0)?, QueuedStart::from_row(r, 1)?))
-            })
+            .query_row([turn], |r| QueuedStart::from_row(r, 0))
             .optional()?
         else {
             return Ok(NextReady::None);
@@ -11767,14 +11821,15 @@ impl Database {
     /// The oldest message waiting only for an active slot to open its
     /// turn: one held on a cause (`hold`) once its next try is due.
     pub fn next_ready(&self) -> Result<Option<(String, i64)>> {
-        Ok(self
+        let Some(id) = self.next_ready_id(epoch_ms())? else {
+            return Ok(None);
+        };
+        let bot: Option<String> = self
             .conn
-            .prepare_cached(
-                "SELECT bot,id FROM messages WHERE status='ready' AND (held IS NULL OR due_ms<=?)
-                 ORDER BY id LIMIT 1",
-            )?
-            .query_row([epoch_ms()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
+            .prepare_cached("SELECT bot FROM messages WHERE id=?")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(bot.map(|bot| (bot, id)))
     }
     /// Hold a ready message its start refused for a cause a person can
     /// fix, rather than end it: it keeps its place in the bot's line, so no
@@ -19926,7 +19981,7 @@ impl Database {
         self.event_page(None, Some(pattern), kinds, after, limit)
     }
     /// [`Self::events_after`], only of `kinds`. Each kind's next events
-    /// come from its own place in the `events_kind_cursor` index, in one
+    /// come from its own place in the `events_kind_bot_cursor` index, in one
     /// statement and so one snapshot, so a page costs the events it
     /// returns, not every event written between them.
     pub fn events_of_kinds(&self, kinds: &[&str], after: i64, limit: usize) -> Result<Value> {
@@ -21643,38 +21698,96 @@ impl Database {
             .map(|(key, value)| (*key, value.as_ref()))
             .collect();
         // A turn counts once in each grouping but by model, where it
-        // counts under every model that spent in it.
+        // counts under every model that spent in it. Stream each matching
+        // turn once without a SQLite GROUP BY temp B-tree and fold spend,
+        // origins, buckets, and finished-turn clocks directly in Rust.
         let snapshot = self.conn.unchecked_transaction()?;
         let mut statement = snapshot.prepare_cached(&format!(
-            "SELECT t.bot,b.id,(t.started_ms-:since)/:width,COUNT(*),SUM(t.input_tokens),
-                    SUM(t.cached_input_tokens),SUM(t.output_tokens),m.origin,SUM(t.daemon_ms)
+            "SELECT t.bot,b.id,t.started_ms,t.input_tokens,t.cached_input_tokens,
+                    t.output_tokens,m.origin,t.daemon_ms,t.finished_ms,t.tool_calls,
+                    t.tool_ms,t.paced_ms,t.summary_ms,t.timed_rounds,t.timed_output_tokens,
+                    t.model_ms,t.first_token_ms
              FROM turns t JOIN bots b ON b.name=t.bot JOIN messages m ON m.id=t.id
-             WHERE t.started_ms>=:since{glob} GROUP BY 1,3,8"
+             WHERE t.started_ms>=:since{glob}"
         ))?;
-        let width = bucket_ms.unwrap_or(i64::MAX);
-        let mut rows = statement.query(&*[&picked[..], &[(":width", &width as _)]].concat())?;
+        let mut rows = statement.query(&*picked)?;
         let mut total = Spent::default();
-        let mut bots: HashMap<String, (i64, Spent)> = HashMap::new();
-        let mut origins: HashMap<Option<String>, Spent> = HashMap::new();
+        let mut bots: HashMap<String, (i64, Spent, Clock)> = HashMap::new();
+        let mut clocked = Clock::default();
+        let mut origin_none: Option<Spent> = None;
+        let mut origin_named: HashMap<String, Spent> = HashMap::new();
         let mut series: BTreeMap<i64, Spent> = BTreeMap::new();
         while let Some(r) = rows.next()? {
+            let bot_name = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            let bot_id: i64 = r.get(1)?;
+            let started_ms: i64 = r.get(2)?;
+            let daemon_ms: i64 = r.get(7)?;
             let spent = Spent {
-                turns: r.get(3)?,
-                input_tokens: r.get(4)?,
-                cached_input_tokens: r.get(5)?,
-                output_tokens: r.get(6)?,
-                daemon_ms: r.get(8)?,
+                turns: 1,
+                input_tokens: r.get(3)?,
+                cached_input_tokens: r.get(4)?,
+                output_tokens: r.get(5)?,
+                daemon_ms,
             };
             total.add(&spent);
-            let bot = bots.entry(r.get(0)?).or_default();
-            bot.0 = r.get(1)?;
+            let bot = match bots.get_mut(bot_name) {
+                Some(bot) => bot,
+                None => bots
+                    .entry(bot_name.to_owned())
+                    .or_insert_with(|| (bot_id, Spent::default(), Clock::default())),
+            };
+            bot.0 = bot_id;
             bot.1.add(&spent);
-            origins.entry(r.get(7)?).or_default().add(&spent);
-            if bucket_ms.is_some() {
-                series.entry(r.get(2)?).or_default().add(&spent);
+            let finished_ms: Option<i64> = r.get(8)?;
+            let timed_rounds: i64 = r.get(13)?;
+            if let Some(finished_ms) = finished_ms
+                && timed_rounds > 0
+            {
+                let clock = Clock([
+                    1,
+                    finished_ms - started_ms,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    daemon_ms,
+                    timed_rounds,
+                    r.get(14)?,
+                    r.get(15)?,
+                    r.get(16)?,
+                ]);
+                clocked.add(&clock);
+                bot.2.add(&clock);
+            }
+            match r
+                .get_ref(6)?
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)?
+            {
+                Some(origin) => match origin_named.get_mut(origin) {
+                    Some(entry) => entry.add(&spent),
+                    None => origin_named
+                        .entry(origin.to_owned())
+                        .or_default()
+                        .add(&spent),
+                },
+                None => origin_none.get_or_insert_default().add(&spent),
+            }
+            if let Some(bucket) = bucket_ms {
+                series
+                    .entry((started_ms - since_ms) / bucket)
+                    .or_default()
+                    .add(&spent);
             }
         }
         drop(rows);
+        let mut origins: Vec<(Option<String>, Spent)> = origin_named
+            .into_iter()
+            .map(|(origin, spent)| (Some(origin), spent))
+            .collect();
+        if let Some(spent) = origin_none {
+            origins.push((None, spent));
+        }
         let mut statement = snapshot.prepare_cached(&format!(
             "SELECT m.model,COUNT(*),SUM(m.input_tokens),SUM(m.cached_input_tokens),
                     SUM(m.output_tokens),SUM(m.cache_write_tokens),SUM(m.cache_write_1h_tokens),
@@ -21707,35 +21820,9 @@ impl Database {
             models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, key, times));
         }
         drop(rows);
-        // What the finished turns with timed calls took, by bot, from the
-        // turns' own rows.
-        let mut statement = snapshot.prepare_cached(&format!(
-            "SELECT t.bot,COUNT(*),SUM(t.finished_ms-t.started_ms),SUM(t.tool_calls),
-                    SUM(t.tool_ms),SUM(t.paced_ms),SUM(t.summary_ms),SUM(t.daemon_ms),
-                    SUM(t.timed_rounds),SUM(t.timed_output_tokens),SUM(t.model_ms),
-                    SUM(t.first_token_ms)
-             FROM turns t
-             WHERE t.started_ms>=:since AND t.finished_ms IS NOT NULL AND t.timed_rounds>0{glob}
-             GROUP BY t.bot"
-        ))?;
-        let mut rows = statement.query(&*picked)?;
-        let mut clocks: HashMap<String, Clock> = HashMap::new();
-        let mut clocked = Clock::default();
-        while let Some(r) = rows.next()? {
-            let mut clock = Clock::default();
-            for (i, part) in clock.0.iter_mut().enumerate() {
-                *part = r.get::<_, Option<i64>>(i + 1)?.unwrap_or(0);
-            }
-            clocked.add(&clock);
-            clocks.insert(r.get(0)?, clock);
-        }
-        drop(rows);
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
-            .map(|(bot, (id, spent))| {
-                let clock = clocks.remove(&bot).unwrap_or_default();
-                (bot, id, spent, clock)
-            })
+            .map(|(bot, (id, spent, clock))| (bot, id, spent, clock))
             .collect();
         bots.sort_by(|a, b| b.2.tokens().cmp(&a.2.tokens()).then_with(|| a.0.cmp(&b.0)));
         let mut others = Spent::default();
@@ -21750,7 +21837,6 @@ impl Database {
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.4.cmp(&b.4))
         });
-        let mut origins: Vec<(Option<String>, Spent)> = origins.into_iter().collect();
         origins.sort_by(|a, b| b.1.tokens().cmp(&a.1.tokens()).then_with(|| a.0.cmp(&b.0)));
         let mut out = total.json();
         timing(&mut out, timed);
@@ -24345,7 +24431,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26129,6 +26215,13 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // store still has it. release/store_down.py takes it back.
     if from < 127 {
         migrate_context(conn)?;
+    }
+    // 127 -> 128: partial indexes for open bots and unheld ready messages,
+    // and covering `events_kind_bot_cursor(kind, id, bot)` in place of
+    // `events_kind_cursor(kind, id)`. The new indexes are in the shared
+    // DDL; release/store_down.py takes it back.
+    if from < 128 {
+        conn.execute_batch("DROP INDEX IF EXISTS events_kind_cursor;")?;
     }
 
     Ok(())
@@ -29355,5 +29448,235 @@ mod tests {
         assert!(steps_two > 0, "expected SQLite lookup for uninterned lists");
         // 20 bots sharing 2 digests execute the exact same tool_lists query work as 2 bots.
         assert_eq!(steps_twenty, steps_two);
+    }
+
+    #[test]
+    fn next_ready_and_start_next_ready_stay_o1_for_all_due_and_non_due_held() {
+        let picker_steps = |db: &Database| -> i32 {
+            [
+                Database::NEXT_UNHELD_READY_SQL,
+                Database::DUE_HELD_PROBE_SQL,
+                Database::EARLIEST_DUE_HELD_BEFORE_SQL,
+            ]
+            .into_iter()
+            .map(|sql| {
+                db.conn
+                    .prepare_cached(sql)
+                    .unwrap()
+                    .get_status(rusqlite::StatementStatus::VmStep)
+            })
+            .sum()
+        };
+        let make_bot = |db: &mut Database, name: &str| {
+            db.create(
+                name,
+                Some("/synthetic"),
+                Binding {
+                    provider: "openai",
+                    family: Family::Responses,
+                    model: "synthetic-model",
+                    instructions: "test",
+                    effort: None,
+                    budget_tokens: None,
+                    budget_counts: Default::default(),
+                    tools: &[],
+                    created_by: None,
+                    created_by_id: None,
+                    compaction_instructions: None,
+                    compaction_model: None,
+                    fallback: None,
+                    gate: None,
+                    settings: Default::default(),
+                    declared: None,
+                    sets: None,
+                    select: None,
+                    request_id: None,
+                    starts_line: false,
+                    profile: None,
+                },
+            )
+            .unwrap();
+        };
+        let seed_held = |count: i64, due_expr: &str, winner_bot: &str| -> Database {
+            let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            make_bot(&mut db, winner_bot);
+            db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            db.conn
+                .execute(
+                    &format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                         INSERT INTO messages(id,bot,request_id,delivery,status,text,due_ms,held)
+                         SELECT i, printf('h%06d', i), printf('r%d', i), 'queue', 'ready', 'go',
+                                {due_expr}, '{{\"code\":\"provider_unavailable\",\"since_ms\":1}}'
+                         FROM n"
+                    ),
+                    [count],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE message_sequence SET last_id=?1 WHERE singleton=1",
+                    [count],
+                )
+                .unwrap();
+            db.conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+            db
+        };
+
+        // 1. All-due held messages (e.g. after retry_held(None)): O(1) for both
+        // next_ready and start_next_ready regardless of queue size.
+        let measure_all_due = |count: i64| -> (i32, i32) {
+            let mut db = seed_held(count, "9000000000000", "h000001");
+            let (_, lined) = db.retry_held(None).unwrap();
+            assert_eq!(lined, count as usize);
+            let before = picker_steps(&db);
+            assert_eq!(db.next_ready().unwrap(), Some(("h000001".into(), 1)));
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, "h000001");
+                    assert_eq!(turn, 1);
+                }
+                _ => panic!("expected Started for id 1"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_all_due(200);
+        let (many_next, many_start) = measure_all_due(10_000);
+        assert!(
+            many_next <= few_next + 32 && many_next < 600,
+            "all-due next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 32 && many_start < 600,
+            "all-due start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
+
+        // 2. All-due with reversed due_ms (highest id has earliest due_ms <= now):
+        // messages_held probe sees only the top 65 IDs and falls back to id-ordered
+        // messages_ready, which still hits id=1 in O(1).
+        let measure_reversed_due = |count: i64| -> (i32, i32) {
+            let mut db = seed_held(count, "(1000000 - i)", "h000001");
+            let before = picker_steps(&db);
+            assert_eq!(db.next_ready().unwrap(), Some(("h000001".into(), 1)));
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, "h000001");
+                    assert_eq!(turn, 1);
+                }
+                _ => panic!("expected Started for id 1"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_reversed_due(200);
+        let (many_next, many_start) = measure_reversed_due(10_000);
+        assert!(
+            many_next <= few_next + 32 && many_next < 600,
+            "reversed-due next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 32 && many_start < 600,
+            "reversed-due start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
+
+        // 3. Non-due held messages ahead of 1 unheld ready message: O(1).
+        let measure_non_due = |count: i64| -> (i32, i32) {
+            let mut db = seed_held(count, "9000000000000", "unheld");
+            let unheld_id = db
+                .begin(
+                    "unheld",
+                    "r-unheld",
+                    "go",
+                    false,
+                    &TurnOptions {
+                        delivery: Delivery::Queue,
+                        ..Default::default()
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            let before = picker_steps(&db);
+            assert_eq!(db.next_ready().unwrap(), Some(("unheld".into(), unheld_id)));
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, "unheld");
+                    assert_eq!(turn, unheld_id);
+                }
+                _ => panic!("expected Started for unheld"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_non_due(200);
+        let (many_next, many_start) = measure_non_due(10_000);
+        assert!(
+            many_next <= few_next + 16 && many_next < 80,
+            "non-due next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 16 && many_start < 80,
+            "non-due start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
+
+        // 4. Mixed: many non-due held messages + 10 due held messages behind them + unheld.
+        let measure_mixed = |count: i64| -> (i32, i32) {
+            let mid = count / 2;
+            let winner_bot = format!("h{:06}", mid + 1);
+            let mut db = seed_held(count, "9000000000000", &winner_bot);
+            make_bot(&mut db, "unheld");
+            db.begin(
+                "unheld",
+                "r-unheld",
+                "go",
+                false,
+                &TurnOptions {
+                    delivery: Delivery::Queue,
+                    ..Default::default()
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            // Make 10 held messages due with descending due_ms so the lowest id is last in due_ms order.
+            db.conn
+                .execute(
+                    "UPDATE messages SET due_ms = 1000 - (id - ?1) WHERE id > ?1 AND id <= ?2",
+                    params![mid, mid + 10],
+                )
+                .unwrap();
+            let before = picker_steps(&db);
+            assert_eq!(
+                db.next_ready().unwrap(),
+                Some((winner_bot.clone(), mid + 1))
+            );
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, winner_bot);
+                    assert_eq!(turn, mid + 1);
+                }
+                _ => panic!("expected Started for mid+1"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_mixed(200);
+        let (many_next, many_start) = measure_mixed(10_000);
+        assert!(
+            many_next <= few_next + 16 && many_next < 200,
+            "mixed next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 16 && many_start < 200,
+            "mixed start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
     }
 }
