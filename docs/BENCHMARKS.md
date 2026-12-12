@@ -498,6 +498,20 @@ for completions. Positive values cap outstanding submissions at that value.
 Earlier screens using zero incorrectly serialized submissions; discard those
 zero-limit runs as concurrency evidence. This is a driver correction.
 
+The burst waits for all bots by default. Set `--burst-timeout SECONDS` to
+limit the burst, including submissions and retries. The clock starts after
+bot creation. A submission already sent can take time to acknowledge, and
+shutdown takes additional time. Only finishes received before the deadline
+count toward results.
+
+With a timeout set, `phases.burst` in `result.json` includes `timeout_s`,
+`timed_out`, an `unfinished` map from bot to accepted message number, and
+an `unsubmitted` list of bots still waiting for admission. Neither group
+counts as failed. Latencies are null if nothing finished. On timeout the
+driver skips parking and restart, shuts down the daemon, writes the report
+and exits with status 1. Reopening the store can resume unfinished turns
+and incur provider charges.
+
 Results use `fleet_screen_v5`. The `completed` field counts only successful turns,
 `failed` counts all other terminal outcomes, and `finished` is their sum.
 `turns_per_second` measures successful work; `finished_per_second` includes
