@@ -18,6 +18,7 @@
 //! it carries, a file, a picture or audio, as they are.
 //! Down the SSH session, each call carries the number the server gave it.
 mod codec;
+pub mod destination;
 pub mod voice;
 
 use crate::exec::Steps;
@@ -176,6 +177,8 @@ pub struct Machine {
     /// Whether it lends its mic and speaker to `/voice` in a window here
     /// of the person at it: Sonny's voice helper is there.
     pub voice: bool,
+    /// This host's handle for this pairing, not supplied by the peer.
+    pub voice_pair: Option<String>,
     /// The address its link's SSH session comes from, as this machine sees
     /// it.
     pub from: Option<String>,
@@ -230,6 +233,7 @@ impl Machine {
             open: said["open"] == true,
             files: said["files"] == true,
             voice: said["voice"] == true,
+            voice_pair: said["voice_pair"].as_str().map(str::to_owned),
             from: said["from"].as_str().map(str::to_owned),
             servers,
             build: said["build"].clone(),
@@ -1471,6 +1475,7 @@ async fn session(
     let mut stdin = lines(BufReader::new(input), LINE_BYTES, Some(heard.clone()));
     let mut told: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut voice_pair = None;
     let why = loop {
         tokio::select! {
             said = stdin.recv() => {
@@ -1514,6 +1519,7 @@ async fn session(
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
                 }
                 if let Some(hello) = said.value.get_mut("hello") {
+                    voice_pair = None;
                     if !shut {
                         if let Some(most) = hello["lends"]["calls"].as_u64() {
                             calls.store(most, Ordering::Relaxed);
@@ -1524,7 +1530,7 @@ async fn session(
                         let mut lent = hello.get_mut("lends").map(Value::take).unwrap_or_default();
                         let away = hello.get_mut("away").map(Value::take);
                         let (dir, machine) = (dir.to_owned(), machine.to_owned());
-                        codec::work(move || {
+                        voice_pair = codec::work(move || {
                             let _slot = slot;
                             if let Some(mut away) = away {
                                 away["back"] = now_ms().into();
@@ -1534,12 +1540,14 @@ async fn session(
                                 lent.insert("from".into(), Value::String(from));
                             }
                             let file = dir.join(format!("{machine}.json"));
+                            let before = std::fs::read_to_string(&file).ok();
+                            let pin = destination::pair(&mut lent, before.as_deref());
                             let text = lent.to_string();
-                            if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
-                                let _ = replace(&file, &text);
+                            if before.as_deref() != Some(text.as_str()) && replace(&file, &text).is_err() {
+                                return Ok(None);
                             }
                             if let Some(id) = lent["id"].as_str() { renamed(&dir, &machine, id); }
-                            Ok(())
+                            Ok(pin)
                         }).await.map_err(|e| e.to_string())?;
                     }
                     continue;
@@ -1557,9 +1565,10 @@ async fn session(
                         out.clone(), waiting.clone(), next.clone(), dir.to_owned(),
                         heard.clone(), machine.to_owned(), calls.clone(), refused.clone(),
                     );
+                    let pin = voice_pair.clone();
                     tokio::spawn(async move {
                         let link = Session { machine: &machine, dir: &dir, out, waiting, next, heard, calls, refused };
-                        let _ = borrow(stream, link).await;
+                        let _ = borrow(stream, link, pin).await;
                     });
                 }
             }
@@ -1630,7 +1639,11 @@ struct Session<'a> {
 
 /// One connection from this machine's own programs: proved, then its call
 /// sent down the link and what comes back sent to it, until it ends.
-async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::Result<()> {
+async fn borrow(
+    stream: tokio::net::UnixStream,
+    link: Session<'_>,
+    pin: Option<String>,
+) -> std::io::Result<()> {
     let Session {
         machine,
         dir,
@@ -1721,6 +1734,9 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
                 .get_mut("call")
                 .map(Value::take)
                 .unwrap_or_default();
+            // The socket may have been replaced between the picker and
+            // this connection. Only this session can attest to its peer.
+            destination::verify(&mut call["call"], pin.as_deref())?;
             called.value = call;
             out.call_payload(id, Payload::Owned(called), slot).await
         };
@@ -3123,7 +3139,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         [serve, machine] if serve == "serve" => runtime()?.block_on(serve_machine(machine.clone())),
         // Run by the voice helper as its audio half, not by the person.
-        [lent, machine] if lent == voice::NAME => runtime()?.block_on(voice::borrow(machine)),
+        [lent, machine] if lent == voice::NAME => runtime()?.block_on(voice::borrow(machine, None)),
+        [lent, machine, pin] if lent == destination::BOUND => {
+            runtime()?.block_on(voice::borrow(machine, Some(pin)))
+        }
         [forget, machine] if forget == "forget" => forget_machine(machine),
         [off, name] if off == "off" => off_link(name),
         [browser, rest @ ..] if browser == "browser" && rest.len() <= 2 => {
@@ -4339,6 +4358,10 @@ mod tests {
     impl Lab {
         /// One whose machine reads what is sent it, or reads nothing.
         fn new(reads: bool) -> Self {
+            Self::with_pin(reads, None)
+        }
+
+        fn with_pin(reads: bool, pin: Option<String>) -> Self {
             let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
             private(&dir).unwrap();
             std::fs::write(dir.join("m.json"), "{}").unwrap();
@@ -4360,7 +4383,7 @@ mod tests {
                     calls: Arc::new(AtomicU64::new(8)),
                     refused: Arc::default(),
                 };
-                let _ = borrow(stream, link).await;
+                let _ = borrow(stream, link, pin).await;
             });
             let machine = match reads {
                 true => lines(BufReader::new(read), LINE_BYTES, None),
@@ -4457,6 +4480,54 @@ mod tests {
         let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
         reader.read_exact(&mut frame).await.unwrap();
         frame
+    }
+
+    #[tokio::test]
+    async fn a_pinned_voice_checks_the_serving_session_even_if_the_cached_name_matches() {
+        let expected = nonce();
+        for actual in [None, Some(nonce()), Some(expected.clone())] {
+            let matches = actual.as_ref() == Some(&expected);
+            let mut lab = Lab::with_pin(true, actual);
+            let dir = lab.dir.clone();
+            std::fs::write(
+                dir.join("m.json"),
+                json!({"voice_pair":expected,"voice":true}).to_string(),
+            )
+            .unwrap();
+            let payload = json!({"pin":expected,"speaker":"Desk"});
+            let (_held, stdin) = tokio::io::duplex(4096);
+            let (stdout, mut speaker) = tokio::io::duplex(4096);
+            let job = tokio::spawn(async move {
+                voice::borrow_in(&dir, "m", payload, stdin, stdout).await;
+            });
+            if matches {
+                let sent = tokio::time::timeout(Duration::from_secs(3), lab.machine.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    sent.value["call"],
+                    json!({"tool":"voice","payload":{"speaker":"Desk"}})
+                );
+                job.abort();
+            } else {
+                let refused =
+                    tokio::time::timeout(Duration::from_secs(3), frame_from(&mut speaker))
+                        .await
+                        .unwrap();
+                let said: Value = serde_json::from_slice(&refused[1..]).unwrap();
+                assert!(
+                    said["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Rex audio link changed")
+                );
+                job.await.unwrap();
+                assert!(lab.machine.try_recv().is_err());
+            }
+        }
     }
 
     #[tokio::test]

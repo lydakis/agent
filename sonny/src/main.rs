@@ -8364,6 +8364,7 @@ struct App {
     /// The conversation being read for the voice model, beside the
     /// window, as voice starts here or comes here ([`App::voice_seeded`]).
     voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
+    destination: Option<Box<link::destination::Selection>>,
     /// The voice model's calls to send, each with its words, held while
     /// the window before went here: sent to this window's agent.
     voice_landed: Option<VoiceLanding>,
@@ -10531,6 +10532,7 @@ impl App {
             zen: None,
             voice: None,
             voice_seed: None,
+            destination: None,
             voice_landed: None,
             elsewhere: false,
             colors: false,
@@ -10987,6 +10989,10 @@ impl App {
             changed |= self.opened_in().await;
             changed |= self.margin_in().await;
             changed |= self.asks_in().await;
+            if let Some(read) = &mut self.destination {
+                let action = read.poll();
+                self.destination_action(action);
+            }
             self.voice_seeded().await;
             changed |= self.started_in().await;
             // What the person sent lands before the events after it.
@@ -21579,6 +21585,15 @@ impl App {
             key.code = code;
             key.modifiers -= KeyModifiers::CONTROL;
         }
+        if let Some(selection) = &mut self.destination {
+            if let Event::Resize(width, _) = event {
+                self.width = width as usize;
+            } else {
+                let action = selection.event(&event, &self.woken);
+                self.destination_action(action);
+            }
+            return;
+        }
         // **Projects** has the keys, the mouse and the wheel while open.
         if self.projects.is_some() {
             self.projects_event(event).await;
@@ -21728,8 +21743,18 @@ impl App {
         if let Some(view) = &mut self.config {
             if let Event::Resize(width, _) = event {
                 self.width = width as usize;
-            } else if let config::Key::Close = view.event(&event) {
-                self.config = None;
+            } else {
+                match view.event(&event) {
+                    config::Key::Close => self.config = None,
+                    config::Key::RexAudio => {
+                        self.destination = Some(link::destination::Selection::open(
+                            false,
+                            self.woken.clone(),
+                        ));
+                        return;
+                    }
+                    config::Key::Stay => {}
+                }
             }
             // The chime, the view and the text's width as the file now
             // has them; a new width written again as a resize is.
@@ -23922,6 +23947,29 @@ impl App {
             self.notice = Some("voice off".into());
             return;
         }
+        if link::destination::applies() {
+            self.destination = Some(link::destination::Selection::open(true, self.woken.clone()));
+            return;
+        }
+        self.voice_start(None);
+    }
+
+    fn destination_action(&mut self, action: link::destination::Action) {
+        use link::destination::Action;
+        match action {
+            Action::Wait => return,
+            Action::Close => {}
+            Action::Start(route) if self.switching_to.is_none() => self.voice_start(Some(route)),
+            Action::Start(_) => {}
+            Action::Notice(message) => {
+                self.config = None;
+                self.notice = Some(message);
+            }
+        }
+        self.destination = None;
+    }
+
+    fn voice_start(&mut self, route: Option<link::destination::Route>) {
         let config = match agent_client::config::load() {
             Ok(config) => config.sonny.voice,
             Err(error) => {
@@ -23930,16 +23978,23 @@ impl App {
             }
         };
         let here = std::path::Path::new(&self.workspace);
-        // Over SSH, the mic and speaker of the machine typed from, lent
-        // over a link; else this machine's.
+        // Direct Rex arrives with a confirmed route. SSH and ordinary
+        // local windows never consult a saved Rex choice.
         let started = voice::instructions(here, config.profile()).and_then(|lines| {
-            let audio = link::voice::audio()?;
+            let audio = match &route {
+                Some(route) => route.audio()?,
+                None => link::voice::audio()?,
+            };
             voice::Voice::start(&config, &lines, &audio, &self.bot)
         });
         match started {
-            Ok(voice) => {
+            Ok(mut voice) => {
+                voice.destination = route.as_ref().map(|r| r.name().to_owned());
                 self.voice = Some(voice);
-                self.notice = Some("voice on · f9 mute".into());
+                self.notice = Some(match route {
+                    Some(route) => format!("voice on · {} · f9 mute", route.name()),
+                    None => "voice on · f9 mute".into(),
+                });
                 // It starts from the conversation as history, which it
                 // does not answer, so it waits for the person.
                 self.voice_seed();
@@ -23951,6 +24006,7 @@ impl App {
     /// Going to another agent: voice goes where typing goes, on, to the
     /// window that opens in this one's place.
     fn voice_leaves(&mut self) {
+        self.destination = None;
         if let Some(job) = self.voice_seed.take() {
             job.abort();
         }
@@ -28228,6 +28284,10 @@ impl App {
                     footer.width.into(),
                 ));
                 frame.render_widget(Paragraph::new(keys), footer);
+                return;
+            }
+            if let Some(selection) = &self.destination {
+                selection.draw(frame, composer, footer);
                 return;
             }
             if let Some(view) = &self.config {
@@ -55754,6 +55814,32 @@ mod tests {
             )
         );
         assert_eq!(told(&mut hears).await["content"], "answered");
+    }
+
+    #[tokio::test]
+    async fn rex_audio_first_use_does_not_seed_or_open_voice_until_confirmed() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.destination = Some(link::destination::Selection::fixture(true));
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 12))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        for word in [
+            "laptop",
+            "This machine (desk)",
+            "All direct Rex windows",
+            "save + start",
+        ] {
+            assert!(drawn_at(&terminal, word).is_some(), "{word}");
+        }
+        let key = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        app.key(key(KeyCode::Down)).await;
+        app.key(key(KeyCode::Esc)).await;
+        assert!(app.destination.is_none() && app.voice.is_none() && app.voice_seed.is_none());
+        app.destination = Some(link::destination::Selection::fixture(false));
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Ask next time").is_some());
+        assert!(drawn_at(&terminal, "save + start").is_none());
+        app.voice_leaves();
+        assert!(app.destination.is_none() && app.voice.is_none() && app.voice_seed.is_none());
     }
 
     #[tokio::test]

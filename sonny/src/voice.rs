@@ -662,6 +662,8 @@ pub struct Voice {
     /// Frames from the helper, read beside the loop.
     pub came: mpsc::UnboundedReceiver<Came>,
     pub state: State,
+    /// The destination selected in Rex, pinned across agent switches.
+    pub destination: Option<String>,
     /// The footer's meter, while the microphone is open.
     pub meter: Meter,
     /// Whether the person muted the microphone.
@@ -824,6 +826,7 @@ impl Voice {
             out,
             came,
             state: State::Connecting,
+            destination: None,
             meter: Meter::default(),
             muted: false,
             live: false,
@@ -948,6 +951,9 @@ impl Voice {
                 spans.push(Span::raw(word).fg(Color::Yellow))
             }
             Some(word) => spans.push(Span::raw(word).dim()),
+        }
+        if let Some(name) = &self.destination {
+            spans.push(Span::raw(format!(" · {name}")).dim());
         }
         spans
     }
