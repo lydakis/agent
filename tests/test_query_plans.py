@@ -21,8 +21,10 @@ class QueryPlanTests(unittest.TestCase):
         # Every filter and direction of a listing is planned, with its
         # records and without.
         bots = [q for q in queries if q.startswith('SELECT name,head,') and ' FROM bots WHERE name ' in q]
-        self.assertEqual(len(bots), 48)
-        self.assertEqual(len([q for q in bots if ',settings,fallback,compaction_model' in q]), 24)
+        self.assertEqual(len(bots), 96)
+        self.assertEqual(len([q for q in bots if ',settings,fallback,compaction_model' in q]), 48)
+        self.assertTrue(any('closed_ms IS NULL AND (running_turn IS NOT NULL OR '
+                            'COALESCE(last_finished_ms,last_started_ms) >= ?7) ORDER BY name' in q for q in bots))
         self.assertTrue(any('name IN (SELECT value FROM json_each(?6))' in q for q in bots))
         self.assertTrue(any('running_turn IS NOT NULL AND closed_ms IS NULL ORDER BY name' in q
                             for q in bots))
