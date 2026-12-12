@@ -9186,9 +9186,11 @@ fn fleet_follow() -> Value {
 impl Fleet {
     async fn start(options: &Options, project: &str, lead: &str) -> Option<Self> {
         let (label, host) = (project.to_owned(), options.rex_host.clone());
-        let layout = tokio::task::spawn_blocking(move || mux::here(&label, host.as_deref()))
-            .await
-            .ok()??;
+        let (socket, own) = (options.socket.clone(), lead.to_owned());
+        let layout =
+            tokio::task::spawn_blocking(move || mux::here(&socket, &label, &own, host.as_deref()))
+                .await
+                .ok()??;
         let place = layout.kept();
         // This window is the one used now, before its tasks open.
         if let Some(mut marker) =
@@ -25077,10 +25079,12 @@ impl App {
         self.kept.closing = true;
         let (client, me) = (self.client.clone(), self.bot.clone());
         let host = self.options.rex_host.clone();
+        let socket = self.options.socket.clone();
         tokio::spawn(async move {
             let project = project_of(&client, &me).await;
             let _ = tokio::task::spawn_blocking(move || {
-                mux::here(&project, host.as_deref()).map(|mut layout| layout.close_own(&me))
+                mux::here(&socket, &project, &me, host.as_deref())
+                    .map(|mut layout| layout.close_own(&me))
             })
             .await;
         });

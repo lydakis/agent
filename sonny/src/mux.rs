@@ -182,13 +182,11 @@ pub trait Backend: Send {
     /// The home's blocks, in the multiplexer's order, or why they could
     /// not be read.
     fn blocks(&self) -> Result<Vec<Block>, String>;
-    /// A split requested next to a named agent. Rex may know a more
-    /// precise anchor than a label the person can change.
-    fn anchor(&self, beside: &str, listed: &[Block]) -> Option<String> {
-        listed
-            .iter()
-            .find(|b| b.label == beside)
-            .map(|b| b.id.clone())
+    /// Resolve identities over the raw listing, including on a cache hit:
+    /// a program switch need not change any multiplexer label. When Some,
+    /// only these confirmed block IDs may be closed as tasks.
+    fn identify(&self, _listed: &mut [Block]) -> Option<HashSet<String>> {
+        None
     }
     /// What a [`window`](Self::window) opened `block` in, which counts and
     /// closes as one against a lead's [`Room`]: its window, where a window
@@ -752,6 +750,7 @@ pub struct Layout {
     backend: Box<dyn Backend>,
     /// Each task's block, by bot name.
     blocks: HashMap<String, String>,
+    closable: Option<HashSet<String>>,
     /// The blocks a home made just now came with, closed once something
     /// is placed in it.
     spare: Vec<String>,
@@ -795,6 +794,7 @@ impl Layout {
         Self {
             backend,
             blocks: HashMap::new(),
+            closable: None,
             spare,
             listed: None,
             placed: None,
@@ -920,13 +920,21 @@ impl Layout {
 
     fn try_listed(&mut self) -> Result<Vec<Block>, String> {
         let now = self.news.changes();
-        if let Some((at, blocks)) = &self.listed
-            && *at == now
-        {
-            return Ok(blocks.clone());
+        let mut blocks = match &self.listed {
+            Some((at, blocks)) if *at == now => blocks.clone(),
+            _ => {
+                let blocks = self.backend.blocks()?;
+                self.listed = Some((now, blocks.clone()));
+                blocks
+            }
+        };
+        self.closable = self.backend.identify(&mut blocks);
+        if self.closable.is_some() {
+            // A block ID kept across /switch is no longer the old agent's.
+            let identities: HashMap<_, _> = blocks.iter().map(|b| (&b.id, &b.label)).collect();
+            self.blocks
+                .retain(|bot, id| identities.get(&*id) == Some(&bot));
         }
-        let blocks = self.backend.blocks()?;
-        self.listed = Some((now, blocks.clone()));
         Ok(blocks)
     }
 
@@ -939,8 +947,10 @@ impl Layout {
     /// A close or rename is not confirmed by its multiplexer, so the
     /// home is read again after rather than guessed.
     fn close_block(&mut self, block: &str) {
-        self.backend.close_block(block);
-        self.forget();
+        if self.closable.as_ref().is_none_or(|ids| ids.contains(block)) {
+            self.backend.close_block(block);
+            self.forget();
+        }
     }
 
     fn rename_block(&mut self, block: &str, label: &str) {
@@ -952,7 +962,9 @@ impl Layout {
     /// something of its own.
     fn tidy(&mut self) {
         for block in std::mem::take(&mut self.spare) {
-            self.close_block(&block);
+            // A new session's initial shell, not a task identified by name.
+            self.backend.close_block(&block);
+            self.forget();
         }
     }
 
@@ -1068,7 +1080,12 @@ impl Layout {
         let tabs: Vec<String> = listed.iter().map(|block| self.backend.tab(block)).collect();
         for (block, tab) in listed.iter().zip(&tabs) {
             let label = block.label.as_str();
-            if !task(label) {
+            if !task(label)
+                || self
+                    .closable
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&block.id))
+            {
                 others.insert(tab);
                 continue;
             }
@@ -1133,9 +1150,10 @@ impl Layout {
         let anchor = match placement {
             Placement::Window => None,
             Placement::Split { beside, .. } => Some(
-                self.backend
-                    .anchor(beside, &listed)
-                    .filter(|_| beside != bot)
+                listed
+                    .iter()
+                    .find(|b| &b.label == beside && b.label != bot)
+                    .map(|b| b.id.clone())
                     .ok_or(format!("no block labelled {beside} in {}", self.home()))?,
             ),
         };
@@ -1161,6 +1179,13 @@ impl Layout {
         };
         if rex {
             for old in prior().filter(|old| old.id != block) {
+                if self
+                    .closable
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&old.id))
+                {
+                    continue;
+                }
                 self.backend.replaced(&old.id, &block);
                 self.close_block(&old.id);
             }
@@ -1208,8 +1233,8 @@ impl Layout {
 
     /// Bring the bot's block into view where the person watches.
     pub fn focus(&mut self, bot: &str) -> Result<(), String> {
-        let known = self.blocks.get(bot).cloned();
         let listed = self.listed();
+        let known = self.blocks.get(bot).cloned();
         let block = (listed.iter())
             .find(|b| Some(&b.id) == known.as_ref())
             .or_else(|| listed.iter().find(|b| b.label == bot))
@@ -1232,7 +1257,7 @@ impl Layout {
             return;
         };
         // A Rex pane may already have a name the person gave it.
-        if own.label != bot && (own.label.is_empty() || !matches!(self.kept(), Place::Rex { .. })) {
+        if own.label != bot && !matches!(self.kept(), Place::Rex { .. }) {
             self.rename_block(&own.id, bot);
         }
         self.blocks.insert(bot.to_owned(), own.id.clone());
@@ -1246,6 +1271,20 @@ impl Layout {
         let Some(mine) = self.backend.own_block() else {
             return false;
         };
+        if matches!(self.kept(), Place::Rex { .. }) {
+            // The terminal itself knows its current bot. Only its own
+            // original task label, never another pane with the same name.
+            if self
+                .backend
+                .blocks()
+                .is_ok_and(|blocks| blocks.iter().any(|b| b.id == mine && b.label == bot))
+            {
+                self.backend.close_block(&mine);
+                self.forget();
+                return true;
+            }
+            return false;
+        }
         if !(self.listed().iter()).any(|b| b.id == mine && b.label == bot) {
             return false;
         }
@@ -1256,11 +1295,11 @@ impl Layout {
     /// Close every other block labelled with the bot's name, as one Sonny
     /// opened for the task while this one placed it.
     pub fn close_others(&mut self, bot: &str) {
+        let listed = self.listed();
         let Some(mine) = self.blocks.get(bot).cloned() else {
             return;
         };
-        for other in self
-            .listed()
+        for other in listed
             .into_iter()
             .filter(|b| b.label == bot && b.id != mine)
         {
@@ -1270,11 +1309,12 @@ impl Layout {
 
     /// Close a task's block, as when it is done or its bot is deleted.
     pub fn close(&mut self, bot: &str) {
+        let listed = self.listed();
         let known = self.blocks.remove(bot);
         self.used.remove(bot);
         self.set_aside(bot, false);
         for block in
-            (self.listed().into_iter()).filter(|b| b.label == bot || Some(&b.id) == known.as_ref())
+            (listed.into_iter()).filter(|b| b.label == bot || Some(&b.id) == known.as_ref())
         {
             self.close_block(&block.id);
         }
@@ -1459,9 +1499,13 @@ fn current(host: Option<&str>) -> Option<Kind> {
 /// terminal; its window's [`Marker`] keeps it as the place its agents'
 /// work goes while it is the window the person used last. None when Sonny
 /// runs in none; tasks then run out of sight, in /status.
-pub fn here(project: &str, host: Option<&str>) -> Option<Layout> {
+pub fn here(socket: &Path, project: &str, bot: &str, host: Option<&str>) -> Option<Layout> {
     let backend: Box<dyn Backend> = match current(host)? {
-        Kind::Rex(bin) => Box::new(crate::rex::Rex::here(bin, host, project).ok()?),
+        Kind::Rex(bin) => Box::new(
+            crate::rex::Rex::here(bin, host, project)
+                .ok()?
+                .showing(Some(bot.to_owned()), Place::file(socket, project)),
+        ),
         Kind::Herdr(bin) => {
             let pane = crate::herdr::pane();
             Box::new(crate::herdr::Herdr::open(bin, project, pane.as_deref(), None).ok()?)
@@ -1673,24 +1717,26 @@ pub fn for_agent(
     Ok(Layout::new(backend))
 }
 
-/// A named Rex window's live marker, most recently used first. Never
-/// take an id from a different server or a process that has ended.
-pub fn rex_anchor(file: &Path, bot: &str, host: Option<&str>) -> Option<String> {
-    windows(file).into_iter().find_map(|window| {
-        if window.bot == bot
-            && let Some(Place::Rex {
+/// Every live window in this project on the same server. Stale labels
+/// must not win just because a window switched without changing its pane.
+pub fn rex_windows(file: &Path, host: Option<&str>) -> Vec<(String, String)> {
+    windows(file)
+        .into_iter()
+        .filter_map(|window| {
+            if let Some(Place::Rex {
                 session,
                 host: server,
             }) = window.place
-            && server.as_deref() == host
-            && session.starts_with("block:")
-            && alive(window.pid)
-        {
-            Some(session)
-        } else {
-            None
-        }
-    })
+                && server.as_deref() == host
+                && session.starts_with("block:")
+                && alive(window.pid)
+            {
+                Some((session, window.bot))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The project's own home, for another project's agent to open its lead
@@ -1706,9 +1752,10 @@ pub fn own_home(
     let backend: Box<dyn Backend> = match aim(socket, project, chain, like)? {
         Aim::Herdr { bin, .. } => Box::new(crate::herdr::Herdr::own(bin, project)?),
         Aim::Cmux { bin, .. } => Box::new(crate::cmux::Cmux::own(bin, project)?),
-        Aim::Rex { bin, host, .. } => {
-            Box::new(crate::rex::Rex::own(bin, host.as_deref(), project)?)
-        }
+        Aim::Rex { bin, host, .. } => Box::new(
+            crate::rex::Rex::own(bin, host.as_deref(), project)?
+                .showing(None, Place::file(socket, project)),
+        ),
     };
     Ok(Layout::new(backend))
 }

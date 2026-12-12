@@ -8,7 +8,7 @@
 use crate::mux::{Backend, Block, Heard, Place, Places, Stream, Watch};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -303,38 +303,73 @@ impl Backend for Rex {
     }
 
     fn blocks(&self) -> Result<Vec<Block>, String> {
-        let mut blocks = self.blocks_in(&self.session)?;
-        if let Some(bot) = &self.showing
-            && is_block(&self.session)
-        {
-            // For this caller, the window's marker is authoritative. Split
-            // beside its real block even if it has a custom or stale label.
-            let anchor = blocks
-                .iter()
-                .position(|b| b.id == self.session)
-                .ok_or("rex: terminal block is gone")?;
-            blocks.swap(0, anchor);
-            blocks[0].label.clone_from(bot);
+        let blocks = self.blocks_in(&self.session)?;
+        if is_block(&self.session) && !blocks.iter().any(|b| b.id == self.session) {
+            return Err("rex: terminal block is gone".into());
         }
         Ok(blocks)
     }
 
-    fn close_block(&self, block: &str) {
-        let _ = self.call(&["block", "close", block, "-s", &self.session]);
+    fn identify(&self, listed: &mut [Block]) -> Option<HashSet<String>> {
+        // Do not cache these with Rex's listing: a /switch only changes
+        // Sonny's marker. The same rule applies to reuse, focus, splits,
+        // replacement and fleet cleanup. Never write these names to Rex.
+        let mut live = self
+            .markers
+            .as_deref()
+            .map(|file| crate::mux::rex_windows(file, self.host.get(1).map(String::as_str)))
+            .unwrap_or_default();
+        if let Some(bot) = &self.showing
+            && is_block(&self.session)
+        {
+            // The fleet's own terminal is known even before its first mark.
+            if self.here || self.markers.is_none() {
+                live.retain(|(id, _)| id != &self.session);
+                live.push((self.session.clone(), bot.clone()));
+            }
+        }
+        let mut by_id = HashMap::new();
+        let mut by_name = HashMap::new();
+        for (id, name) in &live {
+            by_id
+                .entry(id)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(name));
+            by_name
+                .entry(name)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(id));
+        }
+        let mut labels = HashSet::new();
+        let mut repeated = HashSet::new();
+        for block in listed.iter() {
+            if !labels.insert(block.label.clone()) {
+                repeated.insert(block.label.clone());
+            }
+        }
+        let mut closable = HashSet::new();
+        for block in listed {
+            if let Some(agent) = by_id.get(&block.id) {
+                if let Some(bot) = agent
+                    && by_name.get(bot) == Some(&Some(&block.id))
+                {
+                    if block.label == **bot && !(self.here && self.session == block.id) {
+                        closable.insert(block.id.clone());
+                    }
+                    block.label.clone_from(bot);
+                } else {
+                    block.label.clear();
+                }
+            } else if by_name.contains_key(&block.label) || repeated.contains(&block.label) {
+                // A lookalike, a transferred block or an ambiguous label.
+                block.label.clear();
+            }
+        }
+        Some(closable)
     }
 
-    fn anchor(&self, beside: &str, listed: &[Block]) -> Option<String> {
-        if let Some(file) = &self.markers
-            && let Some(id) =
-                crate::mux::rex_anchor(file, beside, self.host.get(1).map(String::as_str))
-        {
-            // A stale or transferred anchor is not permission to split
-            // beside a different block that happens to share the label.
-            return listed.iter().any(|b| b.id == id).then_some(id);
-        }
-        let mut matching = listed.iter().filter(|b| b.label == beside);
-        let first = matching.next()?;
-        matching.next().is_none().then(|| first.id.clone())
+    fn close_block(&self, block: &str) {
+        let _ = self.call(&["block", "close", block, "-s", &self.session]);
     }
 
     fn replaced(&mut self, old: &str, new: &str) {
@@ -612,6 +647,72 @@ if out is not None:
             .collect()
     }
 
+    fn mark_window(file: &Path, id: &str, bot: &str) {
+        std::fs::write(
+            file,
+            serde_json::json!({"windows": [{
+                "bot": bot, "pid": std::process::id(), "used_ms": 1,
+                "place": {"multiplexer": "rex", "session": id}
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_fleet_never_closes_or_reuses_a_switched_or_unconfirmed_task() {
+        use crate::mux::Layout;
+        let (bin, dir) = fake(
+            "switched",
+            serde_json::json!({
+                "session:desk": {"label":"shop", "blocks":[
+                    block("block:mine", "shop.fix"), block("block:task", "shop.docs"),
+                    block("block:a", "shop.dup"), block("block:b", "shop.dup"),
+                    block("block:custom", "my notes")
+                ]}
+            }),
+        );
+        let file = dir.join("markers.json");
+        let home = super::resolve(&bin, None, "block:mine").unwrap();
+        let mut rex = super::Rex::open(bin, None, "shop", Some(home))
+            .unwrap()
+            .showing(Some("shop.lead".into()), Some(file.clone()));
+        rex.here = true;
+        let mut layout = Layout::new(Box::new(rex));
+        // /switch shop.lead in the task pane before the first mark.
+        layout.adopt_own("shop.lead");
+        layout.close("shop.fix");
+        assert!(layout.focus("shop.fix").is_err());
+        layout.focus("shop.lead").unwrap();
+        // An adopted ID cannot outlive a switch in another pane, even
+        // though Rex sends no event invalidating the raw block listing.
+        mark_window(&file, "block:task", "shop.docs");
+        assert!(!layout.show("shop.docs", "docs", &[]).unwrap());
+        mark_window(&file, "block:task", "shop.other");
+        layout.close("shop.docs");
+        assert!(layout.focus("shop.docs").is_err());
+        layout.focus("shop.other").unwrap();
+        // A matching live marker allows focus, not cleanup of a custom
+        // pane, a dead marker or two ambiguous lookalikes.
+        mark_window(&file, "block:custom", "shop.notes");
+        layout.focus("shop.notes").unwrap();
+        layout.close("shop.notes");
+        std::fs::remove_file(&file).unwrap();
+        layout.close("shop.docs");
+        layout.close("shop.dup");
+        assert!(layout.focus("shop.dup").is_err());
+        assert_eq!(
+            labels(&dir, "session:desk"),
+            ["shop.fix", "shop.docs", "shop.dup", "shop.dup", "my notes"]
+        );
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(
+            !calls.contains("block close") && !calls.contains("rename"),
+            "{calls}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn showing_yourself_keeps_the_selector_until_the_replacement_exists() {
         use crate::mux::{Layout, Placement};
@@ -667,17 +768,7 @@ if out is not None:
             }),
         );
         let file = dir.join("markers.json");
-        let mark = |id: &str| {
-            std::fs::write(
-                &file,
-                json!({"windows": [{
-                    "bot": "shop.lead", "pid": std::process::id(), "used_ms": 1,
-                    "place": {"multiplexer": "rex", "session": id}
-                }]})
-                .to_string(),
-            )
-            .unwrap();
-        };
+        let mark = |id: &str| mark_window(&file, id, "shop.lead");
         let home = super::resolve(&bin, None, "block:me").unwrap();
         let rex = super::Rex::open(bin, None, "shop", Some(home))
             .unwrap()
@@ -759,7 +850,7 @@ if out is not None:
         };
         assert_eq!(super::find(), Some(dir.join("rex")));
         let socket = dir.join("sock");
-        let mut layout = mux::here("shop", None).expect("a live block");
+        let mut layout = mux::here(&socket, "shop", "shop.lead", None).expect("a live block");
         let agent_place = mux::Marker::agent(
             &socket,
             "shop",
@@ -819,7 +910,7 @@ if out is not None:
         std::fs::write(&state, gone.to_string()).unwrap();
         assert!(where_now().is_err());
         assert!(mux::for_agent(&socket, "shop", &chain, None).is_err());
-        assert!(mux::here("shop", None).is_none());
+        assert!(mux::here(&socket, "shop", "shop.lead", None).is_none());
         assert!(layout.show("shop.new", "new", &sonny).is_err());
         assert_eq!(labels(&dir, "session:first"), ["shop.lead"]);
     }
@@ -947,7 +1038,14 @@ if out is not None:
             ("01home", "home")
         );
         assert!(!rex.here);
-        let mut rex = crate::mux::Layout::new(Box::new(rex));
+        let markers = dir.join("markers.json");
+        let mark = || {
+            let state: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+            let id = state["01home"]["blocks"][1]["block_id"].as_str().unwrap();
+            mark_window(&markers, id, "graft.fix");
+        };
+        let mut rex = crate::mux::Layout::new(Box::new(rex.showing(None, Some(markers.clone()))));
 
         let sonny = ["sonny".to_owned(), "--agent".into(), "graft.fix".into()];
         let below = crate::mux::Placement::Split {
@@ -964,6 +1062,7 @@ if out is not None:
             "{split}"
         );
         // Placed again, the old block makes way.
+        mark();
         rex.place("graft.fix", "fix", &sonny, &below).unwrap();
         assert_eq!(labels(&dir, "01home"), ["graft.lead", "graft.fix"]);
         let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
@@ -983,6 +1082,7 @@ if out is not None:
         );
 
         // The task done, its block goes; the lead's stays.
+        mark();
         rex.close("graft.fix");
         assert_eq!(labels(&dir, "01home"), ["graft.lead"]);
         let _ = std::fs::remove_dir_all(&dir);
