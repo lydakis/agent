@@ -14231,7 +14231,8 @@ fn bot_identities_are_assigned_in_creation_order_and_never_reused() {
     {
         let conn = Connection::open(&path).unwrap();
         conn.older(
-            "DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;
+            "DROP TABLE workspace_holds; DROP INDEX workspace_owners;
+             DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;
              PRAGMA user_version=20;",
         )
         .unwrap();
@@ -14283,7 +14284,8 @@ fn identity_migration_seeds_allocation_after_sparse_and_empty_stores() {
         {
             let conn = Connection::open(&path).unwrap();
             conn.older(
-                "DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;
+                "DROP TABLE workspace_holds; DROP INDEX workspace_owners;
+             DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;
                  PRAGMA user_version=20;",
             )
             .unwrap();
@@ -29654,5 +29656,327 @@ fn page_without_records_resolves_shared_tool_lists_for_tool_choice_bots() {
             json!(["shared_set_tool", "own_b"])
         };
         assert_eq!(f["declared"], want, "bot {i}");
+    }
+}
+
+fn workspace_claim(db: &Database, bot: &str) -> agent_runtime::store::WorkspaceClaim {
+    let owner = db.inspect(bot).unwrap();
+    let workspace = owner.workspace.unwrap();
+    agent_runtime::store::WorkspaceClaim {
+        bot: bot.to_owned(),
+        bot_id: owner.bot_id,
+        root: workspace.clone(),
+        workspace,
+        request_id: "claim".to_owned(),
+    }
+}
+
+#[test]
+fn workspace_hold_and_release_follow_group_rollback() {
+    let mut db = db();
+    db.create("owner", Some("/owned"), binding()).unwrap();
+    let claim = workspace_claim(&db, "owner");
+    db.begin_group().unwrap();
+    db.workspace_hold(&claim).unwrap();
+    db.abandon_group().unwrap();
+    let generation = db.workspace_hold(&claim).unwrap();
+    let queued = TurnOptions {
+        delivery: Delivery::Queue,
+        ..Default::default()
+    };
+    let first = db
+        .begin("owner", "a", "one", true, &queued, allow_provider)
+        .unwrap();
+    assert_eq!(first.status, "queued");
+    db.begin_group().unwrap();
+    db.workspace_ready(&claim, generation).unwrap();
+    assert!(db.has_ready_turn("owner").unwrap());
+    db.abandon_group().unwrap();
+    assert!(!db.has_ready_turn("owner").unwrap());
+    assert_eq!(
+        db.workspace_holds(0, None).unwrap()["holds"][0]["generation"],
+        generation
+    );
+    let follow = db
+        .begin("owner", "b", "two", true, &queued, allow_provider)
+        .unwrap();
+    assert_eq!(follow.status, "queued");
+    db.workspace_ready(&claim, generation).unwrap();
+    assert!(db.has_ready_turn("owner").unwrap());
+    db.start(first.turn, allow_provider).unwrap();
+    db.finish(first.turn, None).unwrap();
+    db.start(follow.turn, allow_provider).unwrap();
+}
+
+#[test]
+fn workspace_hold_blocks_a_directory_but_not_its_textual_prefixes() {
+    let mut db = db();
+    for name in ["first", "second", "third"] {
+        db.create(name, Some(&format!("/work/{name}")), binding())
+            .unwrap();
+        let claim = workspace_claim(&db, name);
+        db.workspace_hold(&claim).unwrap();
+    }
+    for (i, path) in [
+        "/work",
+        "/work/first",
+        "/work/second/sub",
+        "/work/third/sub",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            db.create(&format!("bad{i}"), Some(path), binding())
+                .unwrap_err()
+                .code,
+            "workspace_held"
+        );
+    }
+    for (i, path) in [
+        "/wor",
+        "/work/first-second",
+        "/work/first2",
+        "/work/third.a",
+    ]
+    .iter()
+    .enumerate()
+    {
+        db.create(&format!("ok{i}"), Some(path), binding()).unwrap();
+    }
+}
+
+#[test]
+fn workspace_hold_does_not_scan_to_a_global_backlog_limit() {
+    let mut db = db();
+    db.create("owner", Some("/owned"), binding()).unwrap();
+    db.create("line", Some("/elsewhere"), binding()).unwrap();
+    let claim = workspace_claim(&db, "owner");
+    for n in 0..257 {
+        db.begin(
+            "line",
+            &format!("m{n}"),
+            "pending",
+            false,
+            &TurnOptions {
+                delivery: Delivery::Queue,
+                ..Default::default()
+            },
+            allow_provider,
+        )
+        .unwrap();
+    }
+    // An unrelated backlog is not a reason to deny readiness.
+    assert_eq!(db.workspace_check(&claim).unwrap(), None);
+    let generation = db.workspace_hold(&claim).unwrap();
+    db.workspace_ready(&claim, generation).unwrap();
+
+    // Put an overlapping message at the *back*, then move the owner away.
+    // The binding alone no longer shows the overlap.
+    let mut queued = TurnOptions {
+        delivery: Delivery::Queue,
+        workspace: Some("/owned/child".to_owned()),
+        ..Default::default()
+    };
+    let last = db
+        .begin("line", "overlap", "pending", false, &queued, allow_provider)
+        .unwrap();
+    queued.workspace = Some("/elsewhere".to_owned());
+    db.begin("line", "back", "pending", false, &queued, allow_provider)
+        .unwrap();
+    assert_eq!(
+        db.workspace_hold(&claim).unwrap_err().code,
+        "workspace_in_use"
+    );
+    db.end_queued(last.turn, &Error::new("cancelled")).unwrap();
+    db.workspace_hold(&claim).unwrap();
+}
+
+#[test]
+fn workspace_reservations_never_turn_a_parked_turn_into_a_ready_message() {
+    let mut db = db();
+    db.create("owner", Some("/owned"), binding()).unwrap();
+    let claim = workspace_claim(&db, "owner");
+    let turn = begun(&mut db, "owner", "work");
+    paced(&mut db, turn);
+    assert_eq!(
+        db.workspace_hold(&claim).unwrap_err().code,
+        "workspace_busy"
+    );
+    assert_eq!(db.inspect("owner").unwrap().running_turn, Some(turn));
+    assert!(
+        db.workspace_holds(0, None).unwrap()["holds"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!db.has_ready_turn("owner").unwrap());
+}
+
+#[test]
+fn workspace_hold_sees_a_background_command_after_its_bot_moves() {
+    let mut db = db();
+    db.create("busy", Some("/owned"), binding()).unwrap();
+    let t = db
+        .begin(
+            "busy",
+            "work",
+            "work",
+            true,
+            &TurnOptions {
+                delivery: Delivery::Steer,
+                ..Default::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let process = db
+        .process_start(t, "still", ProcessKind::Background, "worker")
+        .unwrap();
+    db.finish(t, None).unwrap();
+    let moved = db
+        .begin(
+            "busy",
+            "move",
+            "move",
+            true,
+            &TurnOptions {
+                workspace: Some("/elsewhere".to_string()),
+                ..Default::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(moved, None).unwrap();
+    // No accepted event left to reconstruct the original binding from.
+    db.prune("busy", 1).unwrap();
+    db.create("owner", Some("/owned"), binding()).unwrap();
+    let claim = workspace_claim(&db, "owner");
+    assert_eq!(
+        db.workspace_hold(&claim).unwrap_err().code,
+        "workspace_in_use"
+    );
+    db.process_finish(process, &json!({"exit_code":0}), false, &[], &[])
+        .unwrap();
+    db.workspace_hold(&claim).unwrap();
+}
+
+#[test]
+fn schema_130_keeps_the_binding_across_migration_and_restart() {
+    let path = std::env::temp_dir().join(format!("agent-workspace-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let open = || Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let claim = {
+        let mut db = open();
+        db.create("owner", Some("/owned"), binding()).unwrap();
+        workspace_claim(&db, "owner")
+    };
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE workspace_holds; DROP INDEX workspace_owners; PRAGMA user_version=129;",
+        )
+        .unwrap();
+    let generation = open().workspace_hold(&claim).unwrap();
+    let mut db = open();
+    assert_eq!(db.workspace_hold(&claim).unwrap(), generation);
+    db.workspace_ready(&claim, generation).unwrap();
+    drop(db);
+    let _ = std::fs::remove_file(history_index::path(&path));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_live_detached_command_survives_the_upgrade_even_when_its_turn_lost_its_events() {
+    for pruned in [false, true] {
+        let (mut db, path) = file_db(if pruned {
+            "work-pruned"
+        } else {
+            "work-retained"
+        });
+        db.create("mover", Some("/original"), binding()).unwrap();
+        let first = db
+            .begin(
+                "mover",
+                "a",
+                "work",
+                true,
+                &TurnOptions {
+                    delivery: Delivery::Steer,
+                    ..Default::default()
+                },
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let process = db
+            .process_start(first, "service", ProcessKind::Detached, "worker")
+            .unwrap();
+        db.process_detached(
+            process,
+            agent_runtime::tools::Detached {
+                pid: 4242,
+                since: Some(77),
+            },
+            true,
+            "",
+        )
+        .unwrap();
+        db.finish(first, None).unwrap();
+        let next = db
+            .begin(
+                "mover",
+                "b",
+                "move",
+                true,
+                &TurnOptions {
+                    workspace: Some("/new".to_owned()),
+                    ..Default::default()
+                },
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.finish(next, None).unwrap();
+        db.create("owner", Some("/original"), binding()).unwrap();
+        db.create("another", Some("/another"), binding()).unwrap();
+        if pruned {
+            db.prune("mover", 1).unwrap();
+        }
+        drop(db);
+        // Recreate schema 129: a move did not freeze a finished turn's
+        // inherited folder, although its detached process still runs.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE workspace_holds; DROP INDEX workspace_owners; PRAGMA user_version=129;",
+        )
+        .unwrap();
+        conn.execute("UPDATE turns SET workspace=NULL WHERE id=?", [first])
+            .unwrap();
+        let retained: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE turn=? AND kind='accepted')",
+                [first],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, !pruned);
+        let mut db = Database::initialize(conn).unwrap();
+        let owner = workspace_claim(&db, "owner");
+        let another = workspace_claim(&db, "another");
+        // An accepted event can still prove that /another is safe.
+        // No proof: hold no new roots until the unknown command ends.
+        assert!(db.workspace_hold(&owner).is_err());
+        assert_eq!(db.workspace_check(&another).is_err(), pruned);
+        let ordinary = begun(&mut db, "another", "ordinary");
+        db.finish(ordinary, None).unwrap();
+        db.process_finish(process, &json!({"exit_code":0}), false, &[], &[])
+            .unwrap();
+        db.workspace_hold(&owner).unwrap();
+        drop(db);
+        let _ = std::fs::remove_file(history_index::path(&path));
+        let _ = std::fs::remove_file(path);
     }
 }
