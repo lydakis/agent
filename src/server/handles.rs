@@ -1196,6 +1196,20 @@ mod tests {
     }
 
     #[test]
+    fn a_close_while_expiry_runs_beats_its_stale_reply() {
+        let handles = Handles::new(mpsc::unbounded_channel().0);
+        handles.disk_deadline(100);
+        assert!(handles.take_due(100).is_empty());
+        assert!(handles.take_launches().2);
+        // No deadline in memory: the writer has read 900, but its reply
+        // hasn't arrived. The close now sees a revoked wait in the store.
+        handles.disk_revoked();
+        handles.disk_deadline(900);
+        assert!(handles.take_due(100).is_empty());
+        assert!(handles.take_launches().2);
+    }
+
+    #[test]
     fn disk_arrivals_coalesce_even_during_the_last_sweep() {
         let handles = Handles::new(mpsc::unbounded_channel().0);
         for _ in 0..256 {

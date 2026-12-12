@@ -155,7 +155,9 @@ class DiskTests(ModelFixture):
             deadline = db.execute('SELECT expires FROM disk_waits').fetchone()[0]
         self.assertIn('result', client.request('configure', bot='Build', settings={'hold_ms': 60_000}))
         client.close()
-        time.sleep(max(0, deadline / 1000 - time.time()) + .05)
+        remaining = max(0, deadline / 1000 - time.time())
+        self.assertLessEqual(remaining, 1.5)
+        time.sleep(remaining + .05)
         self.pressure(False)
         result = self.result(self.start())
         self.assertEqual((result['error'], result['ran']), ('disk_hold_expired', False))
