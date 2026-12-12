@@ -1230,6 +1230,31 @@ off and leaves the guess as it was.
 
 Press `Ctrl+V` to paste a clipboard image, or drag/paste an image file path; attached images appear as `[Image #N]` (PNGs > 1568px auto-scale). Click URLs or file paths (or `Cmd+click` / `Ctrl+click`) to open them.
 
+**Web links on another computer.** For an ordinary click on an HTTP or
+HTTPS link, Sonny runs the program named by `BROWSER` with the URL as
+its only argument. Use one executable name or path, not a shell command.
+If it fails, Sonny shows the error instead of opening the link on the host.
+With `BROWSER` unset or empty, the usual system or headless route applies.
+File previews and the terminal's own link gesture are separate.
+
+In Rex, `BROWSER=rex-open sonny` uses the Rex client for just that
+invocation. Check `command -v rex-open` first: a Mac may have only
+`rex`, even when it supports `rex open`. In that case give the same
+executable its `rex-open` name in a private directory for the session:
+
+```sh
+(
+  dir=$(mktemp -d) || exit 1
+  trap 'rm -f "$dir/rex-open"; rmdir "$dir"' EXIT
+  ln -s "$(command -v rex)" "$dir/rex-open" || exit 1
+  BROWSER="$dir/rex-open" sonny
+)
+```
+
+Rex chooses the client; see `rex help open` if more than one is connected.
+
+![Sonny reports a web opener's failure without opening on the host](../docs/sonny/open-browser.png)
+
 <details>
 <summary><strong>Full details: pictures and links</strong></summary>
 
