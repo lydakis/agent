@@ -2089,6 +2089,14 @@ sees none of that one's. Filtered pages page and bound like any
 other. `bots` and `turns` run on the store's reader connections, beside the
 service loop ([observation reads](#observation-reads)), so a listing never
 waits behind, or holds up, the writer or another client.
+Protocol 133 adds `turn_since_ms` (Unix ms, 0 or more), which keeps the bots
+with a turn running or whose last turn ended (or, ending, started) at or
+after it, closed or not: the running ones read from `bots_running`, the rest
+from an index of when each bot's last turn ended (`bots_last_ran`), so a page
+costs the bots that ran since, however much history the store holds. It is
+`close`'s `no_turn_since_ms` turned around. Sonny's Projects reads open
+agents and those with a turn in the last seven days, so a project whose
+recent work was done by an agent since closed is not counted idle.
 
 Protocol 23 adds `usage`, what bots' turns spent, also a read on the reader
 connection: one grouped statement over `turns`, so one snapshot. `name` keeps

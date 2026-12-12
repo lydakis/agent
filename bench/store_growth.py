@@ -112,6 +112,9 @@ WINDOW = ("the window read walks the lead's whole context, which grows with its 
 OPEN = ('Projects reads the open agents and every lead by filter, which walks every agent\'s row '
         '(no index on open agents or on the `.lead` name end)')
 PROJECTS = 'Projects lists every project, and this axis has 4 times as many'
+RAN = ('Projects reads the agents with a turn in the last week (bots `turn_since_ms`), closed ones '
+       'too, and bench/store_gen.py dates every copied agent\'s turns now, so this whole axis ran '
+       'this week: on a real store the read is bounded by a week\'s turns, not by history')
 KIN = ('a lead attached with a changed `env` rewrites it on every agent it made, and theirs '
        '(daemon configure, INHERITED keys)')
 KNOWN = {
@@ -122,6 +125,9 @@ KNOWN = {
     'agents projects steps per request': (3.29, OPEN),
     'agents projects one run 66206750': (3.46, OPEN),
     'agents projects one run 6be63958': (3.84, OPEN),
+    'agents projects requests bots': (2.5, RAN),
+    'agents projects bytes per request': (1.93, RAN),
+    'agents projects one run 9490b27b': (2.14, RAN),
     'agents lead requests bots': (2.33, PROJECT),
     'agents lead requests history_nodes': (3.98, FIRST_OPEN),
     'agents lead requests history_items': (3.95, FIRST_OPEN),
@@ -131,6 +137,8 @@ KNOWN = {
     'store projects steps per request': (3.62, OPEN),
     'store projects one run 66206750': (3.99, OPEN),
     'store projects one run 6be63958': (3.98, OPEN),
+    'store projects requests bots': (2.5, RAN),
+    'store projects one run 9490b27b': (2.14, RAN),
     'store lead requests bots': (2.0, FLEET),
     'store lead bytes per request': (2.2, FLEET),
 }

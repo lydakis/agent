@@ -5579,6 +5579,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS answers_lifted ON answers(process) WHERE process IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_deleting ON bots(name) WHERE status='deleting';
             CREATE INDEX IF NOT EXISTS bots_running ON bots(name) WHERE running_turn IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS bots_last_ran ON bots(COALESCE(last_finished_ms,last_started_ms));
             CREATE INDEX IF NOT EXISTS bots_maker ON bots(created_by_id, name) WHERE created_by_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_expiring ON bots(expires_at) WHERE expires_at IS NOT NULL;")?;
         if version != Self::SCHEMA {
@@ -7627,7 +7628,7 @@ impl Database {
         names: Option<&[String]>,
     ) -> Result<Value> {
         match self.page(
-            after, limit, name, active, created_by, open, names, false, false,
+            after, limit, name, active, created_by, open, None, names, false, false,
         )? {
             Reply::Value(page) => Ok(page),
             Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7645,10 +7646,11 @@ impl Database {
         active: bool,
         created_by: Option<i64>,
         open: bool,
+        turn_since: Option<i64>,
         names: Option<&[String]>,
     ) -> Result<Reply> {
         self.page(
-            after, limit, name, active, created_by, open, names, false, true,
+            after, limit, name, active, created_by, open, turn_since, names, false, true,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -7665,7 +7667,9 @@ impl Database {
         open: bool,
     ) -> Result<Value> {
         self.snapshot(|| {
-            match self.page(after, limit, name, active, None, open, None, true, false)? {
+            match self.page(
+                after, limit, name, active, None, open, None, None, true, false,
+            )? {
                 Reply::Value(page) => Ok(page),
                 Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
             }
@@ -7680,6 +7684,7 @@ impl Database {
         active: bool,
         created_by: Option<i64>,
         open: bool,
+        turn_since: Option<i64>,
         names: Option<&[String]>,
         records: bool,
         written: bool,
@@ -7697,6 +7702,9 @@ impl Database {
                 "invalid_bot_page",
                 "limit must be 1 to 256 and after a name of up to 128 bytes",
             );
+        }
+        if turn_since.is_some_and(|ms| ms < 0) {
+            return fail_with("invalid_bot_filter", "turn_since_ms is 0 or more");
         }
         if name.is_some_and(|pattern| pattern.is_empty() || pattern.len() > 256) {
             return fail_with(
@@ -7761,13 +7769,26 @@ impl Database {
         // Closed agents only when asked for: a filter on the rows the
         // name's range reads, which no index needs.
         let open = if open { " AND closed_ms IS NULL" } else { "" };
+        // Those with a turn since: the running ones and those whose last
+        // turn ended since, each half read from an index of only them, so
+        // a page costs the bots that ran, not the store's history.
+        let ran = if turn_since.is_some() {
+            while values.len() < 6 {
+                values.push(&rusqlite::types::Null);
+            }
+            values.push(&turn_since);
+            " AND name IN (SELECT name FROM bots WHERE running_turn IS NOT NULL
+                 UNION ALL SELECT name FROM bots WHERE COALESCE(last_finished_ms,last_started_ms) >= ?7)"
+        } else {
+            ""
+        };
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT name,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,tools,
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
                     tool_choice{record}
-             FROM bots WHERE {from}{maker}{running}{open} ORDER BY name LIMIT ?2",
+             FROM bots WHERE {from}{maker}{running}{open}{ran} ORDER BY name LIMIT ?2",
             record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;

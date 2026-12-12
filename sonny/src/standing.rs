@@ -125,11 +125,13 @@ pub async fn list_open(client: &Client, pattern: &str) -> agent_client::Result<V
     every(client, json!({"name": pattern, "open": true, "limit": 256})).await
 }
 
-/// Every open agent `pattern` names, plus any closed agent whose turn is
-/// still running and, store-wide, every project's lead, closed or not,
-/// so a project whose agents are all closed still has its row:
-/// deduplicated and ordered by name.
+/// Every open agent `pattern` names, plus any closed one with a turn in
+/// the last [`crate::projects::IDLE_AFTER_MS`] (running, or ended since)
+/// and, store-wide, every project's lead, closed or not: a project whose
+/// agents are all closed still has its row, and one whose recent work was
+/// done by an agent since closed is not idle. Deduplicated, by name.
 pub(crate) async fn list_live(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
+    let since = crate::fuzzy::now_ms().saturating_sub(crate::projects::IDLE_AFTER_MS as i64);
     let leads = async {
         if pattern == crate::EVERY_PROJECT {
             every(client, json!({"name": "*.lead*", "limit": 256})).await
@@ -137,11 +139,11 @@ pub(crate) async fn list_live(client: &Client, pattern: &str) -> agent_client::R
             Ok(Vec::new())
         }
     };
-    let (mut open, active, leads) = tokio::try_join!(
+    let (mut open, ran, leads) = tokio::try_join!(
         list_open(client, pattern),
         every(
             client,
-            json!({"name": pattern, "active": true, "limit": 256})
+            json!({"name": pattern, "turn_since_ms": since, "limit": 256})
         ),
         leads,
     )?;
@@ -150,7 +152,7 @@ pub(crate) async fn list_live(client: &Client, pattern: &str) -> agent_client::R
         .filter(|bot| crate::project::is_lead(&bot.name));
     let mut seen: BTreeSet<String> = open.iter().map(|bot| bot.name.clone()).collect();
     let before = open.len();
-    for bot in active.into_iter().chain(leads) {
+    for bot in ran.into_iter().chain(leads) {
         if seen.insert(bot.name.clone()) {
             open.push(bot);
         }
@@ -715,9 +717,9 @@ mod tests {
                     .any(|r| r["name"] == "*.*" && r["open"] == true && r["limit"] == 256)
             );
             assert!(
-                first
-                    .iter()
-                    .any(|r| r["name"] == "*.*" && r["active"] == true && r["limit"] == 256)
+                first.iter().any(|r| r["name"] == "*.*"
+                    && r["turn_since_ms"].is_i64()
+                    && r["limit"] == 256)
             );
         }
         assert!(follower.heard(&json!({"event": "pruned", "bot": "*.*", "before": 9})));
@@ -732,18 +734,19 @@ mod tests {
         assert!(
             all[3..]
                 .iter()
-                .any(|r| r["name"] == "*.*" && r["active"] == true && r["limit"] == 256)
+                .any(|r| r["name"] == "*.*" && r["turn_since_ms"].is_i64() && r["limit"] == 256)
         );
     }
 
     #[tokio::test]
-    async fn list_live_includes_closed_running_agents_without_duplicates() {
+    async fn list_live_includes_closed_agents_with_a_recent_turn_without_duplicates() {
         let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
             Some("bots") if request["open"] == true => json!({"bots": [
                 {"name": "shop.lead", "bot_id": 1},
                 {"name": "shop.worker", "bot_id": 2, "running_turn": 5}
             ]}),
-            Some("bots") if request["active"] == true => json!({"bots": [
+            // Running, or a turn in the last week: one closed since too.
+            Some("bots") if request["turn_since_ms"].is_i64() => json!({"bots": [
                 {"name": "shop.closing", "bot_id": 3, "running_turn": 9, "closed_ms": 1},
                 {"name": "shop.worker", "bot_id": 2, "running_turn": 5}
             ]}),

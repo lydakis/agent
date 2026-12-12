@@ -1143,7 +1143,9 @@ enum Command {
     Tools,
     /// A page of bots in name order: with `name`, those matching a GLOB
     /// pattern; with `active`, those with a turn running; with
-    /// `created_by_id`, those the bot with that id made.
+    /// `created_by_id`, those the bot with that id made; with
+    /// `turn_since_ms`, those with a turn running or whose last turn ended
+    /// (or, ending, started) at or after that time, closed or not.
     Bots {
         after: Option<String>,
         limit: Option<usize>,
@@ -1154,6 +1156,9 @@ enum Command {
         /// Only bots not closed.
         #[serde(default)]
         open: bool,
+        /// Only bots with a turn since this time (Unix ms): running one,
+        /// or their last one ended then or later.
+        turn_since_ms: Option<i64>,
         /// Only these bots, by name: up to 256, each read by its name, so
         /// a client that heard some changed reads only their rows.
         names: Option<Vec<String>>,
@@ -9024,6 +9029,7 @@ impl Service {
                 active,
                 created_by_id,
                 open,
+                turn_since_ms,
                 names,
             } => {
                 let reader = store.reader();
@@ -9036,6 +9042,7 @@ impl Service {
                             active,
                             created_by_id,
                             open,
+                            turn_since_ms,
                             names.as_deref(),
                         )
                     }))

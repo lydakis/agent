@@ -37432,6 +37432,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn projects_dates_a_project_by_a_task_that_ran_this_week_and_closed() {
+        let home = std::env::temp_dir().join(unique("projects-closed-recent"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(&home).unwrap();
+        let recent = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+            .unwrap()
+            .as_millis() as u64
+            - 60_000;
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            // The lead last ran a month ago.
+            Some("bots") if request["open"] == true => json!({"bots": [
+                {"name": "tally.lead", "bot_id": 1,
+                 "last": {"turn": 1, "status": "completed", "finished_ms": 1_000}}
+            ]}),
+            // A task the person worked with yesterday, closed since.
+            Some("bots") if request["turn_since_ms"].is_i64() => json!({"bots": [
+                {"name": "tally.t1", "bot_id": 2, "created_by": "tally.lead", "closed_ms": 1,
+                 "last": {"turn": 5, "status": "completed", "finished_ms": recent}}
+            ]}),
+            _ => json!({"messages": [], "bots": [], "approvals": []}),
+        })
+        .await;
+        let listed: Vec<Arc<standing::Agent>> = standing::list_live(&client, "*.*")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let waiting = Default::default();
+        let mut state = ProjectsState::default();
+        let (found, _) = read_projects(
+            &client,
+            &store,
+            &listed,
+            "x.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].last, recent);
+        if let Some(writing) = state.writing.take() {
+            writing.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
     async fn projects_open_snapshot_counts_a_closed_running_unpinned_task_as_working() {
         let home = std::env::temp_dir().join(unique("projects-closed-running"));
         let store = home.join("state.sqlite");
@@ -37440,7 +37492,7 @@ mod tests {
             Some("bots") if request["open"] == true => json!({"bots": [
                 {"name": "tally.lead", "bot_id": 1}
             ]}),
-            Some("bots") if request["active"] == true => json!({"bots": [
+            Some("bots") if request["turn_since_ms"].is_i64() => json!({"bots": [
                 {"name": "tally.closing", "bot_id": 2, "created_by": "tally.mid", "running_turn": 9, "closed_ms": 1}
             ]}),
             Some("bots") if request["names"].is_array() => json!({"bots": [
