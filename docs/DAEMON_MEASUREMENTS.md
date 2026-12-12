@@ -18081,3 +18081,51 @@ nothing. Footprint's CPU per turn includes the index thread indexing those
 turns. Its RSS after a turn each moves more between runs than between
 builds here: six more single runs gave 48.0 to 50.3 MiB on main and 50.8
 to 51.6 MiB on the branch.
+
+## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
+
+Linux container (4 cores), release builds of main dd542b2 and this branch
+in one fresh target directory, run alternately. Objective: a script's step
+survives its tool host restarting (it runs on while its call waits, and the
+host that runs the script again rejoins it), and a command step the
+daemon's stop ends keeps what it wrote. Guardrail: nothing on a step's own
+path costs more. A step admitted now builds its flight through the same
+checks as before; the reply checks one more flag; a command step's run
+selects on the daemon's pause alone, where it selected on its stop too.
+
+`bench.steps_fleet`, 5 echo steps an agent (medians, per-run range):
+
+| Agents | Measure | Main | This change |
+| ---: | --- | ---: | ---: |
+| 5,000 (4 runs) | step p50, ms | 673 (633 to 754) | 684 (631 to 698) |
+| 5,000 | step p99, ms | 882 (781 to 949) | 866 (763 to 952) |
+| 5,000 | steps/s | 6,815 (6,261 to 7,396) | 6,660 (6,583 to 7,281) |
+| 5,000 | daemon RSS, MiB | 334 (287 to 341) | 315 (302 to 336) |
+| 10,000 (2 runs) | step p50, ms | 1,228 and 1,514 | 1,318 and 1,475 |
+| 10,000 | step p99, ms | 1,559 and 1,826 | 1,452 and 1,636 |
+| 10,000 | steps/s | 7,329 and 6,202 | 7,043 and 6,300 |
+
+Store jobs a step: 2.0 on both, at every size.
+
+`bench.code_mode_vs_direct`, `MODE=steps STEPS_ONLY=1`, 5 steps a turn:
+
+| Agents | Measure | Main | This change |
+| ---: | --- | ---: | ---: |
+| 400 (5 runs) | turn p50, ms | 1,387 (1,260 to 1,582) | 1,335 (1,178 to 1,353) |
+| 400 | turn p99, ms | 1,762 (1,645 to 1,931) | 1,754 (1,529 to 1,850) |
+| 400 | daemon CPU a turn, ms | 5.18 (4.55 to 5.45) | 4.85 (4.33 to 5.29) |
+| 2,000 (5 runs) | turn p50, ms | 6,482 (6,100 to 7,139) | 6,671 (6,116 to 7,306) |
+| 2,000 | turn p99, ms | 9,012 (8,223 to 9,402) | 8,892 (8,438 to 9,565) |
+| 2,000 | daemon CPU a turn, ms | 5.90 (5.51 to 6.06) | 5.76 (5.27 to 6.15) |
+| 2,000 | peak above idle a bot, KiB | 59.3 (58.0 to 63.0) | 61.0 (58.5 to 62.4) |
+
+`bench.step_stages`, 30 command steps a case, two runs each: first byte of
+a 349 KB reply 12.5 and 11.1 ms on main, 11.6 and 11.5 here; of a 10 KB
+reply 5.4 and 5.0, 5.8 and 5.2.
+
+- Every range overlaps main's.
+- Runs started straight after the 10,000-agent fleets, with their stores
+  still being written back, showed stalls of the whole daemon, fleet and
+  side bots alike, on both builds (up to 20 s here, 6.7 s on main). With
+  `sync` and 5 s between runs, none showed on either; the 400-agent rows
+  above are those settled runs.

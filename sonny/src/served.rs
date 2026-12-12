@@ -1650,8 +1650,24 @@ impl Server {
 
     /// The connection that reads the events was lost: a pause while it is
     /// down reaches no event, so what the calls run stops, and nothing
-    /// starts until the next connection's greeting says work goes on.
+    /// starts until the next connection's greeting says work goes on. A
+    /// script is let go unanswered, as at a restart: once work goes on,
+    /// the call is taken again and the script runs on from its journal,
+    /// rejoining the step its daemon kept.
     pub fn disconnected(&self) {
+        self.serving
+            .lock()
+            .unwrap()
+            .jobs
+            .retain(|_, job| match job {
+                Job::Running {
+                    job, again: true, ..
+                } => {
+                    job.abort();
+                    false
+                }
+                _ => true,
+            });
         hold(&self.serving, true, UNSEEN);
         {
             let mut calls = self.serving.lock().unwrap();
@@ -1818,9 +1834,12 @@ fn started_call(event: &Value) -> Option<Value> {
 /// it is told rather than its call run again.
 enum Job {
     /// The call's `bot`, `turn` and `call_id` in `asked`, to answer it.
+    /// `again` when it is a script this host runs again from its journal,
+    /// should its connection to the daemon be lost.
     Running {
         job: tokio::task::AbortHandle,
         asked: Value,
+        again: bool,
     },
     Answered(Value),
 }
@@ -1948,6 +1967,7 @@ fn hold(serving: &Serving, paused: bool, why: (&str, &str)) {
             let Job::Running {
                 job: running,
                 asked,
+                ..
             } = job
             else {
                 continue;
@@ -2526,6 +2546,7 @@ fn take<Run, Ran>(
         let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
         let take = base.clone();
         let journals = calls.journals.clone();
+        let again = call["name"] == EXEC && journals.is_some();
         let job = tokio::spawn(async move {
             // Its place goes with the job, whichever way it ends, and only
             // then is the next look woken: locals drop in reverse.
@@ -2631,7 +2652,14 @@ fn take<Run, Ran>(
             }
         });
         let job = job.abort_handle();
-        calls.jobs.insert(held, Job::Running { job, asked: base });
+        calls.jobs.insert(
+            held,
+            Job::Running {
+                job,
+                asked: base,
+                again,
+            },
+        );
     }
 }
 
@@ -4276,6 +4304,7 @@ mod tests {
             Job::Running {
                 job,
                 asked: json!({}),
+                again: true,
             },
         );
         // Asked while its script sets up, which the turn's end then stops.

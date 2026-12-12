@@ -4721,12 +4721,33 @@ A reply its session has no room for waits in the coordinator, its bytes
 counted. A step is stopped, and answered `step_stopped` with why, when its
 call is answered, runs out of time or is interrupted with its turn, when a
 lifted call's handle stops (a lifted call keeps its steps past its turn),
-when the daemon is paused or stops, and when the session that asked
-closes. `stats` reports `steps`: `in_flight`, `asked`, `in_line`, `commands`,
+and when the daemon is paused or stops (until protocol 132, also when the
+session that asked closed). `stats` reports `steps`: `in_flight`, `asked`, `in_line`, `commands`,
 `bytes`, `ran`, `refused` (`asked` waits for its decision, `in_line` for its place). Schema 102 adds `steps`, a row per daemon step
 until its call ends; a step the daemon was running when it stopped is
 closed at the next open as `tool_outcome_unknown`. A bot's own socket may
 not ask for steps.
+
+Protocol version 132 binds a daemon step's life to its call, not to the
+session that asked for it, as a workflow engine keeps an activity's result
+for whichever worker replays the workflow. When that session closes (its
+tool host restarted or gave way to another build), its steps run on, in
+line, on a gate or running, for as long as their calls wait, and are told
+to no one. `{"op":"rejoin_step","bot","turn","call_id","step"}` takes one
+up again: still in flight, it is the new session's, answered once it ends,
+and a session still waiting on it is answered `step_rejoined` (a host's
+request connection can outlive its event connection); ended, it is
+answered at once with `{"call_id","output","failed"}`, its output as its
+call keeps it, a command's stream kept apart null and named
+(`STREAM_artifact` or `STREAM_file`) as its script's reply had it.
+`step_not_started` says the daemon never
+started that step, as for one sent as the daemon stopped, so the client may
+run it now; `tool_outcome_unknown` says it started and its end was lost, as
+for one a crashed daemon was running. It is admitted as
+`run_step` is (`step_in_flight` while another step of the call is in
+flight). A foreground command step the daemon's stop ends now ends as a
+direct call's does, with what it wrote and `daemon_shutdown`, so a script
+run again after the daemon restarted reads the command's output so far.
 
 Protocol version 81 lets a client keep tools for its scripts. A bot's
 setting `steps_only` lists tools left out of what its model is shown and
