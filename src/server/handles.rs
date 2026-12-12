@@ -1193,6 +1193,15 @@ mod tests {
         let (_, launch, expire) = handles.take_launches();
         assert!(!launch && expire);
         assert!(handles.inner.lock().unwrap().disk_running);
+        // Every expired head may signal without spawning another expiry.
+        for _ in 0..256 {
+            handles.disk_deadline(0);
+        }
+        assert!(handles.take_due(300).is_empty());
+        assert!(!handles.take_launches().2);
+        handles.disk_expiry_checked(None);
+        assert!(handles.take_due(300).is_empty());
+        assert!(handles.take_launches().2);
     }
 
     #[test]
@@ -1203,8 +1212,8 @@ mod tests {
         assert!(handles.take_launches().2);
         // No deadline in memory: the writer has read 900, but its reply
         // hasn't arrived. The close now sees a revoked wait in the store.
-        handles.disk_revoked();
-        handles.disk_deadline(900);
+        handles.disk_deadline(0);
+        handles.disk_expiry_checked(Some(900));
         assert!(handles.take_due(100).is_empty());
         assert!(handles.take_launches().2);
     }

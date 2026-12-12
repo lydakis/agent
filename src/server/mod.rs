@@ -12983,6 +12983,14 @@ mod tests {
                         hold
                     );
                 }
+                let id = db.inspect("Bob")?.bot_id;
+                for pending in [json!(0), Value::Null] {
+                    db.keep_configure("Bob", id, turn, &json!({"settings":{"hold_ms":pending}}))?;
+                    assert_eq!(
+                        db.disk_owner(turn, generation, 60_000).err().unwrap().code,
+                        "disk_authority_changed"
+                    );
+                }
                 Ok(())
             })
             .await
