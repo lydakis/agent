@@ -242,7 +242,7 @@ agent companion ls
 
 ### Store and socket selection
 
-The local `agent tool` command runs without a daemon. It accepts `--workdir DIR` to set its working directory and rejects `--store` and `--socket`. After signing in, `agent login chatgpt` ignores both connection flags and retries held turns at the default socket for `AGENT_STORE` or the home store. Use `agent retry` to target another daemon.
+The local `agent tool` command runs without a daemon. It accepts `--workdir DIR` to set its working directory and rejects `--store` and `--socket`.
 
 Commands connecting to a daemon select their store and socket in this order.
 
