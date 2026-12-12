@@ -2067,7 +2067,7 @@ async fn read_status_of(
     let (mut fresh, mut whole) = (false, true);
     let mut unread_here = Vec::new();
     // The answers waiting in the scope's lines, read once, when needed.
-    let mut lines: Option<Vec<(String, asks::InLine)>> = None;
+    let mut lines = None;
     // Side chats are not the project's agents.
     for bot in listed {
         let name = bot.name.as_str();
@@ -2215,11 +2215,16 @@ async fn read_status_of(
         // first agent needs it.
         if asking.is_none() && !open.is_empty() {
             if lines.is_none() {
-                lines = Some(asks::in_lines(client, &pattern).await.unwrap_or_default());
+                lines = Some(asks::in_lines(client, &pattern).await.ok());
             }
-            let in_line = (lines.iter().flatten()).filter(|(bot, _)| bot == name);
-            let in_line: Vec<&asks::InLine> = in_line.map(|(_, answer)| answer).collect();
-            open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+            if let Some(Some(lines)) = &lines {
+                let in_line = lines.iter().filter(|(bot, _)| bot == name);
+                let in_line: Vec<&asks::InLine> = in_line.map(|(_, answer)| answer).collect();
+                open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+            } else {
+                whole = false;
+                open.clear();
+            }
         }
         let ask = open.first().cloned();
         // Unlisted, this window's own calls still say what they wait on.
@@ -2432,6 +2437,11 @@ async fn fill_status(
     // Those whose read failed wait for the next refresh, as a read
     // that fails does.
     let mut failed = std::collections::HashSet::new();
+    // Cached positives from an earlier refresh may have closed without
+    // a new turn. Keep the negatives and this pass's own fresh results.
+    if view.waiting.is_none() {
+        asks_seen.retain(|_, (_, seen)| seen.asks.is_empty());
+    }
     // The agents unread as the card opened: once each is read, the rest is
     // read as a refresh reads it, whole.
     let mut owed: Option<std::collections::HashSet<String>> = None;
@@ -2655,23 +2665,21 @@ async fn read_asks(
     let unread: HashMap<&str, i64> = (listed.iter())
         .filter(|bot| bot.head.is_some() && bot.running_turn.is_none())
         .filter_map(|bot| Some((bot.name.as_str(), bot.last.as_ref()?.turn)))
-        .filter(|(name, last)| (asks_seen.get(*name)).is_none_or(|(turn, _)| turn != last))
+        .filter(|(name, last)| {
+            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.asks.is_empty())
+        })
         .collect();
     if unread.is_empty() {
         return;
     }
-    let Some(mut reads) = needs::scan_all(client, pattern, |bot| unread.contains_key(bot)).await
-    else {
-        return;
-    };
+    let mut reads = needs::scan_all(client, pattern, |bot| unread.contains_key(bot)).await;
     for (name, turn) in unread {
-        match reads.remove(name) {
-            Some(None) => {}
-            read => {
-                _ = asks_seen.insert(
-                    name.to_owned(),
-                    (turn, read.flatten().unwrap_or_default().seen),
-                )
+        match reads.as_mut().and_then(|reads| reads.take(name)) {
+            Some(read) => {
+                asks_seen.insert(name.to_owned(), (turn, read.seen));
+            }
+            None => {
+                asks_seen.remove(name);
             }
         }
     }
@@ -24660,18 +24668,40 @@ impl App {
                 .map(|(bot, ask)| pinned(bot, ask, self.asker_name(bot)))
                 .collect(),
         };
-        // Every question below this window's agent, as the store's one
-        // follow keeps them, whichever window started the one asking and
-        // whatever was opened, closed or restarted since: those the
-        // window's own events keep stand over theirs.
+        // For agents it covers the store follow owns the set, including
+        // an empty set. A roster's old positive must not outlive a close
+        // at the same head. An incomplete read cannot pin a new card.
         if let Some((hub, _)) = &self.other_projects {
             let shared = hub.waiting.borrow();
-            let had: std::collections::HashSet<String> = open.iter().map(asks::Ask::key).collect();
-            let below: Vec<asks::Ask> = (shared.below(&self.bot, &self.follows.leads))
-                .map(|(bot, ask)| pinned(bot, ask, self.asker_name(bot)))
-                .filter(|ask| !had.contains(&ask.key()))
-                .collect();
-            open.extend(below);
+            let shown = |ask: &asks::Ask| {
+                self.asks
+                    .iter()
+                    .chain(&self.unpinned)
+                    .any(|old| old.key() == ask.key())
+            };
+            open.retain(|ask| {
+                let Some(task) = &ask.task else {
+                    return true;
+                };
+                if shared.unread.contains(&task.bot) {
+                    return shown(ask);
+                }
+                shared.waits(&task.bot, false).is_none()
+            });
+            let local = self
+                .fleet
+                .as_ref()
+                .map_or(&self.task_needs, |fleet| &fleet.needs);
+            let had: std::collections::HashSet<_> = open.iter().map(asks::Ask::key).collect();
+            for (bot, ask) in shared.below(&self.bot, &self.follows.leads) {
+                if local.queued(bot, ask) {
+                    continue;
+                }
+                let ask = pinned(bot, ask, self.asker_name(bot));
+                if (!shared.unread.contains(bot) || shown(&ask)) && !had.contains(&ask.key()) {
+                    open.push(ask);
+                }
+            }
         }
         open.sort_by_key(asks::Ask::key);
         let keys: std::collections::HashSet<String> = open.iter().map(asks::Ask::key).collect();
@@ -24899,6 +24929,11 @@ impl App {
             .task
             .as_ref()
             .map_or(self.bot.as_str(), |task| task.bot.as_str());
+        if let Some((hub, _)) = &self.other_projects
+            && hub.waiting.borrow().unread.contains(bot)
+        {
+            return false;
+        }
         let needs = match &self.fleet {
             Some(fleet) if fleet.below(bot) => &fleet.needs,
             Some(_) => return false,
@@ -26398,13 +26433,13 @@ impl App {
                 Some(false) => continue,
                 None => {}
             }
-            match self.asks_seen.get(name).filter(|(at, _)| *at == turn) {
-                Some((_, seen)) => {
-                    if !seen.clone().open(false, false).is_empty() {
-                        open.push((name.to_owned(), turn));
-                    }
-                }
-                None => _ = unread.insert(name.to_owned(), turn),
+            // An answer or close needn't advance an idle agent's head.
+            if !self
+                .asks_seen
+                .get(name)
+                .is_some_and(|(at, seen)| *at == turn && seen.asks.is_empty())
+            {
+                unread.insert(name.to_owned(), turn);
             }
         }
         picker.asks(&open);
@@ -26421,10 +26456,15 @@ impl App {
         self.agents_asked = Some(told);
         let client = self.client.clone();
         tokio::spawn(async move {
-            let reads = needs::scan_all(&client, "*", |bot| unread.contains_key(bot)).await;
-            for (name, read) in reads.into_iter().flatten() {
-                if let Some(&turn) = unread.get(&name)
-                    && tell.send((name, turn, read)).is_err()
+            let Some(mut reads) =
+                needs::scan_all(&client, "*", |bot| unread.contains_key(bot)).await
+            else {
+                return;
+            };
+            for (name, turn) in unread {
+                if let Some(read) = reads.take(&name)
+                    && !read.asks.is_empty()
+                    && tell.send((name, turn, Some(read))).is_err()
                 {
                     break;
                 }
@@ -32730,8 +32770,9 @@ mod tests {
                 .map(|(agent, _)| agent.state.clone())
                 .unwrap()
         };
-        // Read before: marked at once.
-        assert_eq!(state(&app, "notes"), "needs you");
+        // The cached positive was withdrawn at the same head. Neither the
+        // first draw nor the fresh listing brings it back.
+        assert_eq!(state(&app, "notes"), "idle");
         assert_eq!(state(&app, "shop.lead"), "idle");
         // Read beside the open list, marked once its read comes back.
         for _ in 0..200 {
@@ -32741,6 +32782,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(state(&app, "notes"), "idle");
         assert_eq!(state(&app, "blog.lead"), "needs you");
         assert_eq!(state(&app, "shop.lead"), "idle");
         std::fs::remove_dir_all(home).unwrap();
@@ -32963,6 +33005,10 @@ mod tests {
             "bots" => json!({"bots": [{"name": "shop.fix", "bot_id": 2, "head": 9,
                 "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
             "approvals" => json!({"approvals": []}),
+            "relations" => json!({"relations":[opened("shop.fix", 7, "q1", 3), opened("shop.fix", 8, "q1", 4)]}),
+            "history_items" => json!({"items":[
+                {"node":7,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":json!({"question":"Ship it?"}).to_string()}},
+                {"node":8,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":json!({"question":"Tag it?"}).to_string()}}]}),
             _ => json!({}),
         })
         .await;
@@ -33037,6 +33083,10 @@ mod tests {
                     "running_turn": turn, "status": status, "started_ms": 1,
                     "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
                     "approvals" => json!({"approvals": []}),
+                    "relations" => json!({"relations":[opened("shop.fix",8,"q1",4)]}),
+                    "history_items" => json!({"items":[{"node":8,"item":{
+                        "type":"function_call","name":"ask","call_id":"q1",
+                        "arguments":json!({"question":"Ship it?"}).to_string()}}]}),
                     "messages" if answered => json!({"messages": [{"message": 30,
                     "bot": "shop.fix", "status": waits, "relates_to": {"kind": "answer",
                     "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
@@ -46247,6 +46297,40 @@ mod tests {
             (task.bot.as_str(), task.name.as_str()),
             ("shop.ask", "shop.ask")
         );
+    }
+
+    /// An incomplete snapshot mustn't focus a card; a complete absence
+    /// wins even when an old fleet read still holds the positive.
+    #[tokio::test]
+    async fn a_task_pin_needs_current_coverage_and_yields_to_a_same_head_close() {
+        let (client, events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut fleet = Fleet::in_memory(client.clone(), events, "calc", "calc.lead");
+        let mut ask = asks::call("ask:2/q", &ship_it()).unwrap();
+        ask.node = Some(7);
+        fleet.lineage.insert("calc.ask".into());
+        fleet.needs.asked("calc.ask", vec![ask.clone()]);
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        app.fleet = Some(fleet);
+        let (hub, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((hub, Instant::now()));
+        tell.send_modify(|shared| {
+            shared.order.insert("calc".into(), 0);
+            shared.unread.insert("calc.ask".into());
+            shared
+                .above
+                .insert("calc.ask".into(), vec!["calc.lead".into()]);
+            shared.asks.insert("calc.ask".into(), vec![ask]);
+        });
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        tell.send_modify(|shared| shared.unread.clear());
+        app.pin_task_asks();
+        assert_eq!(app.asking().unwrap().id, "ask:2/q");
+        tell.send_modify(|shared| shared.asks.clear());
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        assert_eq!(app.card_count, 1);
     }
 
     /// A task's question the person's answer was read for stays answered

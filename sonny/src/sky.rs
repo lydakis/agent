@@ -780,6 +780,7 @@ pub struct View {
     /// it still to come was asked for: a read older than an event since is
     /// read again.
     asked_stirred: HashMap<String, u64>,
+    retry_asks: crate::needs::Retry,
     /// Whose questions the opening asked for that were never read, as on
     /// a store's first sky: the sky does not wait for them, each `?`
     /// showing as its read lands, the footer counting what is left
@@ -1271,6 +1272,7 @@ impl View {
             unread: HashSet::new(),
             reread: HashSet::new(),
             asked_stirred: HashMap::new(),
+            retry_asks: Default::default(),
             filling: HashSet::new(),
             kept: HashMap::new(),
             kept_from: None,
@@ -1355,6 +1357,7 @@ impl View {
         self.unread.clear();
         self.reread.clear();
         self.asked_stirred.clear();
+        self.retry_asks = Default::default();
         self.filling.clear();
         self.down = None;
         // The new connection's greeting says whether it still hangs.
@@ -1470,6 +1473,24 @@ impl View {
     /// Take what the follow brought, and let what landed light up.
     pub fn drain(&mut self) {
         let now = Instant::now();
+        if let Some(scans) = &self.scans {
+            for name in self.retry_asks.ready(now) {
+                if !self.asked_stirred.contains_key(&name)
+                    && let Some(at) = self.agent(&name)
+                    && let agent = &self.agents[at]
+                    && !agent.gone
+                {
+                    let ran = agent.running.is_some();
+                    if scans
+                        .send((name.clone(), agent.ended.filter(|_| !ran), ran))
+                        .is_ok()
+                    {
+                        self.asked_stirred
+                            .insert(name.clone(), agent.waits.stirred(&name));
+                    }
+                }
+            }
+        }
         // At most half a frame's work: what is left waits for the next
         // frame, so a burst slows the sky's catching up, not its keys.
         // What each event held of the room goes back as it is taken.
@@ -1645,10 +1666,12 @@ impl View {
                         }
                     }
                     let Some(seen) = seen else {
+                        self.retry_asks.failed(&name);
                         self.unread.remove(&name);
                         self.filling.remove(&name);
                         continue;
                     };
+                    self.retry_asks.clear(&name);
                     // Read while its turn ran, it holds that turn only so
                     // far: what came after, an answer taken in, is unread.
                     // Ended since, it is read on from there now, and shown
@@ -6200,38 +6223,33 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
 /// agent is told unread.
 async fn scan_all(socket: PathBuf, mut asked: Asked, told: Feeder) {
     // Its events, unread, kept for as long as the connection is.
-    let connected = Client::connect(&socket).await.ok();
+    let mut connected: Option<(std::sync::Arc<Client>, agent_client::Events)> = None;
     while let Some(first) = asked.recv().await {
         let mut batch = vec![first];
         while let Ok(next) = asked.try_recv() {
             batch.push(next);
         }
-        let mut read: HashMap<String, Option<crate::needs::Read>> = match &connected {
-            None => HashMap::new(),
-            Some((client, _)) if batch.len() == 1 => {
-                let bot = &batch[0].0;
-                let read = crate::needs::scan(client, bot).await;
-                HashMap::from([(bot.clone(), read)])
-            }
-            Some((client, _)) => {
-                let names: HashSet<&str> = batch.iter().map(|(bot, ..)| bot.as_str()).collect();
-                match crate::needs::scan_all(client, "*", |bot| names.contains(bot)).await {
-                    // Those with none open ask nothing.
-                    Some(read) => (batch.iter())
-                        .map(|(bot, ..)| {
-                            let none = Some(crate::needs::Read {
-                                in_line: Some(Vec::new()),
-                                ..Default::default()
-                            });
-                            (bot.clone(), read.get(bot).cloned().unwrap_or(none))
-                        })
-                        .collect(),
-                    None => HashMap::new(),
-                }
-            }
+        // The scan connection can die independently of the live follow.
+        if connected
+            .as_ref()
+            .is_none_or(|(client, _)| client.is_closed())
+        {
+            connected = Client::connect(&socket).await.ok();
+        }
+        let mut reads = if let Some((client, _)) = &connected
+            && batch.len() > 1
+        {
+            let names: HashSet<&str> = batch.iter().map(|(bot, ..)| bot.as_str()).collect();
+            crate::needs::scan_all(client, "*", |bot| names.contains(bot)).await
+        } else {
+            None
         };
+        let single = batch.len() == 1;
         for (bot, turn, ran) in batch {
-            let seen = read.remove(&bot).flatten();
+            let seen = match (&connected, single) {
+                (Some((client, _)), true) => crate::needs::scan(client, &bot).await,
+                _ => reads.as_mut().and_then(|read| read.take(&bot)),
+            };
             if told
                 .send(Feed::Asked(bot, turn, seen.map(Box::new), ran))
                 .is_err()
@@ -10402,6 +10420,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("agent.sock");
+        // The scan socket alone was down at first. A new batch must be
+        // able to connect without dropping or restarting the live follow.
+        let (ask, scans) = scans();
+        let (told, mut heard) = Feeder::new();
+        tokio::spawn(scan_all(socket.clone(), scans, told));
+        ask.send(("c".to_owned(), Some(1), false)).unwrap();
+        assert!(matches!(
+            heard.recv().await.unwrap().0,
+            Feed::Asked(_, _, None, _)
+        ));
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let heard_ops = asked.clone();
@@ -10451,13 +10479,10 @@ mod tests {
                 }
             }
         });
-        let (ask, scans) = scans();
-        let (told, mut heard) = Feeder::new();
         for bot in ["a", "b", "c"] {
             ask.send((bot.to_owned(), Some(1), false)).unwrap();
         }
         drop(ask);
-        tokio::spawn(scan_all(socket.clone(), scans, told));
         let mut seen = HashMap::new();
         while let Some(feed) = heard.recv().await {
             if let Feed::Asked(bot, turn, Some(read), _) = feed.0 {
