@@ -365,6 +365,44 @@ class LookoutTests(ModelFixture):
         self.assertIsNotNone(woke, 'the subscriber was not woken')
         self.assertIn('[tasks · ops.deploy · ops.deploy replied to the person, completed]\nreply:ship it', woke)
 
+    def test_the_first_follows_call_after_reopening_can_lead_the_lookout(self):
+        tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
+                'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'},
+                                                                 'lost': {'type': 'boolean'}}}}
+        self.make('reviewer', declare=[tool])
+        self.host()
+        script = []
+
+        def call(arguments):
+            script.append(('follows', arguments))
+            self.model.call_script = list(script)
+            turn = self.daemon.request('submit', bot='reviewer', request_id=f'run-{len(script)}',
+                                       prompt='script')['result']['message']
+            self.assertEqual(self.daemon.finished(turn)['data']['status'], 'completed')
+            events = self.daemon.request('events', bot='reviewer', after=0, limit=256)['result']['events']
+            done = next(e for e in events if e['event'] == 'tool_completed' and e['turn'] == turn)
+            return json.loads(node_item(self.daemon, 'reviewer', done['data']['node'])['result']['output'])
+
+        # No lookout process is running: the listing and the matching
+        # durable event must suffice on the very first tool call.
+        prior = {'name': 'deploys', 'agents': ['ops.*'], 'digest': '5m'}
+        self.assertTrue(call({'add': prior})['added'])
+        self.daemon.request('close', bot='reviewer')
+        first = call({'lost': True})
+        self.assertEqual([r['definition']['name'] for r in first['lost']], ['deploys'])
+        self.assertEqual(first['lost'][0]['definition']['digest'], '5m')
+        self.assertEqual(call({})['follows'], [])
+        self.assertTrue(call({'add': prior})['added'])
+        self.assertTrue(call({'lost': True})['lost'][0]['active'])
+        self.daemon.request('close', bot='reviewer')
+        # A write first also reconciles the close: adding the same
+        # definition is not a retry and survives the late stream.
+        self.assertTrue(call({'add': prior})['added'])
+        second = call({'lost': True})
+        self.assertGreater(second['close_cursor'], first['close_cursor'])
+        self.start()
+        self.assertEqual([r['name'] for r in call({})['follows']], ['deploys'])
+
     def test_a_closed_bot_s_follows_end_but_its_commons_ones(self):
         self.make('reviewer', 'ops.deploy')
         folder = self.path / 'state.sqlite.lookout'

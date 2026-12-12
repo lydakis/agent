@@ -405,7 +405,8 @@ fn follows() -> Value {
             linked machine coming or going. Add steer for what you own; quiet for what should not go silent, \
             as work you hold or a build you wait on; a filter or a digest only when the person asks: what a filter leaves out you never hear, a digest makes you late. Add or remove one by \
             name, as {{\"name\": \"leads\", \"agents\": [\"web.lead\"], \"sources\": [\"mail\"]}}. \
-            {LISTS} It names the sources too; source NAME or NAME:TOPIC shows one."),
+            {LISTS} It names the sources too; source NAME or NAME:TOPIC shows one. \
+            After reopening, lost:true shows what the last close ended. Choose what still matters."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -452,6 +453,7 @@ fn follows() -> Value {
                 "test": {"type": "boolean", "description": "What add would have heard of its sources' last day; adds nothing."},
                 "read": {"type": "string"},
                 "source": {"type": "string"},
+                "lost": {"type":"boolean","description":"Previous definitions, not events. Never reset an unknown runs budget."},
                 "from": from_arg()
             },
             "additionalProperties": false
@@ -754,6 +756,8 @@ pub struct Invocation {
     /// finds.
     pub store: Option<PathBuf>,
     pub socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<crate::lookout::subs::loss::Fence>,
 }
 
 impl Invocation {
@@ -865,6 +869,18 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         return Err(("no_caller", "the call names no agent".into()));
     }
     let caller = invocation.bot.clone();
+    if let Some(fence) = &invocation.follows
+        && (name == FOLLOWS
+            || (name == START && arguments["board"].is_string())
+            || (name == COMMONS
+                && (arguments["post"].is_object() || arguments["reply"].is_object())))
+    {
+        let (store, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
+        fence
+            .prepare(&store, &socket, &caller)
+            .await
+            .map_err(|e| ("follow_refused", e))?;
+    }
     match name {
         START => {
             let line = Line::of(&caller, &here);
@@ -1169,7 +1185,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             let caller_id = invocation.bot_id;
             let sources = crate::lookout::sources::names();
             let alone = |key: &str| {
-                let others = ["add", "remove", "test", "read", "source"]
+                let others = ["add", "remove", "test", "read", "source", "lost"]
                     .iter()
                     .any(|other| {
                         *other != key && arguments.get(*other).is_some_and(|v| !v.is_null())
@@ -1179,6 +1195,23 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                     false => Ok(()),
                 }
             };
+            if arguments["lost"] == true {
+                alone("lost")?;
+                let fence = invocation.follows.as_ref().ok_or((
+                    "follow_refused",
+                    "the caller's identity is unknown".to_string(),
+                ))?;
+                let from = arguments["from"].as_u64().unwrap_or(0) as usize;
+                return crate::lookout::subs::loss::lost(
+                    &store,
+                    &caller,
+                    &fence.owner,
+                    fence.cursor,
+                    from,
+                )
+                .map(|read| read.to_string())
+                .map_err(|e| ("follow_refused", e));
+            }
             if let Some(name) = arguments.get("read").filter(|read| !read.is_null()) {
                 alone("read")?;
                 let name = (name.as_str())
@@ -1213,9 +1246,15 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             }
             let (add, remove) = (arguments.get("add"), arguments["remove"].as_str());
             let said = match add.is_some() || remove.is_some() {
-                true => {
-                    crate::lookout::subs::change(&store, &caller, caller_id, add, remove, &sources)
-                }
+                true => crate::lookout::subs::change_at(
+                    &store,
+                    &caller,
+                    caller_id,
+                    add,
+                    remove,
+                    &sources,
+                    invocation.follows.as_ref(),
+                ),
                 false => {
                     let from = arguments["from"].as_u64().unwrap_or(0) as usize;
                     crate::lookout::subs::listing(&store, &caller, caller_id, &sources, from)
@@ -3481,6 +3520,12 @@ async fn answer(
         pointer,
         store: Some(store.to_owned()),
         socket: Some(socket.to_owned()),
+        follows: match name {
+            FOLLOWS | START | COMMONS => {
+                crate::lookout::subs::loss::Fence::listed(client.store(), &caller)
+            }
+            _ => None,
+        },
     };
     let mut command = tokio::process::Command::new(me);
     command
@@ -4780,6 +4825,7 @@ mod tests {
         let cases = [
             (json!({}), "read"),
             (json!({"read": "prs"}), "read"),
+            (json!({"lost":true}), "read"),
             (json!({"source": "github"}), "read"),
             (json!({"add": {"name": "prs"}, "test": true}), "read"),
             (json!({"add": {"name": "prs", "agents": ["a"]}}), "write"),

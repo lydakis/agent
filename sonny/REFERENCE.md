@@ -1907,7 +1907,10 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   newest turn began stays, says `✓ done` under its last reply, and closes
   once you look away from it, unless a message is half typed there. New
   work sent to the task, or a message you type there, reopens it, so a
-  review or a check that comes later still reaches it.
+  review or a check that comes later still reaches it. That first turn
+  says it reopened. The agent can ask `follows` with `lost: true` which
+  follows its last close ended and choose what to follow again. This
+  neither restarts a follow nor asks for missed events.
   A lead is closed the same way once you say its project is done: it
   closes itself, or an outer lead closes it. Its row reads done, its old
   questions leave the composer and the counts (their cards stay open, and
