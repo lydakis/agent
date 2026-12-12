@@ -574,9 +574,9 @@ for outstanding turns to finish. Only finishes received before the cutoff
 count. The `unfinished` object maps each remaining bot to its message number.
 These turns do not count as failures. The store keeps their history, and
 reopening it can resume work and incur provider charges. After shutdown the
-driver reads `totals` from retained turns that finished within the window.
-With `--keep-turns`, earlier completions can still appear in the windows
-after their records have expired.
+driver reads `totals` from turns that finished within the window.
+`--keep-turns` prunes older events and tool records. The turn rows used for
+these totals stay in the store.
 
 `--context-items` (default 8) keeps requests the same size as histories grow.
 This paid check runs only when invoked. Results use `sustained_v2` and
