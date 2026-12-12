@@ -38,6 +38,11 @@ each setting is; what to set is the person's call.
   profile's keys alone, `profile` (`sonny mcp add NAME --url URL --sigv4
   SERVICE --region REGION [--profile PROFILE]`): each request is signed with
   keys from the AWS chain or that profile, none stored.
+- `[disk]` in the config: set both `critical_bytes` and `resume_bytes`
+  (positive integers, the second larger), or neither for 2.5% up to
+  5 GiB and 4% up to 9 GiB of each volume. Critical clears only at
+  the higher mark. The built-in source `resources.disk` takes `digest`,
+  `steer` and `icon` under `[sonny.sources."resources.disk"]`.
 - `[sonny.sources.NAME]` in the config: news from outside for the lookout,
   a `command` run `every` so often, in its own folder (`$SONNY_SOURCE_DIR`),
   where a path it names relative is kept. Each line it prints is an event;

@@ -423,6 +423,49 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(failed['error'], 'not_shown')
         self.assertIn('not a side', failed['detail'])
 
+    def test_disk_reports_initial_pressure_and_recovery_through_follows_and_live(self):
+        home = self.path / '.agent'
+        home.mkdir(exist_ok=True)
+        config = home / 'config.toml'
+        # Force critical and then healthy without filling the test machine.
+        config.write_text('[disk]\ncritical_bytes=8000000000000000000\nresume_bytes=9000000000000000000\n')
+        bot = 'calc.lead'
+        self.daemon.request('create', bot=bot, workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', declare=[declared('follows'), declared('live')])
+        self.host()
+        self.lookout()
+        source = 'resources.disk'
+        topic = f'dev-{self.path.stat().st_dev:x}'
+        device = f'{source}:{topic}'
+
+        def follows(**args):
+            return json.loads(self.call(bot, 'follows', args))
+
+        def read(pressure):
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                now = follows(source=device)['source']['now']
+                if now and now[0]['fields']['pressure'] == pressure:
+                    self.assertEqual(len(now), 1)
+                    return now[0]['fields']
+                time.sleep(.5)
+            self.fail(f'did not observe {pressure}: {now}')
+
+        self.assertEqual(read('critical')['event'], 'initial')
+        by_field = {'name': 'store', 'sources': [source], 'filter': {'topic': [topic], 'pressure': ['critical']}}
+        self.assertEqual(follows(add=by_field, test=True)['test']['heard'], 1)
+        self.assertFalse(follows()['follows'])
+        follows(add=by_field)
+        self.assertEqual(follows(read='store')['now'][0]['topics'][0]['topic'], topic)
+        live = self.call(bot, 'live', {'markdown': "{{ source('" + device + "').latest.fields.pressure }}"})
+        self.assertTrue(live.endswith('critical'), live)
+        config.write_text('[disk]\ncritical_bytes=1\nresume_bytes=2\n')
+        self.assertEqual(read('normal')['event'], 'recovered')
+        by_topic = {'name': 'normal', 'sources': [device], 'filter': {'available': [True]}}
+        self.assertEqual(follows(add=by_topic, test=True)['test']['heard'], 1)
+        follows(add=by_topic)
+        self.assertEqual(follows(read='normal')['now'][0]['topics'][0]['topic'], topic)
+
     def test_a_call_made_before_the_host_started_is_answered_once_it_does(self):
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[declared('follows', inherit=False)])
@@ -434,12 +477,13 @@ class ServedToolTests(ServedFixture):
             time.sleep(.05)
         self.host()
         self.assertEqual(self.daemon.finished(turn)['data']['status'], 'completed')
-        # The commons (on unless set off), links and memory are sources of
+        # The commons (on unless set off), links, disk and memory are sources of
         # Sonny's own. No lookout runs here, so none has taken them.
         self.assertEqual(json.loads(self.output('calc.lead', turn)),
                          {'follows': [], 'sources': [{'name': 'commons', 'events': 0},
                                                      {'name': 'links', 'events': 0},
-                                                     {'name': 'memory', 'events': 0}],
+                                                     {'name': 'memory', 'events': 0},
+                                                     {'name': 'resources.disk', 'events': 0}],
                           'lookout': {'running': False, 'current': False, 'took_ms': None}})
 
     def test_an_agent_s_script_calls_an_mcp_server_the_host_keeps_up(self):

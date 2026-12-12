@@ -1052,6 +1052,7 @@ fn own_news(source: &str, home: &Path, cursor: &Path) -> News {
         agent_client::config::COMMONS_SOURCE => crate::commons::news(home, cursor),
         agent_client::config::MEMORY_SOURCE => super::memory::news(home, cursor),
         agent_client::config::LINKS_SOURCE => crate::link::news(cursor),
+        agent_client::config::DISK_SOURCE => crate::disk::news(cursor),
         _ => News::default(),
     }
 }

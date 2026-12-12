@@ -887,7 +887,12 @@ pub async fn open(
     pick: &Pick,
 ) -> Result<Lead, String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    open_in(client, dir, model, pick, home.as_deref()).await
+    let lead = open_in(client, dir, model, pick, home.as_deref()).await?;
+    let folder = dir.to_owned();
+    drop(tokio::task::spawn_blocking(move || {
+        agent_client::disk::observe(&folder)
+    }));
+    Ok(lead)
 }
 
 /// [`open`], with `home` the home folder.

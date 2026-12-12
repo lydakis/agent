@@ -36,6 +36,7 @@ mod context;
 mod declared;
 mod desktop;
 mod diff;
+mod disk;
 #[cfg(test)]
 mod draw_bench;
 mod drawing;
@@ -2420,7 +2421,8 @@ async fn fill_status(
             None => standing::list(client, &scope.glob).await.ok(),
         }
     };
-    let (alerts, listed) = tokio::join!(read_alerts(client, logs, temp_due), listing);
+    let (alerts, listed) =
+        tokio::join!(read_alerts(client, options_store, logs, temp_due), listing);
     let Some(mut listed) = listed else {
         return (alerts, None);
     };
@@ -7030,6 +7032,7 @@ async fn read_commands(client: &Client, mut query: Value) -> Result<Value, Strin
 /// temporary folders low on room, when `temp_due`.
 async fn read_alerts(
     client: &Client,
+    store: &Path,
     logs: &str,
     temp_due: bool,
 ) -> (Vec<status::Alert>, Option<Vec<status::Alert>>) {
@@ -7050,8 +7053,18 @@ async fn read_alerts(
     // most every TEMP_READ: the rest of what it reads is not needed here
     // every refresh.
     let temp = match temp_due {
-        true => (client.request("stats", json!({})).await.ok())
-            .map(|stats| status::temp_alerts(&stats["temp"])),
+        true => {
+            let store = store.to_owned();
+            let temp = client
+                .request("stats", json!({}))
+                .await
+                .ok()
+                .map(|mut stats| stats["temp"].take())
+                .unwrap_or_default();
+            tokio::task::spawn_blocking(move || disk::alerts(&store, temp))
+                .await
+                .ok()
+        }
         false => None,
     };
     (alerts, temp)
@@ -18428,7 +18441,7 @@ impl App {
                 waiting: waiting.as_ref(),
             };
             let Some(fill) = fill else {
-                let alerts = read_alerts(&client, &logs, temp_due).await;
+                let alerts = read_alerts(&client, &store, &logs, temp_due).await;
                 let read =
                     read_status(&client, &store, scope, &turns, &mut latest, &mut seen, view)
                         .await
