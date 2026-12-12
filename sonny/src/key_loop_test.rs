@@ -1511,7 +1511,7 @@ async fn recovery_has_priority_over_busy_or_reopen_status_and_names_the_whole_fi
         paused.contains("keep this window open") && !paused.contains("reopen this window"),
         "{paused}"
     );
-    assert!(paused.contains("ctrl+l retry upgrade"));
+    assert!(paused.contains("ctrl+l retry upgrade") && paused.contains("› /margin"));
     app.upgrade_visible = true;
     app.key(Event::FocusLost).await;
     app.key(Event::FocusGained).await;
@@ -1527,7 +1527,12 @@ async fn recovery_has_priority_over_busy_or_reopen_status_and_names_the_whole_fi
     app.upgrade_problem = Some(format!("unbound draft: recover unsent words from {path}"));
     app.draw(&mut terminal).unwrap();
     let shown = screen_now(&frames);
-    assert!(shown.contains("unbound draft"), "{shown}");
+    assert!(
+        shown.contains("unbound draft") && shown.contains("esc back"),
+        "{shown}"
+    );
+    app.key(key(KeyCode::Esc)).await;
+    assert!(app.upgrade_problem.is_none() && !app.quit);
     assert!(
         shown.split_whitespace().collect::<String>().contains(&path),
         "{shown}"

@@ -299,6 +299,67 @@ impl App {
         }
     }
 
+    pub(crate) fn draw_recovery(&mut self, frame: &mut ratatui::Frame<'_>) {
+        use crate::{Line, Paragraph, Rect};
+        let area = frame.area();
+        if area.width < 4 || area.height < 2 {
+            return;
+        }
+        let width = area.width as usize;
+        let action = if !self.upgraded {
+            "check the private draft file · esc back"
+        } else if self.reopen_on.is_some() {
+            "retrying upgrade"
+        } else if self.retry_upgrade.is_some() {
+            "ctrl+l retry upgrade · keep this window open"
+        } else {
+            "keep this window open · drafts not saved"
+        };
+        let mut why = crate::transcript::wrap_cell(
+            Line::from(self.upgrade_problem.clone().unwrap_or_default()),
+            width,
+        );
+        let keys = crate::transcript::wrap_cell(Line::from(action), width);
+        let used = keys.len().min(area.height as usize - 1);
+        let text = area.height as usize - used;
+        why.truncate(text - 1);
+        let room = text - why.len();
+        let typed = crate::typed(width);
+        let layout = self.input.layout(typed);
+        let (row, col) = self.input.cursor(&layout);
+        let first = layout.len().saturating_sub(room).min(row);
+        let shown = &layout[first..(first + room).min(layout.len())];
+        let at = text - shown.len();
+        let input = Rect::new(0, at as u16, area.width, shown.len() as u16);
+        self.composer_at = Some((input, first, typed));
+        frame.render_widget(Paragraph::new(why), area);
+        let selected = self.input.selection();
+        let marks = self.input.marks(shown[0].start..shown[shown.len() - 1].end);
+        let rows: Vec<_> = shown
+            .iter()
+            .map(|part| {
+                let mut spans = vec![crate::Span::raw(if part.start == 0 {
+                    "› "
+                } else {
+                    "  "
+                })];
+                spans.extend(prompt::spans(
+                    &self.input,
+                    part.start..part.end,
+                    &marks,
+                    selected.as_ref(),
+                ));
+                Line::from(spans)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), input);
+        frame.render_widget(
+            Paragraph::new(keys),
+            Rect::new(0, text as u16, area.width, used as u16),
+        );
+        frame.set_cursor_position((col.min(width - 1) as u16, (at + row - first) as u16));
+    }
+
     pub(crate) fn recovery_key(&mut self, event: crate::Event) {
         use crate::{Event, KeyCode, KeyEventKind, KeyModifiers};
         match &event {

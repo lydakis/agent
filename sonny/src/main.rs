@@ -21686,8 +21686,13 @@ impl App {
         }
         // Offline draft recovery, not an ordinary command surface.
         // A fresh redraw retries only while that choice is visible.
-        if self.upgraded && self.upgrade_problem.is_some() {
-            self.recovery_key(event);
+        if self.upgrade_problem.is_some() {
+            if !self.upgraded && switch_draft::escape(&event) {
+                self.upgrade_problem = None;
+                self.stale = true;
+            } else {
+                self.recovery_key(event);
+            }
             return;
         }
         // Going to another agent: Esc stays here, and no other key reaches
@@ -22572,7 +22577,7 @@ impl App {
     async fn submit_as(&mut self, queue: bool) {
         // Includes Tab, a deferred send when an attachment finishes
         // and local commands, none of which requires a new Enter.
-        if self.reopen_on.is_some() || (self.upgraded && self.upgrade_problem.is_some()) {
+        if self.reopen_on.is_some() || self.upgrade_problem.is_some() {
             self.send_waiting = None;
             return;
         }
@@ -27696,6 +27701,18 @@ impl App {
         if let Some(opening) = self.opening.take() {
             opening.end();
         }
+        // A list, picker, slash menu or question must never cover the
+        // recovery location, the offline composer or its retry action.
+        if self.upgrade_problem.is_some() {
+            return frames::frame(|| {
+                if std::mem::take(&mut self.stale) {
+                    self.links_written.forget();
+                    wipe(terminal)?;
+                }
+                terminal.draw(|frame| self.draw_recovery(frame))?;
+                Ok(())
+            });
+        }
         // Gone to another agent: the screen stays as the key found it
         // until that agent's window replaces it in one update (the
         // Rulebook's Reading, A chat that loads).
@@ -27775,12 +27792,6 @@ impl App {
         let mut headings = self.quoting_over(heading);
         let answering_row = self.answering_over(heading);
         let answered = answering_row.is_some() && !self.new_brief();
-        if let Some(why) = &self.upgrade_problem {
-            headings.extend(transcript::wrap_cell(
-                Line::from(why.clone()),
-                heading.saturating_sub(2),
-            ));
-        }
         headings.extend(answering_row);
         // The newest over the words, the room kept for one row of them.
         let heading_room = room.saturating_sub(1);
@@ -29238,17 +29249,6 @@ impl App {
     /// The status row as [`App::status_row`] says, its parts given way
     /// to `width` but not yet cut to it.
     fn status_parts(&self, width: usize) -> Line<'static> {
-        if self.upgrade_problem.is_some() {
-            return Line::from(if !self.upgraded {
-                "check the private draft file above"
-            } else if self.reopen_on.is_some() {
-                "retrying upgrade"
-            } else if self.retry_upgrade.is_some() {
-                "ctrl+l retry upgrade · keep this window open"
-            } else {
-                "keep this window open · drafts not saved"
-            });
-        }
         // Upgraded under it, the window reconnects no more: reopening it
         // is all there is to do, and the row says so alone.
         if self.upgraded {

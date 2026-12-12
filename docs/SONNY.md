@@ -1365,11 +1365,11 @@ drafts, the old window stays open and says why. Copy or edit the words
 there. Once the cause is fixed, use `ctrl+l` when the status row offers
 `retry upgrade`. Enter and Tab do not send in recovery. A partial file
 that Sonny cannot remove is named instead of creating a second copy.
-If the store or agent
-changed, a draft has no verified owner, or reopening fails, recover the
-words from the private file named in the notice instead: each line is
-JSON with the words under `text`, the pictures and the quotes. Copy the
-words you need, then remove that file. An interrupted reopen can leave
+If the store or agent changed, a draft has no verified owner, or reopening
+fails, recover the words from the private file named in the notice instead:
+each line is JSON with the words under `text`, the pictures and the quotes.
+Copy the words you need, then remove that file. In the new window, Esc
+leaves the recovery screen. An interrupted reopen can leave
 that file beside the store too. The reopened window says
 `Sonny was upgraded; this window reopened on VERSION`. A window that meets
 a newer daemon with no newer Sonny installed here still says `Sonny was
