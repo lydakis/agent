@@ -214,7 +214,9 @@ What Sonny's lacks:
 - **A restart no longer loses the script** (11-22). A call taken before
   the host restarted was answered `tool_outcome_unknown`; now the next host
   runs the script again from its journal, as Pi Durable does, and only a
-  call running when the host stopped is told it was cut off. As in Pi, a script reads
+  call running when the host stopped is told it was cut off; since 12-12 a
+  daemon step running then is rejoined instead, and a host that loses the
+  daemon runs its scripts again the same way. As in Pi, a script reads
   its own clock, which moves only when a result reaches it, and its own
   seeded `Math.random()`, so a second run sees what the first saw.
 - **It is about 3,400 lines** (engine, description, limits, step handling)
