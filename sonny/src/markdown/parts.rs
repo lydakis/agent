@@ -9,9 +9,27 @@ use unicode_width::UnicodeWidthStr;
 
 pub enum Target {
     File(String),
-    /// The block's code, in pieces of the original that join without a
-    /// quote's `>` or an item's indentation between them.
-    Code(Vec<Range<usize>>),
+    /// The block's code, in pieces that join without a quote's `>` or an
+    /// item's indentation between them.
+    Code(Vec<Piece>),
+}
+
+pub enum Piece {
+    /// A run of the original.
+    Source(Range<usize>),
+    /// What the parser made that the original does not hold as it is:
+    /// what is left of a tab once a list item takes its columns.
+    Made(String),
+}
+
+/// The code `pieces` of `source` hold.
+pub fn joined(source: &str, pieces: &[Piece]) -> String {
+    (pieces.iter())
+        .map(|piece| match piece {
+            Piece::Source(range) => &source[range.clone()],
+            Piece::Made(text) => text,
+        })
+        .collect()
 }
 
 struct Part {
@@ -29,27 +47,21 @@ struct Part {
 /// list or a quote is the parser's lines of it, its line endings put
 /// back. A fence nothing closes runs to the end of its container and
 /// is skipped.
-fn code(
-    source: &str,
-    range: Range<usize>,
-    mut lines: Vec<Range<usize>>,
-    nested: bool,
-) -> Option<Part> {
+fn code(source: &str, range: Range<usize>, mut pieces: Vec<Piece>, nested: bool) -> Option<Part> {
     let fence = Fence::opened_by(&source[range.clone()])?;
-    let end = lines.last()?.end;
+    let end = pieces.iter().rev().find_map(|piece| match piece {
+        Piece::Source(range) => Some(range.end),
+        Piece::Made(_) => None,
+    })?;
     if !fence.closed_by(source[end..range.end].trim_start_matches([' ', '>'])) {
         return None;
     }
     if !nested {
         let start = range.start + source[range].find('\n')? + 1;
-        lines.clear();
-        lines.push(start..end);
+        pieces = vec![Piece::Source(start..end)];
     }
-    let text = || lines.iter().map(|line| &source[line.clone()]);
-    let first = text()
-        .flat_map(str::lines)
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
+    let code = joined(source, &pieces);
+    let first = code.lines().map(str::trim).find(|line| !line.is_empty())?;
     let kind = match fence.lang.as_str() {
         "" => "code".into(),
         name => preview(name, 10),
@@ -57,8 +69,8 @@ fn code(
     Some(Part {
         name: preview(first, 100),
         kind,
-        lines: text().map(|line| line.matches('\n').count()).sum(),
-        target: Target::Code(lines),
+        lines: code.matches('\n').count(),
+        target: Target::Code(pieces),
     })
 }
 
@@ -87,19 +99,24 @@ fn read(source: &str, workspace: &Path) -> Read {
     let mut nested = 0;
     let mut footnote = false;
     // A fence being read: where it is, whether in a list or a quote, and
-    // its lines as the parser gave them.
-    let mut block: Option<(Range<usize>, bool, Vec<Range<usize>>)> = None;
+    // its code as the parser gave it.
+    let mut block: Option<(Range<usize>, bool, Vec<Piece>)> = None;
     for (event, range) in Parser::new_ext(source, super::options()).into_offset_iter() {
         // Skip code contents and link labels, including file-looking text
         // whose destination is actually a web page.
         if let Some(end) = skip {
             match (&event, &mut block) {
-                (Event::Text(_), Some((_, _, lines))) => match lines.last_mut() {
+                (Event::Text(text), Some((_, _, pieces))) => match pieces.last_mut() {
+                    _ if **text != source[range.clone()] => {
+                        pieces.push(Piece::Made(text.to_string()))
+                    }
                     // The parser leaves out a line's `\r`.
-                    Some(last) if matches!(&source[last.end..range.start], "" | "\r") => {
+                    Some(Piece::Source(last))
+                        if matches!(&source[last.end..range.start], "" | "\r") =>
+                    {
                         last.end = range.end
                     }
-                    _ => lines.push(range),
+                    _ => pieces.push(Piece::Source(range)),
                 },
                 (Event::End(TagEnd::CodeBlock), Some(_)) => {
                     let (at, nested, lines) = block.take().unwrap();
@@ -294,11 +311,10 @@ mod tests {
         let parts = read(reply, Path::new("/")).unwrap();
         (parts.into_iter())
             .map(|part| {
-                let Target::Code(lines) = part.target else {
+                let Target::Code(pieces) = part.target else {
                     panic!("only code expected")
                 };
-                let code = lines.into_iter().map(|line| &reply[line]).collect();
-                (part.kind, part.lines, code)
+                (part.kind, part.lines, joined(reply, &pieces))
             })
             .collect()
     }
@@ -329,6 +345,8 @@ mod tests {
             "1. Run it:\n\n   ```sh\n   cargo test tax\n   ```\n",
             "2. Then:\n   ```\n   one\n     deeper\n   ```\n\n",
             "- > ```py\n  > print(1)\n  > ```\n\n",
+            // A tab across the item's margin keeps the columns it has left.
+            "- ~~~py\n  if True:\r\n\tprint(1)\r\n  ~~~\n\n",
             "- ```sh\n  ```\n\n",
             "- ```sh\n  unfinished\n\nafter\n\n",
             "> ```sh\n> lazy\nafter\n> ```\n",
@@ -340,6 +358,7 @@ mod tests {
                 ("sh".into(), 1, "cargo test tax\n".into()),
                 ("code".into(), 2, "one\n  deeper\n".into()),
                 ("py".into(), 1, "print(1)\n".into()),
+                ("py".into(), 2, "if True:\r\n  print(1)\r\n".into()),
             ]
         );
     }
@@ -466,11 +485,10 @@ mod tests {
         let part = parts.pop().unwrap();
         assert_eq!(part.kind, "code");
         assert!(part.name.width() <= 100 && part.name.ends_with('…'));
-        let Target::Code(lines) = part.target else {
+        let Target::Code(pieces) = part.target else {
             panic!()
         };
-        let code: String = lines.into_iter().map(|line| &reply[line]).collect();
-        assert_eq!(code, format!("{line}\n"));
+        assert_eq!(joined(&reply, &pieces), format!("{line}\n"));
     }
 
     #[test]

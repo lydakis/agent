@@ -21499,16 +21499,11 @@ impl App {
                     let source = parts.source.clone();
                     match parts.take(at) {
                         parts::Target::File(url) => self.preview_file(&url),
-                        parts::Target::Code(lines) => {
+                        parts::Target::Code(pieces) => {
                             // pbcopy can wait. Never send these words to
                             // the composer or a shell.
                             tokio::task::spawn_blocking(move || {
-                                term::copy(
-                                    &lines
-                                        .into_iter()
-                                        .map(|line| &source[line])
-                                        .collect::<String>(),
-                                )
+                                term::copy(&parts::joined(&source, &pieces))
                             });
                             self.notice = Some("copied".into());
                         }
@@ -51437,16 +51432,10 @@ mod tests {
         let list::Act::Take(at) = picker.list.event(&pressed(KeyCode::Enter)) else {
             panic!()
         };
-        let parts::Target::Code(lines) = picker.take(at) else {
+        let parts::Target::Code(pieces) = picker.take(at) else {
             panic!()
         };
-        assert_eq!(
-            lines
-                .into_iter()
-                .map(|line| &source[line])
-                .collect::<String>(),
-            "  two\n\n"
-        );
+        assert_eq!(parts::joined(&source, &pieces), "  two\n\n");
         assert!(app.input.is_empty() && app.staged.is_empty());
         app.input.set("/parts");
         app.submit().await;
