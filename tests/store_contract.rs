@@ -21171,6 +21171,73 @@ fn a_cut_s_kept_pictures_count_toward_the_picture_bound() {
 }
 
 #[test]
+fn usage_keeps_one_snapshot_through_the_model_and_timing_reads() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let (mut writer, path) = file_db("usage-snapshot");
+    writer.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = begun(&mut writer, "Bob", "r1");
+    let shared = writer.shared();
+    let mut conn = Connection::open(&path).unwrap();
+    // Commit on the other connection as SQLite prepares the model read,
+    // after usage read the turn's spend. Neither models nor clocks may
+    // reflect that commit until the next request.
+    let mut charged = false;
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if !charged
+            && matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "turn_models",
+                    ..
+                }
+            )
+        {
+            let spend = Usage {
+                input_tokens: 17,
+                output_tokens: 4,
+                model_ms: 10,
+                ..Usage::default()
+            };
+            writer.begin_group().unwrap();
+            writer
+                .append(turn, vec![assistant("done")], &[], Some(&spend))
+                .unwrap();
+            writer.finish(turn, None).unwrap();
+            writer.commit_group().unwrap();
+            charged = true;
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    let reader = Database::reader(conn, shared).unwrap();
+    let read = || {
+        reader
+            .usage(&agent_runtime::store::UsageQuery {
+                name: None,
+                names: None,
+                since_ms: 0,
+                until_ms: None,
+                bucket_ms: None,
+                limit: 1,
+            })
+            .unwrap()
+    };
+    let first = read();
+    assert_eq!(first["turns"], 1);
+    assert_eq!(first["input_tokens"], 0);
+    assert_eq!(first["models"], json!([]));
+    assert_eq!(first["time"]["turns"], 0);
+    let next = read();
+    assert_eq!(next["input_tokens"], 17);
+    assert_eq!(next["models"][0]["input_tokens"], 17);
+    assert_eq!(next["time"]["turns"], 1);
+    drop(reader);
+    let _ = std::fs::remove_file(history_index::path(&path));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
     let path = std::env::temp_dir().join(format!("agent-usage-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&path);

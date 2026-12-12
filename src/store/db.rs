@@ -22089,6 +22089,11 @@ impl Database {
             clocks.insert(r.get(0)?, clock);
         }
         drop(rows);
+        debug_assert_eq!(
+            self.conn.transaction_state(Some("main"))?,
+            rusqlite::TransactionState::None,
+            "usage must release its read snapshot before sorting and building the reply"
+        );
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
             .map(|(bot, (id, spent))| {
