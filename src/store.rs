@@ -2625,16 +2625,25 @@ mod tests {
         // A snapshot holds the counters while the job commits; the worker
         // cannot answer until it lets go.
         let (locked, inside) = std::sync::mpsc::channel();
+        let (inserted, wait) = std::sync::mpsc::channel();
         let counters = store.counters.clone();
         let snapshot = std::thread::spawn(move || {
             let _held = counters.inner.lock().unwrap();
             locked.send(()).unwrap();
+            // Start the measured delay after the insert. On a busy runner
+            // the caller can take the entire delay just to enqueue the job.
+            wait.recv().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(30));
         });
         inside.recv().unwrap();
-        // Nothing holds the worker, so the job may leave its channel before
-        // `queue_labelled` sees it there; wait for the answer alone.
-        store.enqueue("held", None, insert(1)).await.unwrap();
+        store
+            .enqueue("held", None, move |db| {
+                insert(1)(db)?;
+                inserted.send(()).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
         snapshot.join().unwrap();
         let held = &store.stats()["operations"]["held"];
         assert!(held["ran_ms"].as_u64().unwrap() < 30);

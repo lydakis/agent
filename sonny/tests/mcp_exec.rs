@@ -211,10 +211,10 @@ fn a_stdio_server_stops_with_the_command_s_process_group() {
     };
     // In the command's group, as the lookout's SIGTERM to a source's group
     // reaches every process of it.
-    let pgid = |pid: &str| {
+    let status = |pid: &str, field: &str| {
         let out = spawn(
             Command::new("ps")
-                .args(["-o", "pgid=", "-p", pid])
+                .args(["-o", field, "-p", pid])
                 .stdout(Stdio::piped()),
         )
         .wait_with_output()
@@ -222,21 +222,18 @@ fn a_stdio_server_stops_with_the_command_s_process_group() {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     let group = child.id().to_string();
-    assert_eq!(pgid(&server), group);
+    assert_eq!(status(&server, "pgid="), group);
     spawn(Command::new("kill").args(["-TERM", "--", &format!("-{group}")]))
         .wait()
         .unwrap();
     let _ = child.wait_with_output();
     let gone_at = std::time::Instant::now();
-    while spawn(
-        Command::new("kill")
-            .args(["-0", &server])
-            .stderr(Stdio::null()),
-    )
-    .wait()
-    .unwrap()
-    .success()
-    {
+    loop {
+        // An exited orphan can still answer kill -0 until init reaps it.
+        let state = status(&server, "stat=");
+        if state.is_empty() || state.starts_with('Z') {
+            break;
+        }
         assert!(
             gone_at.elapsed().as_secs() < 10,
             "the server outlived its command"
