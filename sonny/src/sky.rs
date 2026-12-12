@@ -1354,6 +1354,7 @@ impl View {
         self.ready = false;
         self.unread.clear();
         self.reread.clear();
+        self.asked_stirred.clear();
         self.filling.clear();
         self.down = None;
         // The new connection's greeting says whether it still hangs.
@@ -1576,10 +1577,13 @@ impl View {
                         if agent.gone {
                             continue;
                         }
-                        // The same ended turn is the same question: one
-                        // that ran none since is not read again.
-                        let kept = (self.kept.get(&name)).filter(|(turn, _)| {
-                            agent.running.is_none() && agent.ended == Some(*turn)
+                        // A lead can withdraw a question, or an answer
+                        // wait in line, without advancing the task's turn.
+                        // Only a negative read is reusable at that turn.
+                        let kept = (self.kept.get(&name)).filter(|(turn, seen)| {
+                            agent.running.is_none()
+                                && agent.ended == Some(*turn)
+                                && seen.asks.is_empty()
                         });
                         if let Some((_, seen)) = kept {
                             known.push((name, seen.clone()));
@@ -1621,9 +1625,9 @@ impl View {
                     }
                 }
                 Feed::Scans(scans) => self.scans = Some(scans),
-                // Read as of when it was asked: what an event since left
-                // unsure is read again when its turn ends.
-                Feed::Asked(name, turn, Some(seen), ran) => {
+                // One read outstanding per agent: the generation it
+                // started at still belongs to this result.
+                Feed::Asked(name, turn, seen, ran) => {
                     // An answer came or went in its line since the read was
                     // asked for: what was read is older, and read again.
                     let asked = self.asked_stirred.remove(&name);
@@ -1640,6 +1644,11 @@ impl View {
                             continue;
                         }
                     }
+                    let Some(seen) = seen else {
+                        self.unread.remove(&name);
+                        self.filling.remove(&name);
+                        continue;
+                    };
                     // Read while its turn ran, it holds that turn only so
                     // far: what came after, an answer taken in, is unread.
                     // Ended since, it is read on from there now, and shown
@@ -1677,11 +1686,6 @@ impl View {
                     }
                     self.kept_from = Some(from);
                 }
-                Feed::Asked(name, _, None, _) => {
-                    self.asked_stirred.remove(&name);
-                    self.unread.remove(&name);
-                    self.filling.remove(&name);
-                }
                 Feed::Live(event) => {
                     self.live = true;
                     self.event(&event, now, true);
@@ -1700,9 +1704,14 @@ impl View {
                         let ran = self.agents[at].running.is_some();
                         for (name, turn) in due {
                             let stirred = self.agents[at].waits.stirred(&name);
-                            if let Some(scans) = &self.scans {
-                                self.asked_stirred.entry(name.clone()).or_insert(stirred);
-                                let _ = scans.send((name, turn, ran));
+                            // A newer event makes the in-flight read
+                            // retry. Don't let a second queued result
+                            // consume that retry's generation.
+                            if let Some(scans) = &self.scans
+                                && !self.asked_stirred.contains_key(&name)
+                                && scans.send((name.clone(), turn, ran)).is_ok()
+                            {
+                                self.asked_stirred.insert(name, stirred);
                             }
                         }
                     }
@@ -3694,12 +3703,10 @@ impl View {
         self.replay.is_none() && self.down.is_none() && (!self.ready || !self.unread.is_empty())
     }
 
-    /// `name`'s question as its history says, unless an event since left
-    /// it unsure: that is read again once its turn ends.
+    /// The generation check in `drain` already rejected stale results.
+    /// A fresh read resolves uncertainty, even while the turn runs.
     fn answered(&mut self, name: &str, seen: crate::needs::Read) {
-        if let Some(at) = self.agent(name)
-            && !self.agents[at].waits.unsure(name)
-        {
+        if let Some(at) = self.agent(name) {
             let running = self.agents[at].running.is_some();
             let closed = self.agents[at].closed;
             self.agents[at].waits.seen(name, seen, closed, running);
@@ -10137,6 +10144,47 @@ mod tests {
             text(&view.card(80, 30)).trim(),
             "Catching up with who is here…"
         );
+    }
+
+    #[tokio::test]
+    async fn a_live_question_settles_before_its_turn_ends() {
+        let (mut view, send) = view();
+        let (scans, mut asked) = scans();
+        send.send(Feed::Scans(scans)).unwrap();
+        send.send(Feed::Roll(vec![json!({"name":"shop","running_turn":4})]))
+            .unwrap();
+        send.send(Feed::Ready).unwrap();
+        let live = |kind, data: Value| {
+            send.send(Feed::Live(
+                json!({"bot":"shop","turn":4,"event":kind,"data":data}),
+            ))
+            .unwrap()
+        };
+        live("tool_started", json!({"name":"ask","call_id":"q"}));
+        live("related", json!({"kind":"opened","node":8,"call_id":"q"}));
+        view.drain();
+        let at = view.index["shop"];
+        let (bot, turn, ran) = asked.try_recv().unwrap();
+        assert!(ran);
+        assert_eq!(view.agents[at].state(), Some(State::NeedsYou));
+        live("tool_completed", json!({"call_id":"q"}));
+        let mut question = crate::asks::call("ask:4/q", &json!({"question":"Ship it?"})).unwrap();
+        question.node = Some(8);
+        let read = crate::needs::Read::from(crate::needs::Seen {
+            asks: vec![question],
+        });
+        send.send(Feed::Asked(bot, turn, Some(Box::new(read)), ran))
+            .unwrap();
+        view.drain();
+        assert_eq!(view.agents[at].waits.asks().count(), 1);
+        assert!(asked.try_recv().is_err());
+        live(
+            "related",
+            json!({"kind":"answer","node":8,"call_id":"q","body":{"words":"Yes"}}),
+        );
+        view.drain();
+        assert_eq!(view.agents[at].state(), Some(State::Working));
+        assert!(asked.try_recv().is_err(), "settled in place");
     }
 
     /// A read asked for before an answer came into the agent's line is

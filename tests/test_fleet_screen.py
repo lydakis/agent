@@ -1,7 +1,10 @@
 """Fleet outcomes, measured latency boundaries, and viable parking configuration."""
 import os
+import queue
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -149,7 +152,8 @@ class LiveMeasurementTests(unittest.TestCase):
                                      'data': {'status': 'completed'}})
                 if kw['bot'] == 'b1':
                     now[0] = 6.0
-            return {'result': {'turns': []}}
+                return {'result': {'message': 1 + int(kw['bot'][1:])}}
+            return {'result': {}}
 
         client.request.side_effect = request
         with tempfile.TemporaryDirectory() as directory, patch('bench.sustained.time.monotonic', side_effect=lambda: now[0]):
@@ -157,6 +161,48 @@ class LiveMeasurementTests(unittest.TestCase):
             result = sustained.measure(client, Path(__file__), out, out, 2, .1, 'openai/synthetic', 8, 4, None)
         self.assertEqual([(w['start_s'], w['p95_ms'], w['turns_per_s']) for w in result['windows']],
                          [(0, 1000, .25), (4, 5000, .5)])
+        self.assertEqual(result['unfinished'], {})
+
+    def test_sustained_stops_at_the_deadline_with_a_held_turn_and_a_late_finish(self):
+        now = [0.0]
+
+        def wait(timeout):
+            self.assertEqual(timeout, 6.0)
+            now[0] += timeout
+            raise queue.Empty
+
+        def request(op, **kw):
+            if op == 'submit':
+                return {'result': {'message': 1 + int(kw['bot'][1:])}}
+            if op == 'shutdown':
+                # The reader received one finish in time, the other at the cutoff.
+                for bot, at in [('b0', 5.9), ('b1', 6.0)]:
+                    client.saved.append({'event': 'turn_finished', 'bot': bot, '_received_at': at,
+                                         'data': {'status': 'completed'}})
+            return {'result': {}}
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, OPENAI_API_KEY='synthetic'), \
+                patch('bench.sustained.Client') as make, patch('bench.sustained.time.monotonic', side_effect=lambda: now[0]):
+            client = make.return_value
+            client.process.pid = os.getpid()
+            client.saved = []
+            client.queue.get.side_effect = wait
+            client.request.side_effect = request
+            out = Path(directory)
+            with closing(sqlite3.connect(out / 'state.sqlite')) as db:
+                db.executescript("""
+                    CREATE TABLE turns(id, status, input_tokens, output_tokens, finished_ms);
+                    INSERT INTO turns VALUES (1, 'completed', 10, 2, 5900),
+                                             (2, 'completed', 20, 4, 6000),
+                                             (3, 'paced', 0, 0, NULL);
+                """)
+            result = sustained.run(Path(__file__), out, 3, .1, 'openai/synthetic', 8, 4)
+        client.queue.get.assert_called_once()
+        client.close.assert_called_once_with()
+        self.assertEqual(result['unfinished'], {'b1': 2, 'b2': 3})
+        self.assertEqual(result['failed_by_code'], {})
+        self.assertEqual([w['completed'] for w in result['windows']], [0, 1])
+        self.assertEqual(result['totals'], dict(turns=1, completed=1, failed={}, input_tokens=10, output_tokens=2))
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
