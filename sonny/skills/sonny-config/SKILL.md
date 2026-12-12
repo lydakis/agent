@@ -25,7 +25,7 @@ each setting is; what to set is the person's call.
 - `.agents/project.toml` in a project's folder: that project's own picks,
   over the config's (below).
 - `~/.agents/agents/NAME.md`: the roles and profiles (`lead`, `task`,
-  `superlead`, the person's own); a project's `.agents/agents` comes first.
+  `superlead`, `superfan`, the person's own); a project's `.agents/agents` comes first.
 - `~/.agents/skills/NAME/SKILL.md`: skills every agent reads.
 - `~/.local/state/sonny/agents/LEAD` (under `$XDG_STATE_HOME` when set):
   each lead's state folder, `$SONNY_STATE` in its shell and its tasks'.

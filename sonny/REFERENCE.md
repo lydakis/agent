@@ -590,7 +590,7 @@ the lead's role, not kept in the file.
 
 ### Profiles for leads and tasks
 
-Sonny ships `lead.md` ([agents/lead.md](agents/lead.md)), `task.md` ([agents/task.md](agents/task.md)), and `superlead.md` ([agents/superlead.md](agents/superlead.md)) in `~/.agents/agents/`.
+Sonny ships [lead](agents/lead.md), [task](agents/task.md), [superlead](agents/superlead.md) and [superfan](agents/superfan.md) in `~/.agents/agents/`.
 
 - Project files in `.agents/agents/` take precedence over `~/.agents/agents/`.
 - Sonny preserves your edits to shipped profiles and skills and offers 3-way merges via your lead after upgrades ([docs/SONNY.md#skills](../docs/SONNY.md#skills)).
@@ -610,7 +610,32 @@ Review each task's diff before marking work ready to land.
 | Lead profile | `[sonny] lead_profile` | `profile` (e.g., `"superlead"`) |
 | Task profile (appended to every non-lead) | `[sonny] task_profile` | `task_profile` |
 
-`superlead` is a shipped profile for umbrella folders holding multiple projects: it monitors child leads and external sources and routes work across them. See [client policy](../docs/CLIENT.md) for `extends`, `skills`, and `sandbox` rules.
+`superlead` coordinates projects under an umbrella folder. Choosing it includes watching direct child leads and following **every existing and newly added source**. That means coverage of all sources, not every event. The Superlead refreshes its follow as the lists change, keeping your filters and exclusions. Otherwise a lead watches another lead only at your request.
+
+`superfan` is a lead for one recurring outcome that crosses projects and lacks a standing owner. It checks findings a second way, brings evidence to the responsible lead and verifies whether a change helped. It gets no extra authority or automatic cross-project subscriptions. For a one-off investigation, use a task.
+
+**New Superfan project.** Give it a dedicated folder. Before opening Sonny there, create `.agents/project.toml` with a unique project name:
+
+```toml
+name = "reliability"
+title = "Delivery reliability"
+profile = "superfan"
+```
+
+**Send the initial charter.** Selecting a profile doesn't start the investigation. Open the folder in Sonny and send `reliability.lead` its first message. If another lead creates the project with `new_project`, have it send the charter to the returned lead with `send_message`: the new lead doesn't see the creating conversation. For example:
+
+> Reduce late deliveries across dispatch and billing without increasing refunds. Compare the next 200 orders with the last 200, then stop and report.
+
+- **Start broadly within the charter.** Follow existing dispatch and refund signals. Verify that known events actually reach the lead. If real deliveries show that only late dispatches and refunds change the next decision, filter those follows then. Keep your explicit filters and exclusions.
+- **Know when to ask.** Ask first if scope is unclear, a boundary would be crossed or the sensitivity, cost or disruption calls for a decision. A delivery charter doesn't grant access to every customer's full order history. If no source reports dispatch times, **always ask before building a new source**, even a read-only one.
+- **Let the signal restart work.** A matching notice can wake the idle lead without another prompt. If silence could hide a stale feed, schedule one check at the next dispatch cutoff. No polling loop is required. The lead can ask you whenever it needs a decision.
+- **Track real work.** If boards are enabled, the first shared item, such as “Check dispatch timestamps”, creates the `reliability/delivery` board when posted there. Record the owner, any blocker and the evidence. After the change, add what happened to late deliveries and refunds. Don't post just to create a board.
+
+**Existing dedicated project.** Add or change just `profile = "superfan"` in its `.agents/project.toml`. Keep the name and other settings. Reopen the same lead when idle: the footer shows `superfan` beside the model where space permits. The conversation stays. This changes the folder's default for all leads without a profile of their own. `/new` starts another agent in this project; it doesn't change an existing lead.
+
+![The Superfan project's footer reads GPT 6.3 Astra · superfan · ~/reliability](../docs/sonny/superfan.png)
+
+See [client policy](../docs/CLIENT.md) for `extends`, `skills`, and `sandbox` rules.
 
 <details>
 <summary><strong>Full details: profiles for leads and tasks</strong></summary>
@@ -635,19 +660,18 @@ and a project file names it for its lead:
 | The profile a lead runs as | `[sonny] lead_profile` | `profile` |
 | The profile every other agent is told | `[sonny] task_profile` | `task_profile` |
 
-Sonny ships one such profile, `superlead` ([agents/superlead.md](agents/superlead.md)),
-written to `~/.agents/agents` beside the others and used by no lead
-unless a project sets `profile = "superlead"`. It builds on the lead's:
-the folder holds other projects, so the lead follows their leads
-and every source you set up, and routes work and answers between
-them as it does between tasks. Sonny
-itself knows only leads and tasks.
+Both `superfan` and `superlead` build on `lead`. Leads start broadly
+within their remit and filter or drop signals based on what actually
+helps. A Superlead retains its existing all-source coverage. Following an existing
+source isn't creating one: every lead asks before creating a source.
+Choosing a profile changes instructions, not permissions or existing
+subscriptions and filters.
 
 The project's wins, then the config's, then `lead` and `task`. A name that
 is not a profile in the folder's or the person's `.agents/agents` (nor one
 Sonny ships) stops the lead or task from being made, with
 `profile_not_found`. The profile is read when the lead's instructions are
-composed, so a change takes when a window next opens on the lead. `extends`, `skills` and
+composed, when a window opens on the lead and between turns, never mid-turn. `extends`, `skills` and
 `sandbox` work in any profile ([CLIENT.md](../docs/CLIENT.md)): a task or
 workflow worker started in a profile with a `sandbox` runs in it, never
 looser than its permissions row would give it, and a lead runs in its
