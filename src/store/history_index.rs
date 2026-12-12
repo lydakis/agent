@@ -40,12 +40,17 @@ pub fn path(store: &Path) -> PathBuf {
 }
 
 /// Make the index of the store `conn` has open readable from `conn`, as
-/// schema `history_index`. A store in memory has none.
+/// schema `history_index`. A store in memory has none, and an index that
+/// is a link is not attached: the store's searches walk instead.
 pub(super) fn attach(conn: &Connection) -> Result<()> {
     if let Some(store) = conn.path().filter(|p| !p.is_empty()) {
+        let index = path(Path::new(store));
+        if std::fs::symlink_metadata(&index).is_ok_and(|found| found.file_type().is_symlink()) {
+            return Ok(());
+        }
         conn.execute(
             "ATTACH DATABASE ? AS history_index",
-            [path(Path::new(store)).to_string_lossy()],
+            [index.to_string_lossy()],
         )?;
     }
     Ok(())

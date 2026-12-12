@@ -1554,6 +1554,10 @@ fn store_files(store: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         ".owner-lock",
         ".sock",
         ".exits",
+        "-index",
+        "-index-wal",
+        "-index-shm",
+        "-index-journal",
     ]
     .into_iter()
     .map(move |suffix| {
@@ -1563,18 +1567,27 @@ fn store_files(store: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
-/// SQLite's journals beside `store`, made empty where they are not there,
-/// on Linux, where a read-only mount needs something to mount: a missing
-/// one the command could make, a write-ahead log or a hot journal that
-/// SQLite would play into the store as it next opens it. Empty, each is
-/// what SQLite takes a missing one for. Made only beside a store that is
-/// there, and never over anything, a link included.
+/// SQLite's journals beside `store`, and its history index with its
+/// journals, made empty where they are not there, on Linux, where a
+/// read-only mount needs something to mount: a missing one the command
+/// could make, a write-ahead log or a hot journal that SQLite would play
+/// into the store as it next opens it, or a link the daemon would open as
+/// the index. Empty, each is what SQLite takes a missing one for. Made only
+/// beside a store that is there, and never over anything, a link included.
 fn hold_journals(store: &Path) {
     use std::os::unix::fs::OpenOptionsExt;
     if !cfg!(target_os = "linux") || !std::fs::metadata(store).is_ok_and(|meta| meta.is_file()) {
         return;
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
+    for suffix in [
+        "-wal",
+        "-shm",
+        "-journal",
+        "-index",
+        "-index-wal",
+        "-index-shm",
+        "-index-journal",
+    ] {
         let mut file = store.as_os_str().to_owned();
         file.push(suffix);
         let _ = std::fs::OpenOptions::new()
@@ -3344,7 +3357,13 @@ mod tests {
         // Its own daemon is not another.
         assert_eq!(policy.daemons, std::slice::from_ref(&socket));
         let root = policy.roots.iter().find(|root| root.path == work).unwrap();
-        for kept in [store.clone(), work.join("side.sqlite-wal"), socket.clone()] {
+        for kept in [
+            store.clone(),
+            work.join("side.sqlite-wal"),
+            work.join("side.sqlite-index"),
+            work.join("side.sqlite-index-wal"),
+            socket.clone(),
+        ] {
             assert!(root.others.contains(&kept), "{}", kept.display());
             assert!(!policy.can_write(&kept), "{}", kept.display());
         }
@@ -3376,7 +3395,15 @@ mod tests {
             assert!(has("--ro-bind-try", &store, &store));
             // Its journals, absent while it is stopped, are there to be
             // kept, empty, so none can be made for SQLite to play back.
-            for journal in ["-wal", "-shm", "-journal"] {
+            for journal in [
+                "-wal",
+                "-shm",
+                "-journal",
+                "-index",
+                "-index-wal",
+                "-index-shm",
+                "-index-journal",
+            ] {
                 let kept = work.join(format!("side.sqlite{journal}"));
                 assert_eq!(std::fs::read(&kept).unwrap(), b"", "{}", kept.display());
                 assert!(has("--ro-bind-try", &kept, &kept));

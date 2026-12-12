@@ -11068,6 +11068,32 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
     }
 }
 
+/// An index that is a link is never opened: what it points to stays as it
+/// was, and searches read the store as before.
+#[test]
+fn an_index_that_is_a_link_is_left_alone() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    let elsewhere = searches.path.with_file_name("elsewhere.sqlite");
+    Connection::open(&elsewhere)
+        .unwrap()
+        .execute_batch("CREATE TABLE kept(x); PRAGMA user_version=7;")
+        .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, history_index::path(&searches.path)).unwrap();
+    assert!(history_index::Indexer::open(&searches.path).is_err());
+    let kept = Connection::open(&elsewhere).unwrap();
+    let version: i32 = kept
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    assert!(kept.prepare("SELECT x FROM kept").is_ok());
+    let reader = Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+    let found = reader.history_search("Bob", "needle", None, false).unwrap();
+    assert_eq!(found["matches"][0]["turn"], 1);
+}
+
 /// The daemon's store keeps its index by itself: made beside it, the
 /// store's user's alone, indexed to the newest node in the background,
 /// and read by every search.
