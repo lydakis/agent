@@ -184,7 +184,9 @@ Use the **exact** id listed for the binding, account and source region:
 These take the existing Responses SSE path, not the Claude `bedrock`
 binding. Both routes forward `max` as `reasoning.effort` when requested; a
 choice in the picker is not an AWS guarantee. No built-in Fast or
-Ultrafast, configuration updates, Persistent, native audio or video.
+Ultrafast, configuration updates, native audio or video. The `persistent`
+effort is refused on both routes with `invalid_effort` until AWS lists it,
+as Codex removes it on Bedrock.
 Do not infer those from a model's availability or from [persisted reasoning](https://developers.openai.com/api/docs/guides/amazon-bedrock).
 A provider can still refuse a model, an effort or a tool it does not serve.
 
