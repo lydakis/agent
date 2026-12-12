@@ -6670,7 +6670,7 @@ impl Service {
                 }
                 turn::shaped(served, given.as_ref().unwrap_or(&record.settings))?;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(name, level)?;
                 }
                 for reference in others.into_iter().flatten().flatten() {
                     let (other, _) = split_model(reference)?;
@@ -6893,7 +6893,7 @@ impl Service {
         effort: Option<&str>,
         settings: Option<&serde_json::Map<String, Value>>,
     ) -> Result<Option<agent_runtime::store::Translation>> {
-        let (provider, _) = split_model(reference)?;
+        let (provider, model) = split_model(reference)?;
         let Some(served) = self.providers.get(provider) else {
             return Ok(None);
         };
@@ -6908,7 +6908,7 @@ impl Service {
         }
         // Refused before anything is written, as it would be after.
         if let Some(level) = effort {
-            to.check_effort(level)?;
+            served.check_effort(model, level)?;
         }
         let custom = custom_tools(served, &record);
         // Its window as the settings the same change gives will have it,
@@ -7475,7 +7475,7 @@ impl Service {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))??;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(model, level)?;
                 }
                 let instructions = instructions.ok_or(Error::new("instructions_required"))?;
                 if instructions.len() > 64 * 1024 {
