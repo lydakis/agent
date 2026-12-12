@@ -1,0 +1,49 @@
+name: Synthetic Sonny captures
+
+# One evidence PR only. No runs on push, synchronize, fork, or rerun.
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: [".github/workflows/visual-evidence.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: >-
+      github.repository == 'lydakis/agent' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/visual-evidence' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install Ubuntu's renderer and fonts
+        run: |
+          sudo apt-get -o Acquire::Retries=4 update
+          sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends python3-pil fonts-dejavu-core fonts-dejavu-extra
+      - name: Build the pinned fixtures and validate their captures
+        shell: bash
+        run: |
+          scratch="$(mktemp -d)"
+          env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 TZ=UTC \
+            CARGO_TARGET_DIR="$scratch/target" CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+            /usr/bin/python3 .github/scripts/visual/run.py "$scratch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-sonny
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            evidence/exact-fit.png
+            evidence/exact-fit.gif
+            evidence/redraw.png
+            evidence/redraw.gif
+            evidence/maintenance.png
+            evidence/maintenance.gif
+            evidence/manifest.json
