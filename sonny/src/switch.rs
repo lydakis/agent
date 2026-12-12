@@ -347,6 +347,8 @@ mod tests {
             json!({"name": "shop.lead.side-1", "workspace": "/w/shop", "expire_ms": 9}),
             json!({"name": "notes", "workspace": "/w/notes", "running_turn": null,
                 "last": {"status": "interrupted"}}),
+            json!({"name": ".memory-cleanup-2", "workspace": "/", "running_turn": 3}),
+            json!({"name": ".maintenance", "workspace": "/", "closed_ms": 1234}),
             json!({"name": ".reviewer.auto", "workspace": "/", "running_turn": null}),
         ]
     }

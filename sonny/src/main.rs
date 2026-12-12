@@ -1655,7 +1655,9 @@ async fn read_projects(
         .map(|agent| (agent.name.as_str(), agent.maker()))
         .collect();
     let mut under: HashMap<String, Vec<standing::Agent>> = HashMap::new();
-    for bot in listed {
+    // Keep the full chain above, including hidden makers. Only the
+    // project's displayed membership drives counts and cache invalidation.
+    for bot in listed.iter().filter(|bot| !project::is_internal(&bot.name)) {
         under
             .entry(lead_of(&bot.name, &makers))
             .or_default()
@@ -2128,7 +2130,7 @@ async fn read_status_of(
     // Side chats are not the project's agents.
     for bot in listed {
         let name = bot.name.as_str();
-        if name.is_empty() || bot.expire_ms.is_some() {
+        if name.is_empty() || bot.expire_ms.is_some() || project::is_internal(name) {
             continue;
         }
         // Nor are a workflow's workers: its run is one item. What one asks
@@ -9428,9 +9430,11 @@ impl Fleet {
         for bot in &bots {
             // Side chats are never tasks, as when they are made, nor are
             // a workflow's workers.
-            let Some(name) = (bot["name"].as_str())
-                .filter(|name| bot["expire_ms"].is_null() && !workflow::is_worker(name))
-            else {
+            let Some(name) = (bot["name"].as_str()).filter(|name| {
+                bot["expire_ms"].is_null()
+                    && !project::is_internal(name)
+                    && !workflow::is_worker(name)
+            }) else {
                 continue;
             };
             if name != self.lead
@@ -10204,7 +10208,9 @@ impl Fleet {
             // A copy that goes once idle is a side chat, not a task, and a
             // workflow's worker is its run's.
             "created" | "forked"
-                if event["data"]["expire_ms"].is_null() && !workflow::is_worker(bot) =>
+                if event["data"]["expire_ms"].is_null()
+                    && !project::is_internal(bot)
+                    && !workflow::is_worker(bot) =>
             {
                 let by = event["data"]["created_by"].as_str().unwrap_or("");
                 match kin(
@@ -26349,7 +26355,7 @@ impl App {
     /// `/switch NAME`: this window becomes NAME's Sonny, whatever agent it
     /// is (a lead, a task, one the person made), as `sonny --agent NAME`
     /// opens it; a name of this project's may leave out the project.
-    /// `/switch` alone lists every agent to pick from, the one beside the
+    /// `/switch` alone lists the person's agents to pick from, the one beside the
     /// conversation picked, and a name found in none lists those it
     /// narrows to.
     fn switch_command(&mut self, name: &str) {
@@ -32160,6 +32166,14 @@ mod tests {
         providers: Value,
         answer: impl Fn(&Value) -> Value + Send + 'static,
     ) -> (Arc<Client>, Events) {
+        daemon_on_store(providers, None, answer).await
+    }
+
+    pub(crate) async fn daemon_on_store(
+        providers: Value,
+        lineage: Option<&'static str>,
+        answer: impl Fn(&Value) -> Value + Send + 'static,
+    ) -> (Arc<Client>, Events) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         // Tests start stand-ins at once, within the same millisecond.
         static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -32175,7 +32189,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
             let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL,
-                "providers": providers});
+                "providers": providers, "store": {"lineage": lineage}});
             write
                 .write_all(format!("{ready}\n").as_bytes())
                 .await
@@ -33026,6 +33040,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_exact_switch_can_inspect_a_closed_system_agent() {
+        let client = daemon_answering(|r| {
+            assert_eq!(r["op"], "inspect");
+            assert_eq!(r["bot"], ".memory-cleanup-7");
+            json!({"name":".memory-cleanup-7","closed_ms":1234})
+        })
+        .await;
+        let mut app = app(client);
+        app.input.set("/switch .memory-cleanup-7");
+        app.submit().await;
+        app.beside_done().await;
+        assert_eq!(app.switch_to.as_deref(), Some(".memory-cleanup-7"));
+    }
+
+    #[tokio::test]
     async fn switch_opens_any_agent_here_or_the_one_beside() {
         let client =
             daemon_answering(
@@ -33821,6 +33850,8 @@ mod tests {
         let client = daemon_answering(|asked| match asked["op"].as_str().unwrap_or_default() {
             "bots" => json!({"bots": [{"name": "shop.lead", "bot_id": 1, "head": 1,
                 "status": "idle", "running_turn": null},
+                {"name": ".memory-cleanup-1", "bot_id": 3, "head": 1, "status": "running",
+                 "running_turn": 5, "created_by": "shop.lead"},
                 {"name": "shop.wf-run12345-abc", "bot_id": 2, "head": 1, "status": "running",
                 "running_turn": 1, "created_by": "shop.lead"}], "next_after": null}),
             "turns" => json!({"turns": [], "next_before": null}),
@@ -36828,6 +36859,15 @@ mod tests {
         assert_eq!(needs(&state, "alpha.lead"), 0);
         let marks = |state: &ProjectsState| leads.map(|lead| state.each[lead].mark);
         let before = marks(&state);
+        // Even a hidden lead or a hidden bot made by a visible lead has no project row or count.
+        listed.push(agent(".hidden.lead", 6, None));
+        listed.push(agent(".memory-cleanup-7", 7, Some("alpha.lead")));
+        assert_eq!(
+            page(&client, &store, &asked, &listed, &[], &mut state).await,
+            leads
+        );
+        assert_eq!(marks(&state), before);
+        listed.truncate(4);
         // Nothing moved: no project is counted again.
         page(&client, &store, &asked, &listed, &[], &mut state).await;
         assert_eq!(marks(&state), before);

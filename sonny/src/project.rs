@@ -234,7 +234,7 @@ pub fn end_room(end: &str) -> usize {
 }
 
 /// The mark that starts the name of each bot Sonny makes for itself, not
-/// for the person (the reviewer's base and its forks): a leading dot, as
+/// for the person (reviewer, maintenance and scratch copies): a dot, as
 /// a hidden file has. No project name starts with one
 /// (`agent_client::project::valid_name`), so no agent named from a folder
 /// shares the names, and what lists the person's agents (the sky, /status,
@@ -244,6 +244,16 @@ pub const INTERNAL: &str = ".";
 /// `name` as one of Sonny's own bots, under [`INTERNAL`].
 pub fn internal(name: &str) -> String {
     format!("{INTERNAL}{name}")
+}
+
+/// A short-lived copy used to compose something for the window. Leave
+/// room for the submit's ".1" in the daemon's 128-byte request id.
+pub fn internal_copy(bot: &str, kind: &str, stamp: u128) -> String {
+    let tail = format!(".{kind}-{:06x}", stamp % 0x100_0000);
+    let keep = bot.floor_char_boundary(126 - INTERNAL.len() - tail.len());
+    let mut name = internal(&bot[..keep]);
+    name.push_str(&tail);
+    name
 }
 
 /// Whether `bot` is one of Sonny's own, under [`INTERNAL`].
@@ -265,6 +275,9 @@ pub fn namespace(bot: &str) -> Option<&str> {
 /// for another lead of the same folder, `shop.lead.NAME`; `None` for any
 /// other bot, a lead's side chat (`shop.lead.side-1a2b`) included.
 pub fn lead_project(bot: &str) -> Option<&str> {
+    if is_internal(bot) {
+        return None;
+    }
     if let Some(project) = bot.strip_suffix(".lead") {
         return Some(project).filter(|p| !p.is_empty());
     }
@@ -1722,6 +1735,25 @@ mod tests {
         assert!(!is_lead_record(&serde_json::json!({"name": "shop.fix"})));
     }
 
+    #[tokio::test]
+    async fn a_page_of_hidden_leads_preserves_the_cursor_to_the_persons_leads() {
+        let client = crate::tests::daemon_answering(|r| {
+            assert_eq!(r["op"], "bots");
+            if r["after"].is_null() {
+                serde_json::json!({"bots":[{"name":".test.lead"}], "next_after":".test.lead"})
+            } else {
+                assert_eq!(r["after"], ".test.lead");
+                serde_json::json!({"bots":[{"name":"p.lead","profile":"superfan"},{"name":"p.lead.web"}]})
+            }
+        }).await;
+        let (first, after) = every_lead(&client, None).await.unwrap();
+        assert!(first.is_empty());
+        assert_eq!(after.as_deref(), Some(".test.lead"));
+        let (next, after) = every_lead(&client, after.as_deref()).await.unwrap();
+        assert_eq!(next.len(), 2);
+        assert!(after.is_none());
+    }
+
     #[test]
     fn sonny_s_own_bots_share_no_name_with_a_folder_s() {
         let base = internal("reviewer.auto");
@@ -1736,6 +1768,11 @@ mod tests {
             "a.b.reviewer",
         ] {
             assert!(!is_internal(bot), "{bot}");
+        }
+        assert!(!is_lead(".hidden.lead"));
+        assert!(!is_lead(".shop.lead.suggest-123abc"));
+        for name in ["memory-cleanup-8", "shop.memory-cleanup-8", "a.b.lead.ui"] {
+            assert!(!is_internal(name));
         }
         assert_eq!(lead_project(&base), None);
     }

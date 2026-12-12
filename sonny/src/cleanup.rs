@@ -9,8 +9,8 @@
 //! last cleanup ([`crate::said::changed`]), it starts a new agent in the
 //! memory folder, as start_task starts one ([`crate::made`]), sends it
 //! [`agent_client::memory::CLEANUP_ASK`], waits for its turn to end, and
-//! deletes the night before's agent: no night reads another's
-//! conversation, and one night's is there to read until the next ends. No
+//! closes it after success only if nothing else needs it. Each history
+//! stays available for inspection, never read by the next night. No
 //! budget caps its turn. What it did, and the agent under way, is
 //! `~/.agent/sonny/memory-cleanup.json`, written before each step, so a
 //! night cut short is carried on by the next: the same agent, the same
@@ -339,8 +339,7 @@ impl Night {
 }
 
 /// What the nights left: the number the next takes, the night under way,
-/// the latest that ended, agents whose delete did not go yet, and what
-/// the last look found.
+/// the latest that ended, and what the last look found.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct State {
     #[serde(default)]
@@ -349,8 +348,6 @@ struct State {
     running: Option<Night>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<Night>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    retiring: Vec<Night>,
     /// The last night's look: when, and what it found (`changed`,
     /// `unchanged`, `busy`, `failed`) and why.
     #[serde(default)]
@@ -382,7 +379,11 @@ fn now_ms() -> i64 {
 /// cleanup one night cut short and the next carried on has one owner.
 pub fn night_of(home: &Path, store_id: Option<&str>, bot: &str, id: i64) -> bool {
     // No other agent is a night's: one read of the file for those only.
+    // A recorded name is authoritative, including a night begun before
+    // the internal mark. Its shape only saves an unnecessary file read.
     let numbered = bot
+        .strip_prefix(crate::project::INTERNAL)
+        .unwrap_or(bot)
         .strip_prefix(AGENT)
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -451,7 +452,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 }
 
 /// One night: a night under way is carried on, else, when there is work,
-/// a new one starts; each waits for its turn, then the night before goes.
+/// a new one starts; each waits for its own turn before closing.
 fn night(home: &Path, schedule: &Schedule) -> Result<(), String> {
     let mut state = read_state(home);
     let daemon = Daemon::current()?;
@@ -493,24 +494,26 @@ async fn tonight(
     schedule: &Schedule,
     state: &mut State,
 ) -> Result<(), String> {
-    let store_id = client.store().map(str::to_owned);
+    let store_id = client
+        .store()
+        .ok_or("the daemon did not identify its store")?;
     // The night under way, from a run cut short, else a new one: its
     // number and its agent's name kept before the agent is made, so a run
     // cut short asks again under the same request and gets that agent.
     let mut night = match state.running.take() {
-        Some(night) if night.store_id == store_id || night.id.is_none() => night,
+        Some(night) if night.store_id.as_deref() == Some(store_id) || night.id.is_none() => night,
         // Made on another store: this daemon cannot reach it.
         Some(_) | None => {
             let n = state.next.max(1);
             state.next = n + 1;
             Night {
                 n,
-                bot: format!("{AGENT}-{n}"),
+                bot: crate::project::internal(&format!("{AGENT}-{n}")),
                 ..Night::default()
             }
         }
     };
-    night.store_id = store_id.clone();
+    night.store_id = Some(store_id.to_owned());
     state.looked = json!({"at_ms": now_ms(), "found": "changed"});
     state.running = Some(night.clone());
     keep(home, state)?;
@@ -526,7 +529,7 @@ async fn tonight(
                 let n = state.next.max(night.n + 1);
                 state.next = n + 1;
                 night.n = n;
-                night.bot = format!("{AGENT}-{n}");
+                night.bot = crate::project::internal(&format!("{AGENT}-{n}"));
             }
             // Any other failure keeps the night: the daemon may have made
             // the agent and lost the answer, and the next run asks again
@@ -589,25 +592,26 @@ async fn tonight(
         None => status.to_owned(),
     });
     night.ended_ms = Some(now_ms());
-    state.running = None;
-    // The night before goes now that this one ended, with any whose delete
-    // did not go before.
-    state.retiring.extend(state.last.replace(night));
-    let mut retiring = Vec::new();
-    for old in std::mem::take(&mut state.retiring) {
-        let (Some(old_id), true) = (old.id, old.store_id == store_id) else {
-            continue;
-        };
-        match client
-            .request("delete", json!({"bot": old.bot, "bot_id": old_id}))
-            .await
-        {
+    // Leave the exact handle recorded until the close is acknowledged.
+    // A lost answer replays the wait and conditional close, not the work.
+    // A later turn, a message in line or a replacement is not ours to close.
+    if night.ended.as_deref() == Some("completed") {
+        let turn = night
+            .handle
+            .as_deref()
+            .and_then(|handle| handle.rsplit_once('/'))
+            .filter(|(bot, _)| *bot == night.bot)
+            .and_then(|(_, n)| n.parse::<i64>().ok())
+            .ok_or("cleanup: expected the night's turn handle")?;
+        let close = json!({"bot":night.bot, "bot_id":id, "if_completed_turn":turn});
+        match client.request("close", close).await {
             Ok(_) => {}
-            Err(error) if error.code == "bot_not_found" => {}
-            Err(_) => retiring.push(old),
+            Err(e) if matches!(e.code.as_str(), "bot_not_found" | "close_condition_failed") => {}
+            Err(e) => return Err(e.to_string()),
         }
     }
-    state.retiring = retiring;
+    state.running = None;
+    state.last = Some(night);
     keep(home, state)
 }
 
@@ -1048,27 +1052,134 @@ mod tests {
         };
         let state = State {
             next: 4,
-            running: Some(night(3, 30)),
+            running: Some(Night {
+                bot: ".memory-cleanup-3".into(),
+                ..night(3, 30)
+            }),
             last: Some(night(2, 20)),
             ..State::default()
         };
         keep(&home, &state).unwrap();
         assert_eq!(read_state(&home), state);
-        for (bot, id) in [("memory-cleanup-3", 30), ("memory-cleanup-2", 20)] {
+        for (bot, id) in [(".memory-cleanup-3", 30), ("memory-cleanup-2", 20)] {
             assert!(night_of(&home, Some("00ab"), bot, id));
             assert!(night_of(&home, None, bot, id));
         }
         assert!(
-            !night_of(&home, Some("ffff"), "memory-cleanup-3", 30),
+            !night_of(&home, Some("ffff"), ".memory-cleanup-3", 30),
             "another store"
         );
         assert!(
-            !night_of(&home, Some("00ab"), "memory-cleanup-3", 31),
+            !night_of(&home, Some("00ab"), ".memory-cleanup-3", 31),
             "another agent"
         );
+        assert!(!night_of(&home, Some("00ab"), "memory-cleanup-3", 30));
+        assert!(!night_of(&home, Some("00ab"), ".memory-cleanup-2", 20));
         assert!(!night_of(&home, Some("00ab"), "memory-cleanup", 30));
         assert!(!night_of(&home, Some("00ab"), "p.lead", 30));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_night_replays_only_its_wait_and_guarded_close_after_a_lost_answer() {
+        let home = home("close-lost");
+        let schedule = asked(&args(&["--model", "openai/mini"]), None).unwrap();
+        let night = Night {
+            n: 12,
+            // This name predates the internal prefix. Keep the exact handle,
+            // never rediscover an agent from its number.
+            bot: "memory-cleanup-12".into(),
+            id: Some(71),
+            handle: Some("memory-cleanup-12/19".into()),
+            store_id: Some("test".into()),
+            ..Night::default()
+        };
+        let mut state = State {
+            running: Some(night.clone()),
+            next: 13,
+            ..State::default()
+        };
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let client = on_store(move |r| {
+            let mut log = log.lock().unwrap();
+            log.push(r.clone());
+            match r["op"].as_str() {
+                Some("wait") => json!({"results":{"memory-cleanup-12/19":{"status":"completed"}}}),
+                Some("close") if log.len() == 2 => json!({"error":"daemon_disconnected"}),
+                Some("close") => json!({"error":"close_condition_failed"}),
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .await;
+        assert!(
+            tonight(&client, &home, &schedule, &mut state)
+                .await
+                .is_err()
+        );
+        let mut state = read_state(&home);
+        assert!(!asks_memory_first(&state));
+        assert_eq!(state.running, Some(night));
+        tonight(&client, &home, &schedule, &mut state)
+            .await
+            .unwrap();
+        assert!(state.running.is_none());
+        assert_eq!(state.last.unwrap().ended.as_deref(), Some("completed"));
+        let log = asked.lock().unwrap();
+        assert_eq!(log.len(), 4);
+        for attempt in log.chunks_exact(2) {
+            assert_eq!(attempt[0]["handles"], json!(["memory-cleanup-12/19"]));
+            assert_eq!(attempt[1]["op"], "close");
+            assert_eq!(attempt[1]["bot"], "memory-cleanup-12");
+            assert_eq!(attempt[1]["bot_id"], 71);
+            assert_eq!(attempt[1]["if_completed_turn"], 19);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_or_failed_night_is_never_closed_or_deleted() {
+        let home = home("night-failed");
+        let schedule = asked(&args(&["--model", "openai/mini"]), None).unwrap();
+        let mut state = State {
+            running: Some(Night {
+                n: 4,
+                bot: ".memory-cleanup-4".into(),
+                id: Some(44),
+                store_id: Some("test".into()),
+                handle: Some(".memory-cleanup-4/55".into()),
+                ..Night::default()
+            }),
+            next: 5,
+            ..State::default()
+        };
+        for result in [
+            json!({"pending":true}),
+            json!({"status":"failed","error":"provider_failed"}),
+        ] {
+            let pending = result["pending"] == true;
+            let client = on_store(move |r| {
+                assert_eq!(r["op"], "wait");
+                json!({"results":{".memory-cleanup-4/55":result}})
+            })
+            .await;
+            tonight(&client, &home, &schedule, &mut state)
+                .await
+                .unwrap();
+            state = read_state(&home);
+            assert_eq!(state.running.is_some(), pending);
+        }
+        assert_eq!(
+            state.last.unwrap().ended.as_deref(),
+            Some("failed: provider_failed")
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    async fn on_store(answer: impl Fn(&Value) -> Value + Send + 'static) -> std::sync::Arc<Client> {
+        crate::tests::daemon_on_store(json!({}), Some("test"), answer)
+            .await
+            .0
     }
 
     #[tokio::test]
@@ -1085,7 +1196,7 @@ mod tests {
             next: 5,
             ..State::default()
         };
-        let failing = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+        let failing = on_store(|request| match request["op"].as_str() {
             Some("create") => json!({"error": "internal", "detail": "lost"}),
             other => panic!("asked {other:?}"),
         })
@@ -1100,7 +1211,7 @@ mod tests {
         // The next run asks under the same request.
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let client = crate::tests::daemon_answering(move |request| {
+        let client = on_store(move |request| {
             seen.lock().unwrap().push(request.clone());
             match request["op"].as_str() {
                 Some("create") => json!({"bot_id": 50}),
@@ -1129,7 +1240,7 @@ mod tests {
         std::fs::create_dir_all(memory_root(&home)).unwrap();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let client = crate::tests::daemon_answering(move |request| {
+        let client = on_store(move |request| {
             seen.lock().unwrap().push(request.clone());
             match (request["op"].as_str(), request["request_id"].as_str()) {
                 (Some("create"), Some("memory-cleanup-night-5")) => {
@@ -1165,6 +1276,8 @@ mod tests {
             .await
             .unwrap();
         let log = asked.lock().unwrap().clone();
+        assert_eq!(log[0]["bot"], "memory-cleanup-5");
+        assert_eq!(log[1]["bot"], ".memory-cleanup-6");
         assert_eq!(log[1]["request_id"], "memory-cleanup-night-6");
         let last = state.last.as_ref().unwrap();
         assert_eq!((last.n, last.id), (6, Some(60)));
@@ -1175,7 +1288,7 @@ mod tests {
     async fn a_nights_agent_deleted_before_its_ask_went_ends_that_night_not_every_later_one() {
         let home = home("deleted");
         std::fs::create_dir_all(memory_root(&home)).unwrap();
-        let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+        let client = on_store(|request| match request["op"].as_str() {
             Some("submit") => json!({"error": "bot_not_found", "detail": "no such bot"}),
             other => panic!("asked {other:?}"),
         })
@@ -1193,6 +1306,7 @@ mod tests {
                 n: 3,
                 bot: "memory-cleanup-3".into(),
                 id: Some(30),
+                store_id: Some("test".into()),
                 ..Night::default()
             }),
             ..State::default()
@@ -1210,12 +1324,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_night_starts_an_agent_sends_the_ask_and_deletes_the_night_before() {
+    async fn a_night_closes_only_its_own_success_and_preserves_the_night_before() {
         let home = home("tonight");
         std::fs::create_dir_all(memory_root(&home)).unwrap();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let client = crate::tests::daemon_answering(move |request| {
+        let client = on_store(move |request| {
             seen.lock().unwrap().push(request.clone());
             match request["op"].as_str() {
                 Some("create") => json!({"bot_id": 31}),
@@ -1251,11 +1365,11 @@ mod tests {
             .unwrap();
         let log = asked.lock().unwrap().clone();
         let ops: Vec<&str> = log.iter().map(|r| r["op"].as_str().unwrap()).collect();
-        assert_eq!(ops, ["create", "submit", "wait", "delete"]);
+        assert_eq!(ops, ["create", "submit", "wait", "close"]);
         assert_eq!(
             (&log[0]["bot"], &log[0]["workspace"], &log[0]["model"]),
             (
-                &json!("memory-cleanup-3"),
+                &json!(".memory-cleanup-3"),
                 &json!(memory_root(&home)),
                 &json!("openai/mini")
             )
@@ -1266,7 +1380,7 @@ mod tests {
         assert_eq!(
             (&submit["bot"], &submit["bot_id"], &submit["prompt"]),
             (
-                &json!("memory-cleanup-3"),
+                &json!(".memory-cleanup-3"),
                 &json!(31),
                 &json!(agent_client::memory::CLEANUP_ASK)
             )
@@ -1283,17 +1397,18 @@ mod tests {
         );
         assert_eq!(
             (&log[3]["bot"], &log[3]["bot_id"]),
-            (&json!("memory-cleanup-2"), &json!(20))
+            (&json!(".memory-cleanup-3"), &json!(31))
         );
+        assert_eq!(log[3]["if_completed_turn"], 1);
         let kept = read_state(&home);
         assert_eq!(kept, state);
         assert_eq!((kept.next, kept.running), (4, None));
         let last = kept.last.unwrap();
         assert_eq!(
             (last.bot.as_str(), last.id, last.ended.as_deref()),
-            ("memory-cleanup-3", Some(31), Some("completed"))
+            (".memory-cleanup-3", Some(31), Some("completed"))
         );
-        assert!(kept.retiring.is_empty());
+        assert!(crate::project::is_internal(&last.bot));
         // As /background shows it: none while it is not scheduled.
         assert_eq!(row(&home), None);
         std::fs::remove_dir_all(home).unwrap();

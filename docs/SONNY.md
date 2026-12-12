@@ -731,15 +731,20 @@ of the person's automations, as Codex runs its memory consolidation itself.
 run`: at 03:30 by default (`--cron` moves it), when `changed` says there is
 work (which Sonny answers true also when the person wrote to any agent since
 the last finished cleanup started), it starts a new agent,
-`memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
+`.memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
 makes one, sends it "Clean up memory as the memory-cleanup skill says.",
-waits for its turn to end, and deletes the night before's agent. So a night
-after nothing was saved or removed and nothing said costs no turn, and no
-night reads another's conversation; one night's is there to read until the
-next ends. No token budget caps its turn. What its nights did, and the agent
+waits for its turn to end, and on success asks the daemon to close only
+that agent, only if still idle after that turn with no work queued. Later
+work is never interrupted. Failed nights stay open. Every night keeps its
+history for explicit inspection; no night reads another's conversation.
+A quiet night costs no turn. No token budget caps its turn. What its nights did, and the agent
 under way, is `~/.agent/sonny/memory-cleanup.json`, written before each step,
 so a night cut short is carried on by the next, under the same request ids,
-which the daemon takes once. A memory tool call in a night's turn, and a
+which the daemon takes once. This includes a night begun by an older
+Sonny: the recorded name, bot id, store and handle still identify it.
+No history is renamed or removed by matching an old name. If a close's
+answer was lost, the same wait and guarded close can be repeated without
+starting work again. A memory tool call in a night's turn, and a
 change from its shell through `~/.agent/memory`, is the cleanup's, so an
 open cleanup belongs to it whichever night started it. `/background` shows
 it as `memory-cleanup` in a window when its last night failed.

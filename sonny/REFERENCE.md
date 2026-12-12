@@ -155,8 +155,11 @@ the first is `<project>.lead`, and another is `<project>.lead.NAME`, a peer
 of the first rather than above it. `sonny` opens the one last written to in
 that folder, else the first. `--lead NAME` opens another (`--lead lead` the
 first), and `--new-lead NAME` makes one (numbered, as `lead.2`, with no
-name). In a window, `/switch` lists every agent the daemon keeps over the
-composer, found by typing as every list is: the folder's leads first, then
+name). In a window, `/switch` lists your agents over the composer. Sonny's
+own agents have names starting with a dot and stay out of ordinary lists
+and counts, including Projects, `/status` and the sky. You can still open
+one by its full name, even after it closes, with `/switch NAME`. The list
+is found by typing as every list is: the folder's leads first, then
 the project's other agents, then other projects' leads, then the rest, the
 one beside the conversation picked to start. Each row leads with the
 agent's title, then its name, as `/status` does. An agent that needs you, a
@@ -2024,11 +2027,11 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   when the machine was offline or a login expired), a follow one of whose
   sources is down (`mail is down since 11:28: exit status 3`, until the
   source works again), and a server the
-  nightly memory cleanup could not read. Your own agents' failures, such as
-  the nightly memory cleanup's (`memory-cleanup`, a job of Sonny's
-  scheduler, with what its last night found and how its agent's turn
-  ended; its page says when it runs next, on what model, and links last
-  night's agent), show in every window. The footer's red `✗`
+  nightly memory cleanup could not read. The nightly cleanup's failures
+  show in every window, as do your own agents' failures. Its page
+  (`memory-cleanup`) says what happened and links to the night's agent
+  (`.memory-cleanup-N`). A successful night closes when idle; its history
+  stays available. The footer's red `✗`
   counts them with the failed agents until you look here, and
   `/status` says how many under its heading, a click there opening
   `/background`. An agent sees the same in its `automations` tool, whose lines

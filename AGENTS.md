@@ -126,6 +126,15 @@ lookout (George, 11-17).
   with agents goes and name nothing of the person's world: no service, host
   or web address. Teach the door (memory, their skills, MCP, lookout)
   instead; `sonny/tests/shipped_text_names_no_service.rs` checks names.
+- Sonny names agents it makes for its own work with a leading dot
+  (`project::internal`). Use `project::is_internal` to leave them out of
+  ordinary lists and counts, never to grant access or infer ownership.
+  Keep explicit inspection, history, failures and calls needing the person
+  reachable. Reuse persistent agents; after successful one-shot maintenance
+  close only the recorded identity still idle after that turn. Do not delete
+  its history or infer ownership from an older name. Leads, tasks and the
+  agents the person schedules work for are not system agents. Test each
+  producer and both the initial and live views.
 - George explicitly selected a custom Rust core as a performance engineering
   project. Keep Pi and Codex as measured baselines, not an adoption gate. Reuse
   standard transport, storage, and profiling components. Record equivalent-workload

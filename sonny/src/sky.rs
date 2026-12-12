@@ -9338,11 +9338,20 @@ mod tests {
     async fn sonny_s_own_bots_are_no_stars_and_draw_nothing() {
         let (mut view, send) = view();
         send.send(Feed::Roll(vec![
+            json!({"name": ".memory-cleanup-8", "bot_id": 5}),
             json!({"name": ".reviewer.auto", "bot_id": 1}),
             json!({"name": "shop.lead", "bot_id": 2}),
         ]))
         .unwrap();
         send.send(Feed::Ready).unwrap();
+        send.send(Feed::Live(
+            json!({"event":"created","bot":".memory-cleanup-9","data":{"bot_id":6}}),
+        ))
+        .unwrap();
+        send.send(Feed::Live(
+            json!({"event":"accepted","bot":".memory-cleanup-9","turn":1,"data":{}}),
+        ))
+        .unwrap();
         // The reviewer's base made after the sky opened, and a fork of it
         // for one round.
         send.send(Feed::Live(

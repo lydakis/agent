@@ -205,7 +205,7 @@ async fn guessed(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let name = format!("{bot}.suggest-{:x}", stamp % 0x100_0000);
+    let name = crate::project::internal_copy(&bot, "suggest", stamp);
     let ideas = ideas.as_deref();
     // The copy and its question in one request, which the daemon commits
     // together.
@@ -535,6 +535,14 @@ fn contains_word(text: &str, phrase: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_suggestion_from_a_lead_is_an_internal_copy_not_a_lead() {
+        let name = crate::project::internal_copy("p.lead", "suggest", 0x123);
+        assert!(crate::project::is_internal(&name));
+        assert!(!crate::project::is_lead(&name));
+        assert!(crate::project::internal_copy(&"p".repeat(128), "suggest", 123).len() <= 126);
+    }
 
     #[test]
     fn a_short_message_in_the_person_s_words_is_kept() {

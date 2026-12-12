@@ -894,7 +894,7 @@ impl Agent {
 fn agent_option(leads: &[String], current: &str) -> Value {
     let mut choices = vec![json!({"value": DEFAULT, "name": "Default",
         "description": "A new lead named after your first words, or the folder's first lead when it has none"})];
-    for lead in leads {
+    for lead in leads.iter().filter(|lead| !project::is_internal(lead)) {
         choices.push(json!({"value": lead, "name": lead}));
     }
     if current != DEFAULT && !leads.iter().any(|lead| lead == current) {
@@ -954,7 +954,7 @@ fn listed_bot(session: &str) -> Option<t3::Pinned> {
 /// lead started.
 fn task(record: &Value) -> bool {
     let (name, maker) = (record["name"].as_str(), record["created_by"].as_str());
-    name.is_some_and(|name| !project::is_lead(name))
+    name.is_some_and(|name| !project::is_internal(name) && !project::is_lead(name))
         && maker.is_some_and(project::is_lead)
         && crate::side_copy(record).is_none()
 }
@@ -5304,6 +5304,19 @@ mod tests {
         let edit = tool_call("c2", "edit", &json!({"path": "/src/a.rs"}), "in_progress");
         assert_eq!(edit["locations"], json!([{"path": "/src/a.rs"}]));
         assert_eq!(edit["title"], "Edit /src/a.rs");
+    }
+
+    #[test]
+    fn a_system_agent_is_not_a_session_task_or_picker_choice() {
+        let leads = ["calc.lead".to_owned(), ".internal.lead".to_owned()];
+        let picker = agent_option(&leads, DEFAULT);
+        assert_eq!(picker["options"].as_array().unwrap().len(), 2);
+        assert!(!task(
+            &json!({"name":".maintenance","created_by":"calc.lead"})
+        ));
+        assert!(task(
+            &json!({"name":"calc.memory-cleanup-2","created_by":"calc.lead"})
+        ));
     }
 
     #[test]
