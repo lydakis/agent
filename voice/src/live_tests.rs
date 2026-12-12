@@ -648,26 +648,6 @@ async fn barge_in_flushes_local_playback_and_meter_immediately() {
         run.mic(0).await;
     }
     assert_eq!(run.seen().await, ToWindow::Levels { mic: 0, voice: 0 });
-
-    // 2. Explicit `input_audio_buffer.speech_started` also flushes playback.
-    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
-    assert_eq!(
-        run.seen().await,
-        ToWindow::State {
-            state: State::Speaking
-        }
-    );
-    assert!(matches!(run.heard_by_audio().await, ToAudio::Speak(_)));
-    let cut = tokio::time::Instant::now();
-    session.say(json!({"type": "input_audio_buffer.speech_started"}));
-    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
-    assert_eq!(
-        run.seen().await,
-        ToWindow::State {
-            state: State::Listening
-        }
-    );
-    assert!(cut.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]

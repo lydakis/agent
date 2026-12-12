@@ -602,12 +602,6 @@ impl Live {
                     text: delta.to_owned(),
                 });
             }
-            // Explicit barge-in / output-clear events from compatible Realtime gateways.
-            "input_audio_buffer.speech_started" | "session.output_audio.cleared" => {
-                if self.speaking || Instant::now() < self.played_by {
-                    self.barge_in();
-                }
-            }
             "session.output_transcript.delta" => self.saying.push_str(text("delta")),
             "session.delegation.created" => {
                 let delegation = &event["delegation"];
