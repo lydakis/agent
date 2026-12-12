@@ -33,6 +33,7 @@ from pathlib import Path
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import nearest_rank  # noqa: E402
 from bench.runtime_client import Client  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 
@@ -46,8 +47,8 @@ def percentiles(values):
     if not values:
         return {'p50': None, 'p95': None, 'max': None, 'n': 0}
     values = sorted(values)
-    pick = lambda q: values[min(len(values) - 1, int(round(q * (len(values) - 1))))]
-    return {'p50': round(pick(.5), 2), 'p95': round(pick(.95), 2), 'max': round(values[-1], 2), 'n': len(values)}
+    return {'p50': round(nearest_rank(values, 50), 2), 'p95': round(nearest_rank(values, 95), 2),
+            'max': round(values[-1], 2), 'n': len(values)}
 
 
 def store_bytes(store):

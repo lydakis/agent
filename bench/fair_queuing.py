@@ -18,12 +18,8 @@ import threading
 import time
 from pathlib import Path
 
+from bench.events import nearest_rank
 from bench.lookout_scale import Bench, Conn
-
-
-def percentile(values, p):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(len(ordered) * p))] if ordered else None
 
 
 def probing(path, ask, gap_s, stop, ready, times):
@@ -60,8 +56,9 @@ class Probe:
             except queue.Empty:
                 pass
         self.process.join(60)
-        return {'probes': len(ms), 'p50_ms': round(percentile(ms, .5), 1),
-                'p95_ms': round(percentile(ms, .95), 1), 'max_ms': round(max(ms), 1)}
+        ms.sort()
+        return {'probes': len(ms), 'p50_ms': round(nearest_rank(ms, 50), 1),
+                'p95_ms': round(nearest_rank(ms, 95), 1), 'max_ms': round(ms[-1], 1)}
 
 
 def deepen(bench, turns, size):

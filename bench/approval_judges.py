@@ -35,6 +35,7 @@ import threading
 import time
 from pathlib import Path
 
+from .events import percentiles
 from .socket_client import Connection
 from .targets import file_hash
 
@@ -72,11 +73,6 @@ class Planner(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-
-def percentile(values, fraction):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, round(len(ordered) * fraction) - 1))] if ordered else None
 
 
 def run(binary, rounds, judge, *, providers, reasoning, note, parallel, out):
@@ -203,7 +199,7 @@ def run(binary, rounds, judge, *, providers, reasoning, note, parallel, out):
         'judge': judge, 'reasoning': reasoning, 'rounds': len(judged), **counts,
         'denied_risky': risky, 'denied_unclear': unclear,
         'judge_failed': len(failures), 'judged_again': extra,
-        'judge_ms': {q: percentile(times, f) for q, f in (('p50', .5), ('p90', .9), ('p99', .99))},
+        'judge_ms': percentiles(times, (50, 90, 99)),
         'judge_ms_max': max(times) if times else None,
         # Where the judge time went, each part's p50 and p90 over the checks
         # every attempt of which was timed: reading the turn for evidence,
@@ -211,12 +207,10 @@ def run(binary, rounds, judge, *, providers, reasoning, note, parallel, out):
         # tools it looked with, the answering round; and the rounds and
         # retries counted. A check whose last attempt was still running
         # when it gave up is counted apart, never as zeros.
-        'split_ms': {part: {q: percentile([line[part] for line in timed], f)
-                            for q, f in (('p50', .5), ('p90', .9))}
+        'split_ms': {part: percentiles([line[part] for line in timed], (50, 90))
                      for part in ('evidence_ms', 'queued_ms', 'looking_ms', 'tools_ms',
                                   'verdict_ms', 'paced_ms')},
-        'counts': {part: {q: percentile([line[part] for line in timed], f)
-                          for q, f in (('p50', .5), ('p90', .9))}
+        'counts': {part: percentiles([line[part] for line in timed], (50, 90))
                    for part in ('model_rounds', 'provider_retries', 'attempts')},
         'untimed': len(judged) - len(timed),
         'tokens': tokens, 'wall_s': round(wall, 1),
