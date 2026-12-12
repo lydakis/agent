@@ -201,8 +201,9 @@ pub struct Live {
     rate: Rate,
     muted: bool,
     speaking: bool,
-    /// The person typed: GPT-Live's speech is not played until it is next
-    /// told something or hears the person.
+    /// The person typed: GPT-Live's speech is not played until it hears
+    /// the person, as Codex's speaker stays quiet until the voice answers
+    /// newer spoken input.
     hushed: bool,
     /// When the speech sent to be played ends, as OpenAI asks the client
     /// to track: GPT-Live marks no end of what it says.
@@ -381,7 +382,6 @@ impl Live {
                             vec![event]
                         }
                         FromWindow::Inject { text, .. } => {
-                            self.hushed = false;
                             let delegation = self.delegation.clone();
                             self.appends("commentary", delegation, &text)
                         }
@@ -389,9 +389,9 @@ impl Live {
                             self.appends("thinking", Some(id), &content)
                         }
                         // Typing supersedes what the voice says, as Codex's:
-                        // its speech is cut off and what it goes on to say
-                        // is not played until it is next told something or
-                        // hears the person. Codex tells GPT-Live nothing of
+                        // its speech is cut off and nothing it goes on to
+                        // say is played until it hears the person, even what
+                        // it is told meanwhile. Codex tells GPT-Live nothing of
                         // it, and neither does this.
                         FromWindow::Typed => {
                             self.hushed = true;
@@ -418,7 +418,6 @@ impl Live {
                         // background; a session not asked for yet takes it
                         // in its instructions as it starts.
                         FromWindow::Name { name, context } => {
-                            self.hushed = false;
                             self.delegation = None;
                             let mut told = crate::frames::window_line(&name);
                             if socket.is_some() && !context.is_empty() {

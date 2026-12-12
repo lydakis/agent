@@ -390,7 +390,7 @@ async fn speech_plays_and_the_voice_is_speaking_until_it_has_been_played() {
 }
 
 #[tokio::test]
-async fn typing_silences_the_voice_even_muted_until_it_is_next_told_something() {
+async fn typing_silences_the_voice_even_muted_until_it_hears_the_person() {
     let (port, mut taken) = mock(None).await;
     let mut run = run(port);
     let (mut session, _) = started(&mut run, &mut taken).await;
@@ -410,11 +410,12 @@ async fn typing_silences_the_voice_even_muted_until_it_is_next_told_something() 
     session.say(speech(8));
     session.say(json!({"type": "session.output_transcript.delta", "delta": "As I said"}));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // Told something, the voice is heard again.
+    // Told something, it is still not heard, as Codex's speaker stays
+    // quiet; nor for a sound the keys made.
     run.window
         .send(FromWindow::Inject {
-            text: "[typed] Stop\n[agent] Stopped.".into(),
-            reply: true,
+            text: "[ask] #1 Ship it?".into(),
+            reply: false,
         })
         .unwrap();
     loop {
@@ -423,8 +424,19 @@ async fn typing_silences_the_voice_even_muted_until_it_is_next_told_something() 
             break;
         }
     }
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": " ",
+        "start_ms": 100, "end_ms": 200}),
+    );
     session.say(speech(9));
-    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![9; 48_000]));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The person's words bring it back.
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Ship it.",
+        "start_ms": 300, "end_ms": 900}),
+    );
+    session.say(speech(10));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![10; 48_000]));
 }
 
 #[tokio::test]

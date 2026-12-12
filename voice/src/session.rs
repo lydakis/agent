@@ -143,8 +143,9 @@ pub struct Session {
     /// Sonic is making an answer, from its first block until the answer
     /// ends in a turn's end, a tool call or the person speaking over it.
     answering: bool,
-    /// The person typed: Sonic's speech is not played until it is next
-    /// told something or hears the person.
+    /// The person typed: Sonic's speech is not played until it hears the
+    /// person, as Codex's speaker stays quiet until the voice answers newer
+    /// spoken input.
     hushed: bool,
     /// When the speech received so far ends playing: Sonic makes speech
     /// faster than it plays, so its answer ends well before it is heard.
@@ -422,7 +423,6 @@ impl Session {
     }
 
     fn inject(&mut self, live: &Live, text: &str) {
-        self.hushed = false;
         let content = self.name("text");
         for event in events::text(&live.prompt, &content, "USER", true, text) {
             live.conn.send(&event);
@@ -526,9 +526,9 @@ impl Session {
                         FromWindow::Inject { text, reply } => self.told(current.as_ref(), next.is_some(), text, reply),
                         // Typing supersedes what the voice says and the
                         // replies still waiting to be told, as Codex's: its
-                        // speech is cut off and what it goes on to say is
-                        // not played until it is next told something or
-                        // hears the person. Sonic can't be told to stop, so
+                        // speech is cut off and nothing it goes on to say is
+                        // played until it hears the person, even what it is
+                        // told meanwhile. Sonic can't be told to stop, so
                         // the answer under way runs its course unheard.
                         FromWindow::Typed => {
                             self.queued.retain(|(_, reply)| !reply);

@@ -684,10 +684,23 @@ async fn typing_silences_the_voice_and_drops_the_replies_waiting_to_be_told() {
         taken.next_not_audio().await["event"]["textInput"]["content"],
         "[ask] #1 Ship it?"
     );
-    // Told something, the voice is heard again.
+    // What it says of the question is not played either: only the
+    // person's words bring the voice back, as Codex's.
     taken.say(json!({"contentStart": {"contentId": "b", "type": "AUDIO", "role": "ASSISTANT"}}));
     taken.say(audio("b", 9));
-    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(speech(9)));
+    taken.say(json!({"contentEnd": {"contentId": "b", "type": "AUDIO", "stopReason": "END_TURN"}}));
+    user_final(&taken, "u");
+    taken.say(json!({"textOutput": {"contentId": "u", "role": "USER", "content": "Ship it."}}));
+    taken.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "Ship it.".into()
+        }
+    );
+    taken.say(json!({"contentStart": {"contentId": "c", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(audio("c", 10));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(speech(10)));
 }
 
 #[tokio::test]

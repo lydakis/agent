@@ -37,8 +37,8 @@ pub enum FromWindow {
         reply: bool,
     },
     /// The person typed to the agent: the voice stops talking at once and
-    /// says nothing more until it is next told something or hears the
-    /// person, as Codex's typing silences its voice.
+    /// says nothing more until it hears the person, as Codex's typing
+    /// silences its voice.
     Typed,
     ToolResult {
         id: String,
