@@ -2,6 +2,7 @@
 output folder already there, a store, or files beside one. They remove
 only the folders they made for the run, once it ends."""
 import io
+import os
 import sqlite3
 import sys
 import tempfile
@@ -28,7 +29,7 @@ def kept(test, paths):
 
 def seeded(agent, store, root, *_):
     with closing(sqlite3.connect(store)) as db, db:
-        db.execute('CREATE TABLE bots(name)')
+        db.execute('CREATE TABLE bots(name, workspace)')
         db.execute('CREATE TABLE turns(bot)')
         db.execute("INSERT INTO turns VALUES ('p0.lead')")
 
@@ -85,17 +86,112 @@ class MakeTests(unittest.TestCase):
                 kept(self, sentinels)
             self.assertTrue(first.exists())
 
-    def test_files_of_a_stores_sqlite_names_are_refused_and_kept(self):
+    def test_a_store_and_every_sidecar_are_refused_before_any_work(self):
+        for end in ('', '-wal', '-shm', '-journal', '.owner-lock', '.exits',
+                    '-index', '-index-wal', '-index-shm', '-index-journal', '-index.aside'):
+            for kind in ('regular', 'dangling', 'link', 'folder', 'fifo'):
+                with self.subTest(end=end, kind=kind), tempfile.TemporaryDirectory() as top:
+                    top = Path(top)
+                    path, target = top / f'out{end}', top / 'target'
+                    if kind == 'regular':
+                        keep(path)
+                    elif kind == 'folder':
+                        keep(path / 'sentinel')
+                    elif kind == 'fifo':
+                        os.mkfifo(path)
+                    else:
+                        if kind == 'link':
+                            keep(target)
+                        path.symlink_to(target)
+                    before = path.lstat()
+                    with patch.object(store_gen, 'seed') as seed, self.assertRaisesRegex(SystemExit, 'already exists'):
+                        store_gen.make('agent', top / 'out', top / 'root')
+                    seed.assert_not_called()
+                    self.assertFalse((top / 'root').exists())
+                    self.assertEqual((path.lstat().st_ino, path.lstat().st_mode), (before.st_ino, before.st_mode))
+                    if kind in ('regular', 'folder', 'link'):
+                        kept(self, [path / 'sentinel' if kind == 'folder' else path])
+                    if kind == 'dangling':
+                        self.assertFalse(target.exists())
+
+    def test_a_damaged_index_archive_is_not_an_active_sidecar(self):
+        with tempfile.TemporaryDirectory() as top, patch.object(store_gen, 'seed', seeded):
+            top = Path(top)
+            sentinels = keep(top / 'N-index.damaged-1/N-index', top / 'N-index.backup', top / 'N.exits-notes')
+            store_gen.make('agent', top / 'N', top / 'root')
+            kept(self, sentinels)
+
+    def test_standalone_generation_requires_a_new_root(self):
+        with tempfile.TemporaryDirectory() as top, patch.object(store_gen, 'seed') as seed:
+            top = Path(top)
+            sentinels = keep(top / 'root/seed.sock', top / 'root/w/p0/.git/config')
+            with patch.object(sys, 'argv', ['store_gen', 'agent', str(top / 'out'), '--root', str(top / 'root')]), \
+                    self.assertRaisesRegex(SystemExit, 'already exists'):
+                store_gen.main()
+            seed.assert_not_called()
+            kept(self, sentinels)
+
+    def test_the_seed_uses_a_private_socket_and_home_not_the_project_root(self):
         with tempfile.TemporaryDirectory() as top:
             top = Path(top)
-            for end in ('-wal', '-shm', '-journal'):
-                with self.subTest(end=end):
-                    sentinels = keep(top / f'out/N.sqlite{end}')
-                    with patch.object(store_gen, 'seed', seeded), self.assertRaisesRegex(SystemExit, 'already exists'):
-                        store_gen.make('agent', top / 'out/N.sqlite', top / 'root')
-                    kept(self, sentinels)
-                    self.assertFalse((top / 'out/N.sqlite').exists())
-                    sentinels[0].unlink()
+            sentinels = keep(top / 'root/seed.sock', top / 'root/seed.sock.owner-lock', top / 'root/seed.sock.b/s')
+
+            def launch(command, **options):
+                env = options['env']
+                home = Path(env['HOME'])
+                self.assertNotEqual(home, top)
+                self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(env['XDG_RUNTIME_DIR'], str(home))
+                self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', env)
+                self.assertEqual(Path(command[command.index('--socket') + 1]), home / 'seed.sock')
+                raise RuntimeError('did not start')
+
+            with patch.object(store_gen, 'folders', return_value=[]), patch.object(store_gen, 'start') as model, \
+                    patch.object(store_gen.subprocess, 'Popen', side_effect=launch) as daemon:
+                model.return_value = (model, 'unused')
+                with self.assertRaisesRegex(RuntimeError, 'did not start'):
+                    store_gen.seed('agent', top / 'store', top / 'root')
+                daemon.assert_called_once()
+                model.shutdown.assert_called_once()
+            kept(self, sentinels)
+
+    def test_a_seed_destination_filled_during_generation_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as top:
+            top = Path(top)
+            cache = top / 'seed-1-8-12.sqlite'
+
+            def fill(*args):
+                seeded(*args)
+                keep(cache)
+
+            with patch.object(store_gen, 'seed', fill), self.assertRaises(FileExistsError):
+                store_gen.make('agent', top / 'out', top / 'root', projects=1, seeds=top)
+            kept(self, [cache])
+
+    def test_an_explicit_cache_is_copied_not_overwritten_or_followed_through_a_link(self):
+        with tempfile.TemporaryDirectory() as top, patch.object(store_gen, 'seed') as seed:
+            top = Path(top)
+            seeds = top / 'seeds'
+            seeds.mkdir()
+            path = seeds / 'seed-1-8-12.sqlite'
+            path.symlink_to(top / 'missing')
+            with self.assertRaises(SystemExit):
+                store_gen.make('agent', top / 'out', top / 'root', projects=1, seeds=seeds)
+            self.assertFalse((top / 'missing').exists())
+            path.unlink()
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('CREATE TABLE bots(name, workspace)')
+                db.execute("INSERT INTO bots VALUES('p0.lead','old')")
+            before = path.read_bytes()
+            with patch.dict(os.environ, {'GIT_DIR': 'wrong'}), patch.object(store_gen.subprocess, 'run') as git:
+                made = store_gen.make('agent', top / 'out', top / 'root', projects=1, seeds=seeds)
+                self.assertNotIn('GIT_DIR', git.call_args.kwargs['env'])
+            seed.assert_not_called()
+            self.assertEqual(path.read_bytes(), before)
+            with closing(sqlite3.connect(made)) as db:
+                root, = db.execute('SELECT workspace FROM bots').fetchone()
+                self.assertEqual(Path(root), (top / 'root/w/p0').resolve())
+                self.assertTrue((Path(root) / '.agents/project.toml').exists())
 
 
 class GrowthTests(unittest.TestCase):
