@@ -54,6 +54,7 @@ async fn mock(refuse: Option<u16>) -> (u16, mpsc::UnboundedReceiver<Taken>) {
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
+            let _ = socket.set_nodelay(true);
             let taken_tx = taken_tx.clone();
             tokio::spawn(async move {
                 let (auth_tx, auth_rx) = std::sync::mpsc::channel();
@@ -722,4 +723,171 @@ async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
     assert_eq!(next, live::mic_event(&[3]).to_string());
     drop(pending);
     assert!(!conn.send_mic(&[4]));
+}
+
+/// End-to-end synthetic GPT-Live latency from 48 kHz mic capture through the
+/// real `devices.rs` processing thread, `Live`, and loopback WebSocket mock
+/// back to resampled 48 kHz speaker output (and transcript-delta barge-in).
+/// `cargo test --release -p sonny-voice -- --ignored --nocapture synthetic_live_latency`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn synthetic_live_latency() {
+    use crate::devices::SyntheticDevices;
+
+    async fn wait_nonempty(dev: &SyntheticDevices) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while dev.playing_len() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for speaker audio"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn wait_empty(dev: &SyntheticDevices) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while dev.playing_len() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for playback flush"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn report(label: &str, mut samples: Vec<Duration>) {
+        samples.sort();
+        let n = samples.len();
+        let p50 = samples[n / 2].as_secs_f64() * 1000.0;
+        let p95 = samples[(n * 95 / 100).min(n - 1)].as_secs_f64() * 1000.0;
+        let max = samples[n - 1].as_secs_f64() * 1000.0;
+        println!("{label}: n={n} p50={p50:.2} ms p95={p95:.2} ms max={max:.2} ms");
+    }
+
+    let mic_chunk: Vec<f32> = (0..1920)
+        .map(|n| 0.25 * (2.0 * std::f32::consts::PI * 300.0 * n as f32 / 48_000.0).sin())
+        .collect();
+    let reply_pcm: Vec<i16> = vec![4000i16; 960];
+    let reply_b64 = B64.encode(audio::to_bytes(&reply_pcm));
+
+    // 1. Cold start: mic capture -> WS connect + session.started -> first speaker audio out.
+    let mut cold = Vec::new();
+    for i in 0..20usize {
+        let (port, mut taken) = mock(None).await;
+        let url = url::Url::parse(&format!("ws://127.0.0.1:{port}/v1/live/sessions")).unwrap();
+        let endpoint = Endpoint::at(url, "sk-test".into()).unwrap();
+        let (link, dev) = SyntheticDevices::open(48_000, 48_000);
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let (window, window_rx) = mpsc::unbounded_channel();
+        let live = Live::new(
+            start(),
+            "gpt-live-1.1".into(),
+            Arc::new(endpoint),
+            seen_tx,
+            link,
+        );
+        let done = tokio::spawn(live.run(window_rx));
+        assert_eq!(
+            seen.recv().await,
+            Some(ToWindow::State {
+                state: State::Connecting
+            })
+        );
+        tokio::time::sleep(Duration::from_millis((i % 10) as u64 + 1)).await;
+        dev.stamp_pulled();
+        let t0 = std::time::Instant::now();
+        dev.push_mic(&mic_chunk);
+        let mut session = tokio::time::timeout(Duration::from_secs(5), taken.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _start_ev = session.next().await;
+        session.say(json!({"type": "session.started"}));
+        loop {
+            let ev = session.next().await;
+            if ev["type"] == "session.input_audio.append" {
+                break;
+            }
+        }
+        session.say(json!({"type": "session.output_audio.delta", "delta": &reply_b64}));
+        wait_nonempty(&dev).await;
+        cold.push(t0.elapsed());
+        let _ = window.send(FromWindow::Stop);
+        session.say(json!({"type": "session.closed"}));
+        let _ = done.await;
+    }
+    report("live_cold_start_mic_to_speaker", cold);
+
+    // 2. Steady-state turn + 3. Transcript-delta barge-in on an open GPT-Live session.
+    let (port, mut taken) = mock(None).await;
+    let url = url::Url::parse(&format!("ws://127.0.0.1:{port}/v1/live/sessions")).unwrap();
+    let endpoint = Endpoint::at(url, "sk-test".into()).unwrap();
+    let (link, dev) = SyntheticDevices::open(48_000, 48_000);
+    let (seen_tx, mut seen) = mpsc::unbounded_channel();
+    let (window, window_rx) = mpsc::unbounded_channel();
+    let live = Live::new(
+        start(),
+        "gpt-live-1.1".into(),
+        Arc::new(endpoint),
+        seen_tx,
+        link,
+    );
+    let done = tokio::spawn(live.run(window_rx));
+    let _ = seen.recv().await;
+    dev.stamp_pulled();
+    dev.push_mic(&mic_chunk);
+    let mut session = taken.recv().await.unwrap();
+    let _ = session.next().await;
+    session.say(json!({"type": "session.started"}));
+    loop {
+        if session.next().await["type"] == "session.input_audio.append" {
+            break;
+        }
+    }
+
+    let mut turns = Vec::new();
+    for i in 0..30usize {
+        dev.clear_playing();
+        while session.events.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis((i % 10) as u64 + 1)).await;
+        dev.stamp_pulled();
+        let t0 = std::time::Instant::now();
+        dev.push_mic(&mic_chunk);
+        loop {
+            if session.next().await["type"] == "session.input_audio.append" {
+                break;
+            }
+        }
+        session.say(json!({"type": "session.output_audio.delta", "delta": &reply_b64}));
+        wait_nonempty(&dev).await;
+        turns.push(t0.elapsed());
+    }
+    report("live_steady_mic_to_speaker", turns);
+
+    let mut barge = Vec::new();
+    for i in 0..30usize {
+        dev.stamp_pulled();
+        session.say(json!({"type": "session.output_audio.delta", "delta": &reply_b64}));
+        wait_nonempty(&dev).await;
+        while session.events.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis((i % 10) as u64 + 1)).await;
+        let t0 = std::time::Instant::now();
+        dev.push_mic(&mic_chunk);
+        loop {
+            if session.next().await["type"] == "session.input_audio.append" {
+                break;
+            }
+        }
+        session.say(
+            json!({"type": "session.input_transcript.delta", "delta": "wait", "start_ms": 100}),
+        );
+        wait_empty(&dev).await;
+        barge.push(t0.elapsed());
+    }
+    report("live_barge_in_mic_to_clear", barge);
+
+    let _ = window.send(FromWindow::Stop);
+    session.say(json!({"type": "session.closed"}));
+    let _ = done.await;
 }

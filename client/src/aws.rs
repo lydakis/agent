@@ -343,24 +343,12 @@ impl Cli {
     }
 }
 
-/// The SigV4 daily signing key for one `(day, secret)` pair on an [`Aws`]
-/// signer (whose `region` and `service` are fixed). Caching the derived
-/// [`hmac::Key`] skips 4× HMAC-SHA256 + `format!("AWS4{}")` on every 32 ms
-/// event-stream frame and repeated signed requests on the same UTC day.
-struct CachedSigningKey {
-    day: [u8; 8],
-    secret: String,
-    key: hmac::Key,
-}
-
 /// A signer: keys from the AWS chain, for one region and signing name.
 pub struct Aws {
     region: String,
     service: Box<str>,
     source: Source,
     keys: RwLock<Arc<Keys>>,
-    /// Cached daily SigV4 signing key (`day`, `secret` -> pre-keyed HMAC).
-    signing_key: RwLock<Option<CachedSigningKey>>,
     /// Single flight for re-resolution, and when it last began.
     refresh: Arc<tokio::sync::Mutex<Option<Instant>>>,
 }
@@ -489,7 +477,6 @@ impl Aws {
             service: service.into(),
             source,
             keys: RwLock::new(Arc::new(none)),
-            signing_key: RwLock::new(None),
             refresh: Arc::default(),
         }
     }
@@ -502,7 +489,6 @@ impl Aws {
             service: service.into(),
             source: Source::Environment,
             keys: RwLock::new(Arc::new(keys)),
-            signing_key: RwLock::new(None),
             refresh: Arc::default(),
         }
     }
@@ -592,31 +578,6 @@ impl Aws {
         Ok(changed)
     }
 
-    /// Signs `to_sign` with the daily SigV4 signing key for `(secret, day)`,
-    /// reusing the cached pre-keyed HMAC whenever `day` and `secret` match.
-    fn sign_with_key(&self, secret: &str, day: &[u8; 8], to_sign: &[u8]) -> String {
-        {
-            let guard = self.signing_key.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.as_ref()
-                && &cached.day == day
-                && cached.secret == secret
-            {
-                return hex(hmac::sign(&cached.key, to_sign).as_ref());
-            }
-        }
-        let key = derive_signing_key(secret, day, &self.region, &self.service);
-        let tag = hmac::sign(&key, to_sign);
-        {
-            let mut guard = self.signing_key.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(CachedSigningKey {
-                day: *day,
-                secret: secret.to_owned(),
-                key,
-            });
-        }
-        hex(tag.as_ref())
-    }
-
     /// The headers that sign one request to `url` at `now`, whose body is
     /// `payload`: its [`payload()`] or [`digest()`], or [`UNSIGNED_PAYLOAD`].
     pub fn sign(
@@ -627,7 +588,7 @@ impl Aws {
         now: SystemTime,
         payload: &str,
     ) -> Vec<(&'static str, String)> {
-        self.sign_seeded(keys, method, url, now, payload).0
+        sign(keys, &self.region, &self.service, method, url, now, payload).0
     }
 
     /// [`Aws::sign`]'s headers and the signature they carry: the seed the
@@ -640,16 +601,7 @@ impl Aws {
         now: SystemTime,
         payload: &str,
     ) -> (Vec<(&'static str, String)>, String) {
-        sign_with(
-            keys,
-            &self.region,
-            &self.service,
-            method,
-            url,
-            now,
-            payload,
-            |secret, day, to_sign| self.sign_with_key(secret, day, to_sign),
-        )
+        sign(keys, &self.region, &self.service, method, url, now, payload)
     }
 
     /// The signature of one event of a bidirectional event stream, as AWS's
@@ -666,43 +618,33 @@ impl Aws {
         date: &[u8],
         payload: &[u8],
     ) -> String {
-        let stamp_bytes = amz_date_bytes(now);
-        let stamp = std::str::from_utf8(&stamp_bytes).expect("ASCII timestamp");
-        let day: &[u8; 8] = stamp_bytes[..8].try_into().unwrap();
-        let day_str = &stamp[..8];
-        let date_hash = hex_sha256(date);
-        let payload_hash = hex_sha256(payload);
-        let date_str = std::str::from_utf8(&date_hash).expect("ASCII hex");
-        let payload_str = std::str::from_utf8(&payload_hash).expect("ASCII hex");
-        let mut to_sign = String::with_capacity(260 + self.region.len() + self.service.len());
-        to_sign.push_str("AWS4-HMAC-SHA256-PAYLOAD\n");
-        to_sign.push_str(stamp);
-        to_sign.push('\n');
-        to_sign.push_str(day_str);
-        to_sign.push('/');
-        to_sign.push_str(&self.region);
-        to_sign.push('/');
-        to_sign.push_str(&self.service);
-        to_sign.push_str("/aws4_request\n");
-        to_sign.push_str(prior);
-        to_sign.push('\n');
-        to_sign.push_str(date_str);
-        to_sign.push('\n');
-        to_sign.push_str(payload_str);
-        self.sign_with_key(&keys.secret, day, to_sign.as_bytes())
+        sign_event(keys, &self.region, &self.service, now, prior, date, payload)
     }
 }
 
-/// Derives the SigV4 daily signing HMAC key for `(secret, day, region, service)`.
-fn derive_signing_key(secret: &str, day: &[u8], region: &str, service: &str) -> hmac::Key {
-    let mut k_secret = Vec::with_capacity(4 + secret.len());
-    k_secret.extend_from_slice(b"AWS4");
-    k_secret.extend_from_slice(secret.as_bytes());
-    let k_date = mac(&k_secret, day);
-    let k_region = mac(k_date.as_ref(), region.as_bytes());
-    let k_service = mac(k_region.as_ref(), service.as_bytes());
-    let k_signing = mac(k_service.as_ref(), b"aws4_request");
-    hmac::Key::new(hmac::HMAC_SHA256, k_signing.as_ref())
+/// [`Aws::sign_event`] for `region` and `service`.
+fn sign_event(
+    keys: &Keys,
+    region: &str,
+    service: &str,
+    now: SystemTime,
+    prior: &str,
+    date: &[u8],
+    payload: &[u8],
+) -> String {
+    let stamp = amz_date(now);
+    let day = &stamp[..8];
+    let sha = |bytes: &[u8]| hex(digest::digest(&digest::SHA256, bytes).as_ref());
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256-PAYLOAD\n{stamp}\n{day}/{region}/{service}/aws4_request\n{prior}\n{}\n{}",
+        sha(date),
+        sha(payload)
+    );
+    let key = [region, service, "aws4_request"].iter().fold(
+        mac(format!("AWS4{}", keys.secret).as_bytes(), day.as_bytes()),
+        |key, part| mac(key.as_ref(), part.as_bytes()),
+    );
+    hex(mac(key.as_ref(), to_sign.as_bytes()).as_ref())
 }
 
 /// Keep whatever part of an environment key set the process inherited out
@@ -900,8 +842,8 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// `YYYYMMDDTHHMMSSZ` for `now` in UTC, stack-allocated with no heap traffic.
-fn amz_date_bytes(now: SystemTime) -> [u8; 16] {
+/// `YYYYMMDDTHHMMSSZ` for `now` in UTC.
+fn amz_date(now: SystemTime) -> String {
     let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil from days, Howard Hinnant's algorithm.
@@ -911,48 +853,15 @@ fn amz_date_bytes(now: SystemTime) -> [u8; 16] {
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let year = (yoe + era * 400 + i64::from(month <= 2)) as u32;
-    let hour = (rem / 3600) as u32;
-    let min = (rem % 3600 / 60) as u32;
-    let sec = (rem % 60) as u32;
-    let d = |n: u32| b'0' + (n % 10) as u8;
-    [
-        d(year / 1000),
-        d(year / 100),
-        d(year / 10),
-        d(year),
-        d(month / 10),
-        d(month),
-        d(day / 10),
-        d(day),
-        b'T',
-        d(hour / 10),
-        d(hour),
-        d(min / 10),
-        d(min),
-        d(sec / 10),
-        d(sec),
-        b'Z',
-    ]
-}
-
-/// `YYYYMMDDTHHMMSSZ` for `now` in UTC.
-#[cfg(test)]
-fn amz_date(now: SystemTime) -> String {
-    String::from_utf8(amz_date_bytes(now).to_vec()).expect("ASCII timestamp")
-}
-
-fn hex_sha256(bytes: &[u8]) -> [u8; 64] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let digest = digest::digest(&digest::SHA256, bytes);
-    let mut out = [0u8; 64];
-    for (i, &byte) in digest.as_ref().iter().enumerate() {
-        out[2 * i] = DIGITS[usize::from(byte >> 4)];
-        out[2 * i + 1] = DIGITS[usize::from(byte & 15)];
-    }
-    out
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1014,20 +923,21 @@ fn canonical_query(url: &url::Url) -> String {
 /// The request signature: the canonical request's digest in the string to
 /// sign, under the key derived from the secret for this day, region and
 /// service.
-#[cfg(test)]
 fn signature(secret: &str, stamp: &str, region: &str, service: &str, canonical: &str) -> String {
     let date = &stamp[..8];
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{stamp}\n{date}/{region}/{service}/aws4_request\n{}",
         hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
     );
-    let key = derive_signing_key(secret, date.as_bytes(), region, service);
-    hex(hmac::sign(&key, to_sign.as_bytes()).as_ref())
+    let key = [region, service, "aws4_request"].iter().fold(
+        mac(format!("AWS4{secret}").as_bytes(), date.as_bytes()),
+        |key, part| mac(key.as_ref(), part.as_bytes()),
+    );
+    hex(mac(key.as_ref(), to_sign.as_bytes()).as_ref())
 }
 
 /// SigV4 header signing: `host`, `x-amz-content-sha256`, `x-amz-date` and,
 /// with temporary keys, `x-amz-security-token` are signed.
-#[cfg(test)]
 fn sign(
     keys: &Keys,
     region: &str,
@@ -1037,35 +947,7 @@ fn sign(
     now: SystemTime,
     payload: &str,
 ) -> (Vec<(&'static str, String)>, String) {
-    sign_with(
-        keys,
-        region,
-        service,
-        method,
-        url,
-        now,
-        payload,
-        |secret, day, to_sign| {
-            let key = derive_signing_key(secret, day, region, service);
-            hex(hmac::sign(&key, to_sign).as_ref())
-        },
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sign_with(
-    keys: &Keys,
-    region: &str,
-    service: &str,
-    method: &str,
-    url: &url::Url,
-    now: SystemTime,
-    payload: &str,
-    hmac_sign: impl FnOnce(&str, &[u8; 8], &[u8]) -> String,
-) -> (Vec<(&'static str, String)>, String) {
-    let stamp_bytes = amz_date_bytes(now);
-    let stamp = std::str::from_utf8(&stamp_bytes).expect("ASCII timestamp");
-    let day: &[u8; 8] = stamp_bytes[..8].try_into().unwrap();
+    let stamp = amz_date(now);
     let date = &stamp[..8];
     let host = match url.port() {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
@@ -1074,7 +956,7 @@ fn sign_with(
     let mut headers: Vec<(&'static str, String)> = vec![
         ("host", host),
         ("x-amz-content-sha256", payload.to_owned()),
-        ("x-amz-date", stamp.to_owned()),
+        ("x-amz-date", stamp.clone()),
     ];
     if let Some(token) = &keys.token {
         headers.push(("x-amz-security-token", token.clone()));
@@ -1100,10 +982,7 @@ fn sign_with(
     canonical.push('\n');
     canonical.push_str(payload);
     let scope = format!("{date}/{region}/{service}/aws4_request");
-    let canonical_hash = hex_sha256(canonical.as_bytes());
-    let canonical_hash = std::str::from_utf8(&canonical_hash).expect("ASCII hex");
-    let to_sign = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{canonical_hash}");
-    let signature = hmac_sign(&keys.secret, day, to_sign.as_bytes());
+    let signature = signature(&keys.secret, &stamp, region, service, &canonical);
     headers.remove(0); // The client sends `host` itself.
     headers.push((
         "authorization",
@@ -1844,88 +1723,5 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
         );
         assert_eq!(canonical_path("/a%20b/c:d"), "/a%2520b/c%3Ad");
         assert_eq!(canonical_path(""), "/");
-    }
-
-    /// Reference uncached event-stream signature derivation, used to verify the
-    /// daily signing key cache across date rollovers and credential rotations.
-    fn uncached_sign_event(
-        keys: &Keys,
-        region: &str,
-        service: &str,
-        now: SystemTime,
-        prior: &str,
-        date: &[u8],
-        payload: &[u8],
-    ) -> String {
-        let stamp = amz_date(now);
-        let day = &stamp[..8];
-        let sha = |bytes: &[u8]| hex(digest::digest(&digest::SHA256, bytes).as_ref());
-        let to_sign = format!(
-            "AWS4-HMAC-SHA256-PAYLOAD\n{stamp}\n{day}/{region}/{service}/aws4_request\n{prior}\n{}\n{}",
-            sha(date),
-            sha(payload)
-        );
-        let key = [region, service, "aws4_request"].iter().fold(
-            mac(format!("AWS4{}", keys.secret).as_bytes(), day.as_bytes()),
-            |key, part| mac(key.as_ref(), part.as_bytes()),
-        );
-        hex(mac(key.as_ref(), to_sign.as_bytes()).as_ref())
-    }
-
-    #[test]
-    fn cached_daily_signing_key_matches_uncached_across_rollover_and_rotation() {
-        let keys_a = Keys::new(
-            "AKIDEXAMPLE".into(),
-            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
-            None,
-        );
-        let keys_b = Keys::new(
-            "AKIDROTATED".into(),
-            "differentSecretKeyForRotation1234567890".into(),
-            Some("session-token".into()),
-        );
-        // Same access key id, different secret: cache must still invalidate.
-        let keys_same_access = Keys::new(
-            "AKIDROTATED".into(),
-            "anotherSecretKeyWithSameAccessId0987654".into(),
-            None,
-        );
-        let aws = Aws::fixed("us-east-1", "bedrock", keys_a.clone());
-        let url = url::Url::parse(
-            "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.nova-2-5-sonic/invoke-with-bidirectional-stream",
-        )
-        .unwrap();
-        let empty = self::digest(b"");
-
-        // 2026-09-25T23:59:59Z and 2026-09-26T00:00:00Z (UTC midnight boundary).
-        let day1_end = rfc3339("2026-09-25T23:59:59Z").unwrap();
-        let day2_start = rfc3339("2026-09-26T00:00:00Z").unwrap();
-        let day2_later = rfc3339("2026-09-26T00:00:32Z").unwrap();
-
-        let mut prior = "a".repeat(64);
-        for (keys, now, payload) in [
-            (&keys_a, day1_end, b"frame-1".as_slice()),
-            (&keys_a, day1_end, b"frame-2".as_slice()),
-            (&keys_a, day2_start, b"frame-3-midnight".as_slice()),
-            (&keys_a, day2_later, b"frame-4-day2-hit".as_slice()),
-            (&keys_b, day2_later, b"frame-5-rotated".as_slice()),
-            (&keys_b, day2_later, b"frame-6-rotated-hit".as_slice()),
-            (
-                &keys_same_access,
-                day2_later,
-                b"frame-7-same-akid-new-secret".as_slice(),
-            ),
-        ] {
-            let expected_req = sign(keys, "us-east-1", "bedrock", "POST", &url, now, &empty);
-            let actual_req = aws.sign_seeded(keys, "POST", &url, now, &empty);
-            assert_eq!(actual_req, expected_req);
-
-            let date_hdr = b"\x05:date\x08\x00\x00\x01\xa0\xd5\xff\xa8\xa8";
-            let expected_ev =
-                uncached_sign_event(keys, "us-east-1", "bedrock", now, &prior, date_hdr, payload);
-            let actual_ev = aws.sign_event(keys, now, &prior, date_hdr, payload);
-            assert_eq!(actual_ev, expected_ev);
-            prior = actual_ev;
-        }
     }
 }
