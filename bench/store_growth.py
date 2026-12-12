@@ -109,6 +109,9 @@ FIRST_OPEN = ("a lead opened the first time since this build reads each of its p
               'items (sonny/src/main.rs read_agent), closed ones too')
 WINDOW = ("the window read walks the lead's whole context, which grows with its history until "
           'compaction (bench/store_gen.py keeps the daemon\'s window start, as grown)')
+OPEN = ('Projects reads the open agents and every lead by filter, which walks every agent\'s row '
+        '(no index on open agents or on the `.lead` name end)')
+PROJECTS = 'Projects lists every project, and this axis has 4 times as many'
 KIN = ('a lead attached with a changed `env` rewrites it on every agent it made, and theirs '
        '(daemon configure, INHERITED keys)')
 KNOWN = {
@@ -116,17 +119,18 @@ KNOWN = {
     'agents lead one run 4dd443db': (4.02, KIN),
     'agents start requests bots': (2.14, FLEET),
     'agents start bytes per request': (2.75, FLEET),
-    'agents projects requests bots': (4.0, FLEET),
-    'agents projects bytes per request': (1.6, FLEET),
-    'agents projects steps per request': (1.55, FLEET),
+    'agents projects steps per request': (3.29, OPEN),
+    'agents projects one run 66206750': (3.46, OPEN),
+    'agents projects one run 6be63958': (3.84, OPEN),
     'agents lead requests bots': (2.33, PROJECT),
     'agents lead requests history_nodes': (3.98, FIRST_OPEN),
     'agents lead requests history_items': (3.95, FIRST_OPEN),
     'store start requests bots': (1.86, FLEET),
     'store start bytes per request': (2.27, FLEET),
-    'store projects requests bots': (4.0, FLEET),
-    'store projects bytes per request': (1.6, FLEET),
-    'store projects steps per request': (1.55, FLEET),
+    'store projects bytes per request': (3.75, PROJECTS),
+    'store projects steps per request': (3.62, OPEN),
+    'store projects one run 66206750': (3.99, OPEN),
+    'store projects one run 6be63958': (3.98, OPEN),
     'store lead requests bots': (2.0, FLEET),
     'store lead bytes per request': (2.2, FLEET),
 }

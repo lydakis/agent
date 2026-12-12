@@ -117,20 +117,48 @@ impl Agent {
 /// Every agent `pattern` names, every page: one closed is done, and a
 /// window lists it under Done.
 pub async fn list(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
-    let mut listed = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let mut ask = json!({"name": pattern, "limit": 256});
-        if let Some(after) = &after {
-            ask["after"] = json!(after);
+    every(client, json!({"name": pattern, "limit": 256})).await
+}
+
+/// Every open (not closed) agent `pattern` names, every page.
+pub async fn list_open(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
+    every(client, json!({"name": pattern, "open": true, "limit": 256})).await
+}
+
+/// Every open agent `pattern` names, plus any closed agent whose turn is
+/// still running and, store-wide, every project's lead, closed or not,
+/// so a project whose agents are all closed still has its row:
+/// deduplicated and ordered by name.
+pub(crate) async fn list_live(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
+    let leads = async {
+        if pattern == crate::EVERY_PROJECT {
+            every(client, json!({"name": "*.lead*", "limit": 256})).await
+        } else {
+            Ok(Vec::new())
         }
-        let page: Page = client.request_as("bots", ask).await?;
-        listed.extend(page.bots);
-        match page.next_after {
-            Some(next) if after.as_ref() != Some(&next) => after = Some(next),
-            _ => return Ok(listed),
+    };
+    let (mut open, active, leads) = tokio::try_join!(
+        list_open(client, pattern),
+        every(
+            client,
+            json!({"name": pattern, "active": true, "limit": 256})
+        ),
+        leads,
+    )?;
+    let leads = leads
+        .into_iter()
+        .filter(|bot| crate::project::is_lead(&bot.name));
+    let mut seen: BTreeSet<String> = open.iter().map(|bot| bot.name.clone()).collect();
+    let before = open.len();
+    for bot in active.into_iter().chain(leads) {
+        if seen.insert(bot.name.clone()) {
+            open.push(bot);
         }
     }
+    if open.len() > before {
+        open.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    }
+    Ok(open)
 }
 
 /// The rows of `names`, read by name, 256 a request: the agents that
@@ -141,6 +169,35 @@ pub async fn rows(client: &Client, names: &[String]) -> agent_client::Result<Vec
         rows.extend(every(client, json!({"names": chunk, "limit": 256})).await?);
     }
     Ok(rows)
+}
+
+/// Complete an open snapshot for a window. A closed agent may still
+/// be pinned, hold a call, or connect an open task to its lead. Ask
+/// once per missing name, even for a deleted agent or a cycle.
+pub async fn missing<'a>(
+    client: &Client,
+    listed: impl Iterator<Item = &'a Agent> + Clone,
+    extra: impl Iterator<Item = &'a str>,
+) -> agent_client::Result<Vec<Agent>> {
+    let mut seen: BTreeSet<String> = listed.clone().map(|bot| bot.name.clone()).collect();
+    let mut next: Vec<_> = listed
+        .map(Agent::maker)
+        .chain(extra)
+        .filter(|name| !name.is_empty() && seen.insert((*name).to_owned()))
+        .map(str::to_owned)
+        .collect();
+    let mut found = Vec::new();
+    while !next.is_empty() {
+        let batch = rows(client, &next).await?;
+        next.clear();
+        for bot in batch {
+            if !bot.maker().is_empty() && seen.insert(bot.maker().to_owned()) {
+                next.push(bot.maker().to_owned());
+            }
+            found.push(bot);
+        }
+    }
+    Ok(found)
 }
 
 /// Every page of the `bots` listing `ask` names: a page ends at its row
@@ -194,6 +251,8 @@ pub struct Follower {
     woken: Arc<Notify>,
     /// Told when the follow reaches the present (`follow_live`).
     live: Arc<Notify>,
+    /// Whether snapshots list only open (not closed) agents.
+    open_only: bool,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -202,6 +261,21 @@ impl Follower {
     /// connection, waking `woken` when something arrives that the window
     /// has not taken.
     pub fn start(client: Arc<Client>, pattern: String, woken: Arc<Notify>) -> Self {
+        Self::start_mode(client, pattern, woken, false)
+    }
+
+    /// Like [`Follower::start`], listing only open (not closed) agents on
+    /// each snapshot so a store-wide follow does not download closed history.
+    pub fn start_open(client: Arc<Client>, pattern: String, woken: Arc<Notify>) -> Self {
+        Self::start_mode(client, pattern, woken, true)
+    }
+
+    fn start_mode(
+        client: Arc<Client>,
+        pattern: String,
+        woken: Arc<Notify>,
+        open_only: bool,
+    ) -> Self {
         let kept = Arc::new(Mutex::new(Kept {
             listing: true,
             ..Kept::default()
@@ -212,6 +286,7 @@ impl Follower {
             pattern.clone(),
             (kept.clone(), woken.clone()),
             Some(live.clone()),
+            open_only,
         ));
         Self {
             pattern,
@@ -219,6 +294,7 @@ impl Follower {
             kept,
             woken,
             live,
+            open_only,
             task,
         }
     }
@@ -259,6 +335,7 @@ impl Follower {
                         self.pattern.clone(),
                         (self.kept.clone(), self.woken.clone()),
                         None,
+                        self.open_only,
                     ));
                 }
             }
@@ -306,10 +383,10 @@ impl Follower {
     }
 }
 
-/// A connection of its own following the agents `pattern` names, with the
-/// task that takes its events to the follow; `woken` is told when
+/// A connection of its own following the open agents `pattern` names, with
+/// the task that takes its events to the follow; `woken` is told when
 /// something arrives, and when the connection goes.
-pub async fn follow_apart(
+pub async fn follow_apart_open(
     socket: &std::path::Path,
     pattern: &str,
     woken: &Arc<Notify>,
@@ -319,7 +396,7 @@ pub async fn follow_apart(
     tokio::task::JoinHandle<()>,
 )> {
     let (client, mut events) = Client::connect(socket).await.ok()?;
-    let follower = Arc::new(Mutex::new(Follower::start(
+    let follower = Arc::new(Mutex::new(Follower::start_open(
         client.clone(),
         pattern.to_owned(),
         woken.clone(),
@@ -353,6 +430,7 @@ async fn snapshot(
     pattern: String,
     (kept, woken): (Arc<Mutex<Kept>>, Arc<Notify>),
     mut live: Option<Arc<Notify>>,
+    open_only: bool,
 ) {
     if !is_glob(&pattern) {
         live = None;
@@ -366,15 +444,19 @@ async fn snapshot(
                 live = None;
             }
         }
-        if live.is_none()
-            && let Ok(listed) = list(&client, &pattern).await
-        {
-            let mut held = kept.lock().unwrap();
-            held.changes.snapshot = Some(listed);
-            held.listing = false;
-            drop(held);
-            woken.notify_one();
-            return;
+        if live.is_none() {
+            let listed = match open_only {
+                true => list_live(&client, &pattern).await,
+                false => list(&client, &pattern).await,
+            };
+            if let Ok(listed) = listed {
+                let mut held = kept.lock().unwrap();
+                held.changes.snapshot = Some(listed);
+                held.listing = false;
+                drop(held);
+                woken.notify_one();
+                return;
+            }
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_secs(30));
@@ -586,5 +668,106 @@ mod tests {
         let open = row(json!({"name": "shop.fix", "head": 4, "closed_ms": null, "unread": 2}));
         assert!(!open.closed);
         assert_eq!(open, agent("shop.fix", 4));
+    }
+
+    #[tokio::test]
+    async fn a_closed_pin_and_its_maker_are_read_once_even_in_a_cycle() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let asked = calls.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            let names = request["names"].clone();
+            let mut calls = asked.lock().unwrap();
+            calls.push(names);
+            match calls.len() {
+                1 => json!({"bots":[{"name":"shop.pin", "created_by":"shop.old", "closed_ms":1}]}),
+                2 => json!({"bots":[{"name":"shop.old", "created_by":"shop.pin", "closed_ms":1}]}),
+                _ => panic!("repeated lookup"),
+            }
+        })
+        .await;
+        let listed = [agent("shop.lead", 1)];
+        let pins = ["shop.lead", "shop.pin", "shop.gone"];
+        let extra = missing(&client, listed.iter(), pins.into_iter())
+            .await
+            .unwrap();
+        assert_eq!(extra.len(), 2);
+        assert!(extra.iter().all(|agent| agent.closed));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [json!(["shop.pin", "shop.gone"]), json!(["shop.old"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_follow_open_only_passes_open_true_on_snapshot_and_after_a_gap() {
+        let (client, follows, listings) = listing_daemon().await;
+        let woken = Arc::new(Notify::new());
+        let mut follower = Follower::start_open(client, "*.*".into(), woken.clone());
+        nth_follow(&follows, 0).await;
+        assert!(follower.heard(&json!({"event": "follow_live", "bot": "*.*"})));
+        let _ = next_snapshot(&follower, &woken).await;
+        {
+            let first = listings.lock().unwrap();
+            assert_eq!(first.len(), 3);
+            assert!(
+                first
+                    .iter()
+                    .any(|r| r["name"] == "*.*" && r["open"] == true && r["limit"] == 256)
+            );
+            assert!(
+                first
+                    .iter()
+                    .any(|r| r["name"] == "*.*" && r["active"] == true && r["limit"] == 256)
+            );
+        }
+        assert!(follower.heard(&json!({"event": "pruned", "bot": "*.*", "before": 9})));
+        let _ = next_snapshot(&follower, &woken).await;
+        let all = listings.lock().unwrap();
+        assert_eq!(all.len(), 6);
+        assert!(
+            all[3..]
+                .iter()
+                .any(|r| r["name"] == "*.*" && r["open"] == true && r["limit"] == 256)
+        );
+        assert!(
+            all[3..]
+                .iter()
+                .any(|r| r["name"] == "*.*" && r["active"] == true && r["limit"] == 256)
+        );
+    }
+
+    #[tokio::test]
+    async fn list_live_includes_closed_running_agents_without_duplicates() {
+        let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+            Some("bots") if request["open"] == true => json!({"bots": [
+                {"name": "shop.lead", "bot_id": 1},
+                {"name": "shop.worker", "bot_id": 2, "running_turn": 5}
+            ]}),
+            Some("bots") if request["active"] == true => json!({"bots": [
+                {"name": "shop.closing", "bot_id": 3, "running_turn": 9, "closed_ms": 1},
+                {"name": "shop.worker", "bot_id": 2, "running_turn": 5}
+            ]}),
+            // Every lead, a whole project closed and a lead's side chat
+            // among them.
+            Some("bots") if request["name"] == "*.lead*" => json!({"bots": [
+                {"name": "done.lead", "bot_id": 4, "closed_ms": 1},
+                {"name": "shop.lead", "bot_id": 1},
+                {"name": "shop.lead.side-1a2b", "bot_id": 5, "closed_ms": 1}
+            ]}),
+            _ => json!({}),
+        })
+        .await;
+        let listed = list_live(&client, "*.*").await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["done.lead", "shop.closing", "shop.lead", "shop.worker"]
+        );
+        assert!(listed[0].closed);
+        let listed = list_live(&client, "shop.*").await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["shop.closing", "shop.lead", "shop.worker"]);
+        assert!(listed[0].closed);
+        assert_eq!(listed[0].running_turn, Some(9));
     }
 }
