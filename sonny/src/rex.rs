@@ -16,6 +16,17 @@ use std::{
 const MAC_APP: &str =
     "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
 
+/// This terminal, not a layout preference or the installation of Rex.
+/// Nested multiplexers can retain the outer block after detaching.
+pub fn direct(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let set = |key: &str| var(key).is_some_and(|v| !v.is_empty());
+    var("TERM_PROGRAM").as_deref() == Some(std::ffi::OsStr::new("rex"))
+        && set("REX_BLOCK")
+        && !["TMUX", "STY", "ZELLIJ", "HERDR_PANE_ID", "CMUX_SURFACE_ID"]
+            .into_iter()
+            .any(set)
+}
+
 /// The rex CLI: `$REX`, else `rex` on the PATH, else the Mac app's.
 pub fn find() -> Option<PathBuf> {
     if let Some(rex) = std::env::var_os("REX").filter(|r| !r.is_empty()) {

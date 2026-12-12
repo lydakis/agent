@@ -7,12 +7,7 @@ use std::io::Write;
 const SKY: &str = "Sonny Sky";
 
 fn rex_terminal() -> bool {
-    let set = |key: &str| std::env::var_os(key).is_some_and(|v| !v.is_empty());
-    std::env::var("TERM_PROGRAM").as_deref() == Ok("rex")
-        && set("REX_BLOCK")
-        && !["TMUX", "STY", "ZELLIJ", "HERDR_PANE_ID", "CMUX_SURFACE_ID"]
-            .into_iter()
-            .any(set)
+    crate::rex::direct(&|key| std::env::var_os(key))
 }
 
 /// What this window last named in the terminal. A switch, including

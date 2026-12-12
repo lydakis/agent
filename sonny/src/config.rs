@@ -49,6 +49,8 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const OPENS: &str = "sonny.opens";
 /// The voice `/voice` speaks in, whose values are its model's.
 const VOICE: &str = "sonny.voice.voice";
+// A picker action, not a key in the shared Agent configuration.
+const REX_AUDIO: &str = "";
 const VOICE_MODEL: &str = "sonny.voice.model";
 /// Nova Sonic's voices, `matthew` its own.
 const SONIC_VOICES: &[&str] = &[
@@ -492,6 +494,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
     },
     Setting {
+        key: REX_AUDIO,
+        group: "Voice",
+        name: "Rex audio",
+        label: "mic + speaker for all direct Rex windows on this host",
+        about: "",
+        values: &[],
+        default: "choose…",
+    },
+    Setting {
         key: "sonny.voice.speaker",
         group: "Voice",
         name: "speaker",
@@ -615,6 +626,7 @@ pub const SETTINGS: &[Setting] = &[
 pub fn skill() -> String {
     let rows: Vec<String> = SETTINGS
         .iter()
+        .filter(|s| s.key != REX_AUDIO)
         .map(|setting| {
             let values = match setting.values {
                 _ if setting.key == OPENS => "`folder`, or an agent's whole name".to_owned(),
@@ -652,6 +664,7 @@ pub fn skill() -> String {
 
 /// What the keys say: open in `/config`.
 pub enum Key {
+    RexAudio,
     Stay,
     Close,
 }
@@ -724,6 +737,9 @@ impl View {
         Ok(SETTINGS
             .iter()
             .map(|setting| {
+                if setting.key == REX_AUDIO {
+                    return None;
+                }
                 // A key under a table, a table's within another's too.
                 let mut path = setting.key.split('.');
                 let first = table.get(path.next().unwrap_or_default());
@@ -881,6 +897,9 @@ impl View {
         let named = picked.is_some_and(|at| SETTINGS[at].values.is_empty());
         let set = picked.is_some_and(|at| self.values[at].is_some());
         match key.code {
+            KeyCode::Enter if picked.is_some_and(|i| SETTINGS[i].key == REX_AUDIO) => {
+                return Key::RexAudio;
+            }
             KeyCode::Left => self.step(-1),
             KeyCode::Right => self.step(1),
             KeyCode::Enter if named => {
@@ -1051,7 +1070,7 @@ mod tests {
         assert!(skill.starts_with("---\nname: sonny-config\n"));
         assert!(!skill.contains("{{"));
         assert!(skill.contains(env!("CARGO_PKG_VERSION")));
-        for setting in SETTINGS {
+        for setting in SETTINGS.iter().filter(|s| s.key != REX_AUDIO) {
             assert!(
                 skill.contains(&format!("| `{}` |", setting.key)),
                 "{}",
@@ -1081,12 +1100,30 @@ mod tests {
     }
 
     #[test]
+    fn rex_audio_is_an_action_not_a_shared_setting() {
+        let mut view = View::at(PathBuf::from("/not-a-config"));
+        find(&mut view, "Rex audio");
+        assert!(matches!(
+            view.event(&Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE
+            ))),
+            Key::RexAudio
+        ));
+        assert!(view.typing.is_none());
+        assert!(!skill().contains("| `` |"));
+    }
+
+    #[test]
     fn every_key_the_file_takes_is_listed() {
         // A key or value the reader does not take would be refused.
         let dir = std::env::temp_dir().join(format!("sonny-config-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut view = View::at(dir.join("config.toml"));
         for (at, setting) in SETTINGS.iter().enumerate() {
+            if setting.key == REX_AUDIO {
+                continue;
+            }
             let named = match (number(setting), span(setting)) {
                 // Wide enough for a text width.
                 (true, _) => "70",
@@ -1127,7 +1164,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 47);
+        assert_eq!(listed().len(), 48);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",

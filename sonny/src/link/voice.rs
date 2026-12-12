@@ -217,13 +217,17 @@ pub(super) async fn lend_with(
 /// helper runs it, carried to `machine`'s mic and speaker. Its stdin and
 /// stdout are the audio pipe; what fails is said on it, as the `link`
 /// device error, for the helper to tell the window.
-pub(super) async fn borrow(machine: &str) -> Result<(), String> {
+pub(super) async fn borrow(machine: &str, pin: Option<&str>) -> Result<(), String> {
     let mut stdout = tokio::io::stdout();
     let Some(dir) = here() else {
         let _ = write_frame(&mut stdout, &link_failed("HOME is not set")).await;
         return Ok(());
     };
-    borrow_in(&dir, machine, opening(), tokio::io::stdin(), stdout).await;
+    let mut payload = opening();
+    if let Some(pin) = pin {
+        payload["pin"] = pin.into();
+    }
+    borrow_in(&dir, machine, payload, tokio::io::stdin(), stdout).await;
     Ok(())
 }
 
@@ -254,7 +258,12 @@ pub(super) async fn borrow_in<R, W>(
     W: AsyncWrite + Unpin,
 {
     let failed = |detail: String| link_failed(&detail);
-    let (read, mut write) = match connect(dir, machine, NAME, Message::json(payload), None).await {
+    let tool = if payload.get("pin").is_some() {
+        super::destination::BOUND
+    } else {
+        NAME
+    };
+    let (read, mut write) = match connect(dir, machine, tool, Message::json(payload), None).await {
         Ok(connected) => connected,
         Err((_, detail)) => {
             let _ = write_frame(&mut stdout, &failed(detail)).await;
