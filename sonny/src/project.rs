@@ -1811,6 +1811,24 @@ mod tests {
     }
 
     #[test]
+    fn leads_share_one_rule_for_following_signals_and_asking_before_creating_sources() {
+        for name in ["lead", "superlead", "superfan"] {
+            let role = shipped(name).unwrap();
+            assert_eq!(
+                role.body
+                    .matches("always before creating a new source")
+                    .count(),
+                1,
+                "{name}"
+            );
+            assert!(
+                !role.body.contains("every one the follows tool lists"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn a_superfan_is_a_lead_and_an_existing_project_can_choose_it_in_place() {
         let lead = shipped("lead").unwrap();
         let fan = shipped("superfan").expect("Sonny ships the superfan");
