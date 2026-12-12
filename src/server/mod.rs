@@ -6086,25 +6086,51 @@ impl Service {
         }
     }
     async fn start_ready(&mut self) -> Result<()> {
-        let Some((bot, turn)) = self.store.op("next_ready", |db| db.next_ready()).await? else {
-            self.ready_hint = false;
-            return Ok(());
-        };
-        // Claims made before the look have landed: their turns start first.
-        self.claims_landed().await?;
-        // One its last turn kept and no end took (a store that refused it
-        // then, say) is taken before this one starts; a store refusing it
-        // still leaves the turn ready, as a refused start does.
-        self.take_configure(&bot).await?;
+        use agent_runtime::store::NextReady;
         let providers = self.providers.clone();
-        match self
+        let outcome = self
             .store
-            .op("start", move |db| {
-                db.start(turn, |bot, model| validate_provider(&providers, bot, model))
+            .op("next_ready", move |db| {
+                db.start_next_ready(|bot, model| validate_provider(&providers, bot, model))
             })
-            .await
-        {
-            Ok((_, steers)) => self.spawn(bot, turn, None, steers, false),
+            .await?;
+        let (bot, turn, result) = match outcome {
+            NextReady::None => {
+                self.ready_hint = false;
+                return Ok(());
+            }
+            NextReady::Started { bot, turn, steers } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                self.kept.remove(&bot);
+                self.spawn(bot, turn, None, steers, false);
+                return Ok(());
+            }
+            NextReady::Configure { bot, turn } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                self.kept.insert(bot.clone());
+                // One its last turn kept and no end took (a store that refused it
+                // then, say) is taken before this one starts; a store refusing it
+                // still leaves the turn ready, as a refused start does.
+                self.take_configure(&bot).await?;
+                let providers = self.providers.clone();
+                let started = self
+                    .store
+                    .op("start", move |db| {
+                        db.start(turn, |bot, model| validate_provider(&providers, bot, model))
+                    })
+                    .await;
+                (bot, turn, started.map(|(_, steers)| steers))
+            }
+            NextReady::Failed { bot, turn, error } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                (bot, turn, Err(error))
+            }
+        };
+        match result {
+            Ok(steers) => self.spawn(bot, turn, None, steers, false),
             Err(error) if error.code == "bot_busy" => {}
             // Nothing was written: the turn is still ready.
             Err(error) if error.code == "storage_error" => return Err(error),
@@ -8218,17 +8244,27 @@ impl Service {
                 let mut steps = self.steps.counts();
                 // Ended steps of calls still running, held till they end.
                 steps["held"] = json!({"steps": held.0, "bytes": held.1});
-                // A folder read, the process's own record and a statvfs on
-                // each temporary folder, off the run loop.
-                let ((open_files, file_limit), process, temp) = tokio::task::spawn_blocking(|| {
-                    (
-                        agent_runtime::open_files::count(),
-                        agent_runtime::footprint::read(),
-                        agent_runtime::sandbox::temporary_room(),
-                    )
-                })
-                .await
-                .unwrap_or_default();
+                // A folder read, the process's own record, a statvfs on each
+                // temporary folder, and the store's file sizes, off the run loop.
+                let stats_store = store.clone();
+                let ((open_files, file_limit), process, temp, store_stats) =
+                    tokio::task::spawn_blocking(move || {
+                        (
+                            agent_runtime::open_files::count(),
+                            agent_runtime::footprint::read(),
+                            agent_runtime::sandbox::temporary_room(),
+                            stats_store.stats(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            Default::default(),
+                            Default::default(),
+                            Default::default(),
+                            Value::Null,
+                        )
+                    });
                 let providers: serde_json::Map<String, Value> = self
                     .providers
                     .iter()
@@ -8265,7 +8301,7 @@ impl Service {
                     "transport": {"in_flight_by_shard": self.transport.loads()},
                     "providers": providers,
                     "provider_reload": self.reload.as_ref().map(|reload| &reload.last),
-                    "store": store.stats(),
+                    "store": store_stats,
                     "tokens": self.tokens.snapshot(),
                     "handles": {"waiters": waiters, "retained": retained},
                     // Daemon steps asked and not answered, those in line,
