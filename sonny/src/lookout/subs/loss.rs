@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Owner {
-    store: String,
+    pub(super) store: String,
     pub(super) id: i64,
 }
 impl Owner {
@@ -26,6 +26,7 @@ pub(super) struct Receipt {
     pub(super) owner: Owner,
     cursor: i64,
     at_ms: i64,
+    partial: bool,
     lost: Vec<Value>,
 }
 
@@ -171,6 +172,13 @@ pub(crate) fn advance(
     {
         return Err(STALE.into());
     }
+    if book
+        .authored
+        .values()
+        .any(|proven| proven.store != owner.store)
+    {
+        return Err(STALE.into());
+    }
     let previous = match &book.last {
         Some(last) if last.owner == *owner && last.cursor >= close.cursor => return Ok(false),
         Some(last) if last.owner == *owner => Some(last.cursor),
@@ -180,16 +188,18 @@ pub(crate) fn advance(
         _ => None,
     };
     let mut lost = Vec::new();
+    let mut partial = previous != close.previous;
     let before = book.active.len();
     book.active.retain(|sub| {
         if sub.outlives_close || sub.owner.is_some_and(|id| id != owner.id) {
             return true;
         }
         // Only exact, live definitions are attributed to this close.
-        if sub.owner != Some(owner.id)
-            || previous != close.previous
-            || sub.over(close.at_ms.div_euclid(1000))
-        {
+        if previous != close.previous || sub.over(close.at_ms.div_euclid(1000)) {
+            return false;
+        }
+        if sub.owner != Some(owner.id) || book.authored.get(&sub.name) != Some(owner) {
+            partial = true;
             return false;
         }
         let mut row = json!({"definition":sub.to_json()});
@@ -208,6 +218,7 @@ pub(crate) fn advance(
         owner: owner.clone(),
         cursor: close.cursor,
         at_ms: close.at_ms,
+        partial,
         lost,
     });
     write(store, bot, &book)?;
@@ -229,10 +240,10 @@ pub(crate) fn lost(
         if cursor.is_some() {
             return Err(STALE.into());
         }
-        return Ok(json!({"lost":[],"close_cursor":null}));
+        return Ok(json!({"lost":[],"close_cursor":null,"history":"unknown"}));
     };
     if last.owner.store == owner.store && last.owner.id < owner.id && cursor.is_none() {
-        return Ok(json!({"lost":[],"close_cursor":null}));
+        return Ok(json!({"lost":[],"close_cursor":null,"history":"unknown"}));
     }
     if last.owner != *owner || Some(last.cursor) != cursor {
         return Err(STALE.into());
@@ -255,7 +266,8 @@ pub(crate) fn lost(
             row["expired"] = json!(true);
         }
     }
-    let mut said = json!({"close_cursor":last.cursor,"closed_ms":last.at_ms});
+    let mut said = json!({"close_cursor":last.cursor,"closed_ms":last.at_ms,
+        "history":if last.partial{"partial"}else{"recorded"}});
     crate::served::paged(&mut said, "lost", rows, from, crate::served::PAGE_BYTES);
     Ok(said)
 }
@@ -285,7 +297,13 @@ mod tests {
         sub.owner = Some(7);
         sub.runs = runs;
         sub.made = runs.map(|_| 19);
-        subs::ensure(store, BOT, sub.clone()).unwrap();
+        let cursor = read_whole(store, BOT).unwrap().last.map(|r| r.cursor);
+        let fence = Fence {
+            owner: Owner::new("store", 7),
+            closed: false,
+            cursor,
+        };
+        subs::ensure_at(store, BOT, sub.clone(), Some(&fence)).unwrap();
         sub
     }
 
@@ -351,12 +369,35 @@ mod tests {
     }
 
     #[test]
+    fn a_new_follow_does_not_vouch_for_older_definitions_or_a_replaced_store() {
+        let store = place("unmarked");
+        let owner = Owner::new("store", 7);
+        let unmarked = crate::board::follow("shop/a", Some(7));
+        subs::ensure(&store, BOT, unmarked.clone()).unwrap();
+        let unknown = lost(&store, BOT, &owner, None, 0).unwrap();
+        assert_eq!(unknown["history"], "unknown");
+        let added = add(&store, "authored", None);
+        let other = Owner::new("other", 7);
+        assert!(advance(&store, BOT, &other, close(18, None), None).is_err());
+        advance(&store, BOT, &owner, close(19, None), None).unwrap();
+        let got = lost(&store, BOT, &owner, Some(19), 0).unwrap();
+        assert_eq!(got["history"], "partial");
+        assert_eq!(got["lost"].as_array().unwrap().len(), 1);
+        assert_eq!(got["lost"][0]["definition"], added.to_json());
+        advance(&store, BOT, &owner, close(24, Some(19)), None).unwrap();
+        let empty = lost(&store, BOT, &owner, Some(24), 0).unwrap();
+        assert_eq!(empty["history"], "recorded");
+        assert_eq!(empty["lost"], json!([]));
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_stale_tool_cannot_plant_an_edit_after_a_close_or_strand_a_new_owner() {
         let store = place("fence");
-        let original = Owner::new("first", 7);
+        let original = Owner::new("store", 7);
         add(&store, "prior", None);
         advance(&store, BOT, &original, close(23, None), None).unwrap();
-        let now = |id| Fence::listed(Some("first"), &json!({"bot_id":id})).unwrap();
+        let now = |id| Fence::listed(Some("store"), &json!({"bot_id":id})).unwrap();
         let write = |id| {
             subs::change_at(
                 &store,
@@ -375,7 +416,7 @@ mod tests {
         assert!(subs::ensure_at(&store, BOT, old.clone(), Some(&now(7))).is_err());
         assert!(!subs::replace_if(&store, BOT, old, posted).unwrap());
         assert!(subs::read(&store, BOT).is_empty());
-        let new = Owner::new("first", 9);
+        let new = Owner::new("store", 9);
         assert_eq!(lost(&store, BOT, &new, None, 0).unwrap()["lost"], json!([]));
         assert_eq!(write(9).unwrap()["added"], true);
         assert!(write(7).is_err());

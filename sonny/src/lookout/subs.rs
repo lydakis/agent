@@ -839,13 +839,46 @@ fn read_whole(store: &Path, subscriber: &str) -> Result<Book, String> {
         .get("last_close")
         .map(|v| serde_json::from_value(v.clone()).map_err(|_| unreadable()))
         .transpose()?;
-    Ok(Book { active, last })
+    let authored = value
+        .get("authored")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| unreadable()))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Book {
+        active,
+        last,
+        authored,
+    })
 }
 
 #[derive(Default)]
 struct Book {
     active: Vec<Sub>,
     last: Option<loss::Receipt>,
+    // Only the individual rows created by an authenticated call have
+    // a lineage. Editing a neighbour never vouches for an older row.
+    authored: std::collections::HashMap<String, loss::Owner>,
+}
+
+impl Book {
+    fn check(&self, fence: Option<&loss::Fence>) -> Result<(), String> {
+        if let Some(fence) = fence {
+            fence.check(self.last.as_ref())?;
+            if self.authored.values().any(|o| o.store != fence.owner.store) {
+                return Err(loss::STALE.into());
+            }
+        }
+        Ok(())
+    }
+    fn bind(&mut self, sub: &Sub, fence: Option<&loss::Fence>) {
+        self.authored.remove(&sub.name);
+        if let Some(fence) = fence
+            && sub.owner == Some(fence.owner.id)
+            && !sub.outlives_close
+        {
+            self.authored.insert(sub.name.clone(), fence.owner.clone());
+        }
+    }
 }
 
 /// Each subscriber file's revision, by subscriber.
@@ -943,9 +976,7 @@ pub fn ensure_at(
 ) -> Result<bool, String> {
     let _held = held(store)?;
     let mut book = read_whole(store, subscriber)?;
-    if let Some(fence) = fence {
-        fence.check(book.last.as_ref())?;
-    }
+    book.check(fence)?;
     if sub
         .owner
         .is_some_and(|id| book.active.iter().any(|s| s.owner.is_some_and(|o| o > id)))
@@ -961,7 +992,8 @@ pub fn ensure_at(
     if subs.iter().any(|s| s.name == sub.name) {
         return Ok(false);
     }
-    subs.insert(0, sub);
+    book.bind(&sub, fence);
+    book.active.insert(0, sub);
     write(store, subscriber, &book)?;
     Ok(true)
 }
@@ -993,9 +1025,7 @@ pub fn put_at(
 ) -> Result<bool, String> {
     let _held = held(store)?;
     let mut book = read_whole(store, subscriber)?;
-    if let Some(fence) = fence {
-        fence.check(book.last.as_ref())?;
-    }
+    book.check(fence)?;
     if sub
         .owner
         .is_some_and(|id| book.active.iter().any(|s| s.owner.is_some_and(|o| o > id)))
@@ -1015,8 +1045,14 @@ pub fn put_at(
                 return Ok(false);
             }
         }
-        Some(had) => *had = sub,
-        None => subs.insert(0, sub),
+        Some(had) => {
+            *had = sub.clone();
+            book.bind(&sub, fence);
+        }
+        None => {
+            book.bind(&sub, fence);
+            book.active.insert(0, sub);
+        }
     }
     write(store, subscriber, &book)?;
     Ok(true)
@@ -1106,6 +1142,20 @@ fn write(store: &Path, subscriber: &str, book: &Book) -> Result<(), String> {
     let mut body = json!({"subscriptions": subs.iter().map(Sub::to_json).collect::<Vec<_>>()});
     if let Some(last) = &book.last {
         body["last_close"] = json!(last);
+    }
+    if !book.authored.is_empty() {
+        let mut authored = serde_json::Map::new();
+        for sub in subs {
+            if let Some(by) = book.authored.get(&sub.name)
+                && sub.owner == Some(by.id)
+                && !sub.outlives_close
+            {
+                authored.insert(sub.name.clone(), json!(by));
+            }
+        }
+        if !authored.is_empty() {
+            body["authored"] = Value::Object(authored);
+        }
     }
     // Written whole, then moved in, so the lookout never reads half a file.
     let partial = path.with_extension(format!("json.{}.partial", std::process::id()));
@@ -1264,9 +1314,7 @@ pub fn change_at(
     // One change at a time, so two at once both land.
     let _held = held(store)?;
     let mut book = read_whole(store, subscriber)?;
-    if let Some(fence) = fence {
-        fence.check(book.last.as_ref())?;
-    }
+    book.check(fence)?;
     retain_mine(store, subscriber, owner, &mut book)?;
     let mut said = json!({});
     // What it added is all a change lists, one removed being gone: the
@@ -1325,7 +1373,8 @@ pub fn change_at(
             },
             None => {
                 changed.push(sub.clone());
-                subs.push(sub);
+                book.bind(&sub, fence);
+                book.active.push(sub);
                 write(store, subscriber, &book)?;
                 said["added"] = json!(true);
             }
@@ -3205,7 +3254,7 @@ mod tests {
                 "shop.lead",
                 &Book {
                     active: vec![sub(name).unwrap()],
-                    last: None,
+                    ..Book::default()
                 },
             )
             .unwrap();
