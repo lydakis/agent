@@ -2761,7 +2761,8 @@ async fn script(
             .flatten();
         let lent = json!({"input": input, "bot": bot, "timeout_ms": running(call).as_millis() as u64,
             "whole": whole, "store": client.store().unwrap_or_default()});
-        let answer = crate::link::call(&machine, EXEC, lent, Some(&steps)).await?;
+        let called = crate::link::call(&machine, EXEC, lent, Some(&steps));
+        let answer = crate::exec::yield_lent(&steps, called).await?;
         // Up to megabytes, so off the runtime; its owner's alone, as a
         // file saved here is.
         if let (Some(file), Some(text)) = (whole, answer["whole"].as_str()) {
