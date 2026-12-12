@@ -122,6 +122,7 @@ mod status;
 mod suggest;
 mod switch;
 mod t3;
+mod tab;
 mod table;
 mod task;
 mod template;
@@ -167,7 +168,6 @@ use ratatui::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -4858,7 +4858,8 @@ async fn run() -> Result<bool, String> {
         let _ = wipe(&mut terminal);
         let_screen_go();
     }
-    report_status("clear", "", &name);
+    let switching = result.is_ok() && app.switch_to.is_some();
+    report_status(Some("clear"), &name, app.tab.clear(switching));
     // The person quit: nothing comes back in this terminal. A `/switch`
     // or an upgrade goes on in it and says its own command.
     if result.is_ok() && app.switch_to.is_none() && app.reopen_on.is_none() {
@@ -5496,46 +5497,22 @@ fn rested_word(ended: &Value) -> String {
 /// (Ghostty, Rex, cmux) can mark this pane working, blocked or done; and
 /// the same to Herdr, which takes it from its own CLI instead. `asking`
 /// is blocked on the person's answer, not their approval.
-fn report_status(state: &str, word: &str, bot: &str) {
-    use base64::Engine;
+fn report_status(state: Option<&str>, bot: &str, bytes: &str) {
     // A side chat borrows its agent's pane, which keeps saying what the
     // agent itself is doing.
     if SIDE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    // A test says nothing to the terminal or multiplexer it is run in:
-    // what it keeps of the state, in its own home, is all it is asked.
-    if cfg!(test) {
+    if let Some(state) = state {
         used::reported(bot, state);
-        return;
+        if !cfg!(test) {
+            herdr::report(state);
+            if state == "clear" {
+                cmux::release();
+            }
+        }
     }
-    herdr::report(state);
-    used::reported(bot, state);
-    if state == "clear" {
-        cmux::release();
-    }
-    // OSC 7501 says why a program is blocked: on an approval, or on an
-    // answer the person types.
-    let mut body = match state {
-        "blocked" => "state=blocked:kind=permission".to_owned(),
-        "asking" => "state=blocked:kind=question".to_owned(),
-        _ => format!("state={state}"),
-    };
-    if state != "clear" {
-        let title = base64::engine::general_purpose::STANDARD.encode(bot);
-        body.push_str(&format!(":app=agent:title={title}"));
-    }
-    let mut stdout = std::io::stdout();
-    let _ = write!(stdout, "\x1b]7501;{body}\x1b\\");
-    // The terminal title, which Rex shows on the block: the bot's name in
-    // its project, and what it is doing, in its state's word.
-    let name = bot.split_once('.').map_or(bot, |(_, name)| name);
-    let title = match word {
-        "" => String::new(),
-        word => format!("{name} · {word}"),
-    };
-    let _ = write!(stdout, "\x1b]2;{title}\x07");
-    let _ = stdout.flush();
+    tab::send(bytes);
 }
 
 /// What Sonny's upgrade set beside the person's edits, and the folder's
@@ -7710,6 +7687,7 @@ struct App {
     rest: Option<(&'static str, String)>,
     /// What the multiplexer was last told of the agent ([`App::tab_status`]).
     told: Option<(&'static str, String)>,
+    tab: tab::Tab,
     /// Calls of the bots below this window waiting on the person, as
     /// `approvals` lists them, each with its `bot`: its tasks', and those
     /// of the leads it follows and theirs. Answered here after its own.
@@ -10239,6 +10217,7 @@ impl App {
             approvals: Vec::new(),
             rest: None,
             told: None,
+            tab: tab::Tab::new(),
             raised: Vec::new(),
             raised_read: Default::default(),
             raising: None,
@@ -27118,13 +27097,29 @@ impl App {
 
     /// The tab told the agent's state once it changes, as each frame finds.
     fn tell_status(&mut self) {
-        let status = self.tab_status();
-        if status != self.told
-            && let Some((status, word)) = status.clone()
-        {
-            self.told = Some((status, word.clone()));
-            report_status(status, &word, &self.bot);
+        if let Some((state, bytes)) = self.tab_change() {
+            report_status(state, &self.bot, &bytes);
         }
+    }
+
+    fn tab_change(&mut self) -> Option<(Option<&'static str>, String)> {
+        let status = self.tab_status();
+        let changed = status != self.told && status.is_some();
+        if changed {
+            self.told = status;
+        }
+        let state = self
+            .told
+            .as_ref()
+            .filter(|_| changed)
+            .map(|(state, _)| *state);
+        let word = self.told.as_ref().map_or("", |(_, word)| word.as_str());
+        // The sky can stay in pane history while another view is on top.
+        let sky = self.watch.as_ref().is_some_and(|w| w.sky.is_some())
+            && self.pane.as_ref().is_some_and(pane::Pane::is_card);
+        self.tab
+            .update(&self.bot, sky, state, word)
+            .map(|bytes| (state, bytes))
     }
 
     /// A frame drawn, the whole screen written again when it is stale
@@ -36051,6 +36046,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rex_names_the_agent_and_sky_even_without_a_status_change() {
+        let client = calc_daemon().await;
+        let mut lead = calc_window(&client, "calc.lead", None);
+        lead.tab = tab::Tab::in_rex();
+        assert_eq!(
+            lead.tab_change(),
+            Some((None, "\x1b]2;calc.lead\x07".into()))
+        );
+        assert!(lead.tab_change().is_none());
+        lead.input.set("/switch halves");
+        lead.submit().await;
+        lead.beside_done().await;
+        let mut next = opened_after(&mut lead, &client);
+        next.tab = tab::Tab::in_rex();
+        assert_eq!(
+            next.tab_change(),
+            Some((None, "\x1b]2;calc.halves\x07".into()))
+        );
+        next.sky();
+        assert_eq!(
+            next.tab_change(),
+            Some((None, "\x1b]2;Sonny Sky\x07".into()))
+        );
+        next.rest = Some(("done", "idle".into()));
+        let (state, bytes) = next.tab_change().unwrap();
+        assert_eq!(state, Some("done"));
+        assert!(bytes.contains("state=done:app=sonny:"));
+        assert!(!bytes.contains("]2;"));
+        assert!(next.tab_change().is_none());
+        // The sky still sits in history when it's no longer visible.
+        next.pane = None;
+        assert_eq!(
+            next.tab_change(),
+            Some((None, "\x1b]2;calc.halves · idle\x07".into()))
+        );
+        assert!(next.tab_change().is_none());
+    }
+
+    #[tokio::test]
     async fn ctrl_6_goes_back_to_the_agent_before_and_again_comes_back() {
         let client = calc_daemon().await;
         let mut lead = calc_window(&client, "calc.lead", None);
@@ -36561,6 +36595,11 @@ mod tests {
         // page did, before its own count.
         let mut opened = app(client.clone());
         opened.bot = "shop.lead".into();
+        opened.tab = tab::Tab::in_rex();
+        assert_eq!(
+            opened.tab_change(),
+            Some((None, "\x1b]2;shop.lead\x07".into()))
+        );
         opened.projects_kept = left.projects_kept.take();
         opened.open_on_picked();
         assert_eq!(opened.counts, Some(shop.counts));
