@@ -22,6 +22,7 @@ from pathlib import Path
 
 import psutil
 
+from .events import percentiles
 from .runtime_client import Client
 from .targets import file_hash
 
@@ -30,14 +31,9 @@ ENDPOINTS = {'openai': ('responses', 'https://api.openai.com/v1', 'OPENAI_API_KE
              'anthropic': ('anthropic', 'https://api.anthropic.com/v1', 'ANTHROPIC_API_KEY')}
 
 
-def percentile(values, p):
-    if not values:
-        return None
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, int(len(ordered) * p) - 1))]
-
-
 def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_turns=None):
+    if window_seconds <= 0:
+        raise ValueError('--window-seconds must be positive')
     store = out / 'state.sqlite'
     workspace = out / 'workspace'
     workspace.mkdir(parents=True)
@@ -50,22 +46,39 @@ def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_tu
                     env=os.environ.copy(), provider=provider, family=family,
                     settings={'context_items': context_items,
                               **({'keep_turns': keep_turns} if keep_turns else {})})
+    try:
+        result = measure(client, agent, out, workspace, bots, minutes, model, context_items, window_seconds, keep_turns)
+    except BaseException:
+        client.close(kill=True)
+        raise
+    client.close()
+    return result
+
+
+def measure(client, agent, out, workspace, bots, minutes, model, context_items, window_seconds, keep_turns):
     daemon = psutil.Process(client.process.pid)
     for index in range(bots):
-        client.request('create', bot=f'b{index}', workspace=str(workspace), effort='low')
+        created = client.request('create', bot=f'b{index}', workspace=str(workspace), effort='low')
+        if 'error' in created:
+            raise RuntimeError(f"create failed: {created['error']}")
     started = time.monotonic()
     deadline = started + minutes * 60
     submitted_at, sequence = {}, {}
     windows, samples = [], []
-    current = None
 
-    def new_window():
-        return dict(start_s=round(time.monotonic() - started, 1), completed=0, failed={}, latency_ms=[])
+    def window_at(elapsed):
+        index = int(elapsed // window_seconds)
+        while len(windows) <= index:
+            windows.append(dict(start_s=len(windows) * window_seconds, completed=0, failed={}, latency_ms=[]))
+        return windows[index]
 
     def submit(bot):
         sequence[bot] = sequence.get(bot, 0) + 1
         submitted_at[bot] = time.monotonic()
-        client.request('submit', bot=bot, request_id=f's{sequence[bot]}', prompt=PROMPT)
+        reply = client.request('submit', bot=bot, request_id=f's{sequence[bot]}', prompt=PROMPT)
+        if 'error' in reply:
+            # A refused submission has no terminal event to wait for.
+            raise RuntimeError(f"submit failed: {reply['error']}")
 
     def sample():
         try:
@@ -76,11 +89,15 @@ def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_tu
             pass
 
     def handle(message):
+        if message is None:
+            raise RuntimeError('daemon exited')
         if message.get('event') != 'turn_finished':
             return
         bot = message['bot']
         data = message['data']
-        latency = (time.monotonic() - submitted_at.pop(bot)) * 1000
+        received = message['_received_at']
+        current = window_at(received - started)
+        latency = (received - submitted_at.pop(bot)) * 1000
         if data['status'] == 'completed':
             current['completed'] += 1
             current['latency_ms'].append(latency)
@@ -90,29 +107,26 @@ def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_tu
         if time.monotonic() < deadline:
             submit(bot)
 
-    current = new_window()
     sample()
     for index in range(bots):
         submit(f'b{index}')
-    next_window = started + window_seconds
     next_sample = started + 10
     while submitted_at:
-        for message in client.saved:
-            handle(message)
-        client.saved.clear()
-        try:
-            handle(client.queue.get(timeout=.2))
-        except queue.Empty:
-            pass
+        # A resubmission can save more events. Drain them next time so
+        # even a fast provider gives the sampler a turn.
+        if client.saved:
+            saved, client.saved = client.saved, []
+            for message in saved:
+                handle(message)
+        else:
+            try:
+                handle(client.queue.get(timeout=.2))
+            except queue.Empty:
+                pass
         now = time.monotonic()
-        if now >= next_window:
-            windows.append(current)
-            current = new_window()
-            next_window += window_seconds
         if now >= next_sample:
             sample()
             next_sample += 10
-    windows.append(current)
     sample()
     elapsed = time.monotonic() - started
     totals = dict(completed=0, failed={}, input_tokens=0, output_tokens=0, turns=0)
@@ -132,11 +146,13 @@ def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_tu
                 break
             after = page['next_after']
     client.request('shutdown')
-    client.close()
     for window in windows:
         latency = window.pop('latency_ms')
-        window.update(p50_ms=round(percentile(latency, .5) or 0), p95_ms=round(percentile(latency, .95) or 0),
-                      max_ms=round(max(latency) if latency else 0), turns_per_s=round(window['completed'] / window_seconds, 2))
+        times = percentiles(latency)
+        duration = min(window_seconds, elapsed - window['start_s'])
+        window.update(p50_ms=round(times['p50'] or 0), p95_ms=round(times['p95'] or 0),
+                      max_ms=round(max(latency, default=0)),
+                      turns_per_s=round(window['completed'] / duration, 2) if duration > 0 else None)
     failed_by_code = {}
     for window in windows:
         for code, count in window['failed'].items():
@@ -166,6 +182,8 @@ def main():
         parser.error('run from the repository root with a new output directory under .local')
     if not (1 <= args.bots <= 1024) or not (0.1 <= args.minutes <= 60):
         parser.error('--bots must be 1 to 1024 and --minutes 0.1 to 60')
+    if args.window_seconds <= 0:
+        parser.error('--window-seconds must be positive')
     result = run(args.binary.resolve(), out, args.bots, args.minutes, args.model, args.context_items,
                  args.window_seconds, args.keep_turns)
     (out / 'result.json').write_text(json.dumps(result, indent=2))
