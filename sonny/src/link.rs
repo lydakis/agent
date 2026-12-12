@@ -25,7 +25,7 @@ use codec::{EncodedFrame, Frame, Payload};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -1450,8 +1450,9 @@ async fn session(
     // When the machine was last heard before this session, put back should
     // the session be refused.
     let prior = seen_in(dir, machine);
-    // Refused for another link protocol: never counted as connected.
-    let mut refused = false;
+    // Refused for another link protocol: never counted as connected, and
+    // a caller already let in is refused too.
+    let refused = Arc::new(AtomicBool::new(false));
     let (out, _writing) = Out::to(output);
     out.tell(&json!({"hello": {"protocol": PROTOCOL, "build": build()}}));
     // How many calls the machine takes at once, as it says.
@@ -1474,14 +1475,15 @@ async fn session(
                         Some(&codec::OtherProtocol(there)) => {
                             let why = apart(Some(there));
                             refuse(dir, machine, prior, &why);
-                            refused = true;
+                            refused.store(true, Ordering::Relaxed);
                             break why;
                         }
                         None => break format!("its SSH session ended: {e}"),
                     },
                     None => break "its SSH session ended".to_owned(),
                 };
-                if !refused && crate::scheduler::due(told, Duration::from_secs(10)) {
+                let shut = refused.load(Ordering::Relaxed);
+                if !shut && crate::scheduler::due(told, Duration::from_secs(10)) {
                     told = Some(Instant::now());
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
                 }
@@ -1489,15 +1491,15 @@ async fn session(
                     let there = hello["protocol"].as_u64();
                     // Kept on, so the machine still learns the build here
                     // and upgrades to it, but with no socket to call it by.
-                    if there != Some(PROTOCOL) && !refused {
+                    if there != Some(PROTOCOL) && !shut {
                         refuse(dir, machine, prior, &apart(there));
-                        refused = true;
+                        refused.store(true, Ordering::Relaxed);
                         if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
                             let _ = std::fs::remove_file(&path);
                         }
                         ours = None;
                     }
-                    if !refused {
+                    if !refused.load(Ordering::Relaxed) {
                         if let Some(most) = hello["lends"]["calls"].as_u64() {
                             calls.store(most, Ordering::Relaxed);
                         }
@@ -1536,12 +1538,12 @@ async fn session(
             }
             accepted = listener.accept() => {
                 if let Ok((stream, _)) = accepted {
-                    let (out, waiting, next, dir, heard, machine, calls) = (
+                    let (out, waiting, next, dir, heard, machine, calls, refused) = (
                         out.clone(), waiting.clone(), next.clone(), dir.to_owned(),
-                        heard.clone(), machine.to_owned(), calls.clone(),
+                        heard.clone(), machine.to_owned(), calls.clone(), refused.clone(),
                     );
                     tokio::spawn(async move {
-                        let link = Session { machine: &machine, dir: &dir, out, waiting, next, heard, calls };
+                        let link = Session { machine: &machine, dir: &dir, out, waiting, next, heard, calls, refused };
                         let _ = borrow(stream, link).await;
                     });
                 }
@@ -1567,7 +1569,7 @@ async fn session(
     // When it was last heard, which a session ended by its silence is not,
     // and why it ended, said first, so it is there once it is not connected.
     // A refused one said so as it was refused.
-    if !refused {
+    if !refused.load(Ordering::Relaxed) {
         let last = heard.load(Ordering::Relaxed).min(now_ms());
         let ended = json!({"at": now_ms(), "heard": last, "why": why});
         let _ = replace(&dir.join(format!("{machine}.ended")), &ended.to_string());
@@ -1607,6 +1609,7 @@ struct Session<'a> {
     next: Arc<AtomicU64>,
     heard: Arc<AtomicU64>,
     calls: Arc<AtomicU64>,
+    refused: Arc<AtomicBool>,
 }
 
 /// One connection from this machine's own programs: proved, then its call
@@ -1620,6 +1623,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         next,
         heard,
         calls,
+        refused,
     } = link;
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
@@ -1641,7 +1645,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     let most = calls.load(Ordering::Relaxed);
     let refused = {
         let mut waiting = waiting.lock().unwrap();
-        if quiet > (PING + ACK).as_millis() as u64 {
+        if refused.load(Ordering::Relaxed) || quiet > (PING + ACK).as_millis() as u64 {
             Some(not_connected(dir, machine))
         } else if waiting.len() as u64 >= most {
             Some(busy(machine, most))
@@ -3738,9 +3742,31 @@ mod tests {
         let (out, _writing) = Out::to(writes);
         let hello = reads.recv().await.unwrap().unwrap().0;
         assert_eq!(hello.value["hello"]["protocol"], PROTOCOL);
+        // A caller let in before the hello, proved after it.
+        let early = tokio::net::UnixStream::connect(dir.join("m.sock"))
+            .await
+            .unwrap();
+        let (early, mut calling) = early.into_split();
+        let mut early = BufReader::new(early);
+        let challenge = line(&mut early, 1024, None).await.unwrap().unwrap();
+        let challenge = challenge["challenge"].as_str().unwrap().to_owned();
         out.tell(&json!({"ping": true}));
         out.tell(&json!({"hello": {"protocol": PROTOCOL + 1, "lends": {"browser": true}}}));
         until(|| !dir.join("m.sock").exists()).await;
+        private(&dir.join(".proof")).unwrap();
+        std::fs::File::create(dir.join(".proof").join(&challenge)).unwrap();
+        let proof = codec::encode_control(&json!({"proof": challenge}));
+        write_frame(&mut calling, &proof).await.unwrap();
+        let called = json!({"call": {"tool": crate::browser::NAME, "payload": {}}});
+        write_frame(&mut calling, &codec::encode_control(&called))
+            .await
+            .unwrap();
+        let refused = receive(&mut early, LINE_BYTES, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(refused.value["done"]["error"]["code"], "not_connected");
         assert!(!session.is_finished(), "kept on");
         // Never heard here before, and still not.
         assert_eq!(seen_in(&dir, "m"), None);
@@ -4260,6 +4286,7 @@ mod tests {
                     next: Arc::new(AtomicU64::new(1)),
                     heard: Arc::new(AtomicU64::new(now_ms())),
                     calls: Arc::new(AtomicU64::new(8)),
+                    refused: Arc::default(),
                 };
                 let _ = borrow(stream, link).await;
             });
