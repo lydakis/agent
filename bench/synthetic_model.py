@@ -129,6 +129,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             call = f'mg-{zlib.crc32(user.encode())}'
             text, output = '', [{'type': 'function_call', 'name': 'margin', 'call_id': call,
                                  'arguments': json.dumps({'kind': 'pinned', 'id': note, 'markdown': words})}]
+        elif user.startswith('follows:') and last.get('type') != 'function_call_output':
+            call = f'follow-{zlib.crc32(user.encode())}'
+            text, output = '', [{'type': 'function_call', 'name': 'follows', 'call_id': call,
+                                 'arguments': user[8:]}]
         elif user.startswith('call:') and last.get('type') != 'function_call_output':
             # A client's declared tool, called with no arguments.
             text, output = '', [{'type': 'function_call', 'name': user[5:], 'call_id': 'c-1', 'arguments': '{}'}]

@@ -1,0 +1,124 @@
+"""One isolated, head-only observation after the matched Sonny screen.
+
+A synthetic model actually calls Sonny's tool, without a running lookout.
+Each subscriber has one follow. Ordinary lists, first (cold) receipt after
+close and repeat (warm) receipt measure submit to terminal, including the
+synthetic provider, daemon and fresh one-call process. The host's socket tap
+excludes the controller and counts operations, not store jobs. Startup is a
+separate fresh lookout over the same agents, each now closed with one new
+unprocessed follow. No comparison or threshold.
+"""
+from contextlib import closing, contextmanager
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from bench.events import percentiles
+from bench.runtime_client import node_item
+from bench.socket_client import SocketClient
+from bench.synthetic_model import start
+from bench.targets import clean_env
+
+
+@contextmanager
+def running(argv, env):
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=env)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def observe(agent, sonny, tap_factory):
+    model, url = start()
+    try:
+        with tempfile.TemporaryDirectory(prefix='receipt-', dir='/tmp') as folder:
+            env = {**clean_env(), 'HOME': folder}
+            store = Path(folder) / 'state.sqlite'
+            with closing(SocketClient(agent, store, url, 'echo', env=env)) as daemon:
+                tap = tap_factory(daemon.socket_path, Path(folder) / 'host.sock')
+                return exercise(daemon, sonny, store, env, tap)
+    finally:
+        model.shutdown()
+        model.server_close()
+
+
+def exercise(daemon, sonny, store, env, tap):
+    if not __debug__:
+        raise RuntimeError('requires assertions')
+    bots = [f'worker{i}' for i in range(24)]
+    spec = {'name': 'follows', 'description': 'Subscriptions.',
+            'parameters': {'type': 'object', 'additionalProperties': True}}
+    add = {'add': {'name': 'deploy', 'agents': ['ops.deploy']}}
+    samples = {case: [] for case in ('ordinary_list', 'cold', 'warm')}
+    ops = {case: {} for case in samples}
+    sizes = []
+
+    def book(bot):
+        return Path(str(store) + '.lookout') / f'{bot}.json'
+
+    def call(bot, key, arguments):
+        before = tap.counts()[0]
+        started = time.monotonic_ns()
+        msg = daemon.request('submit', bot=bot, request_id=key,
+                             prompt='follows:' + json.dumps(arguments))['result']['message']
+        done = daemon.finished(msg, timeout=10)
+        elapsed = (time.monotonic_ns() - started) / 1e6
+        assert done['data']['status'] == 'completed'
+        if key in samples:
+            samples[key].append(round(elapsed, 3))
+            for op, count in tap.counts()[0].items():
+                delta = count - before.get(op, 0)
+                if delta:
+                    ops[key][op] = ops[key].get(op, 0) + delta
+        event, = [e for e in daemon.followers[bot].saved if e.get('turn') == msg
+                  and e.get('event') == 'tool_completed']
+        output = node_item(daemon, bot, event['data']['output_node'])['result']['output']
+        return json.loads(output)
+
+    flags = ['--store', str(store), '--socket', tap.path]
+    deadline = time.monotonic() + 45
+    with running([sonny, 'tools', '--host', *flags], env) as host:
+        for bot in bots:
+            if host.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError('tool calls did not complete')
+            assert 'result' in daemon.request('create', bot=bot, workspace=str(store.parent), declare=[spec])
+            assert call(bot, 'add', add)['added']
+            assert call(bot, 'ordinary_list', {})['follows'][0]['name'] == 'deploy'
+            assert 'result' in daemon.request('close', bot=bot)
+            cold = call(bot, 'cold', {'lost': True})
+            assert cold['history'] == 'recorded' and cold['lost'][0]['definition']['name'] == 'deploy'
+            assert call(bot, 'warm', {'lost': True}) == cold
+            sizes.append(book(bot).stat().st_size)
+            assert call(bot, 'again', add)['added']
+            assert 'result' in daemon.request('close', bot=bot)
+
+    # Read only atomically published files. A restarted stream can have
+    # extra control traffic; its operations aren't part of the tool totals.
+    starts = {bot: json.loads(book(bot).read_text())['last_close']['cursor'] for bot in bots}
+    started = time.monotonic()
+    with running([sonny, 'lookout', *flags], env) as lookout:
+        while starts:
+            for bot, previous in list(starts.items()):
+                data = json.loads(book(bot).read_text())
+                if data['last_close']['cursor'] > previous:
+                    assert not data['subscriptions'] and len(data['last_close']['lost']) == 1
+                    del starts[bot]
+            if lookout.poll() is not None or time.monotonic() - started > 15:
+                raise RuntimeError('startup reconciliation did not complete')
+            if starts:
+                time.sleep(.002)
+        launch_ms = round((time.monotonic() - started) * 1000, 3)
+    return {'subjects': len(bots), 'launch_to_all_receipts_ms': launch_ms,
+            'receipt_file_bytes': percentiles(sizes, (50, 95)),
+            'host_ops_total': ops,
+            'submit_to_terminal_ms': {k: percentiles(v, (50, 95)) for k, v in samples.items()}}
