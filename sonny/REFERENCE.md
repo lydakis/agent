@@ -1857,7 +1857,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   `stats`, read every 30 seconds), and how many of `/background`'s
   failures you have not seen yet. It also shows [disk pressure](../docs/LOOKOUT.md#disk-pressure)
   once per affected volume, refreshing available bytes every 30 seconds
-  while open. A disk warning replaces the same temporary space warning,
+  while open. Rows arrive independently. The last warning stays visible
+  until the current scan finishes. A disk warning replaces the same temporary space warning,
   never an inode warning. Nothing is removed.
 
   ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
