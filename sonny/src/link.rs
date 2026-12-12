@@ -353,10 +353,16 @@ fn apart(there: Option<u64>) -> String {
     )
 }
 
-/// Say that the session serving `machine` in `dir` was refused, and why:
-/// it never counted as connected, so when the machine was last heard is
-/// put back as it was before the session, `prior`.
-fn refuse(dir: &Path, machine: &str, prior: Option<u64>, why: &str) {
+/// Say that the session serving `machine` in `dir` on the socket `ours`
+/// was refused, and why: it never counted as connected, so when the
+/// machine was last heard is put back as it was before the session,
+/// `prior`. Once another session took its place, that one speaks.
+fn refuse(dir: &Path, machine: &str, ours: Option<u64>, prior: Option<u64>, why: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let socket = std::fs::metadata(dir.join(format!("{machine}.sock")));
+    if socket.map(|m| m.ino()).ok() != ours {
+        return;
+    }
     let ended = json!({"at": now_ms(), "heard": prior, "why": why});
     let _ = replace(&dir.join(format!("{machine}.ended")), &ended.to_string());
     let seen = dir.join(format!("{machine}.seen"));
@@ -1474,7 +1480,7 @@ async fn session(
                         // Protocol 1's first frame: its frames are not ours.
                         Some(&codec::OtherProtocol(there)) => {
                             let why = apart(Some(there));
-                            refuse(dir, machine, prior, &why);
+                            refuse(dir, machine, ours, prior, &why);
                             refused.store(true, Ordering::Relaxed);
                             break why;
                         }
@@ -1495,7 +1501,7 @@ async fn session(
                     && there != Some(PROTOCOL)
                     && !refused.load(Ordering::Relaxed)
                 {
-                    refuse(dir, machine, prior, &apart(there));
+                    refuse(dir, machine, ours, prior, &apart(there));
                     refused.store(true, Ordering::Relaxed);
                     if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
                         let _ = std::fs::remove_file(&path);
@@ -3742,6 +3748,29 @@ mod tests {
                 format!("m is not connected: {why}; it was last connected just now")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_refused_after_another_took_its_place_leaves_that_one_be() {
+        let dir = scratch("refused-replaced");
+        std::fs::write(dir.join("m.json"), "{}").unwrap();
+        let (old, mut old_writes, mut old_reads) = dialed(&dir);
+        old_reads.recv().await.unwrap().unwrap();
+        // The machine, upgraded, dials again before the old session read a word.
+        let (new, writes, mut reads) = dialed(&dir);
+        reads.recv().await.unwrap().unwrap();
+        let (out, writing) = Out::to(writes);
+        out.tell(&json!({"ping": true, "protocol": PROTOCOL}));
+        until(|| up_in(&dir, "m")).await;
+        let seen = seen_in(&dir, "m");
+        old_writes.write_all(b"{\"ping\":true}\n").await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), old).await;
+        ended.unwrap().unwrap().unwrap();
+        assert!(up_in(&dir, "m"));
+        assert_eq!(seen_in(&dir, "m"), seen);
+        drop((out, writing));
+        let ended = tokio::time::timeout(Duration::from_secs(10), new).await;
+        ended.unwrap().unwrap().unwrap();
     }
 
     #[tokio::test]
