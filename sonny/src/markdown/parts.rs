@@ -53,7 +53,8 @@ fn code(source: &str, range: Range<usize>, mut pieces: Vec<Piece>, nested: bool)
         Piece::Source(range) => Some(range.end),
         Piece::Made(_) => None,
     })?;
-    if !fence.closed_by(source[end..range.end].trim_start_matches([' ', '>'])) {
+    // Only a closing fence follows its code: one nothing closes ends with it.
+    if source[end..range.end].trim().is_empty() {
         return None;
     }
     if !nested {
@@ -347,6 +348,8 @@ mod tests {
             "- > ```py\n  > print(1)\n  > ```\n\n",
             // A tab across the item's margin keeps the columns it has left.
             "- ~~~py\n  if True:\r\n\tprint(1)\r\n  ~~~\n\n",
+            // A tab across the margin can close one too.
+            "- ```sh\n  echo ok\n\t```\n\n",
             "- ```sh\n  ```\n\n",
             "- ```sh\n  unfinished\n\nafter\n\n",
             "> ```sh\n> lazy\nafter\n> ```\n",
@@ -359,6 +362,7 @@ mod tests {
                 ("code".into(), 2, "one\n  deeper\n".into()),
                 ("py".into(), 1, "print(1)\n".into()),
                 ("py".into(), 2, "if True:\r\n  print(1)\r\n".into()),
+                ("sh".into(), 1, "echo ok\n".into()),
             ]
         );
     }
