@@ -14,6 +14,28 @@ class SiblingTests(ModelFixture):
         done = [e for e in events if e['event'] == 'tool_completed' and e['data']['call_id'] == call_id][-1]
         return json.loads(node_item(client, bot, done['data']['node'])['result']['output'])
 
+    def test_history_in_a_single_response_shares_readers_and_records_in_order(self):
+        client = self.client('echo,history', extra=('--max-readers', '3'))
+        for bot in ('Ann', 'Bob'):
+            client.request('create', bot=bot, workspace=str(self.path))
+        other = client.request('submit', bot='Ann', request_id='a', prompt='first look')['result']['message']
+        self.assertEqual(client.finished(other)['data']['status'], 'completed')
+        # One list inside call_script is one model response. The fourth,
+        # invalid, breaks the group; a failed lookup is still in the group.
+        self.model.call_script = [[('history', {'bot': 'Ann'}), ('history', {'bot': 'Ann', 'turn': 1}),
+                                   ('history', {'bot': 'Nobody'}), ('history', {})]]
+        turn = client.request('submit', bot='Bob', request_id='b', prompt='script')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+        kinds = ('tool_started', 'tool_completed')
+        tools = [(e['event'], e['data']['call_id']) for e in events if e['event'] in kinds]
+        self.assertEqual(tools, [(kind, call) for kind in kinds for call in ('script-0', 'script-0.1', 'script-0.2')]
+                         + [(kind, 'script-0.3') for kind in kinds])
+        self.assertEqual(self.output(client, 'Bob', 'script-0')['bot'], 'Ann')
+        self.assertIn('first look', self.output(client, 'Bob', 'script-0.1')['text'])
+        self.assertEqual(self.output(client, 'Bob', 'script-0.2')['error'], 'bot_not_found')
+        self.assertEqual(self.output(client, 'Bob', 'script-0.3')['error'], 'invalid_tool_arguments')
+
     def test_an_agent_lists_and_reads_another_agents_turns(self):
         client = self.client('echo,history')
         for bot in ('Ann', 'Bob'):
@@ -29,14 +51,13 @@ class SiblingTests(ModelFixture):
                                   ('history', {'handle': f'Ann/{turns[1]}', 'bot': 'Ann'})]
         turn = client.request('submit', bot='Bob', request_id='b', prompt='script')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
-        # Same-response history calls start as one group, then record
-        # in original call order, including a failed lookup. An invalid
-        # shape after the three breaks the group.
+        # Each call is a separate model response. No start crosses the
+        # previous result even when all the tools are history reads.
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         tools = [(e['event'], e['data']['call_id']) for e in events
                  if e['event'] in ('tool_started', 'tool_completed')]
-        self.assertEqual(tools[:6], [(kind, f'script-{i}')
-                                     for kind in ('tool_started', 'tool_completed') for i in range(3)])
+        self.assertEqual(tools, [(kind, f'script-{i}') for i in range(7)
+                                 for kind in ('tool_started', 'tool_completed')])
         # Newest first, numbered as Ann's history numbers them.
         listed = self.output(client, 'Bob', 'script-0')
         self.assertEqual(listed['bot'], 'Ann')

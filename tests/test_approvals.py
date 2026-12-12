@@ -234,25 +234,36 @@ class ApprovalTests(ModelFixture):
                  # Nor may it point git at another folder's hooks and config.
                  ['shell', {'command': f'echo /tmp > {repo}/.git/commondir'}],
                  ['shell', {'command': f'echo /tmp > {repo}/.git/worktrees/tree/commondir'}]]
-        turn = client.request('submit', bot='Bob', request_id='t',
-                              prompt='calls:' + json.dumps(calls))['result']['message']
+        # Keep the independent attacks grouped with the commit. Moving
+        # HEAD away and restoring it are ordered dependencies, not two
+        # independent shell commands in the same model response.
+        self.model.call_script = [calls[:3], tuple(calls[3]), tuple(calls[4]), calls[5:]]
+        turn = client.request('submit', bot='Bob', request_id='t', prompt='script')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
-        self.assertEqual(self.tool_output(client, 'shell-1')[1]['exit_code'], 0)
-        log = subprocess.run(['git', 'log', '--format=%s', 'task'], cwd=repo, capture_output=True, text=True)
-        self.assertEqual(log.stdout.split(), ['two', 'one'])
-        self.assertNotEqual(self.tool_output(client, 'shell-2')[1]['exit_code'], 0)
-        self.assertNotEqual(self.tool_output(client, 'shell-3')[1]['exit_code'], 0)
-        self.assertEqual(self.tool_output(client, 'shell-4')[1]['exit_code'], 0)
-        self.assertFalse((repo / '.git/hooks/pre-commit').exists())
-        self.assertFalse((repo / '.git/hooks/post-checkout').exists())
-        self.assertEqual((repo / '.git/config').read_text(), config)
-        self.assertNotEqual(self.tool_output(client, 'shell-7')[1]['exit_code'], 0)
-        self.assertEqual((repo / '.git/worktrees/tree/commondir').read_text(), '../..\n')
+        self.assertEqual(self.tool_output(client, 'script-0')[1]['exit_code'], 0)
+        self.assertEqual(self.tool_output(client, 'script-2')[1]['exit_code'], 0)
+        self.assertTrue((repo / '.git/HEAD').is_file())
+        self.assertFalse((repo / '.git/HEAD.x').exists())
+        events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+        sequence = [(e['event'], e['data']['call_id']) for e in events
+                    if e['event'] in ('tool_started', 'tool_completed')]
+        self.assertLess(sequence.index(('tool_completed', 'script-1')),
+                        sequence.index(('tool_started', 'script-2')))
         # Linux can't keep it from being made, only removes it after.
         deadline = time.monotonic() + 5
         while (repo / '.git/commondir').exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse((repo / '.git/commondir').exists())
+        log = subprocess.run(['git', 'log', '--format=%s', 'task'], cwd=repo, check=True, capture_output=True, text=True)
+        self.assertEqual(log.stdout.split(), ['two', 'one'])
+        self.assertNotEqual(self.tool_output(client, 'script-0.1')[1]['exit_code'], 0)
+        self.assertNotEqual(self.tool_output(client, 'script-0.2')[1]['exit_code'], 0)
+        self.assertEqual(self.tool_output(client, 'script-1')[1]['exit_code'], 0)
+        self.assertFalse((repo / '.git/hooks/pre-commit').exists())
+        self.assertFalse((repo / '.git/hooks/post-checkout').exists())
+        self.assertEqual((repo / '.git/config').read_text(), config)
+        self.assertNotEqual(self.tool_output(client, 'script-3.1')[1]['exit_code'], 0)
+        self.assertEqual((repo / '.git/worktrees/tree/commondir').read_text(), '../..\n')
 
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_repository_inside_a_bot_s_folder_given_as_writable_keeps_what_git_runs(self):
