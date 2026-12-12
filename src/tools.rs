@@ -4072,6 +4072,20 @@ impl Cord {
             result = run => result,
         }
     }
+
+    /// [`until_pulled`](Self::until_pulled), but the daemon's stop, once
+    /// begun, is `run`'s to end: a command ends itself with what it wrote.
+    pub async fn until_paused<T, F>(mut self, run: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.check()?;
+        tokio::select! {
+            biased;
+            Ok(()) = self.0.changed() => Err(stopped_by_pause()),
+            result = run => result,
+        }
+    }
 }
 
 /// How a command the daemon's stop came before answers.

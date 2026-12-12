@@ -1026,16 +1026,103 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
         said = self.output('calc.lead', turn)
         # The next host ran the script again: the first step's result came
-        # from its journal, the step cut off was not run again, and the
-        # script went on from there.
+        # from its journal, the step the daemon kept running was rejoined
+        # and read whole, and the script went on from there.
         self.assertTrue(said.startswith('Script completed\n'), said)
-        self.assertTrue(said.endswith("Output:\ntools.shell was cut off when Sonny's tool host restarted: "
-                                      'it may have done its work, and was not run again\ndone'), said)
+        self.assertTrue(said.endswith('Output:\nslow ran\ndone'), said)
         ran = (self.path / 'ran').read_text().split()
-        self.assertEqual((ran.count('a'), ran.count('c')), (1, 1), ran)
+        self.assertEqual(ran, ['a', 'b', 'c'])
         # Its journal, kept beside the store, is gone with its answer.
         self.assertTrue((self.path / 'state.sqlite.exec').is_dir())
         self.assertEqual(list((self.path / 'state.sqlite.exec').glob('*.jsonl')), [])
+
+    def test_a_yielded_script_runs_on_after_its_host_crashes_and_its_handle_gets_the_whole_result(self):
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
+                'await tools.shell({command: "echo a >> ran"});\n'
+                'try { await tools.shell({command: "touch slow; sleep 3; echo b >> ran"}); text("slow ran"); }\n'
+                'catch (e) { text(e.message); }\n'
+                'await tools.shell({command: "echo c >> ran"});\n'
+                'text("done");')
+        waited = []
+
+        def respond(request, user):
+            outputs = [i['output'] for i in request['input']
+                       if i.get('type') in ('function_call_output', 'custom_tool_call_output')]
+            if not outputs:
+                return [['exec', code]]
+            if len(outputs) == 1:
+                handle = json.loads(outputs[0])['handle']
+                return [['wait', {'handles': [handle], 'timeout_ms': 60000}]]
+            waited.append(json.loads(outputs[1]))
+            return 'done'
+        self.model.respond = respond
+        made = dict(tools=['echo', 'shell', 'wait'], declare=[script], settings={'steps_only': ['*']})
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', **made)
+        old = self.host()
+        self.keeps_its_tools(old, 'calc.lead', **made)
+        turn = self.daemon.request('submit', bot='calc.lead', request_id='go', prompt='go')['result']['message']
+        deadline = time.monotonic() + 30
+        while not (self.path / 'slow').exists():
+            self.assertLess(time.monotonic(), deadline, 'the slow step never started')
+            time.sleep(.05)
+        # The call was handed back already: the model waits on its handle
+        # when the host dies mid-step, and a new one starts.
+        old.kill()
+        old.wait(timeout=10)
+        self.host()
+        self.assertEqual(self.daemon.finished(turn, 60)['data']['status'], 'completed')
+        # The handle answers with the whole script: replayed from its
+        # journal, the step that ran on rejoined, each step run once.
+        (handle, result), = waited[0]['results'].items()
+        whole = result['answer']
+        self.assertTrue(whole.startswith('Script completed\n'), whole)
+        self.assertTrue(whole.endswith('Output:\nstarted\nslow ran\ndone'), whole)
+        ran = (self.path / 'ran').read_text().split()
+        self.assertEqual(ran, ['a', 'b', 'c'])
+        self.assertEqual(list((self.path / 'state.sqlite.exec').glob('*.jsonl')), [])
+
+    def test_a_step_a_daemon_restart_cut_off_comes_back_with_what_it_wrote(self):
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        code = ('await tools.shell({command: "echo a >> ran"});\n'
+                'const r = await tools.shell({command: "echo partial; touch slow; sleep 30; echo b >> ran"});\n'
+                'text(r.content[0].text);\n'
+                'await tools.shell({command: "echo c >> ran"});\n'
+                'text("done");')
+
+        def respond(request, user):
+            outputs = [i for i in request['input'] if i.get('type') in ('function_call_output', 'custom_tool_call_output')]
+            return [['exec', code]] if not outputs else 'done'
+        self.model.respond = respond
+        made = dict(tools=['echo', 'shell'], declare=[script], settings={'steps_only': ['*']})
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', **made)
+        self.keeps_its_tools(self.host(), 'calc.lead', **made)
+        turn = self.daemon.request('submit', bot='calc.lead', request_id='go', prompt='go')['result']['message']
+        deadline = time.monotonic() + 30
+        while not (self.path / 'slow').exists():
+            self.assertLess(time.monotonic(), deadline, 'the slow step never started')
+            time.sleep(.05)
+        # Stopped for an upgrade, with no grace, and started again where
+        # it listened: the tool host connects again.
+        self.assertTrue(self.daemon.request('shutdown', grace_ms=0)['result']['shutting_down'])
+        self.assertEqual(self.daemon.process.wait(timeout=10), 0)
+        self.daemon = SocketClient(self.binary, self.store, self.url, 'echo', socket_path=self.daemon.socket_path)
+        self.addCleanup(self.daemon.close)
+        self.daemon.request('inspect', bot='calc.lead')
+        self.daemon.turns[turn] = 'calc.lead'
+        self.assertEqual(self.daemon.finished(turn, 60)['data']['status'], 'completed')
+        said = self.output('calc.lead', turn)
+        # The step the stop cut off was not run again: the script read what
+        # it wrote before the stop, and went on, its next step, sent as the
+        # daemon stopped, running once the daemon was back.
+        self.assertTrue(said.startswith('Script completed\n'), said)
+        stepped = json.loads(said.split('Output:\n', 1)[1].removesuffix('\ndone'))
+        self.assertEqual((stepped['error'], stepped['stdout'].strip()), ('daemon_shutdown', 'partial'), stepped)
+        self.assertEqual((self.path / 'ran').read_text().split(), ['a', 'c'])
 
     def test_a_script_s_pictures_reach_the_model_in_order_with_its_text(self):
         server = Path(__file__).with_name('mcp_server.py')

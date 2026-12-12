@@ -879,6 +879,22 @@ fn mcp_access(annotations: &Value) -> Option<&'static str> {
     }
 }
 
+/// How a step of `name` the daemon answered with `reply` ended, as the
+/// MCP `CallToolResult` a script reads: refused, by its gates or by what
+/// ended it first, says how and after how long, as a step put to the gate
+/// first says.
+fn step_ended(name: &str, reply: &Value, began: Instant) -> crate::mcp::Called {
+    if reply["decision"] != "deny" {
+        return stepped(reply);
+    }
+    let text = not_approved(&format!("tools.{name}"), reply, began);
+    let json = json!({"content": [{"type": "text", "text": text}], "isError": true});
+    crate::mcp::Called {
+        json: json.to_string(),
+        is_error: true,
+    }
+}
+
 /// A step's reply, `{"output", "failed", "parts"?}`, as the MCP
 /// `CallToolResult` a script reads.
 fn stepped(reply: &Value) -> crate::mcp::Called {
@@ -960,6 +976,10 @@ pub struct Steps {
     commanded: bool,
     /// Sonny's own tools the agent has, which its script calls as steps.
     own: Option<Own>,
+    /// Its script's journal, which keeps the id of each step a call runs
+    /// as: the host runs the script again when the daemon goes away or
+    /// holds its work, and a step cut short so is rejoined, or run, then.
+    journal: Option<Arc<Journal>>,
 }
 
 /// What Sonny answers a call of one of its tools with: the call's output,
@@ -1068,6 +1088,7 @@ impl Steps {
             one: Default::default(),
             commanded: false,
             own: None,
+            journal: None,
         }
     }
 
@@ -1143,8 +1164,15 @@ impl Steps {
     /// Run the agent's own tool `name` as a step of this call: its daemon
     /// decides it as the same call from the model, runs it and records it,
     /// and the result comes back as an MCP `CallToolResult`. Steps of one
-    /// call go one at a time, as the daemon takes them.
-    pub async fn run(&self, name: &str, arguments: Value) -> Result<crate::mcp::Called, String> {
+    /// call go one at a time, as the daemon takes them. The journal keeps
+    /// the step's id as the script's call `n` before it is sent, so a host
+    /// that runs the script again can rejoin it ([`Steps::rejoin`]).
+    pub async fn run(
+        &self,
+        n: u64,
+        name: &str,
+        arguments: Value,
+    ) -> Result<crate::mcp::Called, String> {
         let Via::Daemon {
             client,
             bot,
@@ -1160,22 +1188,67 @@ impl Steps {
             self.run,
             self.next.fetch_add(1, Ordering::SeqCst) + 1
         );
+        if let Some(journal) = &self.journal {
+            journal.step(n, &step);
+        }
         let asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
             "step": step, "name": name, "arguments": arguments});
         let began = Instant::now();
-        let reply = (client.request("run_step", asked).await)
+        let reply = (self.answer("run_step", client, asked).await)
             .map_err(|error| format!("tools.{name} did not run {}: {error}", after(began)))?;
-        // Refused, by its gates or by what ended it first: how, and after
-        // how long, as a step put to the gate first says.
-        if reply["decision"] == "deny" {
-            let text = not_approved(&format!("tools.{name}"), &reply, began);
-            let json = json!({"content": [{"type": "text", "text": text}], "isError": true});
-            return Ok(crate::mcp::Called {
-                json: json.to_string(),
-                is_error: true,
-            });
+        Ok(step_ended(name, &reply, began))
+    }
+
+    /// The daemon's answer to step request `op`: none at all, for a script
+    /// kept in a journal, when the daemon went away, stops or is paused, as
+    /// its host then stops the script and runs it again later.
+    async fn answer(
+        &self,
+        op: &str,
+        client: &Client,
+        asked: Value,
+    ) -> Result<Value, agent_client::Error> {
+        match client.request(op, asked).await {
+            Err(error)
+                if self.journal.is_some()
+                    && matches!(
+                        error.code.as_str(),
+                        "daemon_disconnected" | "daemon_draining" | "daemon_paused"
+                    ) =>
+            {
+                std::future::pending().await
+            }
+            answered => answered,
         }
-        Ok(stepped(&reply))
+    }
+
+    /// Rejoin `step`, which ran `name` for this call when the host that
+    /// answered it before this one stopped: the daemon keeps a step
+    /// running while its call waits, or keeps its end, and tells it here
+    /// as [`Steps::run`] would have. None when the daemon never started
+    /// it, which may run now; an error when it started and its end is lost.
+    pub async fn rejoin(
+        &self,
+        step: &str,
+        name: &str,
+    ) -> Result<Option<crate::mcp::Called>, String> {
+        let Via::Daemon {
+            client,
+            bot,
+            turn,
+            call_id,
+        } = &self.via
+        else {
+            return Err(format!("tools.{name} runs only on this machine"));
+        };
+        let _one = self.one.lock().await;
+        let asked = json!({"bot": bot, "turn": turn, "call_id": call_id, "step": step});
+        let began = Instant::now();
+        let reply = match self.answer("rejoin_step", client, asked).await {
+            Err(error) if error.code == "step_not_started" => return Ok(None),
+            reply => reply.map_err(|e| e.to_string())?,
+        };
+        Ok(Some(step_ended(name, &reply, began)))
     }
 
     /// Why the agent's daemon refuses `name` as a step of this call, in
@@ -1752,7 +1825,10 @@ async fn run_keeping(
         pictures: Arc::default(),
         calls: Arc::default(),
         halt: Arc::default(),
-        steps: steps.map(Arc::new),
+        steps: steps.map(|mut steps| {
+            steps.journal = journal.clone();
+            Arc::new(steps)
+        }),
         clock: Clock::new(started + timeout, started + left.min(CALL_BOUND)),
         yielding: Arc::default(),
         at_once: Arc::new(tokio::sync::Semaphore::new(CALLS)),
@@ -3269,7 +3345,8 @@ impl Run {
     /// depends only on what it is given and in what order. An earlier
     /// run's results come first, from the journal, checked against the
     /// calls it makes again; then those of the calls a restart cut off,
-    /// as errors; then the live ones as they come.
+    /// as errors; then the live ones as they come, among them those of
+    /// the daemon steps a restart cut off, rejoined.
     async fn drive(&self, context: &Context, code: &str) -> Ended {
         let begun = context.with(|ctx| {
             self.globals(&ctx)
@@ -3307,7 +3384,7 @@ impl Run {
                 };
             }
             let made = std::mem::take(&mut *self.shared.made.lock().unwrap());
-            let mut fresh = Vec::new();
+            let (mut fresh, mut rejoined) = (Vec::new(), Vec::new());
             {
                 let replay = self
                     .journal
@@ -3321,8 +3398,11 @@ impl Run {
                     });
                     match before {
                         Some(((was, hashed), answered)) if *was == tool && *hashed == hash => {
-                            if !answered {
-                                cut.push_back((n, tool));
+                            let step = replay.as_ref().and_then(|replay| replay.steps.get(&n));
+                            match step {
+                                _ if answered => {}
+                                Some(step) => rejoined.push((n, tool, arguments, step.clone())),
+                                None => cut.push_back((n, tool)),
                             }
                         }
                         Some(_) => return diverged(&format!("tools.{tool}")),
@@ -3345,11 +3425,19 @@ impl Run {
                 for (n, tool, arguments, _) in fresh {
                     let (caller, given) = (self.caller(), given.clone());
                     let call = self.host.spawn(async move {
-                        let (raw, counted, place) = caller.call(tool, arguments).await;
+                        let (raw, counted, place) = caller.call(n, tool, arguments).await;
                         let _ = given.send((n, raw, counted, place));
                     });
                     flying.insert(n, Abort(call));
                 }
+            }
+            for (n, tool, arguments, step) in rejoined {
+                let (caller, given) = (self.caller(), given.clone());
+                let call = self.host.spawn(async move {
+                    let (raw, counted, place) = caller.rejoin(n, tool, arguments, step).await;
+                    let _ = given.send((n, raw, counted, place));
+                });
+                flying.insert(n, Abort(call));
             }
             let replayed = (self.journal.as_ref()).and_then(|journal| journal.next_result());
             let next = match replayed {
@@ -3590,13 +3678,61 @@ impl Caller {
     /// Call the tool `id` names: `{"ok": CallToolResult}` or `{"error"}`,
     /// as JSON for the script, and what the call counts under among its
     /// calls, if it reached a tool.
-    async fn call(&self, id: String, arguments: String) -> (String, Option<String>, Option<Place>) {
+    async fn call(
+        &self,
+        n: u64,
+        id: String,
+        arguments: String,
+    ) -> (String, Option<String>, Option<Place>) {
         let (mut counted, mut place) = (None, None);
-        let raw = match self.called(id, arguments, &mut counted, &mut place).await {
+        let raw = match self
+            .called(n, id, arguments, &mut counted, &mut place)
+            .await
+        {
             Ok(called) => format!("{{\"ok\":{}}}", called.json),
             Err(error) => json!({"error": error}).to_string(),
         };
         (raw, counted, place)
+    }
+
+    /// Rejoin daemon `step`, which ran call `n` of `tool` when the host
+    /// that ran the script before stopped: its result as [`Caller::call`]
+    /// gives it. One the daemon never started runs now, with `arguments`;
+    /// one whose end it lost is told the line a call cut off by the
+    /// restart is.
+    async fn rejoin(
+        &self,
+        n: u64,
+        tool: String,
+        arguments: String,
+        step: String,
+    ) -> (String, Option<String>, Option<Place>) {
+        let Some(steps) = self.steps.clone() else {
+            return (cut_off(&tool), None, None);
+        };
+        let place = self.place().await.ok();
+        let stopped = self.clock.stop();
+        let name = tool.clone();
+        let rejoined = Abort(
+            self.host
+                .spawn(async move { steps.rejoin(&step, &name).await }),
+        )
+        .await;
+        drop(stopped);
+        match rejoined
+            .map_err(|e| e.to_string())
+            .and_then(|rejoined| rejoined)
+        {
+            Ok(Some(called)) => {
+                *self.calls.lock().unwrap().entry(tool.clone()).or_default() += 1;
+                (format!("{{\"ok\":{}}}", called.json), Some(tool), place)
+            }
+            Ok(None) => {
+                drop(place);
+                self.call(n, tool, arguments).await
+            }
+            Err(_) => (cut_off(&tool), None, place),
+        }
     }
 
     /// A place among the script's calls in flight.
@@ -3606,6 +3742,7 @@ impl Caller {
 
     async fn called(
         &self,
+        n: u64,
         id: String,
         arguments: String,
         counted: &mut Option<String>,
@@ -3647,7 +3784,7 @@ impl Caller {
                     Some(machine) => {
                         (steps.run_on(&machine, &id, arguments, schema.as_deref())).await
                     }
-                    None => steps.run(&id, arguments).await,
+                    None => steps.run(n, &id, arguments).await,
                 }
             }))
             .await;
