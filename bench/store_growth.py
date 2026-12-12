@@ -147,7 +147,8 @@ def statements(path):
 
 def run(args, store, root, name):
     """The steps on one store; each step's counts."""
-    work = Path(args.out) / name
+    # Absolute: the window runs in a project's folder.
+    work = Path(args.out).resolve() / name
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     home = work / 'home'
@@ -205,9 +206,13 @@ def run(args, store, root, name):
         measure('status', b'/status\r', card=has('idle'))
         os.write(window.fd, ESC)
         window.expect(composer=has('Message')).wait(30)
-        measure('scroll', lambda: [os.write(window.fd, PAGE_UP) or time.sleep(.3) for _ in range(3)] and None)
-        measure('type', lambda: [os.write(window.fd, c.encode()) or time.sleep(.05) for c in 'growth check']
-                and window.expect(typed=composer_reads('growth check')))
+        def scroll():
+            for _ in range(3):
+                before = window.shown()
+                window.press(PAGE_UP, moved=lambda lines, before=before: lines != before).wait(30)
+
+        measure('scroll', scroll)
+        measure('type', b'growth check', typed=composer_reads('growth check'))
         measure('idle', lambda: time.sleep(args.idle))
     finally:
         if window:
@@ -315,7 +320,8 @@ def main():
     sizes = {'N': {}, 'lead': {'lead': N['lead_turns'] * args.k}, 'agents': {'per': N['agents'] * args.k},
              'store': {'k': args.k}}
     results = {}
-    for name in ['N', 'grown'] + args.axes.split(','):
+    axes = args.axes.split(',')
+    for name in ['N', 'grown'] + axes:
         if name == 'grown':
             # N grown by the daemon alone, which the generated N must match.
             store = store_gen.make(args.agent, out / 'grown.sqlite', root, projects=N['projects'],
@@ -329,14 +335,14 @@ def main():
               file=sys.stderr)
     (out / 'counts.json').write_text(json.dumps(results, indent=1))
     found = {}
-    for axis in args.axes.split(','):
+    for axis in axes:
         found.update(growth(axis, results['N'], results[axis]))
-    failed, warned = judged(found)
+    failed, warned = judged(found, {key: v for key, v in KNOWN.items() if key.split()[0] in axes})
     failed = undeclared(results) + failed + unlike(results['N'], results['grown'])
     table = [f'## Store growth, N against {args.k} times N', '',
              '| Axis | Step | Requests | | Bytes sent | | SQLite steps | |',
              '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
-    for axis in args.axes.split(','):
+    for axis in axes:
         for step in results['N']:
             a, b = results['N'][step], results[axis][step]
             table.append(f'| {axis} | {step} | ' + ' | '.join(

@@ -7,7 +7,8 @@ From bench/load_profile.json: its projects with an open lead, its agents
 spread over them, each lead's history its median length; K times that
 multiplies the projects, and so the agents and every row, keeping each
 agent's and each turn's shape (the profile's `scaling`). --deep also makes
-each lead's history K times as long. --scale makes all of it smaller, to
+each lead's history at least K times as long (histories double as they
+grow; the table says how long each got). --scale makes all of it smaller, to
 try the script out.
 
 The steps are bench.store_growth's, on the release daemon, each timed from
@@ -18,7 +19,9 @@ each step K times slower or more by half; exits 0 either way.
 """
 import argparse
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -41,7 +44,7 @@ def main():
     p.add_argument('--agent', required=True)
     p.add_argument('--sonny', required=True)
     p.add_argument('--k', type=int, default=3)
-    p.add_argument('--deep', action='store_true', help='each lead\'s history K times as long too')
+    p.add_argument('--deep', action='store_true', help='each lead\'s history at least K times as long too')
     p.add_argument('--scale', type=float, default=1.0)
     p.add_argument('--idle', type=int, default=store_growth.IDLE)
     p.add_argument('--out', default='.local/large-store')
@@ -51,19 +54,24 @@ def main():
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     size = sizes(args.scale)
-    results, stores = {}, {}
+    results, stores, turns = {}, {}, {}
+    lead = size['lead']
     for name, k in (('1x', 1), (f'{args.k}x', args.k)):
-        lead = size['lead'] * (k if args.deep else 1)
+        # A lead's history doubles as it grows, so K times is of what 1x got.
         store = store_gen.make(args.agent, out / f'{name}.sqlite', args.root, projects=size['projects'],
-                               seeds=out / 'seeds', lead=lead, per=size['per'], k=k)
+                               seeds=out / 'seeds', lead=lead * (k if args.deep else 1), per=size['per'], k=k)
         stores[name] = store.stat().st_size
+        with closing(sqlite3.connect(store)) as db:
+            turns[name] = db.execute("SELECT MIN(n) FROM (SELECT COUNT(*) n FROM turns WHERE bot GLOB '*.lead' "
+                                     'GROUP BY bot)').fetchone()[0]
+        lead = turns['1x']
         results[name] = store_growth.run(args, store, Path(args.root), name)
     (out / 'times.json').write_text(json.dumps(results, indent=1))
     small, big = results.values()
     one, many = results
-    lines = [f'## Large store: {size["projects"]} projects of {size["per"]} agents, leads {size["lead"]} turns'
-             f'{" (times K too)" if args.deep else ""}', '',
-             f'Stores: {one} {stores[one] >> 20} MiB, {many} {stores[many] >> 20} MiB.', '',
+    lines = [f'## Large store: {size["projects"]} projects of {size["per"]} agents', '',
+             f'Stores: {one} {stores[one] >> 20} MiB, leads {turns[one]} turns; '
+             f'{many} {stores[many] >> 20} MiB, leads {turns[many]} turns.', '',
              f'| Step | {one} seconds | {many} seconds | {one} requests | {many} requests |',
              '| --- | ---: | ---: | ---: | ---: |']
     slower = []
