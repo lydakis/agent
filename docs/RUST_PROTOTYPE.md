@@ -1797,7 +1797,8 @@ store opens into a folder made for it alone, `STORE-index.damaged-N`, kept
 as it was, and a fresh index is built in the background while searches
 walk. While the parts move, `STORE-index.aside` records the store (device
 and inode) and the folder, written whole beside it and then named, so a
-stop leaves a whole record or none; one found as the store opens is finished first,
+stop leaves a whole record or none; each step reaches the disk, folders
+included, before the next; one found as the store opens is finished first,
 so a set is never split. A record that isn't plainly this store's, a part
 that is not a regular file of the store's owner (a healthy index's too), a
 destination taken, a look or a move that fails leaves everything in place,

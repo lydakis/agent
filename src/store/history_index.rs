@@ -82,6 +82,17 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
     let private = |place: &Path, mode| {
         std::fs::set_permissions(place, std::fs::Permissions::from_mode(mode)).is_ok()
     };
+    // Each step is on disk before the next: a record never outlives a
+    // crash without its folder, nor its removal come back after one.
+    let beside = match index.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let synced = |dir: &Path| {
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .is_ok()
+    };
     let aside = match absent(&record) {
         None => return false,
         // A move a stop cut short: finish it, if it is plainly this one's.
@@ -180,7 +191,8 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
             let aside = loop {
                 let aside = named(&index, &format!(".damaged-{n}"));
                 match std::fs::DirBuilder::new().mode(0o700).create(&aside) {
-                    Ok(()) => break aside,
+                    Ok(()) if synced(&beside) => break aside,
+                    Ok(()) => return false,
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
                     Err(_) => return false,
                 }
@@ -205,7 +217,7 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
                     file.sync_all()
                 })
                 .and_then(|()| std::fs::rename(&new, &record));
-            if written.is_err() {
+            if written.is_err() || !synced(&beside) {
                 return false;
             }
             aside
@@ -236,7 +248,7 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
             return false;
         }
     }
-    std::fs::remove_file(&record).is_ok()
+    synced(&aside) && synced(&beside) && std::fs::remove_file(&record).is_ok() && synced(&beside)
 }
 
 /// A failed ATTACH leaves the index unattached. A reader can walk the
