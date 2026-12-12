@@ -1629,11 +1629,21 @@ async fn silence_goes_in_while_the_mic_sends_nothing() {
         tokio::time::advance(STEP).await;
         tokio::task::yield_now().await;
     }
+    // The session starts a fresh stall timer when it processes 7, not
+    // when Sonic gets it. While HTTP/2 drains the minute of old frames,
+    // the paused clock could otherwise auto-advance into a second stall.
+    // Tokio inhibits auto-advance during a blocking task (time::pause).
+    // Bound the wait by the mock's usual five seconds, on the real clock.
+    let (drained, wait) = std::sync::mpsc::channel();
+    let mut hold = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)));
     let back = tokio::time::Instant::now();
     run.mic(7).await;
     let mut silent = 0u32;
     let audio = loop {
-        let audio = first.next_audio().await;
+        let audio = tokio::select! {
+            audio = first.next_audio() => audio,
+            _ = &mut hold => panic!("mic did not resume after {silent} silent frames"),
+        };
         if audio.iter().any(|byte| *byte != 0) {
             break audio;
         }
@@ -1641,6 +1651,8 @@ async fn silence_goes_in_while_the_mic_sends_nothing() {
     };
     let last = tokio::time::Instant::now();
     assert_eq!(&audio[..2], &7i16.to_le_bytes());
+    // Sending, processing and observing 7 all share this instant.
+    assert_eq!(last - back, Duration::ZERO);
     // Silence stands in for the mic from its last frame, a frame at a
     // time: never ahead of the clock, and never behind it by more than
     // the session's tick and a frame, once it has had the test's step to
@@ -1653,11 +1665,18 @@ async fn silence_goes_in_while_the_mic_sends_nothing() {
         back - seen
     );
     // Only what the mic sends goes in once it is back.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), first.events.recv())
-            .await
-            .is_err()
-    );
+    drained.send(()).unwrap();
+    let until = back + Duration::from_millis(100);
+    match tokio::time::timeout_at(until, first.events.recv()).await {
+        Err(_) => {}
+        Ok(None) => panic!("stream closed after the mic resumed"),
+        Ok(Some(event)) => panic!("unexpected {} after {:?}", kind(&event), back.elapsed()),
+    }
+    hold.await.unwrap().unwrap();
+    // A stray silence frame still in transit at the deadline would
+    // arrive before the next real frame on this same stream.
+    run.mic(8).await;
+    assert_eq!(&first.next_audio().await[..2], &8i16.to_le_bytes());
 }
 
 #[tokio::test]
