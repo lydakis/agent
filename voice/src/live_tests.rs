@@ -767,7 +767,6 @@ fn stalled(seats: usize) -> (live::LiveConn, mpsc::UnboundedReceiver<live::LiveU
     let conn = live::LiveConn {
         up,
         mic: Arc::new(tokio::sync::Semaphore::new(seats)),
-        backlog: Arc::default(),
         down,
         tasks: [tokio::spawn(async {}), tokio::spawn(async {})],
     };
@@ -775,13 +774,9 @@ fn stalled(seats: usize) -> (live::LiveConn, mpsc::UnboundedReceiver<live::LiveU
 }
 
 /// What the writer takes next, written (its mic seat freed) as it is taken.
-fn written(conn: &live::LiveConn, pending: &mut mpsc::UnboundedReceiver<live::LiveUp>) -> String {
+fn written(pending: &mut mpsc::UnboundedReceiver<live::LiveUp>) -> String {
     match pending.try_recv() {
-        Ok(live::LiveUp::Event { text, seat }) => {
-            conn.backlog
-                .written(if seat.is_some() { 0 } else { text.len() });
-            text
-        }
+        Ok(live::LiveUp::Event { text, .. }) => text,
         _ => panic!("expected an event"),
     }
 }
@@ -793,16 +788,10 @@ async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
     for _ in 0..100 {
         assert!(conn.send_mic(&[2]));
     }
-    assert_eq!(
-        written(&conn, &mut pending),
-        live::mic_event(&[1]).to_string()
-    );
+    assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
     assert!(pending.is_empty());
     assert!(conn.send_mic(&[3]));
-    assert_eq!(
-        written(&conn, &mut pending),
-        live::mic_event(&[3]).to_string()
-    );
+    assert_eq!(written(&mut pending), live::mic_event(&[3]).to_string());
     drop(pending);
     assert!(!conn.send_mic(&[4]));
 }
@@ -815,45 +804,13 @@ async fn a_stalled_writer_keeps_the_window_s_events_in_order() {
     assert!(conn.send_mic(&[1]));
     let first = json!({"type": "session.commentary.append", "content": "one"});
     let second = json!({"type": "session.commentary.append", "content": "two"});
-    conn.send(&first).unwrap();
+    assert!(conn.send(&first));
     assert!(conn.send_mic(&[2]));
-    conn.send(&second).unwrap();
-    assert_eq!(
-        written(&conn, &mut pending),
-        live::mic_event(&[1]).to_string()
-    );
-    assert_eq!(written(&conn, &mut pending), first.to_string());
-    assert_eq!(written(&conn, &mut pending), second.to_string());
+    assert!(conn.send(&second));
+    assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
+    assert_eq!(written(&mut pending), first.to_string());
+    assert_eq!(written(&mut pending), second.to_string());
     assert!(pending.is_empty());
-}
-
-/// Writes that go, but too slowly for the talk, or too many bytes waiting:
-/// the session ends rather than drop what can't be dropped.
-#[tokio::test(start_paused = true)]
-async fn a_writer_behind_the_talk_ends_the_session() {
-    let (conn, mut pending) = stalled(1);
-    let event = json!({"type": "session.commentary.append", "content": "one"});
-    for _ in 0..3 {
-        conn.send(&event).unwrap();
-    }
-    assert!(conn.behind().is_none());
-    tokio::time::advance(Duration::from_secs(3)).await;
-    written(&conn, &mut pending);
-    assert!(conn.behind().is_none());
-    // The next was sent as long ago as the first.
-    tokio::time::advance(Duration::from_secs(2)).await;
-    let failure = conn.behind().expect("behind the talk");
-    assert_eq!(
-        (failure.code, failure.detail.as_ref()),
-        ("network", "the connection fell behind the talk")
-    );
-    // Caught up, it isn't.
-    written(&conn, &mut pending);
-    written(&conn, &mut pending);
-    assert!(conn.behind().is_none());
-    // Too many bytes waiting fails the send itself.
-    let big = json!({"type": "session.commentary.append", "content": "x".repeat(8 << 20)});
-    assert_eq!(conn.send(&big).unwrap_err().code, "network");
 }
 
 /// The real session with its writer held and speech playing: the window's
