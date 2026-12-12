@@ -1811,7 +1811,7 @@ mod tests {
     }
 
     #[test]
-    fn leads_share_one_rule_for_following_signals_and_asking_before_creating_sources() {
+    fn only_superleads_follow_all_sources_and_all_leads_ask_before_creating_one() {
         for name in ["lead", "superlead", "superfan"] {
             let role = shipped(name).unwrap();
             assert_eq!(
@@ -1822,7 +1822,16 @@ mod tests {
                 "{name}"
             );
             assert!(
-                !role.body.contains("every one the follows tool lists"),
+                role.body
+                    .contains("Start broadly with existing signals in your remit")
+                    && role.body.contains("Use actual events to filter or prune")
+                    && role.body.contains("without dropping required coverage")
+                    && role.body.contains("filters and exclusions on refresh"),
+                "{name}"
+            );
+            assert_eq!(
+                role.body.contains("every one the follows tool lists"),
+                name == "superlead",
                 "{name}"
             );
         }

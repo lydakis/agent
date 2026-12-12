@@ -601,7 +601,7 @@ Review each task's diff before marking work ready to land.
 | Lead profile | `[sonny] lead_profile` | `profile` (e.g., `"superlead"`) |
 | Task profile (appended to every non-lead) | `[sonny] task_profile` | `task_profile` |
 
-`superlead` coordinates projects under an umbrella folder. Choosing it includes watching the leads of its direct child projects, not subscribing to every outside source. Otherwise a lead watches another lead only at your request.
+`superlead` coordinates projects under an umbrella folder. Choosing it includes watching direct child leads and following **every existing and newly added source**. That means coverage of all sources, not every event. The Superlead refreshes its follow as the lists change, keeping your filters and exclusions. Otherwise a lead watches another lead only at your request.
 
 `superfan` is a lead for one recurring outcome that crosses projects and lacks a standing owner. It checks findings a second way, brings evidence to the responsible lead and verifies whether a change helped. It gets no extra authority or automatic cross-project subscriptions. For a one-off investigation, use a task.
 
@@ -617,8 +617,8 @@ profile = "superfan"
 
 > Reduce late deliveries across dispatch and billing without increasing refunds. Compare the next 200 orders with the last 200, then stop and report.
 
-- **Use an existing signal.** For an existing Lookout source named `orders`, the lead can follow just `orders:late-dispatch` without asking if it clearly serves the charter, stays in scope and adds little noise. Test the filter against recent events, add the follow, then verify that the next known late dispatch reaches the lead. A preview alone doesn't prove delivery.
-- **Know when to ask.** Ask first if a follow is ambiguous, sensitive, broad, crosses a boundary, costs money or could disrupt work. For example, don't expand a late-dispatch follow to every customer's full order history. If no source reports dispatch times, **always ask before building a new source**, even a read-only one. Leave existing follows alone.
+- **Start broadly within the charter.** Follow existing dispatch and refund signals. Verify that known events actually reach the lead. If real deliveries show that only late dispatches and refunds change the next decision, filter those follows then. Keep your explicit filters and exclusions.
+- **Know when to ask.** Ask first if scope is unclear, a boundary would be crossed or the sensitivity, cost or disruption calls for a decision. A delivery charter doesn't grant access to every customer's full order history. If no source reports dispatch times, **always ask before building a new source**, even a read-only one.
 - **Let the signal restart work.** A matching notice can wake the idle lead without another prompt. If silence could hide a stale feed, schedule one check at the next dispatch cutoff. No polling loop is required. The lead can ask you whenever it needs a decision.
 - **Track real work.** If boards are enabled, the first shared item, such as “Check dispatch timestamps”, creates the `reliability/delivery` board when posted there. Record the owner, any blocker and the evidence. After the change, add what happened to late deliveries and refunds. Don't post just to create a board.
 
@@ -651,10 +651,12 @@ and a project file names it for its lead:
 | The profile a lead runs as | `[sonny] lead_profile` | `profile` |
 | The profile every other agent is told | `[sonny] task_profile` | `task_profile` |
 
-Both `superfan` and `superlead` build on `lead`. Every lead can follow
-an existing, clearly relevant signal narrowly within its scope. It asks
-before creating a source. Choosing a profile changes instructions, not
-permissions or existing subscriptions and filters.
+Both `superfan` and `superlead` build on `lead`. Leads start broadly
+within their remit and filter or drop signals based on what actually
+helps. A Superlead retains its existing all-source coverage. Following an existing
+source isn't creating one: every lead asks before creating a source.
+Choosing a profile changes instructions, not permissions or existing
+subscriptions and filters.
 
 The project's wins, then the config's, then `lead` and `task`. A name that
 is not a profile in the folder's or the person's `.agents/agents` (nor one
