@@ -2928,19 +2928,39 @@ pub async fn raise_open(client: &agent_client::Client) -> bool {
 /// The note a question is withdrawn with when its agent is closed.
 const AGENT_CLOSED: &str = "its agent was closed";
 
-/// The one-time step withdrawing the questions agents closed before this
-/// Sonny left flagged open ([`withdraw_all_closed`]): once a store.
-pub const CLOSED_WITHDRAWN: &str = "ask-flags-closed";
-
 /// Withdraws the questions `bot` has open while it is closed, as Codex
 /// drops a closed agent's pending questions: each closed, outcome
 /// withdrawn, with the note [`AGENT_CLOSED`] and its flag lowered, at the
 /// agent's newest entry. One read of its flags when it has none open.
 /// Whether every read and write came through.
 pub async fn withdraw_closed(client: &agent_client::Client, bot: &str) -> bool {
-    let Some(open) = flagged_of(client, bot).await else {
+    match flagged_of(client, bot).await {
+        Some(open) => withdraw(client, bot, open).await,
+        None => false,
+    }
+}
+
+/// [`withdraw_closed`] for every agent with a question flagged open, read
+/// in one pass of the flags: at each connect of the tool host, for a
+/// close it missed or whose withdrawal was cut short.
+pub async fn withdraw_all_closed(client: &agent_client::Client) -> bool {
+    let Some(flagged) = crate::needs::flagged(client, "*", |_| true).await else {
         return false;
     };
+    let mut whole = true;
+    for (bot, asked) in flagged {
+        let open = asked.into_iter().map(|(node, call, _)| (node, call));
+        whole &= withdraw(client, &bot, open.collect()).await;
+    }
+    whole
+}
+
+/// The questions `open` of `bot` withdrawn, unless it is open now.
+async fn withdraw(
+    client: &agent_client::Client,
+    bot: &str,
+    open: std::collections::HashSet<(i64, String)>,
+) -> bool {
     if open.is_empty() {
         return true;
     }
@@ -2962,20 +2982,6 @@ pub async fn withdraw_closed(client: &agent_client::Client, bot: &str) -> bool {
             Ok(_) => {}
             Err(error) if error.code == "item_not_in_bot_history" => {}
             Err(_) => return false,
-        }
-    }
-    true
-}
-
-/// [`withdraw_closed`] for every agent with a question flagged open:
-/// once a store, for those closed before a close withdrew them.
-pub async fn withdraw_all_closed(client: &agent_client::Client) -> bool {
-    let Some(flagged) = crate::needs::flagged(client, "*", |_| true).await else {
-        return false;
-    };
-    for bot in flagged.keys() {
-        if !withdraw_closed(client, bot).await {
-            return false;
         }
     }
     true

@@ -120,6 +120,8 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
                                 server.event(&event);
+                                // One cut short is withdrawn at the next
+                                // connect.
                                 if event["event"] == "closed"
                                     && let Some(bot) = event["bot"].as_str()
                                 {
@@ -271,10 +273,11 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     // What the store's histories said of their asks, written once as
     // relations, beside the rest.
     // Then the asks they hold open flagged so, once.
-    // Then those left open on agents closed before a close withdrew them.
+    // Then, at every connect, those left open on closed agents withdrawn:
+    // a close this host missed, or whose withdrawal was cut short.
     let related = crate::upgrade::done(&record, crate::asks::RELATED);
     let flagged = crate::upgrade::done(&record, crate::asks::FLAGGED);
-    if !related || !flagged || !crate::upgrade::done(&record, crate::asks::CLOSED_WITHDRAWN) {
+    {
         let (client, record) = (client.clone(), record.clone());
         tokio::spawn(async move {
             let started = Instant::now();
@@ -295,12 +298,7 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
                 say(json!({"event": "asks_flagged",
                     "ms": started.elapsed().as_millis() as u64}));
             }
-            let started = Instant::now();
-            if crate::asks::withdraw_all_closed(&client).await {
-                crate::upgrade::add(&record, &[crate::asks::CLOSED_WITHDRAWN.to_owned()]);
-                say(json!({"event": "asks_of_closed_withdrawn",
-                    "ms": started.elapsed().as_millis() as u64}));
-            }
+            crate::asks::withdraw_all_closed(&client).await;
         });
     }
     // What each agent's history did to its margin, likewise.
