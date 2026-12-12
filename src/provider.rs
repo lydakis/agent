@@ -451,6 +451,11 @@ const CLAUDE_API: [(&str, Tiers); 4] = [
     ("claude-opus-5-5", Tiers::FAST),
     ("claude-opus-5", Tiers::FAST),
 ];
+const ASTRA: &str = "gpt-6.3-astra";
+const ROUTED_ASTRA: &str = "openai/gpt-6.3-astra";
+const OPENAI_RESPONSES: &str = "https://api.openai.com/v1/responses";
+const OPENROUTER_RESPONSES: &str = "https://openrouter.ai/api/v1/responses";
+
 const OPENAI: [(&str, Tiers); 11] = [
     ("gpt-6.2-astra", Tiers::BOTH),
     ("gpt-6.2-sol", Tiers::BOTH),
@@ -629,6 +634,9 @@ pub struct Provider {
     /// The models this endpoint, in its region and on its sign-in, serves
     /// faster than standard.
     catalog: &'static [(&'static str, Tiers)],
+    /// The GPT-6.3 Astra id with known extra capabilities, if the same
+    /// on every instance. There is no lookup or catalog fetch in a turn.
+    astra: Option<&'static str>,
     /// Responses over WebSocket, one connection per bot, instead of HTTP.
     sockets: Option<Arc<Sockets>>,
     /// Bedrock signs every request with SigV4 instead of sending a key.
@@ -1195,6 +1203,14 @@ impl Provider {
             (Family::Responses, Some(("us-east-1", "bedrock-mantle"))) => &BEDROCK_MANTLE_US_EAST_1,
             (Family::Responses, Some(_)) => &BEDROCK_PROFILES,
         };
+        // OpenAI's 6.3 model card, Codex models.json (90404df) and
+        // OpenRouter's /api/v1/models list max (2026-12-12). Neither a
+        // compatible gateway nor a Bedrock profile inherits these options.
+        let astra = match url.as_str() {
+            OPENAI_RESPONSES => Some(ASTRA),
+            OPENROUTER_RESPONSES => Some(ROUTED_ASTRA),
+            _ => None,
+        };
         let encoding = Encoding::of(family, &url);
         Ok(Self {
             transport,
@@ -1210,6 +1226,7 @@ impl Provider {
             cache_half_day: false,
             speed: None,
             catalog,
+            astra,
             sockets: None,
             aws: None,
             bedrock,
@@ -1329,6 +1346,33 @@ impl Provider {
         }
     }
 
+    /// Exact exceptions to the family's default, not account availability.
+    pub fn model_efforts(&self) -> Value {
+        match self.astra {
+            Some(id) => json!({(id):self.efforts(id)}),
+            None => json!({}),
+        }
+    }
+
+    pub fn efforts(&self, model: &str) -> &'static [&'static str] {
+        if self.astra == Some(model) {
+            return Family::THROUGH_MAX;
+        }
+        self.family.efforts()
+    }
+
+    pub fn check_effort(&self, model: &str, level: &str) -> Result<()> {
+        Family::check_effort(self.efforts(model), level)
+    }
+
+    /// Fast, never Ultrafast, on OpenAI and the ChatGPT sign-in.
+    fn speed_catalog(&self) -> impl Iterator<Item = (&'static str, Tiers)> {
+        self.catalog
+            .iter()
+            .copied()
+            .chain((self.astra == Some(ASTRA)).then_some((ASTRA, Tiers::FAST)))
+    }
+
     /// The tiers `model` serves here: the bot's `speeds` for its path when
     /// one matches, else what the provider's listing says of it, else the
     /// catalog's, else none.
@@ -1341,9 +1385,9 @@ impl Provider {
         if let Some(tiers) = self.listed_tiers(model) {
             return tiers;
         }
-        (self.catalog.iter())
+        self.speed_catalog()
             .find(|(id, _)| *id == model)
-            .map_or(Tiers::NONE, |(_, tiers)| *tiers)
+            .map_or(Tiers::NONE, |(_, tiers)| tiers)
     }
 
     /// The models with their faster tiers, as the daemon announces them:
@@ -1355,8 +1399,9 @@ impl Provider {
 
     /// The catalog's models with `listed` tiers over them.
     fn speeds_over(&self, listed: impl IntoIterator<Item = (String, Tiers)>) -> Value {
-        let mut speeds: serde_json::Map<String, Value> = (self.catalog.iter())
-            .map(|(model, tiers)| ((*model).to_owned(), json!(tiers.names())))
+        let mut speeds: serde_json::Map<String, Value> = self
+            .speed_catalog()
+            .map(|(model, tiers)| (model.to_owned(), json!(tiers.names())))
             .collect();
         for (model, tiers) in listed {
             speeds.insert(model, json!(tiers.names()));
@@ -1596,7 +1641,11 @@ impl Provider {
             ]
             .iter()
             .any(|name| names(claude_model(model), name)),
-            Family::Responses => self.login.is_none() && model.starts_with("gpt-6"),
+            Family::Responses => {
+                self.login.is_none()
+                    && model.starts_with("gpt-6")
+                    && (model != ASTRA || self.astra == Some(ASTRA))
+            }
         }
     }
 
@@ -1628,7 +1677,9 @@ impl Provider {
     /// and later take `prompt_cache_options`; earlier models refuse it and
     /// keep their own retention.
     fn cache_half_day_for(&self, model: &str) -> bool {
-        self.cache_half_day && (model.starts_with("gpt-5.6") || model.starts_with("gpt-6"))
+        self.cache_half_day
+            && (model.starts_with("gpt-5.6") || model.starts_with("gpt-6"))
+            && (model != ASTRA || self.astra == Some(ASTRA))
     }
 
     /// This provider with one bot's output bound, cache lifetime (an hour
@@ -6241,6 +6292,105 @@ mod tests {
             encoded(&other, "us.openai.gpt-6.1-sol")["service_tier"],
             "ultrafast"
         );
+    }
+
+    #[test]
+    fn astra_options_stay_on_their_endpoint() {
+        let transport = Transport::new(64, 1).unwrap();
+        let route = |url| {
+            Provider::new(transport.clone(), Family::Responses, url, None)
+                .unwrap()
+                .with_speed(Some(Speed::Fast))
+                .with_cache_half_day(true)
+        };
+        let openai = route("https://api.openai.com/v1/");
+        assert!(openai.takes_effort_marks(ASTRA));
+        assert_eq!(openai.tiers(ASTRA), Tiers::FAST);
+        assert_eq!(openai.speeds()[ASTRA], json!(["fast"]));
+        assert!(openai.check_effort(ASTRA, "max").is_ok());
+        for level in ["persistent", "ultra", "disabled"] {
+            assert!(openai.check_effort(ASTRA, level).is_err());
+        }
+        let dir = login::tests::temp("chatgpt-astra");
+        let path = dir.join("chatgpt.json");
+        login::tests::save(&path, "synthetic-token");
+        let chat = openai
+            .clone()
+            .with_login(Arc::new(login::Login::open(&path).unwrap()))
+            .unwrap();
+        assert!(chat.check_effort(ASTRA, "max").is_ok());
+        assert!(!chat.takes_effort_marks(ASTRA));
+        assert_eq!(chat.tiers(ASTRA), Tiers::FAST);
+        let _ = std::fs::remove_dir_all(dir);
+        let router = route("https://openrouter.ai/api/v1");
+        assert!(router.check_effort(ROUTED_ASTRA, "max").is_ok());
+        assert_eq!(router.speed_for(ROUTED_ASTRA), None);
+        for other in [
+            "https://api.openai.com/not-v1",
+            "https://api.openai.com:8443/v1",
+            "http://api.openai.com/v1",
+            "https://api.openai.com.example.test/v1",
+        ] {
+            let custom = route(other);
+            assert!(custom.check_effort(ASTRA, "max").is_err());
+            assert!(!custom.takes_effort_marks(ASTRA));
+            assert!(!custom.cache_half_day_for(ASTRA));
+            let mixed = Provider::over(vec![
+                ("a@one".into(), openai.clone()),
+                ("a@two".into(), custom),
+            ])
+            .unwrap();
+            assert!(mixed.check_effort(ASTRA, "max").is_err());
+            assert_eq!(mixed.speeds().get(ASTRA), None);
+            assert_eq!(mixed.model_efforts(), json!({}));
+        }
+        let mantle = route("https://bedrock-mantle.us-east-1.api.aws/openai/v1");
+        let runtime = route("https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1");
+        for (provider, id, effort) in [
+            (&openai, ASTRA, "max"),
+            (&router, ROUTED_ASTRA, "max"),
+            (&mantle, "openai.gpt-6.3-astra", "xhigh"),
+            (&runtime, "us.openai.gpt-6.3-astra", "xhigh"),
+            (&runtime, "global.openai.gpt-6.3-astra", "xhigh"),
+        ] {
+            provider.check_effort(id, effort).unwrap();
+            let mut prefix = provider
+                .prefix(&Request {
+                    model: id,
+                    instructions: "test",
+                    reasoning: Some(effort),
+                    tools: &none(),
+                    allow_tool_calls: true,
+                    output_schema: None,
+                    web_search: false,
+                    fallback_credit: None,
+                    effort_marks: false,
+                    asker: Asker::Waits,
+                    cache_key: None,
+                    items: Items::empty(),
+                    chain: None,
+                    route: None,
+                    sent: None,
+                })
+                .unwrap();
+            prefix.extend_from_slice(b"]}");
+            let sent: Value = serde_json::from_slice(&prefix).unwrap();
+            assert_eq!(sent["model"], id);
+            assert_eq!(sent["stream"], true);
+            assert_eq!(sent["store"], false);
+            assert_eq!(sent["reasoning"], json!({"effort":effort,"summary":"auto"}));
+            assert_eq!(
+                sent["service_tier"].as_str(),
+                (id == ASTRA).then_some("priority")
+            );
+            assert_eq!(sent.get("prompt_cache_options").is_some(), id == ASTRA);
+            if provider.bedrock {
+                assert!(!provider.takes_effort_marks(id));
+                assert_eq!(provider.tiers(id), Tiers::NONE);
+                assert!(provider.check_effort(id, "max").is_err());
+                assert!(provider.clone().with_socket().is_err());
+            }
+        }
     }
 
     /// Bedrock claims ultrafast where it is documented alone: the `us.` and

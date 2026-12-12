@@ -17515,6 +17515,39 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## GPT-6.3 Astra model options (2026-12-12)
+
+Matched daemon screen of `8c6f029e` against its model-specific effort and
+tier changes (release binaries SHA-256 prefixes `b72bcfcbff41` and
+`98741efd2c5d`, Rust 1.100.0, arm64 macOS). Two alternating base/head
+rounds of the Perf workflow's daemon workloads. Medians below exclude
+warmups (10 admission, 10 completion, 4 footprint, 2 lifecycle runs per
+side). The synthetic provider exercises the ordinary path, not Astra's
+inference time. Lifecycle: 32-bot socket echo, all 96 turns per run;
+process enumeration was unavailable in the sandbox, so both observers
+sampled only the fixture and daemon root PIDs, with the same counters and
+limits. This workload calls no child tools. No lifecycle quality warnings.
+Disk-write bytes were unavailable.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 24.219 | 25.077 | +3.5% |
+| admission | burst submit p99, ms | 2.12 | 2.279 | +7.5% |
+| completion | release to terminal p99, ms | 4.502 | 3.57 | -20.7% |
+| footprint | idle RSS, MiB | 14.641 | 14.656 | +0.1% |
+| footprint | per idle bot, KiB | 2.624 | 2.76 | +5.2% |
+| footprint | RSS after a turn each, MiB | 46.781 | 49.867 | +6.6% |
+| footprint | CPU per turn, ms | 0.472 | 0.466 | -1.1% |
+| lifecycle | CPU, s | 0.369 | 0.368 | -0.2% |
+| lifecycle | p95 turn, ms | 603.733 | 601.741 | -0.3% |
+| lifecycle | peak RSS, MiB | 34.305 | 33.594 | -2.1% |
+
+No store jobs added: the existing admission/start validations use the
+loaded bot and the provider's precomputed endpoint options; listing work
+stays off the turn path. Peak counted store operations were identical
+(`bench.perf_gate`, no failures or warnings). The completion p99 ranges
+overlap (3.06–6.49 vs 3.01–5.20 ms); no speedup inferred.
+
 ## Replay and deletion ordering (2026-12-11)
 
 Compared release builds of `365c37f0b` and the changes in `5ff72913`

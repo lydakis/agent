@@ -90,6 +90,44 @@ class ResponsesEffortMarkTests(Turns, ModelFixture):
         self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), effort='high'))
         return client
 
+    def test_astra_uses_the_exact_route_on_create_configure_and_submit(self):
+        # All non-local providers have an unset key; neither listing nor
+        # inference can reach them. The openai name points to our fixture.
+        model = 'gpt-6.3-astra'
+        self.model.models = (model,)
+        client = Client(self.binary, self.path / 'state.sqlite', self.url, model=model, extra=(
+            '--provider', 'alias=responses,https://api.openai.com/v1,MISSING_KEY',
+            '--provider', 'gateway=responses,https://openrouter.ai/api/v1,MISSING_KEY',
+            '--provider', 'mantle=responses,https://bedrock-mantle.us-east-1.api.aws/openai/v1,MISSING_KEY',
+            '--provider', 'runtime=responses,https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1,MISSING_KEY'))
+        self.addCleanup(client.close)
+        for providers in (client.ready['providers'], client.request('provider_models')['result']['providers']):
+            self.assertNotIn('max', providers['alias']['efforts'])
+            self.assertEqual(providers['alias']['model_efforts'], {model: ['low', 'medium', 'high', 'xhigh', 'max']})
+            self.assertIn('max', providers['gateway']['model_efforts']['openai/' + model])
+            for name in ('openai', 'runtime', 'mantle'):
+                self.assertEqual(providers[name]['model_efforts'], {})
+        for other in ('alias/gpt-6.2-astra', 'openai/' + model, 'gateway/openai/' + model + ':batch',
+                      'mantle/openai.' + model, 'runtime/us.openai.' + model):
+            refused = client.request('create', bot='Bob', workspace=str(self.path), model=other, effort='max')
+            self.assertEqual(refused['error'], 'invalid_effort', other)
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path),
+                                               model='alias/' + model, effort='max'))
+        # A model override may not leak the bot's max into a different route.
+        bad = client.request('submit', bot='Bob', request_id='bad', prompt='bad', model='openai/' + model)
+        self.assertEqual(bad['error'], 'invalid_effort')
+        self.assertEqual(self.turn(client, 'one', model='openai/' + model, effort='high')['reasoning']['effort'],
+                         'high')
+        self.assertIn('result', client.request('configure', bot='Bob', model='gateway/openai/' + model, effort='max'))
+        self.assertEqual(client.request('configure', bot='Bob', model='openai/' + model,
+                                        effort='max')['error'], 'invalid_effort')
+        self.assertIn('result', client.request('configure', bot='Bob', model='openai/' + model, effort='high'))
+        # A compatible gateway gets neither Astra's priority nor configuration_update.
+        request = self.turn(client, 'two', effort='xhigh', speed='fast')
+        self.assertEqual(request['reasoning']['effort'], 'xhigh')
+        self.assertNotIn('service_tier', request)
+        self.assertNotIn('configuration_update', [item.get('type') for item in request['input']])
+
     def test_a_boosted_turn_keeps_the_bots_effort_and_updates_the_configuration(self):
         client = self.responses('gpt-6-sol')
         plain = self.turn(client, 'one')
