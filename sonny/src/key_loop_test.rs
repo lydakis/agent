@@ -1350,11 +1350,23 @@ async fn a_new_leads_first_message_can_only_act_on_the_confirmed_creation_receip
             other.drafts = drafts;
             let mut keys = arriving.keys.take().unwrap();
             assert_eq!(arriving.land(&mut other, &mut keys), end == "ready");
+            if end == "ready" {
+                assert!(other.lane.is_none() && other.writes.is_empty());
+                other.instruct = Some("new instructions".into());
+                other.configure_window();
+                assert!(other.first_to.is_none());
+            }
             other.beside_done().await;
         }
         let asked = asked.lock().unwrap();
         let sends: Vec<_> = asked.iter().filter(|(_, q)| q["op"] == "submit").collect();
         if end == "ready" {
+            let writes: Vec<_> = asked
+                .iter()
+                .filter_map(|(_, q)| q["op"].as_str())
+                .filter(|op| matches!(*op, "configure" | "submit"))
+                .collect();
+            assert_eq!(writes, ["configure", "submit"]);
             assert_eq!(sends.len(), 1);
             assert_eq!(sends[0].1["bot_id"], 22);
             assert_eq!(sends[0].1["prompt"], brief);

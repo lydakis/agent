@@ -3966,7 +3966,6 @@ fn parse() -> Result<Options, String> {
             "--embedded" => embedded = true,
             // Unlisted: how `/switch` hands the window's place on.
             "--window-place" => window_place = Some(value()?),
-            // Unlisted: how `/new` hands the agent it made its first message.
             // Unlisted: how a window reopens on a Sonny installed while it
             // was open, with what was typed in its composer.
             "--draft-file" => draft = Some(PathBuf::from(value()?)),
@@ -10754,7 +10753,7 @@ impl App {
         // the person, the last turn's end; and Sonny's companions started.
         self.open_beside();
         self.start_beside();
-        self.configure();
+        self.configure_window();
         // What was typed in the window this one reopened from, after an
         // update: back in the composer, unsent.
         if let Some(file) = self.options.draft.take() {
@@ -10780,6 +10779,22 @@ impl App {
         }
         if let Some(turn) = self.options.turn {
             self.landing = Some(Landing::Turn(turn, Vec::new()));
+        }
+    }
+
+    /// The new lead gets the instructions of the window that opens it
+    /// before its first message. Both writes go down this window's lane.
+    fn configure_window(&mut self) {
+        self.configure();
+        if let Some(first) = self.first_to.take() {
+            // Plain text, even when it starts with a command.
+            let then = Then::Composed {
+                typed: first.text.clone(),
+                pictures: Vec::new(),
+                answering: None,
+                quotes: Vec::new(),
+            };
+            self.send(first.text, None, (false, false), &[], then);
         }
     }
 

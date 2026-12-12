@@ -452,17 +452,7 @@ impl Arriving {
             opening = opening.resolve(draft);
         }
         opening.draft.land(app);
-        if let Some(first) = first {
-            // The already requested first message is plain text even
-            // when it starts with a command. No pending key can send.
-            let then = super::Then::Composed {
-                typed: first.text.clone(),
-                pictures: Vec::new(),
-                answering: None,
-                quotes: Vec::new(),
-            };
-            app.send(first.text, None, (false, false), &[], then);
-        }
+        app.first_to = first;
         if let Some(why) = opening.warning {
             app.notice = Some(why.into());
         } else if conflict {
