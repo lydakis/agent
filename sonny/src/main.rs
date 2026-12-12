@@ -25010,8 +25010,11 @@ impl App {
     /// `ask` answered from here with `answer`, as [`asks::answer`] wrote
     /// it: closed now, its card saying so, not read yet while, by its
     /// message's number, it `waits` in its agent's line, until a turn
-    /// takes it in.
+    /// takes it in. The person is back for the asker's lead
+    /// ([`crate::away::answered`]), whichever window they answered from.
     fn answered(&mut self, ask: &asks::Ask, answer: &str, waits: Option<i64>) {
+        let asker = ask.task.as_ref().map_or(&self.bot, |task| &task.bot);
+        crate::away::answered(self.client.clone(), self.options.socket.clone(), asker);
         let answer = asks::split(answer).map_or(answer, |(_, answer)| answer);
         let answer = answer.trim().to_owned();
         let state = match waits {
