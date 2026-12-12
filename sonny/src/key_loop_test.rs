@@ -1389,43 +1389,59 @@ async fn only_an_upgrade_carries_the_whole_terminal_and_never_an_action() {
     source.input.select(3, 1);
     source.quote("quoted");
     source.begin_lookup("missing".into());
-    source.lookup.as_mut().unwrap().edit(Event::Paste("still here".into()));
+    source
+        .lookup
+        .as_mut()
+        .unwrap()
+        .edit(Event::Paste("still here".into()));
     source.stay_here();
     source.begin_lookup("next".into());
     source.next_id = Some(22);
-    source.lookup.as_mut().unwrap().edit(Event::Paste("target".into()));
-    source.stay_here();
+    source
+        .typed_ahead
+        .extend([Event::Paste("target".into()), key(KeyCode::Enter)]);
+    source.prepare_upgrade_input();
+    assert!(source.lookup.is_none() && source.switch_to.is_none());
     let mut target = window(client.clone(), socket);
     target.options.store = store.clone();
     target.recipient = who;
     let path = source.save_upgrade().unwrap().unwrap();
-    assert_eq!(&*source.input,"aβc");
+    assert_eq!(&*source.input, "aβc");
     assert!(path.exists());
     // Reopening as the wrong agent must not consume the handoff.
     target.recipient = switch_draft::Identity::new(client.identity(), Some(99));
     assert!(target.restore_upgrade(&path).is_err());
     assert!(target.input.is_empty() && path.exists());
     target.recipient = source.recipient.clone();
+    let mut interrupted = window(client.clone(), target.options.socket.clone());
+    interrupted.options.store = store.clone();
+    interrupted.recipient = target.recipient.clone();
+    let first = interrupted.restore_upgrade(&path).unwrap();
+    assert!(target.restore_upgrade(&path).is_err());
+    drop(first); // no first frame: a retry can still recover the whole file
     let installed = target.restore_upgrade(&path).unwrap();
     assert!(path.exists());
-    assert_eq!(&*target.input,"aβc");
-    assert_eq!(target.input.selection(),Some(1..3));
-    assert_eq!(target.quotes,source.quotes);
+    assert_eq!(&*target.input, "aβc");
+    assert_eq!(target.input.selection(), Some(1..3));
+    assert_eq!(target.quotes, source.quotes);
     assert!(target.lookup.is_none() && target.first_to.is_none() && target.switch_to.is_none());
     assert!(target.lane.is_none() && target.writes.is_empty());
     target.begin_lookup("missing".into());
     let mut input = prompt::Prompt::default();
     target.lookup.take().unwrap().insert_into(&mut input);
-    assert_eq!(&*input,"still here");
+    assert_eq!(&*input, "still here");
     target.stay_here();
     target.next_id = Some(22);
-    assert_eq!(switch_draft::Drafts::leaving(&mut target, "next").queued_text(),"target");
+    assert_eq!(
+        switch_draft::Drafts::leaving(&mut target, "next").queued_text(),
+        "target"
+    );
     assert!(asked.lock().unwrap().is_empty());
     installed.finish().unwrap();
     assert!(!path.exists());
     source.options.store = store.join("missing/state");
     assert!(source.save_upgrade().is_err());
-    assert_eq!(&*source.input,"aβc");
+    assert_eq!(&*source.input, "aβc");
 }
 
 #[tokio::test]

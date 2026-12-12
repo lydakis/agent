@@ -1356,7 +1356,17 @@ daemon and the Sonny installed where it runs from is another program
 (`sonny upgrade`, or `brew upgrade` and install.sh run by hand), it reopens
 on that one in place, in the same terminal, with its own arguments, on the
 same agent, and with what was typed in its composer back in it unsent,
-pasted pictures and all; the reopened window says
+pasted pictures and all. The other unsent drafts in this terminal come
+back too. Only for this replacement, Sonny writes an owner-only file
+beside its store (`STORE.draft-PID-TIME`), checks it before leaving, and
+removes it after the replacement draws the restored window. No pending
+send, approval, or switch comes with it. If Sonny cannot save all the
+drafts, the old window stays open and says why. If the store or agent
+changed, a draft has no verified owner, or reopening fails, recover the
+words from the private file named in the notice instead: each line is
+JSON with the words under `text`, the pictures and the quotes. Copy the
+words you need, then remove that file. An interrupted reopen can leave
+that file beside the store too. The reopened window says
 `Sonny was upgraded; this window reopened on VERSION`. A window that meets
 a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
@@ -2161,7 +2171,8 @@ the failure (`✗ could not read usage: why`) that can take its place.
 - Esc backs out. A read that fails says why with the draft still there;
   go back and choose the same agent to try again. A failed named lookup
   never types into the agent left behind: try the same name from there.
-  Unsent drafts stay in this terminal, not on disk. A store or agent
+  Unsent drafts stay in this terminal. Only an upgrade replacing the
+  program hands them on in a private file as above. A store or agent
   replaced under the same name does not get its predecessor's draft.
   Ctrl+6 and alt+n still carry a message, except when both agents have
   drafts: each keeps its own. If the saved drafts fill the allowance,

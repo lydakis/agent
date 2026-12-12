@@ -79,6 +79,11 @@ impl Prompt {
         self.text.shrink_to_fit();
     }
 
+    /// Selection direction matters: the cursor need not be at the end.
+    pub fn position(&self) -> (usize, Option<usize>) {
+        (self.at, self.anchor)
+    }
+
     pub fn clear(&mut self) {
         self.goal = None;
         self.anchor = None;

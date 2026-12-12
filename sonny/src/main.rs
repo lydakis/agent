@@ -4547,7 +4547,15 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
         };
         (window, Some(arriving))
     } else {
-        (load.await?, None)
+        let window = load.await.map_err(|error| {
+            let given = args();
+            let path = given
+                .windows(2)
+                .find(|pair| pair[0] == "--draft-file")
+                .map(|pair| std::path::Path::new(&pair[1]));
+            format!("{error}{}", recovery(path))
+        })?;
+        (window, None)
     };
     app.drafts = std::mem::take(drafts);
     app.arriving = arriving;
@@ -4556,10 +4564,6 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
         *drafts = std::mem::take(&mut app.drafts);
         drafts.go_back();
         return Ok(true);
-    }
-    // An upgrade takes pictures still being made ready too.
-    if app.reopen_on.is_some() {
-        app.all_ready().await;
     }
     // `/switch NAME` or `/new`: the next window opens on the screen this
     // one leaves as it is.
@@ -4635,11 +4639,7 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
         if let Some(place) = place {
             args.extend(["--window-place".into(), mux::Place::encode(&place)]);
         }
-        // The words, and the pictures behind their placeholders: a picture
-        // pasted from the clipboard has no file to come back from.
-        let draft = (!app.input.trim().is_empty() || !app.quotes.is_empty())
-            .then(|| drafted(&app.input, &app.pictures, &app.quotes))
-            .and_then(|draft| kept_text(&app.options.store, "draft", &draft).ok());
+        let draft = app.options.draft.take();
         if let Some(draft) = &draft {
             args.extend(["--draft-file".into(), draft.display().to_string()]);
         }
@@ -4651,12 +4651,12 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
             command.env(var, token);
         }
         let error = command.exec();
-        if let Some(draft) = &draft {
-            let _ = std::fs::remove_file(draft);
-        }
+        // Keep the verified handoff on failure: neither a replacement
+        // process nor this window can take the keys now.
         return Err(format!(
-            "could not reopen on the updated Sonny at {}: {error}",
-            program.display()
+            "could not reopen on the updated Sonny at {}: {error}{}",
+            program.display(),
+            recovery(draft.as_deref())
         ));
     }
     result.map(|()| false)
@@ -5075,14 +5075,7 @@ async fn attach_window(
 /// returns only when that could not run, saying why.
 fn open_as_updated(program: &std::path::Path, started_in: Option<&std::path::Path>) -> String {
     use std::os::unix::process::CommandExt;
-    let mut args = std::env::args_os().skip(1).peekable();
-    let mut given = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg == "--updated-from" {
-            true => drop(args.next()),
-            false => given.push(arg),
-        }
-    }
+    let given = update_args(std::env::args_os().skip(1));
     let mut command = std::process::Command::new(program);
     command
         .args(given)
@@ -5101,30 +5094,22 @@ fn open_as_updated(program: &std::path::Path, started_in: Option<&std::path::Pat
     )
 }
 
-/// Keeps `text` in a file of the person's own beside `store`, named for
-/// `what`, for the window this one becomes to read: its path.
-fn kept_text(store: &std::path::Path, what: &str, text: &str) -> Result<PathBuf, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let brief = text;
-    let nanos = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
-        .map_or(0, |since| since.as_nanos());
-    let mut path = store.as_os_str().to_owned();
-    path.push(format!(".{what}-{}-{nanos}", std::process::id()));
-    let path = PathBuf::from(path);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut file| file.write_all(brief.as_bytes()));
-    match written {
-        Ok(()) => Ok(path),
-        Err(error) => {
-            let _ = std::fs::remove_file(&path);
-            Err(format!("{}: {error}", path.display()))
+/// A second exec at startup must forward the still unconsumed handoff.
+fn update_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut given = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg == "--updated-from" {
+            true => drop(args.next()),
+            false => given.push(arg),
         }
     }
+    given
+}
+
+fn recovery(draft: Option<&std::path::Path>) -> String {
+    draft.map_or_else(String::new, |path| {
+        format!("; recover unsent words from {}", path.display())
+    })
 }
 
 /// A task window once its task is done. Its lead closes it, unless the
@@ -10751,17 +10736,6 @@ impl App {
         }
         self.start_beside();
         self.configure_window();
-        // What was typed in the window this one reopened from, after an
-        // update: back in the composer, unsent.
-        if let Some(file) = self.options.draft.take() {
-            if let Ok(draft) = std::fs::read_to_string(&file) {
-                let (text, pictures) = attach::undraft(&draft);
-                self.input.set(&text);
-                self.pictures = pictures;
-                self.quotes = undrafted_quotes(&draft);
-            }
-            let _ = std::fs::remove_file(&file);
-        }
         if let Some(said) = updated_notice(&self.options) {
             self.notice = Some(said);
         }
@@ -10911,6 +10885,10 @@ impl App {
         // tick later: what is read beside the loop (the footer's count,
         // the pane's agents) starts as the window opens.
         self.woken.notify_one();
+        // The claimed file stays recoverable until we actually draw
+        // what the person will see. No command, approval or key survives.
+        let mut installed = None;
+        let mut restoring = self.options.draft.is_some();
         if let Some(arriving) = self.arriving.take() {
             if !arriving.land(self, &mut keys) {
                 return Ok(());
@@ -10930,6 +10908,17 @@ impl App {
             self.start_window();
         } else {
             self.typed_before_drawn(&mut keys);
+            if let Some(path) = self.options.draft.take() {
+                match self.restore_upgrade(&path) {
+                    Ok(ready) => installed = Some(ready),
+                    Err(why) => {
+                        self.notice = Some(format!(
+                            "draft not restored: {why}{}",
+                            recovery(Some(&path))
+                        ))
+                    }
+                }
+            }
         }
         loop {
             let due = drawn.is_none_or(|at| at.elapsed() >= DRAW_EVERY);
@@ -10939,7 +10928,24 @@ impl App {
                 (keyed, changed) = (false, false);
                 drawn = Some(Instant::now());
                 match self.draw(terminal) {
-                    Ok(()) => failed_draws = 0,
+                    Ok(()) => {
+                        failed_draws = 0;
+                        if std::mem::take(&mut restoring) {
+                            // The restore and the first frame can take time.
+                            // No Enter, shortcut or approval predating that
+                            // frame can act on the recovered words.
+                            self.typed_before_drawn(&mut keys);
+                            self.typed_ahead.retain(|event| {
+                                is_letter(event) || matches!(event, Event::Paste(_))
+                            });
+                        }
+                        if let Some(ready) = installed.take()
+                            && let Err(why) = ready.finish()
+                        {
+                            self.notice = Some(why);
+                            changed = true;
+                        }
+                    }
                     // What it wrote before failing is on the screen, not in
                     // what the next draw compares with.
                     Err(_) if failed_draws < DRAW_ATTEMPTS => {
@@ -10947,7 +10953,10 @@ impl App {
                         self.stale = true;
                         changed = true;
                     }
-                    Err(error) => return Err(error.to_string()),
+                    Err(error) => {
+                        let path = installed.as_ref().map(|ready| ready.path());
+                        return Err(format!("{error}{}", recovery(path)));
+                    }
                 }
             }
             // Older items are read beside the loop and drawn above the view
@@ -10978,6 +10987,27 @@ impl App {
                     }
                 } else {
                     self.finish_writes().await;
+                    if self.reopen_on.is_some() {
+                        self.all_ready().await;
+                        if let Some(event) = held.take() {
+                            self.typed_ahead.push(event);
+                        }
+                        self.typed_before_drawn(&mut keys);
+                        self.prepare_upgrade_input();
+                        match self.save_upgrade() {
+                            Ok(path) => self.options.draft = path,
+                            Err(why) => {
+                                self.reopen_on = None;
+                                self.quit = false;
+                                self.upgraded = true;
+                                self.retry = None;
+                                self.notice =
+                                    Some(format!("upgrade paused; keep this window open: {why}"));
+                                keyed = true;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -30961,25 +30991,6 @@ fn unread(path: &str, why: &str) -> String {
     }
 }
 
-/// What is being written, as a window keeps it for the one it becomes
-/// ([`attach::draft`]), with the messages it quotes under `quotes`.
-fn drafted(text: &str, pictures: &[Option<attach::Picture>], quotes: &[Quote]) -> String {
-    let draft = attach::draft(text, pictures);
-    if quotes.is_empty() {
-        return draft;
-    }
-    let mut draft: Value = serde_json::from_str(&draft).unwrap_or_default();
-    draft["quotes"] = json!(quotes);
-    draft.to_string()
-}
-
-/// The quotes [`drafted`] kept, none from a draft without them.
-fn undrafted_quotes(draft: &str) -> Vec<Quote> {
-    (serde_json::from_str::<Value>(draft).ok())
-        .and_then(|draft| serde_json::from_value(draft["quotes"].clone()).ok())
-        .unwrap_or_default()
-}
-
 /// What a prompt sent before went with: its pictures and its quotes.
 type Attached = (Vec<Option<attach::Picture>>, Vec<Quote>);
 
@@ -41499,25 +41510,6 @@ mod tests {
             noted("You asked (a1): Merge?\n\n".into(), &quotes[1..]),
             "You asked (a1): Merge?\n\n> ✎ Plan\n> Ship it"
         );
-    }
-
-    #[test]
-    fn a_draft_carried_to_another_window_keeps_its_quotes() {
-        let quotes = vec![
-            Quote {
-                said: "Fixed.".into(),
-            },
-            Quote {
-                said: "✎ Plan".into(),
-            },
-        ];
-        let kept = drafted("ship it", &[], &quotes);
-        assert_eq!(attach::undraft(&kept).0, "ship it");
-        assert_eq!(undrafted_quotes(&kept), quotes);
-        // One without quotes keeps the shape it had.
-        let plain = drafted("ship it", &[], &[]);
-        assert_eq!(plain, attach::draft("ship it", &[]));
-        assert!(undrafted_quotes(&plain).is_empty());
     }
 
     #[tokio::test]

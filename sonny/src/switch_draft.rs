@@ -1,5 +1,7 @@
 //! Unsent input between two windows in the same terminal.
 
+mod handoff;
+
 use super::{
     App, Event, KeyCode, KeyEventKind, KeyModifiers, Quote, attach, frames, prompt, read_keys, wipe,
 };
@@ -14,7 +16,7 @@ use std::collections::HashMap;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// Neither a store path nor a name identifies the recipient after reuse.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct Identity(String, i64);
 
 impl Identity {
