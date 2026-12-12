@@ -18,6 +18,7 @@
 //! tokens only.
 use crate::background::Scope;
 use crate::reading::{self, Before};
+use agent_client::clock::{DAYS, MONTHS, local};
 use agent_client::config::Prices;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -79,8 +80,9 @@ impl Period {
     fn window(self, now: i64) -> (i64, i64, usize) {
         match self {
             Period::Day => {
-                let at = local(now / 1000);
-                let hour = now - (at.minute * 60 + at.second) * 1000;
+                let seconds = now.div_euclid(1000);
+                let at = local(seconds);
+                let hour = (seconds - i64::from(at.tm_min * 60 + at.tm_sec)) * 1000;
                 (hour - 23 * HOUR, HOUR, 24)
             }
             Period::Week => (midnight(now) - 6 * DAY, 6 * HOUR, 28),
@@ -1397,61 +1399,23 @@ pub fn tokens(n: u64) -> String {
 fn time_label(period: Period, start: i64, index: usize) -> Option<String> {
     let at = local(start / 1000);
     match period {
-        Period::Day => (at.hour % 6 == 0).then(|| format!("{:02}", at.hour)),
-        Period::Week => (at.hour < 6).then(|| {
-            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.weekday as usize % 7].to_owned()
-        }),
+        Period::Day => (at.tm_hour % 6 == 0).then(|| format!("{:02}", at.tm_hour)),
+        Period::Week => (at.tm_hour < 6).then(|| DAYS[at.tm_wday as usize % 7].to_owned()),
         Period::Month => index
             .is_multiple_of(5)
-            .then(|| format!("{} {}", MONTHS[at.month as usize % 12], at.day)),
-    }
-}
-
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// A local wall-clock time, with its weekday (0 is Sunday) and month (0
-/// is January).
-pub(crate) struct Local {
-    pub month: i64,
-    pub day: i64,
-    pub weekday: i64,
-    pub hour: i64,
-    pub minute: i64,
-    pub second: i64,
-}
-
-pub(crate) fn local(epoch: i64) -> Local {
-    // SAFETY: localtime_r fills the zeroed struct it is given and nothing else.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&(epoch as libc::time_t), &mut tm);
-        tm
-    };
-    Local {
-        month: tm.tm_mon as i64,
-        day: tm.tm_mday as i64,
-        weekday: tm.tm_wday as i64,
-        hour: tm.tm_hour as i64,
-        minute: tm.tm_min as i64,
-        second: tm.tm_sec as i64,
+            .then(|| format!("{} {}", MONTHS[at.tm_mon as usize % 12], at.tm_mday)),
     }
 }
 
 /// The local midnight that starts the day `now` (in milliseconds) is in.
 fn midnight(now: i64) -> i64 {
-    // SAFETY: localtime_r fills the zeroed struct, and mktime reads and
-    // normalizes it.
-    let epoch = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&((now / 1000) as libc::time_t), &mut tm);
-        tm.tm_hour = 0;
-        tm.tm_min = 0;
-        tm.tm_sec = 0;
-        tm.tm_isdst = -1;
-        libc::mktime(&mut tm)
-    };
+    let mut tm = local(now.div_euclid(1000));
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    // SAFETY: mktime reads and normalizes the initialized local time.
+    let epoch = unsafe { libc::mktime(&mut tm) };
     if epoch == -1 {
         return now - now.rem_euclid(DAY);
     }
@@ -3200,11 +3164,21 @@ mod tests {
     }
 
     #[test]
+    fn hourly_buckets_stay_on_the_hour_between_refreshes() {
+        let now = 1_800_000_000_000;
+        let (since, bucket, count) = Period::Day.window(now);
+        assert_eq!(Period::Day.window(now + 999), (since, bucket, count));
+        assert_eq!((bucket, count), (HOUR, 24));
+        let at = local(since / 1000);
+        assert_eq!((at.tm_min, at.tm_sec, since % 1000), (0, 0, 0));
+    }
+
+    #[test]
     fn a_week_starts_at_a_midnight_six_days_back() {
         let now = 1_800_000_000_000;
         let (since, bucket, buckets) = Period::Week.window(now);
         assert_eq!((bucket, buckets), (6 * HOUR, 28));
-        assert_eq!(local(since / 1000).hour, 0);
+        assert_eq!(local(since / 1000).tm_hour, 0);
         assert!(now - since <= 7 * DAY && now - since > 6 * DAY - 2 * HOUR);
     }
     #[tokio::test]
