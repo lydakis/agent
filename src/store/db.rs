@@ -11660,6 +11660,55 @@ impl Database {
         self.start_loaded(turn, queued, false, validate)?
             .ok_or(Error::new("stale_turn"))
     }
+    /// Cap on how many due held messages `next_ready_id` probes in `due_ms`
+    /// order before switching to an `id`-ordered probe of `messages_ready`.
+    /// Keeps both extremes O(1): few due held rows behind many non-due held
+    /// rows finish in `<= 64` covering-index steps, while a mass release
+    /// (such as `retry_held(None)`) switches after 65 index steps and finds
+    /// the lowest `id` immediately.
+    const DUE_HELD_PROBE_LIMIT: usize = 64;
+    const NEXT_UNHELD_READY_SQL: &str = "SELECT id FROM messages INDEXED BY messages_unheld_ready
+         WHERE status='ready' AND held IS NULL ORDER BY id LIMIT 1";
+    const DUE_HELD_PROBE_SQL: &str = "SELECT id FROM messages INDEXED BY messages_held
+         WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1 LIMIT ?2";
+    const EARLIEST_DUE_HELD_BEFORE_SQL: &str = "SELECT id FROM messages INDEXED BY messages_ready
+         WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1 AND id<?2
+         ORDER BY id LIMIT 1";
+
+    fn next_ready_id(&self, now: i64) -> Result<Option<i64>> {
+        let unheld: Option<i64> = self
+            .conn
+            .prepare_cached(Self::NEXT_UNHELD_READY_SQL)?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        let mut probe_stmt = self.conn.prepare_cached(Self::DUE_HELD_PROBE_SQL)?;
+        let mut rows = probe_stmt.query(params![now, (Self::DUE_HELD_PROBE_LIMIT + 1) as i64])?;
+        let mut due_min: Option<i64> = None;
+        let mut due_count = 0usize;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            due_min = Some(due_min.map_or(id, |min| min.min(id)));
+            due_count += 1;
+        }
+        drop(rows);
+        drop(probe_stmt);
+        let best = match (unheld, due_min) {
+            (Some(u), Some(h)) => Some(u.min(h)),
+            (Some(u), None) => Some(u),
+            (None, h) => h,
+        };
+        if due_count > Self::DUE_HELD_PROBE_LIMIT
+            && let Some(bound) = best
+            && let Some(earlier) = self
+                .conn
+                .prepare_cached(Self::EARLIEST_DUE_HELD_BEFORE_SQL)?
+                .query_row(params![now, bound], |r| r.get::<_, i64>(0))
+                .optional()?
+        {
+            return Ok(Some(earlier));
+        }
+        Ok(best)
+    }
     /// Find the oldest due ready message and start it in one writer job,
     /// deferring to the service only when the bot has a pending `configure`
     /// that must be taken before the turn begins.
@@ -11667,20 +11716,17 @@ impl Database {
         &mut self,
         validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<NextReady> {
-        let Some((turn, queued)) = self
+        let Some(turn) = self.next_ready_id(epoch_ms())? else {
+            return Ok(NextReady::None);
+        };
+        let Some(queued) = self
             .conn
             .prepare_cached(
-                "SELECT id,bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
+                "SELECT bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
                     length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
-                 FROM messages WHERE id IN (
-                     SELECT MIN(id) FROM messages INDEXED BY messages_unheld_ready WHERE status='ready' AND held IS NULL
-                     UNION ALL
-                     SELECT MIN(id) FROM messages INDEXED BY messages_held WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1
-                 ) ORDER BY id LIMIT 1",
+                 FROM messages WHERE id=?",
             )?
-            .query_row([epoch_ms()], |r| {
-                Ok((r.get::<_, i64>(0)?, QueuedStart::from_row(r, 1)?))
-            })
+            .query_row([turn], |r| QueuedStart::from_row(r, 0))
             .optional()?
         else {
             return Ok(NextReady::None);
@@ -11775,17 +11821,15 @@ impl Database {
     /// The oldest message waiting only for an active slot to open its
     /// turn: one held on a cause (`hold`) once its next try is due.
     pub fn next_ready(&self) -> Result<Option<(String, i64)>> {
-        Ok(self
+        let Some(id) = self.next_ready_id(epoch_ms())? else {
+            return Ok(None);
+        };
+        let bot: Option<String> = self
             .conn
-            .prepare_cached(
-                "SELECT bot,id FROM messages WHERE id IN (
-                     SELECT MIN(id) FROM messages INDEXED BY messages_unheld_ready WHERE status='ready' AND held IS NULL
-                     UNION ALL
-                     SELECT MIN(id) FROM messages INDEXED BY messages_held WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1
-                 ) ORDER BY id LIMIT 1",
-            )?
-            .query_row([epoch_ms()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
+            .prepare_cached("SELECT bot FROM messages WHERE id=?")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(bot.map(|bot| (bot, id)))
     }
     /// Hold a ready message its start refused for a cause a person can
     /// fix, rather than end it: it keeps its place in the bot's line, so no
@@ -29404,5 +29448,235 @@ mod tests {
         assert!(steps_two > 0, "expected SQLite lookup for uninterned lists");
         // 20 bots sharing 2 digests execute the exact same tool_lists query work as 2 bots.
         assert_eq!(steps_twenty, steps_two);
+    }
+
+    #[test]
+    fn next_ready_and_start_next_ready_stay_o1_for_all_due_and_non_due_held() {
+        let picker_steps = |db: &Database| -> i32 {
+            [
+                Database::NEXT_UNHELD_READY_SQL,
+                Database::DUE_HELD_PROBE_SQL,
+                Database::EARLIEST_DUE_HELD_BEFORE_SQL,
+            ]
+            .into_iter()
+            .map(|sql| {
+                db.conn
+                    .prepare_cached(sql)
+                    .unwrap()
+                    .get_status(rusqlite::StatementStatus::VmStep)
+            })
+            .sum()
+        };
+        let make_bot = |db: &mut Database, name: &str| {
+            db.create(
+                name,
+                Some("/synthetic"),
+                Binding {
+                    provider: "openai",
+                    family: Family::Responses,
+                    model: "synthetic-model",
+                    instructions: "test",
+                    effort: None,
+                    budget_tokens: None,
+                    budget_counts: Default::default(),
+                    tools: &[],
+                    created_by: None,
+                    created_by_id: None,
+                    compaction_instructions: None,
+                    compaction_model: None,
+                    fallback: None,
+                    gate: None,
+                    settings: Default::default(),
+                    declared: None,
+                    sets: None,
+                    select: None,
+                    request_id: None,
+                    starts_line: false,
+                    profile: None,
+                },
+            )
+            .unwrap();
+        };
+        let seed_held = |count: i64, due_expr: &str, winner_bot: &str| -> Database {
+            let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            make_bot(&mut db, winner_bot);
+            db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            db.conn
+                .execute(
+                    &format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                         INSERT INTO messages(id,bot,request_id,delivery,status,text,due_ms,held)
+                         SELECT i, printf('h%06d', i), printf('r%d', i), 'queue', 'ready', 'go',
+                                {due_expr}, '{{\"code\":\"provider_unavailable\",\"since_ms\":1}}'
+                         FROM n"
+                    ),
+                    [count],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE message_sequence SET last_id=?1 WHERE singleton=1",
+                    [count],
+                )
+                .unwrap();
+            db.conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+            db
+        };
+
+        // 1. All-due held messages (e.g. after retry_held(None)): O(1) for both
+        // next_ready and start_next_ready regardless of queue size.
+        let measure_all_due = |count: i64| -> (i32, i32) {
+            let mut db = seed_held(count, "9000000000000", "h000001");
+            let (_, lined) = db.retry_held(None).unwrap();
+            assert_eq!(lined, count as usize);
+            let before = picker_steps(&db);
+            assert_eq!(db.next_ready().unwrap(), Some(("h000001".into(), 1)));
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, "h000001");
+                    assert_eq!(turn, 1);
+                }
+                _ => panic!("expected Started for id 1"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_all_due(200);
+        let (many_next, many_start) = measure_all_due(10_000);
+        assert!(
+            many_next <= few_next + 32 && many_next < 600,
+            "all-due next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 32 && many_start < 600,
+            "all-due start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
+
+        // 2. All-due with reversed due_ms (highest id has earliest due_ms <= now):
+        // messages_held probe sees only the top 65 IDs and falls back to id-ordered
+        // messages_ready, which still hits id=1 in O(1).
+        let measure_reversed_due = |count: i64| -> (i32, i32) {
+            let mut db = seed_held(count, "(1000000 - i)", "h000001");
+            let before = picker_steps(&db);
+            assert_eq!(db.next_ready().unwrap(), Some(("h000001".into(), 1)));
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, "h000001");
+                    assert_eq!(turn, 1);
+                }
+                _ => panic!("expected Started for id 1"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_reversed_due(200);
+        let (many_next, many_start) = measure_reversed_due(10_000);
+        assert!(
+            many_next <= few_next + 32 && many_next < 600,
+            "reversed-due next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 32 && many_start < 600,
+            "reversed-due start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
+
+        // 3. Non-due held messages ahead of 1 unheld ready message: O(1).
+        let measure_non_due = |count: i64| -> (i32, i32) {
+            let mut db = seed_held(count, "9000000000000", "unheld");
+            let unheld_id = db
+                .begin(
+                    "unheld",
+                    "r-unheld",
+                    "go",
+                    false,
+                    &TurnOptions {
+                        delivery: Delivery::Queue,
+                        ..Default::default()
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            let before = picker_steps(&db);
+            assert_eq!(db.next_ready().unwrap(), Some(("unheld".into(), unheld_id)));
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, "unheld");
+                    assert_eq!(turn, unheld_id);
+                }
+                _ => panic!("expected Started for unheld"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_non_due(200);
+        let (many_next, many_start) = measure_non_due(10_000);
+        assert!(
+            many_next <= few_next + 16 && many_next < 80,
+            "non-due next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 16 && many_start < 80,
+            "non-due start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
+
+        // 4. Mixed: many non-due held messages + 10 due held messages behind them + unheld.
+        let measure_mixed = |count: i64| -> (i32, i32) {
+            let mid = count / 2;
+            let winner_bot = format!("h{:06}", mid + 1);
+            let mut db = seed_held(count, "9000000000000", &winner_bot);
+            make_bot(&mut db, "unheld");
+            db.begin(
+                "unheld",
+                "r-unheld",
+                "go",
+                false,
+                &TurnOptions {
+                    delivery: Delivery::Queue,
+                    ..Default::default()
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            // Make 10 held messages due with descending due_ms so the lowest id is last in due_ms order.
+            db.conn
+                .execute(
+                    "UPDATE messages SET due_ms = 1000 - (id - ?1) WHERE id > ?1 AND id <= ?2",
+                    params![mid, mid + 10],
+                )
+                .unwrap();
+            let before = picker_steps(&db);
+            assert_eq!(
+                db.next_ready().unwrap(),
+                Some((winner_bot.clone(), mid + 1))
+            );
+            let next_steps = picker_steps(&db) - before;
+            let before = picker_steps(&db);
+            match db.start_next_ready(|_, _| Ok(())).unwrap() {
+                NextReady::Started { bot, turn, .. } => {
+                    assert_eq!(bot, winner_bot);
+                    assert_eq!(turn, mid + 1);
+                }
+                _ => panic!("expected Started for mid+1"),
+            }
+            let start_steps = picker_steps(&db) - before;
+            (next_steps, start_steps)
+        };
+        let (few_next, few_start) = measure_mixed(200);
+        let (many_next, many_start) = measure_mixed(10_000);
+        assert!(
+            many_next <= few_next + 16 && many_next < 200,
+            "mixed next_ready grew with N: 200 -> {few_next}, 10000 -> {many_next}"
+        );
+        assert!(
+            many_start <= few_start + 16 && many_start < 200,
+            "mixed start_next_ready grew with N: 200 -> {few_start}, 10000 -> {many_start}"
+        );
     }
 }

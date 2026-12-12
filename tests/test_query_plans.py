@@ -188,14 +188,20 @@ class QueryPlanTests(unittest.TestCase):
         ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
         conn = connect(':memory:')
         conn.executescript(ddl)
-        pickers = [q for q in statements(source) if 'INDEXED BY messages_held' in q]
-        self.assertEqual(len(pickers), 2, pickers)
-        for query in pickers:
-            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, (1000,))]
-            self.assertIn('SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)', steps)
-            self.assertIn('SEARCH messages USING INDEX messages_unheld_ready', steps)
-            self.assertIn('SEARCH messages USING INDEX messages_held (due_ms<?)', steps)
-            self.assertFalse(any(s.startswith('SCAN') or 'TEMP B-TREE' in s for s in steps), steps)
+        queries = list(statements(source))
+        [unheld] = [q for q in queries if 'INDEXED BY messages_unheld_ready' in q]
+        [held_probe] = [q for q in queries if 'INDEXED BY messages_held' in q]
+        [held_fallback] = [q for q in queries if 'INDEXED BY messages_ready' in q]
+        self.assertIn('ORDER BY id LIMIT 1', unheld)
+        self.assertIn('LIMIT ?2', held_probe)
+        self.assertNotIn('MIN(id)', held_probe)
+        self.assertIn('AND id<?2 ORDER BY id LIMIT 1', held_fallback)
+        unheld_steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + unheld)]
+        self.assertEqual(unheld_steps, ['SCAN messages USING INDEX messages_unheld_ready'])
+        probe_steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + held_probe, (1000, 65))]
+        self.assertEqual(probe_steps, ['SEARCH messages USING INDEX messages_held (due_ms<?)'])
+        fallback_steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + held_fallback, (1000, 500))]
+        self.assertEqual(fallback_steps, ['SEARCH messages USING INDEX messages_ready (id<?)'])
 
     def test_events_matching_by_kinds_uses_covering_events_kind_bot_cursor(self):
         root = Path(__file__).resolve().parent.parent

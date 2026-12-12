@@ -29387,6 +29387,165 @@ fn next_ready_and_start_next_ready_pick_earliest_unheld_or_due_held() {
 }
 
 #[test]
+fn next_ready_and_start_next_ready_order_all_due_non_due_and_mixed_held() {
+    // 1. Non-due-held + all-due (retry_held(None)) at scale (2,000 held turns).
+    let mut mem = db();
+    let mut held_ids = Vec::with_capacity(2_000);
+    for i in 0..2_000 {
+        let name = format!("h{i:04}");
+        mem.create(&name, Some("/synthetic"), binding()).unwrap();
+        let started = mem
+            .begin(
+                &name,
+                &format!("r-{i}"),
+                "wait",
+                false,
+                &queue(),
+                allow_provider,
+            )
+            .unwrap();
+        mem.hold(started.turn, &Error::new("provider_unavailable"))
+            .unwrap();
+        held_ids.push((name, started.turn));
+    }
+    // 2,000 future-due held turns ahead of 1 unheld turn: unheld wins immediately.
+    mem.create("unheld", Some("/synthetic"), binding()).unwrap();
+    let unheld_id = mem
+        .begin("unheld", "r-unheld", "go", false, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    assert_eq!(
+        mem.next_ready().unwrap(),
+        Some(("unheld".to_owned(), unheld_id))
+    );
+    match mem.start_next_ready(allow_provider).unwrap() {
+        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
+            assert_eq!(bot, "unheld");
+            assert_eq!(turn, unheld_id);
+        }
+        _ => panic!("expected unheld to start ahead of non-due held"),
+    }
+    assert_eq!(mem.next_ready().unwrap(), None);
+
+    // Release all 2,000 held turns at once via retry_held(None) and verify exact
+    // ascending-id picking across both next_ready and start_next_ready.
+    let (_, lined) = mem.retry_held(None).unwrap();
+    assert_eq!(lined, 2_000);
+    for (want_bot, want_id) in held_ids.iter().take(10) {
+        assert_eq!(
+            mem.next_ready().unwrap(),
+            Some((want_bot.clone(), *want_id))
+        );
+        match mem.start_next_ready(allow_provider).unwrap() {
+            agent_runtime::store::NextReady::Started { bot, turn, .. } => {
+                assert_eq!(&bot, want_bot);
+                assert_eq!(turn, *want_id);
+            }
+            _ => panic!("expected {want_bot}/{want_id} to start"),
+        }
+    }
+
+    // 2. Mixed future-due + small due-held (<= 64) + >64 fallback with reversed due_ms
+    // + unheld earlier than >64 due-held rows.
+    let path =
+        std::env::temp_dir().join(format!("agent-ready-mixed-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut disk = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..180 {
+        let name = format!("m{i:03}");
+        disk.create(&name, Some("/synthetic"), binding()).unwrap();
+        let id = disk
+            .begin(
+                &name,
+                &format!("rm-{i}"),
+                "wait",
+                false,
+                &queue(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        disk.hold(id, &Error::new("provider_unavailable")).unwrap();
+        ids.push((name, id));
+    }
+    disk.create("u-mid", Some("/synthetic"), binding()).unwrap();
+    let u_mid = disk
+        .begin("u-mid", "ru-mid", "go", false, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    // Add 70 held turns AFTER u-mid.
+    let mut late_ids = Vec::new();
+    for i in 0..70 {
+        let name = format!("l{i:03}");
+        disk.create(&name, Some("/synthetic"), binding()).unwrap();
+        let id = disk
+            .begin(
+                &name,
+                &format!("rl-{i}"),
+                "wait",
+                false,
+                &queue(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        disk.hold(id, &Error::new("provider_unavailable")).unwrap();
+        late_ids.push((name, id));
+    }
+
+    let raw = Connection::open(&path).unwrap();
+    // Make all 70 late held turns due: even though >64 due held turns trigger
+    // the fallback, u_mid has a lower id and must win.
+    for (_, id) in &late_ids {
+        raw.execute("UPDATE messages SET due_ms = 10 WHERE id = ?", [id])
+            .unwrap();
+    }
+    assert_eq!(
+        disk.next_ready().unwrap(),
+        Some(("u-mid".to_owned(), u_mid))
+    );
+
+    // Reset late held turns to future, then make exactly 64 earlier turns due
+    // with descending due_ms so the lowest id (ids[80]) is last in due_ms order.
+    for (_, id) in &late_ids {
+        raw.execute(
+            "UPDATE messages SET due_ms = 9000000000000 WHERE id = ?",
+            [id],
+        )
+        .unwrap();
+    }
+    for (offset, (_, id)) in ids[80..144].iter().enumerate() {
+        raw.execute(
+            "UPDATE messages SET due_ms = ?1 WHERE id = ?2",
+            rusqlite::params![200 - offset as i64, id],
+        )
+        .unwrap();
+    }
+    assert_eq!(disk.next_ready().unwrap(), Some(ids[80].clone()));
+
+    // Now make one earlier turn (ids[25]) due with a larger due_ms (still <= now),
+    // bringing total due held turns to 65 so ids[25] sits past the first 64 entries
+    // of messages_held; the id-ordered fallback must still pick ids[25].
+    raw.execute("UPDATE messages SET due_ms = 500 WHERE id = ?", [ids[25].1])
+        .unwrap();
+    assert_eq!(disk.next_ready().unwrap(), Some(ids[25].clone()));
+    match disk.start_next_ready(allow_provider).unwrap() {
+        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
+            assert_eq!(bot, ids[25].0);
+            assert_eq!(turn, ids[25].1);
+        }
+        _ => panic!("expected fallback to start ids[25]"),
+    }
+    // Next pick returns to ids[80] (now 64 due held rows remaining).
+    assert_eq!(disk.next_ready().unwrap(), Some(ids[80].clone()));
+
+    drop(raw);
+    drop(disk);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn events_matching_by_kinds_uses_covering_index() {
     let mut db = db();
     for i in 0..10 {
