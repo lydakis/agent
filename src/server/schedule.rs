@@ -87,4 +87,42 @@ mod tests {
         assert_ne!(Class::Control.lane(), Class::Exclusive.lane());
         assert!(!Class::Exclusive.shared());
     }
+    #[tokio::test]
+    async fn one_owner_cannot_take_every_returned_reader_and_cancellation_costs_no_slot() {
+        let admission = Admission::default();
+        let read = |owner: &str| admission.request(Class::History, owner, 2);
+        let a = read("a").await;
+        let b = read("a").await;
+        let mut c = Box::pin(read("a"));
+        let mut d = Box::pin(read("a"));
+        let mut side = Box::pin(read("side"));
+        assert!(futures_util::poll!(&mut c).is_pending());
+        assert!(futures_util::poll!(&mut d).is_pending());
+        assert!(futures_util::poll!(&mut side).is_pending());
+        drop(a);
+        let c = c.await;
+        drop(b);
+        assert!(futures_util::poll!(&mut d).is_pending());
+        let side = side.await;
+        drop(d);
+        drop((side, c));
+        assert_eq!(admission.counts()[1], [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_command_share_never_blocks_a_reader_or_another_owner() {
+        let admission = Admission::default();
+        let issue = |owner: &str| admission.request(Class::Command, owner, 1);
+        let first = issue("a").await;
+        let waiting = issue("a");
+        let other = issue("b").await;
+        let read = admission.request(Class::Read, "a", 1).await;
+        // The client goes away between a credit being granted and polled.
+        drop(first);
+        drop(waiting);
+        let next = issue("a").await;
+        drop((other, read, next));
+        assert_eq!(admission.counts(), [[0, 0]; 3]);
+    }
+
 }
