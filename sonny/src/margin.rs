@@ -1365,12 +1365,15 @@ type Drawn = (usize, Option<i64>, bool, (u64, u64), PathBuf);
 /// The rows a margin's notes draw, with their marks.
 type Rows = (Vec<Line<'static>>, Vec<(usize, Mark)>);
 
+type FileChecks = std::sync::mpsc::Receiver<Vec<(PathBuf, Read)>>;
+
 /// The notes in a bot's margin.
 #[derive(Default)]
 pub struct Margin {
     file: Option<PathBuf>,
     kept: Kept,
     reads: HashMap<PathBuf, Read>,
+    file_checks: Option<FileChecks>,
     /// Counts each change to the notes or the files they show.
     changes: u64,
     drawn: Option<(Drawn, Rows)>,
@@ -1778,6 +1781,63 @@ impl Margin {
         self.blanks = blanks;
     }
 
+    /// Check previously opened notes in one batch. Keep displaying
+    /// the last read while a slow filesystem answers.
+    pub fn poll_files(&mut self) -> bool {
+        let before = self.changes;
+        if let Some(rx) = &self.file_checks {
+            match rx.try_recv() {
+                Ok(results) => {
+                    for (path, fresh) in results {
+                        if let Some(previous) = self.reads.get_mut(&path)
+                            && previous.looked <= fresh.looked
+                        {
+                            *previous = fresh;
+                            self.changes += 1;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+            self.file_checks = None;
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (path, entry) in &mut self.reads {
+            if now.duration_since(entry.looked) >= FRESH {
+                entry.looked = now;
+                due.push((path.clone(), entry.modified));
+            }
+        }
+        if !due.is_empty() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.file_checks = Some(rx);
+            tokio::task::spawn_blocking(move || {
+                let mut changed = Vec::new();
+                for (path, was) in due {
+                    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    if modified.is_none() || modified != was {
+                        let text = read(&path, &[]);
+                        changed.push((
+                            path,
+                            Read {
+                                modified,
+                                looked: now,
+                                text,
+                            },
+                        ));
+                    }
+                }
+                let ring = !changed.is_empty();
+                if tx.send(changed).is_ok() && ring {
+                    crate::drawing::ring();
+                }
+            });
+        }
+        self.changes != before
+    }
+
     pub fn freshen(&mut self, workspace: &Path) {
         let files: Vec<PathBuf> = (self.kept.notes.iter())
             .filter_map(|note| match &note.body {
@@ -2088,26 +2148,19 @@ impl Margin {
         (lines, marks)
     }
 
-    /// The file at `path` read again once it changes, looked at no more
-    /// than once a [`FRESH`].
+    /// The initial read. Subsequent checks run beside the window.
     fn look(&mut self, path: &Path) {
-        let now = Instant::now();
-        if (self.reads.get(path)).is_some_and(|read| now.duration_since(read.looked) < FRESH) {
-            return;
-        }
-        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        match self.reads.get_mut(path) {
-            Some(read) if modified.is_some() && read.modified == modified => read.looked = now,
-            _ => {
-                let text = read(path, &[]);
-                let read = Read {
+        if !self.reads.contains_key(path) {
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            self.reads.insert(
+                path.to_owned(),
+                Read {
                     modified,
-                    looked: now,
-                    text,
-                };
-                self.reads.insert(path.to_owned(), read);
-                self.changes += 1;
-            }
+                    looked: Instant::now(),
+                    text: read(path, &[]),
+                },
+            );
+            self.changes += 1;
         }
     }
 
@@ -3552,8 +3605,8 @@ mod tests {
         assert_eq!(margin.note("wire").unwrap().opens, None);
     }
 
-    #[test]
-    fn a_file_note_shows_the_file_and_follows_it() {
+    #[tokio::test]
+    async fn a_file_note_shows_the_file_and_follows_it() {
         let dir = std::env::temp_dir().join(format!("sonny-margin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("notes.md"), "# Findings\n\nfirst").unwrap();
@@ -3580,6 +3633,15 @@ mod tests {
             read.looked -= FRESH;
             read.modified = None;
         }
+        assert!(!margin.poll_files());
+        assert!(text(&mut margin).contains("first"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !margin.poll_files() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(text(&mut margin).contains("second"));
         // A file no note shows any more is not kept read.
         margin.apply(

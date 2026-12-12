@@ -4264,6 +4264,7 @@ fn main() -> std::process::ExitCode {
         Some((verb, rest)) if verb == acp::VERB => acp::run(rest),
         _ => {
             agent_client::name_program("window");
+            let _drain = fuzzy::DrainPicks;
             // Each window on a runtime of its own: what it left running
             // ends with it, as when the next one replaced the process; the
             // screen, the keys and the terminal's answers stay.
@@ -11016,18 +11017,23 @@ impl App {
                 self.cut = false;
                 self.dropped();
             }
+            changed |= self.margin.poll_files();
+            let mut nodes: Vec<i64> = (self.picked.take_refreshed().into_iter())
+                .map(|(node, ..)| node)
+                .collect();
+            nodes.dedup();
+            if !nodes.is_empty() {
+                changed = true;
+                for node in nodes {
+                    self.place_picked(node);
+                }
+            }
             if self.picked_read.elapsed() > Duration::from_secs(1) {
                 self.picked_read = Instant::now();
                 // Auto update: what the machine's check found, and the
                 // check started apart from the window when due.
                 changed |= (self.auto_update.as_mut()).is_some_and(auto_update::Watch::tick);
-                let mut nodes: Vec<i64> = (self.picked.refresh().into_iter())
-                    .map(|(node, ..)| node)
-                    .collect();
-                nodes.dedup();
-                for node in nodes {
-                    self.place_picked(node);
-                }
+                self.picked.kick_refresh();
             }
             keyed |= self.status_filled().await;
             // A card's read is taken as soon as it is in, and drawn at once

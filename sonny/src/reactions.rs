@@ -310,6 +310,9 @@ pub fn target(arguments: &Value) -> Option<&str> {
         .filter(|bot| !bot.is_empty())
 }
 
+type PickedMap = BTreeMap<i64, Vec<(String, String)>>;
+type PickedCheck = std::sync::mpsc::Receiver<Option<(std::time::SystemTime, PickedMap)>>;
+
 /// What other agents reacted with to the person's messages in one bot,
 /// by node, each with who reacted, in a file beside the bot's own
 /// reactions: Sonny's answer to the call writes it ([`answer`]), and the
@@ -317,8 +320,9 @@ pub fn target(arguments: &Value) -> Option<&str> {
 #[derive(Default)]
 pub struct Picked {
     file: Option<PathBuf>,
-    on: BTreeMap<i64, Vec<(String, String)>>,
+    on: PickedMap,
     read: Option<std::time::SystemTime>,
+    pending: Option<PickedCheck>,
 }
 
 impl Picked {
@@ -360,18 +364,62 @@ impl Picked {
         let Some(file) = &self.file else {
             return Vec::new();
         };
-        let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-        if modified.is_none() || modified == self.read {
+        let Some((modified, now)) = read_if_changed(file, self.read) else {
             return Vec::new();
+        };
+        self.apply_read(modified, now)
+    }
+
+    /// Starts an off-thread check of the reactions file if one is not already
+    /// running, waking the UI loop via `drawing::ring()` if it changed.
+    pub fn kick_refresh(&mut self) {
+        if self.pending.is_some() {
+            return;
         }
-        self.read = modified;
-        let now: BTreeMap<i64, Vec<(String, String)>> = std::fs::read(file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let gone = |from: &BTreeMap<i64, Vec<(String, String)>>,
-                    to: &BTreeMap<i64, Vec<(String, String)>>,
-                    added: bool| {
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        let prev = self.read;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.pending = Some(rx);
+        handle.spawn_blocking(move || {
+            let changed = read_if_changed(&file, prev);
+            let ring = changed.is_some();
+            let _ = tx.send(changed);
+            if ring {
+                crate::drawing::ring();
+            }
+        });
+    }
+
+    /// Applies the result of a completed off-thread refresh check, if ready.
+    pub fn take_refreshed(&mut self) -> Vec<(i64, String, String, bool)> {
+        let Some(rx) = &self.pending else {
+            return Vec::new();
+        };
+        match rx.try_recv() {
+            Ok(Some((modified, now))) => {
+                self.pending = None;
+                self.apply_read(modified, now)
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                Vec::new()
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Vec::new(),
+        }
+    }
+
+    fn apply_read(
+        &mut self,
+        modified: std::time::SystemTime,
+        now: PickedMap,
+    ) -> Vec<(i64, String, String, bool)> {
+        self.read = Some(modified);
+        let gone = |from: &PickedMap, to: &PickedMap, added: bool| {
             (from.iter())
                 .flat_map(|(node, on)| on.iter().map(move |(by, emoji)| (*node, by, emoji)))
                 .filter(|(node, by, emoji)| {
@@ -415,6 +463,21 @@ impl Picked {
         std::fs::write(&next, json).map_err(failed)?;
         std::fs::rename(&next, file).map_err(failed)
     }
+}
+
+fn read_if_changed(
+    file: &Path,
+    prev: Option<std::time::SystemTime>,
+) -> Option<(std::time::SystemTime, PickedMap)> {
+    let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
+    if Some(modified) == prev {
+        return None;
+    }
+    let now: PickedMap = std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    Some((modified, now))
 }
 
 /// A `react` call of `by`'s, answered: one naming another agent `bot`
@@ -661,8 +724,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_lead_s_reaction_in_a_task_is_kept_by_the_person_s_message_and_read_once() {
+    #[tokio::test]
+    async fn a_lead_s_reaction_in_a_task_is_kept_by_the_person_s_message_and_read_once() {
         let dir = std::env::temp_dir().join(format!("sonny-picked-{}", std::process::id()));
         let file = dir.join("t.by.json");
         let mut picked = Picked {
@@ -671,10 +734,20 @@ mod tests {
         };
         assert!(picked.refresh().is_empty());
         Picked::apply_in(&file, 12, "calc.lead", "👀", false).unwrap();
-        assert_eq!(
-            picked.refresh(),
-            [(12, "calc.lead".into(), "👀".into(), true)]
-        );
+        picked.kick_refresh();
+        picked.kick_refresh();
+        let changes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let changes = picked.take_refreshed();
+                if picked.pending.is_none() {
+                    break changes;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(changes, [(12, "calc.lead".into(), "👀".into(), true)]);
         assert!(picked.refresh().is_empty());
         assert_eq!(picked.on(12), [("calc.lead".into(), "👀".into())]);
         // Taken off again, it is gone, and read as taken back once.

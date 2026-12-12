@@ -3865,8 +3865,7 @@ impl View {
         }
         self.lay(now);
         self.glide(now);
-        let shown = self.agents.iter().filter(|a| !a.gone).count();
-        if shown == 0 {
+        if self.agents.iter().all(|a| a.gone) {
             lines.push(Line::from(match (&self.down, self.live) {
                 (Some(why), _) => format!("Couldn't follow the agents: {why}"),
                 (None, false) if self.replay.is_some() => "Reading what happened…".into(),
@@ -4697,35 +4696,40 @@ impl View {
     /// first, the leads after them.
     fn list(&self, now: Instant, cols: usize, rows: usize) -> (Vec<Line<'static>>, Vec<Hit>) {
         let picked = self.pick.as_deref().and_then(|name| self.star(name));
-        let rank = |at: usize| {
+        // Keep only the first screenful of each rank, then restore tree
+        // order for the selected rows. A closed agent leaves the list.
+        let mut ranks: [Vec<usize>; 7] = Default::default();
+        let mut listed = 0;
+        for (pos, &(at, _)) in self.order.iter().enumerate() {
             let agent = &self.agents[at];
-            let lit = agent.glow(now) > 0.08;
-            if Some(at) == picked {
-                return -1;
+            if !agent.open() {
+                continue;
             }
-            match agent.state() {
-                Some(State::NeedsYou) => 0,
-                Some(State::Failed) => 1,
-                Some(State::Working) => 2,
-                None if lit => 3,
-                None if agent.root => 4,
-                None => 5,
+            listed += 1;
+            let rank = match agent.state() {
+                _ if Some(at) == picked => 0,
+                Some(State::NeedsYou) => 1,
+                Some(State::Failed) => 2,
+                Some(State::Working) => 3,
+                None if agent.glow(now) > 0.08 => 4,
+                None if agent.root => 5,
+                None => 6,
+            };
+            if ranks[rank].len() < rows {
+                ranks[rank].push(pos);
             }
-        };
-        // A done agent leaves the list as it leaves the sky.
-        let mut kept: Vec<usize> = (self.order.iter())
-            .map(|&(at, _)| at)
-            .filter(|&at| self.agents[at].open())
-            .collect();
-        let listed = kept.len();
-        let more = kept.len().saturating_sub(rows);
-        if more > 0 {
-            kept.sort_by_key(|&at| rank(at));
-            kept.truncate(rows.saturating_sub(1));
         }
+        let take = if listed > rows {
+            rows.saturating_sub(1)
+        } else {
+            listed
+        };
+        let mut kept: Vec<_> = ranks.into_iter().flatten().take(take).collect();
+        kept.sort_unstable();
         let mut lines = Vec::new();
         let mut hits = Vec::new();
-        for &(at, depth) in self.order.iter().filter(|(at, _)| kept.contains(at)) {
+        for pos in kept {
+            let (at, depth) = self.order[pos];
             let agent = &self.agents[at];
             let glow = agent.glow(now);
             let firefly = match glow {
@@ -4781,8 +4785,8 @@ impl View {
             });
             lines.push(line);
         }
-        if more > 0 {
-            let hidden = listed - kept.len();
+        if listed > take {
+            let hidden = listed - take;
             lines.push(Line::from(format!("  … {hidden} more")).dim());
         }
         lines.push(Line::default());
