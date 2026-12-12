@@ -222,9 +222,10 @@ impl Pool {
         let mut state = self.state();
         state.jobs.push_back((job, place, priority));
         let unclaimed = state.jobs.len() > state.free;
-        // A person's read may open one reader past bots' most.
-        let most = self.most + (priority == Priority::Person) as usize;
-        if unclaimed && state.open < most {
+        // A person's read, this one or one running, has one reader past
+        // bots' most.
+        let person = priority == Priority::Person || state.open - state.free > state.bots;
+        if unclaimed && state.open < self.most + person as usize {
             state.open += 1;
             state.free += 1;
             state.generation += 1;
@@ -2642,6 +2643,55 @@ mod tests {
         }
         for read in held {
             read.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bots_and_a_person_all_start_in_either_order() {
+        use Priority::{Bots, Person};
+        for (n, order) in [[Bots, Bots, Person], [Person, Bots, Bots]]
+            .iter()
+            .enumerate()
+        {
+            let path = scratch_path(&format!("order-{n}"));
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let (store, _publications) = Store::open_with(&path, 2).await.unwrap();
+            // Each read starts, then holds its reader until let go, and
+            // starts only once the one before it has.
+            let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let gate = Arc::new(std::sync::Mutex::new(gate));
+            let mut held = Vec::new();
+            for (i, priority) in order.iter().enumerate() {
+                let (store, gate, start) = (store.clone(), gate.clone(), started.clone());
+                let read = async move {
+                    store
+                        .read("held", move |_| {
+                            start.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = gate.lock().unwrap().recv();
+                            Ok(())
+                        })
+                        .await
+                };
+                held.push(match priority {
+                    Person => tokio::spawn(asked_by(Who::default(), read)),
+                    Bots => tokio::spawn(read),
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while started.load(std::sync::atomic::Ordering::SeqCst) <= i {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{order:?}: read {i} waited for a reader"));
+            }
+            assert_eq!(store.reader.0.state().bots, 2, "{order:?}");
+            for _ in 0..3 {
+                release.send(()).unwrap();
+            }
+            for read in held {
+                read.await.unwrap().unwrap();
+            }
         }
     }
 
