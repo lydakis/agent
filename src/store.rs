@@ -197,6 +197,9 @@ struct Readers {
     /// Bots' reads running: at most `most`, so a person's read always
     /// finds a reader.
     bots: usize,
+    /// A person's reads queued or running, which have one reader past
+    /// bots' most.
+    people: usize,
     /// Readers open, and of them those free for a read: not running one,
     /// including any still opening, which comes to take the read that
     /// opened it.
@@ -207,6 +210,14 @@ struct Readers {
     /// The cache shares the open readers hold, together.
     cache_kib: usize,
     closed: bool,
+}
+impl Readers {
+    /// Whether a queued read needs a reader opened: none is free for it,
+    /// and the pool holds fewer than bots' `most`, or one more while a
+    /// person's read is queued or running.
+    fn opens(&self, most: usize) -> bool {
+        self.jobs.len() > self.free && self.open < most + (self.people > 0) as usize
+    }
 }
 impl Pool {
     fn state(&self) -> std::sync::MutexGuard<'_, Readers> {
@@ -221,11 +232,8 @@ impl Pool {
     ) {
         let mut state = self.state();
         state.jobs.push_back((job, place, priority));
-        let unclaimed = state.jobs.len() > state.free;
-        // A person's read, this one or one running, has one reader past
-        // bots' most.
-        let person = priority == Priority::Person || state.open - state.free > state.bots;
-        if unclaimed && state.open < self.most + person as usize {
+        state.people += (priority == Priority::Person) as usize;
+        if state.opens(self.most) {
             state.open += 1;
             state.free += 1;
             state.generation += 1;
@@ -283,7 +291,9 @@ impl Pool {
                 let mut state = self.state();
                 if let Some(priority) = ran {
                     state.free += 1;
-                    if priority == Priority::Bots {
+                    if priority == Priority::Person {
+                        state.people -= 1;
+                    } else {
                         state.bots -= 1;
                         // A bot's read held back may run now, on another
                         // reader if this one takes a person's.
@@ -373,6 +383,7 @@ impl ReadQueue {
             state: std::sync::Mutex::new(Readers {
                 jobs: std::collections::VecDeque::new(),
                 bots: 0,
+                people: 0,
                 open: 1,
                 free: 0,
                 generation: 0,
@@ -1203,6 +1214,7 @@ impl Store {
             state: std::sync::Mutex::new(Readers {
                 jobs: std::collections::VecDeque::new(),
                 bots: 0,
+                people: 0,
                 open: 1,
                 free: 1,
                 generation: 0,
@@ -2693,6 +2705,34 @@ mod tests {
                 read.await.unwrap().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_person_s_queued_read_keeps_bots_their_most() {
+        use Priority::{Bots, Person};
+        let room = Arc::new(tokio::sync::Semaphore::new(4));
+        let readers = |queued: &[Priority], open, free, bots, people| Readers {
+            jobs: (queued.iter())
+                .map(|&priority| {
+                    let job: ReadJob = Box::new(|_| {});
+                    (job, room.clone().try_acquire_owned().unwrap(), priority)
+                })
+                .collect(),
+            bots,
+            people,
+            open,
+            free,
+            generation: 0,
+            cache_kib: 0,
+            closed: false,
+        };
+        // Two readers: a bot's read on one, the other still opening for a
+        // window's read, and a turn's read queued behind it.
+        assert!(readers(&[Person, Bots], 2, 1, 1, 1).opens(2));
+        // The window's read running instead.
+        assert!(readers(&[Bots], 2, 0, 1, 1).opens(2));
+        // Bots on both readers, and no person's read: the turn waits.
+        assert!(!readers(&[Bots], 2, 0, 2, 0).opens(2));
     }
 
     /// Until every open reader is back from its last read: a read is
