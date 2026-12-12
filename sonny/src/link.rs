@@ -972,10 +972,70 @@ pub(crate) async fn output_slot(bytes: usize) -> BulkSlot {
         .unwrap()
 }
 
+/// Permit(s) held for an encoded frame written to a local socket: a
+/// forwarded input permit (or an outgoing permit when none was forwarded),
+/// plus an outgoing top-up whenever re-encoding expands capacity past the
+/// forwarded input permit (e.g. JSON escaping or added fields).
+struct BulkHold {
+    primary: BulkSlot,
+    extra: Option<BulkSlot>,
+}
+
+impl BulkHold {
+    async fn cover(
+        slot: Option<BulkSlot>,
+        need: usize,
+        outgoing: &'static tokio::sync::Semaphore,
+    ) -> Self {
+        let need = need.clamp(1, LINE_BYTES);
+        match slot {
+            Some(primary) => {
+                let extra = need
+                    .checked_sub(primary.num_permits())
+                    .filter(|&n| n > 0)
+                    .map(|n| outgoing.acquire_many(n as u32));
+                let extra = match extra {
+                    Some(fut) => Some(fut.await.unwrap()),
+                    None => None,
+                };
+                Self { primary, extra }
+            }
+            None => Self {
+                primary: outgoing.acquire_many(need as u32).await.unwrap(),
+                extra: None,
+            },
+        }
+    }
+
+    fn trim(&mut self, keep: usize) {
+        let keep = keep.clamp(1, LINE_BYTES);
+        let mut surplus = self.num_permits().saturating_sub(keep);
+        if surplus == 0 {
+            return;
+        }
+        if let Some(extra) = self.extra.as_mut() {
+            let take = surplus.min(extra.num_permits());
+            drop(extra.split(take));
+            surplus -= take;
+            if extra.num_permits() == 0 {
+                self.extra = None;
+            }
+        }
+        if surplus > 0 {
+            let take = surplus.min(self.primary.num_permits());
+            drop(self.primary.split(take));
+        }
+    }
+
+    fn num_permits(&self) -> usize {
+        self.primary.num_permits() + self.extra.as_ref().map_or(0, BulkSlot::num_permits)
+    }
+}
+
 async fn socket_frame(
     payload: Payload,
     slot: Option<BulkSlot>,
-) -> std::io::Result<(EncodedFrame, Option<BulkSlot>)> {
+) -> std::io::Result<(EncodedFrame, Option<BulkHold>)> {
     socket_frame_on(payload, slot, &OUTGOING).await
 }
 
@@ -983,35 +1043,24 @@ async fn socket_frame_on(
     payload: Payload,
     slot: Option<BulkSlot>,
     outgoing: &'static tokio::sync::Semaphore,
-) -> std::io::Result<(EncodedFrame, Option<BulkSlot>)> {
+) -> std::io::Result<(EncodedFrame, Option<BulkHold>)> {
     match Frame::prepare(payload)? {
         Frame::Small(frame) => Ok((frame, None)),
         Frame::ReadyLarge(frame) => {
-            let need = frame.capacity().clamp(1, LINE_BYTES);
-            let mut slot = match slot {
-                Some(slot) => slot,
-                None => outgoing.acquire_many(need as u32).await.unwrap(),
-            };
-            let release = slot.num_permits().saturating_sub(need);
-            drop(slot.split(release));
-            Ok((frame, Some(slot)))
+            let need = frame.capacity();
+            let mut hold = BulkHold::cover(slot, need, outgoing).await;
+            hold.trim(need);
+            Ok((frame, Some(hold)))
         }
         Frame::Large {
             payload,
             initial,
             reserve,
         } => {
-            let slot = match slot {
-                Some(slot) => slot,
-                None => outgoing
-                    .acquire_many(reserve.clamp(1, LINE_BYTES) as u32)
-                    .await
-                    .unwrap(),
-            };
-            let (frame, mut slot) = codec::large(payload, initial, reserve, slot).await?;
-            let release = slot.num_permits().saturating_sub(frame.capacity());
-            drop(slot.split(release));
-            Ok((frame, Some(slot)))
+            let hold = BulkHold::cover(slot, reserve, outgoing).await;
+            let (frame, mut hold) = codec::large(payload, initial, reserve, hold).await?;
+            hold.trim(frame.capacity());
+            Ok((frame, Some(hold)))
         }
     }
 }
@@ -4083,6 +4132,41 @@ mod tests {
         drop(held);
         drop(pressure);
         assert_eq!(SLOTS.available_permits(), BULK_BYTES);
+    }
+
+    #[tokio::test]
+    async fn forwarded_escaped_json_frame_tops_up_permits_to_cover_encoded_capacity() {
+        static IN_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        static OUT_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        // Large JSON with escaped newlines: codec::Buffer doubles capacity past the
+        // unescaped initial size, exceeding the incoming wire_len reservation.
+        let value = json!({"output": "\n".repeat(128 << 10)});
+        let wire = codec::encode_control(&value).to_bytes();
+        let raw = read_frame(&mut wire.as_slice(), LINE_BYTES, None, &IN_SLOTS, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let (msg, slot) = raw.decode(None).await.unwrap();
+        let input_permits = slot.as_ref().unwrap().num_permits();
+        assert_eq!(input_permits, wire.len());
+        let (frame, hold) = socket_frame_on(Payload::Owned(msg), slot, &OUT_SLOTS)
+            .await
+            .unwrap();
+        let hold = hold.unwrap();
+        assert!(
+            frame.capacity() > input_permits,
+            "expected escaped JSON capacity {} > input wire_len {}",
+            frame.capacity(),
+            input_permits
+        );
+        assert_eq!(hold.num_permits(), frame.capacity());
+        assert_eq!(
+            OUT_SLOTS.available_permits(),
+            BULK_BYTES - (frame.capacity() - input_permits)
+        );
+        drop(hold);
+        assert_eq!(IN_SLOTS.available_permits(), BULK_BYTES);
+        assert_eq!(OUT_SLOTS.available_permits(), BULK_BYTES);
     }
 
     #[tokio::test]
