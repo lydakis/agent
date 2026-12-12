@@ -30482,26 +30482,35 @@ async fn read_voice_history(client: &Client, bot: &str) -> Vec<Value> {
     let mut entries = Vec::new();
     let mut read = 0;
     let mut asked = json!({"bot": bot, "limit": 64});
-    while read < voice::HISTORY_BYTES {
-        let Ok(page) = client.request("history_nodes", asked.clone()).await else {
-            break;
-        };
+    'pages: while let Ok(page) = client.request("history_nodes", asked.clone()).await {
         let nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
             .filter_map(|n| n["node"].as_i64())
             .collect();
         if nodes.is_empty() {
             break;
         }
-        let Ok(items) = client
-            .request("history_items", json!({"bot": bot, "nodes": nodes}))
-            .await
-        else {
-            break;
-        };
-        // Newest first, as the nodes were asked for.
-        for entry in items["items"].as_array().into_iter().flatten() {
-            read += entry["item"].to_string().len();
-            entries.push(entry.clone());
+        // A reply may hold only a prefix. The page cursor skips every
+        // node on this page, so read the missing suffix before using it.
+        let mut rest = nodes.as_slice();
+        while !rest.is_empty() {
+            let Ok(items) = client
+                .request("history_items", json!({"bot": bot, "nodes": rest}))
+                .await
+            else {
+                break 'pages;
+            };
+            let Some(batch) = items["items"].as_array().filter(|batch| !batch.is_empty()) else {
+                break 'pages;
+            };
+            // Even an item_too_large entry accounts for its node.
+            rest = &rest[batch.len().min(rest.len())..];
+            for entry in batch {
+                read += entry["item"].to_string().len();
+                entries.push(entry.clone());
+            }
+            if read >= voice::HISTORY_BYTES {
+                break 'pages;
+            }
         }
         if page["next_from"].is_null() {
             break;
@@ -55563,6 +55572,87 @@ mod tests {
         let name = told(&mut hears).await;
         assert_eq!(name["type"], "name");
         assert_eq!(name["context"], start["context"]);
+    }
+
+    #[tokio::test]
+    async fn voice_reads_the_unreturned_prompt_before_leaving_a_history_page() {
+        // The reply fits by itself. Its prompt is individually readable
+        // but would take the pair over history_items' 768 KiB target.
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({
+                "nodes": [{"node": 2, "turn": 1}, {"node": 1, "turn": 1}],
+                "next_from": null
+            }),
+            Some("history_items") if asked["nodes"] == json!([2, 1]) => json!({
+                "items": [{"node": 2, "item": {"role": "assistant",
+                    "content": [{"type": "output_text", "text": "It passed."}]}}]
+            }),
+            Some("history_items") if asked["nodes"] == json!([1]) => json!({
+                "items": [{"node": 1, "item": {"role": "user",
+                    "content": [{"type": "input_text",
+                        "text": format!("Check this: {}", "x".repeat(768 * 1024))}]}}]
+            }),
+            _ => json!({}),
+        })
+        .await;
+        let entries = read_voice_history(&client, "b").await;
+        let nodes: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["node"].as_i64().unwrap())
+            .collect();
+        assert_eq!(nodes, [1, 2]);
+        let context = voice::context(&entries);
+        assert!(context.contains("User:\nCheck this:"));
+        assert!(context.contains("Assistant:\nIt passed."));
+    }
+
+    #[tokio::test]
+    async fn voice_history_counts_an_unreadable_node_as_returned() {
+        let client = oversized_history().await;
+        let entries = read_voice_history(&client, "b").await;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["node"], 1);
+        assert_eq!(entries[1]["error"], "item_too_large");
+        assert_eq!(entries[2]["node"], 3);
+    }
+
+    #[tokio::test]
+    async fn voice_history_keeps_the_prefix_but_does_not_jump_past_a_gap() {
+        for suffix in [json!({"items": []}), json!({"error": "storage_error"})] {
+            let client = daemon_answering(move |asked| match asked["op"].as_str() {
+                Some("history_nodes") if asked["from"].is_null() => json!({
+                    "nodes": [{"node": 3}, {"node": 2}], "next_from": 1
+                }),
+                Some("history_nodes") => json!({"nodes": [{"node": 1}]}),
+                Some("history_items") if asked["nodes"] == json!([3, 2]) => {
+                    json!({"items": [{"node": 3, "item": {"role": "assistant"}}]})
+                }
+                Some("history_items") if asked["nodes"] == json!([2]) => suffix.clone(),
+                _ => json!({"items": [{"node": 1}]}),
+            })
+            .await;
+            let entries = read_voice_history(&client, "b").await;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["node"], 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_history_stops_after_the_batch_that_reaches_its_budget() {
+        // Finish the response that crosses the budget, not the rest of the page.
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": [{"node": 3}, {"node": 2}, {"node": 1}]}),
+            Some("history_items") if asked["nodes"] == json!([3, 2, 1]) => json!({
+                "items": [{"node": 3, "item": {"content": "x".repeat(voice::HISTORY_BYTES)}},
+                    {"node": 2, "item": {"role": "user"}}]
+            }),
+            _ => json!({"items": [{"node": 1}]}),
+        })
+        .await;
+        let entries = read_voice_history(&client, "b").await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["node"], 2);
+        assert_eq!(entries[1]["node"], 3);
     }
 
     #[test]
