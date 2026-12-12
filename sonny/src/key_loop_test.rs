@@ -1183,7 +1183,8 @@ async fn an_edit_and_mute_land_before_the_second_chunk_even_on_failure_or_escape
         if let Some(((), mut arriving)) = got {
             assert_eq!(end, "open");
             let mut keys = arriving.keys.take().unwrap();
-            arriving.land(&mut destination, &mut keys);
+            destination.drafts = drafts;
+            assert!(arriving.land(&mut destination, &mut keys));
             assert_eq!(&*destination.input, "guarded");
             assert!(keys.is_empty());
         } else {
@@ -1204,6 +1205,102 @@ async fn an_edit_and_mute_land_before_the_second_chunk_even_on_failure_or_escape
             Some("submit" | "steer" | "approve" | "answer")
         )));
     }
+}
+
+#[tokio::test]
+async fn a_failed_switch_in_the_first_batch_cannot_send_the_suffix_to_the_source() {
+    let (client, mut events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.recipient = switch_draft::Identity::new(app.client.identity(), Some(11));
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    let (keys, receive) = tokio::sync::mpsc::unbounded_channel();
+    app.input.set("/switch b");
+    for event in [
+        key(KeyCode::Enter),
+        key(KeyCode::Char('o')),
+        key(KeyCode::Char('k')),
+        key(KeyCode::Enter),
+    ] {
+        keys.send(event).unwrap();
+    }
+    let failed = async {
+        loop {
+            let shown = screen_now(&frames);
+            if shown.contains("already") && shown.contains("› ok") {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = app.run(&mut terminal, &mut events, receive) => panic!("left instead of holding the draft: {result:?}"),
+            () = failed => {}
+        }
+    }).await.unwrap();
+    assert!(
+        app.input.is_empty()
+            && app.typed_ahead.is_empty()
+            && app.lane.is_none()
+            && app.writes.is_empty()
+    );
+    assert!(asked.lock().unwrap().iter().all(|(_, q)| !matches!(
+        q["op"].as_str(),
+        Some("submit" | "steer" | "approve" | "answer")
+    )));
+}
+
+#[tokio::test]
+async fn escape_after_a_carry_is_ready_restores_the_source_and_only_defers_the_new_words() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut source = window(client.clone(), socket.clone());
+    source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+    source.input.set("source");
+    source.quotes.push(Quote {
+        said: "quoted".into(),
+    });
+    source.next_id = Some(22);
+    source.carry_draft = true;
+    let mut drafts = switch_draft::Drafts::leaving(&mut source, "beta.lead");
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let ((), mut arriving) = drafts
+        .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+        .await
+        .unwrap()
+        .unwrap();
+    send.send(Event::Paste("new".into())).unwrap();
+    send.send(key(KeyCode::Enter)).unwrap();
+    send.send(key(KeyCode::Esc)).unwrap();
+    let mut abandoned = window(client.clone(), socket.clone());
+    abandoned.drafts = drafts;
+    let mut keys = arriving.keys.take().unwrap();
+    assert!(!arriving.land(&mut abandoned, &mut keys));
+    assert!(abandoned.input.is_empty() && abandoned.quotes.is_empty());
+    let mut drafts = abandoned.drafts;
+    let (_keep, receive) = tokio::sync::mpsc::unbounded_channel();
+    let ((), mut returning) = drafts
+        .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+        .await
+        .unwrap()
+        .unwrap();
+    let mut back = window(client.clone(), socket);
+    back.drafts = drafts;
+    back.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+    let mut keys = returning.keys.take().unwrap();
+    assert!(returning.land(&mut back, &mut keys));
+    assert_eq!(&*back.input, "source");
+    assert_eq!(back.quotes[0].said, "quoted");
+    back.next_id = Some(22);
+    back.carry_draft = true;
+    let drafts = switch_draft::Drafts::leaving(&mut back, "beta.lead");
+    assert_eq!(drafts.queued_text(), "new");
 }
 
 /// Same backend and App drawing as a window on the PTY, including the
@@ -1244,12 +1341,20 @@ async fn first_edit_during_a_switch_is_unsent_until_a_fresh_key_in_the_new_windo
     let (send, receive) = tokio::sync::mpsc::unbounded_channel();
     send.send(key(KeyCode::Char('!'))).unwrap();
     send.send(key(KeyCode::Enter)).unwrap();
-    let mut arriving = switch_draft::Arriving::new(pending, receive, false);
+    let kept = source.input.to_string();
+    source.lookup = Some(pending);
+    let mut drafts = switch_draft::Drafts::leaving(&mut source, "beta.lead");
+    let ((), mut arriving) = drafts
+        .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+        .await
+        .unwrap()
+        .unwrap();
+    destination.drafts = drafts;
     let mut keys = arriving.keys.take().unwrap();
-    arriving.land(&mut destination, &mut keys);
+    assert!(arriving.land(&mut destination, &mut keys));
     destination.draw(&mut terminal).unwrap();
     assert!(screen_now(&frames).contains("› yes!"));
-    assert_eq!(&*source.input, "keep this in alpha");
+    assert_eq!(kept, "keep this in alpha");
     assert_eq!(&*destination.input, "yes!");
     assert!(keys.is_empty() && destination.typed_ahead.is_empty());
     assert!(destination.lane.is_none() && destination.writes.is_empty());

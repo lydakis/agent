@@ -198,6 +198,10 @@ impl Opening {
         }
     }
 
+    pub(super) fn insert_into(self, input: &mut prompt::Prompt) {
+        input.insert_pending(self.draft.input);
+    }
+
     pub(super) fn has_input(&self) -> bool {
         self.visible() || !self.draft.empty()
     }
@@ -207,6 +211,9 @@ impl Opening {
     fn resolve(mut self, mut draft: Draft) -> Self {
         if !draft.empty() {
             draft.input.insert_pending(self.draft.input);
+            if draft.input.len() > agent_client::PROMPT_BYTES {
+                self.warning = Some("combined draft too long to send; shorten it first");
+            }
             self.draft = draft;
         }
         self.limit = agent_client::PROMPT_BYTES;
@@ -330,41 +337,62 @@ struct Pending {
     source: Option<Identity>,
     back: Vec<String>,
     conflict: bool,
+    carry: bool,
 }
 
-fn mute_key(event: &Event) -> bool {
+pub(super) fn mute_key(event: &Event) -> bool {
     matches!(event, Event::Key(key) if key.code == KeyCode::F(9) && key.kind == KeyEventKind::Press)
 }
 
 pub(super) struct Arriving {
     pub(super) keys: Option<UnboundedReceiver<Event>>,
-    opening: Opening,
-    conflict: bool,
+    pending: Box<Pending>,
+}
+
+fn mute_left() {
+    if let Some(mut voice) = super::voice::Voice::left() {
+        voice.mute(!voice.muted);
+        voice.leave();
+    }
+}
+
+pub(super) fn escape(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press)
 }
 
 impl Arriving {
-    pub(super) fn new(opening: Opening, keys: UnboundedReceiver<Event>, conflict: bool) -> Self {
-        Self {
-            keys: Some(keys),
-            opening,
-            conflict,
-        }
-    }
-
-    pub(super) fn land(mut self, app: &mut App, keys: &mut UnboundedReceiver<Event>) {
-        // The attach read has returned, but nothing seen by the person
-        // yet: even these last keys still belong to the editor.
+    /// A last drain before the first frame. This still has all the same
+    /// authority as the held editor, including Esc and the microphone.
+    pub(super) fn land(mut self, app: &mut App, keys: &mut UnboundedReceiver<Event>) -> bool {
         while let Ok(event) = keys.try_recv() {
             if mute_key(&event) {
-                app.voice_mute();
+                mute_left();
+            } else if escape(&event) {
+                app.drafts.cancel(*self.pending, keys, mute_left);
+                return false;
             } else {
-                self.opening.edit(event);
+                self.pending.opening.edit(event);
             }
         }
-        self.opening.draft.land(app);
-        if self.conflict {
+        let Pending {
+            mut opening,
+            conflict,
+            carry,
+            source,
+            ..
+        } = *self.pending;
+        // Carry is a transfer only at commit. Until now the original,
+        // including its quotes and pictures, belongs to the source.
+        if carry && let Some(draft) = source.as_ref().and_then(|who| app.drafts.take(who)) {
+            opening = opening.resolve(draft);
+        }
+        opening.draft.land(app);
+        if let Some(why) = opening.warning {
+            app.notice = Some(why.into());
+        } else if conflict {
             app.notice = Some("each agent kept its own draft".into());
         }
+        true
     }
 }
 
@@ -386,23 +414,20 @@ impl Drafts {
         if let Some(place) = app.marker.as_ref().and_then(|marker| marker.known()) {
             back.extend(["--window-place".into(), super::mux::Place::encode(&place)]);
         }
-        let mut draft = target
+        let draft = target
             .as_ref()
             .and_then(|who| drafts.take(who))
             .unwrap_or_default();
-        let source = Draft::from_window(app);
-        let conflict = app.carry_draft && !source.empty() && !draft.empty();
-        if app.carry_draft && !conflict {
-            if !source.empty() {
-                draft = source;
-            }
-        } else if let Some(who) = &app.recipient {
-            drafts.keep(who.clone(), source);
-        }
         let lookup = app
             .lookup
             .take()
             .unwrap_or_else(|| drafts.named(app.recipient.as_ref(), other));
+        let source = Draft::from_window(app);
+        let carry = app.carry_draft && !source.empty();
+        let conflict = carry && !draft.empty();
+        if let Some(who) = &app.recipient {
+            drafts.keep(who.clone(), source);
+        }
         let mut opening = lookup.resolve(draft);
         opening.name = other.to_owned();
         opening.draft.bound = other.to_owned();
@@ -416,6 +441,7 @@ impl Drafts {
             target,
             back,
             conflict,
+            carry: carry && !conflict,
             source: app.recipient.clone(),
         }));
         drafts
@@ -469,23 +495,75 @@ impl Drafts {
             })
             .map_err(|e| e.to_string())
         };
-        let result = self
-            .during(load, keys, paint, || {
-                if let Some(mut voice) = super::voice::Voice::left() {
-                    voice.mute(!voice.muted);
-                    voice.leave();
-                }
-            })
-            .await?;
+        let result = self.during(load, keys, paint, mute_left).await?;
         if result.is_none() {
-            if let Some(mut voice) = super::voice::Voice::left() {
-                voice.drop_held("going to another agent was stopped");
-                voice.leave();
-            }
-            let back = &self.next.as_ref().expect("back to source").back;
-            *super::ARGS.lock().unwrap_or_else(|e| e.into_inner()) = back.clone();
+            self.go_back();
         }
         Ok(result)
+    }
+
+    pub(super) fn returning(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub(super) fn go_back(&self) {
+        if let Some(mut voice) = super::voice::Voice::left() {
+            voice.drop_held("going to another agent was stopped");
+            voice.leave();
+        }
+        let back = &self.next.as_ref().expect("back to source").back;
+        *super::ARGS.lock().unwrap_or_else(|e| e.into_inner()) = back.clone();
+    }
+
+    fn cancel(
+        &mut self,
+        pending: Pending,
+        keys: &mut UnboundedReceiver<Event>,
+        mut mute: impl FnMut(),
+    ) {
+        let Pending {
+            opening,
+            target,
+            source,
+            back,
+            ..
+        } = pending;
+        if let Some(who) = target {
+            self.keep(who, opening.draft);
+        } else {
+            self.unresolved(source.as_ref(), opening);
+        }
+        let name = back
+            .windows(2)
+            .find(|args| args[0] == "--agent")
+            .expect("back to source")[1]
+            .clone();
+        let draft = source
+            .as_ref()
+            .and_then(|who| self.take(who))
+            .unwrap_or_default();
+        let mut returned = Opening::new(name, draft);
+        returned.limit = returned.limit.min(
+            SAVED_BYTES.saturating_sub(self.bytes + returned.draft.bytes())
+                + returned.draft.input.len(),
+        );
+        keys.close();
+        while let Ok(event) = keys.try_recv() {
+            if mute_key(&event) {
+                mute();
+            } else {
+                returned.edit(event);
+            }
+        }
+        self.next = Some(Box::new(Pending {
+            ahead: Vec::new(),
+            opening: returned,
+            target: source.clone(),
+            source,
+            back,
+            conflict: false,
+            carry: false,
+        }));
     }
 
     /// Race the whole attach, not merely the first history reply. Esc
@@ -498,27 +576,21 @@ impl Drafts {
         mut paint: impl FnMut(&Opening) -> Result<(), String>,
         mut mute: impl FnMut(),
     ) -> Result<Option<(T, Arriving)>, String> {
-        let Pending {
-            mut opening,
-            target,
-            source,
-            back,
-            conflict,
-            ..
-        } = *self.next.take().expect("switch target");
+        let mut pending = self.next.take().expect("switch target");
+        let opening = &mut pending.opening;
         tokio::pin!(load);
         if opening.visible() {
-            paint(&opening)?;
+            paint(opening)?;
         }
         loop {
             let event = tokio::select! {
                 biased;
                 event = keys.recv() => event.ok_or("the terminal closed")?,
                 result = &mut load, if opening.failed.is_none() => match result {
-                    Ok(loaded) => return Ok(Some((loaded, Arriving::new(opening, keys, conflict)))),
+                    Ok(loaded) => return Ok(Some((loaded, Arriving {keys: Some(keys), pending}))),
                     Err(why) => {
                         opening.failed = Some(why);
-                        paint(&opening)?;
+                        paint(opening)?;
                         continue;
                     }
                 },
@@ -537,44 +609,14 @@ impl Drafts {
                         }
                     }
                     KeyCode::Esc => {
-                        if let Some(who) = target {
-                            self.keep(who, opening.draft);
-                        } else {
-                            self.unresolved(source.as_ref(), opening);
-                        }
-                        let name = back
-                            .windows(2)
-                            .find(|args| args[0] == "--agent")
-                            .expect("back to source")[1]
-                            .clone();
-                        let draft = source
-                            .as_ref()
-                            .and_then(|who| self.take(who))
-                            .unwrap_or_default();
-                        let mut returned = Opening::new(name, draft);
-                        keys.close();
-                        while let Ok(event) = keys.try_recv() {
-                            if mute_key(&event) {
-                                mute();
-                            } else {
-                                returned.edit(event);
-                            }
-                        }
-                        self.next = Some(Box::new(Pending {
-                            ahead: Vec::new(),
-                            opening: returned,
-                            target: source.clone(),
-                            source,
-                            back,
-                            conflict: false,
-                        }));
+                        self.cancel(*pending, &mut keys, mute);
                         return Ok(None);
                     }
                     _ => {}
                 }
             }
             if opening.edit(event) || opening.warning.is_some() {
-                paint(&opening)?;
+                paint(opening)?;
             }
         }
     }

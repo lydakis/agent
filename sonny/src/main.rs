@@ -1262,7 +1262,7 @@ impl App {
             self.notice = Some("no agent before this one".into());
             return;
         };
-        self.begin_lookup(before.clone());
+        let name = before.clone();
         let (client, woken) = (self.client.clone(), self.woken.clone());
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -1277,6 +1277,7 @@ impl App {
             woken.notify_one();
         });
         self.switch_reading = Some((self.acted, false, receive));
+        self.begin_lookup(name);
     }
 
     /// While **Projects** is open, every project read again once its
@@ -4555,22 +4556,16 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
     } else {
         (load.await?, None)
     };
-    if held {
-        if app.options.side.is_none() && !app.options.embedded {
-            announce_window(&app.bot);
-        }
-        tokio::spawn(away::back(Some(app.bot.clone())));
-        app.projects_kept = PROJECTS_LEFT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-    }
     app.drafts = std::mem::take(drafts);
     app.arriving = arriving;
     let result = app.main(&mut terminal, &mut events).await;
-    // A draft carried on to the next Sonny takes the pictures still being
-    // made ready, as it takes those that are.
-    if app.switch_to.is_some() || app.reopen_on.is_some() {
+    if app.drafts.returning() {
+        *drafts = std::mem::take(&mut app.drafts);
+        drafts.go_back();
+        return Ok(true);
+    }
+    // An upgrade takes pictures still being made ready too.
+    if app.reopen_on.is_some() {
         app.all_ready().await;
     }
     // `/switch NAME` or `/new`: the next window opens on the screen this
@@ -4970,7 +4965,7 @@ async fn attach_window(
             // Its project is read beside the window ([`App::started`]).
             None => None,
         };
-        if let Some(marker) = &mut app.marker {
+        if !held && let Some(marker) = &mut app.marker {
             marker.mark();
         }
     }
@@ -10761,10 +10756,15 @@ impl App {
                 keys
             }
         };
-        self.voice_comes();
         if self.arriving.is_none() {
+            self.voice_comes();
             self.prepare_window(terminal).await;
+            self.start_window();
         }
+        self.run(terminal, events, keys).await
+    }
+
+    fn start_window(&mut self) {
         // What the first frame does not wait on, read beside the window
         // and each applied where it shows once in (the Rulebook's
         // Reading): what was sent and still waits, the calls that wait on
@@ -10818,7 +10818,88 @@ impl App {
         if let Some(turn) = self.options.turn {
             self.landing = Some(Landing::Turn(turn, Vec::new()));
         }
-        self.run(terminal, events, keys).await
+    }
+
+    async fn finish_writes(&mut self) {
+        if let Some(lane) = self.lane.take() {
+            let _ = lane.await;
+        }
+        for siding in std::mem::take(&mut self.siding) {
+            let _ = siding.await;
+        }
+        self.pins.flush().await;
+    }
+
+    /// Writes the source already started must finish. They must not turn
+    /// typing or the microphone off while the destination is opening.
+    async fn settle_switch(
+        &mut self,
+        target: String,
+        terminal: &mut Terminal<impl Drawn>,
+        keys: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    ) -> Result<bool, String> {
+        let mut editing = self
+            .lookup
+            .take()
+            .unwrap_or_else(|| self.drafts.named(self.recipient.as_ref(), &target));
+        let mut voice = self.voice.take();
+        let mut cancelled = None;
+        let source = self.bot.clone();
+        let mut ahead = std::mem::take(&mut self.typed_ahead).into_iter();
+        {
+            let settled = async {
+                self.finish_writes().await;
+                self.all_ready().await;
+            };
+            tokio::pin!(settled);
+            loop {
+                let event = match ahead.next() {
+                    Some(event) => event,
+                    None => tokio::select! {
+                        biased;
+                        () = &mut settled => break,
+                        event = keys.recv() => event.ok_or("the terminal closed")?,
+                    },
+                };
+                if switch_draft::mute_key(&event) {
+                    if let Some(voice) = &mut voice {
+                        voice.mute(!voice.muted);
+                    }
+                    continue;
+                }
+                if switch_draft::escape(&event) && cancelled.is_none() {
+                    cancelled = Some(editing);
+                    editing = switch_draft::Opening::new(source.clone(), Default::default());
+                    continue;
+                }
+                editing.edit(event);
+                if editing.visible() {
+                    frames::frame(|| {
+                        terminal.draw(|frame| editing.draw(frame))?;
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        self.voice = voice;
+        if let Some(was) = cancelled {
+            self.lookup = Some(was);
+            editing.insert_into(&mut self.input);
+        } else {
+            self.lookup = Some(editing);
+            if self.drafts.may_leave(self) {
+                return Ok(true);
+            }
+            self.notice = Some("finish or clear this draft before switching".into());
+        }
+        if let Some(voice) = &mut self.voice {
+            voice.drop_held("going to another agent was stopped");
+        }
+        self.stay_here();
+        self.switch_to = None;
+        self.quit = false;
+        Ok(false)
     }
 
     /// The window's loop: the person's keys, the daemon's events and what
@@ -10860,7 +10941,22 @@ impl App {
         // the pane's agents) starts as the window opens.
         self.woken.notify_one();
         if let Some(arriving) = self.arriving.take() {
-            arriving.land(self, &mut keys);
+            if !arriving.land(self, &mut keys) {
+                return Ok(());
+            }
+            if self.options.side.is_none() && !self.options.embedded {
+                announce_window(&self.bot);
+            }
+            if let Some(marker) = &mut self.marker {
+                marker.mark();
+            }
+            tokio::spawn(away::back(Some(self.bot.clone())));
+            self.projects_kept = PROJECTS_LEFT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            self.voice_comes();
+            self.start_window();
         } else {
             self.typed_before_drawn(&mut keys);
         }
@@ -10897,27 +10993,20 @@ impl App {
             // once the cap allows.
             let undrawn = drawn.filter(|_| wanted && skipped);
             if self.quit {
-                // What the person sent goes before the window does, as it
-                // did when each write was awaited where it was made.
-                if let Some(lane) = self.lane.take() {
-                    let _ = lane.await;
-                }
-                // So does a side chat asked for and still being made: its
-                // question is sent before the window goes.
-                for siding in std::mem::take(&mut self.siding) {
-                    let _ = siding.await;
-                }
-                // And the pins it answered: the next window reads them.
-                self.pins.flush().await;
-                // Going to another agent, what was typed since the key and
-                // not taken yet is the next window's.
-                if self.switch_to.is_some() {
+                if let Some(target) = self.switch_to.clone() {
+                    if !self.settle_switch(target, terminal, &mut keys).await? {
+                        keyed = true;
+                        continue;
+                    }
                     self.voice_leaves();
+                    keys.close();
                     while let Ok(event) = keys.try_recv() {
                         if matches!(event, Event::Key(_) | Event::Paste(_)) {
                             self.typed_ahead.push(event);
                         }
                     }
+                } else {
+                    self.finish_writes().await;
                 }
                 return Ok(());
             }
@@ -26609,7 +26698,20 @@ impl App {
     }
 
     fn begin_lookup(&mut self, name: String) {
-        let lookup = self.drafts.named(self.recipient.as_ref(), &name);
+        let mut lookup = self.drafts.named(self.recipient.as_ref(), &name);
+        // An entire paste or key burst may predate even the first
+        // frame. No suffix of it may be dispatched back on the source.
+        for event in std::mem::take(&mut self.typed_ahead) {
+            if switch_draft::mute_key(&event) {
+                self.voice_mute();
+            } else if switch_draft::escape(&event) {
+                self.drafts.unresolved(self.recipient.as_ref(), lookup);
+                self.switch_reading = None;
+                return;
+            } else if !self.options.embedded {
+                lookup.edit(event);
+            }
+        }
         self.lookup = Some(lookup);
         self.switching_to = Some((name, Instant::now()));
     }
@@ -26632,12 +26734,13 @@ impl App {
             if !matches!(read, Switching::To(..) | Switching::Back(..))
                 && self.switching_to.is_some()
                 && let Some(lookup) = &mut self.lookup
-                && lookup.has_input()
+                && (lookup.has_input() || matches!(read, Switching::Failed(_)))
             {
                 lookup.failed = Some(match read {
                     Switching::Failed(said) => said,
                     _ => "agent not found".into(),
                 });
+                self.notice = lookup.failed.clone();
                 self.switch_reading = None;
                 self.typed_ahead.clear();
                 return;
@@ -33204,6 +33307,7 @@ mod tests {
         app.submit().await;
         app.beside_done().await;
         assert_eq!(app.notice.as_deref(), Some("this window is b's already"));
+        app.key(Event::Key(KeyCode::Esc.into())).await;
         // A name found in none lists what it narrows to: here, nothing.
         app.notice = None;
         app.input.set("/switch nobody");
