@@ -137,17 +137,20 @@ class SummaryAfterTurnTests(ModelFixture):
 
     def test_a_successor_installing_a_stale_summary_reports_it_to_the_original_turn(self):
         client = self.start(delay=0)
-        # The two work calls pass; only the post-turn response waits.
-        passed, release = threading.Event(), threading.Event()
-        passed.set()
-        gates = self.model.request_gates = queue.Queue()
-        for gate in (passed, passed, release):
-            gates.put(gate)
+        # Only the post-turn response waits.
+        arrived, release, expired = threading.Event(), threading.Event(), threading.Event()
+
+        def summary(request):
+            arrived.set()
+            if not release.wait(timeout=20):
+                expired.set()
+            return 'A short synthetic summary.'
+
+        self.model.compaction_text = summary
         try:
             ended = self.past_threshold(client)
             self.assertTrue(ended['data']['summary_after'])
-            self.wait_for(gates.empty)
-            self.assertEqual(len(self.summaries()), 1)
+            self.assertTrue(arrived.wait(timeout=5))
             self.assertIn('result', client.request(
                 'configure', bot='Bob', compaction_instructions='Summarize again.'))
 
@@ -159,7 +162,6 @@ class SummaryAfterTurnTests(ModelFixture):
             before = windows()
             current = client.request('submit', bot='Bob', request_id='2', prompt='y' * 2600)['result']['message']
             self.wait_for(lambda: windows() > before)
-            self.assertFalse(release.is_set())
         finally:
             release.set()
         prior = client.summarized('Bob', timeout=10, turn=ended['turn'])
@@ -167,6 +169,7 @@ class SummaryAfterTurnTests(ModelFixture):
         self.assertEqual(client.finished(current, timeout=15)['data']['status'], 'completed')
         stale = [e['turn'] for e in self.events(client)
                  if e['event'] == 'compaction_failed' and e['data']['error'] == 'compaction_stale']
+        self.assertFalse(expired.is_set())
         self.assertEqual(stale, [ended['turn']])
 
     def test_a_summary_started_as_a_turn_ended_is_not_started_twice(self):
