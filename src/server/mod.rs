@@ -650,6 +650,10 @@ enum Command {
         bot: Option<String>,
         /// The identity `bot`, a name, must hold; another is `bot_not_found`.
         bot_id: Option<i64>,
+        /// For that exact identity, close only if idle after this success.
+        /// Explicit null must not silently request an interrupting close.
+        #[serde(default, deserialize_with = "present")]
+        if_completed_turn: Option<i64>,
         names: Option<Vec<String>>,
         /// Unix ms: of the pattern's bots, only those whose last turn ended
         /// before it, or that never ran one.
@@ -7686,6 +7690,7 @@ impl Service {
             Command::Close {
                 bot,
                 bot_id,
+                if_completed_turn,
                 names,
                 no_turn_since_ms,
                 after,
@@ -7702,12 +7707,14 @@ impl Service {
                 let selector = || {
                     fail_with(
                         "invalid_close_selector",
-                        "close takes a bot (a name, with bot_id, or a GLOB pattern, with \
-                         no_turn_since_ms, after and limit) or names",
+                        "close takes a bot (a name optionally pinned by bot_id, required with \
+                         if_completed_turn, or a GLOB pattern with no_turn_since_ms, after \
+                         and limit) or names",
                     )
                 };
                 if bot.is_some() == names.is_some()
                     || (bot_id.is_some() && !one)
+                    || (if_completed_turn.is_some() && bot_id.is_none())
                     || (!pattern
                         && (no_turn_since_ms.is_some() || after.is_some() || limit.is_some()))
                 {
@@ -7717,13 +7724,24 @@ impl Service {
                     (Some(name), None) if !pattern => {
                         // One bot by name: one not there, or not the
                         // caller's, is refused outright.
-                        let names = vec![name];
                         let answer = store
                             .op("close", move |db| {
-                                if bot_id.is_some() {
-                                    db.identity(&names[0], bot_id)?;
+                                use agent_runtime::store::Closing;
+                                if let (Some(id), Some(turn)) = (bot_id, if_completed_turn) {
+                                    return db.close_all(
+                                        &Closing::Completed {
+                                            name: &name,
+                                            id,
+                                            turn,
+                                        },
+                                        by,
+                                        at,
+                                    );
                                 }
-                                db.close_all(&agent_runtime::store::Closing::Names(&names), by, at)
+                                if bot_id.is_some() {
+                                    db.identity(&name, bot_id)?;
+                                }
+                                db.close_all(&Closing::Names(&[name]), by, at)
                             })
                             .await?;
                         if let Some(refused) = answer["refused"].get(0) {

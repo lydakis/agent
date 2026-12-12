@@ -26695,6 +26695,100 @@ fn close_all_closes_names_or_a_patterns_quiet_bots_the_asker_made() {
 }
 
 #[test]
+fn a_guarded_close_marks_only_the_idle_identity_after_its_latest_success() {
+    use agent_runtime::store::Closing;
+    let dir = std::env::temp_dir().join(format!("agent-guarded-close-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let open =
+        || Database::initialize(Connection::open(dir.join("store.sqlite")).unwrap()).unwrap();
+    let mut db = open();
+    let name = "job";
+    let id = db
+        .create(name, Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    let close =
+        |db: &Database, turn, by| db.close_all(&Closing::Completed { name, id, turn }, by, 1_000);
+    let skip = |db: &Database, turn| {
+        assert_eq!(
+            close(db, turn, None).unwrap_err().code,
+            "close_condition_failed"
+        );
+        assert_eq!(db.inspect(name).unwrap().closed_ms, None);
+    };
+    let begin = |db: &mut Database, key, capacity| {
+        db.begin(name, key, "work", capacity, &queue(), allow_provider)
+            .unwrap()
+    };
+    skip(&db, 1);
+    let first = begin(&mut db, "first", true).turn;
+    db.finish(first, None).unwrap();
+    let head = db.inspect(name).unwrap().head.unwrap();
+    assert_eq!(
+        close(&db, first, Some(id + 1)).unwrap()["refused"][0]["error"],
+        "not_permitted"
+    );
+    assert_eq!(db.inspect(name).unwrap().closed_ms, None);
+    // A lost answer can be retried without another event or loss of history.
+    for was_open in [true, false] {
+        let closed = close(&db, first, None).unwrap();
+        assert_eq!(closed["closed"][0]["was_open"], was_open);
+        assert!(closed["closed"][0]["running_turn"].is_null());
+        drop(db);
+        db = open();
+        assert_eq!(db.inspect(name).unwrap().closed_ms, Some(1_000));
+        assert_eq!(db.inspect(name).unwrap().head, Some(head));
+        assert_eq!(db.turn_status(name, first).unwrap(), "completed");
+    }
+    assert_eq!(
+        db.events_of_kinds(&["closed"], 0, 8).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // The same name and id now have a different turn. Neither its start,
+    // its end, nor a failure in a subsequent turn authorizes the old close.
+    let next = begin(&mut db, "next", true).turn;
+    skip(&db, first);
+    assert_eq!(db.inspect(name).unwrap().running_turn, Some(next));
+    db.finish(next, None).unwrap();
+    skip(&db, first);
+    let ready = begin(&mut db, "ready", false);
+    assert_eq!(ready.status, "ready");
+    skip(&db, next);
+    let queued = begin(&mut db, "queued", false);
+    assert_eq!(queued.status, "queued");
+    skip(&db, next);
+    db.start(ready.turn, allow_provider).unwrap();
+    db.finish(ready.turn, None).unwrap();
+    skip(&db, ready.turn);
+    db.start(queued.turn, allow_provider).unwrap();
+    db.finish(queued.turn, Some(&Error::new("provider_incomplete")))
+        .unwrap();
+    skip(&db, ready.turn);
+    skip(&db, queued.turn);
+
+    db.delete_bot(name).unwrap();
+    let other = db
+        .create(name, Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    assert_ne!(id, other);
+    let current = begin(&mut db, "current", true).turn;
+    db.finish(current, None).unwrap();
+    assert_eq!(
+        close(&db, current, None).unwrap()["refused"][0]["error"],
+        "bot_not_found"
+    );
+    assert_eq!(db.inspect(name).unwrap().closed_ms, None);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_closed_bot_is_listed_only_when_asked_until_a_turn_of_its_starts() {
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
     for name in ["shop.lead", "shop.fix", "shop.look"] {

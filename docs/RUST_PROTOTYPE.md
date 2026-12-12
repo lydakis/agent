@@ -3688,6 +3688,15 @@ exiting 1 when any was refused or its stop failed, and `close_agent` takes `name
 `no_turn_since_ms`, `after` and `limit` and answers the same; it closes
 what its agent made, as Codex's does, never the agent itself.
 
+Protocol 136 adds an optional guard to the socket request for a single
+named bot: `{"op":"close","bot":"job","bot_id":7,"if_completed_turn":42}`.
+It requires the identity (a replacement is `bot_not_found`). The same
+writer job checks that turn 42 is still its latest, completed successfully,
+and that no turn is running or message ready or queued. Otherwise
+`close_condition_failed` leaves it alone. A retry after a lost answer
+keeps the first close time; later work reopens it as usual. This close
+never interrupts. Omitting the guard keeps the ordinary close above.
+
 `shell` runs a noninteractive command with `/bin/bash -c` (`/bin/sh` where
 bash is not installed) in the bot workspace, or in `workdir` when the call
 names one, read against the workspace unless absolute, as Codex's
