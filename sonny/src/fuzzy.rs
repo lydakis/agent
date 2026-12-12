@@ -483,14 +483,15 @@ mod tests {
             assert_eq!(queued, 1);
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "fuzzy::tests::normal_exit_keeps_the_last_pick_without_reopening",
-            ])
-            .env(CHILD, "1")
-            .spawn()
-            .unwrap();
+        let mut child = agent_client::process::spawn(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fuzzy::tests::normal_exit_keeps_the_last_pick_without_reopening",
+                ])
+                .env(CHILD, "1"),
+        )
+        .unwrap();
         let dir = std::env::temp_dir().join(format!("sonny-exit-child-{}", child.id()));
         let start = std::time::Instant::now();
         loop {
