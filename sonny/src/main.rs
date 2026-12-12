@@ -1251,6 +1251,9 @@ impl App {
     /// there, it comes back. Asked of the daemon beside the window first,
     /// so one removed since is said and the window stays.
     fn go_back(&mut self) {
+        if self.voice_return_landed() {
+            return;
+        }
         let Some(before) = (self.options.before.clone()).filter(|before| *before != self.bot)
         else {
             self.notice = Some("no agent before this one".into());
@@ -5619,6 +5622,19 @@ struct MarginReading {
     started: u64,
 }
 
+/// Speech held across a switch belongs to this window alone. A
+/// question outside its first page may not have come into focus yet.
+struct VoiceLanding {
+    calls: Vec<(String, String)>,
+    target: VoiceTarget,
+}
+
+enum VoiceTarget {
+    Unclear,
+    Message,
+    Answer(String),
+}
+
 /// [`App::asks_bring`]'s read of the window's own questions.
 struct AsksReading {
     job: tokio::task::JoinHandle<Option<(needs::Read, needs::Settled)>>,
@@ -8309,7 +8325,7 @@ struct App {
     voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
     /// The voice model's calls to send, each with its words, held while
     /// the window before went here: sent to this window's agent.
-    voice_landed: Vec<(String, String)>,
+    voice_landed: Option<VoiceLanding>,
     /// The running turn, or the newest, was started by something other
     /// than the person: another agent, a task's news, the lookout.
     elsewhere: bool,
@@ -10472,7 +10488,7 @@ impl App {
             zen: None,
             voice: None,
             voice_seed: None,
-            voice_landed: Vec::new(),
+            voice_landed: None,
             elsewhere: false,
             colors: false,
             pinned: BTreeMap::new(),
@@ -10779,8 +10795,8 @@ impl App {
             }
             // What was said to send while the window before came here,
             // sent here; said while going nowhere after all, given back.
-            if !self.voice_landed.is_empty() {
-                self.voice_send_landed();
+            if self.voice_landed.is_some() {
+                changed |= self.voice_send_landed();
             }
             if self.switching_to.is_none() && self.voice.as_ref().is_some_and(voice::Voice::holds) {
                 self.voice_give_back_held();
@@ -15465,6 +15481,15 @@ impl App {
     /// Its own questions as the store's relations say: the cards it drew
     /// of those `settled` settled where they stand, the open ones pinned.
     fn take_asks(&mut self, read: needs::Read, settled: needs::Settled) {
+        if let Some(landing) = &mut self.voice_landed {
+            landing.target = match read.asks.as_slice() {
+                [] if settled.is_empty() => VoiceTarget::Message,
+                [ask] if !read.in_line.iter().flatten().any(|a| a.answers(ask)) => {
+                    VoiceTarget::Answer(ask.id.clone())
+                }
+                _ => VoiceTarget::Unclear,
+            };
+        }
         let mut changed = false;
         for (node, call, state) in settled {
             if let Some(id) = self.own_ask(node, &call) {
@@ -15543,15 +15568,20 @@ impl App {
         else {
             return false;
         };
+        let read = (&mut reading.job).await.ok().flatten();
+        // A replacement retries the cards, not speech. Give the words
+        // back on failure or cancellation even when another read is due.
+        if read.is_none() {
+            self.voice_return_landed();
+        }
         // An event can settle an off-page question before this
         // window has a card to match it to. Never pin the older result.
         if reading.again {
             self.asks_bring(false);
-            return true;
-        }
-        match (&mut reading.job).await {
-            Ok(Some((read, settled))) => self.take_asks(read, settled),
-            _ => self.own_asks_unread = true,
+        } else if let Some((read, settled)) = read {
+            self.take_asks(read, settled);
+        } else {
+            self.own_asks_unread = true;
         }
         true
     }
@@ -23832,6 +23862,7 @@ impl App {
         if let Some(job) = self.voice_seed.take() {
             job.abort();
         }
+        self.voice_return_landed();
         if self.voice.take().is_some() {
             self.notice = Some("voice off".into());
             return;
@@ -23907,7 +23938,17 @@ impl App {
             voice.reply = None;
             voice.typed.clear();
             voice.renewing = false;
-            self.voice_landed = voice.take_held();
+            if voice.holds() {
+                self.voice_landed = Some(VoiceLanding {
+                    calls: voice.take_held(),
+                    // Side chats deliberately skip the question read.
+                    target: if self.options.side.is_some() {
+                        VoiceTarget::Message
+                    } else {
+                        VoiceTarget::Unclear
+                    },
+                });
+            }
             self.voice = Some(voice);
             self.voice_seed();
         }
@@ -24039,6 +24080,13 @@ impl App {
         let voice = self.voice.as_mut()?;
         // Each call is about what the person said since the last one.
         let said = voice.take_heard();
+        if name == voice::SEND
+            && let Some(landing) = &mut self.voice_landed
+        {
+            // Another send heard here must not pass the held one.
+            landing.calls.push((id.to_owned(), said));
+            return None;
+        }
         let told = match name {
             voice::SEND => return self.voice_send(id, said),
             voice::SILENT => "ok".into(),
@@ -24047,16 +24095,58 @@ impl App {
         Some(told)
     }
 
-    /// The calls to send made while the window before came here, each
-    /// what it heard, sent to this window's agent.
-    fn voice_send_landed(&mut self) {
-        for (id, said) in std::mem::take(&mut self.voice_landed) {
+    /// Let the window's own read (and any newer read) finish beside
+    /// the loop. Only its result, not elapsed time, decides where the
+    /// words go.
+    fn voice_send_landed(&mut self) -> bool {
+        let Some(landing) = &self.voice_landed else {
+            return false;
+        };
+        if self.voice.is_none() || self.down.is_some() || self.client.is_closed() {
+            return self.voice_return_landed();
+        }
+        if self.asks_reading.is_some()
+            || self.own_asks_unread
+            || self.opened.is_some()
+            || self.switching_to.is_some()
+        {
+            return false;
+        }
+        // Neither a task that happened to pin first nor a different
+        // question the person picked meanwhile gets these words. A
+        // single question can't choose among several held replies.
+        let sure = match (&landing.target, self.asking()) {
+            (VoiceTarget::Message, None) => self.options.land_ask.is_none(),
+            (VoiceTarget::Answer(id), Some(ask)) => {
+                ask.task.is_none()
+                    && ask.id == *id
+                    && self.options.land_ask.as_ref().is_none_or(|key| key == id)
+                    && landing.calls.len() == 1
+            }
+            _ => false,
+        };
+        if !sure || self.writing() {
+            return self.voice_return_landed();
+        }
+        for (id, said) in self.voice_landed.take().unwrap().calls {
             if let Some(content) = self.voice_send(&id, said)
                 && let Some(voice) = &mut self.voice
             {
                 voice.result(&id, &content);
             }
         }
+        true
+    }
+
+    /// A second switch, a failed read or an uncertain target: give
+    /// the person their words to send, not an answer on their behalf.
+    fn voice_return_landed(&mut self) -> bool {
+        let Some(landing) = self.voice_landed.take() else {
+            return false;
+        };
+        self.voice_give_back(landing.calls, "not sent: the words are in the composer");
+        self.notice = Some("voice not sent · words in the composer".into());
+        true
     }
 
     /// The calls to send made while the window was to go to another
@@ -24067,13 +24157,17 @@ impl App {
         let Some(held) = self.voice.as_mut().map(voice::Voice::take_held) else {
             return;
         };
+        self.voice_give_back(held, voice::STAYED);
+    }
+
+    fn voice_give_back(&mut self, held: Vec<(String, String)>, why: &str) {
         for (id, said) in held {
             if !said.is_empty() {
                 self.give_back(&said, Vec::new());
                 self.own_words();
             }
             if let Some(voice) = &mut self.voice {
-                voice.result(&id, voice::STAYED);
+                voice.result(&id, why);
             }
         }
     }
@@ -25921,6 +26015,9 @@ impl App {
     /// and place picked over the composer and its first message written in
     /// it; NAME, else that message, names it.
     fn new_command(&mut self, name: &str) {
+        if self.voice_return_landed() {
+            return;
+        }
         if self.options.side.is_some() || self.options.embedded {
             self.notice = Some("/new is for the main window; this one is beside it".into());
             return;
@@ -26119,6 +26216,9 @@ impl App {
     /// conversation picked, and a name found in none lists those it
     /// narrows to.
     fn switch_command(&mut self, name: &str) {
+        if self.voice_return_landed() {
+            return;
+        }
         if self.options.side.is_some() {
             self.notice = Some("a side chat keeps to its agent; /switch from its window".into());
             return;
@@ -26477,6 +26577,10 @@ impl App {
     /// if opened on it; one drawn in a pane asks the Sonny it is drawn
     /// in to show `bot` there instead, leaving the main window as it is.
     fn switch_window(&mut self, bot: String) {
+        if self.voice_return_landed() {
+            self.carry_draft = false;
+            return;
+        }
         // The person looks at it now: back, for it, if it was told they
         // were away. A main window tells it as it goes, waiting for it.
         if self.options.embedded {
@@ -54931,6 +55035,226 @@ mod tests {
         );
     }
 
+    // The page has no card yet. The full read was already started
+    // beside the window, and can finish before or after a send.
+    fn delayed_voice(
+        app: &mut App,
+    ) -> tokio::sync::oneshot::Sender<Option<(needs::Read, needs::Settled)>> {
+        app.bot = "shop.fix".into();
+        let (go, delay) = tokio::sync::oneshot::channel();
+        app.asks_reading = Some(AsksReading {
+            job: tokio::spawn(async move { delay.await.unwrap() }),
+            again: false,
+        });
+        app.voice_landed = Some(VoiceLanding {
+            calls: vec![("t1".into(), "Wait until Friday.".into())],
+            target: VoiceTarget::Unclear,
+        });
+        go
+    }
+
+    #[tokio::test]
+    async fn switched_speech_waits_for_the_destination_and_goes_once() {
+        for question in [true, false] {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let history = asked_history(false, false);
+            let mut app = app(daemon_answering(move |q| {
+                if q["op"] == "submit" {
+                    seen.lock().unwrap().push(q.clone());
+                    return json!({"message": 9, "status": "queued"});
+                }
+                history_read(&history, q).unwrap_or_default()
+            })
+            .await);
+            let (voice, mut hear, _say) = mock_voice();
+            app.voice = Some(voice);
+            let go = delayed_voice(&mut app);
+            assert!(!app.voice_send_landed());
+            assert!(app.staged.is_empty());
+            let mut read = needs::Read::default();
+            if question {
+                let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
+                ask.node = Some(16);
+                read.seen.asks.push(ask);
+            }
+            go.send(Some((read, vec![]))).unwrap();
+            asks_read(&mut app).await;
+            assert!(app.voice_send_landed());
+            assert!(!app.voice_send_landed());
+            app.beside_done().await;
+            assert_eq!(told(&mut hear).await["id"], "t1");
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["bot"], "shop.fix");
+            assert_eq!(sent[0]["spoken"], true);
+            if question {
+                assert_eq!(
+                    sent[0]["relates_to"]["target"],
+                    json!({"node":16,"call_id":"c1"})
+                );
+                assert!(app.asking().is_none());
+            } else {
+                assert_eq!(sent[0]["prompt"], "Wait until Friday.");
+                assert!(sent[0]["relates_to"].is_null());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_speech_comes_back_when_the_read_cannot_decide() {
+        for why in [
+            "failed",
+            "canceled",
+            "disconnected",
+            "switched",
+            "answered",
+            "ambiguous",
+            "closed",
+            "again",
+        ] {
+            let mut app = app(daemon_answering(|_| json!({})).await);
+            let (voice, mut hear, _say) = mock_voice();
+            app.voice = Some(voice);
+            let go = delayed_voice(&mut app);
+            let ask = two_way(4, "c1", "Ship it?");
+            let mut read = needs::Read::default();
+            read.seen.asks.push(ask.clone());
+            let mut settled = vec![];
+            match why {
+                "canceled" => app.asks_reading.as_ref().unwrap().job.abort(),
+                "disconnected" => {
+                    app.input.set("New words");
+                    app.dropped();
+                    assert!(app.voice_send_landed());
+                }
+                "switched" => {
+                    app.switch_window("shop.next".into());
+                    assert!(!app.quit && app.switch_to.is_none());
+                }
+                "again" => {
+                    app.switch_command("shop.next");
+                    assert!(app.switch_reading.is_none());
+                }
+                "ambiguous" => read.seen.asks.push(two_way(5, "c2", "Tag it?")),
+                "closed" => {
+                    read.seen.asks.clear();
+                    settled.push((16, "c1".into(), asks::State::Withdrawn("closed".into())));
+                }
+                _ => {}
+            }
+            if why != "canceled" {
+                go.send((why != "failed").then_some((read, settled)))
+                    .unwrap();
+            }
+            asks_read(&mut app).await;
+            if why == "answered" {
+                app.settle(&ask.id, asks::State::Answered("Now".into()));
+                app.settle_asks();
+            }
+            app.reread_own_asks();
+            app.voice_send_landed();
+            assert!(!app.voice_send_landed());
+            assert_eq!(
+                app.input.trim(),
+                if why == "disconnected" {
+                    "Wait until Friday.\nNew words"
+                } else {
+                    "Wait until Friday."
+                }
+            );
+            assert!(app.asking().is_none());
+            assert!(app.staged.is_empty());
+            let result = told(&mut hear).await;
+            assert_eq!(result["id"], "t1");
+            assert!(result["content"].as_str().unwrap().starts_with("not sent"));
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_speech_returns_before_a_queued_reread_can_send_it() {
+        for canceled in [false, true] {
+            let mut app = app(daemon_answering(|_| json!({"relations": []})).await);
+            let (voice, mut hear, _say) = mock_voice();
+            app.voice = Some(voice);
+            let go = delayed_voice(&mut app);
+            app.asks_bring(false);
+            assert!(app.asks_reading.as_ref().unwrap().again);
+            if canceled {
+                app.asks_reading.as_ref().unwrap().job.abort();
+            } else {
+                go.send(None).unwrap();
+            }
+            while !app.asks_in().await {
+                tokio::task::yield_now().await;
+            }
+            // The replacement is running before the window next checks
+            // for unread cards. The words must already be back.
+            assert!(app.asks_reading.is_some());
+            assert_eq!(app.input.trim(), "Wait until Friday.");
+            let result = told(&mut hear).await;
+            assert_eq!(result["id"], "t1");
+            assert!(result["content"].as_str().unwrap().starts_with("not sent"));
+            app.reread_own_asks();
+            asks_read(&mut app).await;
+            assert!(!app.own_asks_unread);
+            assert!(!app.voice_send_landed());
+            assert!(app.staged.is_empty());
+            assert_eq!(app.input.trim(), "Wait until Friday.");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_send_cannot_pass_switched_speech() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let (voice, mut hear, mut say) = mock_voice();
+        app.voice = Some(voice);
+        let go = delayed_voice(&mut app);
+        helper_says(
+            &mut app,
+            &mut say,
+            &[
+                json!({"type":"heard", "text":"One more thing."}),
+                json!({"type":"tool", "id":"t2", "name":"send","input":{}}),
+            ],
+        )
+        .await;
+        let read = Seen {
+            asks: vec![two_way(4, "c1", "Ship it?")],
+        };
+        go.send(Some((read.into(), vec![]))).unwrap();
+        asks_read(&mut app).await;
+        assert!(app.voice_send_landed());
+        assert_eq!(app.input.trim(), "Wait until Friday.\nOne more thing.");
+        assert_eq!(told(&mut hear).await["id"], "t1");
+        assert_eq!(told(&mut hear).await["id"], "t2");
+        assert!(app.staged.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_read_overtaking_switched_speech_is_the_one_that_counts() {
+        let history = asked_history(false, false);
+        let mut app = app(daemon_answering(move |q| match q["op"].as_str() {
+            Some("submit") => json!({"message":9,"turn":9}),
+            Some("relations") => json!({"relations":[opened("shop.fix",16,"c1",4)]}),
+            _ => history_read(&history, q).unwrap_or_default(),
+        })
+        .await);
+        let (voice, mut hear, _say) = mock_voice();
+        app.voice = Some(voice);
+        let go = delayed_voice(&mut app);
+        // A newer read replaced the empty one. The empty result must
+        // never give the held speech permission to go as a message.
+        go.send(Some((needs::Read::default(), vec![]))).unwrap();
+        app.asks_bring(true);
+        assert!(!app.voice_send_landed());
+        asks_read(&mut app).await;
+        assert_eq!(app.asking().unwrap().id, "ask:4/c1");
+        assert!(app.voice_send_landed());
+        app.beside_done().await;
+        assert_eq!(told(&mut hear).await["content"], "answered");
+    }
+
     #[tokio::test]
     async fn voice_stays_on_across_a_switch_and_talks_to_the_next_agent() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -55014,7 +55338,7 @@ mod tests {
         // A fork keeps its source's question IDs and takes its own
         // answers: its question is told anew, and the words held for it
         // answer it, as words typed here would.
-        next.asks = vec![ask];
+        next.take_asks(Seen { asks: vec![ask] }.into(), Vec::new());
         next.voice_tell();
         assert!(
             told(&mut hears).await["text"]
