@@ -3690,6 +3690,13 @@ impl HeldSteps {
                 .push(HeldUndo::Ended(turn, call.to_owned(), step.audit));
         }
     }
+    /// How daemon step `id` of `turn` ended, once it did: its tool, its
+    /// output, and whether it failed.
+    fn ended(&self, turn: i64, id: &str) -> Option<(&str, &str, bool)> {
+        let steps = self.turns.get(&turn)?.get(step_parent(id)?)?;
+        let step = steps.iter().rev().find(|step| step.id() == id)?;
+        Some((step.name(), step.output()?, step.failed?))
+    }
     /// Whether any step of call `call` of `turn` is held.
     fn any(&self, turn: i64, call: &str) -> bool {
         (self.turns.get(&turn))
@@ -15070,6 +15077,77 @@ impl Database {
             wake: (lifted.is_none() && status == "waiting").then_some(bot),
             lifted,
         }))
+    }
+    /// How `name`'s daemon step `id` (`CALL/STEP`) of `turn` ended, as its
+    /// call, still waiting, keeps it: its reply, for a client that rejoins
+    /// it after its asker left. `step_not_started` when the daemon never
+    /// started it, as for one sent as the daemon stopped, so it may run now;
+    /// `tool_outcome_unknown` when it started and its end was lost, as with
+    /// a daemon that crashed while it ran.
+    pub fn step_end(&self, name: &str, turn: i64, id: &str) -> Result<Value> {
+        let call_id = step_parent(id).ok_or(Error::new("invalid_step"))?;
+        self.step_turn(name, turn, Some(call_id))?;
+        let waiting: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM answers WHERE turn=? AND call_id=? AND output IS NULL)",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))?;
+        if !waiting {
+            return fail("no_pending_call");
+        }
+        let kept = match self.held_steps.ended(turn, id) {
+            Some((name, output, failed)) => Some((name == "shell", output.to_owned(), failed)),
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT name='shell',output,failed FROM step_calls
+                     WHERE turn=? AND call_id=? AND output IS NOT NULL",
+                )?
+                .query_row(params![turn, id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, Option<bool>>(2)?.unwrap_or_default(),
+                    ))
+                })
+                .optional()?,
+        };
+        let Some((shell, output, failed)) = kept else {
+            let started = (self.conn)
+                .prepare_cached("SELECT 1 FROM steps WHERE turn=? AND call_id=?")?
+                .exists(params![turn, id])?;
+            return match started {
+                true => fail_with(
+                    "tool_outcome_unknown",
+                    format!("step {id} started, and how it ended was not kept"),
+                ),
+                false => fail_with("step_not_started", format!("step {id} never started")),
+            };
+        };
+        // A command's stream kept apart from its output is null in what its
+        // script read, with where it is kept, as its reply said.
+        let output = match serde_json::from_str::<Value>(&output) {
+            Ok(mut read @ Value::Object(_)) if shell => {
+                let kept: Vec<(String, Option<String>)> = (self.conn)
+                    .prepare_cached("SELECT stream,file FROM artifacts WHERE turn=? AND call_id=?")?
+                    .query_map(params![turn, id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (stream, file) in kept {
+                    read[&stream] = Value::Null;
+                    match file {
+                        Some(file) => read[format!("{stream}_file")] = json!(file),
+                        None => {
+                            read[format!("{stream}_artifact")] =
+                                json!(format!("{turn}/{id}/{stream}"))
+                        }
+                    }
+                }
+                read.to_string()
+            }
+            _ => output,
+        };
+        Ok(json!({"call_id":id,"output":output,"failed":failed}))
     }
     /// Record how a step its gates allowed ended once its client ran it,
     /// so a judge of a later call sees it among the turn's calls as done.
