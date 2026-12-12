@@ -452,25 +452,24 @@ mod tests {
             db.conn
                 .execute(
                     INSERT,
-                    params![process, "test", dir, dir, limits, None::<i64>, "", 100],
+                    params![process, "test", dir, dir, limits, 900, "", 100, false],
                 )
                 .unwrap();
         }
         db.conn
             .execute("UPDATE disk_waits SET expires=5 WHERE process=2", [])
             .unwrap();
-        let page = db.disk_candidates(4, None).unwrap();
-        assert_eq!(page.deadline, Some(5));
+        assert_eq!(db.disk_deadline().unwrap(), Some(5));
+        let page = db.disk_candidates(None).unwrap();
         assert_eq!(page.heads.len(), PROCESSES_PAGE as usize);
         assert_eq!(page.heads[0].process, 1);
         assert_eq!(page.heads[1].process, PROCESSES_PAGE + 1);
-        let tail = db.disk_candidates(4, page.after).unwrap();
+        let tail = db.disk_candidates(page.after).unwrap();
         assert_eq!(tail.heads.len(), 1);
         assert_eq!(tail.heads[0].process, 2 * PROCESSES_PAGE);
         assert_eq!(tail.after, None);
-        let due = db.disk_candidates(5, None).unwrap();
-        assert_eq!(due.due, vec![(2, false)]);
-        assert!(due.heads.is_empty());
+        assert!(db.disk_due(4).unwrap().is_empty());
+        assert_eq!(db.disk_due(5).unwrap(), vec![(2, "disk_hold_expired")]);
 
         db.conn
             .execute_batch(
@@ -479,7 +478,7 @@ mod tests {
             SAVEPOINT sim; DELETE FROM processes WHERE id=1;",
             )
             .unwrap();
-        let head = || db.disk_candidates(4, None).unwrap().heads[0].process;
+        let head = || db.disk_candidates(None).unwrap().heads[0].process;
         let usage = || {
             db.conn
                 .query_row("SELECT pending,bytes FROM disk_usage", [], |r| {

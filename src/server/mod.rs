@@ -12950,6 +12950,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hold_change_in_either_direction_cannot_switch_guarded_admission() {
+        let dir = scratch("disk-mode");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let turn = running(&store, &["Bob".into()]).await[0].1;
+        store
+            .call(move |db| {
+                let generation = db.disk_generation("Bob")?;
+                for hold in [0, 60_000] {
+                    let old = db.inspect("Bob")?.settings.hold_ms();
+                    let mut settings = db.inspect("Bob")?.settings;
+                    settings.hold_ms = Some(hold);
+                    db.set_settings("Bob", None, &["hold_ms".into()], &settings)?;
+                    assert_eq!(
+                        db.disk_owner(turn, generation, old).err().unwrap().code,
+                        "disk_authority_changed"
+                    );
+                    assert_eq!(
+                        db.disk_owner(turn, generation, hold)?.settings.hold_ms(),
+                        hold
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_drain_or_shutdown_before_the_guarded_claim_leaves_the_wait_parked() {
         for drain in [true, false] {
             let dir = scratch(if drain { "disk-drain" } else { "disk-stop" });

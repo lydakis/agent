@@ -30,6 +30,9 @@ class DiskTests(ModelFixture):
         # A POSIX range lock conflicts with an OFD permit; byte zero is the gate.
         fcntl.lockf(self.blocked, fcntl.LOCK_EX if low else fcntl.LOCK_UN, 1, 1)
 
+    def guard(self, **changes):
+        return dict(wait='hold', limits={**self.limits, **changes})
+
     def start(self, store=None, extra_env=None, **kwargs):
         client = Client(self.binary, store or self.store, self.url, 'shell,wait,write_stdin',
                         env={**clean_env(), 'HOME': str(self.path), **(extra_env or {})}, **kwargs)
@@ -52,7 +55,7 @@ class DiskTests(ModelFixture):
     def launch(self, client, command='echo ran >> output', workspace=None, wait=False, **create):
         turn = self.script(client, workspace=workspace, wait=wait, **create)
         args = dict(bot='Build', turn=turn, call_id='script-0', step='build', name='shell',
-                    arguments={'command': command, 'background': True}, disk=self.limits)
+                    arguments={'command': command, 'background': True}, disk=self.guard())
         if create.get('approve'):
             client.next_id += 1
             client.process.stdin.write(json.dumps(dict(args, op='run_step', id=client.next_id)) + '\n')
@@ -96,6 +99,76 @@ class DiskTests(ModelFixture):
         self.assertEqual((self.path / 'output').read_text(), 'ran\n')
         self.assertEqual(self.model.requests.qsize(), before + 1)  # Final round only.
 
+    def guarded(self, client, turn, step, command='touch ran', **args):
+        return client.request('run_step', bot='Build', turn=turn, call_id='script-0', step=step,
+                              name='shell', arguments=dict(command=command, background=True, **args),
+                              disk=self.guard())['result']
+
+    def test_zero_hold_attempts_once_without_an_executable_wait(self):
+        client = self.start()
+        turn = self.script(client, settings={'hold_ms': 0})
+        missed = self.guarded(client, turn, 'miss')
+        self.assertTrue(missed['failed'], missed)
+        result = json.loads(missed['output'])
+        self.assertEqual((result['error'], result['ran'], result['retryable']), ('disk_not_started', False, True))
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM processes').fetchone(), (0,))
+        self.pressure(False)
+        self.assertIn('proc:1', self.guarded(client, turn, 'now', 'echo now')['output'])
+        self.assertEqual(self.result(client)['stdout'], 'now\n')
+        self.assertFalse((self.path / 'ran').exists())
+
+    def test_hold_expiry_does_not_need_a_process_slot_or_run_a_late_command(self):
+        self.pressure(False)
+        client = self.start(extra=('--max-processes', '1'))
+        turn = self.script(client, settings={'hold_ms': 500})
+        ordinary = client.request('run_step', bot='Build', turn=turn, call_id='script-0', step='ordinary',
+                                  name='shell', arguments={'command': 'sleep 30', 'background': True})
+        self.assertIn('proc:1', ordinary['result']['output'])
+        self.assertIn('proc:2', self.guarded(client, turn, 'guarded')['output'])
+        result = client.request('wait', handles=['proc:2'], timeout_ms=5000)['result']['results']['proc:2']
+        self.assertEqual((result['error'], result['ran'], result['retryable']), ('disk_hold_expired', False, True))
+        self.assertTrue(client.request('stop_process', bot='Build', handle='proc:1')['result']['stopped'])
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM disk_waits').fetchone(), (0,))
+        self.assertFalse((self.path / 'ran').exists())
+
+    def test_expiry_and_explicit_cancellation_work_even_while_paused(self):
+        client = self.start()
+        turn = self.script(client, settings={'hold_ms': 1500})
+        self.guarded(client, turn, 'first')
+        self.guarded(client, turn, 'second')
+        self.assertTrue(client.request('pause', reason='check')['result']['changed'])
+        stopped = client.request('stop_process', bot='Build', handle='proc:2')['result']
+        self.assertFalse(stopped['ran'])
+        self.pressure(False)
+        self.assertEqual(self.result(client)['error'], 'disk_hold_expired')
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM disk_waits').fetchone(), (0,))
+        self.assertTrue(client.request('resume')['result']['changed'])
+        self.assertFalse((self.path / 'ran').exists())
+
+    def test_restart_cannot_extend_a_frozen_hold_or_bypass_an_expired_row(self):
+        client = self.start()
+        self.launch(client, settings={'hold_ms': 1500})
+        with closing(sqlite3.connect(self.store)) as db:
+            deadline = db.execute('SELECT expires FROM disk_waits').fetchone()[0]
+        self.assertIn('result', client.request('configure', bot='Build', settings={'hold_ms': 60_000}))
+        client.close()
+        time.sleep(max(0, deadline / 1000 - time.time()) + .05)
+        self.pressure(False)
+        result = self.result(self.start())
+        self.assertEqual((result['error'], result['ran']), ('disk_hold_expired', False))
+        self.assertFalse((self.path / 'output').exists())
+
+    def test_waiting_longer_than_execution_timeout_does_not_use_it_up(self):
+        client = self.start()
+        turn = self.script(client, settings={'hold_ms': 30_000})
+        self.guarded(client, turn, 'queued', 'echo ran', timeout_ms=500)
+        self.assertEqual(client.request('wait', handles=['proc:1'], timeout_ms=700)['result']['pending'], ['proc:1'])
+        self.pressure(False)
+        self.assertEqual(self.result(client)['stdout'], 'ran\n')
+
     def test_full_disk_line_rejects_only_new_guarded_work(self):
         client = self.start(extra=('--max-processes', '1'))
         turn = self.script(client)
@@ -103,9 +176,9 @@ class DiskTests(ModelFixture):
             return client.request('run_step', bot='Build', turn=turn, call_id='script-0', step=str(i),
                                   name='shell', arguments={'command': command, 'background': True}, **kwargs)
 
-        accepted = step(1, 'echo first > output', disk=self.limits)
+        accepted = step(1, 'echo first > output', disk=self.guard())
         self.assertIn('proc:1', accepted['result']['output'])
-        rejected = step(2, 'echo wrong > output', disk=self.limits)
+        rejected = step(2, 'echo wrong > output', disk=self.guard())
         self.assertIn('capacity_exhausted', str(rejected))
         light = step(3, 'echo light')
         self.assertIn('proc:2', light['result']['output'])
@@ -124,7 +197,7 @@ class DiskTests(ModelFixture):
         for i in (1, 2):
             response = client.request('run_step', bot='Build', turn=turn, call_id='script-0', step=str(i),
                                       name='shell', arguments={'command': f'echo {i}', 'background': True},
-                                      disk=self.limits)
+                                      disk=self.guard())
             self.assertIn(f'proc:{i}', response['result']['output'])
         result = client.request('run_step', bot='Build', turn=turn, call_id='script-0', step='stop',
                                 name='write_stdin', arguments={'handle': 'proc:1', 'kill': True})
@@ -145,7 +218,7 @@ class DiskTests(ModelFixture):
             minimum = 9_000_000_000_000_000_000 - i if i < 128 else 2
             response = client.request('run_step', bot='Build', turn=turn, call_id='script-0', step=str(i),
                                       name='shell', arguments={'command': f'echo {i}', 'background': True},
-                                      disk={**self.limits, 'min_free_bytes': minimum})
+                                      disk=self.guard(min_free_bytes=minimum))
             self.assertIn(f'proc:{i + 1}', response['result']['output'])
         result = client.request('wait', handles=['proc:129'], timeout_ms=10000)['result']['results']['proc:129']
         self.assertEqual(result['stdout'], '128\n')
@@ -157,7 +230,7 @@ class DiskTests(ModelFixture):
         for index, minimum in [(1, 9_000_000_000_000_000_000), (2, 2)]:
             response = client.request('run_step', bot='Build', turn=turn, call_id='script-0', step=str(index),
                                       name='shell', arguments={'command': f'echo {index}', 'background': True},
-                                      disk={**self.limits, 'min_free_bytes': minimum})
+                                      disk=self.guard(min_free_bytes=minimum))
             self.assertIn(f'proc:{index}', response['result']['output'])
         result = client.request('wait', handles=['proc:2'], timeout_ms=4000)['result']['results']['proc:2']
         self.assertEqual(result['stdout'], '2\n')
@@ -169,7 +242,7 @@ class DiskTests(ModelFixture):
         turn = self.script(client)
         def offer(step, command):
             return client.request('run_step', bot='Build', turn=turn, call_id='script-0', step=str(step),
-                                  name='shell', arguments={'command': command, 'background': True}, disk=self.limits)
+                                  name='shell', arguments={'command': command, 'background': True}, disk=self.guard())
 
         # Valid, large steps. The queue counts bytes across all of them,
         # not the number of permitted process slots or one shell's size.
@@ -200,7 +273,7 @@ class DiskTests(ModelFixture):
         client = self.start()
         turn = self.script(client)
         step = dict(bot='Build', turn=turn, call_id='script-0', step='guard')
-        result = client.request('run_step', **step, name='shell', disk=self.limits,
+        result = client.request('run_step', **step, name='shell', disk=self.guard(),
                                 arguments=dict(command='echo once >> output', background=True))['result']
         self.assertEqual(json.loads(result['output'])['handle'], 'proc:1')
         client.close(kill=True)
@@ -294,12 +367,15 @@ class DiskTests(ModelFixture):
         turn = self.script(client)
         base = dict(bot='Build', turn=turn, call_id='script-0', name='shell')
         for i, (args, limits) in enumerate([
-                ({}, self.limits),
+                ({}, self.guard()),
+                ({'background': True}, self.limits),
+                ({'background': True}, {'limits': self.limits}),
+                ({'background': True}, {'wait': 'forever', 'limits': self.limits}),
                 ({'background': True}, None),
-                ({'background': True}, {**self.limits, 'other': 1}),
-                ({'background': True}, {**self.limits, 'max_parallel': 0}),
-                ({'background': True}, {**self.limits, 'bytes_per_active': 0}),
-                ({'background': True}, {**self.limits, 'device': self.device + 1}),
+                ({'background': True}, self.guard(other=1)),
+                ({'background': True}, self.guard(max_parallel=0)),
+                ({'background': True}, self.guard(bytes_per_active=0)),
+                ({'background': True}, self.guard(device=self.device + 1)),
         ]):
             result = client.request('run_step', step=str(i), **base,
                                     arguments={'command': 'touch output', **args}, disk=limits)
@@ -326,7 +402,7 @@ class DiskTests(ModelFixture):
         request = client.next_id
         step = dict(op='run_step', id=request, bot='Build', turn=turn, call_id='script-0',
                     step='build', name='shell', arguments={'command': 'touch output', 'background': True},
-                    disk=self.limits)
+                    disk=self.guard())
         client.process.stdin.write(json.dumps(step) + '\n')
         client.process.stdin.flush()
         [call] = client.receive(lambda m: m.get('event') == 'approval_requested'

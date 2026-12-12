@@ -813,7 +813,7 @@ class ServedToolTests(ServedFixture):
         self.daemon.close()
         config = self.path / '.agent/config.toml'
         config.parent.mkdir(exist_ok=True)
-        config.write_text('[sonny.disk]\ncritical_bytes=5\nresume_bytes=9\nmax_parallel=1\n')
+        config.write_text('hold = "0"\n[sonny.disk]\ncritical_bytes=5\nresume_bytes=9\nmax_parallel=1\n')
         self.daemon = SocketClient(self.binary, self.store, self.url, 'echo', env={**clean_env(), 'HOME': str(self.path)})
         self.addCleanup(self.daemon.close)
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
@@ -830,7 +830,8 @@ class ServedToolTests(ServedFixture):
             pass
         self.daemon.request('create', bot='Build', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', tools=['shell', 'wait'], declare=[script],
-                            settings={'steps_only': ['shell']})
+                            settings={'steps_only': ['shell'], 'hold_ms': 60_000})
+        before = int(time.time() * 1000)
         said = self.call('Build', 'exec',
                          'const r = await tools.shell({command:"printf done",background:true,disk_intensive:true});'
                          'text(JSON.parse(r.content[0].text));')
@@ -839,7 +840,10 @@ class ServedToolTests(ServedFixture):
         result = self.daemon.request('wait', handles=[handle], timeout_ms=0)['result']
         self.assertEqual(result['pending'], [handle])
         with closing(sqlite3.connect(self.store)) as db:
-            limits = json.loads(db.execute('SELECT limits FROM disk_waits').fetchone()[0])
+            limits, expires = db.execute('SELECT limits,expires FROM disk_waits').fetchone()
+            limits = json.loads(limits)
+            self.assertLessEqual(before + 60_000, expires)
+            self.assertLessEqual(expires, int(time.time() * 1000) + 60_000)
         self.assertEqual(limits, dict(device=self.path.stat().st_dev, min_free_bytes=9,
                                       bytes_per_active=4, max_parallel=1))
         # Later config changes cannot replace this launch's contract.

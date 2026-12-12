@@ -1146,6 +1146,23 @@ mod tests {
     }
 
     #[test]
+    fn disk_expiry_does_not_await_a_blocked_sample_or_a_later_deadline() {
+        let handles = Handles::new(mpsc::unbounded_channel().0);
+        handles.disk_changed();
+        handles.take_due(u64::MAX);
+        assert!(handles.take_launches().1);
+        handles.disk_deadline(400);
+        handles.disk_deadline(200);
+        handles.disk_deadline(300);
+        handles.take_due(199);
+        assert!(!handles.take_launches().2);
+        handles.take_due(200);
+        let (_, launch, expire) = handles.take_launches();
+        assert!(!launch && expire);
+        assert!(handles.inner.lock().unwrap().disk_running);
+    }
+
+    #[test]
     fn disk_arrivals_coalesce_even_during_the_last_sweep() {
         let handles = Handles::new(mpsc::unbounded_channel().0);
         for _ in 0..256 {
