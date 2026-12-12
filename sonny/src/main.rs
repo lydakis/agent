@@ -16952,9 +16952,11 @@ impl App {
                 if joined.is_some() && self.yours == joined {
                     self.yours = turn;
                 }
+                // What the person said goes to the turn it joined, however
+                // the window guessed it as it went.
                 if let Some(voice) = &mut self.voice
                     && joined.is_some()
-                    && voice.speaks == joined
+                    && voice.spoken == joined
                 {
                     voice.speaks = turn;
                 }
@@ -23074,8 +23076,11 @@ impl App {
                     // to the latest voice input: typed words take that away.
                     if let Some(voice) = &mut self.voice {
                         match &then {
-                            Then::Spoken { .. } => voice.speaks = self.yours,
-                            Then::Composed { .. } => voice.speaks = None,
+                            Then::Spoken { .. } => {
+                                voice.speaks = self.yours;
+                                voice.spoken = Some(turn);
+                            }
+                            Then::Composed { .. } => (voice.speaks, voice.spoken) = (None, None),
                             _ => {}
                         }
                     }
@@ -24062,6 +24067,7 @@ impl App {
         if let Some(mut voice) = voice::Voice::left() {
             voice.reply = None;
             voice.speaks = None;
+            voice.spoken = None;
             voice.renewing = false;
             if voice.holds() {
                 self.voice_landed = Some(VoiceLanding {
@@ -55837,6 +55843,42 @@ mod tests {
             .await;
         assert_eq!(app.yours, Some(3));
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_spoken_steer_that_joined_a_newer_turn_than_the_one_running_is_told_that_turn() {
+        // The turn the window saw running ended and one waiting in line
+        // started before the words went: they joined that one.
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        let (voice, _hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        app.daemon(turn_event("steered", 4, json!({"message": 5})))
+            .await;
+        assert_eq!(app.voice.as_ref().unwrap().speaks, Some(4));
     }
 
     #[tokio::test]

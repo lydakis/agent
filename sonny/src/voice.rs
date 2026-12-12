@@ -703,6 +703,8 @@ pub struct Voice {
     /// The turn the person's latest message went to, when they said it
     /// rather than typed it: the only turn whose answer is told.
     pub speaks: Option<i64>,
+    /// That message's own number, until the turn it joined is known.
+    pub spoken: Option<i64>,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
@@ -845,6 +847,7 @@ impl Voice {
             waiting: Vec::new(),
             held: Vec::new(),
             speaks: None,
+            spoken: None,
             renewing: false,
             starting: None,
         }
@@ -899,6 +902,7 @@ impl Voice {
     pub fn hush(&mut self) {
         self.reply = None;
         self.speaks = None;
+        self.spoken = None;
         self.write(json!({"type": "typed"}));
     }
 
