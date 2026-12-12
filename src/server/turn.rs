@@ -5018,8 +5018,12 @@ impl Turn {
             });
             // A turn in persistent mode stays in it: a fallback that does
             // not serve the mode refuses the call rather than run it at
-            // another effort.
-            if record.effort.as_deref() == Some(PERSISTENT) {
+            // another effort. A summary is no turn: on a model that does
+            // not serve the mode, it asks at that model's default.
+            let effort = (record.effort.as_deref()).filter(|effort| {
+                !summary || *effort != PERSISTENT || provider.takes_persistent(model)
+            });
+            if effort == Some(PERSISTENT) {
                 provider.check_effort(model, PERSISTENT)?;
             }
             // Each level as this call's model takes it, a fallback's
@@ -5080,7 +5084,7 @@ impl Turn {
                     ModelRequest {
                         model,
                         instructions,
-                        reasoning: own.or(record.effort.as_deref()),
+                        reasoning: own.or(effort),
                         tools,
                         allow_tool_calls: tool_calls && !matches!(body, Body::Span(..)),
                         // The turn's own reply; a summary is free text.
