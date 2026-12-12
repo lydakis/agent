@@ -4522,6 +4522,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn a_prepared_hold_cannot_remove_a_path_if_no_child_started() {
+        let base = std::env::temp_dir().join(format!("agent-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("commondir");
+        let mut policy = Policy::new(
+            Some(Mode::WorkspaceWrite),
+            Some(&base),
+            &[],
+            false,
+            &protecting(),
+        )
+        .unwrap()
+        .unwrap();
+        policy.roots[0].left = vec![path.clone()];
+        let hold = Hold::prepare(&policy);
+        std::fs::write(&path, b"not the command's").unwrap();
+        hold.release();
+        assert_eq!(std::fs::read(&path).unwrap(), b"not the command's");
+        let mut started = Hold::prepare(&policy);
+        started.arm(&policy);
+        started.release();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// A hold over many sandboxes keeps the pipes of only those still
     /// running, however many it waited for.
     #[test]

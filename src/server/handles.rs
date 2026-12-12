@@ -1211,6 +1211,30 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_device_cannot_stall_a_later_page_or_admit_a_duplicate() {
+        let mut handles = Handles::new(mpsc::unbounded_channel().0);
+        handles.disk_width = 2;
+        let slow = handles.probe(1, None).unwrap().unwrap();
+        // Pause/expiry never releases the worker before its syscall returns.
+        assert!(handles.probe(1, None).unwrap().is_none());
+        for id in 2..=2 * agent_runtime::store::PROCESSES_PAGE {
+            let healthy = handles.probe(id, None).unwrap().unwrap();
+            let resume = (id, 400);
+            assert!(handles.probe(id + 1, Some(resume)).is_err());
+            assert!(handles.take_due(u64::MAX).is_empty());
+            assert!(!handles.take_launches().1);
+            drop(healthy);
+            assert!(handles.take_due(u64::MAX).is_empty());
+            assert!(handles.take_launches().1);
+            assert_eq!(handles.disk_cursor(), Some(resume));
+            handles.disk_checked(None);
+        }
+        assert!(handles.probe(1, None).unwrap().is_none());
+        drop(slow);
+        assert!(handles.probe(1, None).unwrap().is_some());
+    }
+
+    #[test]
     fn a_close_while_expiry_runs_beats_its_stale_reply() {
         let handles = Handles::new(mpsc::unbounded_channel().0);
         handles.disk_deadline(100);

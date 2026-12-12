@@ -575,7 +575,17 @@ mod tests {
                 .execute(
                     INSERT,
                     params![
-                        process, "test", dir, dir, limits, 900, "", 100, false, false
+                        process,
+                        "test",
+                        dir,
+                        dir,
+                        limits,
+                        900,
+                        "",
+                        100,
+                        false,
+                        false,
+                        device as i64
                     ],
                 )
                 .unwrap();
@@ -584,14 +594,21 @@ mod tests {
             .execute("UPDATE disk_waits SET expires=5 WHERE process=2", [])
             .unwrap();
         assert_eq!(db.disk_deadline().unwrap(), Some(5));
-        let page = db.disk_candidates(None).unwrap();
-        assert_eq!(page.heads.len(), PROCESSES_PAGE as usize);
+        let (devices, high) = db.disk_devices(None).unwrap();
+        assert_eq!(devices.len(), PROCESSES_PAGE as usize);
+        assert_eq!(devices[0], 1000);
+        let (tail, _) = db
+            .disk_devices(Some((*devices.last().unwrap(), high)))
+            .unwrap();
+        assert_eq!(tail, [1000 + PROCESSES_PAGE]);
+        assert_eq!(
+            db.disk_candidates(tail[0], None).unwrap().heads[0].process,
+            2 * PROCESSES_PAGE
+        );
+        let page = db.disk_candidates(1000, None).unwrap();
+        assert_eq!(page.heads.len(), 1);
         assert_eq!(page.heads[0].process, 1);
-        assert_eq!(page.heads[1].process, PROCESSES_PAGE + 1);
-        let tail = db.disk_candidates(page.after).unwrap();
-        assert_eq!(tail.heads.len(), 1);
-        assert_eq!(tail.heads[0].process, 2 * PROCESSES_PAGE);
-        assert_eq!(tail.after, None);
+        assert_eq!(page.after, None);
         assert!(db.disk_due(4).unwrap().is_empty());
         assert_eq!(db.disk_due(5).unwrap(), vec![(2, "disk_hold_expired")]);
 
@@ -602,7 +619,7 @@ mod tests {
             SAVEPOINT sim; DELETE FROM processes WHERE id=1;",
             )
             .unwrap();
-        let head = || db.disk_candidates(None).unwrap().heads[0].process;
+        let head = || db.disk_candidates(1000, None).unwrap().heads[0].process;
         let usage = || {
             db.conn
                 .query_row("SELECT pending,bytes FROM disk_usage", [], |r| {
@@ -617,5 +634,16 @@ mod tests {
             .unwrap();
         assert_eq!(head(), 1);
         assert_eq!(usage(), (256, 25600));
+
+        // Distinct limits on the same device share one lane, not one
+        // attempt. A blocked stricter threshold cannot hide a later page.
+        db.conn
+            .execute("UPDATE disk_waits SET device=1000", [])
+            .unwrap();
+        let page = db.disk_candidates(1000, None).unwrap();
+        assert_eq!(page.heads.len(), PROCESSES_PAGE as usize);
+        let tail = db.disk_candidates(1000, page.after).unwrap();
+        assert_eq!(tail.heads[0].process, 2 * PROCESSES_PAGE);
+        assert_eq!(tail.after, None);
     }
 }
