@@ -145,6 +145,7 @@ mod workflow;
 mod zen;
 
 use agent_client::{Client, Events};
+use markdown::parts;
 use ratatui::{
     Terminal,
     backend::Backend,
@@ -3052,7 +3053,7 @@ pub(crate) async fn answer_once(
     mut submitted: Value,
 ) -> Result<Value, String> {
     let bot = submitted["bot"].as_str().unwrap_or_default().to_owned();
-    asks::relate_answer(client, &bot, ask, node, &mut submitted).await;
+    asks::relate_answer(client, &bot, ask, node, &mut submitted).await?;
     let reply = submit_once(client, ask, submitted).await;
     // Answered, it has nothing left to remind of: its deadline goes
     // now, beside the window, rather than wait in `/background` for a
@@ -6093,10 +6094,13 @@ struct Clustered {
 }
 
 /// The efforts Alt+T steps through for `model` (`provider/name`), whose
-/// own is `effort`: `xhigh` or else `high`, then `max`, as that model takes
-/// them, each only when above `effort`.
+/// own is `effort`: `xhigh` or else `high`, then `max`, as the provider's
+/// family takes them, each only when above `effort`.
 fn boosts(providers: &Value, model: &str, effort: Option<&str>) -> Vec<String> {
-    let takes: Vec<&str> = (models::efforts(providers, model).as_array())
+    let provider = model
+        .split_once('/')
+        .map_or(model, |(provider, _)| provider);
+    let takes: Vec<&str> = (providers[provider]["efforts"].as_array())
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -6338,13 +6342,17 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 30] = [
+const COMMANDS: [(&str, &str); 31] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
     ("/reply", "Quote one of the agent's replies to answer it"),
     ("/react", "React to one of the agent's replies"),
     ("/copy", "Copy the last reply as Markdown"),
+    (
+        "/parts",
+        "Open a file or copy a code block from the last reply",
+    ),
     ("/status", "Show this project's agents"),
     ("/projects", "Show every project and go to one"),
     ("/switch", "Open any agent in this window"),
@@ -6994,7 +7002,7 @@ enum CardRead {
     /// What usage read, with the selection it asked for.
     Usage(
         (bool, usage::Period),
-        (i64, i64, usize),
+        usage::Window,
         Result<Value, String>,
         Vec<(String, agent_client::config::Prices)>,
     ),
@@ -7654,8 +7662,6 @@ struct App {
     /// them, by provider: newer than `ready`'s, which the daemon announced
     /// before its listings said their models' tiers.
     listed_speeds: Value,
-    /// Current bindings for boost after a reload, without the model listings.
-    listed_efforts: Option<Value>,
     /// How big the conversation was after its last model round, as the
     /// next round reads it, once known.
     context: Option<u64>,
@@ -8416,8 +8422,11 @@ struct App {
     /// The mode picked, still to give the agents the lead made: one busy
     /// now takes it once idle.
     spread: Option<Spread>,
-    /// The newest reply's text, for `/copy`.
-    last_reply: String,
+    /// The newest reply for `/copy`. `/parts` keeps that reply and the
+    /// folder it came from even if another turn starts elsewhere.
+    last_reply: Arc<String>,
+    reply_workspace: String,
+    parts: Option<parts::Picker>,
     /// A `!command` of the person's, running.
     shell: Option<user_shell::Running>,
     /// The question it answers once it ends: a step of the person's that
@@ -8519,6 +8528,12 @@ struct App {
     suggesting: Option<tokio::task::JoinHandle<Option<suggest::Guess>>>,
     /// The guess, shown in the empty composer for Tab to take.
     suggestion: Option<suggest::Guess>,
+    /// Last node seen when the copy started. A repaint may read the same
+    /// conversation again; only newer messages change the suggestion.
+    suggestion_after: i64,
+    /// A reply arrived while the copy was guessing: it may still have
+    /// an idea or a tip, but no prediction from before that reply fits.
+    prediction_stale: bool,
     /// The commands and keys tips have named in this window, so a tip
     /// shows each once.
     tipped: Vec<String>,
@@ -10194,7 +10209,6 @@ impl App {
             speed: speed(record),
             speeds_set: agent_client::speeds_set(&record["settings"]),
             listed_speeds: Value::Null,
-            listed_efforts: None,
             context: None,
             window: None,
             compacted: None,
@@ -10298,6 +10312,8 @@ impl App {
             yours: None,
             suggesting: None,
             suggestion: None,
+            suggestion_after: 0,
+            prediction_stale: false,
             tipped: Vec::new(),
             asks_seen: HashMap::new(),
             running_heads: HashMap::new(),
@@ -10507,7 +10523,9 @@ impl App {
             approving: None,
             gating: approvals::refresh(record),
             spread: None,
-            last_reply: String::new(),
+            last_reply: Arc::default(),
+            reply_workspace: String::new(),
+            parts: None,
             shell: None,
             shell_answers: None,
             shown: Vec::new(),
@@ -10972,6 +10990,7 @@ impl App {
             self.suggested_now().await;
             self.shell_ran().await;
             self.listed();
+            changed |= self.parts_came();
             self.context_came();
             self.switch_came();
             self.side_came();
@@ -11476,6 +11495,7 @@ impl App {
             self.wrote();
             self.verdicts_came();
             self.hear();
+            self.parts_came();
             self.context_came();
             self.switch_came();
             self.side_came();
@@ -11491,6 +11511,7 @@ impl App {
                 && self.verdicting.is_empty()
                 && self.unheard.is_none()
                 && self.raising.is_none()
+                && !self.parts.as_ref().is_some_and(parts::Picker::waiting)
                 && self.context_reading.is_none()
                 && self.repaint_read.is_none()
                 && self.switch_reading.is_none()
@@ -11899,10 +11920,9 @@ impl App {
         self.mode = approvals::mode(record);
     }
 
-    /// Whether a pick list is open over the composer: `/model`'s or
-    /// `/switch`'s.
+    /// Whether a pick list is open over the composer.
     fn listing_open(&self) -> bool {
-        self.picker.is_some() || self.agents.is_some() || self.new_listing()
+        self.picker.is_some() || self.agents.is_some() || self.parts.is_some() || self.new_listing()
     }
 
     /// Whether one of `/new`'s lists is open: its profiles or places.
@@ -11952,15 +11972,6 @@ impl App {
         // The daemon took these tiers whether or not the picker is still open.
         if let Ok(listing) = &answer {
             keep_listed_speeds(&mut self.listed_speeds, listing);
-            // Efforts describe the binding even when discovery failed.
-            self.listed_efforts = listing["providers"].as_object().map(|providers| {
-                let mut levels = json!({});
-                for (name, entry) in providers {
-                    levels[name] = json!({"efforts":entry["efforts"],
-                        "model_efforts":entry["model_efforts"]});
-                }
-                levels
-            });
         }
         // Closed while it read: what the person did since stands.
         if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
@@ -12529,7 +12540,6 @@ impl App {
         self.client = client;
         // The new `ready` is the daemon's word now, until the next listing.
         self.listed_speeds = Value::Null;
-        self.listed_efforts = None;
         *events = fresh;
         self.down = None;
         self.notice = None;
@@ -14168,6 +14178,9 @@ impl App {
                 self.land_relayed(node, said, from, false);
             }
         } else {
+            if !older && node > self.suggestion_after {
+                self.discard_suggestion();
+            }
             let prose = self.prose();
             let folder = std::path::PathBuf::from(&self.workspace);
             // A long message's fold row opens the rest of it, and a
@@ -15864,8 +15877,11 @@ impl App {
                             said = Some((node, lines));
                             self.dated(node, &item);
                             if !older {
+                                if node > self.suggestion_after {
+                                    self.new_reply();
+                                }
                                 self.saw_reply(node, &reply);
-                                self.last_reply = reply;
+                                self.keep_reply(reply);
                             }
                         }
                     }
@@ -16077,6 +16093,9 @@ impl App {
             staged.push((message, prompt));
             self.waits_as(message, row["delivery"].as_str());
         }
+        if !staged.is_empty() {
+            self.discard_suggestion();
+        }
         self.staged = staged;
         let staged = &self.staged;
         let waiting = |sent: &i64| staged.iter().any(|(turn, _)| turn == sent);
@@ -16092,6 +16111,7 @@ impl App {
         let Some(message) = self.sent_elsewhere(event) else {
             return;
         };
+        self.discard_suggestion();
         if let Some(prompt) = prompt {
             self.staged.push((message, prompt));
             self.waits_as(message, data["delivery"].as_str());
@@ -16410,6 +16430,9 @@ impl App {
     fn live_rows(&mut self, live: &mut Live, rows: Vec<Line<'static>>) {
         if rows.is_empty() {
             return;
+        }
+        if live.lines == 0 {
+            self.new_reply();
         }
         live.lines += rows.len();
         live.rows.extend(rows);
@@ -16974,7 +16997,7 @@ impl App {
                             voice.reply = Some(reply.clone());
                             voice.called = false;
                         }
-                        self.last_reply = reply;
+                        self.keep_reply(reply);
                     }
                     if let Some(node) = data["node"].as_i64() {
                         self.saw_reply(node, &text(item));
@@ -21053,22 +21076,28 @@ impl App {
             return;
         }
         if link.starts_with("file://") {
-            match self.preview(link) {
-                // After the file shown, as a browser goes on to a page.
-                Ok(pane) => match self.pane.take() {
-                    Some(shown) if shown.url().is_some() => self.open_pane(pane.after(shown)),
-                    // The margin goes under it, as under anything opened.
-                    shown => {
-                        self.pane = shown;
-                        self.open_pane(pane)
-                    }
-                },
-                Err(error) => self.notice = Some(error),
-            }
+            self.preview_file(link);
             return;
         }
         if let Err(error) = open(link) {
             self.notice = Some(error);
+        }
+    }
+
+    /// A file clicked in a reply or chosen in `/parts`. The picker
+    /// only opens the pane, never the desktop's browser or opener.
+    fn preview_file(&mut self, link: &str) {
+        match self.preview(link) {
+            // After the file shown, as a browser goes on to a page.
+            Ok(pane) => match self.pane.take() {
+                Some(shown) if shown.url().is_some() => self.open_pane(pane.after(shown)),
+                // The margin goes under it, as under anything opened.
+                shown => {
+                    self.pane = shown;
+                    self.open_pane(pane)
+                }
+            },
+            Err(error) => self.notice = Some(error),
         }
     }
 
@@ -21470,6 +21499,29 @@ impl App {
             self.projects_event(event).await;
             return;
         }
+        if let Some(parts) = &mut self.parts
+            && matches!(event, Event::Key(_) | Event::Paste(_))
+            && !self.pane_keys
+        {
+            match parts.list.event(&event) {
+                list::Act::Close => self.parts = None,
+                list::Act::Take(at) => {
+                    let parts = self.parts.take().unwrap();
+                    let source = parts.source.clone();
+                    match parts.take(at) {
+                        parts::Target::File(url) => self.preview_file(&url),
+                        parts::Target::Code(range) => {
+                            // pbcopy can wait; OSC 52 has no receipt. Never
+                            // send these words to the composer or a shell.
+                            tokio::task::spawn_blocking(move || term::copy(&source[range]));
+                            self.notice = Some("copy requested".into());
+                        }
+                    }
+                }
+                list::Act::Stay | list::Act::Other => {}
+            }
+            return;
+        }
         // Tab takes the guess at the next message into the composer, as
         // Claude Code and Codex take theirs; it is not sent. Tab does what
         // it does otherwise when none shows.
@@ -21482,7 +21534,7 @@ impl App {
             // Only its words: where it came from is not part of it.
             let guess = guess.text.clone();
             self.input.set(&guess);
-            self.suggestion = None;
+            self.discard_suggestion();
             return;
         }
         if self.full_screen(&event) {
@@ -22047,6 +22099,8 @@ impl App {
                             // The agent beside gave the keys back: this
                             // Esc closes it.
                             self.close_pane(false);
+                        } else if self.suggested().is_some() {
+                            self.discard_suggestion();
                         }
                     }
                     _ => {}
@@ -22153,21 +22207,13 @@ impl App {
         }
     }
 
-    fn boost_levels(&self) -> Vec<String> {
-        let model = self.turn_model.as_deref().unwrap_or(&self.model);
-        let bindings = self
-            .listed_efforts
-            .as_ref()
-            .unwrap_or_else(|| self.client.providers());
-        boosts(bindings, model, self.effort.as_deref())
-    }
-
     /// Alt+T or Ctrl+X: the next message's effort up a step from the agent's own,
     /// to the most the model takes, then back to its own. The steps are
-    /// the model's: `xhigh` (else `high`), then `max` where it
+    /// the model's family's: `xhigh` (else `high`), then `max` where it
     /// has one, each only when above the effort set.
     fn boost_step(&mut self) {
-        let levels = self.boost_levels();
+        let model = self.turn_model.as_deref().unwrap_or(&self.model);
+        let levels = boosts(self.client.providers(), model, self.effort.as_deref());
         if levels.is_empty() && self.boost.take().is_none() {
             self.notice = Some("this model takes no higher effort".into());
             return;
@@ -22510,6 +22556,19 @@ impl App {
             self.reaching = Some(receive);
             return;
         }
+        if prompt == "/parts" {
+            self.input.clear();
+            if self.last_reply.is_empty() {
+                self.notice = Some("no reply yet".into());
+            } else {
+                self.parts = Some(parts::Picker::open(
+                    self.last_reply.clone(),
+                    self.reply_workspace.clone(),
+                    self.woken.clone(),
+                ));
+            }
+            return;
+        }
         if prompt == "/copy" {
             self.input.clear();
             self.notice = Some(if self.last_reply.is_empty() {
@@ -22733,6 +22792,7 @@ impl App {
         // Shown where it will land while it goes, under a number of its own.
         self.unsent_rows += 1;
         let sending = -self.unsent_rows;
+        self.discard_suggestion();
         self.staged.push((sending, prompt.clone()));
         Sent {
             prompt,
@@ -23062,10 +23122,13 @@ impl App {
                         Some((**whole).clone()),
                     )
                 }
-                _ => (
-                    answer_once(&client, &ask.id, ask.node, submitted).await,
-                    None,
-                ),
+                _ => {
+                    let node = match &verdict {
+                        Some(repick::Verdict::Send(whole)) => whole.node.or(ask.node),
+                        _ => ask.node,
+                    };
+                    (answer_once(&client, &ask.id, node, submitted).await, None)
+                }
             };
             let answered = match verdict {
                 Some(repick::Verdict::Answered(answer)) => Some(answer),
@@ -23718,6 +23781,30 @@ impl App {
         self.input.contains(placeholder)
             || self.input.killed().contains(placeholder)
             || (self.replaced.iter()).any(|(_, words)| words.contains(placeholder))
+    }
+
+    fn keep_reply(&mut self, reply: String) {
+        // Reuse the slot as history draws each reply. Only a picker or
+        // a copy still using it needs a different allocation.
+        match Arc::get_mut(&mut self.last_reply) {
+            Some(last) => *last = reply,
+            None => self.last_reply = Arc::new(reply),
+        }
+        self.reply_workspace.clone_from(&self.workspace);
+    }
+
+    fn parts_came(&mut self) -> bool {
+        let Some(parts) = &mut self.parts else {
+            return false;
+        };
+        match parts.fill() {
+            Ok(changed) => changed,
+            Err(why) => {
+                self.parts = None;
+                self.notice = Some(why.into());
+                true
+            }
+        }
     }
 
     /// A reply the bot gave, which `/react` offers until newer ones push
@@ -25572,16 +25659,18 @@ impl App {
     /// question, which its own card answers, or it is in zen: the guess
     /// reads all the agent holds back, and could tell it.
     fn suggest(&mut self) {
-        self.suggestion = None;
+        if !self.staged.is_empty() || !self.asks.is_empty() || self.zen.is_some() {
+            return;
+        }
         let Some(ideas) = (agent_client::config::load().ok())
             .filter(|c| c.sonny.suggest)
             .map(|c| c.sonny.suggest_ideas.then(|| self.tipped.clone()))
         else {
+            self.discard_suggestion();
             return;
         };
-        if !self.asks.is_empty() || self.zen.is_some() {
-            return;
-        }
+        self.suggestion_after = self.seen_node;
+        self.prediction_stale = false;
         self.suggesting = Some(tokio::spawn(suggest::guess(
             self.client.clone(),
             self.bot.clone(),
@@ -25590,43 +25679,55 @@ impl App {
         )));
     }
 
-    /// The guess, once made. A turn started since lets it go; a copy
-    /// still guessing finishes and is deleted on its own.
+    /// The person sent something, took the suggestion or changed views.
+    /// Detach rather than abort: a copy still guessing deletes itself.
+    fn discard_suggestion(&mut self) {
+        self.suggesting = None;
+        self.suggestion = None;
+    }
+
+    /// The agent said something new. A prediction answered the previous
+    /// reply; an idea or a tip stands apart from it.
+    fn new_reply(&mut self) {
+        self.prediction_stale = true;
+        self.suggestion.take_if(|guess| guess.prediction());
+    }
+
+    /// Background activity alone changes nothing, even for a guess still
+    /// being made. Replace a valid suggestion only once another is ready.
     async fn suggested_now(&mut self) {
-        if self.running.is_some() || !self.staged.is_empty() {
-            self.suggesting = None;
-            self.suggestion = None;
-            return;
-        }
         if self
             .suggesting
             .as_ref()
             .is_some_and(|job| job.is_finished())
         {
             let job = self.suggesting.take().unwrap();
-            self.suggestion = job.await.ok().flatten();
+            let Some(guess) = job.await.ok().flatten() else {
+                return;
+            };
+            if self.prediction_stale && guess.prediction() {
+                return;
+            }
             // A tip shows each command or key once in a window.
-            if let Some(guess) = &self.suggestion
-                && guess.cue == Some(suggest::Cue::Tip)
+            if guess.cue == Some(suggest::Cue::Tip)
                 && let Some(first) = suggest::tipped_by(&guess.text)
             {
                 self.tipped.push(first);
             }
             // The agent it came from, found kept there: its name opens it.
-            if let Some(suggest::Cue::Agent(name)) = self
-                .suggestion
-                .as_ref()
-                .and_then(|guess| guess.cue.as_ref())
-            {
+            if let Some(suggest::Cue::Agent(name)) = &guess.cue {
                 self.names.get_mut().learn(name.clone(), true);
             }
+            self.suggestion = Some(guess);
         }
     }
 
-    /// The guess, while the composer shows it: empty, with nothing running
-    /// and nothing open over it.
+    /// The guess, while the composer shows it: empty, with nothing open
+    /// over it. A silent turn still leaves it for Tab to take.
     fn suggested(&self) -> Option<&suggest::Guess> {
+        let guess = self.suggestion.as_ref()?;
         let open = self.listing_open()
+            || self.config.is_some()
             || self.confirming.is_some()
             || self.choosing.is_some()
             || self.approving.is_some()
@@ -25636,11 +25737,13 @@ impl App {
             || self.making.is_some()
             || self.searching.is_some();
         let shows = self.blank()
-            && self.running.is_none()
+            && self.zen.is_none()
+            && self.switch_to.is_none()
             && self.asks.is_empty()
-            && self.calls_waiting().0 == 0
+            && self.approvals.is_empty()
+            && self.raised.is_empty()
             && !open;
-        self.suggestion.as_ref().filter(|_| shows)
+        shows.then_some(guess)
     }
 
     /// `/side`: a side chat with a copy of this bot, taken where it is now,
@@ -25788,8 +25891,10 @@ impl App {
     /// Zen started or ended: drawn again in the other view, and what
     /// reply, copy and react point at is found again in what it draws.
     fn zen_view_changed(&mut self) {
+        self.discard_suggestion();
         self.replies.clear();
-        self.last_reply.clear();
+        self.last_reply = Arc::default();
+        self.parts = None;
         // A list of the replies goes with them: its rows are of a view
         // no longer drawn.
         self.reacting = None;
@@ -27058,9 +27163,14 @@ impl App {
         } as usize;
         self.width = width;
         self.height = size.height as usize;
-        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
         // A short pane keeps the rows around the cursor, where typing goes on.
         let room = (size.height as usize).saturating_sub(VIEWPORT as usize - 1);
+        // A streamed first line can show before its newline or message.
+        let mut open_rows = self.open_last_rows(width.min(measure()), room + 1);
+        if !self.prediction_stale && !transcript::shows_nothing(&open_rows) {
+            self.new_reply();
+        }
+        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
         let heading = width.min(measure());
@@ -27087,9 +27197,6 @@ impl App {
         let mut composer_at = None;
         let mut opens_at = Vec::new();
         let mut model_at = Vec::new();
-        // The reply's open line, wrapped as it will be written: it grows
-        // here row by row until its newline writes it into the history.
-        let mut open_rows = self.open_last_rows(width.min(measure()), room + 1);
         // Then what was sent and has not landed, kept in view below it.
         open_rows.extend(self.staged_rows(width));
         open_rows.extend(self.shell_rows(width));
@@ -27795,6 +27902,15 @@ impl App {
                 let mut keys = vec![Span::raw("  ")];
                 keys.extend(hint::spans(&search.text()));
                 let keys = Line::from(keys);
+                frame.render_widget(Paragraph::new(keys), footer);
+                return;
+            }
+            if let Some(parts) = &self.parts {
+                over(frame, parts.rows(width, composer.y as usize), composer);
+                let (line, cursor) = parts.list.line("parts · type to narrow");
+                frame.render_widget(Paragraph::new(line), composer);
+                frame.set_cursor_position((composer.x + cursor, composer.y));
+                let keys = Line::from(hint::under(&parts.keys(), footer.width.into()));
                 frame.render_widget(Paragraph::new(keys), footer);
                 return;
             }
@@ -29077,7 +29193,8 @@ impl App {
             // An armed boost too, quieter than the full footer's: an arrow
             // for each step above the agent's own effort, so ↑ then ↑↑.
             let boost = (self.boost.as_ref()).map(|boost| {
-                let levels = self.boost_levels();
+                let model = self.turn_model.as_deref().unwrap_or(&self.model);
+                let levels = boosts(self.client.providers(), model, self.effort.as_deref());
                 let steps = levels
                     .iter()
                     .position(|level| level == boost)
@@ -31902,8 +32019,7 @@ mod tests {
     #[test]
     fn boost_steps_to_the_familys_higher_efforts() {
         let providers = json!({
-            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh"],
-                "model_efforts":{"gpt-6.3-astra":["low","medium","high","xhigh","max"]}},
+            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh", "max"]},
             "anthropic": {"family": "anthropic",
                 "efforts": ["low", "medium", "high", "xhigh", "max"]},
             "old": {"family": "responses", "efforts": ["low", "medium", "high"]},
@@ -31911,10 +32027,10 @@ mod tests {
         let at = |model, effort| boosts(&providers, model, effort);
         assert_eq!(at("anthropic/opus", None), ["xhigh", "max"]);
         assert_eq!(at("anthropic/opus", Some("xhigh")), ["max"]);
-        assert_eq!(at("openai/gpt", Some("medium")), ["xhigh"]);
-        assert_eq!(at("openai/gpt-6.3-astra", Some("xhigh")), ["max"]);
+        assert_eq!(at("openai/gpt", Some("medium")), ["xhigh", "max"]);
         assert_eq!(at("old/gpt", None), ["high"]);
-        assert!(at("openai/gpt", Some("xhigh")).is_empty());
+        assert_eq!(at("openai/gpt", Some("xhigh")), ["max"]);
+        assert!(at("openai/gpt", Some("max")).is_empty());
         assert!(at("nowhere/x", None).is_empty());
     }
 
@@ -34577,6 +34693,175 @@ mod tests {
         app
     }
 
+    fn suggestion_item(role: &str, from: Option<&str>, text: &str) -> Read {
+        Read {
+            items: vec![json!({"role":role, "from":from, "content":[{"text":text}]})],
+            ..Read::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_turn_and_steer_leave_the_suggestion_for_tab() {
+        let mut app = guessed("run the tests").await;
+        app.heard(
+            turn_event("accepted", 2, json!({"node":3})),
+            suggestion_item("user", Some("the lookout"), "A build ended."),
+        );
+        app.suggested_now().await;
+        assert_eq!(app.suggested().unwrap().text, "run the tests");
+        app.heard(
+            turn_event("steered", 2, json!({"node":4, "message":3})),
+            suggestion_item("user", Some("shop.test"), "Done."),
+        );
+        app.heard(
+            turn_event("message", 2, json!({"node":5})),
+            suggestion_item("assistant", None, " \u{200b}"),
+        );
+        app.input.set("instead");
+        assert!(app.suggested().is_none());
+        app.input.clear();
+        assert!(app.suggested().is_some());
+        app.daemon(turn_event(
+            "turn_finished",
+            2,
+            json!({"status":"completed"}),
+        ))
+        .await;
+        assert!(app.suggesting.is_none());
+        app.daemon(turn_event("accepted", 4, json!({}))).await;
+        app.key(Event::Key(KeyCode::Tab.into())).await;
+        assert_eq!(&*app.input, "run the tests");
+        assert!(app.suggestion.is_none());
+        assert!(
+            app.staged.is_empty(),
+            "Tab should take the words, not queue them"
+        );
+        app.key(Event::Key(KeyCode::Tab.into())).await;
+        assert_eq!(app.staged[0].1, "run the tests");
+    }
+
+    #[tokio::test]
+    async fn a_late_suggestion_survives_silence_but_only_ideas_and_tips_survive_a_reply() {
+        for (cue, reply, keep) in [
+            (None, false, true),
+            (Some(suggest::Cue::Margin), true, false),
+            (Some(suggest::Cue::Idea), true, true),
+            (Some(suggest::Cue::Tip), true, true),
+        ] {
+            let mut app = app(daemon_answering(|_| json!({})).await);
+            app.width = 80;
+            let guess = suggest::Guess {
+                text: "/side check the totals".into(),
+                cue,
+            };
+            app.suggesting = Some(tokio::spawn(async move { Some(guess) }));
+            app.daemon(turn_event("accepted", 2, json!({}))).await;
+            app.heard(
+                turn_event("steered", 2, json!({"node":3})),
+                suggestion_item("user", Some("shop.tax"), "Tests finished."),
+            );
+            if reply {
+                app.heard(
+                    turn_event("message", 2, json!({"node":4})),
+                    suggestion_item("assistant", None, "Tests passed."),
+                );
+            }
+            app.input.set("typing");
+            while app.suggesting.is_some() {
+                tokio::task::yield_now().await;
+                app.suggested_now().await;
+            }
+            assert!(app.suggested().is_none());
+            app.input.clear();
+            assert_eq!(app.suggested().is_some(), keep);
+            app.heard(
+                turn_event("message", 2, json!({"node":5})),
+                suggestion_item("assistant", None, "Ready."),
+            );
+            assert_eq!(app.suggested().is_some(), keep && reply);
+            app.heard(
+                turn_event("steered", 2, json!({"node":6})),
+                suggestion_item("user", None, "Check the invoices."),
+            );
+            assert!(app.suggestion.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_the_first_visible_words_retires_a_prediction_even_under_a_draft() {
+        let mut app = guessed("run the tests").await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.daemon(turn_event("accepted", 2, json!({}))).await;
+        for delta in [" ", "Tests passed"] {
+            let mut event = turn_event("text_delta", 2, json!({}));
+            event["text"] = json!(delta);
+            app.daemon(event).await;
+            app.draw(&mut terminal).unwrap();
+            if delta == " " {
+                assert!(app.suggested().is_some());
+                app.input.set("draft");
+            }
+        }
+        app.input.clear();
+        assert!(app.suggested().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_question_hides_the_suggestion_but_sending_dismissing_or_zen_discards_it() {
+        let mut app = guessed("run the tests").await;
+        app.asks
+            .push(asks::call("c1", &two_options("Run now?")).unwrap());
+        assert!(app.suggested().is_none());
+        app.asks.clear();
+        app.approvals.push(json!({"turn":1, "call_id":"approval"}));
+        assert!(app.suggested().is_none());
+        app.approvals.clear();
+        let guess = app.suggested().unwrap().clone();
+        app.key(Event::Key(KeyCode::Esc.into())).await;
+        assert!(app.suggestion.is_none());
+        for zen in [false, true] {
+            app.suggestion = Some(guess.clone());
+            app.suggesting = Some(tokio::spawn(std::future::pending()));
+            if zen {
+                app.zen_view_changed();
+            } else {
+                app.input.set("another plan");
+                app.submit().await;
+            }
+            assert!(app.suggestion.is_none() && app.suggesting.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_new_messages_after_a_reconnect_change_the_suggestion() {
+        let mut app = guessed("run the tests").await;
+        app.suggestion_after = 2;
+        let user = json!({"role":"user","content":"Fix it"});
+        let reply = json!({"role":"assistant","content":"Fixed"});
+        for (node, item, keep) in [
+            (1, user, true),
+            (2, reply, true),
+            (
+                3,
+                json!({"role":"user","from":"shop.fix","content":"Done"}),
+                true,
+            ),
+            (
+                4,
+                json!({"role":"assistant","content":"Still broken"}),
+                false,
+            ),
+        ] {
+            let page = PageRead {
+                items: vec![(node, item)],
+                ..PageRead::default()
+            };
+            app.draw_nodes(&[node], &HashMap::new(), false, vec![], Some(page))
+                .await;
+            assert_eq!(app.suggested().is_some(), keep, "node {node}");
+        }
+    }
+
     #[tokio::test]
     async fn a_guess_from_news_says_where_from_after_the_key_and_tab_takes_only_its_words() {
         // The guess the copy makes, given what it says.
@@ -34857,6 +35142,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(answer) = answer_target(asked, 1, &["c0", "c1", "c2", "c7"]) {
+                return answer;
+            }
             if asked["op"] == "submit" {
                 seen.lock()
                     .unwrap()
@@ -36622,7 +36910,7 @@ mod tests {
                 .collect()
         };
         let all = listed(&app);
-        assert_eq!(all.len(), 29);
+        assert_eq!(all.len(), COMMANDS.len() - 1);
         assert_eq!(
             all[0],
             ("/side", "Start a side chat with a copy of this agent")
@@ -36872,7 +37160,7 @@ mod tests {
         app.reactions_key = Some(ZEN_KEY.into());
         // A reply drawn before zen, from a turn zen will hide.
         app.saw_reply(5, "Noted what shop.fix said.");
-        app.last_reply = "Noted what shop.fix said.".into();
+        app.keep_reply("Noted what shop.fix said.".into());
         zen::set(Some(ZEN_KEY), Some("the rounding")).unwrap();
         app.daemon(turn_event("accepted", 4, json!({"node": 11})))
             .await;
@@ -37458,6 +37746,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 1, &["c1"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock().unwrap().push(asked.clone());
             }
@@ -37602,7 +37893,7 @@ mod tests {
         assert_eq!(app.asks.len(), 1);
         assert!(app.asking().is_none());
         // With nothing typed, the next one asked is answered as ever.
-        app.asked("c1", Some(3), &question);
+        app.asked_at("c1", Some(3), Some(7), &question);
         assert_eq!(app.asking().unwrap().id, "ask:3/c1");
         // One asked while another is being answered takes neither its
         // focus nor what is typed for it.
@@ -37718,7 +38009,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.asked("c0", Some(1), &json!({"question": "Bump it?"}));
+        app.asked_at("c0", Some(1), Some(7), &json!({"question": "Bump it?"}));
         app.quote("Keep the old one.");
         // The row over the composer says it answers, as words would.
         assert!(app.answering_over(80).is_some());
@@ -41277,25 +41568,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rebound_gateway_loses_the_model_exception_even_when_listing_fails() {
-        let client = daemon_serving(
-            json!({"alias":{"efforts":["xhigh"],
-            "model_efforts":{"gpt-6.3-astra":["xhigh","max"]}}}),
-            |_| {
-                json!({"providers":{"alias":{"family":"responses","efforts":["xhigh"],
-                "model_efforts":{},"error":"provider_http_503"}}})
-            },
-        )
-        .await;
-        let mut app = app(client);
-        app.model = "alias/gpt-6.3-astra".into();
-        app.effort = Some("xhigh".into());
-        assert_eq!(app.boost_levels(), ["max"]);
-        model_picker(&mut app).await;
-        assert!(app.boost_levels().is_empty());
-    }
-
-    #[tokio::test]
     async fn a_listing_that_lands_after_the_picker_closed_still_says_its_speeds() {
         let client = daemon_serving(json!({}), |request| match request["op"].as_str() {
             Some("provider_models") => json!({"providers": {"openai": {
@@ -42795,6 +43067,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 4, &["a4"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock().unwrap().push(json!(words_sent(asked)));
             }
@@ -42883,7 +43158,7 @@ mod tests {
                     "status": "withdrawn"}]}),
                 _ => json!({"messages": [{"message": 9, "turn": 9, "status": "completed"}]}),
             },
-            _ => json!({}),
+            _ => answer_target(asked, 4, &["a4"]).unwrap_or_else(|| json!({})),
         })
         .await;
         let mut app = app(client);
@@ -44867,9 +45142,11 @@ mod tests {
 
     /// A question asked in turn `turn` as call `call`, with two options.
     fn two_way(turn: i64, call: &str, question: &str) -> asks::Ask {
-        asks::call(&asks::id(turn, call), &json!({"question": question, "why": "w",
+        let mut ask = asks::call(&asks::id(turn, call), &json!({"question": question, "why": "w",
             "options": [{"label": "Yes", "explanation": "e"}, {"label": "No", "explanation": "e"}]}))
-        .unwrap()
+        .unwrap();
+        ask.node = Some(turn);
+        ask
     }
 
     /// A window on `bot` of `project`, following `leads`, with `/status`
@@ -46544,6 +46821,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 1, &["c1"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock()
                     .unwrap()
@@ -46775,6 +47055,61 @@ mod tests {
         json!({"question": "Ship it?", "why": "w",
             "options": [{"label": "Now", "explanation": "e"},
                         {"label": "Later", "explanation": "e"}]})
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_target_does_not_spend_its_request_id() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = daemon_answering(move |q| match q["op"].as_str() {
+            Some("history_nodes") => json!({"error":"store_busy","detail":"busy"}),
+            Some("submit") => {
+                seen.lock().unwrap().push(q.clone());
+                json!({"message": 9, "status": "queued"})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.width = 80;
+        app.asked("c1", Some(4), &ship_it());
+        app.input.set("Wait until Friday.");
+        app.submit().await;
+        app.beside_done().await;
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(app.input.trim(), "Wait until Friday.");
+        assert!(app.notice.as_deref().unwrap().contains("answer not sent"));
+        assert!(app.asking().is_none(), "draft answers no other card");
+        let ask = &app.asks[0];
+        let submitted = json!({"bot":app.bot,"prompt":asks::answer(ask,"Now")});
+        answer_once(&app.client, &ask.id, Some(16), submitted)
+            .await
+            .unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["request_id"], asks::request_id(&ask.id, 0));
+        assert_eq!(
+            sent[0]["relates_to"]["target"],
+            json!({"node":16,"call_id":"c1"})
+        );
+    }
+
+    /// A live question has no node on its card. Its call in the
+    /// daemon's history is the target of the answer.
+    fn answer_target(asked: &Value, turn: i64, calls: &[&str]) -> Option<Value> {
+        let history: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| {
+                (
+                    i as i64 + 1,
+                    turn,
+                    json!({"type":"function_call","name":"ask","call_id":call,
+                "arguments":ship_it().to_string()}),
+                )
+            })
+            .collect();
+        history_read(&history, asked)
     }
 
     /// Words for a card answered already come back as the person's own:
@@ -49520,7 +49855,10 @@ mod tests {
     /// returns there too.
     #[tokio::test]
     async fn alt_n_in_the_window_of_the_one_agent_that_needs_you_lands_on_its_card() {
-        let client = daemon_answering(|_| json!({"message": 2, "turn": 2})).await;
+        let client = daemon_answering(|q| {
+            answer_target(q, 1, &["c1"]).unwrap_or_else(|| json!({"message": 2, "turn": 2}))
+        })
+        .await;
         let (mut app, mut terminal, _tell) = asked_and_went_on(client, &["Ship it?"], 40).await;
         assert_eq!(drawn_at(&terminal, "? Ship it?"), None);
         app.key(alt_n()).await;
@@ -51281,6 +51619,77 @@ mod tests {
         app.input.set("/mo");
         app.key(Event::Key(ctrl_h)).await;
         assert_eq!(&*app.input, "/m", "with the command menu open too");
+    }
+
+    #[tokio::test]
+    async fn parts_freezes_the_reply_and_its_folder_and_only_offers_to_copy_code() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let root = std::env::temp_dir().join(format!("sonny-parts-picker-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tax.rs"), "one\ntwo\n").unwrap();
+        app.set_workspace(root.to_str().unwrap());
+        app.keep_reply(
+            "Read `tax.rs:2`.\n\n```sh\ncargo test tax\n```\n\n```sh\ncargo test receipts\n```"
+                .into(),
+        );
+        app.set_workspace("/");
+        app.input.set("/parts");
+        app.submit().await;
+        assert!(app.listing_open());
+        app.keep_reply("A new reply.".into());
+        app.beside_done().await;
+        for width in [44, 80, 150] {
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 20))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            assert!(drawn_at(&terminal, "enter open").is_some());
+            app.key(pressed(KeyCode::Down)).await;
+            app.draw(&mut terminal).unwrap();
+            assert!(drawn_at(&terminal, "enter copy").is_some());
+            assert!(drawn_at(&terminal, "cargo test receipts").is_some());
+            app.key(pressed(KeyCode::Up)).await;
+        }
+        app.key(pressed(KeyCode::Enter)).await;
+        assert!(app.parts.is_none());
+        assert_eq!(
+            app.pane.as_ref().and_then(pane::Pane::url),
+            links::file_url(&root.join("tax.rs"))
+        );
+        assert_eq!(app.last_reply.as_str(), "A new reply.");
+        assert!(app.input.is_empty() && app.staged.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parts_narrows_while_reading_and_esc_drops_even_a_pending_pick() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.input.set("/parts");
+        app.submit().await;
+        assert_eq!(app.notice.as_deref(), Some("no reply yet"));
+        app.keep_reply("```sh\none\n```\n```sh\n  two\n\n```".into());
+        app.input.set("/parts");
+        app.submit().await;
+        app.key(pressed(KeyCode::Esc)).await;
+        assert!(!app.listing_open());
+        app.input.set("/parts");
+        app.submit().await;
+        app.key(Event::Paste("two".into())).await;
+        app.beside_done().await;
+        let mut picker = app.parts.take().unwrap();
+        let source = picker.source.clone();
+        let list::Act::Take(at) = picker.list.event(&pressed(KeyCode::Enter)) else {
+            panic!()
+        };
+        let parts::Target::Code(range) = picker.take(at) else {
+            panic!()
+        };
+        assert_eq!(&source[range], "  two\n\n");
+        assert!(app.input.is_empty() && app.staged.is_empty());
+        app.input.set("/parts");
+        app.submit().await;
+        app.zen_view_changed();
+        app.beside_done().await;
+        assert!(app.parts.is_none() && app.last_reply.is_empty());
     }
 
     #[tokio::test]
@@ -54141,7 +54550,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
-            node: None,
+            node: Some(7),
         }];
         let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
@@ -54538,7 +54947,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
-            node: None,
+            node: Some(12),
         };
         left.asks = vec![ask.clone()];
         let (voice, mut hears, mut says) = mock_voice();
@@ -54612,6 +55021,10 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["relates_to"]["target"],
+            json!({"node": 12, "call_id": "c1"})
+        );
         assert_eq!(
             (sent[0]["bot"].as_str(), sent[0]["prompt"].as_str()),
             (
@@ -54786,7 +55199,8 @@ mod tests {
 
         // usage::View
         let mut usage = usage::View::new(scope.clone());
-        usage.loaded((0, 60_000, 1), Ok(json!({})), Vec::new());
+        let (_, window) = usage.ask(1_800_000_000_000);
+        usage.loaded(window, Ok(json!({})), Vec::new());
         assert!(usage.fresh(80));
         assert!(!usage.fresh(80));
         usage.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));

@@ -131,7 +131,7 @@ fn fingerprint(prefix: &[u8], first: i64, url: &str, model: &str) -> i64 {
     hash as i64
 }
 
-/// The bot's own effort and the levels its model takes.
+/// The bot's own effort and the levels its model's family takes.
 pub struct Marking {
     own: Box<str>,
     levels: &'static [&'static str],
@@ -140,7 +140,7 @@ pub struct Marking {
 /// Where a window's turns change effort, and to what: each turn's prompt
 /// (by its index in the window) whose effort differs from the one before
 /// it, the first against the bot's own. A turn that asked for none, or for
-/// a level the model does not take (one from before a switch of model),
+/// a level the family does not take (one from before a switch of family),
 /// runs at the bot's own.
 fn mark_levels<'a>(
     window: &'a agent_runtime::store::Window,
@@ -3487,10 +3487,6 @@ impl Turn {
                 context.model.as_str(),
             ));
         }
-        // On restart the route may have changed since admission.
-        if let Some(level) = record.effort.as_deref() {
-            provider.check_effort(model, level)?;
-        }
         let shaped = shaped(provider, self.settings())?;
         let provider: &Provider = &shaped;
         self.window.get_or_init(|| {
@@ -3801,15 +3797,13 @@ impl Turn {
         // previous turn's. Claude also keeps a history's cache only at
         // the effort that wrote it, unless the model takes a change of
         // effort inside the conversation: then every call keeps the bot's.
-        let marked = record.own_effort.as_deref().is_some_and(|own| {
-            provider.takes_effort_marks(model) && provider.efforts(model).contains(&own)
-        });
+        let marked = record.own_effort.is_some() && provider.takes_effort_marks(model);
         self.marking.get_or_init(|| {
             (record.own_effort.as_deref())
                 .filter(|_| marked)
                 .map(|own| Marking {
                     own: own.into(),
-                    levels: provider.efforts(model),
+                    levels: provider.family().efforts(),
                 })
         });
         let mut inherited = context.view_sent.unwrap_or_else(|| {
@@ -4888,19 +4882,11 @@ impl Turn {
             // Only where the window kept room for them: on the turn's own
             // model, and on a fallback when the turn's model takes them too.
             let room = matches!(self.marking.get(), Some(Some(_)));
-            // Fallback and summary calls may target another Responses
-            // model. Never send a level it lacks, even as a prefix mark.
-            if let Some(level) = record.effort.as_deref() {
-                provider.check_effort(model, level)?;
-            }
-            let own = (record.own_effort.as_deref()).filter(|level| {
-                room && window.is_some()
-                    && provider.takes_effort_marks(model)
-                    && provider.efforts(model).contains(level)
-            });
+            let own = (record.own_effort.as_deref())
+                .filter(|_| room && window.is_some() && provider.takes_effort_marks(model));
             let marks = match (window, own) {
                 (Some(window), Some(own)) => {
-                    effort_marks(window, own, provider.efforts(model), |level| {
+                    effort_marks(window, own, provider.family().efforts(), |level| {
                         provider.effort_mark(level)
                     })?
                 }

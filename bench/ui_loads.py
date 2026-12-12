@@ -68,6 +68,7 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import nearest_rank  # noqa: E402
 from bench.ends import connect, need  # noqa: E402
 from bench.lookout_scale import cpu_seconds, rss_mib  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
@@ -538,6 +539,13 @@ def run(build, size, args, tapped=False):
     return result
 
 
+def input_latencies(took):
+    took = sorted(took)
+    return {'p50_ms': round(nearest_rank(took, 50), 1),
+            'p99_ms': nearest_rank(took, 99), 'max_ms': took[-1],
+            'over_100ms': sum(t > 100 for t in took)}
+
+
 def typing(fleet, window, held, args):
     """Key to character, in ms, while BUSY open tasks no one holds run
     turns back to back."""
@@ -594,12 +602,9 @@ def typing(fleet, window, held, args):
     for worker in workers:
         worker.join(10)
     os.write(window.fd, b'\x15')  # ctrl+u: the composer empty again
-    took.sort()
     # The load as it ran: tasks working, and the turns they finished.
     return {'busy': len(workers), 'turns_per_s': round(done / spent, 1), 'keys': len(took),
-            'p50_ms': round(statistics.median(took), 1),
-            'p99_ms': took[min(len(took) - 1, int(len(took) * .99))], 'max_ms': took[-1],
-            'over_100ms': sum(t > 100 for t in took),
+            **input_latencies(took),
             'window_cpu_pct': round(spent_cpu[0] / spent * 100, 1),
             'daemon_cpu_pct': round(spent_cpu[1] / spent * 100, 1)}
 
@@ -665,7 +670,7 @@ def report(out):
             elif len(values) == 1:
                 cells.append(f'{values[0]:g}')
             else:
-                p95 = values[min(len(values) - 1, int(len(values) * .95))]
+                p95 = nearest_rank(values, 95)
                 cells.append(f'{statistics.median(values):g} (p95 {p95:g})')
         lines.append(f'| {part} {measure} | ' + ' | '.join(cells) + ' |')
     table = '\n'.join(lines)

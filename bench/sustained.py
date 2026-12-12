@@ -13,10 +13,13 @@ comes from the caller's environment and is never printed or stored.
 """
 import argparse
 import json
+import math
 import os
 import queue
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,6 +55,23 @@ def run(agent, out, bots, minutes, model, context_items, window_seconds, keep_tu
         client.close(kill=True)
         raise
     client.close()
+    # Read retained usage after shutdown so reporting cannot prolong paid work.
+    # A turn unfinished at the cutoff might have finished during shutdown.
+    unfinished = set(result['unfinished'].values())
+    totals = dict(completed=0, failed={}, input_tokens=0, output_tokens=0, turns=0)
+    with closing(sqlite3.connect(f'{store.resolve().as_uri()}?mode=ro', uri=True)) as db:
+        for turn, status, inputs, outputs in db.execute(
+                'SELECT id, status, input_tokens, output_tokens FROM turns WHERE finished_ms IS NOT NULL'):
+            if turn in unfinished:
+                continue
+            totals['turns'] += 1
+            totals['input_tokens'] += inputs
+            totals['output_tokens'] += outputs
+            if status == 'completed':
+                totals['completed'] += 1
+            else:
+                totals['failed'][status] = totals['failed'].get(status, 0) + 1
+    result['totals'] = totals
     return result
 
 
@@ -62,23 +82,23 @@ def measure(client, agent, out, workspace, bots, minutes, model, context_items, 
         if 'error' in created:
             raise RuntimeError(f"create failed: {created['error']}")
     started = time.monotonic()
-    deadline = started + minutes * 60
-    submitted_at, sequence = {}, {}
-    windows, samples = [], []
-
-    def window_at(elapsed):
-        index = int(elapsed // window_seconds)
-        while len(windows) <= index:
-            windows.append(dict(start_s=len(windows) * window_seconds, completed=0, failed={}, latency_ms=[]))
-        return windows[index]
+    elapsed = minutes * 60
+    deadline = started + elapsed
+    in_flight, sequence = {}, {}
+    samples = []
+    windows = [dict(start_s=i * window_seconds, completed=0, failed={}, latency_ms=[])
+               for i in range(math.ceil(elapsed / window_seconds))]
 
     def submit(bot):
+        sent = time.monotonic()
+        if sent >= deadline:
+            return
         sequence[bot] = sequence.get(bot, 0) + 1
-        submitted_at[bot] = time.monotonic()
         reply = client.request('submit', bot=bot, request_id=f's{sequence[bot]}', prompt=PROMPT)
         if 'error' in reply:
             # A refused submission has no terminal event to wait for.
             raise RuntimeError(f"submit failed: {reply['error']}")
+        in_flight[bot] = (sent, reply['result']['message'])
 
     def sample():
         try:
@@ -96,56 +116,46 @@ def measure(client, agent, out, workspace, bots, minutes, model, context_items, 
         bot = message['bot']
         data = message['data']
         received = message['_received_at']
-        current = window_at(received - started)
-        latency = (received - submitted_at.pop(bot)) * 1000
+        if received >= deadline:
+            return
+        current = windows[int((received - started) // window_seconds)]
+        sent, _ = in_flight.pop(bot)
+        latency = (received - sent) * 1000
         if data['status'] == 'completed':
             current['completed'] += 1
             current['latency_ms'].append(latency)
         else:
             code = data.get('error') or data['status']
             current['failed'][code] = current['failed'].get(code, 0) + 1
-        if time.monotonic() < deadline:
-            submit(bot)
+        submit(bot)
 
     sample()
     for index in range(bots):
         submit(f'b{index}')
     next_sample = started + 10
-    while submitted_at:
-        # A resubmission can save more events. Drain them next time so
-        # even a fast provider gives the sampler a turn.
-        if client.saved:
+    while in_flight:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if now >= next_sample:
+            sample()
+            next_sample += 10
+        elif client.saved:
             saved, client.saved = client.saved, []
             for message in saved:
                 handle(message)
         else:
             try:
-                handle(client.queue.get(timeout=.2))
+                handle(client.queue.get(timeout=min(next_sample, deadline) - now))
             except queue.Empty:
                 pass
-        now = time.monotonic()
-        if now >= next_sample:
-            sample()
-            next_sample += 10
     sample()
-    elapsed = time.monotonic() - started
-    totals = dict(completed=0, failed={}, input_tokens=0, output_tokens=0, turns=0)
-    for index in range(bots):
-        after = 0
-        while True:
-            page = client.request('turns', bot=f'b{index}', after=after, limit=256)['result']
-            for turn in page['turns']:
-                totals['turns'] += 1
-                totals['input_tokens'] += turn['input_tokens']
-                totals['output_tokens'] += turn['output_tokens']
-                if turn['status'] == 'completed':
-                    totals['completed'] += 1
-                else:
-                    totals['failed'][turn['status']] = totals['failed'].get(turn['status'], 0) + 1
-            if not page['turns'] or page.get('next_after') is None:
-                break
-            after = page['next_after']
+    # The shutdown reply follows all events already queued by the reader.
+    # Count those received before the cutoff, even if handled after it.
     client.request('shutdown')
+    for message in client.saved:
+        handle(message)
+    unfinished = {bot: message for bot, (_, message) in in_flight.items()}
     for window in windows:
         latency = window.pop('latency_ms')
         times = percentiles(latency)
@@ -157,11 +167,11 @@ def measure(client, agent, out, workspace, bots, minutes, model, context_items, 
     for window in windows:
         for code, count in window['failed'].items():
             failed_by_code[code] = failed_by_code.get(code, 0) + count
-    return dict(schema='sustained_v1', created_at=datetime.now(timezone.utc).isoformat(), model=model, bots=bots,
+    return dict(schema='sustained_v2', created_at=datetime.now(timezone.utc).isoformat(), model=model, bots=bots,
                 minutes=minutes, context_items=context_items, keep_turns=keep_turns, prompt=PROMPT,
                 binary_sha256=file_hash(agent),
                 elapsed_seconds=round(elapsed, 1), window_seconds=window_seconds, windows=windows,
-                failed_by_code=failed_by_code, totals=totals, samples=samples,
+                failed_by_code=failed_by_code, unfinished=unfinished, samples=samples,
                 host=dict(system=os.uname().sysname, machine=os.uname().machine))
 
 

@@ -9,6 +9,9 @@ the head's best run is worse than the base's worst and its median rises
 by more than 15% or goes from zero to positive. Prints a Markdown table; with
 GITHUB_STEP_SUMMARY set, also writes it there.
 
+Each round must have the same number of measured runs on both sides
+after warmups are excluded.
+
 Usage: python -m bench.perf_gate DIR
 """
 import json
@@ -124,9 +127,14 @@ def compare(root, benches=TIMINGS):
                     failed.append(f'{name}: {failures} of {len(measured_runs)} {side} runs unsuccessful')
         if base and head:
             for index in sorted(base_rounds.keys() | head_rounds.keys()):
-                for side, batches in [('base', base_rounds), ('head', head_rounds)]:
-                    if not batches.get(index):
+                base_count = len(base_rounds.get(index, ()))
+                head_count = len(head_rounds.get(index, ()))
+                for side, count in [('base', base_count), ('head', head_count)]:
+                    if not count:
                         failed.append(f'{name}: no measured {side} runs in round {index}')
+                if base_count and head_count and base_count != head_count:
+                    failed.append(f'{name}: unequal measured runs in round {index} '
+                                  f'(base {base_count}, head {head_count})')
         if len(failed) > problem_count:
             continue
         if name == 'sonny':

@@ -619,11 +619,11 @@ class SocketAndCliTests(ModelFixture):
         created = json.loads(replay.stdout.splitlines()[0])
         self.assertEqual((created['event'], created['data']['effort']), ('created', 'xhigh'))
         # A level the model's family does not take is refused before the bot exists.
-        refused = self.agent('run', *self.common, '--effort', 'max', '--new', '--bot', 'Max', 'hi', check=False)
+        refused = self.agent('run', *self.common, '--effort', 'ultra', '--new', '--bot', 'Ultra', 'hi', check=False)
         self.assertEqual(refused.returncode, 1)
         level = json.loads(refused.stderr)
         self.assertEqual(level['error'], 'invalid_effort')
-        self.assertIn('xhigh', level['efforts'])
+        self.assertIn('max', level['efforts'])
         # On an existing bot a level is that turn's alone, as --model is.
         for name in ('Alice', 'Carol', 'Dan'):
             turn = json.loads(self.agent('turns', '--store', str(self.store), '--bot', name).stdout)[-1]['turn']

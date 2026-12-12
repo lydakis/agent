@@ -11129,8 +11129,8 @@ impl Database {
         }
         fail_with("bot_not_found", format!("{name} is not identity {id}"))
     }
-    /// Reconcile duplicates first, then validate the model and effort against
-    /// the effective provider using the bot already loaded for admission.
+    /// Reconcile duplicates first, then validate the effective provider using
+    /// the bot already loaded for admission, before any durable mutation.
     pub fn begin(
         &mut self,
         name: &str,
@@ -11138,7 +11138,7 @@ impl Database {
         prompt: &str,
         capacity: bool,
         options: &TurnOptions,
-        validate: impl Fn(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
+        validate: impl Fn(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<Started> {
         // A bot being deleted refuses work before its turn rows are gone,
         // so a retry cannot be answered from records about to vanish.
@@ -11362,6 +11362,9 @@ impl Database {
                 return fail_with("invalid_from", format!("{from} has no turn {turn}"));
             }
         }
+        if let Some(level) = &options.effort {
+            bot.family()?.check_effort(level)?;
+        }
         let quotes = match &options.kept {
             Some(kept) => kept.quotes.clone(),
             None => self.quote(&options.quotes, prompt.len())?,
@@ -11372,8 +11375,7 @@ impl Database {
         }
         // An attached message runs on no model of its own: it joins
         // whichever call the bot makes next.
-        let effort = options.effort.as_deref().or(bot.effort.as_deref());
-        if !attach && let Err(error) = validate(&bot, (options.model.as_deref(), effort)) {
+        if !attach && let Err(error) = validate(&bot, options.model.as_deref()) {
             // An omitted steer model inherits the active turn for absorption.
             // Only look it up when the default fails validation: ordinary
             // submissions and steers with valid defaults pay no extra query.
@@ -11394,7 +11396,7 @@ impl Database {
                 None
             };
             match inherited {
-                Some(model) => validate(&bot, (Some(&model), effort))?,
+                Some(model) => validate(&bot, Some(&model))?,
                 None => return Err(error),
             }
             // Keep the submitted model unset. If it misses absorption, start()
@@ -11643,7 +11645,7 @@ impl Database {
     pub fn start(
         &mut self,
         turn: i64,
-        validate: impl FnOnce(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
+        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<(Value, bool)> {
         let queued = self
             .conn
@@ -11663,7 +11665,7 @@ impl Database {
     /// that must be taken before the turn begins.
     pub fn start_next_ready(
         &mut self,
-        validate: impl FnOnce(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
+        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<NextReady> {
         let Some((turn, queued)) = self
             .conn
@@ -11696,7 +11698,7 @@ impl Database {
         turn: i64,
         queued: QueuedStart,
         defer_configure: bool,
-        validate: impl FnOnce(&Bot, (Option<&str>, Option<&str>)) -> Result<()>,
+        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<Option<(Value, bool)>> {
         let QueuedStart {
             name,
@@ -11739,13 +11741,7 @@ impl Database {
         {
             return Err(budget_exhausted(&bot, budget));
         }
-        validate(
-            &bot,
-            (
-                model.as_deref(),
-                reasoning.as_deref().or(bot.effort.as_deref()),
-            ),
-        )?;
+        validate(&bot, model.as_deref())?;
         let workspace = workspace
             .or(bot.workspace.clone())
             .ok_or(Error::new("workspace_required"))?;

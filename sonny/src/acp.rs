@@ -522,9 +522,11 @@ impl Agent {
         if !models.iter().any(|choice| choice["value"] == model) {
             models.push(choice(model, None, None));
         }
-        let of = Some(model)
-            .filter(|model| *model != DEFAULT)
-            .or_else(|| bound.map(|(current, _)| current));
+        // A bot's family's efforts; before there is one, the picked
+        // model's, or every family's.
+        let of = bound
+            .map(|(current, _)| current)
+            .or(Some(model).filter(|model| *model != DEFAULT));
         let mut efforts = vec![json!({"value": DEFAULT, "name": "Default",
             "description": "The effort the lead or task runs at, or the one Sonny gives a new lead"})];
         for level in levels(providers, of) {
@@ -1975,15 +1977,7 @@ impl Session {
             // daemon takes an effort only with its model, and a speed alone.
             let moved = (state.picked.is_some() || state.effort.is_some()).then(|| {
                 let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
-                let effort = state
-                    .effort
-                    .clone()
-                    .or_else(|| bound.effort.clone())
-                    .filter(|level| {
-                        state.picked.is_none()
-                            || levels(bound.client.providers(), Some(&model))
-                                .contains(&level.as_str())
-                    });
+                let effort = state.effort.clone().or_else(|| bound.effort.clone());
                 (model, effort)
             });
             let speed = state.speed.clone();
@@ -3961,7 +3955,7 @@ async fn send_pick(
         Some(person) => {
             submitted["person"] = json!(person);
             let key = format!("{} {person}", ask.id);
-            asks::relate_answer(client, bot, &ask.id, ask.node, &mut submitted).await;
+            asks::relate_answer(client, bot, &ask.id, ask.node, &mut submitted).await?;
             (crate::submit_once(client, &key, submitted).await).map_err(|e| e.to_string())?;
         }
         None => {
@@ -4766,17 +4760,7 @@ fn levels<'a>(providers: &'a Value, model: Option<&str>) -> Vec<&'a str> {
         if named.is_some_and(|named| named != name) {
             continue;
         }
-        let offered = model.map_or(&binding["efforts"], |model| {
-            crate::models::efforts(providers, model)
-        });
-        let exceptions = binding["model_efforts"]
-            .as_object()
-            .filter(|_| model.is_none());
-        for level in std::iter::once(offered)
-            .chain(exceptions.into_iter().flat_map(|entries| entries.values()))
-            .filter_map(Value::as_array)
-            .flatten()
-        {
+        for level in binding["efforts"].as_array().into_iter().flatten() {
             if let Some(level) = level.as_str()
                 && !levels.contains(&level)
             {
@@ -4901,18 +4885,6 @@ fn asked_key(turn: Option<i64>, call: &str, request: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn effort_levels_follow_the_picked_model() {
-        let providers = json!({"alias":{"efforts":["xhigh"],
-            "model_efforts":{"openai/gpt-6.3-astra":["xhigh","max"]}}});
-        assert_eq!(
-            levels(&providers, Some("alias/openai/gpt-6.3-astra")),
-            ["xhigh", "max"]
-        );
-        assert_eq!(levels(&providers, Some("alias/other")), ["xhigh"]);
-        assert_eq!(levels(&providers, None), ["xhigh", "max"]);
-    }
-
     /// A pick from a client goes once, and never to a question the person
     /// answered already: read as it goes, one answered sends nothing; one
     /// open goes under the id every window sends the person's answer
@@ -4969,6 +4941,26 @@ mod tests {
             assert_ne!(ids[2], ids[0]);
             assert_eq!(ids[3], ids[2]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_pick_cannot_go_without_a_relation_even_for_a_named_person() {
+        let ask = asks::call("ask:4/c1", &json!({"question":"Ship it?"})).unwrap();
+        let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = submitted.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["op"] == "submit" {
+                sent.store(true, std::sync::atomic::Ordering::Relaxed);
+                return json!({"message": 9});
+            }
+            json!({"error":"store_busy","detail":"busy"})
+        })
+        .await;
+        for person in [None, Some("ana")] {
+            let result = send_pick(&client, ("shop.lead", Some(1)), &ask, "Yes", person).await;
+            assert!(result.unwrap_err().contains("answer not sent"));
+        }
+        assert!(!submitted.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// A named person's pick withdrawn from the queue before the agent

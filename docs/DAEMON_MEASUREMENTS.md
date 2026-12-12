@@ -17515,6 +17515,35 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## Responses max and explicit effort refusals (2026-12-12)
+
+Matched `8b9e1943` and `b3d26f3a` (release SHA-256 prefixes
+`09c4581105ef` and `b2c9f66ff7af`, respectively; Rust 1.100.0, arm64 macOS).
+Two alternating base/head rounds on a local synthetic provider. Medians
+exclude warmups (10 admission, 10 completion, 4 footprint, 2 lifecycle runs
+per side). Same limits and counters on both sides. Lifecycle: 32 bots over
+a socket, echo only, 96 turns per run. The sandbox denies system process
+enumeration: sampled the fixture and daemon root PIDs only; the workload
+runs no child tools. Disk-write bytes were unavailable.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 27.983 | 26.092 | -6.8% |
+| admission | burst submit p99, ms | 2.457 | 2.584 | +5.2% |
+| completion | release to terminal p99, ms | 4.798 | 4.818 | +0.4% |
+| footprint | idle RSS, MiB | 14.602 | 14.609 | +0.1% |
+| footprint | per idle bot, KiB | 2.84 | 2.744 | -3.4% |
+| footprint | RSS after a turn each, MiB | 46.391 | 48.734 | +5.1% |
+| footprint | CPU per turn, ms | 0.474 | 0.459 | -3.1% |
+| lifecycle | CPU, s | 0.401 | 0.335 | -16.4% |
+| lifecycle | p95 turn, ms | 605.127 | 599.041 | -1.0% |
+| lifecycle | peak RSS, MiB | 34.398 | 34.453 | +0.2% |
+
+No extra store jobs: the family list is static; provider refusal
+classification runs only on errors. The screen exercises the ordinary
+path, not remote inference. Peak counted store operations did not grow.
+No Perf gate failures or warnings.
+
 ## GPT-6.3 Astra model options (2026-12-12)
 
 Matched daemon screen of `8c6f029e` against its model-specific effort and
@@ -17701,6 +17730,46 @@ or warnings. Burst submission p99 rose 0.39 ms and RSS after one turn
 per bot rose 1.26 MiB. The lower peak under concurrent replay does not
 extend to every memory measurement.
 
+## Steers queued behind a full daemon (2026-12-12 UTC)
+
+With two active slots, Alice holds one while Bob parks on Alice's handle.
+Carol takes the other slot. Send Bob one, two or three steers, then let
+Carol finish. Bob takes all the steers and waits for Alice again. On
+`8c6f029e`, before Alice finished, Bob resumed **0, 1 or 2 extra times**,
+respectively, each time making an extra model call. With the fix there
+were **0 extra resumptions** in each case. A separate regression test
+checks that a fresh steer still ends the second wait.
+
+Matched release builds (SHA-256 prefixes `b72bcfcbff41` and `697e17fb39f6`)
+on macOS arm64, Rust 1.100.0, Python 3.15.3, psutil 7.2.2. Medians over
+two alternating base/head rounds, excluding warmups: ten 32-bot admission
+and completion bursts each, four 1,000-bot footprint runs and two 32-bot
+socket echo lifecycle runs per build. The host denied PID enumeration,
+so the lifecycle observer sampled only the known daemon and synthetic
+provider PIDs, not descendants. Echo launches no tool subprocesses.
+Both builds reached 32 concurrent requests, with all 96 turns and
+follower/replay checks passing in every lifecycle run. Disk write
+counters were unavailable.
+
+| Benchmark | Measure | Base | Updated |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 21.835 | 23.714 |
+| admission | burst submit p99, ms | 2.056 | 2.068 |
+| completion | release to terminal p99, ms | 4.294 | 4.215 |
+| footprint | idle RSS, MiB | 14.633 | 14.695 |
+| footprint | per idle bot, KiB | 2.712 | 2.792 |
+| footprint | RSS after a turn each, MiB | 48.461 | 46.094 |
+| footprint | CPU per turn, ms | 0.490 | 0.496 |
+| lifecycle | daemon CPU, s | 0.413 | 0.419 |
+| lifecycle | p95 turn, ms | 606.640 | 606.896 |
+| lifecycle | peak daemon RSS, MiB | 34.367 | 34.133 |
+
+These are general cost screens, not a measurement of steer latency.
+The gate reported no failures or warnings and unchanged counted store
+operations. A steer rechecks the queued messages inside the existing
+resume job. Multiple steers in line for the same turn share a wake;
+a stale handle wake is dropped before submitting a job.
+
 ## Large-fleet indexes, non-blocking pinned WAL, and fused usage scan (schema 128)
 
 Measured 2026-12-12 UTC on Linux x86_64 against base `861425a` (schema 127).
@@ -17762,4 +17831,3 @@ per side per round (`bench.perf_gate` over `admission`, `completion`,
 
 `bench.perf_gate` reported 0 failures and 0 warnings, with no increase in
 counted store work per turn.
-
