@@ -2,6 +2,8 @@ mod cli;
 mod client;
 mod client_path;
 #[cfg(test)]
+mod counted;
+#[cfg(test)]
 mod doubling;
 mod server;
 mod sign_in;
