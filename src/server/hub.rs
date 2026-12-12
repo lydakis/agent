@@ -777,10 +777,10 @@ impl Hub {
             "dropped": count(&self.counts.dropped),
         })
     }
-    pub async fn durable(&self, bot: &str, entry: Value) -> Result<()> {
+    pub async fn durable(&self, bot: &str, entry: &Value) -> Result<()> {
         let cursor = entry["cursor"].as_i64();
         self.counts.durable.fetch_add(1, Ordering::Relaxed);
-        let mut event = Encoding::of(&entry);
+        let mut event = Encoding::of(entry);
         self.fan_out(bot, &mut event, cursor, i64::MAX);
         let mut sent = Ok(());
         for output in self.firehose() {
@@ -1106,8 +1106,8 @@ mod tests {
         hub.live("B", json!({"bot": "B", "event": "text_delta"}))
             .await
             .unwrap();
-        hub.durable("B", event(1, "tool_started")).await.unwrap();
-        hub.durable("B", event(2, "turn_finished")).await.unwrap();
+        hub.durable("B", &event(1, "tool_started")).await.unwrap();
+        hub.durable("B", &event(2, "turn_finished")).await.unwrap();
         let mut lines = tokio::io::BufReader::new(far).lines();
         let line = lines.next_line().await.unwrap().unwrap();
         let got: Value = serde_json::from_str(&line).unwrap();
@@ -1127,8 +1127,8 @@ mod tests {
         assert_eq!(hub.deliveries("web.a", 1), 0);
         let event =
             |cursor: i64, bot: &str| json!({"cursor": cursor, "bot": bot, "event": "accepted"});
-        hub.durable("web.a", event(1, "web.a")).await.unwrap();
-        hub.durable("shop.a", event(2, "shop.a")).await.unwrap();
+        hub.durable("web.a", &event(1, "web.a")).await.unwrap();
+        hub.durable("shop.a", &event(2, "shop.a")).await.unwrap();
         let mut lines = tokio::io::BufReader::new(far).lines();
         let line = lines.next_line().await.unwrap().unwrap();
         let got: Value = serde_json::from_str(&line).unwrap();

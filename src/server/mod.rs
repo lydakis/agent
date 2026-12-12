@@ -3090,9 +3090,9 @@ pub(crate) async fn publish(
     while let Some(publication) = publications.recv().await {
         match publication {
             Publication::Event(entry) => {
-                let bot = entry["bot"].as_str().unwrap_or_default().to_owned();
+                let bot = entry["bot"].as_str().unwrap_or_default();
                 // A closed stdio owner ends the daemon through its own signal.
-                let _ = hub.durable(&bot, entry).await;
+                let _ = hub.durable(bot, &entry).await;
             }
             Publication::Deleted {
                 bot,
