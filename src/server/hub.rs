@@ -6,7 +6,7 @@
 use agent_runtime::{
     Error, Result, fail,
     output::{Frame, Output, Room},
-    store::{Database, EVENT_PAGE_KINDS, Served, Store, glob},
+    store::{AtomicHistogram, Database, EVENT_PAGE_KINDS, Served, Store, glob},
 };
 use serde_json::{Value, json};
 use std::{
@@ -265,6 +265,7 @@ struct Counts {
     dropped: AtomicU64,
     /// Delivered, by the program of the session it went to.
     delivered_to: [AtomicU64; agent_runtime::output::PROGRAMS],
+    fan_out: AtomicHistogram,
 }
 impl Counts {
     fn delivered(&self, output: &Output) {
@@ -700,6 +701,7 @@ impl Hub {
     /// after queues the same bytes: an event nobody follows is never
     /// encoded, and one many follow is encoded once.
     fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>, through: i64) {
+        let started = Instant::now();
         let subs: Vec<Sub> = {
             let inner = self.inner.lock().unwrap();
             let followers = |name: &str| {
@@ -762,6 +764,7 @@ impl Hub {
                 self.counts.delivered(&output);
             }
         }
+        self.counts.fan_out.record(started.elapsed());
     }
     /// Events delivered, by the program of the session each went to.
     pub fn delivered_to(&self, program: usize) -> u64 {
@@ -770,12 +773,24 @@ impl Hub {
     /// What the hub carried, for `stats`.
     pub fn stats(&self) -> Value {
         let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let subscribers = {
+            let inner = self.inner.lock().unwrap();
+            inner.firehose.len() + inner.subs.values().map(Vec::len).sum::<usize>()
+        };
         json!({
             "durable": count(&self.counts.durable),
             "live": count(&self.counts.live),
             "delivered": count(&self.counts.delivered),
             "dropped": count(&self.counts.dropped),
+            "subscribers": subscribers,
+            "fan_out": self.counts.fan_out.snapshot_with_bounds(),
         })
+    }
+    /// What the hub carried together with its lag behind `db_watermark`, for `stats`.
+    pub fn stats_for(&self, db_watermark: i64) -> Value {
+        let mut stats = self.stats();
+        stats["publisher_lag"] = json!(db_watermark.saturating_sub(self.published()).max(0));
+        stats
     }
     pub async fn durable(&self, bot: &str, entry: Value) -> Result<()> {
         let cursor = entry["cursor"].as_i64();

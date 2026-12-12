@@ -12065,7 +12065,12 @@ fn start_next_ready_claims_in_one_job_and_defers_only_pending_configure() {
     )
     .unwrap();
     match db.start_next_ready(|_, _| Ok(())).unwrap() {
-        NextReady::Started { bot, turn, steers } => {
+        NextReady::Started {
+            bot,
+            turn,
+            steers,
+            ready_lag: _,
+        } => {
             assert_eq!((bot.as_str(), turn, steers), ("Bob", queued.turn, true));
         }
         _ => panic!("expected Started for Bob"),
@@ -12108,7 +12113,11 @@ fn start_next_ready_claims_in_one_job_and_defers_only_pending_configure() {
         db.finish(turn, None).unwrap();
     }
     match db.start_next_ready(|_, _| Ok(())).unwrap() {
-        NextReady::Configure { bot, turn } => {
+        NextReady::Configure {
+            bot,
+            turn,
+            ready_lag: _,
+        } => {
             assert_eq!((bot.as_str(), turn), ("Carol", pending.turn));
         }
         _ => panic!("expected Configure for Carol"),

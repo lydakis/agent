@@ -53,6 +53,7 @@ fn checkpoints(
     db: &mut Database,
     pool: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<Pool>>>,
     counters: std::sync::Arc<Counters>,
+    wal_hook_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
     let running = std::sync::Arc::<std::sync::Mutex<()>>::default();
@@ -65,6 +66,7 @@ fn checkpoints(
     db.checkpoint_aside(
         running,
         own_log,
+        wal_hook_ns,
         move || {
             let Some(pool) = pool.get() else {
                 return;
@@ -78,9 +80,11 @@ fn checkpoints(
                 return;
             };
             let mut asked = std::time::Instant::now();
-            let (state, counters, running) = (state.clone(), counters.clone(), held.clone());
+            let mut guard = ReaderGuard::enter(counters.clone());
+            let (state, running) = (state.clone(), held.clone());
             pool.push(
                 Box::new(move |db: &Database| {
+                    guard.start();
                     // One that stops short of the log's end, having moved,
                     // runs once more at once: a read the writer's last
                     // commit began can hold it for a moment after.
@@ -95,9 +99,11 @@ fn checkpoints(
                         if let Ok((frames, copied)) = found
                             && frames >= 0
                         {
-                            short = counters.log.note(frames, copied) && copied < frames;
+                            short = guard.counters.log.note(frames, copied) && copied < frames;
                         }
-                        counters.record("checkpoint", None, asked, started, found.is_err());
+                        guard
+                            .counters
+                            .record("checkpoint", None, asked, started, found.is_err());
                         if short && !again {
                             again = true;
                             asked = std::time::Instant::now();
@@ -451,6 +457,12 @@ pub struct Counters {
     inner: std::sync::Mutex<Inner>,
     /// What the WAL's checkpoints found.
     log: std::sync::Arc<db::LogState>,
+    writer_queued: std::sync::atomic::AtomicUsize,
+    writer_queued_peak: std::sync::atomic::AtomicUsize,
+    readers_queued: std::sync::atomic::AtomicUsize,
+    readers_queued_peak: std::sync::atomic::AtomicUsize,
+    commit_fsync: AtomicHistogram,
+    wal_hook_checkpoint: AtomicHistogram,
 }
 #[derive(Default, Clone)]
 struct Inner {
@@ -601,6 +613,112 @@ pub fn bucket(ns: u64) -> usize {
         .iter()
         .position(|bound| us < *bound)
         .unwrap_or(BUCKETS_US.len())
+}
+/// Fixed-size 14-bucket latency histogram over [`BUCKETS_US`] for
+/// single-threaded callers (136 bytes, zero allocations).
+#[derive(Default, Clone, Copy)]
+pub struct Histogram {
+    count: u64,
+    total_ns: u64,
+    slowest_ns: u64,
+    buckets: [u64; BUCKETS_US.len() + 1],
+}
+impl Histogram {
+    #[inline]
+    pub fn record_ns(&mut self, ns: u64) {
+        self.count += 1;
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.slowest_ns = self.slowest_ns.max(ns);
+        self.buckets[bucket(ns)] += 1;
+    }
+    #[inline]
+    pub fn record(&mut self, elapsed: std::time::Duration) {
+        self.record_ns(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+    }
+    pub fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "count": self.count,
+            "total_ms": self.total_ns / 1_000_000,
+            "slowest_ms": self.slowest_ns / 1_000_000,
+            "buckets": self.buckets,
+        })
+    }
+    pub fn snapshot_with_bounds(&self) -> serde_json::Value {
+        let mut value = self.snapshot();
+        value["buckets_us"] = serde_json::json!(BUCKETS_US);
+        value
+    }
+}
+/// Lock-free fixed-size 14-bucket latency histogram over [`BUCKETS_US`]
+/// (136 bytes, zero allocations on hot paths).
+#[derive(Default)]
+pub struct AtomicHistogram {
+    count: std::sync::atomic::AtomicU64,
+    total_ns: std::sync::atomic::AtomicU64,
+    slowest_ns: std::sync::atomic::AtomicU64,
+    buckets: [std::sync::atomic::AtomicU64; BUCKETS_US.len() + 1],
+}
+impl AtomicHistogram {
+    #[inline]
+    pub fn record_ns(&self, ns: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.count.fetch_add(1, Relaxed);
+        self.total_ns.fetch_add(ns, Relaxed);
+        self.slowest_ns.fetch_max(ns, Relaxed);
+        self.buckets[bucket(ns)].fetch_add(1, Relaxed);
+    }
+    #[inline]
+    pub fn record(&self, elapsed: std::time::Duration) {
+        self.record_ns(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+    }
+    pub fn snapshot(&self) -> serde_json::Value {
+        use std::sync::atomic::Ordering::Relaxed;
+        let count = self.count.load(Relaxed);
+        let total_ns = self.total_ns.load(Relaxed);
+        let slowest_ns = self.slowest_ns.load(Relaxed);
+        let buckets = self.buckets.each_ref().map(|b| b.load(Relaxed));
+        serde_json::json!({
+            "count": count,
+            "total_ms": total_ns / 1_000_000,
+            "slowest_ms": slowest_ns / 1_000_000,
+            "buckets": buckets,
+        })
+    }
+    pub fn snapshot_with_bounds(&self) -> serde_json::Value {
+        let mut value = self.snapshot();
+        value["buckets_us"] = serde_json::json!(BUCKETS_US);
+        value
+    }
+}
+/// Tracks a reader job from queueing until a reader thread starts running it,
+/// decrementing even if the caller is cancelled before dispatch.
+struct ReaderGuard {
+    counters: std::sync::Arc<Counters>,
+    queued: bool,
+}
+impl ReaderGuard {
+    fn enter(counters: std::sync::Arc<Counters>) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let depth = counters.readers_queued.fetch_add(1, Relaxed) + 1;
+        counters.readers_queued_peak.fetch_max(depth, Relaxed);
+        Self {
+            counters,
+            queued: true,
+        }
+    }
+    fn start(&mut self) {
+        if self.queued {
+            self.queued = false;
+            self.counters
+                .readers_queued
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        self.start();
+    }
 }
 impl Counters {
     /// A job answered as soon as it ran: reads, which join no group. The
@@ -759,7 +877,11 @@ impl<T> std::future::Future for Answer<T> {
 /// Room on the storage worker's queue: a job sent through it is queued at
 /// once, with nothing left to wait for before the worker holds it, and is
 /// timed from when the room was asked for.
-pub struct Slot<'a>(mpsc::Permit<'a, Box<dyn Job>>, std::time::Instant);
+pub struct Slot<'a>(
+    mpsc::Permit<'a, Box<dyn Job>>,
+    std::time::Instant,
+    &'a Counters,
+);
 impl Slot<'_> {
     /// Queue a job, counted under `label` as `Store::op` counts it.
     pub fn op<T: Send + 'static>(
@@ -775,7 +897,10 @@ impl Slot<'_> {
         pruning_bot: Option<String>,
         operation: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
+        use std::sync::atomic::Ordering::Relaxed;
         let (reply, receiver) = oneshot::channel();
+        let depth = self.2.writer_queued.fetch_add(1, Relaxed) + 1;
+        self.2.writer_queued_peak.fetch_max(depth, Relaxed);
         self.0.send(Box::new(Queued {
             operation: Some(operation),
             pruning_bot,
@@ -918,7 +1043,12 @@ impl Store {
             .name("agent-storage".into())
             .spawn(move || {
                 #[allow(clippy::type_complexity)]
-                let opened: Result<(Database, File, std::path::PathBuf)> = (|| {
+                let opened: Result<(
+                    Database,
+                    File,
+                    std::path::PathBuf,
+                    std::sync::Arc<std::sync::atomic::AtomicU64>,
+                )> = (|| {
                     if let Some(parent) = path.parent() {
                         // A folder made here is the daemon's user's alone;
                         // one that exists keeps the mode its maker gave it.
@@ -988,11 +1118,17 @@ impl Store {
                     owner_only(&path)?;
                     let mut db = Database::initialize(Connection::open(&path)?)?;
                     db.durability(durability)?;
-                    checkpoints(&mut db, worker_pool, worker_counters.clone())?;
-                    Ok((db, lock, path))
+                    let wal_hook_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    checkpoints(
+                        &mut db,
+                        worker_pool,
+                        worker_counters.clone(),
+                        wal_hook_ns.clone(),
+                    )?;
+                    Ok((db, lock, path, wal_hook_ns))
                 })();
                 match opened {
-                    Ok((mut db, _lock, path)) => {
+                    Ok((mut db, _lock, path, wal_hook_ns)) => {
                         let mut watermark = match db.last_event_id() {
                             Ok(id) => id,
                             Err(error) => {
@@ -1000,10 +1136,14 @@ impl Store {
                                 return;
                             }
                         };
+                        db.shared().set_watermark(watermark);
                         let _ = ready.send(Ok((path, db.shared())));
                         let mut group: Vec<Box<dyn Job>> = Vec::with_capacity(GROUP_JOBS);
                         let mut deferred = None;
                         while let Some(job) = deferred.take().or_else(|| receiver.blocking_recv()) {
+                            worker_counters
+                                .writer_queued
+                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             group.push(job);
                             let begun = db.begin_group();
                             if begun.is_ok() {
@@ -1030,6 +1170,9 @@ impl Store {
                                                 deferred = Some(job);
                                                 break;
                                             }
+                                            worker_counters
+                                                .writer_queued
+                                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                                             group.push(job);
                                         }
                                         Err(_) => break,
@@ -1038,9 +1181,20 @@ impl Store {
                             }
                             let mut commit_ns = None;
                             let committed = begun.and_then(|()| {
+                                wal_hook_ns.store(0, std::sync::atomic::Ordering::Relaxed);
                                 let started = std::time::Instant::now();
                                 let committed = db.commit_group();
-                                commit_ns = Some(started.elapsed().as_nanos() as u64);
+                                let total_ns =
+                                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                let hook_ns =
+                                    wal_hook_ns.swap(0, std::sync::atomic::Ordering::Relaxed);
+                                worker_counters
+                                    .commit_fsync
+                                    .record_ns(total_ns.saturating_sub(hook_ns));
+                                if hook_ns > 0 {
+                                    worker_counters.wal_hook_checkpoint.record_ns(hook_ns);
+                                }
+                                commit_ns = Some(total_ns);
                                 committed
                             });
                             let failure = committed.err().map(|error| {
@@ -1188,6 +1342,7 @@ impl Store {
     }
     /// Worker counters and on-disk size, for `stats`.
     pub fn stats(&self) -> serde_json::Value {
+        use std::sync::atomic::Ordering::Relaxed;
         let size = |suffix: &str| {
             let mut name = self.path.as_os_str().to_owned();
             name.push(suffix);
@@ -1201,10 +1356,21 @@ impl Store {
             "cache_kib": readers.cache_kib,
         });
         drop(readers);
+        stats["writer_queued"] = self.counters.writer_queued.load(Relaxed).into();
+        stats["writer_queued_peak"] = self.counters.writer_queued_peak.load(Relaxed).into();
+        stats["readers_queued"] = self.counters.readers_queued.load(Relaxed).into();
+        stats["readers_queued_peak"] = self.counters.readers_queued_peak.load(Relaxed).into();
+        stats["commit_fsync"] = self.counters.commit_fsync.snapshot();
+        stats["wal_hook_checkpoint"] = self.counters.wal_hook_checkpoint.snapshot();
         stats["checkpoints"] = self.counters.log.json();
         stats["bytes"] = size("").into();
         stats["wal_bytes"] = size("-wal").into();
         stats
+    }
+
+    /// Latest committed event cursor seen by the storage worker, for `hub.publisher_lag`.
+    pub fn watermark(&self) -> i64 {
+        self.shared.watermark()
     }
 
     /// Run a job on the storage worker, counted under `label`: the store
@@ -1276,7 +1442,7 @@ impl Store {
         self.sender
             .reserve()
             .await
-            .map(|permit| Slot(permit, queued))
+            .map(|permit| Slot(permit, queued, &self.counters))
             .map_err(|_| Error::new("storage_worker_failed"))
     }
     /// Run a read on a reader connection, counted like any job. Only for
@@ -1598,7 +1764,7 @@ impl Reader {
         operation: impl FnOnce(&Database) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (sender, receiver) = oneshot::channel();
-        let counters = self.counters.clone();
+        let mut guard = ReaderGuard::enter(self.counters.clone());
         let who = asking();
         let queued = std::time::Instant::now();
         let pool = &self.reader.0;
@@ -1606,9 +1772,10 @@ impl Reader {
             .map_err(|_| Error::new("storage_worker_failed"))?;
         pool.push(
             Box::new(move |db| {
+                guard.start();
                 let started = std::time::Instant::now();
                 let outcome = operation(db);
-                counters.record(
+                guard.counters.record(
                     label,
                     who.as_deref(),
                     queued,
