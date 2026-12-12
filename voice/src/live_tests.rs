@@ -894,6 +894,7 @@ async fn a_held_writer_never_holds_the_person_s_words() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] one".into(),
+            reply: false,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -937,6 +938,7 @@ async fn a_held_writer_never_holds_a_stop() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] one".into(),
+            reply: false,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
