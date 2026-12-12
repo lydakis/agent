@@ -65,9 +65,6 @@ pub struct Picker {
     /// The widest name among the rows typing left, as last drawn: a
     /// frame or an arrow reads it, not every name again.
     wide: std::cell::RefCell<Option<(crate::list::Shown, usize)>>,
-    /// Lowercased filter queries already searched among closed bots so
-    /// narrowing further does not repeat the query.
-    searched_closed: Vec<String>,
 }
 
 /// The agents in `bots` (the daemon's `bots` rows), ordered for a window
@@ -186,7 +183,6 @@ impl Picker {
             reading: None,
             failed: None,
             wide: Default::default(),
-            searched_closed: Vec::new(),
         }
     }
 
@@ -216,49 +212,6 @@ impl Picker {
         }
     }
 
-    /// Merge lazily fetched closed agents into the list without losing
-    /// already-listed agents, the current filter, or a pick the user made.
-    pub fn add_agents(&mut self, extra: Vec<Agent>) {
-        if extra.is_empty() {
-            return;
-        }
-        let have: std::collections::HashSet<String> = (self.agents.iter())
-            .map(|agent| agent.name.clone())
-            .collect();
-        let before = self.agents.len();
-        for agent in extra {
-            if !have.contains(&agent.name) {
-                self.agents.push(agent);
-            }
-        }
-        if self.agents.len() == before {
-            return;
-        }
-        let kept = self.list.refill(names(&self.agents), 0);
-        if !kept {
-            self.pick_other();
-        }
-    }
-
-    /// Whether closed bots have already been searched for a query that is
-    /// at least as broad as `query` (so any closed match for `query` is
-    /// already in the list).
-    pub fn closed_searched(&self, query: &str) -> bool {
-        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-        self.searched_closed.iter().any(|prev| {
-            let mut it = needle.iter();
-            prev.chars().all(|c| it.any(|&n| n == c))
-        })
-    }
-
-    /// Record that closed bots have been searched for `query`.
-    pub fn mark_closed_searched(&mut self, query: &str) {
-        let lowered: String = query.chars().flat_map(char::to_lowercase).collect();
-        if !lowered.is_empty() && !self.searched_closed.contains(&lowered) {
-            self.searched_closed.push(lowered);
-        }
-    }
-
     /// Every agent listed, with the turn it last ended while none runs.
     pub fn ended(&self) -> impl Iterator<Item = (&str, i64)> {
         (self.agents.iter()).filter_map(|agent| Some((agent.name.as_str(), agent.ended?)))
@@ -283,6 +236,7 @@ impl Picker {
     }
 
     /// What is typed to narrow the list.
+    #[cfg(test)]
     pub fn filter(&self) -> &str {
         self.list.filter()
     }

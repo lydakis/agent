@@ -681,9 +681,10 @@ async fn follow_rows(socket: &Path, book: &Book) {
                 if !changes.moved.is_empty() {
                     let names: Vec<String> = changes.moved.into_iter().collect();
                     read_at = Some(std::time::Instant::now());
-                    let Ok(set) = standing::rows(&client, &names).await else {
+                    let Ok(mut set) = standing::rows(&client, &names).await else {
                         return;
                     };
+                    set.retain(|bot| !bot.closed);
                     let listed: HashSet<&str> = set.iter().map(|row| row.name.as_str()).collect();
                     let gone = (names.into_iter())
                         .filter(|name| !listed.contains(name.as_str()))
@@ -1353,22 +1354,13 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         }
     }
     let mut made_by = Makers::default();
-    for bot in &listed {
-        made_by.made(&bot.name, bot.maker(), &order);
-    }
-    // The listing leaves out the agents closed, which may hold a call for
-    // the person: who made each, from its own row, so its call shows in
-    // the windows above it as any other's.
-    let unlisted: Vec<String> = (closed.iter())
+    let held = closed
+        .iter()
         .filter(|bot| needs.holds(bot))
-        .cloned()
-        .collect();
-    if !unlisted.is_empty()
-        && let Ok(rows) = standing::rows(client, &unlisted).await
-    {
-        for bot in rows {
-            made_by.made(&bot.name, bot.maker(), &order);
-        }
+        .map(String::as_str);
+    let extra = standing::missing(client, listed.iter(), held).await.ok()?;
+    for bot in listed.iter().chain(&extra) {
+        made_by.made(&bot.name, bot.maker(), &order);
     }
     Some(Seeded {
         needs,
@@ -3032,13 +3024,26 @@ mod tests {
                         {"name": "site.closing", "bot_id": 5, "running_turn": 9, "closed_ms": 1}
                     ], "next_after": null});
                 }
+                if let Some(names) = request["names"].as_array() {
+                    return match names[0].as_str() {
+                        Some("site.middle") => json!({"bots": [
+                            {"name":"site.middle", "created_by":"site.closed", "closed_ms":1}
+                        ]}),
+                        Some("site.closed") => json!({"bots": [
+                            {"name":"site.closed", "created_by":"site.manager", "closed_ms":1}
+                        ]}),
+                        _ => panic!("unexpected lookup {request}"),
+                    };
+                }
                 assert_eq!(
                     request["open"],
                     json!(true),
                     "seed must filter open:true: {request}"
                 );
                 return json!({"bots": [
-                    {"name": "site.lead", "bot_id": 1}
+                    {"name": "site.child", "bot_id": 2, "created_by":"site.middle"},
+                    {"name": "site.lead", "bot_id": 1},
+                    {"name": "site.manager", "bot_id": 3, "created_by":"site.lead"}
                 ], "next_after": null});
             }
             json!({"approvals": [], "relations": [], "next_after": null})
@@ -3046,6 +3051,13 @@ mod tests {
         .await;
         let seeded = seed(&client, &store).await.unwrap();
         assert!(seeded.closed.contains("site.closing"));
+        let mut shared = Shared::default();
+        shared.above.insert(
+            "site.child".into(),
+            above("site.child", &seeded.made_by, &seeded.order),
+        );
+        assert!(shared.is_below("site.child", "site.manager", &[]));
+        assert!(shared.is_below("site.child", "site.lead", &[]));
         let asks = bots_requests.lock().unwrap();
         assert!(asks.iter().any(|r| r["open"] == true && r["name"] == "*.*"));
         assert!(

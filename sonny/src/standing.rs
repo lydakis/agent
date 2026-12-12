@@ -135,6 +135,35 @@ pub async fn rows(client: &Client, names: &[String]) -> agent_client::Result<Vec
     Ok(rows)
 }
 
+/// Complete an open snapshot for a window. A closed agent may still
+/// be pinned, hold a call, or connect an open task to its lead. Ask
+/// once per missing name, even for a deleted agent or a cycle.
+pub async fn missing<'a>(
+    client: &Client,
+    listed: impl Iterator<Item = &'a Agent> + Clone,
+    extra: impl Iterator<Item = &'a str>,
+) -> agent_client::Result<Vec<Agent>> {
+    let mut seen: BTreeSet<String> = listed.clone().map(|bot| bot.name.clone()).collect();
+    let mut next: Vec<_> = listed
+        .map(Agent::maker)
+        .chain(extra)
+        .filter(|name| !name.is_empty() && seen.insert((*name).to_owned()))
+        .map(str::to_owned)
+        .collect();
+    let mut found = Vec::new();
+    while !next.is_empty() {
+        let batch = rows(client, &next).await?;
+        next.clear();
+        for bot in batch {
+            if !bot.maker().is_empty() && seen.insert(bot.maker().to_owned()) {
+                next.push(bot.maker().to_owned());
+            }
+            found.push(bot);
+        }
+    }
+    Ok(found)
+}
+
 /// Every page of the `bots` listing `ask` names: a page ends at its row
 /// count or its size, whichever comes first.
 pub async fn every(client: &Client, ask: Value) -> agent_client::Result<Vec<Agent>> {
@@ -603,6 +632,34 @@ mod tests {
         let open = row(json!({"name": "shop.fix", "head": 4, "closed_ms": null, "unread": 2}));
         assert!(!open.closed);
         assert_eq!(open, agent("shop.fix", 4));
+    }
+
+    #[tokio::test]
+    async fn a_closed_pin_and_its_maker_are_read_once_even_in_a_cycle() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let asked = calls.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            let names = request["names"].clone();
+            let mut calls = asked.lock().unwrap();
+            calls.push(names);
+            match calls.len() {
+                1 => json!({"bots":[{"name":"shop.pin", "created_by":"shop.old", "closed_ms":1}]}),
+                2 => json!({"bots":[{"name":"shop.old", "created_by":"shop.pin", "closed_ms":1}]}),
+                _ => panic!("repeated lookup"),
+            }
+        })
+        .await;
+        let listed = [agent("shop.lead", 1)];
+        let pins = ["shop.lead", "shop.pin", "shop.gone"];
+        let extra = missing(&client, listed.iter(), pins.into_iter())
+            .await
+            .unwrap();
+        assert_eq!(extra.len(), 2);
+        assert!(extra.iter().all(|agent| agent.closed));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [json!(["shop.pin", "shop.gone"]), json!(["shop.old"])]
+        );
     }
 
     #[tokio::test]

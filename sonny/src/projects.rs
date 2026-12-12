@@ -209,23 +209,6 @@ pub struct View {
     /// Where each pinned agent's name was drawn as a link: its line, its
     /// columns, the agent.
     linked: Vec<(usize, std::ops::Range<usize>, String)>,
-    /// Cached [`View::shown`] result and column widths for the current
-    /// projects, folds, query, and idle-threshold time window.
-    shown_cache: std::cell::RefCell<Option<ShownCache>>,
-}
-
-/// Cached output of [`View::shown`] and its project-column width bounds,
-/// valid while `open`, `finding`, and `now` stay within the same idle-cutoff
-/// window `[valid_from, valid_until)`.
-#[derive(Debug)]
-struct ShownCache {
-    open: Folds,
-    finding: Option<String>,
-    valid_from: u64,
-    valid_until: u64,
-    shown: std::rc::Rc<Vec<Shown>>,
-    max_label: usize,
-    max_counts: usize,
 }
 
 /// Which folds are open.
@@ -297,7 +280,6 @@ impl View {
     /// can start there.
     pub fn set(&mut self, projects: Vec<Project>, now: u64) {
         self.projects = projects;
-        self.shown_cache.borrow_mut().take();
         self.read = true;
         if !self.here_read
             && let Some(at) = self.at(&self.here)
@@ -403,17 +385,13 @@ impl View {
     /// Every row the pick can be on, in order: the pinned agents drawn,
     /// then the projects and the fold.
     fn rows(&self, now: u64) -> Vec<Row> {
-        let pins = self.pins_shown();
-        let (shown, _, _) = self.shown_cached(now);
-        let mut rows = Vec::with_capacity(pins.len() + shown.len());
-        rows.extend(pins.into_iter().map(Row::Pin));
-        rows.extend(shown.iter().copied().map(Row::Shown));
+        let mut rows: Vec<Row> = self.pins_shown().into_iter().map(Row::Pin).collect();
+        rows.extend(self.shown(now).into_iter().map(Row::Shown));
         rows
     }
 
     /// The projects as last read, taken as the page closes, to be kept.
     pub fn take_projects(&mut self) -> Vec<Project> {
-        self.shown_cache.borrow_mut().take();
         std::mem::take(&mut self.projects)
     }
 
@@ -497,52 +475,6 @@ impl View {
     /// that hold them, then the other leads that match under their fold
     /// standing open, and no other fold.
     pub fn shown(&self, now: u64) -> Vec<Shown> {
-        (*self.shown_cached(now).0).clone()
-    }
-
-    /// Cached [`View::shown`] together with the widest label and widest
-    /// counts widths among the shown project rows.
-    fn shown_cached(&self, now: u64) -> (std::rc::Rc<Vec<Shown>>, usize, usize) {
-        let query = self.finding.as_ref().map(|find| find.query.as_str());
-        if let Some(cache) = self.shown_cache.borrow().as_ref()
-            && cache.open == self.open
-            && cache.finding.as_deref() == query
-            && now >= cache.valid_from
-            && now < cache.valid_until
-        {
-            return (cache.shown.clone(), cache.max_label, cache.max_counts);
-        }
-        let rows = self.compute_shown(now);
-        // Idle status only changes when a currently non-idle project crosses
-        // `last + IDLE_AFTER_MS`; before that timestamp, `idle(now)` is exact.
-        let valid_until = (self.projects.iter())
-            .filter(|project| now.saturating_sub(project.last) < IDLE_AFTER_MS)
-            .map(|project| project.last.saturating_add(IDLE_AFTER_MS))
-            .min()
-            .unwrap_or(u64::MAX);
-        let mut max_label = 0;
-        let mut max_counts = 0;
-        for row in &rows {
-            if let Shown::Project(at, depth) = row {
-                let project = &self.projects[*at];
-                max_label = max_label.max(label_width(project, *depth));
-                max_counts = max_counts.max(spans_width(&counts(&project.counts)));
-            }
-        }
-        let shown = std::rc::Rc::new(rows);
-        *self.shown_cache.borrow_mut() = Some(ShownCache {
-            open: self.open,
-            finding: query.map(str::to_owned),
-            valid_from: now,
-            valid_until,
-            shown: shown.clone(),
-            max_label,
-            max_counts,
-        });
-        (shown, max_label, max_counts)
-    }
-
-    fn compute_shown(&self, now: u64) -> Vec<Shown> {
         let holders = self.holders();
         let idle = self.idle_held(&holders, now);
         let project: Vec<bool> = self.projects.iter().map(Project::is_project).collect();
@@ -949,21 +881,9 @@ impl View {
         ];
         self.drawn = vec![None, None, None, None];
         self.linked.clear();
+        let rows = self.rows(now);
+        let picked = self.picked_row(&rows);
         let pins = self.pins_shown();
-        let (cached_shown, max_label, max_counts) = self.shown_cached(now);
-        let picked = self.pick.as_ref().and_then(|pick| match pick {
-            Pick::Pin(name) => pins.iter().position(|at| self.pins[*at] == *name),
-            Pick::Project(lead) => cached_shown
-                .iter()
-                .position(
-                    |row| matches!(row, Shown::Project(at, _) if self.projects[*at].lead == *lead),
-                )
-                .map(|at| pins.len() + at),
-            Pick::Fold(picked) => cached_shown
-                .iter()
-                .position(|row| matches!(row, Shown::Fold(fold, ..) if fold == picked))
-                .map(|at| pins.len() + at),
-        });
         // Under the head, the pinned rows and the projects scroll as one
         // list, so neither hides the other on a short screen.
         let mut body: Vec<Body> = Vec::new();
@@ -979,9 +899,9 @@ impl View {
             }
             body.push(Body::Line(Line::default(), None, None));
         }
-        let shown: &[Shown] = match self.read {
-            true => &cached_shown,
-            false => &[],
+        let shown = match self.read {
+            true => self.shown(now),
+            false => Vec::new(),
         };
         let first = pins.len();
         let projects_at = body.len();
@@ -1021,11 +941,24 @@ impl View {
             }
         }
         self.top = self.top.min(body.len().saturating_sub(room_rows));
+        let labels: Vec<usize> = (shown.iter())
+            .map(|row| match row {
+                Shown::Project(at, depth) => label_width(&self.projects[*at], *depth),
+                Shown::Fold(..) => 0,
+            })
+            .collect();
+        let counted: Vec<usize> = (shown.iter())
+            .map(|row| match row {
+                Shown::Project(at, _) => spans_width(&counts(&self.projects[*at].counts)),
+                Shown::Fold(..) => 0,
+            })
+            .collect();
         // The counts share a column after the widest title, as narrow as
         // leaves the widest counts room.
         let room = width.saturating_sub(1);
-        let widest = if self.read { max_counts } else { 0 };
-        let column = (if self.read { max_label } else { 0 }).min(room.saturating_sub(2 + widest));
+        let widest = counted.iter().copied().max().unwrap_or(0);
+        let column =
+            (labels.iter().copied().max().unwrap_or(0)).min(room.saturating_sub(2 + widest));
         let top = self.top;
         for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
             let (mut line, row) = match part {
@@ -2100,34 +2033,5 @@ mod tests {
                 "d.lead",
             ]
         );
-    }
-
-    #[test]
-    fn shown_cache_reuses_rows_across_navigation_and_updates_on_folds_search_and_cutoff() {
-        let mut view = with_others("tally.lead");
-        let (first, _, _) = view.shown_cached(NOW);
-        // Arrow navigation and drawing within the idle cutoff reuse the same Rc.
-        view.key(&KeyEvent::from(KeyCode::Down), NOW + 50);
-        let _ = view.lines(80, 20, NOW + 100);
-        let (after_move, _, _) = view.shown_cached(NOW + 150);
-        assert!(std::rc::Rc::ptr_eq(&first, &after_move));
-        // Opening a fold invalidates and matches uncached compute_shown.
-        view.open.idle = true;
-        let (opened, _, _) = view.shown_cached(NOW + 150);
-        assert!(!std::rc::Rc::ptr_eq(&first, &opened));
-        assert_eq!(*opened, view.compute_shown(NOW + 150));
-        // Searching invalidates and matches uncached compute_shown.
-        view.key(
-            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            NOW + 200,
-        );
-        view.key(&KeyEvent::from(KeyCode::Char('b')), NOW + 210);
-        let (filtered, _, _) = view.shown_cached(NOW + 220);
-        assert_eq!(*filtered, view.compute_shown(NOW + 220));
-        // Canceling search restores and crossing IDLE_AFTER_MS invalidates.
-        view.key(&KeyEvent::from(KeyCode::Esc), NOW + 230);
-        let later = NOW + IDLE_AFTER_MS + 1;
-        let (all_idle, _, _) = view.shown_cached(later);
-        assert_eq!(*all_idle, view.compute_shown(later));
     }
 }
