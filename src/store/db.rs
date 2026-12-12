@@ -5074,7 +5074,7 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
-        super::history_index::attach(&conn)?;
+        super::history_index::attach_reader(&conn)?;
         conn.execute_batch(&format!(
             "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;

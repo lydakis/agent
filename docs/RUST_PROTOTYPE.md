@@ -1791,7 +1791,10 @@ index names (they are every bot's), as a walk's ends after 64 MiB read. A
 freed node's ID is never another's, so an indexed row stays true. A store
 brought forward is indexed in the background while its searches walk;
 release/store_down.py removes the index on the way back and when it puts a
-copy back, and the daemon builds it again. A pattern's search still walks.
+copy back, and the daemon builds it again. If SQLite rejects a malformed
+index at attach time, the reader leaves it alone and walks the primary
+store instead. Errors reading the primary still fail the open. A pattern's
+search still walks.
 
 `history_nodes` lists immutable node references in a bot's lineage, newest first,
 including inherited fork history. `from` is an inclusive node ID and defaults to
