@@ -80,12 +80,14 @@ def deepen(bench, turns, size):
             time.sleep(.2)
 
 
-def replaying(path, count, timeout=600):
+def replaying(path, count, hello=None, timeout=600):
     """Open `count` sessions that each follow every bot from the first
-    event, and wait until each has caught up: whole-store replays. Returns
-    the events they received."""
+    event, and wait until each has caught up: whole-store replays. Each
+    says `hello` first when given. Returns the events they received."""
     conns = [Conn(path) for _ in range(count)]
     for conn in conns:
+        if hello:
+            conn.many([hello])
         reply = conn.request('follow', bot='*', after=0)
         assert 'result' in reply, reply
     deadline = time.monotonic() + timeout
@@ -173,9 +175,10 @@ def main():
         time.sleep(args.quiet_s)
         results['alone'] = probe.done()
         flooders = [Conn(bench.socket) for _ in range(args.flooders)]
-        if args.flooders_bots:
+        hello = ('hello', {'program': 'bench', 'priority': 'bots'}) if args.flooders_bots else None
+        if hello:
             for flooder in flooders:
-                flooder.many([('hello', {'program': 'bench', 'priority': 'bots'})])
+                flooder.many([hello])
         plans = [floods(bench, args.flood, index) for index in range(len(flooders))]
         for kind in plans[0]:
             if kind not in args.kinds.split(','):
@@ -188,7 +191,7 @@ def main():
                 try:
                     if kind == 'follow':
                         replies[index] = []
-                        events[index] = replaying(bench.socket, len(plans[index][kind]))
+                        events[index] = replaying(bench.socket, len(plans[index][kind]), hello)
                     else:
                         replies[index] = flooders[index].many(plans[index][kind], timeout=600)
                 except Exception as error:  # raised again once the threads end
