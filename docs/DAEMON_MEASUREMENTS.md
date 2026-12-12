@@ -18129,3 +18129,41 @@ reply 5.4 and 5.0, 5.8 and 5.2.
   side bots alike, on both builds (up to 20 s here, 6.7 s on main). With
   `sync` and 5 s between runs, none showed on either; the 400-agent rows
   above are those settled runs.
+
+## The call listing says which calls were asked to yield (protocol 134), 2026-12-12
+
+`tool_calls` now reads, for each waiting call without a handle, whether a
+`yield_asked` event names it. That is one `EXISTS` through the
+`events(turn,kind,id)` index, per listed call. Release builds of main
+(63336d6) and this change, both `cargo build --release --locked --bin agent`
+in one target dir, on a 4-CPU cloud container with nothing else running.
+The four screens of the Perf workflow, two rounds alternating main and this
+change, compared by `bench.perf_gate` (medians):
+
+| Bench | Measure | Main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 41.3 | 39.8 | -3.7% |
+| admission | burst submit p99, ms | 5.62 | 5.92 | +5.3% |
+| completion | release to terminal p99, ms | 12.08 | 11.56 | -4.3% |
+| footprint | idle RSS, MiB | 25.1 | 25.1 | 0.0% |
+| footprint | per idle bot, KiB | 1.35 | 1.39 | +2.7% |
+| footprint | RSS after a turn each, MiB | 41.0 | 39.8 | -3.0% |
+| footprint | CPU per turn, ms | 0.93 | 0.93 | 0.0% |
+| footprint | written to disk per turn, KiB | 46.0 | 46.2 | +0.5% |
+| lifecycle | CPU, s | 0.670 | 0.675 | +0.7% |
+| lifecycle | p95 turn, ms | 577 | 582 | +0.9% |
+| lifecycle | peak RSS, MiB | 34.3 | 34.5 | +0.4% |
+
+Store work per turn is counted the same on both sides, and no measure
+warns.
+
+The listing itself, under load: `bench.held_reads --agents 5000 --busy 30
+--scripts 4 --sync-ms 0 --seconds 20`, three rounds alternating (medians):
+
+| Measure | Main | This change |
+| --- | ---: | ---: |
+| turns finished | 8071 | 8117 |
+| scripts finished | 943 | 941 |
+| `tool_calls` p50 / p99, ms | 1.7 / 20.0 | 1.8 / 18.9 |
+| `take_call` p50 / p99, ms | 3.8 / 21.2 | 4.0 / 19.9 |
+| `tool_result` p50 / p99, ms | 3.3 / 21.2 | 3.4 / 18.4 |
