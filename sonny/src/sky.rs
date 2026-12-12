@@ -5779,6 +5779,7 @@ pub fn watch(
         cursor::Hide,
         event::EnableMouseCapture
     );
+    crate::tab::sky(true);
     let mut backend = crate::frames::Backend::screen();
     let drawn = (|| -> Result<(), String> {
         let mut down_since: Option<Instant> = None;
@@ -5831,6 +5832,7 @@ pub fn watch(
             }
         }
     })();
+    crate::tab::sky(false);
     crate::term::follow(false);
     let _ = execute!(
         std::io::stdout(),

@@ -1789,11 +1789,7 @@ async fn run_keeping(
                     _ = tokio::time::sleep(wait.saturating_sub(started.elapsed())) => {}
                     _ = now.notified() => {}
                 }
-                let head = format!(
-                    "Script running\nWall time {:.1} seconds\nOutput:\n",
-                    started.elapsed().as_secs_f64()
-                );
-                let text = head + &said.lock().unwrap().so_far();
+                let text = running(started) + &said.lock().unwrap().so_far();
                 let pictures = pictures.lock().unwrap().clone();
                 if steps.yield_call(parts(text, pictures)).await {
                     clock.yielded();
@@ -1923,6 +1919,30 @@ pub fn yield_now(call: &(i64, String)) {
     if let Some(now) = ASKED.lock().unwrap().get(call) {
         now.notify_one();
     }
+}
+
+/// Await `answer`, that of a script `steps` lent to another machine,
+/// yielding its call once its daemon asks ([`yield_now`]) with what this
+/// machine has of its output so far: none, as the script's output comes
+/// back with its answer. Its answer, once it ends, is the call's result,
+/// as a script yielded here has.
+pub async fn yield_lent<T>(steps: &Steps, answer: impl std::future::Future<Output = T>) -> T {
+    let (now, started) = (Arc::new(tokio::sync::Notify::new()), Instant::now());
+    let _asked = steps.call().map(|call| Asked::new(call, &now));
+    tokio::pin!(answer);
+    tokio::select! {
+        answer = &mut answer => return answer,
+        () = now.notified() => {}
+    }
+    steps.yield_call(Value::String(running(started))).await;
+    answer.await
+}
+
+/// How a script yielded `started` on says it runs on, ahead of its output
+/// so far.
+fn running(started: Instant) -> String {
+    let wall = started.elapsed().as_secs_f64();
+    format!("Script running\nWall time {wall:.1} seconds\nOutput:\n")
 }
 
 /// The journals taken to run their scripts again, until the call's answer
@@ -4560,6 +4580,34 @@ text("sent 2 of 3");"#;
         );
         assert!(!running.is_finished());
         running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_script_lent_to_another_machine_yields_once_its_daemon_asks() {
+        let dir = scratch("lent");
+        let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
+        let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        let (end, ended) = tokio::sync::oneshot::channel::<&str>();
+        let answering =
+            tokio::spawn(async move { yield_lent(&steps, async { ended.await.unwrap() }).await });
+        let yielded = loop {
+            yield_now(&(7, "c1".into()));
+            if let Ok(Some(request)) =
+                tokio::time::timeout(Duration::from_millis(50), asked.recv()).await
+                && request["op"] == "yield_call"
+            {
+                break request;
+            }
+        };
+        let said = yielded["output"].as_str().unwrap();
+        assert!(
+            said.starts_with("Script running") && said.ends_with("Output:\n"),
+            "{said}"
+        );
+        // Its answer, once the other machine sends it, is the call's.
+        assert!(!answering.is_finished());
+        end.send("done").unwrap();
+        assert_eq!(answering.await.unwrap(), "done");
     }
 
     #[tokio::test]
