@@ -280,6 +280,7 @@ impl Rex {
         let made = self.call(args)?;
         Ok(made["block_ids"][0]
             .as_str()
+            .filter(|id| is_block(id))
             .ok_or("rex: no block id in the reply")?
             .to_owned())
     }
@@ -317,6 +318,12 @@ impl Backend for Rex {
 
     fn close_block(&self, block: &str) {
         let _ = self.call(&["block", "close", block, "-s", &self.session]);
+    }
+
+    fn replaced(&mut self, old: &str, new: &str) {
+        if self.session == old {
+            new.clone_into(&mut self.session);
+        }
     }
 
     fn rename_block(&self, block: &str, label: &str) {
@@ -548,6 +555,8 @@ elif args[0] == "new":
     state["01made"] = {"label": args[1], "blocks": [{"block_id": "block:shell", "label": "", "window_id": "window:0"}]}
     out = {"session_id": "01made"}
 elif args[0] in ("split", "run") or args[:2] == ["window", "new"]:
+    if os.path.exists(os.path.join(here, "refuse")):
+        sys.exit("no room")
     blocks = state[home]["blocks"]
     if args[0] == "split":
         assert any(b["block_id"] == flag("-b") for b in blocks)
@@ -584,6 +593,47 @@ if out is not None:
             .iter()
             .map(|b| b["label"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn showing_yourself_keeps_the_selector_until_the_replacement_exists() {
+        use crate::mux::{Layout, Placement};
+        let (bin, dir) = fake(
+            "replace",
+            serde_json::json!({
+                "session:desk": {"label":"desk", "blocks":[
+                    block("block:me", "shop.fix"), block("block:lead", "shop.lead")
+                ]}
+            }),
+        );
+        let home = super::resolve(&bin, None, "block:me").unwrap();
+        let rex = super::Rex::open(bin, None, "shop", Some(home))
+            .unwrap()
+            .showing(Some("shop.fix".into()));
+        let mut layout = Layout::new(Box::new(rex));
+        for placement in [
+            Placement::Window,
+            Placement::Split {
+                side: "right".into(),
+                beside: "shop.lead".into(),
+            },
+        ] {
+            let before = layout.kept();
+            std::fs::write(dir.join("refuse"), "").unwrap();
+            let place = |layout: &mut Layout| {
+                layout.place("shop.fix", "fix", &["sonny".into()], &placement)
+            };
+            assert!(place(&mut layout).is_err());
+            assert_eq!(before, layout.kept());
+            layout.focus("shop.fix").unwrap();
+            std::fs::remove_file(dir.join("refuse")).unwrap();
+            place(&mut layout).unwrap();
+            assert_ne!(before, layout.kept());
+            layout.close_others("shop.fix");
+            layout.focus("shop.fix").unwrap();
+            assert_eq!(labels(&dir, "session:desk"), ["shop.lead", "shop.fix"]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Run in a child so the process environment, including HOME and the

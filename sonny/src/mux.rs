@@ -189,6 +189,9 @@ pub trait Backend: Send {
         block.window.clone()
     }
     fn close_block(&self, block: &str);
+    /// Once a replacement exists, don't keep using a block we are
+    /// about to close as the session selector.
+    fn replaced(&mut self, _old: &str, _new: &str) {}
     fn rename_block(&self, block: &str, label: &str);
     fn rename_window(&self, window: &str, name: &str);
     /// A new window named `name` whose one block, labelled `label`, runs
@@ -1129,8 +1132,14 @@ impl Layout {
                     .ok_or(format!("no block labelled {beside} in {}", self.home()))?,
             ),
         };
-        for old in listed.iter().filter(|b| b.label == bot) {
-            self.close_block(&old.id);
+        let prior = || listed.iter().filter(|b| b.label == bot);
+        // A Rex block may be the selector for the whole operation.
+        // Leave it in place if the replacement cannot be opened.
+        let rex = matches!(self.kept(), Place::Rex { .. });
+        if !rex {
+            for old in prior() {
+                self.close_block(&old.id);
+            }
         }
         let block = match (placement, anchor) {
             (Placement::Split { side, .. }, Some(anchor)) => match side.as_str() {
@@ -1139,6 +1148,12 @@ impl Layout {
             },
             _ => self.backend.window(bot, name, command)?,
         };
+        if rex {
+            for old in prior().filter(|old| old.id != block) {
+                self.backend.replaced(&old.id, &block);
+                self.close_block(&old.id);
+            }
+        }
         self.forget();
         self.blocks.insert(bot.to_owned(), block);
         self.tidy();
