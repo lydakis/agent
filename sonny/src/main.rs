@@ -22640,15 +22640,8 @@ impl App {
         then: Then,
     ) -> Sent {
         // A message to a busy bot joins its running turn, on that turn's
-        // model. One to a bot at rest starts a turn, as a steer too: if
-        // something else started one meanwhile, it joins that rather than
-        // being refused. A move needs a turn of its own, which a steer may
-        // not be, so a message that moves the lead queues.
+        // model, unless explicitly queued.
         let steer = !queue && (join || self.running.is_some());
-        let delivery = match queue || (!steer && self.move_to.is_some()) {
-            true => "queue",
-            false => "steer",
-        };
         let model = (!steer).then(|| self.turn_model.clone()).flatten();
         // A boost is the next turn's: a steer joins one running already.
         let effort = match steer || origin.is_some() {
@@ -22661,6 +22654,12 @@ impl App {
         // A steer never moves a bot, so a moved lead comes back with the
         // next message that starts a turn.
         let workspace = (!steer).then(|| self.move_to.take()).flatten();
+        // Another window may start a turn before this send lands. A plain
+        // message can join it, but a steer carrying a model or effort
+        // would set the bot's defaults. Give overrides and moves their
+        // own turn: start at once if idle, queue if raced.
+        let queue = queue || model.is_some() || effort.is_some() || workspace.is_some();
+        let delivery = if queue { "queue" } else { "steer" };
         // An answer goes once, whichever window sends it ([`answer_once`]),
         // and never to a question already answered ([`repick`]).
         let pick = match &then {
@@ -22826,7 +22825,7 @@ impl App {
                 let waiting = |sent: &i64| staged.iter().any(|(turn, _)| turn == sent);
                 self.queued.retain(waiting);
                 self.steering.retain(waiting);
-                if queue {
+                if queue && reply["turn"].is_null() {
                     self.queued.push(turn);
                 }
                 if steer && self.running.is_some() {
@@ -31960,7 +31959,10 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(submits[0]["effort"], "max");
+        assert_eq!(submits[0]["delivery"], "queue");
+        assert!(app.queued.is_empty(), "it started at once");
         assert!(submits[1]["effort"].is_null());
+        assert_eq!(submits[1]["delivery"], "steer");
         assert!(app.boost.is_none());
         // The boosted turn runs at its effort, and the bot's own is what
         // the next boost steps up from.
@@ -31991,6 +31993,46 @@ mod tests {
         app.boost = Some("xhigh".into());
         app.boost_step();
         assert!(app.boost.is_none() && app.notice.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_window_model_and_boost_cannot_become_steer_settings() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |request| {
+            let mut requests = seen.lock().unwrap();
+            requests.push(request.clone());
+            json!({"message": requests.len() + 1, "status":"queued"})
+        })
+        .await;
+        let mut app = app(client);
+        app.turn_model = Some("other/large".into());
+        // Idle here, busy at the daemon: even the window's model alone
+        // needs its own turn. Neither override can configure the bot.
+        app.send_now("First".into(), (false, false)).await.unwrap();
+        app.boost = Some("xhigh".into());
+        app.send_now("Second".into(), (false, false)).await.unwrap();
+        assert_eq!(app.queued, [2, 3]);
+        assert!(app.boost.is_none());
+        // Once we know it's running, Enter still steers without either
+        // override and leaves the boost armed. Tab consumes it.
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        app.boost = Some("xhigh".into());
+        app.send_now("Join".into(), (false, false)).await.unwrap();
+        assert_eq!(app.boost.as_deref(), Some("xhigh"));
+        app.send_now("Later".into(), (false, true)).await.unwrap();
+        assert!(app.boost.is_none());
+        let sent = asked.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        for i in [0, 1, 3] {
+            assert_eq!(sent[i]["delivery"], "queue");
+            assert_eq!(sent[i]["model"], "other/large");
+        }
+        assert!(sent[0]["effort"].is_null());
+        assert_eq!(sent[1]["effort"], "xhigh");
+        assert_eq!(sent[2]["delivery"], "steer");
+        assert!(sent[2]["model"].is_null() && sent[2]["effort"].is_null());
+        assert_eq!(sent[3]["effort"], "xhigh");
     }
 
     #[tokio::test]
