@@ -70,6 +70,15 @@ impl Deref for Prompt {
 }
 
 impl Prompt {
+    /// Away from this composer only the text and cursor are needed. No
+    /// layout proportional to a past paste or yank buffer goes with it.
+    pub fn forget_layout(&mut self) {
+        self.styled.take();
+        self.laid.take();
+        self.killed = String::new();
+        self.text.shrink_to_fit();
+    }
+
     pub fn clear(&mut self) {
         self.goal = None;
         self.anchor = None;

@@ -2152,16 +2152,20 @@ nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One f
 the failure (`✗ could not read usage: why`) that can take its place.
 
 - Going to another agent (`/switch NAME`, Projects, alt+arrows, alt+n,
-  ctrl+g, ctrl+6) leaves the screen as it is, cell for cell, until
-  the new one draws whole over it in one update (the Rulebook's Reading, A
-  chat that loads). While `/switch NAME` asks which agent it names, the
-  window stays on and live, drawing what comes as it would, and Esc there
-  stays on this one. What is typed meanwhile is typed in the
-  new window, in order; after Esc it is dropped, and where `/switch NAME`
-  finds no such agent it is typed here. In a pane the agent opens in the
-  window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
-  second says nothing yet: the new window drawn early, with a sign above
-  its composer, is still to be built.
+  ctrl+g, ctrl+6) leaves the screen as it is until the new one draws
+  whole, unless the person starts editing. Then show the destination
+  and the unsent draft at once, even if the conversation is still being
+  read. Text and paste edit that draft. No key approves, answers or
+  sends while it opens; Enter is not saved. To send, press Enter anew
+  after the destination opens.
+- Esc backs out. A read that fails says why with the draft still there;
+  go back and choose the same agent to try again. A failed named lookup
+  never types into the agent left behind: try the same name from there.
+  Unsent drafts stay in this terminal, not on disk. A store or agent
+  replaced under the same name does not get its predecessor's draft.
+  Ctrl+6 and alt+n still carry a message, except when both agents have
+  drafts: each keeps its own. In a pane the other agent opens in its
+  parent window as before; keys typed meanwhile reach neither agent.
 - The new window reads only what its first frame draws before drawing it:
   it follows the agent, then reads the agent and its newest page of
   conversation together (the page's items and the prompts of its turns

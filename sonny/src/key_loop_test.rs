@@ -1053,23 +1053,14 @@ async fn keys_typed_while_going_to_another_agent_go_with_the_window() {
     for c in "ⓚⓔⓟⓣ".chars() {
         app.key(key(KeyCode::Char(c))).await;
     }
-    tell.send(Switching::To("calc.fix".into())).unwrap();
+    tell.send(Switching::To("calc.fix".into(), Some(22)))
+        .unwrap();
     app.switch_came();
     assert_eq!(app.switch_to.as_deref(), Some("calc.fix"));
-    assert!(app.quit && app.typed_ahead.is_empty());
-    // Other tests share the hand-over: only these keys are taken.
-    let mut left = KEYS_LEFT.lock().unwrap();
-    let ours: String = (left.iter())
-        .filter_map(|event| match event {
-            Event::Key(pressed) => match pressed.code {
-                KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c) => Some(c),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    left.retain(|event| !matches!(event, Event::Key(pressed) if matches!(pressed.code, KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c))));
-    assert_eq!(ours, "ⓚⓔⓟⓣ");
+    assert!(app.quit);
+    let drafts = switch_draft::Drafts::leaving(&mut app, "calc.fix");
+    assert!(app.typed_ahead.is_empty());
+    assert_eq!(drafts.queued_text(), "ⓚⓔⓟⓣ");
 }
 
 /// In a pane, the agent `/switch NAME` finds opens in another program's
@@ -1087,7 +1078,8 @@ async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
         app.key(key(KeyCode::Char(c))).await;
     }
     app.key(key(KeyCode::Enter)).await;
-    tell.send(Switching::To("calc.fix".into())).unwrap();
+    tell.send(Switching::To("calc.fix".into(), Some(22)))
+        .unwrap();
     app.switch_came();
     assert!(app.switching_to.is_none() && app.switch_to.is_none());
     assert!(
@@ -1100,45 +1092,122 @@ async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
         .retain(|asked| asked != "calc.fix");
 }
 
-/// `/switch NAME` that finds no such agent leaves the window where it was,
-/// and what was typed meanwhile is typed here, in order.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keys_typed_while_a_switch_fails_are_typed_here() {
-    let (client, mut events, _tell, asked, socket) =
-        held_daemon(Duration::from_millis(50), kept("A reply"), json!([])).await;
-    let mut app = window(client, socket);
+/// Same backend and App drawing as a window on the PTY, including the
+/// handoff of the input receiver. No sleeps or clock budget decide safety.
+#[tokio::test]
+async fn first_edit_during_a_switch_is_unsent_until_a_fresh_key_in_the_new_window() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("A reply"), json!([])).await;
+    let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
         screen: ratatui::backend::TestBackend::new(100, 30),
-        frames: Arc::new(Mutex::new(Vec::new())),
+        frames: frames.clone(),
     })
     .unwrap();
+    let mut source = window(client.clone(), socket.clone());
+    source.bot = "alpha.lead".into();
+    source.input.set("keep this in alpha");
+    source.draw(&mut terminal).unwrap();
+    let baseline = terminal.backend().screen.buffer().clone();
+    source.switch_to = Some("beta.lead".into());
+    source.draw(&mut terminal).unwrap();
+    assert_eq!(terminal.backend().screen.buffer(), &baseline);
+
+    let mut pending = switch_draft::Opening::new("beta.lead".into(), Default::default());
+    pending.edit(key(KeyCode::Char('y')));
+    terminal.draw(|frame| pending.draw(frame)).unwrap();
+    let echo = screen_now(&frames);
+    assert!(echo.contains("beta.lead") && echo.contains("› y") && !echo.contains("alpha"));
+    pending.edit(Event::Paste("es".into()));
+    terminal.draw(|frame| pending.draw(frame)).unwrap();
+    let before_enter = terminal.backend().screen.buffer().clone();
+    pending.edit(key(KeyCode::Enter));
+    terminal.draw(|frame| pending.draw(frame)).unwrap();
+    assert_eq!(terminal.backend().screen.buffer(), &before_enter);
+    pending.failed = Some("history interrupted".into());
+    terminal.draw(|frame| pending.draw(frame)).unwrap();
+    assert!(screen_now(&frames).contains("› yes"));
+    pending.failed = None;
+
+    let mut destination = window(client, socket);
+    destination.bot = "beta.lead".into();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    send.send(key(KeyCode::Char('!'))).unwrap();
+    send.send(key(KeyCode::Enter)).unwrap();
+    let mut arriving = switch_draft::Arriving::new(pending, receive, false);
+    let mut keys = arriving.keys.take().unwrap();
+    arriving.land(&mut destination, &mut keys);
+    destination.draw(&mut terminal).unwrap();
+    assert!(screen_now(&frames).contains("› yes!"));
+    assert_eq!(&*source.input, "keep this in alpha");
+    assert_eq!(&*destination.input, "yes!");
+    assert!(keys.is_empty() && destination.typed_ahead.is_empty());
+    assert!(destination.lane.is_none() && destination.writes.is_empty());
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, q)| q["op"] != "submit")
+    );
+    destination.key(key(KeyCode::Enter)).await;
+    destination.beside_done().await;
+    let sent: Vec<_> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, q)| q["op"] == "submit")
+        .map(|(_, q)| (q["bot"].clone(), q["prompt"].clone()))
+        .collect();
+    assert_eq!(sent, [(json!("beta.lead"), json!("yes!"))]);
+}
+
+/// A failed named lookup is not permission to type into, approve on,
+/// or submit to the agent behind it. The person can still see the words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_named_switch_keeps_input_out_of_the_source_and_its_actions() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    app.input.set("source");
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     app.switch_reading = Some((app.acted, false, told));
     app.switching_to = Some(("calc.gone".into(), Instant::now()));
-    for c in "ok".chars() {
-        app.key(key(KeyCode::Char(c))).await;
-    }
+    app.key(key(KeyCode::Char('y'))).await;
+    app.key(Event::Paste("es!".into())).await;
     app.key(key(KeyCode::Enter)).await;
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    assert!(
+        shown.contains("calc.gone") && shown.contains("› yes!"),
+        "{shown}"
+    );
     tell.send(Switching::Failed("calc.gone is not there".into()))
         .unwrap();
-    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
-    let drive = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        for c in "/quit".chars() {
-            keys.send(key(KeyCode::Char(c))).unwrap();
-        }
-        keys.send(key(KeyCode::Enter)).unwrap();
-    };
-    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
-    })
-    .await
-    .expect("the window quit");
-    ran.unwrap();
-    let submitted = (asked.lock().unwrap().iter())
-        .find(|(_, asked)| asked["op"] == "submit")
-        .map(|(_, asked)| asked["prompt"].clone());
-    assert_eq!(submitted, Some(json!("ok")));
+    app.switch_came();
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    assert!(
+        shown.contains("not there") && shown.contains("› yes!"),
+        "{shown}"
+    );
+    assert!(app.typed_ahead.is_empty());
+    assert_eq!(&*app.input, "source");
+    assert!(app.switch_to.is_none() && app.lane.is_none());
+    app.key(key(KeyCode::Esc)).await;
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(&*app.input, "source");
+    assert!(app.typed_ahead.is_empty() && app.switching_to.is_none());
+    assert!(asked.lock().unwrap().iter().all(|(_, request)| !matches!(
+        request["op"].as_str(),
+        Some("submit" | "approve" | "answer")
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
