@@ -66,9 +66,10 @@ fn absent(place: &Path) -> Option<bool> {
 /// inode) and the folder; one found as the store opens is finished first,
 /// so a set is never split. A record that isn't this store's own regular
 /// file naming a folder of the store's owner, a part that isn't a regular
-/// file of the store's owner, a destination already taken, a look that
-/// fails, or a move that fails leaves everything where it is and the
-/// index unopened: no fresh index beside what is left, and searches walk.
+/// file of the store's owner (a healthy index's too), a destination
+/// already taken, a look that fails, or a move that fails leaves
+/// everything where it is, modes included, and the index unopened: no
+/// fresh index beside what is left, and searches walk.
 pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     let index = path(store);
@@ -100,32 +101,46 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
             if !found.is_file() || found.uid() != owner {
                 return false;
             }
+            // A record is one short line; anything longer isn't one.
             let mut text = String::new();
-            if std::io::Read::read_to_string(&mut file, &mut text).is_err() {
+            if std::io::Read::read_to_string(&mut std::io::Read::take(&mut file, 64), &mut text)
+                .is_err()
+            {
                 return false;
             }
-            let Some((store_was, n)) = text.trim_end().rsplit_once(' ') else {
+            let Some((store_was, n)) = text.strip_suffix('\n').and_then(|t| t.rsplit_once(' '))
+            else {
                 return false;
             };
+            let Ok(n) = n.parse::<u64>() else {
+                return false;
+            };
+            if store_was != this {
+                return false;
+            }
             let aside = named(&index, &format!(".damaged-{n}"));
             let folder = std::fs::symlink_metadata(&aside);
-            if store_was != this
-                || n.parse::<u64>().is_err()
-                || !folder.is_ok_and(|folder| folder.is_dir() && folder.uid() == owner)
-            {
+            if !folder.is_ok_and(|folder| folder.is_dir() && folder.uid() == owner) {
                 return false;
             }
             aside
         }
         Some(true) => {
+            // Each part is absent or a regular file of the store's owner
+            // before the index opens and is made the owner's alone.
+            let ours = |place: &Path| match std::fs::symlink_metadata(place) {
+                Ok(found) => found.is_file() && found.uid() == owner,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            };
             match std::fs::symlink_metadata(&index) {
-                // A link is never opened (see `attach`).
-                Ok(found) if !found.is_file() => return true,
+                // A link or anything else not plainly the owner's file is
+                // never opened (see `attach`), nor its mode changed.
+                Ok(found) if !found.is_file() || found.uid() != owner => return false,
                 Ok(_) => {
                     // Immutable: the look makes no WAL or shared memory. A
                     // path SQLite can't be given as a URI is left as it is.
                     let Some(uri) = index.to_str() else {
-                        return true;
+                        return parts.iter().all(|part| ours(part));
                     };
                     let uri = uri
                         .replace('%', "%25")
@@ -148,7 +163,7 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
                             )
                         )
                     }) {
-                        return true;
+                        return parts.iter().all(|part| ours(part));
                     }
                 }
                 // No index: made fresh, unless a WAL or shared memory is left.

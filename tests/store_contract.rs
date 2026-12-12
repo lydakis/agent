@@ -11344,7 +11344,8 @@ async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
 }
 
 /// A record that is not plainly this store's (another store's, a folder
-/// it names that isn't there, or not a file) leaves everything as it is:
+/// it names that isn't there, not a file, not one short line) leaves
+/// everything as it is:
 /// the index unopened, nothing made, and searches walk the store. A pipe
 /// no one writes is never waited on.
 #[tokio::test]
@@ -11354,6 +11355,8 @@ async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
         "a folder not there",
         "a folder",
         "a pipe",
+        "malformed",
+        "oversized",
     ] {
         let (searches, expected, theirs) = with_a_bad_index();
         let index = history_index::path(&searches.path);
@@ -11364,6 +11367,16 @@ async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
                 std::fs::write(&record, format!("{} 7\n", store_id(&searches))).unwrap()
             }
             "a folder" => std::fs::create_dir(&record).unwrap(),
+            "malformed" => {
+                std::fs::write(&record, format!("{} one\n", store_id(&searches))).unwrap()
+            }
+            "oversized" => {
+                // Its folder is there: only the record's length refuses it.
+                std::fs::create_dir(searches.path.with_file_name("state.sqlite-index.damaged-1"))
+                    .unwrap();
+                let n = format!("{}1", "0".repeat(80));
+                std::fs::write(&record, format!("{} {n}\n", store_id(&searches))).unwrap()
+            }
             _ => {
                 let name = std::ffi::CString::new(record.as_os_str().as_encoded_bytes()).unwrap();
                 // SAFETY: `name` is a NUL-terminated path that outlives the call.
@@ -11376,6 +11389,72 @@ async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
         assert_eq!(std::fs::read(&index).unwrap(), BAD, "{case}");
         assert!(beside(&searches).is_empty(), "{case}");
         assert!(std::fs::symlink_metadata(&record).is_ok(), "{case}");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+        drop(store);
+    }
+}
+
+/// An index, WAL or shared memory that isn't a regular file of the store's
+/// owner, beside a healthy index or none, is never opened and never has
+/// its mode changed, nor what it points to: the store opens and searches
+/// walk.
+#[tokio::test]
+async fn an_index_part_not_plainly_the_owner_s_file_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    for (case, part) in [
+        ("a link", ""),
+        ("a folder", ""),
+        ("a healthy index's WAL a link", "-wal"),
+        ("a healthy index's shared memory a link", "-shm"),
+    ] {
+        let (searches, expected, theirs) = with_a_bad_index();
+        let index = history_index::path(&searches.path);
+        std::fs::remove_file(&index).unwrap();
+        let odd = searches
+            .path
+            .with_file_name(format!("state.sqlite-index{part}"));
+        let elsewhere = searches.path.with_file_name("elsewhere");
+        std::fs::write(&elsewhere, b"left alone").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let healthy = if part.is_empty() {
+            None
+        } else {
+            let indexer = history_index::Indexer::open(&searches.path).unwrap();
+            while indexer.step().unwrap() {}
+            drop(indexer);
+            std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+            Some(std::fs::read(&index).unwrap())
+        };
+        if case == "a folder" {
+            std::fs::create_dir(&odd).unwrap();
+            std::fs::set_permissions(&odd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&elsewhere, &odd).unwrap();
+        }
+        let store = searched(&searches, &expected).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mode = |place: &std::path::Path| {
+            std::fs::symlink_metadata(place)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&elsewhere), 0o644, "{case}");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"left alone", "{case}");
+        if case == "a folder" {
+            assert_eq!(mode(&odd), 0o755, "{case}");
+        } else {
+            assert!(
+                std::fs::symlink_metadata(&odd).unwrap().is_symlink(),
+                "{case}"
+            );
+        }
+        if let Some(healthy) = healthy {
+            assert_eq!(std::fs::read(&index).unwrap(), healthy, "{case}");
+            assert_eq!(mode(&index), 0o644, "{case}");
+        }
+        assert!(beside(&searches).is_empty(), "{case}");
         assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
         drop(store);
     }

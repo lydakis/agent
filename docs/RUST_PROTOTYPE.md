@@ -1799,9 +1799,9 @@ walk. While the parts move, `STORE-index.aside` records the store (device
 and inode) and the folder, written whole beside it and then named, so a
 stop leaves a whole record or none; one found as the store opens is finished first,
 so a set is never split. A record that isn't plainly this store's, a part
-that is not a regular file of the store's owner, a destination taken, a
-look or a move that fails leaves everything in place and the index
-unopened: readers walk, and nothing new is made beside what is left. If SQLite rejects one only at attach time, the reader leaves
+that is not a regular file of the store's owner (a healthy index's too), a
+destination taken, a look or a move that fails leaves everything in place,
+modes included, and the index unopened: readers walk, and nothing new is made beside what is left. If SQLite rejects one only at attach time, the reader leaves
 it alone and walks the primary store instead. Errors reading the primary
 still fail the open. A pattern's search still walks.
 
