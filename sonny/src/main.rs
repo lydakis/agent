@@ -40371,8 +40371,11 @@ mod tests {
         app.input.set("👍 ship it");
         app.submit().await;
         app.beside_done().await;
-        assert_eq!(words_sent(&sent.lock().unwrap()[3]), "👍 ship it");
-        assert_eq!(sent.lock().unwrap()[3]["delivery"], "steer");
+        let sent = sent.lock().unwrap();
+        assert_eq!(words_sent(&sent[3]), "👍 ship it");
+        // Unlike the reaction alone, a message starts on the window model.
+        assert_eq!(sent[3]["model"], "opus");
+        assert_eq!(sent[3]["delivery"], "queue");
     }
 
     #[tokio::test]
