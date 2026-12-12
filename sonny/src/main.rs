@@ -5042,15 +5042,6 @@ async fn attach_window(
     app.project = project;
     // Sonny's welcome heads a lead's conversation, though not a side chat.
     app.welcome = options.side.is_none();
-    // The first lead opened since an upgrade tells the person what changed
-    // and does what the upgrade asks; a task works in its own worktree and
-    // sandbox, and a side chat leaves it to its agent.
-    if options.side.is_none() && project::is_lead(&name) {
-        app.upgrades = skills::upgraded();
-        // So is the first of a folder's leads opened since a restore,
-        // which sets up again the folder's triggers the person asked for.
-        app.restored = project::lead_project(&name).and_then(trigger::restored);
-    }
     if let Some(set) = setup::just_set() {
         app.notice = Some(set);
     }
@@ -10752,6 +10743,12 @@ impl App {
         // Reading): what was sent and still waits, the calls that wait on
         // the person, the last turn's end; and Sonny's companions started.
         self.open_beside();
+        // Only a confirmed window can claim an upgrade or a restore.
+        // The job started immediately below gives the claim back on drop.
+        if self.options.side.is_none() && project::is_lead(&self.bot) {
+            self.upgrades = skills::upgraded();
+            self.restored = project::lead_project(&self.bot).and_then(trigger::restored);
+        }
         self.start_beside();
         self.configure_window();
         // What was typed in the window this one reopened from, after an
