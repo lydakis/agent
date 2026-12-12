@@ -238,7 +238,7 @@ pub async fn makers(
 
 /// The lead `caller`'s line leads to, or the caller when none does: the
 /// top of its tree.
-async fn lead(client: &Client, caller: &str) -> Result<Value, String> {
+pub(crate) async fn lead(client: &Client, caller: &str) -> Result<Value, String> {
     let lead = |at: &Value| crate::project::is_lead(at["name"].as_str().unwrap_or_default());
     let makers = makers(client, caller, lead).await?;
     let maker = |at: &Value| {

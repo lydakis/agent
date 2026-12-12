@@ -182,9 +182,10 @@ Use the **exact** id listed for the binding, account and source region:
   Agent does not switch a US profile to global or change regions on error.
 
 These take the existing Responses SSE path, not the Claude `bedrock`
-binding. No automatic Fast or Ultrafast (unlike 6.2), no `max`,
-configuration updates, Persistent, native audio or video. Do not infer
-those from a model's availability or from [persisted reasoning](https://developers.openai.com/api/docs/guides/amazon-bedrock).
+binding. Both routes forward `max` as `reasoning.effort` when requested; a
+choice in the picker is not an AWS guarantee. No built-in Fast or
+Ultrafast, configuration updates, Persistent, native audio or video.
+Do not infer those from a model's availability or from [persisted reasoning](https://developers.openai.com/api/docs/guides/amazon-bedrock).
 A provider can still refuse a model, an effort or a tool it does not serve.
 
 ## Features, carried over or not

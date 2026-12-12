@@ -133,6 +133,12 @@ pub struct Guess {
 }
 
 impl Guess {
+    /// A prediction, including one drawn from another agent or the margin,
+    /// depends on the last visible reply. Ideas and tips do not.
+    pub fn prediction(&self) -> bool {
+        !matches!(self.cue, Some(Cue::Idea | Cue::Tip))
+    }
+
     /// Whether Tab takes it: all but a tip for a key, which is only read.
     pub fn takes(&self) -> bool {
         self.cue != Some(Cue::Tip) || self.text.starts_with('/')

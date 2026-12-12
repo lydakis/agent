@@ -13,11 +13,12 @@
 //! runs in the host itself, where the MCP servers stay up.
 use agent_client::Client;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// The tag the daemon gives the calls Sonny answers.
 pub const TAG: &str = "sonny";
@@ -1608,6 +1609,7 @@ impl Server {
         // work is paused ([`Server::connected`]).
         let held = Calls {
             paused: true,
+            full_sweep: true,
             journals: Some(crate::exec::journals(&store)),
             ..Default::default()
         };
@@ -1638,6 +1640,11 @@ impl Server {
     /// events it reads, so a resume no connection saw holds nothing.
     pub fn connected(&self, client: &Client) {
         pause(&self.serving, !client.paused().is_null());
+        {
+            let mut calls = self.serving.lock().unwrap();
+            calls.live = false;
+            calls.full_sweep = true;
+        }
         self.nudge.notify_one();
     }
 
@@ -1646,6 +1653,12 @@ impl Server {
     /// starts until the next connection's greeting says work goes on.
     pub fn disconnected(&self) {
         hold(&self.serving, true, UNSEEN);
+        {
+            let mut calls = self.serving.lock().unwrap();
+            calls.live = false;
+            calls.ready.clear();
+            calls.full_sweep = true;
+        }
         self.nudge.notify_one();
     }
 
@@ -1659,12 +1672,38 @@ impl Server {
     /// from its branch (`restore`).
     pub fn event(&self, event: &Value) {
         let started = event["event"] == "tool_started" && event["data"]["answered_by"] == TAG;
-        if started || matches!(event["event"].as_str(), Some("follow_live" | "resumed")) {
-            self.nudge.notify_one();
+        if started {
+            let mut calls = self.serving.lock().unwrap();
+            if calls.live && !calls.paused {
+                if !calls.full_sweep {
+                    if let Some(call) = started_call(event)
+                        && calls.ready.len() < READY_CAP
+                    {
+                        calls.ready.push_back(call);
+                    } else {
+                        calls.ready.clear();
+                        calls.full_sweep = true;
+                    }
+                }
+                drop(calls);
+                self.nudge.notify_one();
+            }
         }
         match event["event"].as_str() {
+            Some("follow_live") => {
+                {
+                    let mut calls = self.serving.lock().unwrap();
+                    calls.live = true;
+                    calls.full_sweep = true;
+                }
+                self.nudge.notify_one();
+            }
             Some("paused") => pause(&self.serving, true),
-            Some("resumed") => pause(&self.serving, false),
+            Some("resumed") => {
+                pause(&self.serving, false);
+                self.serving.lock().unwrap().full_sweep = true;
+                self.nudge.notify_one();
+            }
             _ => {}
         }
         let key = || {
@@ -1712,6 +1751,9 @@ impl Server {
             {
                 self.serving.lock().unwrap().stop(&key());
             }
+            // A script one of whose steps waits on a gate yields for a
+            // message that joined its turn.
+            Some("yield_asked") => crate::exec::yield_now(&key()),
             // A call of Sonny's a message lifted waits on past its turn.
             Some("call_lifted") if event["data"]["waits_for"] == "answer" => {
                 self.serving.lock().unwrap().lifted.insert(key());
@@ -1719,6 +1761,7 @@ impl Server {
             // One allowed waits for its answer now; one whose wait ended
             // otherwise (stopped, out of time) stops what it runs.
             Some("lifted_ended") if event["data"]["waits_for"] == "answer" => {
+                self.serving.lock().unwrap().full_sweep = true;
                 self.nudge.notify_one();
             }
             Some("lifted_ended") if event["data"]["outcome"] != "allowed" => {
@@ -1731,6 +1774,41 @@ impl Server {
             _ => {}
         }
     }
+}
+
+/// The most live `tool_started` calls queued for direct dispatch before
+/// falling back to a full `tool_calls` sweep.
+const READY_CAP: usize = 256;
+
+/// Build a pending-call entry from a live `tool_started` event when it
+/// carries complete arguments, so the host can dispatch it directly without
+/// re-paging every waiting call from `after: 0`.
+fn started_call(event: &Value) -> Option<Value> {
+    let data = &event["data"];
+    if data["arguments_truncated"] == true {
+        return None;
+    }
+    let bot = event["bot"].as_str()?;
+    let turn = event["turn"].as_i64()?;
+    let call_id = data["call_id"].as_str()?;
+    let name = data["name"].as_str()?;
+    let expires_ms = data["expires_ms"].as_u64()?;
+    let arguments = match &data["arguments"] {
+        Value::String(raw) => serde_json::from_str::<Value>(raw).ok()?,
+        _ => return None,
+    };
+    let mut call = json!({
+        "bot": bot,
+        "turn": turn,
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+        "expires_ms": expires_ms,
+    });
+    if let Some(parent) = data["parent"].as_str() {
+        call["parent"] = json!(parent);
+    }
+    Some(call)
 }
 
 /// A call Sonny answers: running, or answered with the result the daemon
@@ -1753,6 +1831,14 @@ enum Job {
 struct Calls {
     jobs: HashMap<(i64, String), Job>,
     paused: bool,
+    /// Live `tool_started` calls waiting for direct dispatch without a full
+    /// `tool_calls(after: 0)` listing.
+    ready: VecDeque<Value>,
+    /// Whether the event stream reached `follow_live`; events replayed before
+    /// it wait for `follow_live`'s full sweep.
+    live: bool,
+    /// Whether the next look must run a full `tool_calls(after: 0)` sweep.
+    full_sweep: bool,
     /// How many times a pause halted the calls: a listing read across one
     /// may name a call it halted that had not started here, which must
     /// not start after it.
@@ -1891,6 +1977,8 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
     tokio::spawn(crate::link::keep(hub.clone()));
     loop {
         if let Ok((client, _events)) = Client::connect(&socket).await {
+            serving.lock().unwrap().full_sweep = true;
+            let mut recovery = Instant::now() + SWEEP;
             loop {
                 let host = Arc::new(Host {
                     client: client.clone(),
@@ -1903,25 +1991,48 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
                     let host = Arc::clone(&host);
                     async move { run_call(&host, call, place).await }
                 };
-                let Ok(unsent) = sweep(&client, &serving, &nudge, admit, run).await else {
+                let Ok(unsent) = look(&client, &serving, &nudge, admit, run).await else {
                     break;
                 };
-                let again = if unsent { RESEND } else { SWEEP };
-                // A place given back, whether by a call here or a browser
-                // command, wakes the next look while calls wait for one.
-                let waiting = serving.lock().unwrap().left;
-                tokio::select! {
-                    _ = nudge.notified() => {}
-                    _ = crate::budget::processes().freed(), if waiting => {}
-                    _ = tokio::time::sleep(again) => {
-                        let hub = hub.clone();
-                        tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
-                    }
+                if next_look(&serving, &nudge, &mut recovery, unsent).await {
+                    let hub = hub.clone();
+                    tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
                 }
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Wait for work and say whether periodic cleanup is due. Direct
+/// dispatch never pushes recovery back, even if a nudge wins the race
+/// with the timer. Each look also retries any unsent results.
+async fn next_look(
+    serving: &Serving,
+    nudge: &Notify,
+    recovery: &mut Instant,
+    unsent: bool,
+) -> bool {
+    let deadline = if unsent {
+        (*recovery).min(Instant::now() + RESEND)
+    } else {
+        *recovery
+    };
+    let waiting = serving.lock().unwrap().left;
+    tokio::select! {
+        _ = nudge.notified() => {}
+        _ = crate::budget::processes().freed(), if waiting => {
+            serving.lock().unwrap().full_sweep = true;
+        }
+        _ = tokio::time::sleep_until(deadline) => {}
+    }
+    let now = Instant::now();
+    if now < deadline {
+        return false;
+    }
+    serving.lock().unwrap().full_sweep = true;
+    *recovery = now + SWEEP;
+    true
 }
 
 /// What the tool host answers calls with: its connection to the daemon,
@@ -2140,10 +2251,156 @@ struct Freed {
 
 impl Drop for Freed {
     fn drop(&mut self) {
-        if self.serving.lock().unwrap_or_else(|e| e.into_inner()).left {
+        let mut calls = self.serving.lock().unwrap_or_else(|e| e.into_inner());
+        if calls.left {
+            calls.full_sweep = true;
+            drop(calls);
             self.nudge.notify_one();
         }
     }
+}
+
+/// Hand in every result the daemon did not take yet.
+async fn hand_in_unsent(client: &Client, serving: &Serving) {
+    let unsent: Vec<(i64, String)> = (serving.lock().unwrap().jobs.iter())
+        .filter(|(_, job)| matches!(job, Job::Answered(_)))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in unsent {
+        hand_in(client, serving, &key).await;
+    }
+}
+
+/// Outcome of trying to admit and dispatch one waiting call.
+enum Dispatch {
+    Done,
+    Waited(String),
+    Halted,
+}
+
+/// Check admission and start `call` with `run`, or leave it waiting on the
+/// process budget. Shared by the full `tool_calls` [`sweep`] and the direct
+/// `tool_started` path in [`look`].
+async fn dispatch_call<Admit, Run, Ran>(
+    client: &Arc<Client>,
+    serving: &Serving,
+    nudge: &Arc<Notify>,
+    call: &Value,
+    stops: u64,
+    admit: &Admit,
+    run: &Run,
+) -> Dispatch
+where
+    Admit: Fn(&Value, &str) -> Admitted,
+    Run: Fn(Value, Place) -> Ran,
+    Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
+{
+    let key = (call["turn"].as_i64().unwrap_or(0), str_of(&call["call_id"]));
+    {
+        let calls = serving.lock().unwrap();
+        if calls.paused || calls.jobs.contains_key(&key) {
+            return Dispatch::Done;
+        }
+    }
+    let owner = owner_of(client, call).await;
+    let mut calls = serving.lock().unwrap();
+    // A call a pause halted while the listing was read may be on
+    // it: the next sweep reads one the pause came before.
+    if calls.stops != stops {
+        calls.full_sweep = true;
+        nudge.notify_one();
+        return Dispatch::Halted;
+    }
+    let lifted = call["handle"].is_string();
+    if calls.paused || calls.jobs.contains_key(&key) || calls.over(&key, lifted) {
+        return Dispatch::Done;
+    }
+    // The place the agent waited for in the budget's queue, once
+    // it came; while it waits, its calls that run a process wait
+    // with it. A call that runs none leaves that place alone.
+    let place = if !needs_place(call) {
+        Place::Free
+    } else {
+        match calls.reserved.remove(&owner) {
+            Some(Reserved::Held(place)) => place,
+            Some(waiting) => {
+                calls.reserved.insert(owner.clone(), waiting);
+                calls.left = true;
+                return Dispatch::Waited(owner);
+            }
+            None => match admit(call, &owner) {
+                Admitted::Now(place) => place,
+                // One wait an agent, not a call: what it waits for in
+                // the budget's queue, kept here for its next call.
+                Admitted::Wait(place) => {
+                    calls.left = true;
+                    let (serving, nudge, held) = (serving.clone(), nudge.clone(), owner.clone());
+                    let wait = tokio::spawn(async move {
+                        let place = place.await;
+                        let mut calls = serving.lock().unwrap();
+                        if let Some(reserved @ Reserved::Waiting(_)) = calls.reserved.get_mut(&held)
+                        {
+                            *reserved = Reserved::Held(place);
+                            calls.full_sweep = true;
+                            nudge.notify_one();
+                        }
+                    });
+                    calls
+                        .reserved
+                        .insert(owner.clone(), Reserved::Waiting(wait.abort_handle()));
+                    return Dispatch::Waited(owner);
+                }
+            },
+        }
+    };
+    if lifted {
+        calls.lifted.insert(key.clone());
+    }
+    take(client, serving, nudge, call, place, run, &mut calls, key);
+    Dispatch::Done
+}
+
+/// Dispatch live `tool_started` calls directly when no full sweep was asked
+/// for, or run a full [`sweep`] from `after: 0` on startup, reconnect,
+/// resume, freed place, truncated arguments, or periodic recovery.
+async fn look<Admit, Run, Ran>(
+    client: &Arc<Client>,
+    serving: &Serving,
+    nudge: &Arc<Notify>,
+    admit: Admit,
+    run: Run,
+) -> Result<bool, agent_client::Error>
+where
+    Admit: Fn(&Value, &str) -> Admitted,
+    Run: Fn(Value, Place) -> Ran,
+    Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
+{
+    let full = {
+        let mut calls = serving.lock().unwrap();
+        let full = std::mem::replace(&mut calls.full_sweep, false);
+        if full {
+            calls.ready.clear();
+        }
+        full
+    };
+    if full {
+        return sweep(client, serving, nudge, admit, run).await;
+    }
+    hand_in_unsent(client, serving).await;
+    let (stops, ready) = {
+        let mut calls = serving.lock().unwrap();
+        (calls.stops, std::mem::take(&mut calls.ready))
+    };
+    for call in &ready {
+        if matches!(
+            dispatch_call(client, serving, nudge, call, stops, &admit, &run).await,
+            Dispatch::Halted
+        ) {
+            break;
+        }
+    }
+    let calls = serving.lock().unwrap();
+    Ok((calls.jobs.values()).any(|job| matches!(job, Job::Answered(_))))
 }
 
 /// One look at what waits on Sonny: the results the daemon has not taken
@@ -2166,13 +2423,7 @@ where
     Run: Fn(Value, Place) -> Ran,
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
-    let unsent: Vec<(i64, String)> = (serving.lock().unwrap().jobs.iter())
-        .filter(|(_, job)| matches!(job, Job::Answered(_)))
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in unsent {
-        hand_in(client, serving, &key).await;
-    }
+    hand_in_unsent(client, serving).await;
     let (stops, look) = {
         let mut calls = serving.lock().unwrap();
         calls.looks += 1;
@@ -2194,72 +2445,16 @@ where
         for call in page["calls"].as_array().into_iter().flatten() {
             let key = (call["turn"].as_i64().unwrap_or(0), str_of(&call["call_id"]));
             if call["name"] == EXEC {
-                scripts.insert(key.clone());
+                scripts.insert(key);
             }
-            {
-                let calls = serving.lock().unwrap();
-                if calls.paused || calls.jobs.contains_key(&key) {
-                    continue;
+            match dispatch_call(client, serving, nudge, call, stops, &admit, &run).await {
+                Dispatch::Done => {}
+                Dispatch::Waited(owner) => {
+                    left = true;
+                    waited.insert(owner);
                 }
+                Dispatch::Halted => break 'pages,
             }
-            let owner = owner_of(client, call).await;
-            let mut calls = serving.lock().unwrap();
-            // A call a pause halted while the listing was read may be on
-            // it: the next sweep reads one the pause came before.
-            if calls.stops != stops {
-                nudge.notify_one();
-                break 'pages;
-            }
-            let lifted = call["handle"].is_string();
-            if calls.paused || calls.jobs.contains_key(&key) || calls.over(&key, lifted) {
-                continue;
-            }
-            // The place the agent waited for in the budget's queue, once
-            // it came; while it waits, its calls that run a process wait
-            // with it. A call that runs none leaves that place alone.
-            let place = if !needs_place(call) {
-                Place::Free
-            } else {
-                match calls.reserved.remove(&owner) {
-                    Some(Reserved::Held(place)) => place,
-                    Some(waiting) => {
-                        calls.reserved.insert(owner.clone(), waiting);
-                        left = true;
-                        waited.insert(owner);
-                        continue;
-                    }
-                    None => match admit(call, &owner) {
-                        Admitted::Now(place) => place,
-                        // One wait an agent, not a call: what it waits for in
-                        // the budget's queue, kept here for its next call.
-                        Admitted::Wait(place) => {
-                            left = true;
-                            calls.left = true;
-                            waited.insert(owner.clone());
-                            let (serving, nudge, held) =
-                                (serving.clone(), nudge.clone(), owner.clone());
-                            let wait = tokio::spawn(async move {
-                                let place = place.await;
-                                let mut calls = serving.lock().unwrap();
-                                if let Some(reserved @ Reserved::Waiting(_)) =
-                                    calls.reserved.get_mut(&held)
-                                {
-                                    *reserved = Reserved::Held(place);
-                                    nudge.notify_one();
-                                }
-                            });
-                            calls
-                                .reserved
-                                .insert(owner, Reserved::Waiting(wait.abort_handle()));
-                            continue;
-                        }
-                    },
-                }
-            };
-            if lifted {
-                calls.lifted.insert(key.clone());
-            }
-            take(client, serving, nudge, call, place, &run, &mut calls, key);
         }
         match next {
             Some(next) => after = next,
@@ -2275,6 +2470,7 @@ where
     // A pause while the last page was read stopped what earlier pages
     // started: the next look reads a listing it came before.
     if calls.stops != stops {
+        calls.full_sweep = true;
         nudge.notify_one();
     }
     // The journals of scripts left by an earlier host whose calls no
@@ -2369,8 +2565,11 @@ fn take<Run, Ran>(
                     if matches!(calls.jobs.get(&key), Some(Job::Running { .. })) {
                         calls.jobs.remove(&key);
                     }
+                    drop(calls);
+                    let serving = serving.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(RESEND).await;
+                        serving.lock().unwrap().full_sweep = true;
                         nudge.notify_one();
                     });
                     return;
@@ -2556,10 +2755,14 @@ async fn script(
     {
         // What the output's budget cuts comes back whole, saved here, where
         // the agent reads it.
-        let whole = crate::exec::whole_file();
+        let whole = tokio::task::spawn_blocking(crate::exec::whole_file)
+            .await
+            .ok()
+            .flatten();
         let lent = json!({"input": input, "bot": bot, "timeout_ms": running(call).as_millis() as u64,
             "whole": whole, "store": client.store().unwrap_or_default()});
-        let answer = crate::link::call(&machine, EXEC, lent, Some(&steps)).await?;
+        let called = crate::link::call(&machine, EXEC, lent, Some(&steps));
+        let answer = crate::exec::yield_lent(&steps, called).await?;
         // Up to megabytes, so off the runtime; its owner's alone, as a
         // file saved here is.
         if let (Some(file), Some(text)) = (whole, answer["whole"].as_str()) {
@@ -5160,5 +5363,169 @@ mod tests {
         let refused = refused_as("memory_refused", "invalid_type: x".into());
         assert_eq!(refused, ("memory_refused", "invalid_type: x".to_owned()));
         assert_eq!(code("Anything Else"), "tool_failed");
+    }
+
+    #[tokio::test]
+    async fn live_nudges_cannot_postpone_recovery() {
+        let serving = Serving::default();
+        let nudge = Notify::new();
+        let original = Instant::now() + SWEEP;
+        let mut recovery = original;
+        for unsent in [false, true, false] {
+            nudge.notify_one();
+            assert!(!next_look(&serving, &nudge, &mut recovery, unsent).await);
+            assert_eq!(recovery, original);
+            assert!(!serving.lock().unwrap().full_sweep);
+        }
+        recovery = Instant::now();
+        nudge.notify_one();
+        assert!(next_look(&serving, &nudge, &mut recovery, true).await);
+        assert!(serving.lock().unwrap().full_sweep);
+        assert!(recovery >= original);
+    }
+
+    #[tokio::test]
+    async fn live_tool_started_dispatches_without_sweeping_and_reconnect_sweeps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let listed = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let answered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let client = {
+            let (sweeps, listed, answered) = (sweeps.clone(), listed.clone(), answered.clone());
+            crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+                Some("tool_calls") => {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    json!({"calls": listed.lock().unwrap().clone(), "next_after": null})
+                }
+                Some("tool_result") => {
+                    answered.lock().unwrap().push(str_of(&asked["call_id"]));
+                    json!({})
+                }
+                _ => json!({}),
+            })
+            .await
+        };
+        let server = Server {
+            nudge: Arc::new(Notify::new()),
+            serving: Default::default(),
+            store: PathBuf::new(),
+            socket: PathBuf::new(),
+        };
+        let ran = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen = ran.clone();
+        let run = move |call: Value, _: Place| {
+            let seen = seen.clone();
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push((str_of(&call["call_id"]), call["arguments"].clone()));
+                Ok(json!("ok"))
+            }
+        };
+        // Replayed tool_started before follow_live does not trigger extra sweeps;
+        // follow_live performs one initial sweep.
+        server.connected(&client);
+        server.event(&json!({
+            "event": "tool_started",
+            "bot": "b",
+            "turn": 1,
+            "data": {
+                "call_id": "old",
+                "name": SHOW,
+                "answered_by": TAG,
+                "arguments": "{}",
+                "arguments_truncated": false,
+                "expires_ms": 60_000
+            }
+        }));
+        server.event(&json!({"event": "follow_live"}));
+        look(&client, &server.serving, &server.nudge, free, run.clone())
+            .await
+            .unwrap();
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+        // Live tool_started calls with full arguments dispatch directly with
+        // zero additional tool_calls(after: 0) sweeps.
+        for (turn, id) in [(2, "c2"), (3, "c3")] {
+            server.event(&json!({
+                "event": "tool_started",
+                "bot": "b",
+                "turn": turn,
+                "data": {
+                    "call_id": id,
+                    "name": SHOW,
+                    "answered_by": TAG,
+                    "arguments": json!({"k": id}).to_string(),
+                    "arguments_truncated": false,
+                    "expires_ms": 60_000
+                }
+            }));
+            look(&client, &server.serving, &server.nudge, free, run.clone())
+                .await
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while answered.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *ran.lock().unwrap(),
+            vec![
+                ("c2".to_owned(), json!({"k": "c2"})),
+                ("c3".to_owned(), json!({"k": "c3"})),
+            ]
+        );
+        // Truncated arguments fall back to a full sweep.
+        listed.lock().unwrap().push(json!({
+            "bot": "b",
+            "turn": 4,
+            "call_id": "c4",
+            "name": SHOW,
+            "arguments": {"big": true},
+            "expires_ms": 60_000
+        }));
+        server.event(&json!({
+            "event": "tool_started",
+            "bot": "b",
+            "turn": 4,
+            "data": {
+                "call_id": "c4",
+                "name": SHOW,
+                "answered_by": TAG,
+                "arguments": "{\"big\":",
+                "arguments_truncated": true,
+                "expires_ms": 60_000
+            }
+        }));
+        look(&client, &server.serving, &server.nudge, free, run.clone())
+            .await
+            .unwrap();
+        while answered.lock().unwrap().len() < 3 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+        // Reconnect runs a full sweep and catches calls started while offline.
+        *listed.lock().unwrap() = vec![json!({
+            "bot": "b",
+            "turn": 5,
+            "call_id": "missed",
+            "name": SHOW,
+            "arguments": {"recovered": true},
+            "expires_ms": 60_000
+        })];
+        server.disconnected();
+        server.connected(&client);
+        server.event(&json!({"event": "follow_live"}));
+        look(&client, &server.serving, &server.nudge, free, run)
+            .await
+            .unwrap();
+        while answered.lock().unwrap().len() < 4 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sweeps.load(Ordering::SeqCst), 3);
+        assert!(answered.lock().unwrap().contains(&"missed".to_owned()));
     }
 }

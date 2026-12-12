@@ -31,7 +31,6 @@ import json
 import os
 import shutil
 import sqlite3
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -40,6 +39,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import nearest_rank  # noqa: E402
 from bench.socket_client import Connection  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 
@@ -73,8 +73,7 @@ def spread(values):
     values = sorted(values)
     if not values:
         return None
-    at = lambda q: values[min(len(values) - 1, int(q * len(values)))]  # noqa: E731
-    return {'p50': round(statistics.median(values), 2), 'p99': round(at(.99), 2),
+    return {'p50': round(nearest_rank(values, 50), 2), 'p99': round(nearest_rank(values, 99), 2),
             'max': round(values[-1], 2), 'n': len(values)}
 
 

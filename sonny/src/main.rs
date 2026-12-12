@@ -122,6 +122,7 @@ mod status;
 mod suggest;
 mod switch;
 mod t3;
+mod tab;
 mod table;
 mod task;
 mod template;
@@ -141,6 +142,7 @@ mod usage;
 mod used;
 mod user_shell;
 mod voice;
+mod web_open;
 mod workflow;
 mod zen;
 
@@ -167,7 +169,6 @@ use ratatui::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -624,8 +625,9 @@ fn usage() -> String {
      first time; --lead opens another of the folder's leads, --new-lead makes one. A bare\n\
      sonny opens what [sonny] opens says: this folder's lead, the default, or one agent from\n\
      any folder; sonny . or sonny DIR opens that folder's lead either way. Sonny makes no\n\
-     project in your home folder. Its\n\
-     tasks open beside it in Rex, Herdr or cmux, each in a git worktree of its own. Type /status\n\
+     project in your home folder. A fresh launch in a terminal offers one workspace\n\
+     Superlead or a lead per folder. Tasks open beside it in Rex, Herdr or cmux, each in\n\
+     a git worktree of its own. Type /status\n\
      for the project's agents, /switch to open any agent, /new to start one.\n\
      Agents start tasks, put windows where the person looks, make projects\n\
      and follow agents in the lookout with tools Sonny gives them, which its tool host answers.\n\
@@ -964,6 +966,10 @@ impl App {
             Some(mut kept) => {
                 kept.landed();
                 if !kept.projects.is_empty() {
+                    // A profile can change without its agent moving.
+                    for project in &mut kept.projects {
+                        project.role = Default::default();
+                    }
                     view.set(std::mem::take(&mut kept.projects), now_ms());
                 }
                 view.set_gone(std::mem::take(&mut kept.gone));
@@ -1251,6 +1257,9 @@ impl App {
     /// there, it comes back. Asked of the daemon beside the window first,
     /// so one removed since is said and the window stays.
     fn go_back(&mut self) {
+        if self.voice_return_landed() {
+            return;
+        }
         let Some(before) = (self.options.before.clone()).filter(|before| *before != self.bot)
         else {
             self.notice = Some("no agent before this one".into());
@@ -1297,7 +1306,13 @@ impl App {
         if let Some(job) = open.job.take_if(|job| job.is_finished()) {
             set = true;
             match job.await {
-                Ok(Some(read)) => {
+                Ok(Some(mut read)) => {
+                    // A job left under way on close predates this opening.
+                    if open.read_at.is_none() {
+                        for project in &mut read.projects {
+                            project.role = Default::default();
+                        }
+                    }
                     open.view.set(read.projects, now_ms());
                     open.view.set_gone(read.gone);
                     open.state = read.state;
@@ -1319,7 +1334,8 @@ impl App {
         // questions open did, or the last read was short).
         let pins = self.pins.names();
         let again = |rows: &elsewhere::Rows| {
-            Some(rows.version) != open.version
+            open.read_at.is_none()
+                || Some(rows.version) != open.version
                 || waiting != open.waiting
                 || !open.whole
                 || open.pins != pins
@@ -1572,18 +1588,45 @@ async fn read_projects(
             }
         }
     }
-    let leads: Vec<&standing::Agent> = (listed.iter().map(|bot| &**bot))
+    let leads: Vec<_> = listed
+        .iter()
         .filter(|bot| {
             project::is_lead(&bot.name)
                 && bot.maker().is_empty()
                 && bot.expire_ms.is_none()
                 && !project::is_internal(&bot.name)
         })
+        .cloned()
         .collect();
     let mut found = Vec::with_capacity(leads.len());
     let mut whole = true;
     let turns = HashMap::new();
-    let mut titles = crate::title::Titles::read(&kept);
+    // Read title and selected role together. A pinned role wins even when
+    // the folder now has another default. No file read in the row painter.
+    let at = kept.clone();
+    let leads = tokio::task::spawn_blocking(move || {
+        let titles = crate::title::Noted::read(&at);
+        let mut labels = project::LeadLabels::default();
+        leads
+            .into_iter()
+            .map(|lead| {
+                let folder = lead.workspace.as_deref().unwrap_or_default();
+                let title = if title::is_project_lead(&lead.name) {
+                    labels.folder(folder).0.clone()
+                } else {
+                    titles.of(&lead.name, lead.bot_id)
+                };
+                let role = lead
+                    .profile
+                    .as_deref()
+                    .map(project::LeadLabel::named)
+                    .unwrap_or_else(|| labels.folder(folder).1);
+                (lead, title, role)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .ok()?;
     let mut was = std::mem::take(&mut state.each);
     // Whether a project was counted to another mark than it was kept with.
     let mut moved = false;
@@ -1602,7 +1645,7 @@ async fn read_projects(
             .or_default()
             .push((**bot).clone());
     }
-    for lead in leads {
+    for (lead, titled, role) in leads {
         let Some(name) = project::lead_project(&lead.name) else {
             continue;
         };
@@ -1616,7 +1659,6 @@ async fn read_projects(
         let asking: Vec<(&str, usize)> = (theirs.iter())
             .filter_map(|bot| Some((bot.name.as_str(), waiting.get(&bot.name)?.len())))
             .collect();
-        let titled = titles.named(&lead.name, lead.bot_id, lead.workspace.as_deref());
         // Its pinned agents, whose rows it keeps: one pinned or unpinned
         // since counts it again.
         let pinned: Vec<&str> = (theirs.iter())
@@ -1630,8 +1672,10 @@ async fn read_projects(
             .any(|agent| agent.running_turn.is_some() || agent.name == bot);
         let before = was.remove(&lead.name);
         let was_marked = before.as_ref().map(|read| read.mark);
-        if let Some(read) = before {
+        if let Some(mut read) = before {
             if keeps && read.mark == mark {
+                // The counts can be reused, never the profile hint.
+                read.project.role = role;
                 found.push(read.project.clone());
                 state.each.insert(lead.name.clone(), read);
                 continue;
@@ -1674,9 +1718,6 @@ async fn read_projects(
         .ok()?;
         whole &= read.whole;
         let folder = lead.workspace.clone().unwrap_or_default();
-        let superlead = seat_profile(lead.profile.as_deref(), true, std::path::Path::new(&folder))
-            .as_deref()
-            == Some("superlead");
         // When one of its agents last had a turn: now while one runs.
         let last = (theirs.iter())
             .filter_map(|bot| match bot.running_turn {
@@ -1713,7 +1754,7 @@ async fn read_projects(
             name: called,
             title,
             folder,
-            superlead,
+            role,
             counts: status::counts(&read.rows),
             state: projects::pressing(&read.rows),
             last,
@@ -2067,7 +2108,7 @@ async fn read_status_of(
     let (mut fresh, mut whole) = (false, true);
     let mut unread_here = Vec::new();
     // The answers waiting in the scope's lines, read once, when needed.
-    let mut lines: Option<Vec<(String, asks::InLine)>> = None;
+    let mut lines = None;
     // Side chats are not the project's agents.
     for bot in listed {
         let name = bot.name.as_str();
@@ -2215,11 +2256,16 @@ async fn read_status_of(
         // first agent needs it.
         if asking.is_none() && !open.is_empty() {
             if lines.is_none() {
-                lines = Some(asks::in_lines(client, &pattern).await.unwrap_or_default());
+                lines = Some(asks::in_lines(client, &pattern).await.ok());
             }
-            let in_line = (lines.iter().flatten()).filter(|(bot, _)| bot == name);
-            let in_line: Vec<&asks::InLine> = in_line.map(|(_, answer)| answer).collect();
-            open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+            if let Some(Some(lines)) = &lines {
+                let in_line = lines.iter().filter(|(bot, _)| bot == name);
+                let in_line: Vec<&asks::InLine> = in_line.map(|(_, answer)| answer).collect();
+                open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+            } else {
+                whole = false;
+                open.clear();
+            }
         }
         let ask = open.first().cloned();
         // Unlisted, this window's own calls still say what they wait on.
@@ -2432,6 +2478,11 @@ async fn fill_status(
     // Those whose read failed wait for the next refresh, as a read
     // that fails does.
     let mut failed = std::collections::HashSet::new();
+    // Cached positives from an earlier refresh may have closed without
+    // a new turn. Keep the negatives and this pass's own fresh results.
+    if view.waiting.is_none() {
+        asks_seen.retain(|_, (_, seen)| seen.asks.is_empty());
+    }
     // The agents unread as the card opened: once each is read, the rest is
     // read as a refresh reads it, whole.
     let mut owed: Option<std::collections::HashSet<String>> = None;
@@ -2655,23 +2706,21 @@ async fn read_asks(
     let unread: HashMap<&str, i64> = (listed.iter())
         .filter(|bot| bot.head.is_some() && bot.running_turn.is_none())
         .filter_map(|bot| Some((bot.name.as_str(), bot.last.as_ref()?.turn)))
-        .filter(|(name, last)| (asks_seen.get(*name)).is_none_or(|(turn, _)| turn != last))
+        .filter(|(name, last)| {
+            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.asks.is_empty())
+        })
         .collect();
     if unread.is_empty() {
         return;
     }
-    let Some(mut reads) = needs::scan_all(client, pattern, |bot| unread.contains_key(bot)).await
-    else {
-        return;
-    };
+    let mut reads = needs::scan_all(client, pattern, |bot| unread.contains_key(bot)).await;
     for (name, turn) in unread {
-        match reads.remove(name) {
-            Some(None) => {}
-            read => {
-                _ = asks_seen.insert(
-                    name.to_owned(),
-                    (turn, read.flatten().unwrap_or_default().seen),
-                )
+        match reads.as_mut().and_then(|reads| reads.take(name)) {
+            Some(read) => {
+                asks_seen.insert(name.to_owned(), (turn, read.seen));
+            }
+            None => {
+                asks_seen.remove(name);
             }
         }
     }
@@ -3053,7 +3102,7 @@ pub(crate) async fn answer_once(
     mut submitted: Value,
 ) -> Result<Value, String> {
     let bot = submitted["bot"].as_str().unwrap_or_default().to_owned();
-    asks::relate_answer(client, &bot, ask, node, &mut submitted).await;
+    asks::relate_answer(client, &bot, ask, node, &mut submitted).await?;
     let reply = submit_once(client, ask, submitted).await;
     // Answered, it has nothing left to remind of: its deadline goes
     // now, beside the window, rather than wait in `/background` for a
@@ -3942,9 +3991,7 @@ fn parse() -> Result<Options, String> {
         None if bot.is_none() && lead == project::Pick::Last => {
             let opens = agent_client::config::load().map(|c| c.sonny.opens);
             if let Some(name) = opens.ok().and_then(setting_agent) {
-                let mut given = self::args();
-                given.extend(["--agent".into(), name.clone()]);
-                *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = given;
+                remember_agent(&ARGS, &name);
                 bot = Some(name);
                 by_setting = true;
             }
@@ -3996,6 +4043,16 @@ async fn setting_agent_there(client: &Client, bot: &str) -> Result<(), String> {
             "{bot} is not there; sonny . opens this folder's lead"
         )),
     }
+}
+
+/// A bare window can open somewhere other than its launch folder, both
+/// on the first choice and when reading that choice from the config.
+fn remember_agent(window: &std::sync::Mutex<Vec<String>>, name: &str) {
+    let mut given = window.lock().unwrap_or_else(|e| e.into_inner());
+    if given.is_empty() {
+        given.extend(std::env::args());
+    }
+    given.extend(["--agent".into(), name.to_owned()]);
 }
 
 /// What runs this Sonny again on `bot`, from the same folder: `sonny`
@@ -4070,6 +4127,7 @@ fn main() -> std::process::ExitCode {
         // The tool host runs this for each call of a tool Sonny answers.
         Some((tool, rest)) if tool == "tool" => {
             agent_client::name_program("tool_host");
+            agent_client::serve_bots();
             served::answer_here(rest)
         }
         // `~/.agent/memory` runs this, from agents' shells.
@@ -4138,6 +4196,7 @@ fn main() -> std::process::ExitCode {
         }
         Some((verb, rest)) if verb == tool_host::NAME => {
             agent_client::name_program("tool_host");
+            agent_client::serve_bots();
             tool_host::run(rest)
         }
         Some((verb, rest)) if verb == "reviewer" => {
@@ -4478,6 +4537,11 @@ async fn run() -> Result<bool, String> {
     // named, for the release opened to read its arguments from.
     let started_in = std::env::current_dir().ok();
     let options = parse()?;
+    let first = if held {
+        None
+    } else {
+        setup::first::choose(&options.socket)?
+    };
     if !held
         && options.side.is_none()
         && !options.embedded
@@ -4573,8 +4637,16 @@ async fn run() -> Result<bool, String> {
             if options.layout {
                 mux::install_skill();
             }
-            let lead =
-                project::open(&client, &dir, options.model.as_deref(), &options.lead).await?;
+            let lead = match first {
+                Some(choice) => {
+                    let lead = project::first(&client, &choice).await?;
+                    remember_agent(&ARGS, &lead.bot);
+                    lead
+                }
+                None => {
+                    project::open(&client, &dir, options.model.as_deref(), &options.lead).await?
+                }
+            };
             fresh = lead.new;
             moving = lead.moving;
             above = lead.above;
@@ -4859,7 +4931,8 @@ async fn run() -> Result<bool, String> {
         let _ = wipe(&mut terminal);
         let_screen_go();
     }
-    report_status("clear", "", &name);
+    let switching = result.is_ok() && app.switch_to.is_some();
+    report_status(Some("clear"), &name, app.tab.clear(switching));
     // The person quit: nothing comes back in this terminal. A `/switch`
     // or an upgrade goes on in it and says its own command.
     if result.is_ok() && app.switch_to.is_none() && app.reopen_on.is_none() {
@@ -5497,46 +5570,22 @@ fn rested_word(ended: &Value) -> String {
 /// (Ghostty, Rex, cmux) can mark this pane working, blocked or done; and
 /// the same to Herdr, which takes it from its own CLI instead. `asking`
 /// is blocked on the person's answer, not their approval.
-fn report_status(state: &str, word: &str, bot: &str) {
-    use base64::Engine;
+fn report_status(state: Option<&str>, bot: &str, bytes: &str) {
     // A side chat borrows its agent's pane, which keeps saying what the
     // agent itself is doing.
     if SIDE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    // A test says nothing to the terminal or multiplexer it is run in:
-    // what it keeps of the state, in its own home, is all it is asked.
-    if cfg!(test) {
+    if let Some(state) = state {
         used::reported(bot, state);
-        return;
+        if !cfg!(test) {
+            herdr::report(state);
+            if state == "clear" {
+                cmux::release();
+            }
+        }
     }
-    herdr::report(state);
-    used::reported(bot, state);
-    if state == "clear" {
-        cmux::release();
-    }
-    // OSC 7501 says why a program is blocked: on an approval, or on an
-    // answer the person types.
-    let mut body = match state {
-        "blocked" => "state=blocked:kind=permission".to_owned(),
-        "asking" => "state=blocked:kind=question".to_owned(),
-        _ => format!("state={state}"),
-    };
-    if state != "clear" {
-        let title = base64::engine::general_purpose::STANDARD.encode(bot);
-        body.push_str(&format!(":app=agent:title={title}"));
-    }
-    let mut stdout = std::io::stdout();
-    let _ = write!(stdout, "\x1b]7501;{body}\x1b\\");
-    // The terminal title, which Rex shows on the block: the bot's name in
-    // its project, and what it is doing, in its state's word.
-    let name = bot.split_once('.').map_or(bot, |(_, name)| name);
-    let title = match word {
-        "" => String::new(),
-        word => format!("{name} · {word}"),
-    };
-    let _ = write!(stdout, "\x1b]2;{title}\x07");
-    let _ = stdout.flush();
+    tab::send(bytes);
 }
 
 /// What Sonny's upgrade set beside the person's edits, and the folder's
@@ -5618,6 +5667,19 @@ struct MarginReading {
     again: bool,
     /// Which read it is, counted from the window's first.
     started: u64,
+}
+
+/// Speech held across a switch belongs to this window alone. A
+/// question outside its first page may not have come into focus yet.
+struct VoiceLanding {
+    calls: Vec<(String, String)>,
+    target: VoiceTarget,
+}
+
+enum VoiceTarget {
+    Unclear,
+    Message,
+    Answer(String),
 }
 
 /// [`App::asks_bring`]'s read of the window's own questions.
@@ -6095,10 +6157,13 @@ struct Clustered {
 }
 
 /// The efforts Alt+T steps through for `model` (`provider/name`), whose
-/// own is `effort`: `xhigh` or else `high`, then `max`, as that model takes
-/// them, each only when above `effort`.
+/// own is `effort`: `xhigh` or else `high`, then `max`, as the provider's
+/// family takes them, each only when above `effort`.
 fn boosts(providers: &Value, model: &str, effort: Option<&str>) -> Vec<String> {
-    let takes: Vec<&str> = (models::efforts(providers, model).as_array())
+    let provider = model
+        .split_once('/')
+        .map_or(model, |(provider, _)| provider);
+    let takes: Vec<&str> = (providers[provider]["efforts"].as_array())
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -7660,8 +7725,6 @@ struct App {
     /// them, by provider: newer than `ready`'s, which the daemon announced
     /// before its listings said their models' tiers.
     listed_speeds: Value,
-    /// Current bindings for boost after a reload, without the model listings.
-    listed_efforts: Option<Value>,
     /// How big the conversation was after its last model round, as the
     /// next round reads it, once known.
     context: Option<u64>,
@@ -7711,6 +7774,7 @@ struct App {
     rest: Option<(&'static str, String)>,
     /// What the multiplexer was last told of the agent ([`App::tab_status`]).
     told: Option<(&'static str, String)>,
+    tab: tab::Tab,
     /// Calls of the bots below this window waiting on the person, as
     /// `approvals` lists them, each with its `bot`: its tasks', and those
     /// of the leads it follows and theirs. Answered here after its own.
@@ -7822,6 +7886,8 @@ struct App {
     asked: Option<Value>,
     following: bool,
     notice: Option<String>,
+    /// Web links handed to the browser this window was given.
+    web: web_open::Opener,
     /// What this window opened without, and why: said on the notice line
     /// and told to its agent with its next model call.
     warnings: Vec<String>,
@@ -8309,7 +8375,7 @@ struct App {
     voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
     /// The voice model's calls to send, each with its words, held while
     /// the window before went here: sent to this window's agent.
-    voice_landed: Vec<(String, String)>,
+    voice_landed: Option<VoiceLanding>,
     /// The running turn, or the newest, was started by something other
     /// than the person: another agent, a task's news, the lookout.
     elsewhere: bool,
@@ -8528,6 +8594,12 @@ struct App {
     suggesting: Option<tokio::task::JoinHandle<Option<suggest::Guess>>>,
     /// The guess, shown in the empty composer for Tab to take.
     suggestion: Option<suggest::Guess>,
+    /// Last node seen when the copy started. A repaint may read the same
+    /// conversation again; only newer messages change the suggestion.
+    suggestion_after: i64,
+    /// A reply arrived while the copy was guessing: it may still have
+    /// an idea or a tip, but no prediction from before that reply fits.
+    prediction_stale: bool,
     /// The commands and keys tips have named in this window, so a tip
     /// shows each once.
     tipped: Vec<String>,
@@ -10203,7 +10275,6 @@ impl App {
             speed: speed(record),
             speeds_set: agent_client::speeds_set(&record["settings"]),
             listed_speeds: Value::Null,
-            listed_efforts: None,
             context: None,
             window: None,
             compacted: None,
@@ -10234,6 +10305,7 @@ impl App {
             approvals: Vec::new(),
             rest: None,
             told: None,
+            tab: tab::Tab::new(),
             raised: Vec::new(),
             raised_read: Default::default(),
             raising: None,
@@ -10275,6 +10347,7 @@ impl App {
             asked: None,
             following: true,
             notice: None,
+            web: web_open::Opener::new(std::env::var_os("BROWSER")),
             warnings: Vec::new(),
             paused,
             quit: false,
@@ -10307,6 +10380,8 @@ impl App {
             yours: None,
             suggesting: None,
             suggestion: None,
+            suggestion_after: 0,
+            prediction_stale: false,
             tipped: Vec::new(),
             asks_seen: HashMap::new(),
             running_heads: HashMap::new(),
@@ -10465,7 +10540,7 @@ impl App {
             zen: None,
             voice: None,
             voice_seed: None,
-            voice_landed: Vec::new(),
+            voice_landed: None,
             elsewhere: false,
             colors: false,
             pinned: BTreeMap::new(),
@@ -10772,8 +10847,8 @@ impl App {
             }
             // What was said to send while the window before came here,
             // sent here; said while going nowhere after all, given back.
-            if !self.voice_landed.is_empty() {
-                self.voice_send_landed();
+            if self.voice_landed.is_some() {
+                changed |= self.voice_send_landed();
             }
             if self.switching_to.is_none() && self.voice.as_ref().is_some_and(voice::Voice::holds) {
                 self.voice_give_back_held();
@@ -10910,6 +10985,10 @@ impl App {
                 _ = self.woken.notified() => {
                     changed = true;
                     heard = Instant::now();
+                }
+                Some(error) = self.web.failure() => {
+                    self.notice = Some(error);
+                    changed = true;
                 }
             }
             // What was read beside the window as it opened, before any
@@ -11970,15 +12049,6 @@ impl App {
         // The daemon took these tiers whether or not the picker is still open.
         if let Ok(listing) = &answer {
             keep_listed_speeds(&mut self.listed_speeds, listing);
-            // Efforts describe the binding even when discovery failed.
-            self.listed_efforts = listing["providers"].as_object().map(|providers| {
-                let mut levels = json!({});
-                for (name, entry) in providers {
-                    levels[name] = json!({"efforts":entry["efforts"],
-                        "model_efforts":entry["model_efforts"]});
-                }
-                levels
-            });
         }
         // Closed while it read: what the person did since stands.
         if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
@@ -12547,7 +12617,6 @@ impl App {
         self.client = client;
         // The new `ready` is the daemon's word now, until the next listing.
         self.listed_speeds = Value::Null;
-        self.listed_efforts = None;
         *events = fresh;
         self.down = None;
         self.notice = None;
@@ -12664,7 +12733,7 @@ impl App {
                 continue;
             }
             self.commit_call(&step, turn, &name, &arguments, &output, failed);
-            if name == asks::TOOL && !failed {
+            if name == asks::TOOL && !failed && !refused {
                 self.asked(&step, turn, &arguments);
             }
             if resolves(&name) && !failed && !refused {
@@ -12686,6 +12755,9 @@ impl App {
         output: &str,
         failed: bool,
     ) {
+        // A question refused put none: drawn as a call that failed, with
+        // no card to answer.
+        let failed = failed || (name == asks::TOOL && reactions::refused_text(output));
         // A workflow it started has its `└` row under the reply in every
         // view: steps draws no row for the call.
         if !self.words() && name == workflow::NAME && !failed {
@@ -14186,6 +14258,9 @@ impl App {
                 self.land_relayed(node, said, from, false);
             }
         } else {
+            if !older && node > self.suggestion_after {
+                self.discard_suggestion();
+            }
             let prose = self.prose();
             let folder = std::path::PathBuf::from(&self.workspace);
             // A long message's fold row opens the rest of it, and a
@@ -15470,6 +15545,15 @@ impl App {
     /// Its own questions as the store's relations say: the cards it drew
     /// of those `settled` settled where they stand, the open ones pinned.
     fn take_asks(&mut self, read: needs::Read, settled: needs::Settled) {
+        if let Some(landing) = &mut self.voice_landed {
+            landing.target = match read.asks.as_slice() {
+                [] if settled.is_empty() => VoiceTarget::Message,
+                [ask] if !read.in_line.iter().flatten().any(|a| a.answers(ask)) => {
+                    VoiceTarget::Answer(ask.id.clone())
+                }
+                _ => VoiceTarget::Unclear,
+            };
+        }
         let mut changed = false;
         for (node, call, state) in settled {
             if let Some(id) = self.own_ask(node, &call) {
@@ -15548,15 +15632,20 @@ impl App {
         else {
             return false;
         };
+        let read = (&mut reading.job).await.ok().flatten();
+        // A replacement retries the cards, not speech. Give the words
+        // back on failure or cancellation even when another read is due.
+        if read.is_none() {
+            self.voice_return_landed();
+        }
         // An event can settle an off-page question before this
         // window has a card to match it to. Never pin the older result.
         if reading.again {
             self.asks_bring(false);
-            return true;
-        }
-        match (&mut reading.job).await {
-            Ok(Some((read, settled))) => self.take_asks(read, settled),
-            _ => self.own_asks_unread = true,
+        } else if let Some((read, settled)) = read {
+            self.take_asks(read, settled);
+        } else {
+            self.own_asks_unread = true;
         }
         true
     }
@@ -15882,6 +15971,9 @@ impl App {
                             said = Some((node, lines));
                             self.dated(node, &item);
                             if !older {
+                                if node > self.suggestion_after {
+                                    self.new_reply();
+                                }
                                 self.saw_reply(node, &reply);
                                 self.keep_reply(reply);
                             }
@@ -16095,6 +16187,9 @@ impl App {
             staged.push((message, prompt));
             self.waits_as(message, row["delivery"].as_str());
         }
+        if !staged.is_empty() {
+            self.discard_suggestion();
+        }
         self.staged = staged;
         let staged = &self.staged;
         let waiting = |sent: &i64| staged.iter().any(|(turn, _)| turn == sent);
@@ -16110,6 +16205,7 @@ impl App {
         let Some(message) = self.sent_elsewhere(event) else {
             return;
         };
+        self.discard_suggestion();
         if let Some(prompt) = prompt {
             self.staged.push((message, prompt));
             self.waits_as(message, data["delivery"].as_str());
@@ -16428,6 +16524,9 @@ impl App {
     fn live_rows(&mut self, live: &mut Live, rows: Vec<Line<'static>>) {
         if rows.is_empty() {
             return;
+        }
+        if live.lines == 0 {
+            self.new_reply();
         }
         live.lines += rows.len();
         live.rows.extend(rows);
@@ -17264,10 +17363,11 @@ impl App {
                     }
                     self.commit_call(id, turn, &name, &arguments, &shown.0, shown.1);
                 }
-                if name == asks::TOOL && !shown.1 {
+                let refused = reactions::refused_text(&shown.0);
+                if name == asks::TOOL && !shown.1 && !refused {
                     self.asked(id, turn, &arguments);
                 }
-                if resolves(&name) && !shown.1 && !reactions::refused(&json!({"output": shown.0})) {
+                if resolves(&name) && !shown.1 && !refused {
                     self.resolve(&name, &arguments, &shown.0, turn, true);
                 }
                 if self.calls.is_empty() && !self.held.is_empty() {
@@ -21056,7 +21156,8 @@ impl App {
     }
 
     /// A link clicked in the conversation: a file is shown in the pane, as
-    /// a preview, and anything else opened as the system opens it.
+    /// a preview. A web address goes to BROWSER when set, otherwise
+    /// to the system.
     fn follow(&mut self, link: &str) {
         if let Some(what) = link.strip_prefix(screen::BUTTON) {
             self.act(what);
@@ -21072,6 +21173,9 @@ impl App {
         }
         if link.starts_with("file://") {
             self.preview_file(link);
+            return;
+        }
+        if self.web.start(link) {
             return;
         }
         if let Err(error) = open(link) {
@@ -21505,11 +21609,13 @@ impl App {
                     let source = parts.source.clone();
                     match parts.take(at) {
                         parts::Target::File(url) => self.preview_file(&url),
-                        parts::Target::Code(range) => {
-                            // pbcopy can wait; OSC 52 has no receipt. Never
-                            // send these words to the composer or a shell.
-                            tokio::task::spawn_blocking(move || term::copy(&source[range]));
-                            self.notice = Some("copy requested".into());
+                        parts::Target::Code(pieces) => {
+                            // pbcopy can wait. Never send these words to
+                            // the composer or a shell.
+                            tokio::task::spawn_blocking(move || {
+                                term::copy(&parts::joined(&source, &pieces))
+                            });
+                            self.notice = Some("copied".into());
                         }
                     }
                 }
@@ -21529,7 +21635,7 @@ impl App {
             // Only its words: where it came from is not part of it.
             let guess = guess.text.clone();
             self.input.set(&guess);
-            self.suggestion = None;
+            self.discard_suggestion();
             return;
         }
         if self.full_screen(&event) {
@@ -22094,6 +22200,8 @@ impl App {
                             // The agent beside gave the keys back: this
                             // Esc closes it.
                             self.close_pane(false);
+                        } else if self.suggested().is_some() {
+                            self.discard_suggestion();
                         }
                     }
                     _ => {}
@@ -22200,21 +22308,13 @@ impl App {
         }
     }
 
-    fn boost_levels(&self) -> Vec<String> {
-        let model = self.turn_model.as_deref().unwrap_or(&self.model);
-        let bindings = self
-            .listed_efforts
-            .as_ref()
-            .unwrap_or_else(|| self.client.providers());
-        boosts(bindings, model, self.effort.as_deref())
-    }
-
     /// Alt+T or Ctrl+X: the next message's effort up a step from the agent's own,
     /// to the most the model takes, then back to its own. The steps are
-    /// the model's: `xhigh` (else `high`), then `max` where it
+    /// the model's family's: `xhigh` (else `high`), then `max` where it
     /// has one, each only when above the effort set.
     fn boost_step(&mut self) {
-        let levels = self.boost_levels();
+        let model = self.turn_model.as_deref().unwrap_or(&self.model);
+        let levels = boosts(self.client.providers(), model, self.effort.as_deref());
         if levels.is_empty() && self.boost.take().is_none() {
             self.notice = Some("this model takes no higher effort".into());
             return;
@@ -22793,6 +22893,7 @@ impl App {
         // Shown where it will land while it goes, under a number of its own.
         self.unsent_rows += 1;
         let sending = -self.unsent_rows;
+        self.discard_suggestion();
         self.staged.push((sending, prompt.clone()));
         Sent {
             prompt,
@@ -23122,10 +23223,13 @@ impl App {
                         Some((**whole).clone()),
                     )
                 }
-                _ => (
-                    answer_once(&client, &ask.id, ask.node, submitted).await,
-                    None,
-                ),
+                _ => {
+                    let node = match &verdict {
+                        Some(repick::Verdict::Send(whole)) => whole.node.or(ask.node),
+                        _ => ask.node,
+                    };
+                    (answer_once(&client, &ask.id, node, submitted).await, None)
+                }
             };
             let answered = match verdict {
                 Some(repick::Verdict::Answered(answer)) => Some(answer),
@@ -23827,6 +23931,7 @@ impl App {
         if let Some(job) = self.voice_seed.take() {
             job.abort();
         }
+        self.voice_return_landed();
         if self.voice.take().is_some() {
             self.notice = Some("voice off".into());
             return;
@@ -23902,7 +24007,17 @@ impl App {
             voice.reply = None;
             voice.typed.clear();
             voice.renewing = false;
-            self.voice_landed = voice.take_held();
+            if voice.holds() {
+                self.voice_landed = Some(VoiceLanding {
+                    calls: voice.take_held(),
+                    // Side chats deliberately skip the question read.
+                    target: if self.options.side.is_some() {
+                        VoiceTarget::Message
+                    } else {
+                        VoiceTarget::Unclear
+                    },
+                });
+            }
             self.voice = Some(voice);
             self.voice_seed();
         }
@@ -24034,6 +24149,13 @@ impl App {
         let voice = self.voice.as_mut()?;
         // Each call is about what the person said since the last one.
         let said = voice.take_heard();
+        if name == voice::SEND
+            && let Some(landing) = &mut self.voice_landed
+        {
+            // Another send heard here must not pass the held one.
+            landing.calls.push((id.to_owned(), said));
+            return None;
+        }
         let told = match name {
             voice::SEND => return self.voice_send(id, said),
             voice::SILENT => "ok".into(),
@@ -24042,16 +24164,58 @@ impl App {
         Some(told)
     }
 
-    /// The calls to send made while the window before came here, each
-    /// what it heard, sent to this window's agent.
-    fn voice_send_landed(&mut self) {
-        for (id, said) in std::mem::take(&mut self.voice_landed) {
+    /// Let the window's own read (and any newer read) finish beside
+    /// the loop. Only its result, not elapsed time, decides where the
+    /// words go.
+    fn voice_send_landed(&mut self) -> bool {
+        let Some(landing) = &self.voice_landed else {
+            return false;
+        };
+        if self.voice.is_none() || self.down.is_some() || self.client.is_closed() {
+            return self.voice_return_landed();
+        }
+        if self.asks_reading.is_some()
+            || self.own_asks_unread
+            || self.opened.is_some()
+            || self.switching_to.is_some()
+        {
+            return false;
+        }
+        // Neither a task that happened to pin first nor a different
+        // question the person picked meanwhile gets these words. A
+        // single question can't choose among several held replies.
+        let sure = match (&landing.target, self.asking()) {
+            (VoiceTarget::Message, None) => self.options.land_ask.is_none(),
+            (VoiceTarget::Answer(id), Some(ask)) => {
+                ask.task.is_none()
+                    && ask.id == *id
+                    && self.options.land_ask.as_ref().is_none_or(|key| key == id)
+                    && landing.calls.len() == 1
+            }
+            _ => false,
+        };
+        if !sure || self.writing() {
+            return self.voice_return_landed();
+        }
+        for (id, said) in self.voice_landed.take().unwrap().calls {
             if let Some(content) = self.voice_send(&id, said)
                 && let Some(voice) = &mut self.voice
             {
                 voice.result(&id, &content);
             }
         }
+        true
+    }
+
+    /// A second switch, a failed read or an uncertain target: give
+    /// the person their words to send, not an answer on their behalf.
+    fn voice_return_landed(&mut self) -> bool {
+        let Some(landing) = self.voice_landed.take() else {
+            return false;
+        };
+        self.voice_give_back(landing.calls, "not sent: the words are in the composer");
+        self.notice = Some("voice not sent · words in the composer".into());
+        true
     }
 
     /// The calls to send made while the window was to go to another
@@ -24062,13 +24226,17 @@ impl App {
         let Some(held) = self.voice.as_mut().map(voice::Voice::take_held) else {
             return;
         };
+        self.voice_give_back(held, voice::STAYED);
+    }
+
+    fn voice_give_back(&mut self, held: Vec<(String, String)>, why: &str) {
         for (id, said) in held {
             if !said.is_empty() {
                 self.give_back(&said, Vec::new());
                 self.own_words();
             }
             if let Some(voice) = &mut self.voice {
-                voice.result(&id, voice::STAYED);
+                voice.result(&id, why);
             }
         }
     }
@@ -24657,18 +24825,40 @@ impl App {
                 .map(|(bot, ask)| pinned(bot, ask, self.asker_name(bot)))
                 .collect(),
         };
-        // Every question below this window's agent, as the store's one
-        // follow keeps them, whichever window started the one asking and
-        // whatever was opened, closed or restarted since: those the
-        // window's own events keep stand over theirs.
+        // For agents it covers the store follow owns the set, including
+        // an empty set. A roster's old positive must not outlive a close
+        // at the same head. An incomplete read cannot pin a new card.
         if let Some((hub, _)) = &self.other_projects {
             let shared = hub.waiting.borrow();
-            let had: std::collections::HashSet<String> = open.iter().map(asks::Ask::key).collect();
-            let below: Vec<asks::Ask> = (shared.below(&self.bot, &self.follows.leads))
-                .map(|(bot, ask)| pinned(bot, ask, self.asker_name(bot)))
-                .filter(|ask| !had.contains(&ask.key()))
-                .collect();
-            open.extend(below);
+            let shown = |ask: &asks::Ask| {
+                self.asks
+                    .iter()
+                    .chain(&self.unpinned)
+                    .any(|old| old.key() == ask.key())
+            };
+            open.retain(|ask| {
+                let Some(task) = &ask.task else {
+                    return true;
+                };
+                if shared.unread.contains(&task.bot) {
+                    return shown(ask);
+                }
+                shared.waits(&task.bot, false).is_none()
+            });
+            let local = self
+                .fleet
+                .as_ref()
+                .map_or(&self.task_needs, |fleet| &fleet.needs);
+            let had: std::collections::HashSet<_> = open.iter().map(asks::Ask::key).collect();
+            for (bot, ask) in shared.below(&self.bot, &self.follows.leads) {
+                if local.queued(bot, ask) {
+                    continue;
+                }
+                let ask = pinned(bot, ask, self.asker_name(bot));
+                if (!shared.unread.contains(bot) || shown(&ask)) && !had.contains(&ask.key()) {
+                    open.push(ask);
+                }
+            }
         }
         open.sort_by_key(asks::Ask::key);
         let keys: std::collections::HashSet<String> = open.iter().map(asks::Ask::key).collect();
@@ -24896,6 +25086,11 @@ impl App {
             .task
             .as_ref()
             .map_or(self.bot.as_str(), |task| task.bot.as_str());
+        if let Some((hub, _)) = &self.other_projects
+            && hub.waiting.borrow().unread.contains(bot)
+        {
+            return false;
+        }
         let needs = match &self.fleet {
             Some(fleet) if fleet.below(bot) => &fleet.needs,
             Some(_) => return false,
@@ -24916,8 +25111,11 @@ impl App {
     /// `ask` answered from here with `answer`, as [`asks::answer`] wrote
     /// it: closed now, its card saying so, not read yet while, by its
     /// message's number, it `waits` in its agent's line, until a turn
-    /// takes it in.
+    /// takes it in. The person is back for the asker's lead
+    /// ([`crate::away::answered`]), whichever window they answered from.
     fn answered(&mut self, ask: &asks::Ask, answer: &str, waits: Option<i64>) {
+        let asker = ask.task.as_ref().map_or(&self.bot, |task| &task.bot);
+        crate::away::answered(self.client.clone(), self.options.socket.clone(), asker);
         let answer = asks::split(answer).map_or(answer, |(_, answer)| answer);
         let answer = answer.trim().to_owned();
         let state = match waits {
@@ -25656,16 +25854,18 @@ impl App {
     /// question, which its own card answers, or it is in zen: the guess
     /// reads all the agent holds back, and could tell it.
     fn suggest(&mut self) {
-        self.suggestion = None;
+        if !self.staged.is_empty() || !self.asks.is_empty() || self.zen.is_some() {
+            return;
+        }
         let Some(ideas) = (agent_client::config::load().ok())
             .filter(|c| c.sonny.suggest)
             .map(|c| c.sonny.suggest_ideas.then(|| self.tipped.clone()))
         else {
+            self.discard_suggestion();
             return;
         };
-        if !self.asks.is_empty() || self.zen.is_some() {
-            return;
-        }
+        self.suggestion_after = self.seen_node;
+        self.prediction_stale = false;
         self.suggesting = Some(tokio::spawn(suggest::guess(
             self.client.clone(),
             self.bot.clone(),
@@ -25674,43 +25874,55 @@ impl App {
         )));
     }
 
-    /// The guess, once made. A turn started since lets it go; a copy
-    /// still guessing finishes and is deleted on its own.
+    /// The person sent something, took the suggestion or changed views.
+    /// Detach rather than abort: a copy still guessing deletes itself.
+    fn discard_suggestion(&mut self) {
+        self.suggesting = None;
+        self.suggestion = None;
+    }
+
+    /// The agent said something new. A prediction answered the previous
+    /// reply; an idea or a tip stands apart from it.
+    fn new_reply(&mut self) {
+        self.prediction_stale = true;
+        self.suggestion.take_if(|guess| guess.prediction());
+    }
+
+    /// Background activity alone changes nothing, even for a guess still
+    /// being made. Replace a valid suggestion only once another is ready.
     async fn suggested_now(&mut self) {
-        if self.running.is_some() || !self.staged.is_empty() {
-            self.suggesting = None;
-            self.suggestion = None;
-            return;
-        }
         if self
             .suggesting
             .as_ref()
             .is_some_and(|job| job.is_finished())
         {
             let job = self.suggesting.take().unwrap();
-            self.suggestion = job.await.ok().flatten();
+            let Some(guess) = job.await.ok().flatten() else {
+                return;
+            };
+            if self.prediction_stale && guess.prediction() {
+                return;
+            }
             // A tip shows each command or key once in a window.
-            if let Some(guess) = &self.suggestion
-                && guess.cue == Some(suggest::Cue::Tip)
+            if guess.cue == Some(suggest::Cue::Tip)
                 && let Some(first) = suggest::tipped_by(&guess.text)
             {
                 self.tipped.push(first);
             }
             // The agent it came from, found kept there: its name opens it.
-            if let Some(suggest::Cue::Agent(name)) = self
-                .suggestion
-                .as_ref()
-                .and_then(|guess| guess.cue.as_ref())
-            {
+            if let Some(suggest::Cue::Agent(name)) = &guess.cue {
                 self.names.get_mut().learn(name.clone(), true);
             }
+            self.suggestion = Some(guess);
         }
     }
 
-    /// The guess, while the composer shows it: empty, with nothing running
-    /// and nothing open over it.
+    /// The guess, while the composer shows it: empty, with nothing open
+    /// over it. A silent turn still leaves it for Tab to take.
     fn suggested(&self) -> Option<&suggest::Guess> {
+        let guess = self.suggestion.as_ref()?;
         let open = self.listing_open()
+            || self.config.is_some()
             || self.confirming.is_some()
             || self.choosing.is_some()
             || self.approving.is_some()
@@ -25720,11 +25932,13 @@ impl App {
             || self.making.is_some()
             || self.searching.is_some();
         let shows = self.blank()
-            && self.running.is_none()
+            && self.zen.is_none()
+            && self.switch_to.is_none()
             && self.asks.is_empty()
-            && self.calls_waiting().0 == 0
+            && self.approvals.is_empty()
+            && self.raised.is_empty()
             && !open;
-        self.suggestion.as_ref().filter(|_| shows)
+        shows.then_some(guess)
     }
 
     /// `/side`: a side chat with a copy of this bot, taken where it is now,
@@ -25872,6 +26086,7 @@ impl App {
     /// Zen started or ended: drawn again in the other view, and what
     /// reply, copy and react point at is found again in what it draws.
     fn zen_view_changed(&mut self) {
+        self.discard_suggestion();
         self.replies.clear();
         self.last_reply = Arc::default();
         self.parts = None;
@@ -25899,6 +26114,9 @@ impl App {
     /// and place picked over the composer and its first message written in
     /// it; NAME, else that message, names it.
     fn new_command(&mut self, name: &str) {
+        if self.voice_return_landed() {
+            return;
+        }
         if self.options.side.is_some() || self.options.embedded {
             self.notice = Some("/new is for the main window; this one is beside it".into());
             return;
@@ -26097,6 +26315,9 @@ impl App {
     /// conversation picked, and a name found in none lists those it
     /// narrows to.
     fn switch_command(&mut self, name: &str) {
+        if self.voice_return_landed() {
+            return;
+        }
         if self.options.side.is_some() {
             self.notice = Some("a side chat keeps to its agent; /switch from its window".into());
             return;
@@ -26378,13 +26599,13 @@ impl App {
                 Some(false) => continue,
                 None => {}
             }
-            match self.asks_seen.get(name).filter(|(at, _)| *at == turn) {
-                Some((_, seen)) => {
-                    if !seen.clone().open(false, false).is_empty() {
-                        open.push((name.to_owned(), turn));
-                    }
-                }
-                None => _ = unread.insert(name.to_owned(), turn),
+            // An answer or close needn't advance an idle agent's head.
+            if !self
+                .asks_seen
+                .get(name)
+                .is_some_and(|(at, seen)| *at == turn && seen.asks.is_empty())
+            {
+                unread.insert(name.to_owned(), turn);
             }
         }
         picker.asks(&open);
@@ -26401,10 +26622,15 @@ impl App {
         self.agents_asked = Some(told);
         let client = self.client.clone();
         tokio::spawn(async move {
-            let reads = needs::scan_all(&client, "*", |bot| unread.contains_key(bot)).await;
-            for (name, read) in reads.into_iter().flatten() {
-                if let Some(&turn) = unread.get(&name)
-                    && tell.send((name, turn, read)).is_err()
+            let Some(mut reads) =
+                needs::scan_all(&client, "*", |bot| unread.contains_key(bot)).await
+            else {
+                return;
+            };
+            for (name, turn) in unread {
+                if let Some(read) = reads.take(&name)
+                    && !read.asks.is_empty()
+                    && tell.send((name, turn, Some(read))).is_err()
                 {
                     break;
                 }
@@ -26455,6 +26681,10 @@ impl App {
     /// if opened on it; one drawn in a pane asks the Sonny it is drawn
     /// in to show `bot` there instead, leaving the main window as it is.
     fn switch_window(&mut self, bot: String) {
+        if self.voice_return_landed() {
+            self.carry_draft = false;
+            return;
+        }
         // The person looks at it now: back, for it, if it was told they
         // were away. A main window tells it as it goes, waiting for it.
         if self.options.embedded {
@@ -27080,13 +27310,29 @@ impl App {
 
     /// The tab told the agent's state once it changes, as each frame finds.
     fn tell_status(&mut self) {
-        let status = self.tab_status();
-        if status != self.told
-            && let Some((status, word)) = status.clone()
-        {
-            self.told = Some((status, word.clone()));
-            report_status(status, &word, &self.bot);
+        if let Some((state, bytes)) = self.tab_change() {
+            report_status(state, &self.bot, &bytes);
         }
+    }
+
+    fn tab_change(&mut self) -> Option<(Option<&'static str>, String)> {
+        let status = self.tab_status();
+        let changed = status != self.told && status.is_some();
+        if changed {
+            self.told = status;
+        }
+        let state = self
+            .told
+            .as_ref()
+            .filter(|_| changed)
+            .map(|(state, _)| *state);
+        let word = self.told.as_ref().map_or("", |(_, word)| word.as_str());
+        // The sky can stay in pane history while another view is on top.
+        let sky = self.watch.as_ref().is_some_and(|w| w.sky.is_some())
+            && self.pane.as_ref().is_some_and(pane::Pane::is_card);
+        self.tab
+            .update(&self.bot, sky, state, word)
+            .map(|bytes| (state, bytes))
     }
 
     /// A frame drawn, the whole screen written again when it is stale
@@ -27143,9 +27389,25 @@ impl App {
         } as usize;
         self.width = width;
         self.height = size.height as usize;
-        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
         // A short pane keeps the rows around the cursor, where typing goes on.
         let room = (size.height as usize).saturating_sub(VIEWPORT as usize - 1);
+        // The open reply belongs at the end of the conversation, not
+        // under whatever older rows the person has scrolled to. Even
+        // there its first visible words retire a composer prediction.
+        let hidden_reply = self.live.is_some() && self.screen.reading();
+        let mut open_rows = if hidden_reply && self.prediction_stale {
+            Vec::new()
+        } else {
+            self.open_last_rows(width.min(measure()), room + 1)
+        };
+        if !self.prediction_stale && !transcript::shows_nothing(&open_rows) {
+            self.new_reply();
+        }
+        if hidden_reply {
+            open_rows.clear();
+        }
+        let reply_rows = open_rows.len();
+        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
         let heading = width.min(measure());
@@ -27172,9 +27434,6 @@ impl App {
         let mut composer_at = None;
         let mut opens_at = Vec::new();
         let mut model_at = Vec::new();
-        // The reply's open line, wrapped as it will be written: it grows
-        // here row by row until its newline writes it into the history.
-        let mut open_rows = self.open_last_rows(width.min(measure()), room + 1);
         // Then what was sent and has not landed, kept in view below it.
         open_rows.extend(self.staged_rows(width));
         open_rows.extend(self.shell_rows(width));
@@ -27776,6 +28035,7 @@ impl App {
                 self.screen
                     .spare_row(open_rows.first().is_none_or(|row| row.width() == 0));
                 self.screen.render(history, frame.buffer_mut(), file);
+                self.screen.live_below(hidden_reply, reply_rows);
                 // The conversation read again, or read back to its first
                 // row while older rows are read: the sign, muted, on the
                 // row above the first if there is room, else on the first
@@ -29171,7 +29431,8 @@ impl App {
             // An armed boost too, quieter than the full footer's: an arrow
             // for each step above the agent's own effort, so ↑ then ↑↑.
             let boost = (self.boost.as_ref()).map(|boost| {
-                let levels = self.boost_levels();
+                let model = self.turn_model.as_deref().unwrap_or(&self.model);
+                let levels = boosts(self.client.providers(), model, self.effort.as_deref());
                 let steps = levels
                     .iter()
                     .position(|level| level == boost)
@@ -31996,8 +32257,7 @@ mod tests {
     #[test]
     fn boost_steps_to_the_familys_higher_efforts() {
         let providers = json!({
-            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh"],
-                "model_efforts":{"gpt-6.3-astra":["low","medium","high","xhigh","max"]}},
+            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh", "max"]},
             "anthropic": {"family": "anthropic",
                 "efforts": ["low", "medium", "high", "xhigh", "max"]},
             "old": {"family": "responses", "efforts": ["low", "medium", "high"]},
@@ -32005,10 +32265,10 @@ mod tests {
         let at = |model, effort| boosts(&providers, model, effort);
         assert_eq!(at("anthropic/opus", None), ["xhigh", "max"]);
         assert_eq!(at("anthropic/opus", Some("xhigh")), ["max"]);
-        assert_eq!(at("openai/gpt", Some("medium")), ["xhigh"]);
-        assert_eq!(at("openai/gpt-6.3-astra", Some("xhigh")), ["max"]);
+        assert_eq!(at("openai/gpt", Some("medium")), ["xhigh", "max"]);
         assert_eq!(at("old/gpt", None), ["high"]);
-        assert!(at("openai/gpt", Some("xhigh")).is_empty());
+        assert_eq!(at("openai/gpt", Some("xhigh")), ["max"]);
+        assert!(at("openai/gpt", Some("max")).is_empty());
         assert!(at("nowhere/x", None).is_empty());
     }
 
@@ -32028,6 +32288,133 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         (app, notch)
+    }
+
+    #[tokio::test]
+    async fn reading_back_keeps_the_whole_view_while_a_reply_streams() {
+        let reply = "Both totals match. The last entry includes the delivery charge.";
+        let mut app = app(daemon_with(json!({
+            "2": {"role":"assistant","content":[{"type":"output_text","text":reply}]}
+        }))
+        .await);
+        app.verbose = true;
+        app.commit((1..=50).map(|n| Line::from(format!("Entry {n}"))).collect());
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(40, 20))).unwrap();
+        let read = |app: &mut App, terminal: &mut Terminal<Shot>| {
+            app.draw(terminal).unwrap();
+            // Include the open row, but not the status or composer.
+            let area = terminal.backend().0.buffer().area;
+            (0..area.height - VIEWPORT + 1)
+                .map(|y| drawn_row(terminal, area, y).0.trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let latest = read(&mut app, &mut terminal);
+        app.key(Event::Key(KeyCode::PageUp.into())).await;
+        let older = read(&mut app, &mut terminal);
+        assert_ne!(older, latest);
+        let mut page = screen::Screen::default();
+        page.push(vec![Line::from("Previous page")]);
+        app.screen.prepend(1, page);
+        assert_eq!(read(&mut app, &mut terminal), older);
+        use event::{MouseButton::Left, MouseEventKind};
+        for (column, kind) in [
+            (2, MouseEventKind::Down(Left)),
+            (9, MouseEventKind::Drag(Left)),
+        ] {
+            app.screen.mouse(event::MouseEvent {
+                kind,
+                column,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        let selected = app.screen.selected().unwrap();
+        let said = |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"text":text});
+        for event in [
+            said("Checking"),
+            said(" the totals against the delivery notes.\nNext line."),
+            turn_event(
+                "tool_started",
+                1,
+                json!({"call_id":"c","name":"shell","arguments":r#"{"command":"ls"}"#}),
+            ),
+            turn_event("tool_completed", 1, json!({"call_id":"c"})),
+            said("Both totals"),
+            turn_event("message", 1, json!({"node":2})),
+            turn_event("turn_finished", 1, json!({"status":"completed"})),
+        ] {
+            app.daemon(event).await;
+            assert_eq!(read(&mut app, &mut terminal), older);
+            assert_eq!(app.screen.selected().as_ref(), Some(&selected));
+        }
+        app.key(Event::Key(KeyCode::End.into())).await;
+        let latest = read(&mut app, &mut terminal).join("\n");
+        assert_eq!(latest.matches("Both totals match.").count(), 1);
+        assert!(latest.contains("delivery charge."), "{latest}");
+    }
+
+    #[tokio::test]
+    async fn reading_back_during_a_tall_stream_stays_detached_until_the_wheel_returns() {
+        let (mut app, notch) = wheel_app().await;
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        let said = |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"text":text});
+        app.daemon(said("One\nTwo\nThree\nFour\nFive\nSix")).await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Six").is_some());
+        app.key(notch).await;
+        app.draw(&mut terminal).unwrap();
+        let reading = app.screen.in_view();
+        app.daemon(said("\nSeven")).await;
+        app.draw(&mut terminal).unwrap();
+        assert_eq!(app.screen.in_view(), reading);
+        assert!(drawn_at(&terminal, "Seven").is_none());
+        app.screen.scroll(-1);
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Seven").is_none());
+        // A reply longer than half the window spills into history.
+        let reading = app.screen.in_view();
+        app.daemon(said("\nEight\nNine\nTen\nEleven\nTwelve\nThirteen"))
+            .await;
+        app.draw(&mut terminal).unwrap();
+        assert_eq!(app.screen.in_view(), reading);
+        app.screen.scroll(-100);
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Thirteen").is_some());
+        app.daemon(said("\nFourteen")).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Fourteen").is_some());
+    }
+
+    #[tokio::test]
+    async fn reading_back_to_a_short_history_does_not_bounce_back_to_a_tall_reply() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.commit((1..=8).map(|n| Line::from(format!("Entry {n}"))).collect());
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(40, 20))).unwrap();
+        let said = |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"text":text});
+        app.daemon(said("One\nTwo\nThree\nFour\nFive\nSix\nSeven"))
+            .await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_none());
+        app.key(Event::Key(KeyCode::PageUp.into())).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_some());
+        app.daemon(said("\nEight")).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_some());
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status":"completed"}),
+        ))
+        .await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Entry 1").is_some());
+        app.key(Event::Key(KeyCode::PageDown.into())).await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "Eight").is_some());
     }
 
     #[tokio::test]
@@ -32708,8 +33095,9 @@ mod tests {
                 .map(|(agent, _)| agent.state.clone())
                 .unwrap()
         };
-        // Read before: marked at once.
-        assert_eq!(state(&app, "notes"), "needs you");
+        // The cached positive was withdrawn at the same head. Neither the
+        // first draw nor the fresh listing brings it back.
+        assert_eq!(state(&app, "notes"), "idle");
         assert_eq!(state(&app, "shop.lead"), "idle");
         // Read beside the open list, marked once its read comes back.
         for _ in 0..200 {
@@ -32719,6 +33107,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(state(&app, "notes"), "idle");
         assert_eq!(state(&app, "blog.lead"), "needs you");
         assert_eq!(state(&app, "shop.lead"), "idle");
         std::fs::remove_dir_all(home).unwrap();
@@ -32941,6 +33330,10 @@ mod tests {
             "bots" => json!({"bots": [{"name": "shop.fix", "bot_id": 2, "head": 9,
                 "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
             "approvals" => json!({"approvals": []}),
+            "relations" => json!({"relations":[opened("shop.fix", 7, "q1", 3), opened("shop.fix", 8, "q1", 4)]}),
+            "history_items" => json!({"items":[
+                {"node":7,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":json!({"question":"Ship it?"}).to_string()}},
+                {"node":8,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":json!({"question":"Tag it?"}).to_string()}}]}),
             _ => json!({}),
         })
         .await;
@@ -33015,6 +33408,10 @@ mod tests {
                     "running_turn": turn, "status": status, "started_ms": 1,
                     "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
                     "approvals" => json!({"approvals": []}),
+                    "relations" => json!({"relations":[opened("shop.fix",8,"q1",4)]}),
+                    "history_items" => json!({"items":[{"node":8,"item":{
+                        "type":"function_call","name":"ask","call_id":"q1",
+                        "arguments":json!({"question":"Ship it?"}).to_string()}}]}),
                     "messages" if answered => json!({"messages": [{"message": 30,
                     "bot": "shop.fix", "status": waits, "relates_to": {"kind": "answer",
                     "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
@@ -34671,6 +35068,175 @@ mod tests {
         app
     }
 
+    fn suggestion_item(role: &str, from: Option<&str>, text: &str) -> Read {
+        Read {
+            items: vec![json!({"role":role, "from":from, "content":[{"text":text}]})],
+            ..Read::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_turn_and_steer_leave_the_suggestion_for_tab() {
+        let mut app = guessed("run the tests").await;
+        app.heard(
+            turn_event("accepted", 2, json!({"node":3})),
+            suggestion_item("user", Some("the lookout"), "A build ended."),
+        );
+        app.suggested_now().await;
+        assert_eq!(app.suggested().unwrap().text, "run the tests");
+        app.heard(
+            turn_event("steered", 2, json!({"node":4, "message":3})),
+            suggestion_item("user", Some("shop.test"), "Done."),
+        );
+        app.heard(
+            turn_event("message", 2, json!({"node":5})),
+            suggestion_item("assistant", None, " \u{200b}"),
+        );
+        app.input.set("instead");
+        assert!(app.suggested().is_none());
+        app.input.clear();
+        assert!(app.suggested().is_some());
+        app.daemon(turn_event(
+            "turn_finished",
+            2,
+            json!({"status":"completed"}),
+        ))
+        .await;
+        assert!(app.suggesting.is_none());
+        app.daemon(turn_event("accepted", 4, json!({}))).await;
+        app.key(Event::Key(KeyCode::Tab.into())).await;
+        assert_eq!(&*app.input, "run the tests");
+        assert!(app.suggestion.is_none());
+        assert!(
+            app.staged.is_empty(),
+            "Tab should take the words, not queue them"
+        );
+        app.key(Event::Key(KeyCode::Tab.into())).await;
+        assert_eq!(app.staged[0].1, "run the tests");
+    }
+
+    #[tokio::test]
+    async fn a_late_suggestion_survives_silence_but_only_ideas_and_tips_survive_a_reply() {
+        for (cue, reply, keep) in [
+            (None, false, true),
+            (Some(suggest::Cue::Margin), true, false),
+            (Some(suggest::Cue::Idea), true, true),
+            (Some(suggest::Cue::Tip), true, true),
+        ] {
+            let mut app = app(daemon_answering(|_| json!({})).await);
+            app.width = 80;
+            let guess = suggest::Guess {
+                text: "/side check the totals".into(),
+                cue,
+            };
+            app.suggesting = Some(tokio::spawn(async move { Some(guess) }));
+            app.daemon(turn_event("accepted", 2, json!({}))).await;
+            app.heard(
+                turn_event("steered", 2, json!({"node":3})),
+                suggestion_item("user", Some("shop.tax"), "Tests finished."),
+            );
+            if reply {
+                app.heard(
+                    turn_event("message", 2, json!({"node":4})),
+                    suggestion_item("assistant", None, "Tests passed."),
+                );
+            }
+            app.input.set("typing");
+            while app.suggesting.is_some() {
+                tokio::task::yield_now().await;
+                app.suggested_now().await;
+            }
+            assert!(app.suggested().is_none());
+            app.input.clear();
+            assert_eq!(app.suggested().is_some(), keep);
+            app.heard(
+                turn_event("message", 2, json!({"node":5})),
+                suggestion_item("assistant", None, "Ready."),
+            );
+            assert_eq!(app.suggested().is_some(), keep && reply);
+            app.heard(
+                turn_event("steered", 2, json!({"node":6})),
+                suggestion_item("user", None, "Check the invoices."),
+            );
+            assert!(app.suggestion.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_the_first_visible_words_retires_a_prediction_even_under_a_draft() {
+        let mut app = guessed("run the tests").await;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.daemon(turn_event("accepted", 2, json!({}))).await;
+        for delta in [" ", "Tests passed"] {
+            let mut event = turn_event("text_delta", 2, json!({}));
+            event["text"] = json!(delta);
+            app.daemon(event).await;
+            app.draw(&mut terminal).unwrap();
+            if delta == " " {
+                assert!(app.suggested().is_some());
+                app.input.set("draft");
+            }
+        }
+        app.input.clear();
+        assert!(app.suggested().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_question_hides_the_suggestion_but_sending_dismissing_or_zen_discards_it() {
+        let mut app = guessed("run the tests").await;
+        app.asks
+            .push(asks::call("c1", &two_options("Run now?")).unwrap());
+        assert!(app.suggested().is_none());
+        app.asks.clear();
+        app.approvals.push(json!({"turn":1, "call_id":"approval"}));
+        assert!(app.suggested().is_none());
+        app.approvals.clear();
+        let guess = app.suggested().unwrap().clone();
+        app.key(Event::Key(KeyCode::Esc.into())).await;
+        assert!(app.suggestion.is_none());
+        for zen in [false, true] {
+            app.suggestion = Some(guess.clone());
+            app.suggesting = Some(tokio::spawn(std::future::pending()));
+            if zen {
+                app.zen_view_changed();
+            } else {
+                app.input.set("another plan");
+                app.submit().await;
+            }
+            assert!(app.suggestion.is_none() && app.suggesting.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_new_messages_after_a_reconnect_change_the_suggestion() {
+        let mut app = guessed("run the tests").await;
+        app.suggestion_after = 2;
+        let user = json!({"role":"user","content":"Fix it"});
+        let reply = json!({"role":"assistant","content":"Fixed"});
+        for (node, item, keep) in [
+            (1, user, true),
+            (2, reply, true),
+            (
+                3,
+                json!({"role":"user","from":"shop.fix","content":"Done"}),
+                true,
+            ),
+            (
+                4,
+                json!({"role":"assistant","content":"Still broken"}),
+                false,
+            ),
+        ] {
+            let page = PageRead {
+                items: vec![(node, item)],
+                ..PageRead::default()
+            };
+            app.draw_nodes(&[node], &HashMap::new(), false, vec![], Some(page))
+                .await;
+            assert_eq!(app.suggested().is_some(), keep, "node {node}");
+        }
+    }
+
     #[tokio::test]
     async fn a_guess_from_news_says_where_from_after_the_key_and_tab_takes_only_its_words() {
         // The guess the copy makes, given what it says.
@@ -34951,6 +35517,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(answer) = answer_target(asked, 1, &["c0", "c1", "c2", "c7"]) {
+                return answer;
+            }
             if asked["op"] == "submit" {
                 seen.lock()
                     .unwrap()
@@ -35839,6 +36408,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rex_names_the_agent_and_sky_even_without_a_status_change() {
+        let client = calc_daemon().await;
+        let mut lead = calc_window(&client, "calc.lead", None);
+        lead.tab = tab::Tab::in_rex();
+        assert_eq!(
+            lead.tab_change(),
+            Some((None, "\x1b]2;calc.lead\x07".into()))
+        );
+        assert!(lead.tab_change().is_none());
+        lead.input.set("/switch halves");
+        lead.submit().await;
+        lead.beside_done().await;
+        let mut next = opened_after(&mut lead, &client);
+        next.tab = tab::Tab::in_rex();
+        assert_eq!(
+            next.tab_change(),
+            Some((None, "\x1b]2;calc.halves\x07".into()))
+        );
+        next.sky();
+        assert_eq!(
+            next.tab_change(),
+            Some((None, "\x1b]2;Sonny Sky\x07".into()))
+        );
+        next.rest = Some(("done", "idle".into()));
+        let (state, bytes) = next.tab_change().unwrap();
+        assert_eq!(state, Some("done"));
+        assert!(bytes.contains("state=done:app=sonny:"));
+        assert!(!bytes.contains("]2;"));
+        assert!(next.tab_change().is_none());
+        // The sky still sits in history when it's no longer visible.
+        next.pane = None;
+        assert_eq!(
+            next.tab_change(),
+            Some((None, "\x1b]2;calc.halves · idle\x07".into()))
+        );
+        assert!(next.tab_change().is_none());
+    }
+
+    #[tokio::test]
     async fn ctrl_6_goes_back_to_the_agent_before_and_again_comes_back() {
         let client = calc_daemon().await;
         let mut lead = calc_window(&client, "calc.lead", None);
@@ -35993,6 +36601,63 @@ mod tests {
         app.zen = Some("the rounding".into());
         app.key(key(KeyCode::Right)).await;
         assert!(!app.pane_keys);
+    }
+
+    #[tokio::test]
+    async fn projects_refresh_the_role_without_changing_the_name_or_counts() {
+        let client = daemon_answering(|_| json!({"approvals": [], "nodes": [], "items": []})).await;
+        let home = std::env::temp_dir().join(unique("projects-role"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(home.join(".agents")).unwrap();
+        let listed = [Arc::new(standing::Agent {
+            name: "efficiency.lead".into(),
+            bot_id: Some(1),
+            workspace: Some(home.to_string_lossy().into_owned()),
+            last: Some(standing::Ended {
+                turn: 1,
+                status: "completed".into(),
+                finished_ms: Some(now_ms()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })];
+        let mut state = ProjectsState::default();
+        for (profile, label) in [
+            ("superfan", "Efficiency  superfan"),
+            ("superlead", "Efficiency  superlead"),
+            ("custom", "Efficiency"),
+        ] {
+            std::fs::write(
+                home.join(".agents/project.toml"),
+                format!("name = \"efficiency\"\ntitle = \"Efficiency\"\nprofile = \"{profile}\"\n"),
+            )
+            .unwrap();
+            let (mut found, _) = read_projects(
+                &client,
+                &store,
+                &listed,
+                "other.lead",
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                &mut state,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found[0].lead, "efficiency.lead");
+            found[0].counts.working = 2;
+            let mut view = projects::View::new("efficiency.lead");
+            view.set(found, now_ms());
+            let row =
+                |view: &mut projects::View, width| view.lines(width, 12, now_ms())[4].to_string();
+            assert_eq!(row(&mut view, 44).trim_end(), format!(" ○ {label}  ● 2"));
+            assert_eq!(row(&mut view, 20).trim_end(), " ○ Efficiency  ● 2");
+            if let Some(writing) = state.writing.take() {
+                writing.await.unwrap();
+            }
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]
@@ -36349,6 +37014,11 @@ mod tests {
         // page did, before its own count.
         let mut opened = app(client.clone());
         opened.bot = "shop.lead".into();
+        opened.tab = tab::Tab::in_rex();
+        assert_eq!(
+            opened.tab_change(),
+            Some((None, "\x1b]2;shop.lead\x07".into()))
+        );
         opened.projects_kept = left.projects_kept.take();
         opened.open_on_picked();
         assert_eq!(opened.counts, Some(shop.counts));
@@ -37552,6 +38222,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 1, &["c1"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock().unwrap().push(asked.clone());
             }
@@ -37696,7 +38369,7 @@ mod tests {
         assert_eq!(app.asks.len(), 1);
         assert!(app.asking().is_none());
         // With nothing typed, the next one asked is answered as ever.
-        app.asked("c1", Some(3), &question);
+        app.asked_at("c1", Some(3), Some(7), &question);
         assert_eq!(app.asking().unwrap().id, "ask:3/c1");
         // One asked while another is being answered takes neither its
         // focus nor what is typed for it.
@@ -37812,7 +38485,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.asked("c0", Some(1), &json!({"question": "Bump it?"}));
+        app.asked_at("c0", Some(1), Some(7), &json!({"question": "Bump it?"}));
         app.quote("Keep the old one.");
         // The row over the composer says it answers, as words would.
         assert!(app.answering_over(80).is_some());
@@ -38374,6 +39047,70 @@ mod tests {
             })
             .collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "in order");
+    }
+
+    /// An ask the tool refused put no question: read again, on the first
+    /// page or an older one, it draws no card and pins nothing, but the
+    /// row of a call that failed; the question asked again after it is
+    /// the one open.
+    #[tokio::test]
+    async fn a_refused_ask_read_again_draws_no_card() {
+        let call = |id: &str| {
+            json!({"type": "function_call", "name": asks::TOOL, "call_id": id,
+                "arguments": ship_it().to_string()})
+        };
+        let refused = json!({"error": {"code": "ask_refused",
+            "detail": "invalid_arguments: one_way is required"}});
+        let items = json!({
+            "1": call("c1"),
+            "2": {"type": "function_call_output", "call_id": "c1", "output": refused.to_string()},
+            "3": call("c2"),
+            "4": {"type": "function_call_output", "call_id": "c2", "output": "{\"asked\": true}"},
+        });
+        for older in [false, true] {
+            let client = daemon_with(items.clone()).await;
+            let mut app = app(client.clone());
+            app.width = 80;
+            let nodes = [1, 2, 3, 4];
+            let turns = nodes.iter().map(|node| (*node, 4)).collect();
+            let page = read_gap(&client, &app.bot.clone(), &nodes, &[]).await;
+            (app.draw_nodes(&nodes, &turns, older, Vec::new(), Some(page))).await;
+            let open: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+            assert_eq!(open, ["ask:4/c2"], "older: {older}");
+            assert!(
+                !app.cards.contains_key(&asks::id(4, "c1")),
+                "older: {older}"
+            );
+            let drawn = drawn(&mut app);
+            let tried = (drawn.iter()).filter(|row| row.starts_with("✗ ")).count();
+            assert_eq!(tried, 1, "older: {older}: {drawn:?}");
+        }
+    }
+
+    /// Live, an ask the tool refused pins no card either.
+    #[tokio::test]
+    async fn a_refused_ask_live_pins_no_card() {
+        let refused = json!({"error": {"code": "ask_refused", "detail": "invalid_arguments"}});
+        let client = daemon_with(json!({
+            "5": {"type": "function_call_output", "call_id": "a4", "output": refused.to_string()},
+        }))
+        .await;
+        let mut app = app(client);
+        app.daemon(turn_event("accepted", 4, json!({}))).await;
+        app.daemon(turn_event(
+            "tool_started",
+            4,
+            json!({"call_id": "a4", "name": "ask", "arguments": ship_it().to_string()}),
+        ))
+        .await;
+        app.daemon(turn_event(
+            "tool_completed",
+            4,
+            json!({"call_id": "a4", "node": 5}),
+        ))
+        .await;
+        assert!(app.asks.is_empty());
+        assert!(app.cards.is_empty());
     }
 
     #[tokio::test]
@@ -40273,6 +41010,7 @@ mod tests {
     async fn the_footer_names_a_profile_only_when_it_is_not_the_seats_own() {
         let client = daemon_with(json!([])).await;
         let mut app = app(client);
+        app.model = "chatgpt/gpt-6.3-astra".into();
         let dir = std::env::temp_dir().join(format!("sonny-footer-profile-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".agents")).unwrap();
         std::fs::write(dir.join(".agents/project.toml"), "name = \"top\"\n").unwrap();
@@ -40280,17 +41018,19 @@ mod tests {
         app.project = Some("top".into());
         assert!(!app.footer_line(140).to_string().contains("lead ·"));
         // Read again once the agent or its folder changes.
-        std::fs::write(
-            dir.join(".agents/project.toml"),
-            "name = \"top\"\nprofile = \"superlead\"\n",
-        )
-        .unwrap();
-        app.bot = "top.lead".into();
-        let text = app.footer_line(140).to_string();
-        assert!(
-            text.contains(&format!(" {} · superlead · ", models::label(&app.model))),
-            "{text}"
-        );
+        for (bot, profile) in [("top.lead", "superlead"), ("top.lead.ops", "superfan")] {
+            std::fs::write(
+                dir.join(".agents/project.toml"),
+                format!("name = \"top\"\nprofile = \"{profile}\"\n"),
+            )
+            .unwrap();
+            app.bot = bot.into();
+            let text = app.footer_line(140).to_string();
+            assert!(
+                text.contains(&format!(" {} · {profile} · ", models::label(&app.model))),
+                "{text}"
+            );
+        }
         // A task, as the daemon keeps the profile it was made in: named
         // only when it is not `task`.
         app.options.store = dir.join("store");
@@ -41368,25 +42108,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the picker opens: {:?}", app.notice);
-    }
-
-    #[tokio::test]
-    async fn a_rebound_gateway_loses_the_model_exception_even_when_listing_fails() {
-        let client = daemon_serving(
-            json!({"alias":{"efforts":["xhigh"],
-            "model_efforts":{"gpt-6.3-astra":["xhigh","max"]}}}),
-            |_| {
-                json!({"providers":{"alias":{"family":"responses","efforts":["xhigh"],
-                "model_efforts":{},"error":"provider_http_503"}}})
-            },
-        )
-        .await;
-        let mut app = app(client);
-        app.model = "alias/gpt-6.3-astra".into();
-        app.effort = Some("xhigh".into());
-        assert_eq!(app.boost_levels(), ["max"]);
-        model_picker(&mut app).await;
-        assert!(app.boost_levels().is_empty());
     }
 
     #[tokio::test]
@@ -42889,6 +43610,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 4, &["a4"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock().unwrap().push(json!(words_sent(asked)));
             }
@@ -42977,7 +43701,7 @@ mod tests {
                     "status": "withdrawn"}]}),
                 _ => json!({"messages": [{"message": 9, "turn": 9, "status": "completed"}]}),
             },
-            _ => json!({}),
+            _ => answer_target(asked, 4, &["a4"]).unwrap_or_else(|| json!({})),
         })
         .await;
         let mut app = app(client);
@@ -44961,9 +45685,11 @@ mod tests {
 
     /// A question asked in turn `turn` as call `call`, with two options.
     fn two_way(turn: i64, call: &str, question: &str) -> asks::Ask {
-        asks::call(&asks::id(turn, call), &json!({"question": question, "why": "w",
+        let mut ask = asks::call(&asks::id(turn, call), &json!({"question": question, "why": "w",
             "options": [{"label": "Yes", "explanation": "e"}, {"label": "No", "explanation": "e"}]}))
-        .unwrap()
+        .unwrap();
+        ask.node = Some(turn);
+        ask
     }
 
     /// A window on `bot` of `project`, following `leads`, with `/status`
@@ -46066,6 +46792,40 @@ mod tests {
         );
     }
 
+    /// An incomplete snapshot mustn't focus a card; a complete absence
+    /// wins even when an old fleet read still holds the positive.
+    #[tokio::test]
+    async fn a_task_pin_needs_current_coverage_and_yields_to_a_same_head_close() {
+        let (client, events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut fleet = Fleet::in_memory(client.clone(), events, "calc", "calc.lead");
+        let mut ask = asks::call("ask:2/q", &ship_it()).unwrap();
+        ask.node = Some(7);
+        fleet.lineage.insert("calc.ask".into());
+        fleet.needs.asked("calc.ask", vec![ask.clone()]);
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        app.fleet = Some(fleet);
+        let (hub, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((hub, Instant::now()));
+        tell.send_modify(|shared| {
+            shared.order.insert("calc".into(), 0);
+            shared.unread.insert("calc.ask".into());
+            shared
+                .above
+                .insert("calc.ask".into(), vec!["calc.lead".into()]);
+            shared.asks.insert("calc.ask".into(), vec![ask]);
+        });
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        tell.send_modify(|shared| shared.unread.clear());
+        app.pin_task_asks();
+        assert_eq!(app.asking().unwrap().id, "ask:2/q");
+        tell.send_modify(|shared| shared.asks.clear());
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        assert_eq!(app.card_count, 1);
+    }
+
     /// A task's question the person's answer was read for stays answered
     /// in its lead's window, however late a read lists it open again: the
     /// daemon takes one answer to an ask, so only an answer still in line
@@ -46638,6 +47398,9 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
         let client = daemon_answering(move |asked| {
+            if let Some(read) = answer_target(asked, 1, &["c1"]) {
+                return read;
+            }
             if asked["op"] == "submit" {
                 seen.lock()
                     .unwrap()
@@ -46869,6 +47632,61 @@ mod tests {
         json!({"question": "Ship it?", "why": "w",
             "options": [{"label": "Now", "explanation": "e"},
                         {"label": "Later", "explanation": "e"}]})
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_target_does_not_spend_its_request_id() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = daemon_answering(move |q| match q["op"].as_str() {
+            Some("history_nodes") => json!({"error":"store_busy","detail":"busy"}),
+            Some("submit") => {
+                seen.lock().unwrap().push(q.clone());
+                json!({"message": 9, "status": "queued"})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.width = 80;
+        app.asked("c1", Some(4), &ship_it());
+        app.input.set("Wait until Friday.");
+        app.submit().await;
+        app.beside_done().await;
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(app.input.trim(), "Wait until Friday.");
+        assert!(app.notice.as_deref().unwrap().contains("answer not sent"));
+        assert!(app.asking().is_none(), "draft answers no other card");
+        let ask = &app.asks[0];
+        let submitted = json!({"bot":app.bot,"prompt":asks::answer(ask,"Now")});
+        answer_once(&app.client, &ask.id, Some(16), submitted)
+            .await
+            .unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["request_id"], asks::request_id(&ask.id, 0));
+        assert_eq!(
+            sent[0]["relates_to"]["target"],
+            json!({"node":16,"call_id":"c1"})
+        );
+    }
+
+    /// A live question has no node on its card. Its call in the
+    /// daemon's history is the target of the answer.
+    fn answer_target(asked: &Value, turn: i64, calls: &[&str]) -> Option<Value> {
+        let history: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| {
+                (
+                    i as i64 + 1,
+                    turn,
+                    json!({"type":"function_call","name":"ask","call_id":call,
+                "arguments":ship_it().to_string()}),
+                )
+            })
+            .collect();
+        history_read(&history, asked)
     }
 
     /// Words for a card answered already come back as the person's own:
@@ -49614,7 +50432,10 @@ mod tests {
     /// returns there too.
     #[tokio::test]
     async fn alt_n_in_the_window_of_the_one_agent_that_needs_you_lands_on_its_card() {
-        let client = daemon_answering(|_| json!({"message": 2, "turn": 2})).await;
+        let client = daemon_answering(|q| {
+            answer_target(q, 1, &["c1"]).unwrap_or_else(|| json!({"message": 2, "turn": 2}))
+        })
+        .await;
         let (mut app, mut terminal, _tell) = asked_and_went_on(client, &["Ship it?"], 40).await;
         assert_eq!(drawn_at(&terminal, "? Ship it?"), None);
         app.key(alt_n()).await;
@@ -51436,11 +52257,17 @@ mod tests {
         let list::Act::Take(at) = picker.list.event(&pressed(KeyCode::Enter)) else {
             panic!()
         };
-        let parts::Target::Code(range) = picker.take(at) else {
+        let parts::Target::Code(pieces) = picker.take(at) else {
             panic!()
         };
-        assert_eq!(&source[range], "  two\n\n");
+        assert_eq!(parts::joined(&source, &pieces), "  two\n\n");
         assert!(app.input.is_empty() && app.staged.is_empty());
+        app.input.set("/parts");
+        app.submit().await;
+        app.beside_done().await;
+        app.key(pressed(KeyCode::Enter)).await;
+        assert_eq!(app.notice.as_deref(), Some("copied"), "as /copy says");
+        assert!(app.parts.is_none() && app.input.is_empty());
         app.input.set("/parts");
         app.submit().await;
         app.zen_view_changed();
@@ -53934,6 +54761,14 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         };
+        // Either choice on first launch from home needs the full name,
+        // not `--lead lead`, which would resolve against home.
+        for lead in ["Code.lead", "app.lead"] {
+            let window = std::sync::Mutex::new(given(&[]));
+            remember_agent(&window, lead);
+            let restart = reopen_from(&window.into_inner().unwrap(), lead);
+            assert_eq!(restart[..3], ["sonny", "--agent", lead]);
+        }
         // Opened by the setting, as `--agent NAME`: reopened on the agent
         // by its name, whatever folder the terminal is in.
         let again = reopen_from(&given(&["--no-sound", "--agent", "work.lead"]), "work.lead");
@@ -54306,7 +55141,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
-            node: None,
+            node: Some(7),
         }];
         let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
@@ -54679,6 +55514,226 @@ mod tests {
         );
     }
 
+    // The page has no card yet. The full read was already started
+    // beside the window, and can finish before or after a send.
+    fn delayed_voice(
+        app: &mut App,
+    ) -> tokio::sync::oneshot::Sender<Option<(needs::Read, needs::Settled)>> {
+        app.bot = "shop.fix".into();
+        let (go, delay) = tokio::sync::oneshot::channel();
+        app.asks_reading = Some(AsksReading {
+            job: tokio::spawn(async move { delay.await.unwrap() }),
+            again: false,
+        });
+        app.voice_landed = Some(VoiceLanding {
+            calls: vec![("t1".into(), "Wait until Friday.".into())],
+            target: VoiceTarget::Unclear,
+        });
+        go
+    }
+
+    #[tokio::test]
+    async fn switched_speech_waits_for_the_destination_and_goes_once() {
+        for question in [true, false] {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let history = asked_history(false, false);
+            let mut app = app(daemon_answering(move |q| {
+                if q["op"] == "submit" {
+                    seen.lock().unwrap().push(q.clone());
+                    return json!({"message": 9, "status": "queued"});
+                }
+                history_read(&history, q).unwrap_or_default()
+            })
+            .await);
+            let (voice, mut hear, _say) = mock_voice();
+            app.voice = Some(voice);
+            let go = delayed_voice(&mut app);
+            assert!(!app.voice_send_landed());
+            assert!(app.staged.is_empty());
+            let mut read = needs::Read::default();
+            if question {
+                let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
+                ask.node = Some(16);
+                read.seen.asks.push(ask);
+            }
+            go.send(Some((read, vec![]))).unwrap();
+            asks_read(&mut app).await;
+            assert!(app.voice_send_landed());
+            assert!(!app.voice_send_landed());
+            app.beside_done().await;
+            assert_eq!(told(&mut hear).await["id"], "t1");
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["bot"], "shop.fix");
+            assert_eq!(sent[0]["spoken"], true);
+            if question {
+                assert_eq!(
+                    sent[0]["relates_to"]["target"],
+                    json!({"node":16,"call_id":"c1"})
+                );
+                assert!(app.asking().is_none());
+            } else {
+                assert_eq!(sent[0]["prompt"], "Wait until Friday.");
+                assert!(sent[0]["relates_to"].is_null());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_speech_comes_back_when_the_read_cannot_decide() {
+        for why in [
+            "failed",
+            "canceled",
+            "disconnected",
+            "switched",
+            "answered",
+            "ambiguous",
+            "closed",
+            "again",
+        ] {
+            let mut app = app(daemon_answering(|_| json!({})).await);
+            let (voice, mut hear, _say) = mock_voice();
+            app.voice = Some(voice);
+            let go = delayed_voice(&mut app);
+            let ask = two_way(4, "c1", "Ship it?");
+            let mut read = needs::Read::default();
+            read.seen.asks.push(ask.clone());
+            let mut settled = vec![];
+            match why {
+                "canceled" => app.asks_reading.as_ref().unwrap().job.abort(),
+                "disconnected" => {
+                    app.input.set("New words");
+                    app.dropped();
+                    assert!(app.voice_send_landed());
+                }
+                "switched" => {
+                    app.switch_window("shop.next".into());
+                    assert!(!app.quit && app.switch_to.is_none());
+                }
+                "again" => {
+                    app.switch_command("shop.next");
+                    assert!(app.switch_reading.is_none());
+                }
+                "ambiguous" => read.seen.asks.push(two_way(5, "c2", "Tag it?")),
+                "closed" => {
+                    read.seen.asks.clear();
+                    settled.push((16, "c1".into(), asks::State::Withdrawn("closed".into())));
+                }
+                _ => {}
+            }
+            if why != "canceled" {
+                go.send((why != "failed").then_some((read, settled)))
+                    .unwrap();
+            }
+            asks_read(&mut app).await;
+            if why == "answered" {
+                app.settle(&ask.id, asks::State::Answered("Now".into()));
+                app.settle_asks();
+            }
+            app.reread_own_asks();
+            app.voice_send_landed();
+            assert!(!app.voice_send_landed());
+            assert_eq!(
+                app.input.trim(),
+                if why == "disconnected" {
+                    "Wait until Friday.\nNew words"
+                } else {
+                    "Wait until Friday."
+                }
+            );
+            assert!(app.asking().is_none());
+            assert!(app.staged.is_empty());
+            let result = told(&mut hear).await;
+            assert_eq!(result["id"], "t1");
+            assert!(result["content"].as_str().unwrap().starts_with("not sent"));
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_speech_returns_before_a_queued_reread_can_send_it() {
+        for canceled in [false, true] {
+            let mut app = app(daemon_answering(|_| json!({"relations": []})).await);
+            let (voice, mut hear, _say) = mock_voice();
+            app.voice = Some(voice);
+            let go = delayed_voice(&mut app);
+            app.asks_bring(false);
+            assert!(app.asks_reading.as_ref().unwrap().again);
+            if canceled {
+                app.asks_reading.as_ref().unwrap().job.abort();
+            } else {
+                go.send(None).unwrap();
+            }
+            while !app.asks_in().await {
+                tokio::task::yield_now().await;
+            }
+            // The replacement is running before the window next checks
+            // for unread cards. The words must already be back.
+            assert!(app.asks_reading.is_some());
+            assert_eq!(app.input.trim(), "Wait until Friday.");
+            let result = told(&mut hear).await;
+            assert_eq!(result["id"], "t1");
+            assert!(result["content"].as_str().unwrap().starts_with("not sent"));
+            app.reread_own_asks();
+            asks_read(&mut app).await;
+            assert!(!app.own_asks_unread);
+            assert!(!app.voice_send_landed());
+            assert!(app.staged.is_empty());
+            assert_eq!(app.input.trim(), "Wait until Friday.");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_send_cannot_pass_switched_speech() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let (voice, mut hear, mut say) = mock_voice();
+        app.voice = Some(voice);
+        let go = delayed_voice(&mut app);
+        helper_says(
+            &mut app,
+            &mut say,
+            &[
+                json!({"type":"heard", "text":"One more thing."}),
+                json!({"type":"tool", "id":"t2", "name":"send","input":{}}),
+            ],
+        )
+        .await;
+        let read = Seen {
+            asks: vec![two_way(4, "c1", "Ship it?")],
+        };
+        go.send(Some((read.into(), vec![]))).unwrap();
+        asks_read(&mut app).await;
+        assert!(app.voice_send_landed());
+        assert_eq!(app.input.trim(), "Wait until Friday.\nOne more thing.");
+        assert_eq!(told(&mut hear).await["id"], "t1");
+        assert_eq!(told(&mut hear).await["id"], "t2");
+        assert!(app.staged.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_read_overtaking_switched_speech_is_the_one_that_counts() {
+        let history = asked_history(false, false);
+        let mut app = app(daemon_answering(move |q| match q["op"].as_str() {
+            Some("submit") => json!({"message":9,"turn":9}),
+            Some("relations") => json!({"relations":[opened("shop.fix",16,"c1",4)]}),
+            _ => history_read(&history, q).unwrap_or_default(),
+        })
+        .await);
+        let (voice, mut hear, _say) = mock_voice();
+        app.voice = Some(voice);
+        let go = delayed_voice(&mut app);
+        // A newer read replaced the empty one. The empty result must
+        // never give the held speech permission to go as a message.
+        go.send(Some((needs::Read::default(), vec![]))).unwrap();
+        app.asks_bring(true);
+        assert!(!app.voice_send_landed());
+        asks_read(&mut app).await;
+        assert_eq!(app.asking().unwrap().id, "ask:4/c1");
+        assert!(app.voice_send_landed());
+        app.beside_done().await;
+        assert_eq!(told(&mut hear).await["content"], "answered");
+    }
+
     #[tokio::test]
     async fn voice_stays_on_across_a_switch_and_talks_to_the_next_agent() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -54703,7 +55758,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
-            node: None,
+            node: Some(12),
         };
         left.asks = vec![ask.clone()];
         let (voice, mut hears, mut says) = mock_voice();
@@ -54762,7 +55817,7 @@ mod tests {
         // A fork keeps its source's question IDs and takes its own
         // answers: its question is told anew, and the words held for it
         // answer it, as words typed here would.
-        next.asks = vec![ask];
+        next.take_asks(Seen { asks: vec![ask] }.into(), Vec::new());
         next.voice_tell();
         assert!(
             told(&mut hears).await["text"]
@@ -54777,6 +55832,10 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["relates_to"]["target"],
+            json!({"node": 12, "call_id": "c1"})
+        );
         assert_eq!(
             (sent[0]["bot"].as_str(), sent[0]["prompt"].as_str()),
             (

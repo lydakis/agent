@@ -394,7 +394,11 @@ any past those as `other`. A `hello` may add a `label` (1 to 128 bytes, no
 control characters) saying which one of its program the session is, as
 Sonny's window gives the agent it shows; a client library gives it on each
 connection once it has one, and a `hello` said again names the session
-anew. `connections` lists each open session, in the order they opened,
+anew. From protocol 128 a `hello` may say `"priority":"bots"`: the
+session's reads are bots' and take bots' reader seats (see
+[observation reads](#observation-reads)), as Sonny's tool host says;
+without it they are a person's. A bot's own socket's are bots' however
+it says hello. `connections` lists each open session, in the order they opened,
 with its `session` id, `program`, `label` when it gave one, and its own
 `count`, `held_ms`, `waited_ms` and `delivered`; a session's row goes as it
 closes, and `programs` keeps counting every session's requests, open or
@@ -700,7 +704,7 @@ keeps what it started with; the next start takes a change.
 | `--max-pending` | Submissions waiting to start: queued behind a bot's own work or ready for a slot, daemon-wide. A submission that would wait past the bound answers `pending_limit` and writes nothing; one that starts at once is never refused by it. | none |
 | `--max-pending-bytes` | UTF-8 bytes of those waiting submissions: their prompts and the words they quote, which wait with them. | none |
 | `--max-input-bytes` | Bytes of request lines every session together has read and the daemon has not yet taken up. A line is read on credit for its first 4 KiB, and one that goes on waits for credit for the longest line (8 MiB) at once and gives back what it did not use, so readers never each hold part of what they need; an eighth of the bound is kept for lines that end within 4 KiB, so interrupts, renewals and status reads get in while long submits wait. At least one longest line and its reserve. Zero is unbounded. | a sixteenth of physical memory, at least 64 MiB |
-| `--max-readers` | Most store reader connections, each on its own thread and opened as reads wait for one, for the reads clients ask for that decide nothing ([observation reads](#observation-reads)), which take all but one, and for turns' own reads. At least 1. | one per logical CPU |
+| `--max-readers` | Most store reader connections, each on its own thread and opened as reads wait for one, for the reads clients ask for that decide nothing ([observation reads](#observation-reads)), whose bots' reads take all but one, and for turns' own reads; a person's reads may open one more. At least 1. | one per logical CPU |
 | `--max-load` | The 1-minute load average at which new foreground and background commands wait while one of the daemon's is running, as make's `-l`: never while none is, so a loaded machine slows the fleet and never stops it, and `--max-processes` stays the bound behind it. One thread reads the load each second; waiters hold no slot, go in the order they came, and take a freed slot only if the gate still admits them. A call that would be refused (forbidden, asked about with no gate, an escape no gate allows) is answered at once, never held; a gated one waits for its verdict instead, so a denial comes back as soon as it is given, and one allowed starts then. A round's calls that run together are let in or held whole. A foreground command held past 1.5 s parks its turn before the call (or the batch it starts with) starts: one commit, `turn_waiting` with `{call_id, load: true, deadline_ms}` (also its view's `waiting_on`), no task, no active slot, and it survives restart. The gate's next admitting reading wakes every parked turn once the load falls, or the oldest alone on a loaded machine where none of the daemon's commands runs; a turn whose round has a later gated call is woken at that call's lapse too. A fraction is kept. Zero is no gate. Reported in `ready` as `limits.load`, `null` for none (protocol 44). | none (the agent CLI passes `cpus * 2`) |
 | `--max-connecting` | Provider requests awaiting response headers, a Bedrock Runtime call's body digest included. Established streams are not capped. Both providers hold headers until the first token, so a permit is held for the whole time to first token; a bound of N caps throughput at N calls per first-token latency. | none |
 | `--stall-timeout` | How long an established provider stream may go without a content frame before the attempt fails as `provider_stream_stalled` and is retried. Keepalives do not count; a connection that sends no bytes at all, keepalives included, fails sooner, after 2 minutes. Whole seconds, `1s` to `24h`. `[daemon] stall_timeout` in `~/.agent/config.toml` sets it, as a duration such as `"15m"`. | `10m` |
@@ -788,34 +792,10 @@ A model reference is `PROVIDER/MODEL`. A provider spec is
 | `responses` | OpenAI Responses API, streaming SSE | `openai` → `https://api.openai.com/v1`, `OPENAI_API_KEY`; `openrouter` → `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`; `chatgpt` → `https://api.openai.com/v1`, the ChatGPT plan login `agent login chatgpt` saved; `bedrock-openai` → `https://bedrock-mantle.{region}.api.aws/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK`; `bedrock-openai-runtime` → `https://bedrock-runtime.{region}.amazonaws.com/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 | `anthropic` | Anthropic Messages API, streaming SSE | `anthropic` → `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`; `bedrock` → `https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 
-**GPT-6.3 Astra** (reviewed 2026-12-12). The exact id is
-`openai/gpt-6.3-astra` or `chatgpt/gpt-6.3-astra` at the OpenAI endpoint,
-and `openrouter/openai/gpt-6.3-astra` at OpenRouter. All three take the
-additional fixed effort `max`. Fast (`service_tier: priority`) is in the
-built-in list for the first two only; no built-in Ultrafast. Sources:
-[OpenAI model card](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
-and [Fast](https://developers.openai.com/api/docs/guides/fast-mode),
-[Codex catalog](https://github.com/openai/codex/blob/90404dfbbcb0f7e4f277a34cf47c63aa71b6f60b/codex-rs/models-manager/models.json)
-for the ChatGPT defaults, not a promise of
-[plan access](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference),
-and [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
-(`reasoning.supported_efforts`; its separate batch-only entries are not
-listed as Responses models). [Bedrock](BEDROCK.md#gpt-63-astra) has
-different ids and no such options by default. No Persistent mode, audio
-or video input here; Persistent is not an effort level.
-
-Protocol 126: `ready.providers.NAME.model_efforts` and the same field in
-`provider_models` map exact model ids to the full allowed effort list
-where it differs from `efforts`. Look up the entire id after the first
-slash. This describes request options, not which ids an account lists.
-The new options require the canonical HTTPS endpoint on every instance
-of a binding, independent of its name. Keep accounts that serve different
-models under separate names: discovery asks the first instance.
-The daemon checks an override with the model and effort it would use,
-including an inherited effort. When moving from a bot at `max` to a model
-without it for a turn, pass an effort that model takes. A queued turn
-checks again at start. An incompatible fallback or summarizer call fails
-rather than sending an unsupported level.
+Protocol 127: use `ready.providers.NAME.efforts` or `provider_models`'s
+`efforts` for the whole family. The provider decides whether a given model
+accepts the requested level. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
+separates batch-only entries; they are not listed as Responses models.
 
 A Responses request carries the bot's instructions as the input's first
 item, a `developer` message, rather than in the top-level `instructions`
@@ -872,7 +852,7 @@ its own order: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (with
 binding and waited on at most three seconds. Keys the CLI cannot resolve
 by then (no login yet, an expired SSO session, a stalled CLI) do not stop
 the daemon: the binding's `ready.providers` entry (its `family`, `url`,
-`transport`, its default `efforts`, `model_efforts` exceptions, `speeds`, the models its
+`transport`, the `efforts` its family takes, `speeds`, the models its
 built-in list names with the tiers each serves faster than standard, and
 whether it offers `web_search`) carries `unresolved` with
 the reason (its detail clipped to 200 bytes), and its next call resolves
@@ -1068,7 +1048,7 @@ to recognize arbitrary encodings of secrets or unknown credentials.
 History items are stored in the family's native encoding and streamed into
 requests by reference, without translation. A bot is therefore bound to its
 provider family at creation; `create` accepts `model`, `instructions`, and
-`effort` (`low`, `medium`, `high`, `xhigh`, and on Anthropic and supported GPT-6.3 Astra routes `max`), and a
+`effort` (`low`, `medium`, `high`, `xhigh`, `max`), and a
 fork inherits its source's binding.
 A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
@@ -1309,6 +1289,21 @@ stay as they are.
 `effort` (`low`, `medium`, `high`, `xhigh`, `max`) maps to Responses
 `reasoning.effort` with summaries requested, and to Anthropic adaptive thinking
 (`thinking.type: adaptive` with summarized display) plus `output_config.effort`.
+Both families offer these levels; the model decides which it accepts.
+A Responses validation error (HTTP 400 or 422 or in-stream) naming
+`reasoning.effort` or `effort` in `param` is final as `provider_effort_refused`.
+A generic 400 may retry without replayed reasoning; it keeps the requested
+level. Message wording never identifies an effort refusal.
+
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+(checked 2026-12-12) is `openai/gpt-6.3-astra`, `chatgpt/gpt-6.3-astra`
+or `openrouter/openai/gpt-6.3-astra`. The model supports fixed efforts through
+`max`. The OpenAI API speed catalog lists [Fast](https://developers.openai.com/api/docs/guides/fast-mode)
+(priority); the ChatGPT
+plan uses its own catalog and listing. [Bedrock](BEDROCK.md#gpt-63-astra)
+uses the profile or model id it lists. These are fixed efforts, not the
+separate experimental Persistent API.
+
 A turn at another effort than its bot's, on a model that takes a change of
 effort inside the conversation, keeps the bot's effort on every request, so
 the history's cache holds: where each turn whose effort differs from the one
@@ -1330,8 +1325,7 @@ holds (schema 113: the prompt node keeps its turn's effort, so a fork keeps
 it after its source is deleted), the same every time, so they stay in place.
 On a model that takes marks, a window and a summary's copy of it keep room
 for its marks within `context_bytes` and `context_items`, each at the
-longest mark's size. A historical level the current model does not take,
-as `max` from before a switch to GPT-6.2 Astra, runs at the bot's own. A prompt from
+longest mark's size. A `max` mark survives a family switch. A prompt from
 before schema 113 holds no effort and gets no mark, as its request had
 none; the migration gives a turn still running or parked its own. Other models, a
 fallback to one, and a bot without an effort of its own run the turn at its
@@ -1370,7 +1364,8 @@ One process uses a Tokio I/O runtime with one scheduler thread, one shared reqwe
 client, and asynchronous agent tasks. Each client session drains its output
 independently (a thread for stdio, a task per socket). Durable mode adds one
 storage worker for all bots, a pool of storage readers (one open when
-quiet, at most `--max-readers`), and one reader per session.
+quiet, at most `--max-readers` and one more for a person's reads), and one
+reader per session.
 These are threads and tasks, not one process per bot. A storage reader is a
 SQLite connection of its own in query-only mode on its own thread; it serves
 reads whose result is bytes for a caller, today the batches of context items
@@ -1509,17 +1504,27 @@ operations.
 Reads that decide nothing run beside the service loop, not in it:
 `history_nodes`, `history_items`, `history_search`, `turns`, `bots`,
 `events`, `message_pairs`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
-connections (at most `--max-readers`, one per logical CPU by default; WAL
+connections (at most `--max-readers`, one per logical CPU by default, and
+one more for a person's reads, below; WAL
 readers do not block each other or the writer). One reader opens with the
 store; another opens when a read is queued with no reader free to take
 it, and one past the first closes after 30 seconds without a read, so a
 quiet daemon holds one and a busy one widens on its own. The readers that
 are open share one 2 MiB page cache budget equally: an idle reader takes
 its new share as soon as one opens or closes, a busy one as its read ends
-(`stats` shows the shares held as `readers.cache_kib`). They take at most all but one of
-the connections, the rest waiting in the order they came, so a turn's own
-reads (its context, a compaction plan) always find one free, as Kubernetes'
-API Priority and Fairness keeps seats for each priority level. Meanwhile the loop serves every other
+(`stats` shows the shares held as `readers.cache_kib`). As Kubernetes'
+API Priority and Fairness keeps seats for each priority level, every read
+is a person's or bots': a person's when the session that asked for it
+is (a window's, a command line's), bots' otherwise (a turn's own, a bot's
+own socket's, a session whose `hello` said `"priority":"bots"`, and the
+daemon's own chores). Bots' observation reads and follows' replay pages
+take at most all of the connections but one, the rest waiting in the order
+they came, so a turn's own reads (its context, a compaction plan) always
+find one free, and bots' reads together take at most all of them. A
+person's reads may take one seat and one connection more, a reader opening
+for them if need be, so a window's read never waits for bots' reads to
+end, however long a history search runs, and bots keep every reader they
+had. Meanwhile the loop serves every other
 session, so one client's deep history read or search across every bot
 holds up no other client's submit, interrupt or pause. The session that
 asked waits for its read's answer before its next request is taken, so its
@@ -1752,6 +1757,22 @@ pass `next_before` as `before` for older ones. Like `usage` it reads off the
 dispatch path. Sonny's commons uses it to find a bot whose history touches a new
 thread.
 
+A bot's search reads the history index (schema 128) where it has one: the
+daemon keeps every node's view, as `history_read` pages it, in an FTS5
+trigram index without positions in a file beside the store, `STORE-index`,
+written in node ID order by a thread of its own that the store wakes after
+its commits, never by a turn's commit.
+A search reads the nodes past the index's reach as before and asks the index
+for the rest, so an old ID is one call however far back it is. It answers
+exactly as the walk does: the index names the nodes holding every three
+characters of the query, and each node's view decides. A query under three
+characters walks, and a page ends at a turn's start after 65,536 nodes the
+index names (they are every bot's), as a walk's ends after 64 MiB read. A
+freed node's ID is never another's, so an indexed row stays true. A store
+brought forward is indexed in the background while its searches walk;
+release/store_down.py removes the index on the way back and when it puts a
+copy back, and the daemon builds it again. A pattern's search still walks.
+
 `history_nodes` lists immutable node references in a bot's lineage, newest first,
 including inherited fork history. `from` is an inclusive node ID and defaults to
 the current head. The response contains `nodes: [{node: ID, turn: TURN_ID}, ...]` and
@@ -1836,8 +1857,7 @@ does not, and each is one op:
   10 seconds each and 15 for the whole request) and
   answers `providers.NAME.models` as `{id, name?, context_tokens?,
   output_tokens?}`, or `providers.NAME.error` for a provider that would not
-  list, each with `providers.NAME.family`, `providers.NAME.efforts` and
-  `providers.NAME.model_efforts` as the
+  list, each with `providers.NAME.family` and `providers.NAME.efforts` as the
   daemon binds it now, and a listing that answered with
   `providers.NAME.speeds`: `ready`'s, with what the listing says of the
   tiers of the models it offers over them (an entry's `service_tiers`, as
@@ -2486,7 +2506,10 @@ the message's number and handle at once, and `wait`, `messages`, and
   going unheard; one that arrives after the last boundary starts as an
   ordinary turn when its place in the line comes, as does a steer on an idle
   bot. Waiting on a steer's handle resolves at absorption; wait on its `turn`
-  for the answer. Rounds spent on steers count toward the turn's round limit.
+  for the answer. Steers taken together wake a parked wait once. Neither
+  their wake-ups nor a result collected as the turn resumed can end a
+  later wait in that turn. Rounds spent on steers count toward the turn's
+  round limit.
   A steer joins whatever workspace, model, effort or speed it names, as Codex
   steers any input into its running turn: the turn goes on with its own,
   and each message records the effort it ran at. What the steer named
@@ -4425,7 +4448,8 @@ a client's call when its client yields it (`yield_call`, below; Sonny's
 on someone rather than on work still ends on a steer at once: a `wait`
 (`steered: true`, its handles pending), a call waiting for its approval,
 and a client's call one of whose steps waits on a gate, each lifted to
-the background as before; parked, a steer resumes the turn only for
+the background as before (one its client yields is yielded, protocol
+129); parked, a steer resumes the turn only for
 those, and a step that starts waiting on a gate while a steer waits wakes
 it (or the live turn) then. What a client may yield is declared
 `"yields": true` in place of `lift`.
@@ -4449,6 +4473,27 @@ call ends; a lifted call's steps keep theirs the same way. Only a waiting
 call of a tool declared `yields` (protocol 92; `lift` before) yields: any
 other tool's is `call_not_yieldable`, and one answered, lifted or out of time already is
 `no_pending_call`.
+
+Protocol version 129 has a steer yield such a call where it lifted it:
+a call of a tool declared `yields`, one of whose steps waits on a gate,
+is no longer answered with the bare `{"handle","background":true,
+"steered":true,"waits_for":"answer"}`, which told the model nothing of
+what the script had done, so it learned which of a script's sends had
+gone only from a later `wait`. The daemon writes `yield_asked`
+`{call_id}`, once a call, for its client to yield it with `yield_call`
+and its output so far, as a time-slice yield does, and the turn waits for
+that, live or parked, as for the call's answer. Codex's code mode does
+the same: a message arriving mid-turn cancels the turn's `preempt`
+token, and a running cell watching it yields early with the ordinary
+yield result (checked 2026-12-12: `core/src/session/turn.rs`
+`watch_user_input`, `code-mode/src/grpc_session/operations.rs`
+`watch_yield`). The step keeps its place at its gate, as a lifted call's
+does. A call of any other tool, with no output of its own to yield, is
+lifted as before. The daemon asks over the event stream its client
+already reads (`call_lifted`, `lifted_ended`) rather than through the
+step's own `approve_step` reply, which must stay open for the verdict;
+a client that never yields leaves the call to yield on its own time, as
+Codex's older code-mode hosts do.
 
 Protocol version 85 also gives `wait` `terminate: true`: each handle,
 every one a `proc:N` (a `BOT/N` is `invalid_handle`), is stopped first as

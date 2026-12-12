@@ -326,8 +326,11 @@ pub struct Screen {
     width: usize,
     /// How many rows the view is scrolled up from the newest.
     back: usize,
-    /// How many rows tall the view was drawn last; none before its first
-    /// draw, as after a repaint.
+    /// Reading above the open reply, even if hiding it let every written
+    /// row fit and brought `back` to zero.
+    reading_live: bool,
+    /// The last height to anchor a resize against; none before the first
+    /// draw or when following an open reply that took space below.
     tall: Option<usize>,
     /// Where the rows were drawn last, the first one drawn there, and
     /// how many.
@@ -1385,6 +1388,7 @@ impl Screen {
 
     /// Back to the newest rows.
     pub fn latest(&mut self) {
+        self.reading_live = false;
         self.back = 0;
     }
 
@@ -1396,6 +1400,21 @@ impl Screen {
     /// How many rows the view is up from the newest.
     pub fn back(&self) -> usize {
         self.back
+    }
+
+    /// Whether the person is reading above the newest words.
+    pub fn reading(&self) -> bool {
+        self.back > 0 || self.reading_live
+    }
+
+    /// Record the reply under the rows just drawn. Scrolling away from
+    /// it gives its room back to the history: not a resize, which would
+    /// subtract those rows from the scroll and could undo it altogether.
+    pub fn live_below(&mut self, hidden: bool, rows: usize) {
+        self.reading_live = hidden;
+        if rows > 1 {
+            self.tall = None;
+        }
     }
 
     /// The view `back` rows up from the newest, as it was before the rows
@@ -1759,6 +1778,9 @@ impl Screen {
     pub fn scroll(&mut self, rows: isize) {
         let most = self.most(self.area.height as usize);
         self.back = self.back.saturating_add_signed(rows).min(most);
+        if rows < 0 && self.back == 0 {
+            self.reading_live = false;
+        }
     }
 
     /// The view shows the first row drawn: as far back as it goes.
@@ -1830,7 +1852,7 @@ impl Screen {
         }
         self.wrapped = self.rows.len();
         let relaid = std::mem::take(&mut self.relaid);
-        if self.back > 0 && before > 0 {
+        if self.reading() && before > 0 {
             self.back =
                 (self.back.saturating_add(self.shown.len() - before)).saturating_sub(relaid);
         }

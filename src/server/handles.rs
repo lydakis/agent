@@ -77,6 +77,16 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Why a parked turn may go on. The same turn can park again before
+/// the run loop has a slot for a second wake-up from its earlier park.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeFor {
+    Time,
+    Signal,
+    Steer,
+    Wait(u64),
+}
+
 /// What to do once every handle has resolved.
 #[derive(Clone)]
 pub enum Completion {
@@ -177,7 +187,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct Handles {
     inner: Arc<Mutex<Inner>>,
-    resume: mpsc::UnboundedSender<(String, i64)>,
+    resume: mpsc::UnboundedSender<(String, i64, WakeFor)>,
     /// Told when the schedule's first entry comes sooner, or a step is
     /// stepped: the run loop's sleep is out of date.
     sooner: Arc<tokio::sync::Notify>,
@@ -187,7 +197,7 @@ pub struct Handles {
 }
 
 impl Handles {
-    pub fn new(resume: mpsc::UnboundedSender<(String, i64)>) -> Self {
+    pub fn new(resume: mpsc::UnboundedSender<(String, i64, WakeFor)>) -> Self {
         let sooner: Arc<tokio::sync::Notify> = Default::default();
         let inner = Inner {
             sooner: sooner.clone(),
@@ -417,7 +427,7 @@ impl Handles {
 
     fn resolve_locked(
         inner: &mut Inner,
-        resume: &mpsc::UnboundedSender<(String, i64)>,
+        resume: &mpsc::UnboundedSender<(String, i64, WakeFor)>,
         waiter: Waiter,
         handle: &str,
         result: Arc<Value>,
@@ -460,13 +470,13 @@ impl Handles {
 
     fn complete_locked(
         inner: &mut Inner,
-        resume: &mpsc::UnboundedSender<(String, i64)>,
+        resume: &mpsc::UnboundedSender<(String, i64, WakeFor)>,
         waiter: Waiter,
     ) {
-        let completion = inner.waiters[&waiter].completion.clone();
-        match completion {
+        let waiting = &inner.waiters[&waiter];
+        match waiting.completion.clone() {
             Completion::Resume { bot, turn } => {
-                let _ = resume.send((bot, turn));
+                let _ = resume.send((bot, turn, WakeFor::Wait(waiting.generation)));
             }
             // Consumed by its answer, as a request is.
             Completion::Step => {
@@ -609,7 +619,7 @@ impl Handles {
 
     /// Whether `waiter` is still registered as `generation`: not answered,
     /// expired, let go with its session, or registered again since.
-    fn registered(&self, waiter: Waiter, generation: u64) -> bool {
+    pub(super) fn registered(&self, waiter: Waiter, generation: u64) -> bool {
         (self.inner.lock().unwrap().waiters.get(&waiter))
             .is_some_and(|w| w.generation == generation)
     }
@@ -660,7 +670,7 @@ impl Handles {
     pub async fn settle_stored(
         &self,
         reader: &Reader,
-        seats: Option<&tokio::sync::Semaphore>,
+        seats: Option<&super::lane::Seats>,
         waiter: Waiter,
         generation: u64,
         handles: Vec<String>,
@@ -670,7 +680,7 @@ impl Handles {
                 return;
             }
             let seat = match seats {
-                Some(seats) => Some(seats.acquire().await.expect("seats are never closed")),
+                Some(seats) => Some(seats.take().await),
                 None => None,
             };
             for (text, found) in self.stored(reader, batch.to_vec()).await {
@@ -826,7 +836,7 @@ impl Handles {
     /// Report unresolved handles as pending and complete the waiter.
     fn expire_locked(
         inner: &mut Inner,
-        resume: &mpsc::UnboundedSender<(String, i64)>,
+        resume: &mpsc::UnboundedSender<(String, i64, WakeFor)>,
         waiter: Waiter,
     ) {
         let Some(waiting) = inner.waiters.get_mut(&waiter) else {
@@ -848,7 +858,11 @@ impl Handles {
     /// Resume a parked turn whose wake-up is not a handle: a verdict for
     /// the call it parked on. The service checks it is still parked there.
     pub fn wake(&self, bot: String, turn: i64) {
-        let _ = self.resume.send((bot, turn));
+        let _ = self.resume.send((bot, turn, WakeFor::Signal));
+    }
+
+    pub fn steer(&self, bot: String, turn: i64) {
+        let _ = self.resume.send((bot, turn, WakeFor::Steer));
     }
     /// Consume a parked turn's results when it resumes.
     pub fn take(&self, turn: i64) -> BTreeMap<String, Arc<Value>> {
@@ -1127,7 +1141,10 @@ mod tests {
         assert_eq!(handles.inner.lock().unwrap().schedule.len(), 1);
         // The wait's deadline gives up on what is pending, and resumes it.
         assert!(handles.take_due(100).is_empty());
-        assert_eq!(resumed.try_recv().unwrap(), ("Bob".into(), 1));
+        assert_eq!(
+            resumed.try_recv().unwrap(),
+            ("Bob".into(), 1, WakeFor::Wait(1))
+        );
         let inner = handles.inner.lock().unwrap();
         assert!(inner.schedule.is_empty() && inner.lapses.is_empty());
     }
