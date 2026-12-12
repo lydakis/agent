@@ -32000,6 +32000,9 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
         let client = daemon_answering(move |request| {
+            if request["op"] != "submit" {
+                return json!({});
+            }
             let mut requests = seen.lock().unwrap();
             requests.push(request.clone());
             json!({"message": requests.len() + 1, "status":"queued"})
