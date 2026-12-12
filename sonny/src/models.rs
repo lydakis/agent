@@ -9,7 +9,9 @@ pub struct Picker {
     /// Typed to narrow the list.
     pub filter: String,
     pick: usize,
-    /// Each provider's effort levels, no effort first: its default.
+    /// Each provider's effort levels, no effort first: its default; and
+    /// by `provider/id`, those of a model that also runs in persistent
+    /// mode.
     efforts: std::collections::HashMap<String, Vec<Option<String>>>,
     /// The effort picked; the picked model's provider default when that
     /// provider has no such level.
@@ -90,6 +92,15 @@ impl Picker {
                         .map(|e| Some(e.to_owned())),
                 )
                 .collect::<Vec<_>>();
+            let persistent = match &answer["persistent"] {
+                Value::Null => &providers[name.as_str()]["persistent"],
+                models => models,
+            };
+            for model in (persistent.as_array().into_iter().flatten()).filter_map(Value::as_str) {
+                let mut levels = levels.clone();
+                levels.push(Some("persistent".to_owned()));
+                efforts.insert(format!("{name}/{model}"), levels);
+            }
             efforts.insert(name.clone(), levels);
         }
         models.retain(|m| m == current || !hidden.contains(m));
@@ -120,13 +131,17 @@ impl Picker {
         }
     }
 
-    /// The effort levels of the picked model's provider, no effort first.
+    /// The effort levels of the picked model, no effort first: its
+    /// provider's, and persistent where it runs in that mode.
     fn levels(&self) -> &[Option<String>] {
         let shown = self.shown();
-        let provider = (shown.get(self.at()).copied())
-            .and_then(provider)
-            .unwrap_or_default();
-        self.efforts.get(provider).map_or(&[None], Vec::as_slice)
+        let model = shown.get(self.at()).copied().unwrap_or_default();
+        let provider = provider(model).unwrap_or_default();
+        (self
+            .efforts
+            .get(model)
+            .or_else(|| self.efforts.get(provider)))
+        .map_or(&[None], Vec::as_slice)
     }
 
     /// Where the effort picked is among the picked model's levels.
@@ -449,6 +464,36 @@ mod tests {
             Some(("anthropic/claude-opus-5-5".into(), None))
         );
         assert_eq!(listed.speed, "standard");
+    }
+
+    #[test]
+    fn persistent_is_offered_on_the_models_its_provider_lists_alone() {
+        let providers = json!({
+            "openai": {"family": "responses", "efforts": ["low", "max"], "persistent": ["gpt-6.3-astra"]},
+            "bedrock-openai": {"family": "responses", "efforts": ["low", "max"], "persistent": []},
+        });
+        let listing = json!({"providers": {
+            "openai": {"models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.2-astra"}]},
+            "bedrock-openai": {"models": [{"id": "openai.gpt-6.3-astra"}]},
+        }});
+        let levels = |model: &str| {
+            let picker = Picker::new(&listing, &providers, &Default::default(), model, None);
+            picker.levels().to_vec()
+        };
+        let named = |levels: &[&str]| {
+            std::iter::once(None)
+                .chain(levels.iter().map(|l| Some((*l).to_owned())))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            levels("openai/gpt-6.3-astra"),
+            named(&["low", "max", "persistent"])
+        );
+        assert_eq!(levels("openai/gpt-6.2-astra"), named(&["low", "max"]));
+        assert_eq!(
+            levels("bedrock-openai/openai.gpt-6.3-astra"),
+            named(&["low", "max"])
+        );
     }
 
     #[test]

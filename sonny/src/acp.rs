@@ -4747,17 +4747,14 @@ fn family<'a>(providers: &'a Value, model: &str) -> &'a Value {
     &providers[provider]["family"]
 }
 
-/// The efforts `model`'s provider takes, as the daemon's providers say;
-/// with no model, every provider's.
+/// The efforts `model` takes, as the daemon's providers say: its
+/// provider's, and persistent where it runs in that mode; with no model,
+/// every provider's.
 fn levels<'a>(providers: &'a Value, model: Option<&str>) -> Vec<&'a str> {
-    let named = model.map(|model| {
-        model
-            .split_once('/')
-            .map_or(model, |(provider, _)| provider)
-    });
+    let named = model.map(|model| model.split_once('/').unwrap_or((model, "")));
     let mut levels = Vec::new();
     for (name, binding) in providers.as_object().into_iter().flatten() {
-        if named.is_some_and(|named| named != name) {
+        if named.is_some_and(|(named, _)| named != name) {
             continue;
         }
         for level in binding["efforts"].as_array().into_iter().flatten() {
@@ -4766,6 +4763,11 @@ fn levels<'a>(providers: &'a Value, model: Option<&str>) -> Vec<&'a str> {
             {
                 levels.push(level);
             }
+        }
+        if let Some((_, id)) = named
+            && (binding["persistent"].as_array().into_iter().flatten()).any(|model| model == id)
+        {
+            levels.push("persistent");
         }
     }
     levels
@@ -4884,6 +4886,27 @@ fn asked_key(turn: Option<i64>, call: &str, request: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_is_an_effort_of_the_models_a_provider_lists_alone() {
+        let providers = json!({
+            "openai": {"efforts": ["low", "max"], "persistent": ["gpt-6.3-astra"]},
+            "bedrock-openai": {"efforts": ["low", "max"], "persistent": []},
+        });
+        assert_eq!(
+            levels(&providers, Some("openai/gpt-6.3-astra")),
+            ["low", "max", "persistent"]
+        );
+        assert_eq!(
+            levels(&providers, Some("openai/gpt-6.2-astra")),
+            ["low", "max"]
+        );
+        assert_eq!(
+            levels(&providers, Some("bedrock-openai/openai.gpt-6.3-astra")),
+            ["low", "max"]
+        );
+        assert_eq!(levels(&providers, None), ["low", "max"]);
+    }
 
     /// A pick from a client goes once, and never to a question the person
     /// answered already: read as it goes, one answered sends nothing; one

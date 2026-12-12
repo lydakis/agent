@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 mod anthropic;
 pub mod aws;
 mod instances;
+pub mod persistent;
 pub use instances::Moved;
 pub mod login;
 mod models;
@@ -498,6 +499,29 @@ const BEDROCK_MANTLE_US_EAST_1: [(&str, Tiers); 9] = [
     ("us.openai.gpt-6-astra", Tiers::ULTRAFAST),
     ("global.openai.gpt-6-astra", Tiers::ULTRAFAST),
 ];
+
+/// The effort that runs a turn in persistent mode: the model keeps working
+/// on a long task, with a day's budget renewed while it works, as Codex
+/// runs GPT-6.3 Astra at its `persistent` effort. Codex keeps the name in
+/// its settings and sends the Responses API `disabled` for it
+/// (openai/codex 2c8b08b, protocol/src/openai_models/reasoning_effort.rs).
+pub const PERSISTENT: &str = "persistent";
+/// The models whose listing in Codex's catalog names the persistent effort
+/// (openai/codex 2c8b08b, models-manager/models.json), by exact id. Codex
+/// takes it away on Bedrock, which does not serve `disabled`
+/// (model-provider/src/capabilities.rs), and so does every Bedrock route
+/// here until AWS lists it.
+const PERSISTENT_MODELS: [&str; 1] = ["gpt-6.3-astra"];
+/// A Responses model's effort levels where it serves persistent mode.
+const PERSISTENT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", PERSISTENT];
+
+/// An effort level as the Responses API names it.
+fn wire_effort(level: &str) -> &str {
+    match level {
+        PERSISTENT => "disabled",
+        level => level,
+    }
+}
 
 /// The TLS client setup every connection the daemon makes shares: TLS 1.2
 /// and 1.3, the platform's verifier and its root certificates, loaded once,
@@ -1348,6 +1372,43 @@ impl Provider {
             .map_or(Tiers::NONE, |(_, tiers)| *tiers)
     }
 
+    /// Whether `model` here takes the persistent effort: on every instance,
+    /// when there are several.
+    pub fn takes_persistent(&self, model: &str) -> bool {
+        match self.instances {
+            Some(_) => {
+                (self.bound_instances().into_iter()).all(|(_, one)| one.serves_persistent(model))
+            }
+            None => self.serves_persistent(model),
+        }
+    }
+
+    fn serves_persistent(&self, model: &str) -> bool {
+        self.family == Family::Responses && !self.bedrock && PERSISTENT_MODELS.contains(&model)
+    }
+
+    /// The models that take the persistent effort here, as the daemon
+    /// announces them.
+    pub fn persistent(&self) -> Vec<&'static str> {
+        (PERSISTENT_MODELS.into_iter())
+            .filter(|model| self.takes_persistent(model))
+            .collect()
+    }
+
+    /// The effort levels `model` takes here: its family's, and persistent
+    /// where it serves that.
+    pub fn efforts(&self, model: &str) -> &'static [&'static str] {
+        match self.takes_persistent(model) {
+            true => PERSISTENT_EFFORTS,
+            false => self.family.efforts(),
+        }
+    }
+
+    /// Refuse a level `model` does not take here, naming the ones it does.
+    pub fn check_effort(&self, model: &str, level: &str) -> Result<()> {
+        Family::check_effort_in(self.efforts(model), level)
+    }
+
     /// The models with their faster tiers, as the daemon announces them:
     /// the catalog's, with what the provider's listing says over them; a
     /// bot's `speeds` go over both.
@@ -1615,7 +1676,7 @@ impl Provider {
                 json!({"role":"system","content":[],"output_config":{"effort":level}})
             }
             Family::Responses => {
-                json!({"type":"configuration_update","reasoning":{"effort":level}})
+                json!({"type":"configuration_update","reasoning":{"effort":wire_effort(level)}})
             }
         };
         Ok(serde_json::to_vec(&item)?.into())
@@ -1673,6 +1734,12 @@ impl Provider {
 
     /// Everything before the history array, ending with `[`.
     fn prefix(&self, request: &Request<'_>) -> Result<Vec<u8>> {
+        // Refused before the call on a route or model that does not serve
+        // it, such as Bedrock's, rather than sent as an effort it refuses
+        // or one it does not mean.
+        if request.reasoning == Some(PERSISTENT) && !self.serves_persistent(request.model) {
+            self.check_effort(request.model, PERSISTENT)?;
+        }
         #[derive(Serialize)]
         struct Responses<'a> {
             model: &'a str,
@@ -1776,7 +1843,7 @@ impl Provider {
                     tool_choice: disable_tools.then_some("none"),
                     reasoning: request
                         .reasoning
-                        .map(|effort| json!({"effort":effort,"summary":"auto"})),
+                        .map(|effort| json!({"effort":wire_effort(effort),"summary":"auto"})),
                     // Strict, as Codex sends a turn's output schema: the
                     // reply follows the schema exactly.
                     text: request.output_schema.map(|schema| {
@@ -6315,6 +6382,109 @@ mod tests {
                 assert!(provider.clone().with_socket().is_err());
             }
         }
+    }
+
+    /// Persistent goes to GPT-6.3 Astra on OpenAI and the ChatGPT sign-in
+    /// as `disabled`, in the request and in an effort mark, as Codex sends
+    /// it; every other route and model refuses it before the call.
+    #[test]
+    fn persistent_reaches_astra_on_openai_and_chatgpt_alone() {
+        const ASTRA_6_3: &str = "gpt-6.3-astra";
+        let transport = Transport::new(64, 1).unwrap();
+        let sent = |provider: &Provider, model: &str| -> Result<Value> {
+            let mut prefix = provider.prefix(&Request {
+                model,
+                instructions: "test",
+                reasoning: Some(PERSISTENT),
+                tools: &none(),
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::empty(),
+                chain: None,
+                route: None,
+                sent: None,
+            })?;
+            prefix.extend_from_slice(b"]}");
+            Ok(serde_json::from_slice(&prefix).unwrap())
+        };
+        let route = |url| Provider::new(transport.clone(), Family::Responses, url, None).unwrap();
+        let openai = route("https://api.openai.com/v1");
+        let dir = login::tests::temp("chatgpt-persistent");
+        let path = dir.join("chatgpt.json");
+        login::tests::save(&path, "synthetic-token");
+        let chatgpt = (openai.clone())
+            .with_login(Arc::new(login::Login::open(&path).unwrap()))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        for provider in [&openai, &chatgpt] {
+            let body = sent(provider, ASTRA_6_3).unwrap();
+            assert_eq!(
+                body["reasoning"],
+                json!({"effort":"disabled","summary":"auto"})
+            );
+            assert_eq!(provider.efforts(ASTRA_6_3).last(), Some(&PERSISTENT));
+            assert_eq!(provider.persistent(), [ASTRA_6_3]);
+            provider.check_effort(ASTRA_6_3, PERSISTENT).unwrap();
+        }
+        assert_eq!(
+            &openai.effort_mark(PERSISTENT).unwrap()[..],
+            br#"{"reasoning":{"effort":"disabled"},"type":"configuration_update"}"#
+        );
+        // The family lets it through to the provider, which knows the model.
+        Family::Responses.check_effort(PERSISTENT).unwrap();
+        assert!(Family::Anthropic.check_effort(PERSISTENT).is_err());
+        for (url, id) in [
+            ("https://api.openai.com/v1", "gpt-6.2-astra"),
+            ("https://openrouter.ai/api/v1", "openai/gpt-6.3-astra"),
+            (
+                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+                "openai.gpt-6.3-astra",
+            ),
+            (
+                "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1",
+                "us.openai.gpt-6.3-astra",
+            ),
+            (
+                "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1",
+                "global.openai.gpt-6.3-astra",
+            ),
+            // Bedrock under OpenAI's own id still refuses it.
+            (
+                "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1",
+                ASTRA_6_3,
+            ),
+        ] {
+            let provider = route(url);
+            let error = sent(&provider, id).unwrap_err();
+            assert_eq!(error.code, "invalid_effort", "{url} {id}");
+            assert_eq!(
+                error.detail.as_deref(),
+                Some("persistent is not one of low, medium, high, xhigh, max")
+            );
+            assert!(provider.check_effort(id, PERSISTENT).is_err());
+            assert_eq!(provider.efforts(id), Family::Responses.efforts());
+        }
+        assert!(
+            route("https://bedrock-mantle.us-east-1.api.aws/openai/v1")
+                .persistent()
+                .is_empty()
+        );
+        // Several instances take it only where every one does.
+        let mixed = Provider::over(vec![
+            ("a@one".into(), openai.clone()),
+            (
+                "a@two".into(),
+                route("https://bedrock-mantle.us-east-1.api.aws/openai/v1"),
+            ),
+        ])
+        .unwrap();
+        assert!(!mixed.takes_persistent(ASTRA_6_3));
+        assert!(mixed.persistent().is_empty());
     }
 
     /// Bedrock claims ultrafast where it is documented alone: the `us.` and
