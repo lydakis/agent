@@ -130,6 +130,7 @@ pub struct Rex {
     name: String,
     /// The agent shown by the particular terminal an agent call acts in.
     showing: Option<String>,
+    markers: Option<PathBuf>,
     /// Whether the session is the one Sonny runs in.
     here: bool,
     /// Whether the session was made just now.
@@ -146,13 +147,15 @@ impl Rex {
             session: String::new(),
             name: String::new(),
             showing: None,
+            markers: None,
             here: false,
             made: false,
         }
     }
 
-    pub fn showing(mut self, bot: Option<String>) -> Self {
+    pub fn showing(mut self, bot: Option<String>, markers: Option<PathBuf>) -> Self {
         self.showing = bot;
+        self.markers = markers;
         self
     }
 
@@ -318,6 +321,20 @@ impl Backend for Rex {
 
     fn close_block(&self, block: &str) {
         let _ = self.call(&["block", "close", block, "-s", &self.session]);
+    }
+
+    fn anchor(&self, beside: &str, listed: &[Block]) -> Option<String> {
+        if let Some(file) = &self.markers
+            && let Some(id) =
+                crate::mux::rex_anchor(file, beside, self.host.get(1).map(String::as_str))
+        {
+            // A stale or transferred anchor is not permission to split
+            // beside a different block that happens to share the label.
+            return listed.iter().any(|b| b.id == id).then_some(id);
+        }
+        let mut matching = listed.iter().filter(|b| b.label == beside);
+        let first = matching.next()?;
+        matching.next().is_none().then(|| first.id.clone())
     }
 
     fn replaced(&mut self, old: &str, new: &str) {
@@ -609,7 +626,7 @@ if out is not None:
         let home = super::resolve(&bin, None, "block:me").unwrap();
         let rex = super::Rex::open(bin, None, "shop", Some(home))
             .unwrap()
-            .showing(Some("shop.fix".into()));
+            .showing(Some("shop.fix".into()), None);
         let mut layout = Layout::new(Box::new(rex));
         for placement in [
             Placement::Window,
@@ -633,6 +650,62 @@ if out is not None:
             layout.focus("shop.fix").unwrap();
             assert_eq!(labels(&dir, "session:desk"), ["shop.lead", "shop.fix"]);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_named_split_follows_another_agents_marker_not_a_lookalike_label() {
+        use crate::mux::{Layout, Placement};
+        use serde_json::json;
+        let (bin, dir) = fake(
+            "anchor",
+            json!({
+                "session:desk": {"label":"desk", "blocks":[
+                    block("block:me", "shop.fix"), block("block:decoy", "shop.lead"),
+                    block("block:lead", "my notes")
+                ]}
+            }),
+        );
+        let file = dir.join("markers.json");
+        let mark = |id: &str| {
+            std::fs::write(
+                &file,
+                json!({"windows": [{
+                    "bot": "shop.lead", "pid": std::process::id(), "used_ms": 1,
+                    "place": {"multiplexer": "rex", "session": id}
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let home = super::resolve(&bin, None, "block:me").unwrap();
+        let rex = super::Rex::open(bin, None, "shop", Some(home))
+            .unwrap()
+            .showing(Some("shop.fix".into()), Some(file.clone()));
+        let mut layout = Layout::new(Box::new(rex));
+        let split = Placement::Split {
+            beside: "shop.lead".into(),
+            side: "right".into(),
+        };
+        let place =
+            |layout: &mut Layout| layout.place("shop.docs", "docs", &["sonny".into()], &split);
+        mark("block:elsewhere");
+        assert!(place(&mut layout).is_err());
+        assert_eq!(
+            labels(&dir, "session:desk"),
+            ["shop.fix", "shop.lead", "my notes"]
+        );
+        mark("block:lead");
+        place(&mut layout).unwrap();
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(
+            calls.contains("split -b block:lead --split right -s block:me"),
+            "{calls}"
+        );
+        assert_eq!(
+            labels(&dir, "session:desk"),
+            ["shop.fix", "shop.lead", "my notes", "shop.docs"]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -182,6 +182,14 @@ pub trait Backend: Send {
     /// The home's blocks, in the multiplexer's order, or why they could
     /// not be read.
     fn blocks(&self) -> Result<Vec<Block>, String>;
+    /// A split requested next to a named agent. Rex may know a more
+    /// precise anchor than a label the person can change.
+    fn anchor(&self, beside: &str, listed: &[Block]) -> Option<String> {
+        listed
+            .iter()
+            .find(|b| b.label == beside)
+            .map(|b| b.id.clone())
+    }
     /// What a [`window`](Self::window) opened `block` in, which counts and
     /// closes as one against a lead's [`Room`]: its window, where a window
     /// holds blocks side by side (Rex's windows, Herdr's tabs).
@@ -1125,14 +1133,17 @@ impl Layout {
         let anchor = match placement {
             Placement::Window => None,
             Placement::Split { beside, .. } => Some(
-                listed
-                    .iter()
-                    .find(|b| &b.label == beside && b.label != bot)
-                    .map(|b| b.id.clone())
+                self.backend
+                    .anchor(beside, &listed)
+                    .filter(|_| beside != bot)
                     .ok_or(format!("no block labelled {beside} in {}", self.home()))?,
             ),
         };
-        let prior = || listed.iter().filter(|b| b.label == bot);
+        let prior = || {
+            listed
+                .iter()
+                .filter(|b| b.label == bot && Some(&b.id) != anchor.as_ref())
+        };
         // A Rex block may be the selector for the whole operation.
         // Leave it in place if the replacement cannot be opened.
         let rex = matches!(self.kept(), Place::Rex { .. });
@@ -1141,10 +1152,10 @@ impl Layout {
                 self.close_block(&old.id);
             }
         }
-        let block = match (placement, anchor) {
+        let block = match (placement, anchor.as_deref()) {
             (Placement::Split { side, .. }, Some(anchor)) => match side.as_str() {
-                FLOAT => (self.backend).float(&anchor, bot, command)?,
-                side => (self.backend).split(&anchor, side, bot, command)?,
+                FLOAT => (self.backend).float(anchor, bot, command)?,
+                side => (self.backend).split(anchor, side, bot, command)?,
             },
             _ => self.backend.window(bot, name, command)?,
         };
@@ -1655,10 +1666,31 @@ pub fn for_agent(
             session,
             showing,
         } => Box::new(
-            crate::rex::Rex::open(bin, host.as_deref(), project, session)?.showing(showing),
+            crate::rex::Rex::open(bin, host.as_deref(), project, session)?
+                .showing(showing, Place::file(socket, project)),
         ),
     };
     Ok(Layout::new(backend))
+}
+
+/// A named Rex window's live marker, most recently used first. Never
+/// take an id from a different server or a process that has ended.
+pub fn rex_anchor(file: &Path, bot: &str, host: Option<&str>) -> Option<String> {
+    windows(file).into_iter().find_map(|window| {
+        if window.bot == bot
+            && let Some(Place::Rex {
+                session,
+                host: server,
+            }) = window.place
+            && server.as_deref() == host
+            && session.starts_with("block:")
+            && alive(window.pid)
+        {
+            Some(session)
+        } else {
+            None
+        }
+    })
 }
 
 /// The project's own home, for another project's agent to open its lead
