@@ -3690,12 +3690,12 @@ impl HeldSteps {
                 .push(HeldUndo::Ended(turn, call.to_owned(), step.audit));
         }
     }
-    /// How daemon step `id` of `turn` ended, once it did: its output, and
-    /// whether it failed.
-    fn ended(&self, turn: i64, id: &str) -> Option<(&str, bool)> {
+    /// How daemon step `id` of `turn` ended, once it did: its tool, its
+    /// output, and whether it failed.
+    fn ended(&self, turn: i64, id: &str) -> Option<(&str, &str, bool)> {
         let steps = self.turns.get(&turn)?.get(step_parent(id)?)?;
         let step = steps.iter().rev().find(|step| step.id() == id)?;
-        Some((step.output()?, step.failed?))
+        Some((step.name(), step.output()?, step.failed?))
     }
     /// Whether any step of call `call` of `turn` is held.
     fn any(&self, turn: i64, call: &str) -> bool {
@@ -15097,19 +15097,23 @@ impl Database {
             return fail("no_pending_call");
         }
         let kept = match self.held_steps.ended(turn, id) {
-            Some((output, failed)) => Some((output.to_owned(), failed)),
+            Some((name, output, failed)) => Some((name == "shell", output.to_owned(), failed)),
             None => self
                 .conn
                 .prepare_cached(
-                    "SELECT output,failed FROM step_calls
+                    "SELECT name='shell',output,failed FROM step_calls
                      WHERE turn=? AND call_id=? AND output IS NOT NULL",
                 )?
                 .query_row(params![turn, id], |r| {
-                    Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or_default()))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, Option<bool>>(2)?.unwrap_or_default(),
+                    ))
                 })
                 .optional()?,
         };
-        let Some((output, failed)) = kept else {
+        let Some((shell, output, failed)) = kept else {
             let started = (self.conn)
                 .prepare_cached("SELECT 1 FROM steps WHERE turn=? AND call_id=?")?
                 .exists(params![turn, id])?;
@@ -15124,7 +15128,7 @@ impl Database {
         // A command's stream kept apart from its output is null in what its
         // script read, with where it is kept, as its reply said.
         let output = match serde_json::from_str::<Value>(&output) {
-            Ok(mut read @ Value::Object(_)) => {
+            Ok(mut read @ Value::Object(_)) if shell => {
                 let kept: Vec<(String, Option<String>)> = (self.conn)
                     .prepare_cached("SELECT stream,file FROM artifacts WHERE turn=? AND call_id=?")?
                     .query_map(params![turn, id], |r| Ok((r.get(0)?, r.get(1)?)))?
