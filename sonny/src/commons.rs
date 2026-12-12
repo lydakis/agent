@@ -472,7 +472,7 @@ pub(crate) fn lock(dir: &Path) -> Result<std::fs::File, String> {
         .write(true)
         .open(dir.join(".lock"))
         .map_err(failed)?;
-    file.lock().map_err(failed)?;
+    agent_client::cancel::lock(&file).map_err(failed)?;
     Ok(file)
 }
 
@@ -657,7 +657,12 @@ pub async fn recount(home: &Path) {
 pub async fn recount_on(client: &agent_client::Client, home: &Path) {
     if let Some(agents) = active(client).await {
         let dir = dir(home);
-        let _ = tokio::task::spawn_blocking(move || counted(&dir, agents)).await;
+        let _ = agent_client::cancel::spawn_blocking_mutation(move || {
+            if !agent_client::cancel::is_cancelled() {
+                counted(&dir, agents);
+            }
+        })
+        .await;
     }
 }
 
@@ -1472,9 +1477,11 @@ pub async fn mention_on(
             text: format!("{author} named {name} in {thread}, \"{title}\": {text}"),
         };
         let (home_owned, store_owned) = (home.to_path_buf(), store.to_path_buf());
-        if tokio::task::spawn_blocking(move || address(&home_owned, &store_owned, &news))
-            .await
-            .unwrap_or(false)
+        if agent_client::cancel::spawn_blocking_mutation(move || {
+            !agent_client::cancel::is_cancelled() && address(&home_owned, &store_owned, &news)
+        })
+        .await
+        .unwrap_or(false)
         {
             told.push(name.clone());
         }
@@ -1660,9 +1667,11 @@ pub async fn ask_for_on(
         for (name, id) in named {
             let news = asked(author, &name, id, thread, &posts, &work);
             let (home_owned, store_owned) = (home.to_path_buf(), store.to_path_buf());
-            if tokio::task::spawn_blocking(move || address(&home_owned, &store_owned, &news))
-                .await
-                .unwrap_or(false)
+            if agent_client::cancel::spawn_blocking_mutation(move || {
+                !agent_client::cancel::is_cancelled() && address(&home_owned, &store_owned, &news)
+            })
+            .await
+            .unwrap_or(false)
             {
                 told.push(name);
             }

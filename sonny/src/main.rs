@@ -686,7 +686,10 @@ async fn show(
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from));
         let (other, bot_owned) = (other.to_owned(), bot.to_owned());
-        let (home, opened, made) = tokio::task::spawn_blocking(move || {
+        let (home, opened, made) = agent_client::cancel::spawn_blocking_mutation(move || {
+            if agent_client::cancel::is_cancelled() {
+                return Err("cancelled".into());
+            }
             open_lead(&socket, store.as_deref(), &other, &bot_owned, &project, &me)
         })
         .await
@@ -702,7 +705,10 @@ async fn show(
     }
     let bot_owned = bot.to_owned();
     let caller_owned = caller.to_owned();
-    let mut layout = tokio::task::spawn_blocking(move || {
+    let mut layout = agent_client::cancel::spawn_blocking_mutation(move || {
+        if agent_client::cancel::is_cancelled() {
+            return Err("cancelled".into());
+        }
         let mut layout = mux::for_agent(&socket, &project, &chain, None)?;
         // Opened in this home, the agent's window knows it is there.
         let command = [
@@ -725,6 +731,9 @@ async fn show(
             },
             None => mux::Placement::Window,
         };
+        if agent_client::cancel::is_cancelled() {
+            return Err("cancelled".into());
+        }
         layout.place(&bot_owned, short, &command, &placement)?;
         Ok::<_, String>(layout)
     })
@@ -734,8 +743,10 @@ async fn show(
     // while this placed it: what it opened then goes.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let bot_owned = bot.to_owned();
-    let home = tokio::task::spawn_blocking(move || {
-        layout.close_others(&bot_owned);
+    let home = agent_client::cancel::spawn_blocking_mutation(move || {
+        if !agent_client::cancel::is_cancelled() {
+            layout.close_others(&bot_owned);
+        }
         layout.home()
     })
     .await

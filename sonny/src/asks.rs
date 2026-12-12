@@ -1513,6 +1513,9 @@ pub fn served(
         (false, _) => Unanswered::Later,
     };
     let deadline = (plan != Unanswered::Now && minutes > 0).then(|| deadline(minutes, now()));
+    if agent_client::cancel::is_cancelled() {
+        return Err("cancelled".into());
+    }
     // A deadline Sonny could not set leaves the ask waiting, and says why:
     // the card still shows, and nothing goes ahead unseen.
     let (plan, deadline, unset) =
@@ -2211,7 +2214,12 @@ pub async fn served_close_on(
 ) -> Result<String, String> {
     let (settled, closed) = close(client, arguments, bot).await;
     if let Some((asker, asked)) = settled {
-        let _ = tokio::task::spawn_blocking(move || let_deadline_go(&asker, &asked)).await;
+        let _ = agent_client::cancel::spawn_blocking_mutation(move || {
+            if !agent_client::cancel::is_cancelled() {
+                let_deadline_go(&asker, &asked);
+            }
+        })
+        .await;
     }
     closed
 }

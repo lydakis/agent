@@ -991,7 +991,6 @@ fn plain(name: &str, max: usize) -> bool {
 
 /// The lock every edit holds while it reads and writes.
 fn held(store: &Path) -> Result<std::fs::File, String> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     super::make_dir(&dir(store)).map_err(|e| e.to_string())?;
     let path = dir(store).join(".lock");
@@ -1002,15 +1001,7 @@ fn held(store: &Path) -> Result<std::fs::File, String> {
         .mode(0o600)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    // SAFETY: flock on a descriptor `file` owns and keeps open; the lock goes
-    // with the file.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "{}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
+    agent_client::cancel::lock(&file).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(file)
 }
 

@@ -460,6 +460,9 @@ fn run_as_in(
             let _lock = lock(&dir)?;
             let all = facts(&dir)?;
             let text = render_index(&dir, &all);
+            if crate::cancel::is_cancelled() {
+                return Err("memory_failed: cancelled".into());
+            }
             write(&dir.join(INDEX), &text)?;
             Ok(json!({"index": dir.join(INDEX), "bytes": text.len(), "facts": all.len()}))
         }
@@ -913,8 +916,7 @@ fn lock(dir: &Path) -> Result<std::fs::File, String> {
         .write(true)
         .open(&path)
         .map_err(|e| format!("memory_failed: {}: {e}", path.display()))?;
-    file.lock()
-        .map_err(|e| format!("memory_failed: {}: {e}", path.display()))?;
+    crate::cancel::lock(&file).map_err(|e| format!("memory_failed: {}: {e}", path.display()))?;
     Ok(file)
 }
 
@@ -1479,6 +1481,9 @@ fn save(
     let at = all.partition_point(|other| other.name < fact.name);
     all.insert(at, fact.clone());
     let index = render_index(dir, &all);
+    if crate::cancel::is_cancelled() {
+        return Err("memory_failed: cancelled".into());
+    }
     let duplicate = before.as_deref() == Some(text.as_str());
     if !duplicate {
         write(&path, &text)?;
@@ -1608,6 +1613,9 @@ fn remove(dir: &Path, name: &str, note: Note) -> Result<Value, String> {
     let mut all = facts(dir)?;
     all.retain(|fact| fact.name != name);
     let index = render_index(dir, &all);
+    if crate::cancel::is_cancelled() {
+        return Err("memory_failed: cancelled".into());
+    }
     let duplicate = match std::fs::remove_file(&path) {
         Ok(()) => false,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,

@@ -1274,31 +1274,43 @@ async fn make(
     bot: Option<&str>,
     chosen: Option<&str>,
 ) -> Result<Value, String> {
-    let instructions = folder(dir, role, &memory(dir)?)?.text;
-    // Writing its own state folder, by the name it is made under.
-    let lead = (bot.map(str::to_owned)).or_else(|| {
-        let info = read(dir).ok()?;
-        info["lead"].as_str().map(str::to_owned)
-    });
-    let state = lead.as_deref().and_then(crate::state::folder);
-    // As in `create`: a config that does not read is said where the lead
-    // opens, and the defaults stand until it reads.
-    let config = agent_client::config::load().unwrap_or_default();
-    let given = Given {
-        config: &config,
-        rules: crate::rules::given(),
-        mode: crate::approvals::default(),
-        providers: client.providers(),
-    };
-    let policy = lead_policy(
-        &given,
-        dir,
-        role,
-        picks,
-        state.as_deref(),
-        chosen,
-        instructions,
+    let (dir_owned, role_owned, picks_owned, bot_owned, chosen_owned, providers) = (
+        dir.to_path_buf(),
+        role.clone(),
+        picks.clone(),
+        bot.map(str::to_owned),
+        chosen.map(str::to_owned),
+        client.providers().clone(),
     );
+    let policy = tokio::task::spawn_blocking(move || {
+        let instructions = folder(&dir_owned, &role_owned, &memory(&dir_owned)?)?.text;
+        // Writing its own state folder, by the name it is made under.
+        let lead = bot_owned.or_else(|| {
+            let info = read(&dir_owned).ok()?;
+            info["lead"].as_str().map(str::to_owned)
+        });
+        let state = lead.as_deref().and_then(crate::state::folder);
+        // As in `create`: a config that does not read is said where the lead
+        // opens, and the defaults stand until it reads.
+        let config = agent_client::config::load().unwrap_or_default();
+        let given = Given {
+            config: &config,
+            rules: crate::rules::given(),
+            mode: crate::approvals::default(),
+            providers: &providers,
+        };
+        Ok::<_, String>(lead_policy(
+            &given,
+            &dir_owned,
+            &role_owned,
+            &picks_owned,
+            state.as_deref(),
+            chosen_owned.as_deref(),
+            instructions,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     agent_client::project::create(client, dir, &policy, client.providers(), picks, bot).await
 }
 
@@ -1456,7 +1468,10 @@ async fn open_new_lead(
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from));
     let (socket, project) = (socket.to_path_buf(), project.to_owned());
-    let opened = tokio::task::spawn_blocking(move || {
+    let opened = agent_client::cancel::spawn_blocking_mutation(move || {
+        if agent_client::cancel::is_cancelled() {
+            return Err("cancelled".into());
+        }
         crate::named::me()
             .map_err(|e| e.to_string())
             .and_then(|me| {
@@ -2381,5 +2396,66 @@ mod tests {
             with_model("name = \"shop\"\nmodels_note = \"x\"\n", "openai/a", None),
             "name = \"shop\"\nmodels_note = \"x\"\nmodel = \"openai/a\"\n"
         );
+    }
+
+    #[tokio::test]
+    async fn new_project_offloads_make_and_create_off_current_thread_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!(
+            "sonny-project-offload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("alpha");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = root.join("state.sqlite");
+        let socket = root.join("daemon.sock");
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => json!({"bots": []}),
+            Some("create") => json!({
+                "name": asked["bot"],
+                "workspace": asked["workspace"],
+                "bot_id": 7
+            }),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let ticked = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+                ticked.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let args = json!({
+            "folder": "alpha",
+            "title": "Alpha",
+            "model": "openai/gpt-6",
+        });
+        let made = add(
+            Some(&client),
+            Some(&store),
+            Some(&socket),
+            Some(&root),
+            "caller.lead",
+            Some("openai/gpt-6"),
+            &args,
+        )
+        .await
+        .unwrap();
+        ticker.await.unwrap();
+
+        assert_eq!(ticks.load(Ordering::SeqCst), 5);
+        assert_eq!(made["created"], true);
+        assert_eq!(made["project"], "alpha");
+        assert!(dir.join(agent_client::project::FILE).is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
