@@ -17227,6 +17227,61 @@ Bringing a store to 127 fills each bot's from its newest round still kept:
 29 ms for the 5,000-agent seed (5,020 bots), by `turns(bot,id)` and
 `events(turn,kind,id)`, newest turn first.
 
+## Turn context/window reads off the writer and single-job ready starts, 2026-12-11
+
+Moved `running_context` and steady-state `window` reads from the storage writer
+onto the WAL reader pool, with running-turn tool-set pins mirrored into
+`Shared` on commit before `sets_changed` and after-turn summary installs
+awaited before releasing `ahead` so readers always see committed views.
+`start_locked` initializes `context_start` on a bot's first prompt so turn 1's
+`window_read` needs no writer update when it fits; sliding windows defer a
+guarded `set_context_start` to the writer, and `window_read` projects `effort`
+directly in the recursive CTE instead of querying per prompt. Ready-turn
+dispatch (`start_next_ready`) finds and starts the oldest due ready message in
+one writer job, deferring to `take_configure` + `start` only when the bot has a
+pending `configure`. `stats` moves `store.stats()` file-size metadata calls
+into the existing `spawn_blocking` bundle off the runtime thread. No schema or
+protocol version change.
+
+Measured 2026-12-11 UTC on a 2-vCPU Linux x86_64 VM, `rustc 1.100.0`,
+Python 3.12.16 and psutil 7.2.2, comparing `origin/main` (`afa3d98`, base)
+against this branch (head). The four daemon workloads from `.github/workflows/perf.yml`
+(`bench.admission_burst --repeat 5`, `bench.completion_burst --repeat 5`,
+`bench.footprint --repeat 2`, and `bench.lifecycle --transport socket --agents 32 --mode echo --tools echo,shell,read,write,edit --repeat 1`)
+ran base then head in each of two alternating rounds. Values are medians over
+measured runs (10 per side for admission and completion, 4 for footprint, 2 for
+lifecycle), excluding warmups.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | burst_submit jobs (count) | 96 | 32 | -66.7% |
+| admission | lone_submit jobs (count) | 96 | 32 | -66.7% |
+| admission | lone submit CPU, ms | 57.725 | 57.513 | -0.4% |
+| admission | burst submit p99, ms | 19.769 | 16.449 | -16.8% |
+| completion | release to terminal p99, ms | 32.724 | 34.414 | +5.2% |
+| footprint | idle RSS, MiB | 19.088 | 18.016 | -5.6% |
+| footprint | per idle bot, KiB | 1.772 | 2.28 | +28.7% |
+| footprint | RSS after a turn each, MiB | 31.275 | 31.406 | +0.4% |
+| footprint | CPU per turn, ms | 1.345 | 1.176 | -12.6% |
+| footprint | written to disk per turn, KiB | 42.814 | 31.508 | -26.4% |
+| lifecycle | CPU, s | 0.97 | 0.965 | -0.5% |
+| lifecycle | p95 turn, ms | 653.933 | 645.915 | -1.2% |
+| lifecycle | peak RSS, MiB | 28.256 | 28.049 | -0.7% |
+
+`bench.perf_gate.compare` across all four daemon benches reported zero failures
+and zero warnings. In `admission`, writer group jobs dropped from 96 to 32 for
+32 lone submits (commits 52–82 -> 32) and from 96 to 32 for 32 burst submits
+(commits 4–23 -> 1–2). In `footprint`, `CPU per turn` dropped across
+non-overlapping ranges (1.316–1.374 ms -> 1.154–1.234 ms), `written to disk per
+turn` dropped across non-overlapping ranges (42.476–43.480 KiB ->
+30.696–32.576 KiB), and WAL commits per turn dropped from 0.170–0.174 to
+0.119–0.144; `bots_rss` after creating 1,000 idle bots was lower on head
+(18.86–20.50 MiB vs 20.74–20.98 MiB on base), with `per idle bot` variance
+coming from lower initial `idle RSS` on head. Capture under `.local/perf-screen/`.
+Release binary SHA-256 values: `ee7de2239e49799f89213211dc02a0c6cb4868391cfc4d86f4c621d4bfe9f0e5`
+(base) and `aa825cd72f1f15746bb8fb3657fb40731ea9bac26bff1180a25d54865c82298b`
+(head).
+
 ## Messages in line by pattern from their own indexes, 2026-12-11
 
 `messages` with `waiting` and a GLOB pattern in `bot` (what Sonny's

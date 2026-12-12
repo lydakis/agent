@@ -111,6 +111,83 @@ fn result(output: &str) -> Outcome {
 }
 
 #[test]
+fn running_context_on_reader_matches_writer_pins_across_commit_and_rollback() {
+    let (mut writer, path) = file_db("reader-running-context-pins");
+    let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+    let v1 = ToolList::new(vec![tool_named("alpha")]).unwrap();
+    let v2 = ToolList::new(vec![tool_named("beta")]).unwrap();
+    let v3 = ToolList::new(vec![tool_named("gamma")]).unwrap();
+    writer.declare_set("shared", &v1, false).unwrap();
+    let sets = vec!["shared".to_owned()];
+    writer
+        .create(
+            "Bob",
+            Some("/synthetic"),
+            Binding {
+                sets: Some(&sets),
+                ..binding()
+            },
+        )
+        .unwrap();
+    let turn = begun(&mut writer, "Bob", "r1");
+    let tool_names = |db: &Database, turn: i64| -> Vec<String> {
+        db.running_context("Bob", turn)
+            .unwrap()
+            .0
+            .declared
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    };
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // An abandoned group that changes the set and pins the running turn must
+    // leave both writer and reader on v1 with no pin.
+    writer.begin_group().unwrap();
+    writer.declare_set("shared", &v2, false).unwrap();
+    assert_eq!(tool_names(&writer, turn), vec!["alpha"]);
+    writer.abandon_group().unwrap();
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // A committed group pins the running turn on v1 while moving the shared
+    // set to v2; the reader sees v1 for the running turn and matches writer.
+    writer.begin_group().unwrap();
+    writer.declare_set("shared", &v2, false).unwrap();
+    writer.commit_group().unwrap();
+    assert_eq!(tool_names(&writer, turn), vec!["alpha"]);
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // A rolled-back atomic finish keeps the pin intact on both writer and reader.
+    writer.begin_group().unwrap();
+    let failed: Result<()> = writer.atomic(|db| {
+        db.finish(turn, None)?;
+        Err(agent_runtime::Error::new("synthetic_rollback"))
+    });
+    assert_eq!(failed.unwrap_err().code, "synthetic_rollback");
+    writer.commit_group().unwrap();
+    assert_eq!(tool_names(&writer, turn), vec!["alpha"]);
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // Finishing the turn commits the unpin; the next turn sees v2 on the reader,
+    // and changing the set outside a group pins turn 2 on v2 immediately.
+    writer.begin_group().unwrap();
+    writer.finish(turn, None).unwrap();
+    writer.commit_group().unwrap();
+    assert_eq!(
+        reader.running_context("Bob", turn).err().unwrap().code,
+        "stale_turn"
+    );
+    let turn2 = begun(&mut writer, "Bob", "r2");
+    assert_eq!(tool_names(&reader, turn2), vec!["beta"]);
+    writer.declare_set("shared", &v3, false).unwrap();
+    assert_eq!(tool_names(&reader, turn2), vec!["beta"]);
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn running_context_keeps_bot_defaults_apart_from_turn_overrides() {
     let mut db = db();
     let mut defaults = binding();
@@ -10469,6 +10546,91 @@ fn converse(db: &mut Database, bot: &str, n: usize) {
 }
 
 #[test]
+fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates() {
+    let (mut writer, path) = file_db("reader-window-read");
+    let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+    writer
+        .create("Bob", Some("/synthetic"), binding_for(Family::Responses))
+        .unwrap();
+
+    // First turn: start_locked initializes context_start, so window_read on a
+    // reader needs zero writes and projects effort directly from the CTE.
+    let opts = TurnOptions {
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let turn1 = writer
+        .begin("Bob", "r1", "first prompt", true, &opts, |_, _| Ok(()))
+        .unwrap()
+        .turn;
+    let (w1, next1) = reader
+        .window_read("Bob", 64 << 10, 256, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next1, None);
+    assert_eq!(w1.efforts, vec![(0, Some(Box::from("high")))]);
+    writer
+        .append(turn1, vec![assistant("first reply")], &[], None)
+        .unwrap();
+    writer.finish(turn1, None).unwrap();
+
+    // Second turn fits in the budget: steady-state window_read still returns
+    // next_start == None and reports both turns' efforts in order.
+    let opts2 = TurnOptions {
+        effort: Some("low".into()),
+        ..Default::default()
+    };
+    let turn2 = writer
+        .begin("Bob", "r2", "second prompt", true, &opts2, |_, _| Ok(()))
+        .unwrap()
+        .turn;
+    let (w2, next2) = reader
+        .window_read("Bob", 64 << 10, 256, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next2, None);
+    assert_eq!(
+        w2.efforts,
+        vec![(0, Some(Box::from("high"))), (2, Some(Box::from("low")))]
+    );
+    writer
+        .append(turn2, vec![assistant("second reply")], &[], None)
+        .unwrap();
+    writer.finish(turn2, None).unwrap();
+
+    // Shrinking the budget slides the window: window_read plans a WindowStart
+    // without mutating the store, and set_context_start applies it guardedly.
+    let before_start = reader.context_start("Bob").unwrap();
+    let (slid, planned) = reader
+        .window_read("Bob", 64 << 10, 3, None)
+        .unwrap()
+        .unwrap();
+    let planned = planned.expect("sliding window plans a context_start update");
+    assert_eq!(reader.context_start("Bob").unwrap(), before_start);
+    assert_eq!(slid.ids[0], planned.start);
+    assert_eq!(slid.efforts, vec![(0, Some(Box::from("low")))]);
+
+    // A stale expected_head is ignored by the guard.
+    let mut stale = planned;
+    stale.expected_head += 999;
+    writer.set_context_start("Bob", stale).unwrap();
+    assert_eq!(reader.context_start("Bob").unwrap(), before_start);
+
+    // Matching expected_head and expected_start applies cleanly.
+    writer.set_context_start("Bob", planned).unwrap();
+    assert_eq!(reader.context_start("Bob").unwrap(), Some(planned.start));
+    let (_, steady) = reader
+        .window_read("Bob", 64 << 10, 3, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(steady, None);
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn context_windows_start_at_turn_boundaries_and_move_with_hysteresis() {
     let mut db = db();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -11861,6 +12023,137 @@ fn queued_turns_wait_for_the_bot_and_steers_join_the_running_turn() {
     );
     assert_eq!(db.counts().unwrap().2, 0);
     db.delete_bot("Bob").unwrap();
+}
+
+#[test]
+fn start_next_ready_claims_in_one_job_and_defers_only_pending_configure() {
+    use agent_runtime::store::NextReady;
+
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    assert!(matches!(
+        db.start_next_ready(|_, _| Ok(())).unwrap(),
+        NextReady::None
+    ));
+
+    // Queue a ready turn (no slot at submit) and a steer behind it;
+    // start_next_ready claims and starts it in one call and reports steers.
+    let queued = db
+        .begin(
+            "Bob",
+            "r1",
+            "queued work",
+            false,
+            &TurnOptions {
+                delivery: Delivery::Queue,
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(queued.status, "ready");
+    db.begin(
+        "Bob",
+        "r2",
+        "steer ahead",
+        false,
+        &TurnOptions {
+            delivery: Delivery::Steer,
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    match db.start_next_ready(|_, _| Ok(())).unwrap() {
+        NextReady::Started { bot, turn, steers } => {
+            assert_eq!((bot.as_str(), turn, steers), ("Bob", queued.turn, true));
+        }
+        _ => panic!("expected Started for Bob"),
+    }
+
+    // Finish Bob's turn and queue work on Carol behind a pending configure:
+    // start_next_ready defers with NextReady::Configure and leaves it ready.
+    db.finish(queued.turn, None).unwrap();
+    db.create("Carol", Some("/synthetic"), binding()).unwrap();
+    let carol_running = begun(&mut db, "Carol", "c1");
+    let pending = db
+        .begin(
+            "Carol",
+            "c2",
+            "after configure",
+            false,
+            &TurnOptions {
+                delivery: Delivery::Queue,
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    db.begin(
+        "Carol",
+        "c3",
+        "steer with effort",
+        false,
+        &TurnOptions {
+            delivery: Delivery::Steer,
+            effort: Some("high".into()),
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    db.finish(carol_running, None).unwrap();
+    // Drain Bob's leftover queued steer first so Carol's ready message is oldest.
+    while let NextReady::Started { turn, .. } = db.start_next_ready(|_, _| Ok(())).unwrap() {
+        db.finish(turn, None).unwrap();
+    }
+    match db.start_next_ready(|_, _| Ok(())).unwrap() {
+        NextReady::Configure { bot, turn } => {
+            assert_eq!((bot.as_str(), turn), ("Carol", pending.turn));
+        }
+        _ => panic!("expected Configure for Carol"),
+    }
+    assert_eq!(db.turn_status("Carol", pending.turn).unwrap(), "ready");
+
+    // Clear Carol's ready turns, then verify validation failures return
+    // NextReady::Failed rather than storage_error.
+    db.end_queued(pending.turn, &agent_runtime::Error::new("cancelled"))
+        .unwrap();
+    while let NextReady::Configure { turn, .. } | NextReady::Started { turn, .. } =
+        db.start_next_ready(|_, _| Ok(())).unwrap()
+    {
+        if db.turn_status("Carol", turn).as_deref() == Ok("ready") {
+            db.end_queued(turn, &agent_runtime::Error::new("cancelled"))
+                .unwrap();
+        } else {
+            db.finish(turn, None).unwrap();
+        }
+    }
+    db.create("Dan", Some("/synthetic"), binding()).unwrap();
+    let dan = db
+        .begin(
+            "Dan",
+            "d1",
+            "bad provider",
+            false,
+            &TurnOptions {
+                delivery: Delivery::Queue,
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    match db
+        .start_next_ready(|_, _| Err(agent_runtime::Error::new("provider_unavailable")))
+        .unwrap()
+    {
+        NextReady::Failed { bot, turn, error } => {
+            assert_eq!(bot, "Dan");
+            assert_eq!(turn, dan.turn);
+            assert_eq!(error.code, "provider_unavailable");
+        }
+        _ => panic!("expected Failed for Dan"),
+    }
 }
 
 #[test]

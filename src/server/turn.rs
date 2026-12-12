@@ -1009,15 +1009,23 @@ impl Turn {
         floor: Option<i64>,
     ) -> Result<Context> {
         let bot = self.bot.clone();
-        let window = self
+        let Some((window, next_start)) = self
             .store
-            .op("window", move |db| {
-                db.window_under(&bot, bytes as i64, count as i64, floor)
+            .read("window", move |db| {
+                db.window_read(&bot, bytes as i64, count as i64, floor)
             })
-            .await?;
-        let Some(window) = window else {
+            .await?
+        else {
             return Ok(Context::empty());
         };
+        if let Some(next_start) = next_start {
+            let bot = self.bot.clone();
+            self.store
+                .op("set_context_start", move |db| {
+                    db.set_context_start(&bot, next_start)
+                })
+                .await?;
+        }
         let prefix = self.prefix(&window, prefix_budget).await?;
         Ok(Context {
             marks: self.marks_room(&window),
@@ -2247,8 +2255,8 @@ impl Turn {
             ahead.told.notify_waiters();
             return;
         }
-        // Queued while no task of the bot can start reading its view, so
-        // the next one reads the view it leaves.
+        // Installed while no task of the bot can start reading its view, so
+        // the next one reads the committed view even on a reader connection.
         let queued = match (landed.result, ended) {
             (Ok(Summary::Written(written)), Some(ended)) => match self.store.slot().await {
                 Ok(slot) => Some(self.queue_install(slot, *written, Some(ended))),
@@ -2256,6 +2264,9 @@ impl Turn {
             },
             _ => None,
         };
+        if let Some(queued) = queued {
+            let _ = self.installed(queued).await;
+        }
         ahead
             .landed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -2263,9 +2274,6 @@ impl Turn {
         unlanded.0 = None;
         drop(state);
         ahead.told.notify_waiters();
-        if let Some(queued) = queued {
-            let _ = self.installed(queued).await;
-        }
     }
 
     /// Count this task among the bot's running ones for the summary its
@@ -2290,7 +2298,6 @@ impl Turn {
         let Some((landed, ended)) = state.result.take() else {
             return;
         };
-        self.forget(ahead);
         let queued = match (landed.result, ended) {
             (Ok(Summary::Written(written)), Some(ended)) => match self.store.slot().await {
                 Ok(slot) => Some(self.queue_install(slot, *written, Some(ended))),
@@ -2298,10 +2305,11 @@ impl Turn {
             },
             _ => None,
         };
-        drop(state);
         if let Some(queued) = queued {
             let _ = self.installed(queued).await;
         }
+        self.forget(ahead);
+        drop(state);
     }
 
     /// At a boundary: the summary the bot's last turn started, installed
@@ -3155,15 +3163,17 @@ impl Turn {
         );
         let window = self
             .store
-            .op("window", move |db| {
-                match db.window_under(&bot, bytes, items, Some(floor)) {
+            .read("window", move |db| {
+                match db.window_read(&bot, bytes, items, Some(floor)) {
                     Err(error) if error.code == "context_limit" => {
                         if db.context_start(&bot)?.is_none() {
                             return Ok(None);
                         }
-                        db.window_under(&bot, UNBOUNDED, UNBOUNDED, Some(floor))
+                        Ok(db
+                            .window_read(&bot, UNBOUNDED, UNBOUNDED, Some(floor))?
+                            .map(|(window, _)| window))
                     }
-                    read => read,
+                    read => Ok(read?.map(|(window, _)| window)),
                 }
             })
             .await?;
@@ -3411,7 +3421,7 @@ impl Turn {
         let (bot, turn) = (self.bot.clone(), self.turn);
         let (mut record, context) = self
             .store
-            .op("context", move |db| db.running_context(&bot, turn))
+            .read("context", move |db| db.running_context(&bot, turn))
             .await?;
         // A bot that names no fallback takes the person's for this turn's
         // model, as the daemon held them when the turn started.
@@ -7066,7 +7076,7 @@ impl AgentCall<'_> {
                         None => {
                             let (bot, turn) = (self.bot.to_owned(), self.turn);
                             let (_, context) = (self.store)
-                                .op("context", move |db| db.running_context(&bot, turn))
+                                .read("context", move |db| db.running_context(&bot, turn))
                                 .await?;
                             (context.model, context.effort)
                         }
