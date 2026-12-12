@@ -44,6 +44,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -162,9 +163,8 @@ def statements(path):
 def run(args, store, root, name):
     """The steps on one store; each step's counts."""
     # Absolute: the window runs in a project's folder.
-    work = Path(args.out).resolve() / name
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = Path(args.scratch) / name
+    work.mkdir()
     home = work / 'home'
     (home / '.agent').mkdir(parents=True)
     (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
@@ -324,13 +324,17 @@ def main():
     p.add_argument('--axes', default='lead,agents,store')
     p.add_argument('--idle', type=int, default=IDLE)
     p.add_argument('--out', default='.local/growth')
-    p.add_argument('--root', default='/tmp/store-growth', help='the projects\' folders, which stores name')
+    p.add_argument('--root', help='the projects\' folders, which stores name: made for this run and refused '
+                   'if already there (a new temporary folder by default)')
     args = p.parse_args()
     args.sonny, args.counted = Path(args.sonny).resolve(), Path(args.counted).resolve()
-    out, root = Path(args.out).resolve(), Path(args.root)
+    out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(root, ignore_errors=True)
-    seeds = out / 'seeds'
+    # The stores, their seeds and each step's folder go in a folder of
+    # this run's own, removed with its root once it ends.
+    args.scratch = Path(tempfile.mkdtemp(prefix='run-', dir=out))
+    root = store_gen.folder(args.root, 'store-growth-')
+    stores = seeds = args.scratch
     sizes = {'N': {}, 'lead': {'lead': N['lead_turns'] * args.k}, 'agents': {'per': N['agents'] * args.k},
              'store': {'k': args.k}}
     results = {}
@@ -338,16 +342,18 @@ def main():
     for name in ['N', 'grown'] + axes:
         if name == 'grown':
             # N grown by the daemon alone, which the generated N must match.
-            store = store_gen.make(args.agent, out / 'grown.sqlite', root, projects=N['projects'],
+            store = store_gen.make(args.agent, stores / 'grown.sqlite', root, projects=N['projects'],
                                    tasks=N['agents'] - 1, seed_turns=N['lead_turns'])
         else:
             given = {'lead': N['lead_turns'], 'per': N['agents'], 'k': 1, **sizes[name]}
-            store = store_gen.make(args.agent, out / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
+            store = store_gen.make(args.agent, stores / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
                                    **given)
         results[name] = run(args, store, root, name)
         print(f'{name}: ' + ', '.join(f'{s} {sum(v["requests"].values())} requests' for s, v in results[name].items()),
               file=sys.stderr)
     (out / 'counts.json').write_text(json.dumps(results, indent=1))
+    shutil.rmtree(args.scratch)
+    shutil.rmtree(root)
     found = {}
     for axis in axes:
         found.update(growth(axis, results['N'], results[axis]))
