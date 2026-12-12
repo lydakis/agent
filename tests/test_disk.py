@@ -271,6 +271,51 @@ class DiskTests(ModelFixture):
         with closing(sqlite3.connect(self.store)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM disk_waits').fetchone(), (1,))
 
+    def test_projection_upgrade_is_additive_and_reopen_keeps_the_live_wait(self):
+        client = self.start()
+        self.launch(client)
+        client.close()
+        with closing(sqlite3.connect(self.store)) as db:
+            original = db.execute('SELECT * FROM disk_waits').fetchall()
+            db.executescript('DROP TRIGGER disk_promote; DROP TABLE disk_probes; PRAGMA user_version=132;')
+        for _ in range(2):
+            client = self.start()
+            with closing(sqlite3.connect(self.store)) as db:
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (133,))
+                self.assertEqual(db.execute('SELECT * FROM disk_waits').fetchall(), original)
+                auth = json.loads(db.execute('SELECT request FROM disk_waits').fetchone()[0])['authority']
+                self.assertEqual(db.execute('SELECT process,device,head,authority FROM disk_probes').fetchall(),
+                                 [(1, self.device, 1, bytes(auth))])
+                self.assertFalse(list(self.path.glob('*.backup*')))
+            client.close()
+        self.pressure(False)
+        client = self.start()
+        self.assertEqual(self.result(client)['exit_code'], 0)
+        self.assertEqual((self.path / 'output').read_text(), 'ran\n')
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM disk_probes').fetchone(), (0,))
+
+    def test_a_mismatched_probe_never_grants_authority(self):
+        client = self.start()
+        self.launch(client)
+        client.close()
+        with closing(sqlite3.connect(self.store)) as db:
+            db.execute('UPDATE disk_probes SET authority=zeroblob(32)')
+            db.commit()
+        self.pressure(False)
+        self.assertEqual(self.result(self.start())['error'], 'disk_authority_changed')
+        self.assertFalse((self.path / 'output').exists())
+
+    def test_empty_132_gets_a_projection_only_once(self):
+        self.start().close()
+        with closing(sqlite3.connect(self.store)) as db:
+            db.executescript('DROP TRIGGER disk_promote; DROP TABLE disk_probes; PRAGMA user_version=132;')
+        for _ in range(2):
+            self.start().close()
+            with closing(sqlite3.connect(self.store)) as db:
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (133,))
+                self.assertEqual(db.execute('SELECT count(*) FROM disk_probes').fetchone(), (0,))
+
     def test_a_queued_handle_rejoins_without_resubmitting_or_releasing_its_workspace(self):
         client = self.start()
         turn = self.script(client)

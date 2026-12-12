@@ -8,6 +8,22 @@ import store_down
 
 
 class BackFromDisk(unittest.TestCase):
+    def test_only_the_projection_goes_on_the_way_back_to_132(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory) / "state.sqlite"
+            conn = sqlite3.connect(store)
+            conn.executescript(
+                "CREATE TABLE disk_waits(process INTEGER PRIMARY KEY,request TEXT);"
+                "CREATE TABLE disk_probes(process INTEGER PRIMARY KEY);"
+                "CREATE TRIGGER disk_promote AFTER UPDATE ON disk_waits BEGIN SELECT 1; END;"
+                "INSERT INTO disk_waits VALUES(9,'kept'); INSERT INTO disk_probes VALUES(9);"
+                "PRAGMA user_version=133;")
+            self.assertEqual(store_down.down(store, 132), 133)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (132,))
+            self.assertEqual(conn.execute("SELECT * FROM disk_waits").fetchall(), [(9, 'kept')])
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name IN ('disk_probes','disk_promote')").fetchall())
+            conn.close()
+
     def test_a_downgrade_requires_an_empty_queue(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Path(directory) / "state.sqlite"

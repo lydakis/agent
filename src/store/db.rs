@@ -29055,6 +29055,45 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_pending_request_rolls_back_the_whole_probe_upgrade() {
+        let dir = std::env::temp_dir().join(format!("agent-probe-rollback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.sqlite");
+        let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP TRIGGER disk_promote;
+             DROP TABLE disk_probes;
+             INSERT INTO disk_waits(process,bot,root,folder,limits,expires,approval,confined,request,size,head)
+             VALUES(1,'Bob','{}','{}','{}',100,0,0,'not json',17,1);
+             INSERT INTO disk_usage VALUES(1,1,17);
+             PRAGMA user_version=132;"
+        ).unwrap();
+        drop(db);
+        assert!(Database::initialize(Connection::open(&path).unwrap()).is_err());
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(
+            old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            132
+        );
+        assert_eq!(
+            old.query_row("SELECT request FROM disk_waits", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "not json"
+        );
+        assert!(
+            !old.prepare("SELECT 1 FROM sqlite_master WHERE name='disk_probes'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        drop(old);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn schema_128_gets_both_open_indexes_without_replacing_the_all_bots_indexes() {
         let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
         let conn = db.conn;
