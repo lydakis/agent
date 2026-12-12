@@ -6,7 +6,9 @@
 //!     AGENT_COUNTED_COUNTS=C target/debug/deps/agent-HASH --ignored --exact counted::serve
 //!
 //! Every connection the daemon opens has SQLite report each statement as
-//! it finishes, with the virtual machine steps it took. Each connection to
+//! it finishes, with the virtual machine steps it took, but the history
+//! index's: its thread indexes new nodes in the background whenever the
+//! store commits, work a step of the window neither asks for nor waits on. Each connection to
 //! the socket C is sent the counts since the last one, as one JSON object:
 //! a statement's text to `[runs, steps, most steps in one run]`. Counted
 //! steps do not move with the machine, so a read whose steps grow with the
@@ -48,6 +50,9 @@ unsafe extern "C" fn opened(
     _: *mut *mut c_char,
     _: *const ffi::sqlite3_api_routines,
 ) -> c_int {
+    if std::thread::current().name() == Some("agent-history-index") {
+        return 0;
+    }
     // SAFETY: SQLite hands the auto extension the connection it opened.
     unsafe {
         ffi::sqlite3_trace_v2(

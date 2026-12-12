@@ -120,8 +120,8 @@ vulnerability, whether or not the code's own documentation agrees.
   its linked worktrees' folders too, but for the bot's own worktree's,
   whose `commondir` stays read-only. A folder between a writable folder
   and what it keeps read-only can't be renamed, on Linux as on macOS. The daemon's
-  store, the files SQLite keeps beside it, its socket and the bots'
-  sockets are read-only inside every sandbox.
+  store, the files SQLite keeps beside it, its history index, its socket
+  and the bots' sockets are read-only inside every sandbox.
 - A write or edit is checked by the target's real path and then carried
   out inside the sandbox, so a symlink swapped in after the check cannot
   carry it outside; so are a patch's removals and the permissions a
