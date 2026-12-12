@@ -64,6 +64,8 @@ pub const BUTTON: &str = "sonny:";
 /// group of calls drawn as one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tag {
+    /// A reply's first row. Its end tag wins on a one-line reply.
+    Begin(i64),
     /// The last row of the message at this node, the bot's or the person's.
     End(i64),
     /// The reactions under the message at this node.
@@ -143,6 +145,7 @@ pub enum Mark {
 enum Role {
     Plain,
     Tagged,
+    Begin(i64),
     End(i64),
     Reactions(i64),
     Hangs,
@@ -154,6 +157,7 @@ impl Role {
     fn of(row: &Row) -> Self {
         match row.tag {
             None => Role::Plain,
+            Some(Tag::Begin(key)) => Role::Begin(key),
             Some(Tag::End(node)) => Role::End(node),
             Some(Tag::Reactions(node)) => Role::Reactions(node),
             Some(Tag::Picked(_) | Tag::SetGoing(_) | Tag::Ran(_)) => Role::Hangs,
@@ -170,6 +174,7 @@ const FLAG_OPENS: u8 = 1 << 0;
 const FLAG_MINE: u8 = 1 << 1;
 const FLAG_OVER: u8 = 1 << 2;
 const FLAG_EMPTY: u8 = 1 << 3;
+const FLAG_FIRST: u8 = 1 << 4;
 
 /// First two characters of `line`, without allocating.
 fn lead_pair(line: &Line) -> (Option<char>, Option<char>) {
@@ -182,6 +187,9 @@ fn row_flags(row: &Row) -> u8 {
     let mine = pair == (Some('›'), Some(' '));
     let opens = row.opens || mine || pair == (Some('•'), Some(' '));
     let mut flags = 0;
+    if row.opens {
+        flags |= FLAG_FIRST;
+    }
     if opens {
         flags |= FLAG_OPENS;
     }
@@ -1074,6 +1082,11 @@ impl Screen {
             // A tag that marks one row (a message's last) goes on the
             // last; one over rows (a group, an open fold) on every row.
             match tag {
+                Some(Tag::Begin(_)) => {
+                    if let Some(first) = fresh.first_mut() {
+                        first.tag = tag;
+                    }
+                }
                 Some(Tag::End(_) | Tag::Streamed(_) | Tag::Eyes) => {
                     if let Some(last) = fresh.last_mut() {
                         last.tag = tag;
@@ -1381,6 +1394,34 @@ impl Screen {
     pub fn in_view(&self) -> std::ops::Range<usize> {
         let end = (self.top + self.area.height as usize).min(self.shown.len());
         self.top.min(end)..end
+    }
+
+    /// Message starts and completed ends on the actual viewport, not
+    /// the retained transcript. An end on a wrapped line counts only
+    /// once its last part is in view too. Never decorate a selection.
+    pub fn boundaries(&self) -> impl Iterator<Item = (u16, Option<i64>, Option<i64>)> + '_ {
+        let view = self.in_view();
+        let shown = &self.shown[view.clone()];
+        shown.iter().enumerate().filter_map(move |(y, row)| {
+            if self.selection.is_some() {
+                return None;
+            }
+            let over = y > 0 && shown[y - 1].is_over();
+            let y_at = self.area.y + (y - usize::from(over)) as u16;
+            match row.role {
+                Role::Begin(key) => Some((y_at, Some(key), None)),
+                Role::End(node) => {
+                    let complete = self.shown.get(view.end).is_none_or(|next| next.first)
+                        || shown[y + 1..].iter().any(|next| next.first);
+                    Some((
+                        y_at,
+                        (row.flags & FLAG_FIRST != 0).then_some(node),
+                        complete.then_some(node),
+                    ))
+                }
+                _ => None,
+            }
+        })
     }
 
     /// Back to the newest rows.

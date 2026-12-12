@@ -26,6 +26,7 @@ mod browser;
 mod budget;
 mod cache;
 mod calls;
+mod catchup;
 mod cleanup;
 mod cmux;
 mod colors;
@@ -4635,6 +4636,14 @@ async fn run() -> Result<bool, String> {
         let _ = wipe(&mut terminal);
     }
     let mut app = App::new(client, &name, &bot, options.clone());
+    if options.side.is_none() && !options.embedded {
+        app.catchup = catchup::Tracker::open(
+            &options.store,
+            app.client.identity(),
+            bot["bot_id"].as_i64(),
+            &app.woken,
+        );
+    }
     if ours {
         app.auto_update = auto_update::Watch::new();
     }
@@ -5873,6 +5882,8 @@ struct Live {
     gap: bool,
     /// Rows were written already, too many to hold.
     spilled: bool,
+    /// An opening spilled before its durable node was known.
+    opening: i64,
     /// Every row has ended: the words wait only for what follows them.
     closed: bool,
     /// The node the words were kept at, once their message came.
@@ -5888,6 +5899,7 @@ impl Live {
             rows: Vec::new(),
             gap,
             spilled: false,
+            opening: 0,
             closed: false,
             node: None,
         }
@@ -7647,6 +7659,7 @@ struct App {
     /// When the person last used this window, for a lead that keeps only
     /// so many task windows open.
     window_used: used::Marks,
+    catchup: catchup::Tracker,
     place_read: Option<(String, Instant)>,
     model: String,
     effort: Option<String>,
@@ -10202,6 +10215,7 @@ impl App {
             place_job: None,
             tab_job: None,
             window_used: Default::default(),
+            catchup: Default::default(),
             place_read: None,
             model,
             effort: record["effort"].as_str().map(str::to_owned),
@@ -12036,6 +12050,7 @@ impl App {
             .and_then(|(id, _)| self.pages.get(id))
             .and_then(|paged| paged.nodes.last().copied());
         self.screen.clear();
+        self.catchup.reset();
         if newest.is_none() {
             self.pages.clear();
         }
@@ -12284,6 +12299,9 @@ impl App {
             }
             // Only read: what its calls returned is all drawing it gives,
             // and where the asks before it stand, as drawing it would say.
+            // Jumping straight to Home can leave undrawn pages between
+            // the cursor and the viewport. They might contain replies.
+            self.catchup = Default::default();
             self.read_asks(&ours, &paged.turns);
             self.unpaired = unpaired(ours.into_iter().chain(after));
             let (rows, items) = self.page_rows;
@@ -12537,6 +12555,12 @@ impl App {
             notices,
         } = back;
         self.paused = caught.paused(&client);
+        self.catchup.reconnect(
+            &self.options.store,
+            client.identity(),
+            record["bot_id"].as_i64(),
+            &self.woken,
+        );
         self.client = client;
         // The new `ready` is the daemon's word now, until the next listing.
         self.listed_speeds = Value::Null;
@@ -14708,6 +14732,13 @@ impl App {
             None => self.commit(lines),
         }
         self.mark_first(count);
+        if reply {
+            self.catchup.reply(node, node);
+            self.marks.push((
+                self.pending.len() - count,
+                screen::Mark::Tag(screen::Tag::Begin(node)),
+            ));
+        }
         self.mark_last(screen::Mark::Tag(screen::Tag::End(node)));
         if let Some(row) = self.reacted_row(node) {
             self.commit_after(vec![row], false);
@@ -15972,8 +16003,19 @@ impl App {
                 }
             }
         }
+        let turn_of = |node: Option<&i64>| node.and_then(|node| turns.get(node)).copied();
+        let continues = turn_of(nodes.last()).is_some_and(|turn| Some(turn) == self.top_turn);
         if let Some((at, lines)) = said {
             self.commit_said(at, lines);
+            if (older && continues)
+                || self
+                    .running
+                    .as_ref()
+                    .is_some_and(|run| turns.get(&at) == Some(&run.turn))
+            {
+                // The following item could still make this a step.
+                self.catchup.uncertain(at);
+            }
         }
         for entry in kept {
             self.draw_kept_answer(entry);
@@ -15981,8 +16023,6 @@ impl App {
         // The newest page's turn, still running, ends its hints when it
         // ends: the page's end is not the turn's. An older page ending in
         // the turn the newer one starts in leaves its hints to that page.
-        let turn_of = |node: Option<&i64>| node.and_then(|node| turns.get(node)).copied();
-        let continues = turn_of(nodes.last()).is_some_and(|turn| Some(turn) == self.top_turn);
         if older || self.top_turn.is_none() {
             self.top_turn = turn_of(nodes.first());
         }
@@ -16375,6 +16415,15 @@ impl App {
     }
 
     fn write_words(&mut self, live: Live, words: Words) {
+        if words == Words::Reply
+            && let Some(node) = live.node
+        {
+            if live.spilled {
+                self.catchup.reply(node, live.opening);
+            } else if !live.rows.is_empty() {
+                self.catchup.reply(node, node);
+            }
+        }
         // Only the turn's reply wears its hints, never a step's words; a
         // reply written as it came (all its rows already out) is under its
         // `└` but has no `↳`.
@@ -16392,6 +16441,14 @@ impl App {
         }
         if !live.spilled {
             self.marks.push((self.pending.len(), screen::Mark::Opens));
+            if words == Words::Reply
+                && let Some(node) = live.node
+            {
+                self.marks.push((
+                    self.pending.len(),
+                    screen::Mark::Tag(screen::Tag::Begin(node)),
+                ));
+            }
         }
         self.rows_drawn += live.rows.len();
         self.pending.extend(match words {
@@ -16452,6 +16509,11 @@ impl App {
             // still make them a step's.
             if !live.spilled {
                 self.marks.push((self.pending.len(), screen::Mark::Opens));
+                live.opening = -1 - self.rows_drawn as i64;
+                self.marks.push((
+                    self.pending.len(),
+                    screen::Mark::Tag(screen::Tag::Begin(live.opening)),
+                ));
             }
             live.spilled = true;
             self.rows_drawn += live.rows.len();
@@ -17046,9 +17108,9 @@ impl App {
                 if let Some(node) = data["node"].as_i64()
                     && let Some(live) = &mut self.live
                 {
-                    match live.spilled {
-                        true => self.mark_last(screen::Mark::Tag(screen::Tag::End(node))),
-                        false => live.node = Some(node),
+                    live.node = Some(node);
+                    if live.spilled {
+                        self.mark_last(screen::Mark::Tag(screen::Tag::End(node)));
                     }
                 }
             }
@@ -21447,7 +21509,12 @@ impl App {
             self.kept.used = Some(Instant::now());
         }
         match &event {
-            Event::FocusGained => self.kept.focused = Some(true),
+            Event::FocusGained => {
+                if self.kept.focused == Some(false) {
+                    self.catchup.refresh(&self.woken);
+                }
+                self.kept.focused = Some(true);
+            }
             Event::FocusLost => {
                 self.kept.focused = Some(false);
                 match self.kept.showing {
@@ -27124,13 +27191,15 @@ impl App {
             return Ok(());
         }
         let stale = std::mem::take(&mut self.stale);
-        frames::frame(|| {
+        let result = frames::frame(|| {
             if stale {
                 self.links_written.forget();
                 wipe(terminal)?;
             }
             self.frame(terminal)
-        })
+        });
+        self.catchup.finish(result.is_ok());
+        result
     }
 
     fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
@@ -28242,6 +28311,24 @@ impl App {
                 let keys = Line::from(keys);
                 frame.render_widget(Paragraph::new(keys), footer);
                 return;
+            }
+            // The normal conversation only. Pickers painting over it have
+            // returned above; a pane, preview or launch is not attention.
+            if menu.is_empty()
+                && self.projects.is_none()
+                && !self.pane_keys
+                && self.zen.is_none()
+                && self.down.is_none()
+                && self.repainting.is_none()
+                && !self.short_read.get()
+                && !self.to_first
+            {
+                let attended = self
+                    .kept
+                    .focused
+                    .unwrap_or_else(|| self.kept.used.is_some_and(|at| at.elapsed() < used::EVERY));
+                self.catchup
+                    .paint(&self.screen, frame.buffer_mut(), history, attended);
             }
             edge(frame, gap, composer, pad);
             // The agent the guess came from opens it, as its name does
@@ -35471,6 +35558,125 @@ mod tests {
         // The person's message keeps its number too; the reply has none.
         assert_eq!(app.screen.numbered(1).as_deref(), Some("b/1"));
         assert_eq!(app.screen.numbered(2), None);
+    }
+
+    #[tokio::test]
+    async fn catch_up_waits_for_live_words_to_become_a_reply_even_after_spilling() {
+        let text = (1..=7)
+            .map(|n| format!("Line {n}.\n\n"))
+            .collect::<String>();
+        let mut app = app(daemon_with(json!({
+            "22":{"role":"assistant","content":[{"type":"output_text","text":text}]}
+        }))
+        .await);
+        app.catchup = catchup::Tracker::at(12);
+        app.commit_said(12, vec![Line::from("• Earlier.")]);
+        app.kept.focused = Some(true);
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        app.height = 8;
+        app.daemon(json!({"event":"text_delta","bot":"b","turn":1,"text":text}))
+            .await;
+        app.daemon(turn_event("message", 1, json!({"node":22})))
+            .await;
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(54, 30))).unwrap();
+        assert!(app.live.as_ref().unwrap().spilled);
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 12);
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status":"completed"}),
+        ))
+        .await;
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 22);
+    }
+
+    #[tokio::test]
+    async fn catch_up_marks_the_first_reply_not_a_step_a_prompt_or_an_empty_turn() {
+        let message = |role: &str, text: &str| {
+            json!({"type":"message","role":role,
+            "content":[{"type":if role=="user" { "input_text" } else { "output_text" },"text":text}]})
+        };
+        let history = vec![
+            (38, 7, message("assistant", "The last two checks passed.")),
+            (37, 7, message("user", "And the others?")),
+            (34, 4, message("assistant", "The build is green.")),
+            (
+                30,
+                4,
+                json!({"type":"function_call_output","call_id":"c","output":"ok"}),
+            ),
+            (
+                29,
+                4,
+                json!({"type":"function_call","name":"read","call_id":"c","arguments":"{}"}),
+            ),
+            (25, 4, message("assistant", "Checking now.")),
+            (23, 4, message("user", "How did it go?")),
+            (20, 3, message("assistant", "<!-- quiet -->")),
+            (19, 3, message("user", "Check for updates.")),
+            (12, 1, message("assistant", "The build started.")),
+        ];
+        let mut app = app(daemon_answering(move |asked| {
+            history_read(&history, asked).unwrap_or_else(|| json!({}))
+        })
+        .await);
+        app.catchup = catchup::Tracker::at(12);
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(68, 28))).unwrap();
+        app.history().await;
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 12, "merely launching");
+        app.kept.focused = Some(true);
+        app.finding = Some("green".into());
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 12, "covered");
+        app.finding = None;
+        app.draw(&mut term).unwrap();
+        let lines = (0..28)
+            .map(|y| {
+                (0..68)
+                    .map(|x| term.backend().0.buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let reply = lines
+            .iter()
+            .position(|s| s.contains("The build is green."))
+            .unwrap();
+        assert!(lines[reply - 1].contains("New"), "{lines:?}");
+        assert_eq!(lines.iter().filter(|s| s.contains("New")).count(), 1);
+        assert_eq!(app.catchup.through(), 38);
+        assert!(!app.screen.texts().iter().any(|row| row.contains("New")));
+        app.draw(&mut term).unwrap();
+        assert_eq!(
+            drawn_row(&mut term, Rect::new(0, 0, 68, 28), reply as u16 - 1).0,
+            lines[reply - 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn catch_up_never_skips_an_offscreen_reply_or_moves_the_window() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.catchup = catchup::Tracker::at(4);
+        app.kept.focused = Some(true);
+        for n in 4..25 {
+            app.commit_said(n, vec![Line::from(format!("• Reply {n}"))]);
+        }
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(44, 14))).unwrap();
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.screen.back(), 0);
+        assert_eq!(app.catchup.through(), 4);
+        app.screen.scroll(100);
+        app.kept.focused = Some(false);
+        app.draw(&mut term).unwrap();
+        let back = app.screen.back();
+        assert!(back > 0);
+        assert_eq!(app.catchup.through(), 4);
+        app.kept.focused = Some(true);
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.screen.back(), back);
+        assert!((5..24).contains(&app.catchup.through()));
     }
 
     /// Words only, turns another agent started, kept as the daemon keeps
