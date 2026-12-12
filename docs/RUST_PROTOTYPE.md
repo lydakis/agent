@@ -4723,6 +4723,14 @@ completions make progress separately. `stats.steps.admission` reports
 `files`, `history` and `commands` as [granted, waiting] across direct
 groups and daemon steps. A command grant is a bot's share, not a running
 process: the registry still owns its process slot and load gate.
+A direct group with no share parks before any of its calls starts:
+`turn_waiting` and `waiting_on` carry
+`{call_id, admission: true, deadline_ms}`. One store job keeps all
+unstarted calls in issue order, including later gates and their lapse.
+A resource handoff wakes this generation of the park, without a task,
+timer or active turn slot. On restart it retries admission from the
+stored suffix. A file or history wave only starts as many calls as
+have shares; a command group reuses its admitted width until drained.
 A step that needs a process slot takes one from the semaphore the
 turns' commands share before its task exists; while none is free, one
 waiter for the whole line stands in that semaphore's fair line, and a

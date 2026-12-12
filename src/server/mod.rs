@@ -3717,8 +3717,11 @@ pub async fn run(config: Configuration) -> Result<()> {
             db.waiting_turns()?
                 .into_iter()
                 .map(|w| {
-                    let own =
-                        !w.approval && !w.load && w.answer.is_none() && w.paced_since_ms.is_none();
+                    let own = !w.approval
+                        && !w.load
+                        && !w.admission
+                        && w.answer.is_none()
+                        && w.paced_since_ms.is_none();
                     let lapse = own.then(|| lapses.get(&w.turn).copied()).flatten();
                     // A steer sent while the daemon was down wakes the wait.
                     let steered = match own {
@@ -3744,7 +3747,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         // before the restart, or when a gate lapses: check now as an answer
         // would, and keep the lapse unless it has already passed.
         // A load park wakes too: nothing of the daemon's runs yet.
-        if waiting.approval || waiting.load || waiting.answer.is_some() {
+        if waiting.approval || waiting.load || waiting.admission || waiting.answer.is_some() {
             if let Some(at) = waiting.deadline_ms.filter(|&at| at > now_ms()) {
                 wakes.set(at, waiting.bot.clone(), waiting.turn);
             }
@@ -5965,6 +5968,12 @@ impl Service {
     /// (`has_capacity`), and the turn starts once it lands (`claimed`), so
     /// a slow commit holds the writer, not the loop.
     fn claim(&mut self, bot: String, turn: i64, cause: WakeFor) {
+        // Another wake may already have advanced this turn to a new park.
+        if let WakeFor::Admission(generation) = cause
+            && !self.handles.admission_current(turn, generation)
+        {
+            return;
+        }
         // A steer may have resumed this wait before its handle woke it.
         if let WakeFor::Wait(generation) = cause
             && !self.handles.registered(Waiter::Turn(turn), generation)
@@ -6343,6 +6352,9 @@ impl Service {
             }
             let result = match &exit {
                 turn::Exit::Finished(error) => {
+                    if task.resumed.as_ref().is_some_and(|w| w.admission) || error.is_some() {
+                        task.handles.take_admission(id);
+                    }
                     slot.release();
                     // Its end says whether the summary it planned follows.
                     let after = task.has_after();
@@ -14933,7 +14945,7 @@ mod tests {
                         "name":call.name,"call_id":call.call_id,"arguments":call.arguments}))?
                     .into();
                     db.append(turn, vec![item], std::slice::from_ref(&call), None)?;
-                    db.suspend_load(turn, "shell-1", &[call], now_ms(), None, None)
+                    db.suspend_group(turn, Some("shell-1"), &[call], now_ms(), None, None)
                         .map(|_| ())
                 })
                 .await
@@ -14993,7 +15005,7 @@ mod tests {
                     arguments: r#"{"command":"true"}"#.into(),
                     links: Default::default(),
                 };
-                db.suspend_load(ann, "shell-2", &[call], now_ms(), None, None)
+                db.suspend_group(ann, Some("shell-2"), &[call], now_ms(), None, None)
                     .map(|_| ())
             })
             .await

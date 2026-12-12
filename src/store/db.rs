@@ -2129,6 +2129,10 @@ pub struct Waiting {
     /// next reading that lets it start wakes the turn, which runs it then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub load: bool,
+    /// A direct group waiting before any of its calls start. The scheduler
+    /// wakes this park, not the host load sampler. A restart retries it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admission: bool,
     /// The unfinished call went once more after the provider refused its
     /// view as past the model's window: a second refusal ends the turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4225,7 +4229,7 @@ const TURN_VIEW: &str = "m.id,m.bot,b.id,m.request_id,COALESCE(t.status,m.status
     t.finished_ms,json_extract(t.waiting,'$.call_id'),json_extract(t.waiting,'$.approval'),
     json_extract(t.waiting,'$.handles'),json_extract(t.waiting,'$.any'),
     json_extract(t.waiting,'$.deadline_ms'),json_extract(t.waiting,'$.answer'),
-    json_extract(t.waiting,'$.halt'),json_extract(t.waiting,'$.load'),
+    json_extract(t.waiting,'$.halt'),CASE WHEN json_extract(t.waiting,'$.admission')=1 THEN 2 ELSE json_extract(t.waiting,'$.load') END,
     json_extract(t.waiting,'$.blocked'),m.held,m.due_ms,COALESCE(t.work,0),t.limited,m.turn,
     t.error,json_extract(t.waiting,'$.retrying'),json_extract(t.waiting,'$.holder'),
     json_extract(t.waiting,'$.since_ms'),COALESCE(t.cut,0)";
@@ -4292,6 +4296,9 @@ fn turn_view(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "waiting" if r.get::<_, Option<i64>>(14)? == Some(1) => {
             json!({"call_id":call_id,"approval":true,"deadline_ms":deadline_ms,
                 "holder":r.get::<_, Option<String>>(29)?,"since_ms":r.get::<_, Option<i64>>(30)?})
+        }
+        "waiting" if r.get::<_, Option<i64>>(20)? == Some(2) => {
+            json!({"call_id":call_id,"admission":true,"deadline_ms":deadline_ms})
         }
         "waiting" if r.get::<_, Option<i64>>(20)? == Some(1) => {
             json!({"call_id":call_id,"load":true,"deadline_ms":deadline_ms})
@@ -6142,6 +6149,7 @@ impl Database {
                 "SELECT t.id FROM bots b JOIN turns t ON t.id=b.running_turn
                  WHERE b.name=? AND b.status='waiting' AND t.status='waiting'
                  AND json_extract(t.waiting,'$.load') IS NOT 1
+                 AND json_extract(t.waiting,'$.admission') IS NOT 1
                  AND json_extract(t.waiting,'$.paced_since_ms') IS NULL",
             )?
             .query_row([name], |r| r.get(0))
@@ -13605,6 +13613,7 @@ impl Database {
             held_since_ms: None,
             poll: false,
             load: false,
+            admission: false,
             refilled: false,
             standard: false,
             refused: None,
@@ -13625,24 +13634,25 @@ impl Database {
         self.forget_live(turn);
         Ok(Some(deadline_ms))
     }
-    /// Park a running turn before its next calls, when the daemon's load
-    /// gate holds back `held`, a command among them: they and the rest of
+    /// Park a running turn before its next calls, when the load gate
+    /// holds `load_held` or shared admission has no room: they and the rest of
     /// the round wait in `pending`, none of them started. Woken at the
     /// round's first lapse, as a verdict park is, so a later gated call's
     /// expiry still ends the turn. None when that lapse has passed: the
     /// turn goes on and meets it.
-    pub fn suspend_load(
+    pub fn suspend_group(
         &mut self,
         turn: i64,
-        held: &str,
+        load_held: Option<&str>,
         pending: &[ToolCall],
         now_ms: u64,
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
     ) -> Result<Option<Option<u64>>> {
         let bot = self.active(turn)?;
-        let call = (pending.iter())
-            .find(|call| call.call_id == held)
+        let call = pending
+            .iter()
+            .find(|call| load_held.is_none_or(|held| call.call_id == held))
             .ok_or(Error::new("invalid_tool_state"))?;
         if bot.status != "running" {
             return fail("invalid_tool_state");
@@ -13677,7 +13687,8 @@ impl Database {
             retrying: None,
             held_since_ms: None,
             poll: false,
-            load: true,
+            load: load_held.is_some(),
+            admission: load_held.is_none(),
             refilled: false,
             standard: false,
             refused: None,
@@ -13690,7 +13701,8 @@ impl Database {
             "UPDATE turns SET status='waiting',waiting=? WHERE id=?",
             params![serde_json::to_string(&waiting)?, turn],
         )?;
-        let data = json!({"call_id":call.call_id,"load":true,"deadline_ms":deadline_ms});
+        let reason = if waiting.load { "load" } else { "admission" };
+        let data = json!({"call_id":call.call_id,(reason):true,"deadline_ms":deadline_ms});
         parked(&tx, &bot.name, "waiting", &data)?;
         event(&tx, &bot.name, Some(turn), "turn_waiting", data)?;
         tx.commit()?;
@@ -13896,6 +13908,7 @@ impl Database {
             held_since_ms: None,
             poll: false,
             load: false,
+            admission: false,
             refilled: false,
             standard: false,
             refused: None,
@@ -17748,6 +17761,7 @@ impl Database {
             held_since_ms: None,
             poll,
             load: false,
+            admission: false,
             refilled: false,
             standard: false,
             refused: None,
@@ -17831,6 +17845,7 @@ impl Database {
             blocked,
             poll: false,
             load: false,
+            admission: false,
             refilled,
             standard,
             refused,
@@ -17924,6 +17939,7 @@ impl Database {
             held_since_ms: None,
             poll: false,
             load: false,
+            admission: false,
             refilled,
             standard: false,
             refused,
@@ -18236,6 +18252,7 @@ impl Database {
             held_since_ms: None,
             poll: false,
             load: false,
+            admission: false,
             rulings: BTreeMap::new(),
         };
         tx.execute(
@@ -23576,6 +23593,7 @@ fn kept_answer(
         held_since_ms: None,
         poll: false,
         load: false,
+        admission: false,
         refilled: false,
         standard: false,
         refused: None,
@@ -27292,7 +27310,7 @@ fn migrate_bot_status(conn: &Connection) -> Result<()> {
             t.finished_ms,json_extract(t.waiting,'$.call_id'),json_extract(t.waiting,'$.approval'),
             json_extract(t.waiting,'$.handles'),json_extract(t.waiting,'$.any'),
             json_extract(t.waiting,'$.deadline_ms'),json_extract(t.waiting,'$.answer'),
-            json_extract(t.waiting,'$.halt'),json_extract(t.waiting,'$.load'),
+            json_extract(t.waiting,'$.halt'),CASE WHEN json_extract(t.waiting,'$.admission')=1 THEN 2 ELSE json_extract(t.waiting,'$.load') END,
             json_extract(t.waiting,'$.blocked'),t.held,t.due_ms,0,NULL,t.id,NULL,NULL,NULL,NULL,0
          FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?",
     )?;

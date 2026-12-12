@@ -1466,8 +1466,14 @@ fn epoch_now() -> u64 {
 }
 
 #[test]
-fn a_turn_parks_on_the_load_gate_before_its_command_and_wakes_to_run_it() {
-    let mut db = db();
+fn a_turn_parks_on_load_and_admission_before_its_commands_and_resumes_after_restart() {
+    let path = std::env::temp_dir().join(format!(
+        "agent-capacity-{}-{}.sqlite",
+        std::process::id(),
+        epoch_now()
+    ));
+    std::fs::File::create_new(&path).unwrap();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let tools = ["shell".to_owned()];
     db.create(
         "Bob",
@@ -1512,8 +1518,15 @@ fn a_turn_parks_on_the_load_gate_before_its_command_and_wakes_to_run_it() {
     assert!(db.load_parked().unwrap().is_empty());
     // Parked before s1, which has not started, with s2 after it.
     assert_eq!(
-        db.suspend_load(turn, &round[0].call_id, &round, epoch_now(), None, None)
-            .unwrap(),
+        db.suspend_group(
+            turn,
+            Some(&round[0].call_id),
+            &round,
+            epoch_now(),
+            None,
+            None
+        )
+        .unwrap(),
         Some(None)
     );
     assert_eq!(db.load_parked().unwrap(), [("Bob".to_owned(), turn)]);
@@ -1532,8 +1545,29 @@ fn a_turn_parks_on_the_load_gate_before_its_command_and_wakes_to_run_it() {
     assert_eq!(waiting.call_id, "s1");
     assert_eq!(waiting.pending.len(), 2);
     assert!(db.load_parked().unwrap().is_empty());
+    // The load gate cleared but no admission share is available. This
+    // is not a wait on handles, a load park, or a started command.
+    assert_eq!(
+        db.suspend_group(turn, None, &round, epoch_now(), None, None)
+            .unwrap(),
+        Some(None)
+    );
+    drop(db);
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        db.turn_view("Bob", turn).unwrap()["waiting_on"],
+        json!({"call_id":"s1","admission":true,"deadline_ms":null})
+    );
+    assert!(db.load_parked().unwrap().is_empty());
+    assert_eq!(db.steered_park("Bob").unwrap(), None);
+    assert!(matches!(db.wake("Bob", turn, false).unwrap(), Wake::Resume));
+    let (waiting, _, _) = db.resume(turn).unwrap();
+    assert!(waiting.admission && !waiting.load);
+    assert_eq!(waiting.pending, round);
     // It runs s1 as any call: it had not started.
     db.tool_start(turn, &round[0], false, false).unwrap();
+    drop(db);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

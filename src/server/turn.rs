@@ -10,7 +10,7 @@
 use super::{
     handles::{Completion, Handle, Handles, Waiter, now_ms, wait_result},
     hub::Hub,
-    schedule::Class,
+    schedule::{Class, Credit},
 };
 use agent_runtime::{
     Error, Result,
@@ -1055,7 +1055,7 @@ impl Turn {
         if waiting.paced_since_ms.is_some() {
             return Round::Lapses(waiting.deadline_ms.unwrap_or(0));
         }
-        if waiting.approval || waiting.load || waiting.answer.is_some() {
+        if waiting.approval || waiting.load || waiting.admission || waiting.answer.is_some() {
             self.handles.wake(self.bot.clone(), self.turn);
             return match waiting.deadline_ms.filter(|&at| at > now_ms()) {
                 Some(at) => Round::Lapses(at),
@@ -3784,7 +3784,7 @@ impl Turn {
                             Ok(finished)
                         })
                         .await?;
-                } else if !waiting.approval && !waiting.load {
+                } else if !waiting.approval && !waiting.load && !waiting.admission {
                     // A later call's lapse can wake the wait before its
                     // handles resolve: those are reported pending, as the
                     // wait's own timeout reports them.
@@ -5654,58 +5654,115 @@ impl Turn {
         let mut calls = calls;
         learn_links(record, &mut calls, workspace, false).await;
         let mut calls = calls.into_iter();
+        let mut grant = self
+            .resumed
+            .as_ref()
+            .filter(|w| {
+                w.admission
+                    && calls
+                        .as_slice()
+                        .first()
+                        .is_some_and(|c| c.call_id == w.call_id)
+            })
+            .and_then(|_| self.handles.take_admission(turn));
         while let Some(call) = calls.next() {
             // Nor any tool: the calls not yet started stay open when the
             // turn parks, and run when it goes on.
             if self.stopping.load(Relaxed) {
                 return Ok(Some(Stop::Drained));
             }
-            // Calls in a row that only read or run commands, none of them
-            // gated, run together, as Codex runs them.
-            let together = match self.parallel(record, &call, workspace) {
-                Some(first)
-                    if (calls.as_slice().first())
-                        .and_then(|next| self.parallel(record, next, workspace))
-                        .is_some_and(|second| Class::of(&first) == Class::of(&second)) =>
-                {
-                    let mut batch = vec![(call.clone(), first)];
-                    for next in calls.as_slice() {
-                        let Some(prepared) = self.parallel(record, next, workspace) else {
-                            break;
-                        };
-                        if Class::of(&prepared) != Class::of(&batch[0].1) {
-                            break;
-                        }
-                        batch.push((next.clone(), prepared));
-                    }
-                    Some(batch)
-                }
-                _ => None,
-            };
-            // A command the machine's load holds back waits for it parked,
-            // before it, the calls it starts with, or those after start: a
-            // batch is let in or held whole.
-            let starting: Vec<&ToolCall> = match &together {
-                Some(batch) => batch.iter().map(|(call, _)| call).collect(),
-                None => vec![&call],
-            };
-            if let Some(held) =
-                (starting.iter()).find(|call| self.load_holds(record, call, workspace))
-                && let Some(stop) = self
-                    .await_load(&held.call_id, &call, &calls, route, summary_retry_ms)
+            // Only commands share a command group. Check the load gate
+            // before acquiring any admission share, also on resumption.
+            if self.load_holds(record, &call, workspace) {
+                drop(grant.take());
+                if let Some(stop) = self
+                    .await_load(&call.call_id, &call, &calls, route, summary_retry_ms)
                     .await?
-            {
-                return Ok(Some(stop));
-            }
-            if let Some(batch) = together {
-                // The batch's first is `call`; the rest leave the round now.
-                for _ in 1..batch.len() {
-                    calls.next();
+                {
+                    return Ok(Some(stop));
                 }
-                self.execute_parallel(batch, record, workspace, environment)
-                    .await?;
-                continue;
             }
+            // Admission precedes tool_start. Start only the part for
+            // which we have shares now. With none, the durable record
+            // still contains the entire unstarted suffix in model order.
+            let prepared = self.parallel(record, &call, workspace);
+            let mut first = None;
+            if let Some(prepared) = prepared {
+                let class = Class::of(&prepared);
+                let width = class.width(&self.store, &self.registry);
+                let same = calls
+                    .as_slice()
+                    .first()
+                    .and_then(|next| self.parallel(record, next, workspace))
+                    .is_some_and(|next| Class::of(&next) == class);
+                // A lone foreground command keeps its steer and yield path.
+                if same || class != Class::Command {
+                    first = grant.take();
+                    if first.is_none() {
+                        let mut request = self.handles.admission.request(class, &self.bot, width);
+                        first = request.immediate();
+                        if first.is_none() {
+                            let pending: Vec<_> = std::iter::once(call.clone())
+                                .chain(calls.as_slice().iter().cloned())
+                                .collect();
+                            let route = route.map(str::to_owned);
+                            let parked = self
+                                .store
+                                .op("suspend_admission", move |db| {
+                                    db.suspend_group(
+                                        turn,
+                                        None,
+                                        &pending,
+                                        now_ms(),
+                                        route.as_deref(),
+                                        summary_retry_ms,
+                                    )
+                                })
+                                .await?;
+                            let Some(lapse) = parked else {
+                                return fail("approval_expired");
+                            };
+                            self.handles.park_admission(self.bot.clone(), turn, request);
+                            return Ok(Some(lapse.map_or(Stop::Parked, Stop::Lapses)));
+                        }
+                    }
+                    if same {
+                        let mut credits = vec![first.take().expect("admitted")];
+                        let mut batch = vec![(call.clone(), prepared)];
+                        for next in calls.as_slice() {
+                            let Some(next_tool) = self.parallel(record, next, workspace) else {
+                                break;
+                            };
+                            if Class::of(&next_tool) != class {
+                                break;
+                            }
+                            if credits.len() == batch.len()
+                                && credits.len() < width
+                                && let Some(credit) = self
+                                    .handles
+                                    .admission
+                                    .request(class, &self.bot, width)
+                                    .immediate()
+                            {
+                                credits.push(credit);
+                            }
+                            // A command group reuses its own share as
+                            // commands finish. Reads rotate at every wave.
+                            if credits.len() <= batch.len() && class != Class::Command {
+                                break;
+                            }
+                            batch.push((next.clone(), next_tool));
+                        }
+                        for _ in 1..batch.len() {
+                            calls.next();
+                        }
+                        self.execute_parallel(batch, credits, record, workspace, environment)
+                            .await?;
+                        continue;
+                    }
+                }
+            }
+            let _single_read = first;
             // A tool failure is a result the model can act on. Only the
             // scheduler closing is a runtime failure. The bot's selection is
             // enforced here, not only by what the model was shown. Its
@@ -6226,6 +6283,7 @@ impl Turn {
     async fn execute_parallel(
         &self,
         batch: Vec<(ToolCall, Prepared)>,
+        credits: Vec<Credit>,
         record: &Bot,
         workspace: &std::path::Path,
         environment: &[(String, String)],
@@ -6238,7 +6296,7 @@ impl Turn {
         let ruled = self.ruled();
         let allowed = |call: &ToolCall| record.ruling(call, &ruled) == Ok(Ruling::Allow);
         let class = Class::of(&batch[0].1);
-        let width = class.width(&self.store, &self.registry);
+        let width = credits.len();
         let starting: Vec<(ToolCall, bool, bool)> = batch
             .iter()
             .map(|(call, _)| {
@@ -6258,7 +6316,7 @@ impl Turn {
             .await?;
         if class == Class::History {
             return match self
-                .run_tool(self.parallel_histories(batch, width), None)
+                .run_tool(self.parallel_histories(batch, credits), None)
                 .await?
             {
                 Ran::Done(result) => result,
@@ -6277,22 +6335,38 @@ impl Turn {
         let reads = record
             .sandboxed()
             .then(|| Arc::new(Policy::reads(self.registry.daemon())));
-        let runs = batch.into_iter().map(|(call, prepared)| {
-            let sandbox = match (&prepared, &sandbox) {
-                (Prepared::Read { .. }, _) if reads.is_some() => Ok(reads.clone()),
-                _ if allowed(&call) => Ok(None),
-                (Prepared::Shell { .. }, Err(error)) => Err(error.clone()),
-                (_, sandbox) => Ok(sandbox.clone().unwrap_or_default()),
-            };
-            self.run_parallel(
-                call.call_id,
-                prepared,
-                record,
-                workspace,
-                environment,
-                sandbox,
-            )
-        });
+        // The last wave returns each share with its own result, even
+        // when an earlier sibling is slow.
+        let remaining = batch.len() - width;
+        let mut credits = credits.into_iter();
+        let runs = batch
+            .into_iter()
+            .enumerate()
+            .map(move |(index, (call, prepared))| {
+                let credit = if index < remaining {
+                    None
+                } else {
+                    credits.next()
+                };
+                let sandbox = match (&prepared, &sandbox) {
+                    (Prepared::Read { .. }, _) if reads.is_some() => Ok(reads.clone()),
+                    _ if allowed(&call) => Ok(None),
+                    (Prepared::Shell { .. }, Err(error)) => Err(error.clone()),
+                    (_, sandbox) => Ok(sandbox.clone().unwrap_or_default()),
+                };
+                async move {
+                    let _credit = credit;
+                    self.run_parallel(
+                        call.call_id,
+                        prepared,
+                        record,
+                        workspace,
+                        environment,
+                        sandbox,
+                    )
+                    .await
+                }
+            });
         let record = async {
             // Results go to the store in call order as they come, each
             // queued without waiting on the one before, so results done
@@ -6350,12 +6424,6 @@ impl Turn {
         environment: &[(String, String)],
         sandbox: Result<Option<Arc<Policy>>>,
     ) -> (String, Result<Outcome>) {
-        let class = Class::of(&prepared);
-        let _credit = self
-            .handles
-            .admission
-            .request(class, &self.bot, class.width(&self.store, &self.registry))
-            .await;
         // A batch wider than its width starts its later calls as earlier
         // ones finish; once the daemon is stopping, those do not run.
         if self.stopping.load(Relaxed) {
@@ -6690,9 +6758,9 @@ impl Turn {
             .store
             .op("suspend_load", move |db| {
                 let at = now_ms();
-                db.suspend_load(
+                db.suspend_group(
                     turn,
-                    &held,
+                    Some(&held),
                     &pending,
                     at,
                     route.as_deref(),
@@ -6957,48 +7025,48 @@ impl Turn {
     async fn parallel_histories(
         &self,
         batch: Vec<(ToolCall, Prepared)>,
-        width: usize,
+        credits: Vec<Credit>,
     ) -> Result<()> {
+        let width = credits.len();
         let (bot, turn) = (self.bot.clone(), self.turn);
         let (family, mut used) = self
             .store
             .read("history_usage", move |db| db.history_usage(&bot, turn))
             .await?;
         let allowance = self.input_limit();
-        let pages = batch.into_iter().map(|(call, tool)| async move {
-            let Prepared::History {
-                bot,
-                turn,
-                handle,
-                offset,
-            } = tool
-            else {
-                unreachable!()
-            };
-            let _credit = self
-                .handles
-                .admission
-                .request(Class::History, &self.bot, width)
-                .await;
-            let read = if self.stopping.load(Relaxed) {
-                Err(Error::with(
-                    SHUTDOWN,
-                    "the daemon stopped before this history read",
-                ))
-            } else {
-                history_read(
-                    &self.store,
-                    &self.bot,
+        let pages = batch
+            .into_iter()
+            .zip(credits)
+            .map(|((call, tool), credit)| async move {
+                let _credit = credit;
+                let Prepared::History {
                     bot,
                     turn,
                     handle,
                     offset,
-                    HISTORY_PAGE_BYTES,
-                )
-                .await
-            };
-            (call.call_id, offset, read)
-        });
+                } = tool
+                else {
+                    unreachable!()
+                };
+                let read = if self.stopping.load(Relaxed) {
+                    Err(Error::with(
+                        SHUTDOWN,
+                        "the daemon stopped before this history read",
+                    ))
+                } else {
+                    history_read(
+                        &self.store,
+                        &self.bot,
+                        bot,
+                        turn,
+                        handle,
+                        offset,
+                        HISTORY_PAGE_BYTES,
+                    )
+                    .await
+                };
+                (call.call_id, offset, read)
+            });
         let mut pages = stream::iter(pages).buffered(width);
         let mut written = stream::FuturesOrdered::new();
         while let Some((id, offset, read)) = pages.next().await {
@@ -11233,6 +11301,7 @@ mod tests {
         let tools = ["shell".to_owned(), "read".to_owned()];
         let calls: Vec<ToolCall> = [
             ("read", "read-1", json!({"path": dir.join("notes.txt")})),
+            ("read", "read-2", json!({"path": dir.join("notes.txt")})),
             ("shell", "shell-1", json!({"command": "true"})),
             ("shell", "shell-later", json!({"command": "true"})),
             ("read", "read-later", json!({"path": dir.join("notes.txt")})),
@@ -11324,7 +11393,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let task = Turn {
+        let (notify, mut notified) = mpsc::unbounded_channel();
+        let mut task = Turn {
             aheads: Default::default(),
             ahead: None,
             after: Default::default(),
@@ -11339,7 +11409,7 @@ mod tests {
             fallbacks: Default::default(),
             registry: registry.clone(),
             hub: Hub::default(),
-            handles: Handles::new(mpsc::unbounded_channel().0),
+            handles: Handles::new(notify),
             background_failures: mpsc::unbounded_channel().0,
             settings: Default::default(),
             rules: Default::default(),
@@ -11372,7 +11442,7 @@ mod tests {
             arguments: json!({"command": "rm -rf x"}).to_string(),
             links: Default::default(),
         };
-        assert!(task.load_holds(&record, &calls[1], &dir));
+        assert!(task.load_holds(&record, &calls[2], &dir));
         assert!(!task.load_holds(&record, &forbidden, &dir));
         // Nor is one a rule asks about with no gate to ask: it is refused.
         let asked = ToolCall {
@@ -11381,6 +11451,75 @@ mod tests {
             ..forbidden.clone()
         };
         assert!(!task.load_holds(&record, &asked, &dir));
+        // Fill the read line from another owner. Not a single start
+        // may precede the park. No turn task is needed to wait for a
+        // share: the registry alone wakes the durable suffix.
+        let width = Class::Read.width(&store, &registry);
+        let others: Vec<_> = (0..width)
+            .map(|_| {
+                task.handles
+                    .admission
+                    .request(Class::Read, "Amy", width)
+                    .immediate()
+                    .unwrap()
+            })
+            .collect();
+        let stop = tokio::time::timeout(
+            Duration::from_secs(5),
+            task.execute_calls(
+                calls.clone(),
+                (&provider, "synthetic"),
+                None,
+                &dir,
+                &[],
+                &record,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(stop, Some(Stop::Parked)));
+        let waiting = store
+            .op("parked", move |db| {
+                let waiting = db
+                    .waiting_turns()?
+                    .into_iter()
+                    .find(|w| w.turn == turn)
+                    .unwrap();
+                let events = db.events("Bob", 0, 64)?;
+                assert!(
+                    !events["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e["event"] == "tool_started")
+                );
+                assert_eq!(
+                    db.turn_answer("Bob", turn)?["waiting_on"]["admission"],
+                    true
+                );
+                Ok(waiting)
+            })
+            .await
+            .unwrap();
+        assert!(waiting.admission && !waiting.load);
+        assert_eq!(waiting.pending, calls);
+        assert!(notified.try_recv().is_err());
+        drop(others);
+        let (name, id, cause) = notified.try_recv().unwrap();
+        assert_eq!((name.as_str(), id), ("Bob", turn));
+        let super::super::handles::WakeFor::Admission(generation) = cause else {
+            panic!("wrong wake")
+        };
+        assert!(task.handles.admission_current(turn, generation));
+        task.resumed = Some(
+            store
+                .op("resume", move |db| db.resume(turn).map(|r| r.0))
+                .await
+                .unwrap(),
+        );
         // File reads and commands cannot share a wave. The earlier read
         // finishes; the whole command group and later read stay pending.
         let stop = tokio::time::timeout(
@@ -11414,14 +11553,19 @@ mod tests {
             .unwrap();
         assert!(waiting.load);
         assert_eq!(waiting.call_id, "shell-1");
-        assert_eq!(waiting.pending, calls[1..]);
-        assert_eq!(
-            started,
-            [
-                (json!("tool_started"), json!("read-1")),
-                (json!("tool_completed"), json!("read-1")),
-            ]
-        );
+        assert_eq!(waiting.pending, calls[2..]);
+        assert!(!task.handles.admission_current(turn, generation));
+        assert_eq!(task.handles.admission.counts(), [[0, 0]; 3]);
+        let mut expected = vec![
+            (json!("tool_started"), json!("read-1")),
+            (json!("tool_started"), json!("read-2")),
+            (json!("tool_completed"), json!("read-1")),
+            (json!("tool_completed"), json!("read-2")),
+        ];
+        if width == 1 {
+            expected.swap(1, 2);
+        }
+        assert_eq!(started, expected);
         busy.abort();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

@@ -125,11 +125,22 @@ impl Future for Request {
 
 impl Request {
     pub(super) fn immediate(&mut self) -> Option<Credit> {
-        if self.waiting.is_some() {
-            None
-        } else {
-            self.credit.take()
+        if let Some(grant) = self.waiting.as_mut() {
+            grant.try_recv().ok()?;
+            self.waiting = None;
         }
+        self.credit.take()
+    }
+
+    pub(super) fn listen(&mut self, wake: &std::task::Waker) {
+        let mut cx = Context::from_waker(wake);
+        if let Some(grant) = self.waiting.as_mut()
+            && Pin::new(grant).poll(&mut cx).is_pending()
+        {
+            return;
+        }
+        self.waiting = None;
+        wake.wake_by_ref();
     }
 }
 

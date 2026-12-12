@@ -85,6 +85,26 @@ pub enum WakeFor {
     Signal,
     Steer,
     Wait(u64),
+    Admission(u64),
+}
+
+/// An admission wake only queues a claim. The request stays in the
+/// registry, never in a sleeping task, and owns no process or store slot.
+struct AdmitWake {
+    bot: String,
+    turn: i64,
+    generation: u64,
+    resume: mpsc::UnboundedSender<(String, i64, WakeFor)>,
+}
+
+impl std::task::Wake for AdmitWake {
+    fn wake(self: Arc<Self>) {
+        let _ = self.resume.send((
+            self.bot.clone(),
+            self.turn,
+            WakeFor::Admission(self.generation),
+        ));
+    }
 }
 
 /// What to do once every handle has resolved.
@@ -148,6 +168,7 @@ struct Retained {
 struct Inner {
     next_generation: u64,
     next_request: u64,
+    admission: HashMap<i64, (u64, super::schedule::Request)>,
     waiters: HashMap<Waiter, Waiting>,
     /// Who waits on each handle. A waiter is listed under its own handles
     /// only, so leaving touches those and no one else's.
@@ -857,6 +878,45 @@ impl Handles {
         (inner.waiters.len(), inner.retained.len())
     }
 
+    /// Install only after the pending calls have committed. A hand-off
+    /// during that commit is ready now, one after it wakes the run loop.
+    pub(super) fn park_admission(
+        &self,
+        bot: String,
+        turn: i64,
+        mut request: super::schedule::Request,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_generation += 1;
+        let generation = inner.next_generation;
+        let wake = std::task::Waker::from(Arc::new(AdmitWake {
+            bot,
+            turn,
+            generation,
+            resume: self.resume.clone(),
+        }));
+        request.listen(&wake);
+        inner.admission.insert(turn, (generation, request));
+    }
+
+    pub(super) fn admission_current(&self, turn: i64, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .admission
+            .get(&turn)
+            .is_some_and(|(current, _)| *current == generation)
+    }
+
+    pub(super) fn take_admission(&self, turn: i64) -> Option<super::schedule::Credit> {
+        self.inner
+            .lock()
+            .unwrap()
+            .admission
+            .remove(&turn)
+            .and_then(|(_, mut request)| request.immediate())
+    }
+
     /// Resume a parked turn whose wake-up is not a handle: a verdict for
     /// the call it parked on. The service checks it is still parked there.
     pub fn wake(&self, bot: String, turn: i64) {
@@ -878,6 +938,9 @@ impl Handles {
     /// Drop a waiter's registration: interrupts, or a session closing.
     pub fn forget(&self, waiter: Waiter) {
         let mut inner = self.inner.lock().unwrap();
+        if let Waiter::Turn(turn) = waiter {
+            inner.admission.remove(&turn);
+        }
         Self::detach_locked(&mut inner, waiter);
         Self::remove_locked(&mut inner, waiter);
     }
@@ -913,6 +976,7 @@ impl Handles {
     pub fn shutdown(&self) -> tokio::task::JoinSet<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.waiters.clear();
+        inner.admission.clear();
         inner.schedule.clear();
         inner.lapses.clear();
         inner.stepped.clear();
@@ -1000,6 +1064,31 @@ pub fn wait_result(results: BTreeMap<String, Arc<Value>>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_direct_park_handles_an_early_grant_cancellation_and_stale_wake() {
+        use super::super::schedule::Class;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handles = Handles::new(tx);
+        for class in [Class::Read, Class::History, Class::Command] {
+            let next = || handles.admission.request(class, "Bob", 1);
+            let first = next().immediate().unwrap();
+            let while_committing = next();
+            drop(first);
+            handles.park_admission("Bob".into(), 5, while_committing);
+            let (_, _, WakeFor::Admission(generation)) = rx.try_recv().unwrap() else {
+                panic!("a handoff before the park committed")
+            };
+            assert!(handles.admission_current(5, generation));
+            let share = handles.take_admission(5).unwrap();
+            handles.park_admission("Bob".into(), 5, next());
+            assert!(!handles.admission_current(5, generation));
+            handles.forget(Waiter::Turn(5));
+            drop(share);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(handles.admission.counts(), [[0, 0]; 3]);
+        }
+    }
 
     #[tokio::test]
     async fn any_mode_completes_on_the_first_result_and_pends_the_rest() {
