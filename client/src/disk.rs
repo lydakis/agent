@@ -80,13 +80,13 @@ pub struct Permit {
     _file: File,
 }
 
-/// Try once from a blocking worker. Stores with the same home share
+/// Try once from a blocking worker. Stores using the same run directory share
 /// per-device permits. Return None on contention or insufficient space;
 /// an unsupported filesystem is an error, never an unguarded grant.
-pub fn claim(folder: &File, limits: Limits) -> io::Result<Option<Permit>> {
-    let run = crate::config::run()
-        .filter(|p| p.is_absolute())
-        .ok_or(io::ErrorKind::NotFound)?;
+pub fn claim(run: &Path, folder: &File, limits: Limits) -> io::Result<Option<Permit>> {
+    if !run.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     claim_in(
         folder,
         limits,
@@ -316,6 +316,7 @@ mod tests {
         let folder = File::open(home).unwrap();
         let path = home.join("race.lock");
         let mut limits = bounds(&folder, 1);
+        assert!(claim(Path::new("relative"), &folder, limits).is_err());
         limits.device = !limits.device;
         assert!(claim_in(&folder, limits, &path).is_err());
         assert!(!path.exists());
@@ -348,7 +349,8 @@ mod tests {
     fn different_limits_share_the_volume_and_process_exit_releases_its_slot() {
         const CHILD: &str = "AGENT_TEST_PERMIT_CHILD";
         let folder = File::open(std::env::temp_dir()).unwrap();
-        let take = |max| claim(&folder, bounds(&folder, max)).unwrap();
+        let run = crate::config::run().unwrap();
+        let take = |max| claim(&run, &folder, bounds(&folder, max)).unwrap();
         if let Some(home) = std::env::var_os(CHILD) {
             assert_eq!(Some(home), std::env::var_os("HOME"));
             assert!(take(1).is_none());
