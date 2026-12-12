@@ -625,8 +625,9 @@ fn usage() -> String {
      first time; --lead opens another of the folder's leads, --new-lead makes one. A bare\n\
      sonny opens what [sonny] opens says: this folder's lead, the default, or one agent from\n\
      any folder; sonny . or sonny DIR opens that folder's lead either way. Sonny makes no\n\
-     project in your home folder. Its\n\
-     tasks open beside it in Rex, Herdr or cmux, each in a git worktree of its own. Type /status\n\
+     project in your home folder. A fresh launch in a terminal offers one workspace\n\
+     Superlead or a lead per folder. Tasks open beside it in Rex, Herdr or cmux, each in\n\
+     a git worktree of its own. Type /status\n\
      for the project's agents, /switch to open any agent, /new to start one.\n\
      Agents start tasks, put windows where the person looks, make projects\n\
      and follow agents in the lookout with tools Sonny gives them, which its tool host answers.\n\
@@ -965,6 +966,10 @@ impl App {
             Some(mut kept) => {
                 kept.landed();
                 if !kept.projects.is_empty() {
+                    // A profile can change without its agent moving.
+                    for project in &mut kept.projects {
+                        project.role = Default::default();
+                    }
                     view.set(std::mem::take(&mut kept.projects), now_ms());
                 }
                 view.set_gone(std::mem::take(&mut kept.gone));
@@ -1301,7 +1306,13 @@ impl App {
         if let Some(job) = open.job.take_if(|job| job.is_finished()) {
             set = true;
             match job.await {
-                Ok(Some(read)) => {
+                Ok(Some(mut read)) => {
+                    // A job left under way on close predates this opening.
+                    if open.read_at.is_none() {
+                        for project in &mut read.projects {
+                            project.role = Default::default();
+                        }
+                    }
                     open.view.set(read.projects, now_ms());
                     open.view.set_gone(read.gone);
                     open.state = read.state;
@@ -1323,7 +1334,8 @@ impl App {
         // questions open did, or the last read was short).
         let pins = self.pins.names();
         let again = |rows: &elsewhere::Rows| {
-            Some(rows.version) != open.version
+            open.read_at.is_none()
+                || Some(rows.version) != open.version
                 || waiting != open.waiting
                 || !open.whole
                 || open.pins != pins
@@ -1576,18 +1588,45 @@ async fn read_projects(
             }
         }
     }
-    let leads: Vec<&standing::Agent> = (listed.iter().map(|bot| &**bot))
+    let leads: Vec<_> = listed
+        .iter()
         .filter(|bot| {
             project::is_lead(&bot.name)
                 && bot.maker().is_empty()
                 && bot.expire_ms.is_none()
                 && !project::is_internal(&bot.name)
         })
+        .cloned()
         .collect();
     let mut found = Vec::with_capacity(leads.len());
     let mut whole = true;
     let turns = HashMap::new();
-    let mut titles = crate::title::Titles::read(&kept);
+    // Read title and selected role together. A pinned role wins even when
+    // the folder now has another default. No file read in the row painter.
+    let at = kept.clone();
+    let leads = tokio::task::spawn_blocking(move || {
+        let titles = crate::title::Noted::read(&at);
+        let mut labels = project::LeadLabels::default();
+        leads
+            .into_iter()
+            .map(|lead| {
+                let folder = lead.workspace.as_deref().unwrap_or_default();
+                let title = if title::is_project_lead(&lead.name) {
+                    labels.folder(folder).0.clone()
+                } else {
+                    titles.of(&lead.name, lead.bot_id)
+                };
+                let role = lead
+                    .profile
+                    .as_deref()
+                    .map(project::LeadLabel::named)
+                    .unwrap_or_else(|| labels.folder(folder).1);
+                (lead, title, role)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .ok()?;
     let mut was = std::mem::take(&mut state.each);
     // Whether a project was counted to another mark than it was kept with.
     let mut moved = false;
@@ -1606,7 +1645,7 @@ async fn read_projects(
             .or_default()
             .push((**bot).clone());
     }
-    for lead in leads {
+    for (lead, titled, role) in leads {
         let Some(name) = project::lead_project(&lead.name) else {
             continue;
         };
@@ -1620,7 +1659,6 @@ async fn read_projects(
         let asking: Vec<(&str, usize)> = (theirs.iter())
             .filter_map(|bot| Some((bot.name.as_str(), waiting.get(&bot.name)?.len())))
             .collect();
-        let titled = titles.named(&lead.name, lead.bot_id, lead.workspace.as_deref());
         // Its pinned agents, whose rows it keeps: one pinned or unpinned
         // since counts it again.
         let pinned: Vec<&str> = (theirs.iter())
@@ -1634,8 +1672,10 @@ async fn read_projects(
             .any(|agent| agent.running_turn.is_some() || agent.name == bot);
         let before = was.remove(&lead.name);
         let was_marked = before.as_ref().map(|read| read.mark);
-        if let Some(read) = before {
+        if let Some(mut read) = before {
             if keeps && read.mark == mark {
+                // The counts can be reused, never the profile hint.
+                read.project.role = role;
                 found.push(read.project.clone());
                 state.each.insert(lead.name.clone(), read);
                 continue;
@@ -1678,9 +1718,6 @@ async fn read_projects(
         .ok()?;
         whole &= read.whole;
         let folder = lead.workspace.clone().unwrap_or_default();
-        let superlead = seat_profile(lead.profile.as_deref(), true, std::path::Path::new(&folder))
-            .as_deref()
-            == Some("superlead");
         // When one of its agents last had a turn: now while one runs.
         let last = (theirs.iter())
             .filter_map(|bot| match bot.running_turn {
@@ -1717,7 +1754,7 @@ async fn read_projects(
             name: called,
             title,
             folder,
-            superlead,
+            role,
             counts: status::counts(&read.rows),
             state: projects::pressing(&read.rows),
             last,
@@ -2071,7 +2108,7 @@ async fn read_status_of(
     let (mut fresh, mut whole) = (false, true);
     let mut unread_here = Vec::new();
     // The answers waiting in the scope's lines, read once, when needed.
-    let mut lines: Option<Vec<(String, asks::InLine)>> = None;
+    let mut lines = None;
     // Side chats are not the project's agents.
     for bot in listed {
         let name = bot.name.as_str();
@@ -2219,11 +2256,16 @@ async fn read_status_of(
         // first agent needs it.
         if asking.is_none() && !open.is_empty() {
             if lines.is_none() {
-                lines = Some(asks::in_lines(client, &pattern).await.unwrap_or_default());
+                lines = Some(asks::in_lines(client, &pattern).await.ok());
             }
-            let in_line = (lines.iter().flatten()).filter(|(bot, _)| bot == name);
-            let in_line: Vec<&asks::InLine> = in_line.map(|(_, answer)| answer).collect();
-            open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+            if let Some(Some(lines)) = &lines {
+                let in_line = lines.iter().filter(|(bot, _)| bot == name);
+                let in_line: Vec<&asks::InLine> = in_line.map(|(_, answer)| answer).collect();
+                open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+            } else {
+                whole = false;
+                open.clear();
+            }
         }
         let ask = open.first().cloned();
         // Unlisted, this window's own calls still say what they wait on.
@@ -2436,6 +2478,11 @@ async fn fill_status(
     // Those whose read failed wait for the next refresh, as a read
     // that fails does.
     let mut failed = std::collections::HashSet::new();
+    // Cached positives from an earlier refresh may have closed without
+    // a new turn. Keep the negatives and this pass's own fresh results.
+    if view.waiting.is_none() {
+        asks_seen.retain(|_, (_, seen)| seen.asks.is_empty());
+    }
     // The agents unread as the card opened: once each is read, the rest is
     // read as a refresh reads it, whole.
     let mut owed: Option<std::collections::HashSet<String>> = None;
@@ -2659,23 +2706,21 @@ async fn read_asks(
     let unread: HashMap<&str, i64> = (listed.iter())
         .filter(|bot| bot.head.is_some() && bot.running_turn.is_none())
         .filter_map(|bot| Some((bot.name.as_str(), bot.last.as_ref()?.turn)))
-        .filter(|(name, last)| (asks_seen.get(*name)).is_none_or(|(turn, _)| turn != last))
+        .filter(|(name, last)| {
+            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.asks.is_empty())
+        })
         .collect();
     if unread.is_empty() {
         return;
     }
-    let Some(mut reads) = needs::scan_all(client, pattern, |bot| unread.contains_key(bot)).await
-    else {
-        return;
-    };
+    let mut reads = needs::scan_all(client, pattern, |bot| unread.contains_key(bot)).await;
     for (name, turn) in unread {
-        match reads.remove(name) {
-            Some(None) => {}
-            read => {
-                _ = asks_seen.insert(
-                    name.to_owned(),
-                    (turn, read.flatten().unwrap_or_default().seen),
-                )
+        match reads.as_mut().and_then(|reads| reads.take(name)) {
+            Some(read) => {
+                asks_seen.insert(name.to_owned(), (turn, read.seen));
+            }
+            None => {
+                asks_seen.remove(name);
             }
         }
     }
@@ -3946,9 +3991,7 @@ fn parse() -> Result<Options, String> {
         None if bot.is_none() && lead == project::Pick::Last => {
             let opens = agent_client::config::load().map(|c| c.sonny.opens);
             if let Some(name) = opens.ok().and_then(setting_agent) {
-                let mut given = self::args();
-                given.extend(["--agent".into(), name.clone()]);
-                *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = given;
+                remember_agent(&ARGS, &name);
                 bot = Some(name);
                 by_setting = true;
             }
@@ -4000,6 +4043,16 @@ async fn setting_agent_there(client: &Client, bot: &str) -> Result<(), String> {
             "{bot} is not there; sonny . opens this folder's lead"
         )),
     }
+}
+
+/// A bare window can open somewhere other than its launch folder, both
+/// on the first choice and when reading that choice from the config.
+fn remember_agent(window: &std::sync::Mutex<Vec<String>>, name: &str) {
+    let mut given = window.lock().unwrap_or_else(|e| e.into_inner());
+    if given.is_empty() {
+        given.extend(std::env::args());
+    }
+    given.extend(["--agent".into(), name.to_owned()]);
 }
 
 /// What runs this Sonny again on `bot`, from the same folder: `sonny`
@@ -4483,6 +4536,11 @@ async fn run() -> Result<bool, String> {
     // named, for the release opened to read its arguments from.
     let started_in = std::env::current_dir().ok();
     let options = parse()?;
+    let first = if held {
+        None
+    } else {
+        setup::first::choose(&options.socket)?
+    };
     if !held
         && options.side.is_none()
         && !options.embedded
@@ -4578,8 +4636,16 @@ async fn run() -> Result<bool, String> {
             if options.layout {
                 mux::install_skill();
             }
-            let lead =
-                project::open(&client, &dir, options.model.as_deref(), &options.lead).await?;
+            let lead = match first {
+                Some(choice) => {
+                    let lead = project::first(&client, &choice).await?;
+                    remember_agent(&ARGS, &lead.bot);
+                    lead
+                }
+                None => {
+                    project::open(&client, &dir, options.model.as_deref(), &options.lead).await?
+                }
+            };
             fresh = lead.new;
             moving = lead.moving;
             above = lead.above;
@@ -24753,18 +24819,40 @@ impl App {
                 .map(|(bot, ask)| pinned(bot, ask, self.asker_name(bot)))
                 .collect(),
         };
-        // Every question below this window's agent, as the store's one
-        // follow keeps them, whichever window started the one asking and
-        // whatever was opened, closed or restarted since: those the
-        // window's own events keep stand over theirs.
+        // For agents it covers the store follow owns the set, including
+        // an empty set. A roster's old positive must not outlive a close
+        // at the same head. An incomplete read cannot pin a new card.
         if let Some((hub, _)) = &self.other_projects {
             let shared = hub.waiting.borrow();
-            let had: std::collections::HashSet<String> = open.iter().map(asks::Ask::key).collect();
-            let below: Vec<asks::Ask> = (shared.below(&self.bot, &self.follows.leads))
-                .map(|(bot, ask)| pinned(bot, ask, self.asker_name(bot)))
-                .filter(|ask| !had.contains(&ask.key()))
-                .collect();
-            open.extend(below);
+            let shown = |ask: &asks::Ask| {
+                self.asks
+                    .iter()
+                    .chain(&self.unpinned)
+                    .any(|old| old.key() == ask.key())
+            };
+            open.retain(|ask| {
+                let Some(task) = &ask.task else {
+                    return true;
+                };
+                if shared.unread.contains(&task.bot) {
+                    return shown(ask);
+                }
+                shared.waits(&task.bot, false).is_none()
+            });
+            let local = self
+                .fleet
+                .as_ref()
+                .map_or(&self.task_needs, |fleet| &fleet.needs);
+            let had: std::collections::HashSet<_> = open.iter().map(asks::Ask::key).collect();
+            for (bot, ask) in shared.below(&self.bot, &self.follows.leads) {
+                if local.queued(bot, ask) {
+                    continue;
+                }
+                let ask = pinned(bot, ask, self.asker_name(bot));
+                if (!shared.unread.contains(bot) || shown(&ask)) && !had.contains(&ask.key()) {
+                    open.push(ask);
+                }
+            }
         }
         open.sort_by_key(asks::Ask::key);
         let keys: std::collections::HashSet<String> = open.iter().map(asks::Ask::key).collect();
@@ -24992,6 +25080,11 @@ impl App {
             .task
             .as_ref()
             .map_or(self.bot.as_str(), |task| task.bot.as_str());
+        if let Some((hub, _)) = &self.other_projects
+            && hub.waiting.borrow().unread.contains(bot)
+        {
+            return false;
+        }
         let needs = match &self.fleet {
             Some(fleet) if fleet.below(bot) => &fleet.needs,
             Some(_) => return false,
@@ -26500,13 +26593,13 @@ impl App {
                 Some(false) => continue,
                 None => {}
             }
-            match self.asks_seen.get(name).filter(|(at, _)| *at == turn) {
-                Some((_, seen)) => {
-                    if !seen.clone().open(false, false).is_empty() {
-                        open.push((name.to_owned(), turn));
-                    }
-                }
-                None => _ = unread.insert(name.to_owned(), turn),
+            // An answer or close needn't advance an idle agent's head.
+            if !self
+                .asks_seen
+                .get(name)
+                .is_some_and(|(at, seen)| *at == turn && seen.asks.is_empty())
+            {
+                unread.insert(name.to_owned(), turn);
             }
         }
         picker.asks(&open);
@@ -26523,10 +26616,15 @@ impl App {
         self.agents_asked = Some(told);
         let client = self.client.clone();
         tokio::spawn(async move {
-            let reads = needs::scan_all(&client, "*", |bot| unread.contains_key(bot)).await;
-            for (name, read) in reads.into_iter().flatten() {
-                if let Some(&turn) = unread.get(&name)
-                    && tell.send((name, turn, read)).is_err()
+            let Some(mut reads) =
+                needs::scan_all(&client, "*", |bot| unread.contains_key(bot)).await
+            else {
+                return;
+            };
+            for (name, turn) in unread {
+                if let Some(read) = reads.take(&name)
+                    && !read.asks.is_empty()
+                    && tell.send((name, turn, Some(read))).is_err()
                 {
                     break;
                 }
@@ -32991,8 +33089,9 @@ mod tests {
                 .map(|(agent, _)| agent.state.clone())
                 .unwrap()
         };
-        // Read before: marked at once.
-        assert_eq!(state(&app, "notes"), "needs you");
+        // The cached positive was withdrawn at the same head. Neither the
+        // first draw nor the fresh listing brings it back.
+        assert_eq!(state(&app, "notes"), "idle");
         assert_eq!(state(&app, "shop.lead"), "idle");
         // Read beside the open list, marked once its read comes back.
         for _ in 0..200 {
@@ -33002,6 +33101,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(state(&app, "notes"), "idle");
         assert_eq!(state(&app, "blog.lead"), "needs you");
         assert_eq!(state(&app, "shop.lead"), "idle");
         std::fs::remove_dir_all(home).unwrap();
@@ -33224,6 +33324,10 @@ mod tests {
             "bots" => json!({"bots": [{"name": "shop.fix", "bot_id": 2, "head": 9,
                 "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
             "approvals" => json!({"approvals": []}),
+            "relations" => json!({"relations":[opened("shop.fix", 7, "q1", 3), opened("shop.fix", 8, "q1", 4)]}),
+            "history_items" => json!({"items":[
+                {"node":7,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":json!({"question":"Ship it?"}).to_string()}},
+                {"node":8,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":json!({"question":"Tag it?"}).to_string()}}]}),
             _ => json!({}),
         })
         .await;
@@ -33298,6 +33402,10 @@ mod tests {
                     "running_turn": turn, "status": status, "started_ms": 1,
                     "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
                     "approvals" => json!({"approvals": []}),
+                    "relations" => json!({"relations":[opened("shop.fix",8,"q1",4)]}),
+                    "history_items" => json!({"items":[{"node":8,"item":{
+                        "type":"function_call","name":"ask","call_id":"q1",
+                        "arguments":json!({"question":"Ship it?"}).to_string()}}]}),
                     "messages" if answered => json!({"messages": [{"message": 30,
                     "bot": "shop.fix", "status": waits, "relates_to": {"kind": "answer",
                     "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
@@ -36487,6 +36595,63 @@ mod tests {
         app.zen = Some("the rounding".into());
         app.key(key(KeyCode::Right)).await;
         assert!(!app.pane_keys);
+    }
+
+    #[tokio::test]
+    async fn projects_refresh_the_role_without_changing_the_name_or_counts() {
+        let client = daemon_answering(|_| json!({"approvals": [], "nodes": [], "items": []})).await;
+        let home = std::env::temp_dir().join(unique("projects-role"));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(home.join(".agents")).unwrap();
+        let listed = [Arc::new(standing::Agent {
+            name: "efficiency.lead".into(),
+            bot_id: Some(1),
+            workspace: Some(home.to_string_lossy().into_owned()),
+            last: Some(standing::Ended {
+                turn: 1,
+                status: "completed".into(),
+                finished_ms: Some(now_ms()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })];
+        let mut state = ProjectsState::default();
+        for (profile, label) in [
+            ("superfan", "Efficiency  superfan"),
+            ("superlead", "Efficiency  superlead"),
+            ("custom", "Efficiency"),
+        ] {
+            std::fs::write(
+                home.join(".agents/project.toml"),
+                format!("name = \"efficiency\"\ntitle = \"Efficiency\"\nprofile = \"{profile}\"\n"),
+            )
+            .unwrap();
+            let (mut found, _) = read_projects(
+                &client,
+                &store,
+                &listed,
+                "other.lead",
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                &mut state,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found[0].lead, "efficiency.lead");
+            found[0].counts.working = 2;
+            let mut view = projects::View::new("efficiency.lead");
+            view.set(found, now_ms());
+            let row =
+                |view: &mut projects::View, width| view.lines(width, 12, now_ms())[4].to_string();
+            assert_eq!(row(&mut view, 44).trim_end(), format!(" ○ {label}  ● 2"));
+            assert_eq!(row(&mut view, 20).trim_end(), " ○ Efficiency  ● 2");
+            if let Some(writing) = state.writing.take() {
+                writing.await.unwrap();
+            }
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]
@@ -40839,6 +41004,7 @@ mod tests {
     async fn the_footer_names_a_profile_only_when_it_is_not_the_seats_own() {
         let client = daemon_with(json!([])).await;
         let mut app = app(client);
+        app.model = "chatgpt/gpt-6.3-astra".into();
         let dir = std::env::temp_dir().join(format!("sonny-footer-profile-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".agents")).unwrap();
         std::fs::write(dir.join(".agents/project.toml"), "name = \"top\"\n").unwrap();
@@ -40846,17 +41012,19 @@ mod tests {
         app.project = Some("top".into());
         assert!(!app.footer_line(140).to_string().contains("lead ·"));
         // Read again once the agent or its folder changes.
-        std::fs::write(
-            dir.join(".agents/project.toml"),
-            "name = \"top\"\nprofile = \"superlead\"\n",
-        )
-        .unwrap();
-        app.bot = "top.lead".into();
-        let text = app.footer_line(140).to_string();
-        assert!(
-            text.contains(&format!(" {} · superlead · ", models::label(&app.model))),
-            "{text}"
-        );
+        for (bot, profile) in [("top.lead", "superlead"), ("top.lead.ops", "superfan")] {
+            std::fs::write(
+                dir.join(".agents/project.toml"),
+                format!("name = \"top\"\nprofile = \"{profile}\"\n"),
+            )
+            .unwrap();
+            app.bot = bot.into();
+            let text = app.footer_line(140).to_string();
+            assert!(
+                text.contains(&format!(" {} · {profile} · ", models::label(&app.model))),
+                "{text}"
+            );
+        }
         // A task, as the daemon keeps the profile it was made in: named
         // only when it is not `task`.
         app.options.store = dir.join("store");
@@ -46616,6 +46784,40 @@ mod tests {
             (task.bot.as_str(), task.name.as_str()),
             ("shop.ask", "shop.ask")
         );
+    }
+
+    /// An incomplete snapshot mustn't focus a card; a complete absence
+    /// wins even when an old fleet read still holds the positive.
+    #[tokio::test]
+    async fn a_task_pin_needs_current_coverage_and_yields_to_a_same_head_close() {
+        let (client, events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut fleet = Fleet::in_memory(client.clone(), events, "calc", "calc.lead");
+        let mut ask = asks::call("ask:2/q", &ship_it()).unwrap();
+        ask.node = Some(7);
+        fleet.lineage.insert("calc.ask".into());
+        fleet.needs.asked("calc.ask", vec![ask.clone()]);
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        app.fleet = Some(fleet);
+        let (hub, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((hub, Instant::now()));
+        tell.send_modify(|shared| {
+            shared.order.insert("calc".into(), 0);
+            shared.unread.insert("calc.ask".into());
+            shared
+                .above
+                .insert("calc.ask".into(), vec!["calc.lead".into()]);
+            shared.asks.insert("calc.ask".into(), vec![ask]);
+        });
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        tell.send_modify(|shared| shared.unread.clear());
+        app.pin_task_asks();
+        assert_eq!(app.asking().unwrap().id, "ask:2/q");
+        tell.send_modify(|shared| shared.asks.clear());
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        assert_eq!(app.card_count, 1);
     }
 
     /// A task's question the person's answer was read for stays answered
@@ -54553,6 +54755,14 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         };
+        // Either choice on first launch from home needs the full name,
+        // not `--lead lead`, which would resolve against home.
+        for lead in ["Code.lead", "app.lead"] {
+            let window = std::sync::Mutex::new(given(&[]));
+            remember_agent(&window, lead);
+            let restart = reopen_from(&window.into_inner().unwrap(), lead);
+            assert_eq!(restart[..3], ["sonny", "--agent", lead]);
+        }
         // Opened by the setting, as `--agent NAME`: reopened on the agent
         // by its name, whatever folder the terminal is in.
         let again = reopen_from(&given(&["--no-sound", "--agent", "work.lead"]), "work.lead");
