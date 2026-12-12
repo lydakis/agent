@@ -36,6 +36,7 @@ mod context;
 mod declared;
 mod desktop;
 mod diff;
+mod disk;
 #[cfg(test)]
 mod draw_bench;
 mod drawing;
@@ -2403,7 +2404,6 @@ async fn fill_status(
     fill: Fill,
     woken: &tokio::sync::Notify,
     logs: &str,
-    temp_due: bool,
 ) -> (Alerts, Option<Box<StatusRead>>) {
     let _underway = view.readers.map(Readers::underway);
     let Fill {
@@ -2421,7 +2421,7 @@ async fn fill_status(
             None => standing::list(client, &scope.glob).await.ok(),
         }
     };
-    let (alerts, listed) = tokio::join!(read_alerts(client, logs, temp_due), listing);
+    let (alerts, listed) = tokio::join!(read_alerts(client, logs), listing);
     let Some(mut listed) = listed else {
         return (alerts, None);
     };
@@ -6902,9 +6902,8 @@ type StatusCame = (
     HashMap<String, (i64, Seen)>,
 );
 
-/// What `/status` says is broken around the agents, with the temporary
-/// folders' when read ([`read_alerts`]).
-type Alerts = (Vec<status::Alert>, Option<Vec<status::Alert>>);
+/// What `/status` says is broken around the agents.
+type Alerts = Vec<status::Alert>;
 
 /// The rows `/status` drew as it opened, and each time it read more of
 /// them, for the window to take as they land ([`App::status_filled`]).
@@ -7003,12 +7002,8 @@ enum CardRead {
         Result<Value, String>,
         Vec<(String, agent_client::config::Prices)>,
     ),
-    /// `/status`'s alerts, with the temporary folders' when read, and
-    /// what it read, with what it knows of each agent after.
-    Status(
-        (Vec<status::Alert>, Option<Vec<status::Alert>>),
-        Option<StatusCame>,
-    ),
+    /// `/status`'s daemon alerts and rows with what it knows of each agent after.
+    Status(Alerts, Option<StatusCame>),
 }
 
 /// The commands `/background` lists, every page, as the daemon hands
@@ -7033,13 +7028,9 @@ async fn read_commands(client: &Client, mut query: Value) -> Result<Value, Strin
 
 /// What `/status` says is broken around the agents, as the daemon says
 /// it: its companions that are down or keep restarting, whose logs are
-/// at `logs`, and turns held on a cause the person can fix; and the
-/// temporary folders low on room, when `temp_due`.
-async fn read_alerts(
-    client: &Client,
-    logs: &str,
-    temp_due: bool,
-) -> (Vec<status::Alert>, Option<Vec<status::Alert>>) {
+/// at `logs`, and turns held on a cause the person can fix. Volume reads
+/// run separately: a slow mount must not hold up even the first rows.
+async fn read_alerts(client: &Client, logs: &str) -> Alerts {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -7053,15 +7044,7 @@ async fn read_alerts(
     if let Ok(listed) = client.request("held", json!({"limit": 64})).await {
         alerts.extend(status::held_alerts(&listed));
     }
-    // The temporary folders every agent's commands share, from `stats` at
-    // most every TEMP_READ: the rest of what it reads is not needed here
-    // every refresh.
-    let temp = match temp_due {
-        true => (client.request("stats", json!({})).await.ok())
-            .map(|stats| status::temp_alerts(&stats["temp"])),
-        false => None,
-    };
-    (alerts, temp)
+    alerts
 }
 
 /// The turn `bot` is on, or its last, with the newest node of its history.
@@ -7294,7 +7277,9 @@ struct Watch {
     /// When the rows were read: their times count on from here.
     read: Instant,
     /// What is broken around the agents, under the heading.
-    alerts: Vec<status::Alert>,
+    alerts: Alerts,
+    /// Volume alerts refresh independently of the agents and their alerts.
+    disk: Alerts,
     /// The groups that fold, opened with a click or their key.
     open: Vec<status::Group>,
     /// `/background` holds the screen instead of the card.
@@ -7480,9 +7465,7 @@ enum WatchPushed {
 }
 
 impl Watch {
-    /// `/status` as rows of its own: no other view and no run's page over
-    /// them.
-    fn rows_shown(&self) -> bool {
+    fn is_status(&self) -> bool {
         self.background.is_none()
             && self.usage.is_none()
             && self.audit.is_none()
@@ -7490,8 +7473,12 @@ impl Watch {
             && self.memory.is_none()
             && self.sky.is_none()
             && self.problems.is_none()
-            && self.run.is_none()
-            && self.stop.is_none()
+    }
+
+    /// `/status` as rows of its own: no other view and no run's page over
+    /// them.
+    fn rows_shown(&self) -> bool {
+        self.is_status() && self.run.is_none() && self.stop.is_none()
     }
 
     /// The find field over the rows, while finding in them: how many
@@ -8507,10 +8494,10 @@ struct App {
     behind_read: Option<Instant>,
     /// How the turns fires sent ended, asked beside the loop.
     behind: Option<tokio::task::JoinHandle<HashMap<String, Value>>>,
-    /// The temporary folders low on room as the daemon's `stats` last
-    /// said, and when: read at most every [`TEMP_READ`] while `/status`
-    /// is open, as they fill over minutes, not seconds.
-    temp_read: Option<(Instant, Vec<status::Alert>)>,
+    /// Keep the last disk and temporary-folder alerts as the next sample
+    /// runs, at most one per window even across closing and reopening.
+    temp_read: Option<(Instant, Alerts)>,
+    sampling: Option<tokio::sync::oneshot::Receiver<Alerts>>,
     /// How many of what `/background` lists failed since the person last
     /// opened it, as the footer's `✗` says: a count of what is unread, as
     /// a notification badge is, cleared by looking.
@@ -10306,6 +10293,7 @@ impl App {
             behind_read: None,
             behind: None,
             temp_read: None,
+            sampling: None,
             failed: 0,
             failures: Default::default(),
             turns: HashMap::new(),
@@ -10958,6 +10946,7 @@ impl App {
                     self.place_picked(node);
                 }
             }
+            keyed |= self.disk_sampled();
             keyed |= self.status_filled().await;
             // A card's read is taken as soon as it is in, and drawn at once
             // as the answer to the key that opened it; another is made once
@@ -17639,6 +17628,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -17898,6 +17888,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: Some(view),
             usage: None,
@@ -18046,6 +18037,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: Some(view),
@@ -18082,6 +18074,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18157,6 +18150,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18195,6 +18189,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18231,6 +18226,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18293,6 +18289,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18472,6 +18469,69 @@ impl App {
         }
     }
 
+    fn sample_disk(&mut self, sample: impl FnOnce(&Path, Value) -> Alerts + Send + 'static) {
+        if self.sampling.is_some()
+            || self
+                .temp_read
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < TEMP_READ)
+        {
+            return;
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.sampling = Some(receive);
+        let (client, store, woken) = (
+            self.client.clone(),
+            self.options.store.clone(),
+            self.woken.clone(),
+        );
+        tokio::spawn(async move {
+            let temp = client
+                .request("stats", json!({}))
+                .await
+                .ok()
+                .map(|mut stats| stats["temp"].take())
+                .unwrap_or_default();
+            if let Ok(alerts) = tokio::task::spawn_blocking(move || sample(&store, temp)).await {
+                let _ = send.send(alerts);
+            } else {
+                drop(send);
+            }
+            woken.notify_one();
+        });
+    }
+
+    /// Refresh alerts without touching the agents' ages or refresh clock.
+    fn disk_sampled(&mut self) -> bool {
+        let Some(sample) = &mut self.sampling else {
+            return false;
+        };
+        let alerts = match sample.try_recv() {
+            Ok(alerts) => alerts,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+            Err(_) => {
+                self.sampling = None;
+                return false;
+            }
+        };
+        self.sampling = None;
+        let (_, current) = self.temp_read.insert((Instant::now(), alerts));
+        // A card set aside for Ctrl+] can come back before another refresh.
+        let update = |watch: &mut Watch| {
+            if watch.is_status() && watch.listed && watch.disk != *current {
+                watch.disk.clone_from(current);
+                *watch.drawn.get_mut() = WatchCache::default();
+                true
+            } else {
+                false
+            }
+        };
+        if let Some((_, Some(watch))) = &mut self.closed {
+            update(watch);
+        }
+        self.watch.as_mut().is_some_and(update)
+    }
+
     /// `/status` read again beside the loop: its alerts, then its rows.
     fn read_status_beside(
         &mut self,
@@ -18491,7 +18551,7 @@ impl App {
             None => Box::new(|_| false),
         };
         let logs = tilde(&format!("{}.companions", self.store().display()));
-        let temp_due = (self.temp_read.as_ref()).is_none_or(|(at, _)| at.elapsed() >= TEMP_READ);
+        self.sample_disk(disk::alerts);
         // Who waits on the person, as the footer counts it; the calls held
         // are listed here, whole, as the window's agents take them from
         // this read.
@@ -18515,7 +18575,7 @@ impl App {
                 waiting: waiting.as_ref(),
             };
             let Some(fill) = fill else {
-                let alerts = read_alerts(&client, &logs, temp_due).await;
+                let alerts = read_alerts(&client, &logs).await;
                 let read =
                     read_status(&client, &store, scope, &turns, &mut latest, &mut seen, view)
                         .await
@@ -18535,7 +18595,6 @@ impl App {
                 fill,
                 &woken,
                 &logs,
-                temp_due,
             )
             .await;
             woken.notify_one();
@@ -18623,33 +18682,21 @@ impl App {
     /// counting on from now, and what is broken around them. Its first
     /// rows pick the agent named last in what shows, else the first, and
     /// open the run asked for, or say it ended.
-    fn status_landed(&mut self, (alerts, temp): Alerts, read: StatusRead) {
-        if let Some(temp) = temp {
-            self.temp_read = Some((Instant::now(), temp));
-        }
-        let mut alerts = alerts;
-        if let Some((_, temp)) = &self.temp_read {
-            alerts.extend(temp.iter().cloned());
-        }
+    fn status_landed(&mut self, mut alerts: Alerts, read: StatusRead) {
         alerts.extend(status::background_alert(self.failed));
         let (project, rows) = self.status_kept(read);
         let named = self.screen.last_agent();
         let width = self.width.max(40);
         // Into `/status`'s card, not another that took its place.
-        let Some(watch) = self.watch.as_mut().filter(|watch| {
-            watch.background.is_none()
-                && watch.usage.is_none()
-                && watch.audit.is_none()
-                && watch.commons.is_none()
-                && watch.memory.is_none()
-                && watch.sky.is_none()
-                && watch.problems.is_none()
-        }) else {
+        let Some(watch) = self.watch.as_mut().filter(|watch| watch.is_status()) else {
             return;
         };
         watch.rows = rows;
         watch.read = Instant::now();
         watch.alerts = alerts;
+        if let Some((_, temp)) = &self.temp_read {
+            watch.disk.clone_from(temp);
+        }
         if std::mem::replace(&mut watch.listed, true) {
             return;
         }
@@ -29529,7 +29576,7 @@ fn card_from(watch: &Watch, width: usize, since: u64) -> CardFrom {
         since,
         width,
         project: watch.project.clone(),
-        alerts: watch.alerts.len(),
+        alerts: watch.alerts.len() + watch.disk.len(),
         open: watch.open.clone(),
         helpers: watch.helpers.clone(),
         more: watch.more,
@@ -29654,7 +29701,7 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
     let mut above: Vec<Line<'static>> = Vec::new();
     // An alert that opens a view does so on a click on its first line.
     let mut opening = Vec::new();
-    for alert in &watch.alerts {
+    for alert in watch.alerts.iter().chain(&watch.disk) {
         if let Some(opens) = alert.opens {
             let link = format!("{}{opens}", screen::BUTTON);
             opening.push((1 + above.len(), screen::Mark::Link(link)));
@@ -33730,6 +33777,81 @@ mod tests {
         broken.store(false, Ordering::SeqCst);
         app.status_rows().await.unwrap();
         assert_eq!(app.asks_seen["shop.t1"].1.asks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_rows_do_not_wait_for_disk_and_one_scan_covers_refreshes() {
+        let stats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = stats.clone();
+        let client = daemon_answering(move |ask| match ask["op"].as_str().unwrap_or_default() {
+            "bots" => json!({
+                "bots": [{"name":"shop.build","bot_id":1,"head":null,"last":null}],
+                "next_after": null
+            }),
+            "stats" => {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!({"temp":[]})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        let dir = std::env::temp_dir().join(unique("status-slow-disk"));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.options.store = dir.join("state.sqlite");
+        let old = status::Alert {
+            said: "disk low".into(),
+            detail: String::new(),
+            opens: None,
+        };
+        let fresh = status::Alert {
+            said: "disk critical".into(),
+            ..old.clone()
+        };
+        app.temp_read = Some((Instant::now() - TEMP_READ, vec![old.clone()]));
+        let (started, held) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let alert = fresh.clone();
+        app.sample_disk(move |_, _| {
+            let _ = started.send(());
+            let _ = gate.recv();
+            vec![alert]
+        });
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, held).await.unwrap().unwrap();
+        tokio::time::timeout(limit, async {
+            app.status().await;
+            app.status_whole().await;
+            let watch = app.watch.as_ref().unwrap();
+            assert_eq!(watch.rows[0].bot, "shop.build");
+            assert_eq!(watch.disk, std::slice::from_ref(&old));
+            // A second listing before the sample lands keeps the previous
+            // alert without scheduling a second stats read or volume walk.
+            let read = app
+                .read_status_beside(None, None::<std::future::Ready<mux::Places>>)
+                .await
+                .unwrap();
+            app.card_came(read);
+            assert_eq!(app.watch.as_ref().unwrap().disk, [old]);
+            assert_eq!(stats.load(std::sync::atomic::Ordering::SeqCst), 1);
+        })
+        .await
+        .unwrap();
+        let read = app.watch.as_ref().unwrap().read;
+        release.send(()).unwrap();
+        tokio::time::timeout(limit, async {
+            while !app.disk_sampled() {
+                app.woken.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        let watch = app.watch.as_ref().unwrap();
+        assert_eq!(watch.disk, [fresh]);
+        assert_eq!(watch.read, read);
+        assert_eq!(watch.rows[0].bot, "shop.build");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -39477,6 +39599,7 @@ mod tests {
             }],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -48670,6 +48793,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -49176,6 +49300,7 @@ mod tests {
             rows: vec![row("add"), row("neg")],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -49259,6 +49384,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: vec![status::Group::Idle],
             background: None,
             usage: None,
@@ -49404,6 +49530,7 @@ mod tests {
             }],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -49526,6 +49653,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -49607,6 +49735,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -49650,6 +49779,7 @@ mod tests {
             rows: vec![row(1), row(2)],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -49765,6 +49895,7 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51286,6 +51417,7 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51334,6 +51466,7 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51383,6 +51516,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,

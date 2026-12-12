@@ -108,14 +108,13 @@ pub fn render(template: &str, data: &Data) -> (Result<String, String>, Reads) {
     (rendered, reads)
 }
 
-/// The sources the person set up whose events a blank reads: the commons
-/// keeps none.
+/// The command sources and disk readings a blank can use.
 pub fn configured_sources() -> Arc<Vec<String>> {
     Arc::new(
         (crate::lookout::sources::configured()
             .unwrap_or_default()
             .into_iter())
-        .filter(|source| !source.command.is_empty())
+        .filter(|source| !source.command.is_empty() || source.name == crate::disk::SOURCE)
         .map(|source| source.name)
         .collect(),
     )

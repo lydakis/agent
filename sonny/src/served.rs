@@ -400,7 +400,7 @@ fn follows() -> Value {
             its tasks made) or agents by name, each its topic: messages others write in them, questions to the \
             person, calls awaiting their approval, margin notes, each turn's end with its reply. It also hears \
             sources by name, or NAME:TOPIC, the person's and Sonny's own: the commons, each thread a topic \
-            (posting in one follows it as commons.THREAD), memory, each fact saved or removed, and links, each \
+            (posting in one follows it as commons.THREAD), memory, each fact saved or removed, resources.disk, pressure by volume, and links, each \
             linked machine coming or going. Add steer for what you own; quiet for what should not go silent, \
             as work you hold or a build you wait on; a filter or a digest only when the person asks: what a filter leaves out you never hear, a digest makes you late. Add or remove one by \
             name, as {{\"name\": \"leads\", \"agents\": [\"web.lead\"], \"sources\": [\"mail\"]}}. \

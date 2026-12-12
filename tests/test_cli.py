@@ -1843,6 +1843,21 @@ class CliTests(ModelFixture):
             if pipe is not None:
                 pipe.close()
 
+    def test_client_disk_policy_is_not_required_by_agent_tool(self):
+        home = self.path / '.agent'
+        home.mkdir(exist_ok=True)
+        for invalid in ('[sonny.disk]\ncritical_bytes=10\nresume_bytes=1', '[sonny]\ndisk=false'):
+            (home / 'config.toml').write_text(invalid)
+            # The one-call CLI reads the shared settings but refuses background
+            # commands before needing any host sandbox or starting a process.
+            ran = subprocess.run([str(self.binary), 'tool', 'shell',
+                                  json.dumps({'command': 'true', 'background': True})],
+                                 env={**clean_env(), 'HOME': str(self.path)}, cwd=self.path,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(json.loads(json.loads(ran.stdout)['output'])['error'], 'tool_refused')
+            self.assertFalse((home / 'run/volumes.json').exists())
+
     def test_cli_follow_keeps_the_terminal_event_when_a_turn_finishes_during_attach(self):
         for status, expected_code in [('completed', 0), ('failed', 1)]:
             with self.subTest(status=status), tempfile.TemporaryDirectory(dir='/tmp') as directory:

@@ -702,6 +702,9 @@ pub struct ReviewerModel {
 /// What Sonny starts its agents with, and how it shows them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sonny {
+    /// Client-owned settings, carried verbatim. A disk policy is not a
+    /// prerequisite for other clients to use the shared settings file.
+    pub disk: Option<toml::Value>,
     pub lead_effort: Option<String>,
     /// `standard`, `fast` or `ultrafast`: a new lead's speed.
     pub lead_speed: Option<String>,
@@ -1216,6 +1219,7 @@ impl Sonny {
 impl Default for Sonny {
     fn default() -> Self {
         Sonny {
+            disk: None,
             lead_effort: None,
             lead_speed: None,
             task_effort: None,
@@ -2206,6 +2210,10 @@ fn parse(text: &str) -> Result<Config, String> {
                         .and_then(|n| u64::try_from(n).ok())
                         .ok_or("reviewer.timeout_ms must be a whole number, 0 or more")?,
                 );
+                continue;
+            }
+            if (name.as_str(), key.as_str()) == ("sonny", "disk") {
+                config.sonny.disk = Some(value.clone());
                 continue;
             }
             if (name.as_str(), key.as_str()) == ("sonny", "mcp_servers") {
