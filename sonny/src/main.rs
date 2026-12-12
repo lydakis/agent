@@ -145,6 +145,7 @@ mod workflow;
 mod zen;
 
 use agent_client::{Client, Events};
+use markdown::parts;
 use ratatui::{
     Terminal,
     backend::Backend,
@@ -6341,13 +6342,17 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 30] = [
+const COMMANDS: [(&str, &str); 31] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
     ("/reply", "Quote one of the agent's replies to answer it"),
     ("/react", "React to one of the agent's replies"),
     ("/copy", "Copy the last reply as Markdown"),
+    (
+        "/parts",
+        "Open a file or copy a code block from the last reply",
+    ),
     ("/status", "Show this project's agents"),
     ("/projects", "Show every project and go to one"),
     ("/switch", "Open any agent in this window"),
@@ -8412,8 +8417,11 @@ struct App {
     /// The mode picked, still to give the agents the lead made: one busy
     /// now takes it once idle.
     spread: Option<Spread>,
-    /// The newest reply's text, for `/copy`.
-    last_reply: String,
+    /// The newest reply for `/copy`. `/parts` keeps that reply and the
+    /// folder it came from even if another turn starts elsewhere.
+    last_reply: Arc<String>,
+    reply_workspace: String,
+    parts: Option<parts::Picker>,
     /// A `!command` of the person's, running.
     shell: Option<user_shell::Running>,
     /// The question it answers once it ends: a step of the person's that
@@ -10485,7 +10493,9 @@ impl App {
             approving: None,
             gating: approvals::refresh(record),
             spread: None,
-            last_reply: String::new(),
+            last_reply: Arc::default(),
+            reply_workspace: String::new(),
+            parts: None,
             shell: None,
             shell_answers: None,
             shown: Vec::new(),
@@ -10950,6 +10960,7 @@ impl App {
             self.suggested_now().await;
             self.shell_ran().await;
             self.listed();
+            changed |= self.parts_came();
             self.context_came();
             self.switch_came();
             self.side_came();
@@ -11454,6 +11465,7 @@ impl App {
             self.wrote();
             self.verdicts_came();
             self.hear();
+            self.parts_came();
             self.context_came();
             self.switch_came();
             self.side_came();
@@ -11469,6 +11481,7 @@ impl App {
                 && self.verdicting.is_empty()
                 && self.unheard.is_none()
                 && self.raising.is_none()
+                && !self.parts.as_ref().is_some_and(parts::Picker::waiting)
                 && self.context_reading.is_none()
                 && self.repaint_read.is_none()
                 && self.switch_reading.is_none()
@@ -11877,10 +11890,9 @@ impl App {
         self.mode = approvals::mode(record);
     }
 
-    /// Whether a pick list is open over the composer: `/model`'s or
-    /// `/switch`'s.
+    /// Whether a pick list is open over the composer.
     fn listing_open(&self) -> bool {
-        self.picker.is_some() || self.agents.is_some() || self.new_listing()
+        self.picker.is_some() || self.agents.is_some() || self.parts.is_some() || self.new_listing()
     }
 
     /// Whether one of `/new`'s lists is open: its profiles or places.
@@ -15814,7 +15826,7 @@ impl App {
                             self.dated(node, &item);
                             if !older {
                                 self.saw_reply(node, &reply);
-                                self.last_reply = reply;
+                                self.keep_reply(reply);
                             }
                         }
                     }
@@ -16920,7 +16932,7 @@ impl App {
                             voice.reply = Some(reply.clone());
                             voice.called = false;
                         }
-                        self.last_reply = reply;
+                        self.keep_reply(reply);
                     }
                     if let Some(node) = data["node"].as_i64() {
                         self.saw_reply(node, &text(item));
@@ -20999,22 +21011,28 @@ impl App {
             return;
         }
         if link.starts_with("file://") {
-            match self.preview(link) {
-                // After the file shown, as a browser goes on to a page.
-                Ok(pane) => match self.pane.take() {
-                    Some(shown) if shown.url().is_some() => self.open_pane(pane.after(shown)),
-                    // The margin goes under it, as under anything opened.
-                    shown => {
-                        self.pane = shown;
-                        self.open_pane(pane)
-                    }
-                },
-                Err(error) => self.notice = Some(error),
-            }
+            self.preview_file(link);
             return;
         }
         if let Err(error) = open(link) {
             self.notice = Some(error);
+        }
+    }
+
+    /// A file clicked in a reply or chosen in `/parts`. The picker
+    /// only opens the pane, never the desktop's browser or opener.
+    fn preview_file(&mut self, link: &str) {
+        match self.preview(link) {
+            // After the file shown, as a browser goes on to a page.
+            Ok(pane) => match self.pane.take() {
+                Some(shown) if shown.url().is_some() => self.open_pane(pane.after(shown)),
+                // The margin goes under it, as under anything opened.
+                shown => {
+                    self.pane = shown;
+                    self.open_pane(pane)
+                }
+            },
+            Err(error) => self.notice = Some(error),
         }
     }
 
@@ -21414,6 +21432,29 @@ impl App {
         // **Projects** has the keys, the mouse and the wheel while open.
         if self.projects.is_some() {
             self.projects_event(event).await;
+            return;
+        }
+        if let Some(parts) = &mut self.parts
+            && matches!(event, Event::Key(_) | Event::Paste(_))
+            && !self.pane_keys
+        {
+            match parts.list.event(&event) {
+                list::Act::Close => self.parts = None,
+                list::Act::Take(at) => {
+                    let parts = self.parts.take().unwrap();
+                    let source = parts.source.clone();
+                    match parts.take(at) {
+                        parts::Target::File(url) => self.preview_file(&url),
+                        parts::Target::Code(range) => {
+                            // pbcopy can wait; OSC 52 has no receipt. Never
+                            // send these words to the composer or a shell.
+                            tokio::task::spawn_blocking(move || term::copy(&source[range]));
+                            self.notice = Some("copy requested".into());
+                        }
+                    }
+                }
+                list::Act::Stay | list::Act::Other => {}
+            }
             return;
         }
         // Tab takes the guess at the next message into the composer, as
@@ -22446,6 +22487,19 @@ impl App {
                 woken.notify_one();
             });
             self.reaching = Some(receive);
+            return;
+        }
+        if prompt == "/parts" {
+            self.input.clear();
+            if self.last_reply.is_empty() {
+                self.notice = Some("no reply yet".into());
+            } else {
+                self.parts = Some(parts::Picker::open(
+                    self.last_reply.clone(),
+                    self.reply_workspace.clone(),
+                    self.woken.clone(),
+                ));
+            }
             return;
         }
         if prompt == "/copy" {
@@ -23656,6 +23710,30 @@ impl App {
         self.input.contains(placeholder)
             || self.input.killed().contains(placeholder)
             || (self.replaced.iter()).any(|(_, words)| words.contains(placeholder))
+    }
+
+    fn keep_reply(&mut self, reply: String) {
+        // Reuse the slot as history draws each reply. Only a picker or
+        // a copy still using it needs a different allocation.
+        match Arc::get_mut(&mut self.last_reply) {
+            Some(last) => *last = reply,
+            None => self.last_reply = Arc::new(reply),
+        }
+        self.reply_workspace.clone_from(&self.workspace);
+    }
+
+    fn parts_came(&mut self) -> bool {
+        let Some(parts) = &mut self.parts else {
+            return false;
+        };
+        match parts.fill() {
+            Ok(changed) => changed,
+            Err(why) => {
+                self.parts = None;
+                self.notice = Some(why.into());
+                true
+            }
+        }
     }
 
     /// A reply the bot gave, which `/react` offers until newer ones push
@@ -25703,7 +25781,8 @@ impl App {
     /// reply, copy and react point at is found again in what it draws.
     fn zen_view_changed(&mut self) {
         self.replies.clear();
-        self.last_reply.clear();
+        self.last_reply = Arc::default();
+        self.parts = None;
         // A list of the replies goes with them: its rows are of a view
         // no longer drawn.
         self.reacting = None;
@@ -27709,6 +27788,15 @@ impl App {
                 let mut keys = vec![Span::raw("  ")];
                 keys.extend(hint::spans(&search.text()));
                 let keys = Line::from(keys);
+                frame.render_widget(Paragraph::new(keys), footer);
+                return;
+            }
+            if let Some(parts) = &self.parts {
+                over(frame, parts.rows(width, composer.y as usize), composer);
+                let (line, cursor) = parts.list.line("parts · type to narrow");
+                frame.render_widget(Paragraph::new(line), composer);
+                frame.set_cursor_position((composer.x + cursor, composer.y));
+                let keys = Line::from(hint::under(&parts.keys(), footer.width.into()));
                 frame.render_widget(Paragraph::new(keys), footer);
                 return;
             }
@@ -36535,7 +36623,7 @@ mod tests {
                 .collect()
         };
         let all = listed(&app);
-        assert_eq!(all.len(), 29);
+        assert_eq!(all.len(), COMMANDS.len() - 1);
         assert_eq!(
             all[0],
             ("/side", "Start a side chat with a copy of this agent")
@@ -36785,7 +36873,7 @@ mod tests {
         app.reactions_key = Some(ZEN_KEY.into());
         // A reply drawn before zen, from a turn zen will hide.
         app.saw_reply(5, "Noted what shop.fix said.");
-        app.last_reply = "Noted what shop.fix said.".into();
+        app.keep_reply("Noted what shop.fix said.".into());
         zen::set(Some(ZEN_KEY), Some("the rounding")).unwrap();
         app.daemon(turn_event("accepted", 4, json!({"node": 11})))
             .await;
@@ -51052,6 +51140,77 @@ mod tests {
         app.input.set("/mo");
         app.key(Event::Key(ctrl_h)).await;
         assert_eq!(&*app.input, "/m", "with the command menu open too");
+    }
+
+    #[tokio::test]
+    async fn parts_freezes_the_reply_and_its_folder_and_only_offers_to_copy_code() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let root = std::env::temp_dir().join(format!("sonny-parts-picker-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tax.rs"), "one\ntwo\n").unwrap();
+        app.set_workspace(root.to_str().unwrap());
+        app.keep_reply(
+            "Read `tax.rs:2`.\n\n```sh\ncargo test tax\n```\n\n```sh\ncargo test receipts\n```"
+                .into(),
+        );
+        app.set_workspace("/");
+        app.input.set("/parts");
+        app.submit().await;
+        assert!(app.listing_open());
+        app.keep_reply("A new reply.".into());
+        app.beside_done().await;
+        for width in [44, 80, 150] {
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 20))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            assert!(drawn_at(&terminal, "enter open").is_some());
+            app.key(pressed(KeyCode::Down)).await;
+            app.draw(&mut terminal).unwrap();
+            assert!(drawn_at(&terminal, "enter copy").is_some());
+            assert!(drawn_at(&terminal, "cargo test receipts").is_some());
+            app.key(pressed(KeyCode::Up)).await;
+        }
+        app.key(pressed(KeyCode::Enter)).await;
+        assert!(app.parts.is_none());
+        assert_eq!(
+            app.pane.as_ref().and_then(pane::Pane::url),
+            links::file_url(&root.join("tax.rs"))
+        );
+        assert_eq!(app.last_reply.as_str(), "A new reply.");
+        assert!(app.input.is_empty() && app.staged.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parts_narrows_while_reading_and_esc_drops_even_a_pending_pick() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.input.set("/parts");
+        app.submit().await;
+        assert_eq!(app.notice.as_deref(), Some("no reply yet"));
+        app.keep_reply("```sh\none\n```\n```sh\n  two\n\n```".into());
+        app.input.set("/parts");
+        app.submit().await;
+        app.key(pressed(KeyCode::Esc)).await;
+        assert!(!app.listing_open());
+        app.input.set("/parts");
+        app.submit().await;
+        app.key(Event::Paste("two".into())).await;
+        app.beside_done().await;
+        let mut picker = app.parts.take().unwrap();
+        let source = picker.source.clone();
+        let list::Act::Take(at) = picker.list.event(&pressed(KeyCode::Enter)) else {
+            panic!()
+        };
+        let parts::Target::Code(range) = picker.take(at) else {
+            panic!()
+        };
+        assert_eq!(&source[range], "  two\n\n");
+        assert!(app.input.is_empty() && app.staged.is_empty());
+        app.input.set("/parts");
+        app.submit().await;
+        app.zen_view_changed();
+        app.beside_done().await;
+        assert!(app.parts.is_none() && app.last_reply.is_empty());
     }
 
     #[tokio::test]
