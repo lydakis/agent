@@ -24,7 +24,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, oneshot};
 
 pub const VERB: &str = "acp";
 
@@ -90,28 +90,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .block_on(agent.serve())
 }
 
-/// Dedicated writer thread for JSON-RPC output: buffers bursts into one
-/// write/flush while flushing immediately whenever the queue drains so a
-/// single interactive delta adds zero delay.
+/// Bound the burst behind a slow pipe. A queue of full-size tool output
+/// excerpts holds 1 MiB of excerpt text. Other messages vary in size.
+const PENDING_OUTPUT: usize = (1 << 20) / OUTPUT_BYTES;
+
+/// The only thread that writes JSON-RPC output. Flush whenever the queue
+/// drains so a single interactive delta doesn't wait for another message.
 struct Writer {
-    tx: Mutex<Option<std::sync::mpsc::Sender<Value>>>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    tx: Mutex<Option<mpsc::Sender<Value>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<std::io::Result<()>>>>,
 }
 
 impl Writer {
-    #[cfg(not(test))]
-    fn to_stdout() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<Value>();
-        let thread = std::thread::spawn(move || write_loop(rx, std::io::stdout().lock()));
-        Self {
-            tx: Mutex::new(Some(tx)),
-            thread: Mutex::new(Some(thread)),
-        }
-    }
-
-    #[cfg(test)]
     fn to_writer<W: Write + Send + 'static>(out: W) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let (tx, rx) = mpsc::channel(PENDING_OUTPUT);
         let thread = std::thread::spawn(move || write_loop(rx, out));
         Self {
             tx: Mutex::new(Some(tx)),
@@ -120,46 +112,40 @@ impl Writer {
     }
 
     fn send(&self, message: Value) {
-        if let Ok(tx) = self.tx.lock()
-            && let Some(tx) = tx.as_ref()
-        {
-            let _ = tx.send(message);
+        use mpsc::error::TrySendError;
+        let Some(tx) = self.tx.lock().unwrap().clone() else {
+            return;
+        };
+        if let Err(TrySendError::Full(message)) = tx.try_send(message) {
+            // Only the producer waits. Hand its runtime work to another
+            // worker first, without holding the sender lock or spawning
+            // an unbounded queue of tasks. A disconnect means the writer
+            // failed, reported by finish.
+            let _ = tokio::task::block_in_place(|| tx.blocking_send(message));
         }
     }
 
-    fn finish(&self) {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.take();
+    fn finish(&self) -> std::io::Result<()> {
+        self.tx.lock().unwrap().take();
+        if let Some(thread) = self.thread.lock().unwrap().take() {
+            thread
+                .join()
+                .map_err(|_| std::io::Error::other("ACP writer panicked"))??;
         }
-        if let Ok(mut thread) = self.thread.lock()
-            && let Some(thread) = thread.take()
-        {
-            let _ = thread.join();
-        }
+        Ok(())
     }
 }
 
-fn write_loop<W: Write>(rx: std::sync::mpsc::Receiver<Value>, out: W) {
+fn write_loop<W: Write>(mut rx: mpsc::Receiver<Value>, out: W) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
-    let write_one = |out: &mut std::io::BufWriter<W>, message: Value| -> std::io::Result<()> {
-        serde_json::to_writer(&mut *out, &message)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        out.write_all(b"\n")
-    };
-    while let Ok(message) = rx.recv() {
-        if write_one(&mut out, message).is_err() {
-            return;
+    while let Some(message) = rx.blocking_recv() {
+        for message in std::iter::once(message).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            serde_json::to_writer(&mut out, &message).map_err(std::io::Error::other)?;
+            out.write_all(b"\n")?;
         }
-        while let Ok(message) = rx.try_recv() {
-            if write_one(&mut out, message).is_err() {
-                return;
-            }
-        }
-        if out.flush().is_err() {
-            return;
-        }
+        out.flush()?;
     }
-    let _ = out.flush();
+    Ok(())
 }
 
 /// The client's side of the line: what Sonny writes, and the answers to
@@ -172,7 +158,7 @@ struct Out {
     /// Sessions whose history is being replayed, with what else was sent
     /// for them meanwhile: it waits until the replay is over, as the
     /// protocol has it, requests too.
-    held: Mutex<HashMap<String, Vec<Value>>>,
+    held: Mutex<HashMap<String, VecDeque<Value>>>,
     /// What a test's agent wrote, in order, in place of stdout.
     #[cfg(test)]
     written: Mutex<Vec<Value>>,
@@ -182,7 +168,7 @@ impl Default for Out {
     fn default() -> Self {
         Self {
             #[cfg(not(test))]
-            writer: Writer::to_stdout(),
+            writer: Writer::to_writer(std::io::stdout()),
             next: AtomicI64::new(0),
             waiting: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
@@ -206,7 +192,7 @@ impl Out {
                 })
                 .map(|(_, kept)| kept)
         {
-            kept.push(message);
+            kept.push_back(message);
             return;
         }
         self.write(message);
@@ -223,12 +209,16 @@ impl Out {
         self.writer.send(message);
     }
 
-    async fn finish(self: &Arc<Self>) {
+    async fn finish(self: &Arc<Self>) -> Result<(), String> {
         #[cfg(not(test))]
         {
             let out = Arc::clone(self);
-            let _ = tokio::task::spawn_blocking(move || out.writer.finish()).await;
+            tokio::task::spawn_blocking(move || out.writer.finish())
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
         }
+        Ok(())
     }
 
     fn answer(&self, id: &Value, result: Value) {
@@ -251,7 +241,7 @@ impl Out {
     /// Hold what is sent for `session` from now until [`Out::release`].
     fn hold(&self, session: &str) {
         if let Ok(mut held) = self.held.lock() {
-            held.insert(session.to_owned(), Vec::new());
+            held.insert(session.to_owned(), VecDeque::new());
         }
     }
 
@@ -263,11 +253,26 @@ impl Out {
 
     /// Send what was held for `session`, in order, and stop holding: while
     /// it goes, nothing else for the session overtakes it.
-    fn release(&self, session: &str) {
-        let Ok(mut held) = self.held.lock() else {
+    async fn release(&self, session: &str) {
+        #[cfg(not(test))]
+        let Some(tx) = self.writer.tx.lock().unwrap().clone() else {
             return;
         };
-        for message in held.remove(session).unwrap_or_default() {
+        loop {
+            // Leave each request available to withdraw until there is
+            // room to send it. Never wait on the pipe under the lock.
+            #[cfg(not(test))]
+            let Ok(slot) = tx.reserve().await else {
+                return;
+            };
+            let mut held = self.held.lock().unwrap();
+            let Some(message) = held.get_mut(session).and_then(VecDeque::pop_front) else {
+                held.remove(session);
+                return;
+            };
+            #[cfg(not(test))]
+            slot.send(message);
+            #[cfg(test)]
             self.write(message);
         }
     }
@@ -413,8 +418,7 @@ impl Agent {
                 (None, None) => {}
             }
         }
-        self.out.finish().await;
-        Ok(())
+        self.out.finish().await
     }
 
     async fn request(self: Arc<Self>, message: Value) {
@@ -807,7 +811,7 @@ impl Agent {
             if let Ok(mut sessions) = self.sessions.lock() {
                 sessions.remove(&id);
             }
-            self.out.release(&id);
+            self.out.release(&id).await;
             return Err((FAILED, error));
         }
         if resumed.is_some() {
@@ -818,13 +822,13 @@ impl Agent {
                     }
                     session.drop_children(self);
                     session.stop(&self.out);
-                    self.out.release(&id);
+                    self.out.release(&id).await;
                     return Err((FAILED, format!("its history could not be read: {error}")));
                 }
                 self.out
                     .replayed(&id, json!({"sessionUpdate": "replay_complete"}));
             }
-            self.out.release(&id);
+            self.out.release(&id).await;
             session.current(self).await;
         }
         let options = session.options(self).await;
@@ -6120,8 +6124,8 @@ mod tests {
         assert!(session.replay(&agent.out).await.is_err());
     }
 
-    #[test]
-    fn a_request_withdrawn_while_held_is_never_sent() {
+    #[tokio::test]
+    async fn a_request_withdrawn_while_held_is_never_sent() {
         let agent = test_agent();
         agent.out.hold("s1");
         let (id, _answer) = agent.out.reserve();
@@ -6129,7 +6133,7 @@ mod tests {
             .out
             .request(id, "session/request_permission", json!({"sessionId": "s1"}));
         agent.out.withdraw(id);
-        agent.out.release("s1");
+        agent.out.release("s1").await;
         assert_eq!(written(&agent), Vec::<Value>::new());
     }
 
@@ -6990,8 +6994,8 @@ mod tests {
         assert_eq!(ended["status"], "failed");
     }
 
-    #[test]
-    fn a_held_lead_holds_its_tasks_sessions_in_the_order_sent() {
+    #[tokio::test]
+    async fn a_held_lead_holds_its_tasks_sessions_in_the_order_sent() {
         let agent = test_agent();
         agent.out.hold("s1");
         agent
@@ -7010,7 +7014,7 @@ mod tests {
         };
         // Another session whose id only begins the same goes on.
         assert_eq!(order(written(&agent)), ["s10"]);
-        agent.out.release("s1");
+        agent.out.release("s1").await;
         assert_eq!(order(written(&agent)), ["s1", "s1/t#1"]);
     }
 
@@ -7215,7 +7219,7 @@ mod tests {
         agent
             .out
             .replayed("s1", json!({"sessionUpdate": "replay_complete"}));
-        agent.out.release("s1");
+        agent.out.release("s1").await;
         let kinds: Vec<Value> = updates(&written(&agent))
             .into_iter()
             .map(|(_, u)| {
@@ -7485,6 +7489,16 @@ mod tests {
     }
 
     #[test]
+    fn writer_reports_output_failure_at_shutdown() {
+        let writer = Writer::to_writer(std::io::Cursor::new([0u8; 1]));
+        writer.send(json!({"seq": 0}));
+        assert_eq!(
+            writer.finish().unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
     fn writer_preserves_order_flushes_single_coalesces_bursts_and_flushes_eof() {
         use std::sync::atomic::AtomicUsize;
 
@@ -7532,19 +7546,40 @@ mod tests {
             .expect("single message flushed promptly");
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
 
-        // Hold the next write so a burst of 200 deltas queues behind it, then release.
+        // Hold the next write and fill the queue behind it.
         *gate.lock().unwrap() = Some(gate_rx);
         writer.send(json!({"seq": 1}));
         gated_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("writer entered write");
-        for i in 2..=200 {
+        for i in 2..=PENDING_OUTPUT + 1 {
             writer.send(json!({"seq": i}));
         }
-        let _ = gate_tx.send(());
-        writer.finish();
+        // One more send must wait for space. On a one-worker runtime,
+        // an unrelated task must still make progress.
+        let writer = Arc::new(writer);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (started, waiting) = oneshot::channel();
+        let sender = writer.clone();
+        let last = runtime.spawn(async move {
+            started.send(()).unwrap();
+            sender.send(json!({"seq": PENDING_OUTPUT + 2}));
+        });
+        runtime.block_on(waiting).unwrap();
+        let (ran, worker) = std::sync::mpsc::channel();
+        runtime.spawn(async move { ran.send(()).unwrap() });
+        let progressed = worker.recv_timeout(std::time::Duration::from_secs(5));
+        let blocked = !last.is_finished();
+        gate_tx.send(()).unwrap();
+        runtime.block_on(last).unwrap();
+        writer.finish().unwrap();
+        progressed.expect("runtime must keep serving other tasks");
+        assert!(blocked, "the extra message must wait for space");
 
-        // Exact FIFO ordering and clean EOF flush of all 201 lines.
+        // Exact FIFO ordering and clean EOF flush, including the last line.
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         let seqs: Vec<i64> = text
             .lines()
@@ -7554,10 +7589,10 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        assert_eq!(seqs, (0..=200).collect::<Vec<_>>());
-        // The 199 queued messages coalesced into far fewer flushes than messages.
+        assert_eq!(seqs, (0..=PENDING_OUTPUT as i64 + 2).collect::<Vec<_>>());
+        // The held burst flushes together, possibly before the last send.
         assert!(
-            flushes.load(Ordering::SeqCst) <= 10,
+            flushes.load(Ordering::SeqCst) <= 4,
             "expected burst coalescing, got {} flushes",
             flushes.load(Ordering::SeqCst)
         );

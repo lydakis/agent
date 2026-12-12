@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// The tag the daemon gives the calls Sonny answers.
 pub const TAG: &str = "sonny";
@@ -1974,6 +1975,7 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
     loop {
         if let Ok((client, _events)) = Client::connect(&socket).await {
             serving.lock().unwrap().full_sweep = true;
+            let mut recovery = Instant::now() + SWEEP;
             loop {
                 let host = Arc::new(Host {
                     client: client.clone(),
@@ -1989,25 +1991,45 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
                 let Ok(unsent) = look(&client, &serving, &nudge, admit, run).await else {
                     break;
                 };
-                let again = if unsent { RESEND } else { SWEEP };
-                // A place given back, whether by a call here or a browser
-                // command, wakes the next look while calls wait for one.
-                let waiting = serving.lock().unwrap().left;
-                tokio::select! {
-                    _ = nudge.notified() => {}
-                    _ = crate::budget::processes().freed(), if waiting => {
-                        serving.lock().unwrap().full_sweep = true;
-                    }
-                    _ = tokio::time::sleep(again) => {
-                        serving.lock().unwrap().full_sweep = true;
-                        let hub = hub.clone();
-                        tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
-                    }
+                if next_look(&serving, &nudge, &mut recovery, unsent).await {
+                    let hub = hub.clone();
+                    tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
                 }
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Wait for work and say whether periodic cleanup is due. Direct
+/// dispatch never pushes recovery back, even if a nudge wins the race
+/// with the timer. Each look also retries any unsent results.
+async fn next_look(
+    serving: &Serving,
+    nudge: &Notify,
+    recovery: &mut Instant,
+    unsent: bool,
+) -> bool {
+    let deadline = if unsent {
+        (*recovery).min(Instant::now() + RESEND)
+    } else {
+        *recovery
+    };
+    let waiting = serving.lock().unwrap().left;
+    tokio::select! {
+        _ = nudge.notified() => {}
+        _ = crate::budget::processes().freed(), if waiting => {
+            serving.lock().unwrap().full_sweep = true;
+        }
+        _ = tokio::time::sleep_until(deadline) => {}
+    }
+    let now = Instant::now();
+    if now < deadline {
+        return false;
+    }
+    serving.lock().unwrap().full_sweep = true;
+    *recovery = now + SWEEP;
+    true
 }
 
 /// What the tool host answers calls with: its connection to the daemon,
@@ -5337,6 +5359,25 @@ mod tests {
         let refused = refused_as("memory_refused", "invalid_type: x".into());
         assert_eq!(refused, ("memory_refused", "invalid_type: x".to_owned()));
         assert_eq!(code("Anything Else"), "tool_failed");
+    }
+
+    #[tokio::test]
+    async fn live_nudges_cannot_postpone_recovery() {
+        let serving = Serving::default();
+        let nudge = Notify::new();
+        let original = Instant::now() + SWEEP;
+        let mut recovery = original;
+        for unsent in [false, true, false] {
+            nudge.notify_one();
+            assert!(!next_look(&serving, &nudge, &mut recovery, unsent).await);
+            assert_eq!(recovery, original);
+            assert!(!serving.lock().unwrap().full_sweep);
+        }
+        recovery = Instant::now();
+        nudge.notify_one();
+        assert!(next_look(&serving, &nudge, &mut recovery, true).await);
+        assert!(serving.lock().unwrap().full_sweep);
+        assert!(recovery >= original);
     }
 
     #[tokio::test]

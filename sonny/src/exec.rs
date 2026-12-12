@@ -2733,27 +2733,6 @@ impl Halt {
 /// How long the outputs scripts save are kept.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// How often saved outputs in one folder are swept for files older than [`KEPT`].
-const SWEEP_EVERY: Duration = Duration::from_secs(60);
-
-/// Whether `dir` is due for an expired-output sweep at `now`, recording `now`
-/// when it is.
-fn sweep_due(dir: &Path, now: Instant) -> bool {
-    static LAST: std::sync::OnceLock<Mutex<HashMap<PathBuf, Instant>>> = std::sync::OnceLock::new();
-    let mut last = LAST
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if last
-        .get(dir)
-        .is_some_and(|at| now.saturating_duration_since(*at) < SWEEP_EVERY)
-    {
-        return false;
-    }
-    last.insert(dir.to_path_buf(), now);
-    true
-}
-
 /// Remove files in `dir` older than [`KEPT`].
 fn prune_old(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -2766,23 +2745,15 @@ fn prune_old(dir: &Path) {
     }
 }
 
-/// `dir`, made, with what was saved there over `KEPT` ago removed at most
-/// once per [`SWEEP_EVERY`], off the Tokio runtime when called from one, so
-/// saved outputs hold a week's worth without scanning the folder on every
-/// spill or remote call.
+/// Make the output folder and prune it off the runtime thread. A
+/// spill in a script need not wait for the scan of earlier outputs.
 fn fresh(dir: &Path) -> Result<&Path, String> {
-    fresh_at(dir, Instant::now())
-}
-
-fn fresh_at(dir: &Path, now: Instant) -> Result<&Path, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    if sweep_due(dir, now) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let dir = dir.to_path_buf();
-            handle.spawn_blocking(move || prune_old(&dir));
-        } else {
-            prune_old(dir);
-        }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let dir = dir.to_path_buf();
+        handle.spawn_blocking(move || prune_old(&dir));
+    } else {
+        prune_old(dir);
     }
     Ok(dir)
 }
@@ -5845,34 +5816,6 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
             left.contains(&"new.txt".to_owned()) && left.len() == 2,
             "{left:?}"
         );
-    }
-
-    #[test]
-    fn fresh_throttles_sweeps_within_cooldown_and_sweeps_after() {
-        let dir = scratch("fresh-throttle").join("output");
-        std::fs::create_dir_all(&dir).unwrap();
-        let make_old = |name: &str| {
-            let path = dir.join(name);
-            std::fs::write(&path, "x").unwrap();
-            let week_ago = std::time::SystemTime::now() - KEPT - Duration::from_secs(60);
-            (std::fs::File::options().write(true).open(&path).unwrap())
-                .set_modified(week_ago)
-                .unwrap();
-            path
-        };
-        let first = make_old("old1.txt");
-        let t0 = Instant::now();
-        fresh_at(&dir, t0).unwrap();
-        assert!(!first.exists(), "first sweep removes expired file");
-
-        // Within SWEEP_EVERY, another expired file is not scanned away.
-        let second = make_old("old2.txt");
-        fresh_at(&dir, t0 + Duration::from_secs(10)).unwrap();
-        assert!(second.exists(), "cooldown skips redundant directory scan");
-
-        // Once SWEEP_EVERY passes, the expired file is swept cleanly.
-        fresh_at(&dir, t0 + SWEEP_EVERY).unwrap();
-        assert!(!second.exists(), "sweep resumes after cooldown expires");
     }
 
     #[tokio::test]
