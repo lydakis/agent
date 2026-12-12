@@ -1202,8 +1202,10 @@ model has no `xhigh`), Alt-T again at `max`
 where the model takes it, and again back to the agent's own. The footer
 shows `↑xhigh` beside the effort until a message takes it (in zen, quieter, an
 arrow a step after the focus: `↑`, then `↑↑`); a message that
-steers a running turn leaves it for the next. The agent's own effort never
-changes, as `/model` changes it.
+steers a running turn leaves it for the next. If another window starts a turn
+just as you send, a boosted message waits for its own turn. So does a
+message sent on this window's `--model`. Neither changes the agent's
+defaults; use `/model` for that.
 
 ![A message queued with Tab waits under the running turn](../docs/sonny/tab-queues.png)
 

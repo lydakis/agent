@@ -792,9 +792,12 @@ A model reference is `PROVIDER/MODEL`. A provider spec is
 | `responses` | OpenAI Responses API, streaming SSE | `openai` → `https://api.openai.com/v1`, `OPENAI_API_KEY`; `openrouter` → `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`; `chatgpt` → `https://api.openai.com/v1`, the ChatGPT plan login `agent login chatgpt` saved; `bedrock-openai` → `https://bedrock-mantle.{region}.api.aws/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK`; `bedrock-openai-runtime` → `https://bedrock-runtime.{region}.amazonaws.com/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 | `anthropic` | Anthropic Messages API, streaming SSE | `anthropic` → `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`; `bedrock` → `https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 
-Protocol 127: use `ready.providers.NAME.efforts` or `provider_models`'s
+Protocol 130: use `ready.providers.NAME.efforts` or `provider_models`'s
 `efforts` for the whole family. The provider decides whether a given model
-accepts the requested level. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
+accepts the requested level. `persistent` lists, by exact id, the models
+that also take the `persistent` effort on that binding (every instance of
+it): `gpt-6.3-astra` on OpenAI's endpoint and the ChatGPT plan, none on
+Bedrock. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
 separates batch-only entries; they are not listed as Responses models.
 
 A Responses request carries the bot's instructions as the input's first
@@ -1048,7 +1051,8 @@ to recognize arbitrary encodings of secrets or unknown credentials.
 History items are stored in the family's native encoding and streamed into
 requests by reference, without translation. A bot is therefore bound to its
 provider family at creation; `create` accepts `model`, `instructions`, and
-`effort` (`low`, `medium`, `high`, `xhigh`, `max`), and a
+`effort` (`low`, `medium`, `high`, `xhigh`, `max`, and `persistent` on a
+model its provider lists under `persistent`), and a
 fork inherits its source's binding.
 A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
@@ -1301,8 +1305,24 @@ or `openrouter/openai/gpt-6.3-astra`. The model supports fixed efforts through
 `max`. The OpenAI API speed catalog lists [Fast](https://developers.openai.com/api/docs/guides/fast-mode)
 (priority); the ChatGPT
 plan uses its own catalog and listing. [Bedrock](BEDROCK.md#gpt-63-astra)
-uses the profile or model id it lists. These are fixed efforts, not the
-separate experimental Persistent API.
+uses the profile or model id it lists.
+
+`persistent` runs a turn in GPT-6.3 Astra's persistent mode, as Codex does
+(openai/codex 2c8b08b): the request names effort `disabled`, the
+Responses name for it, as does an effort mark. Codex's words for the
+model, verbatim (its catalog's `persistent_instructions` and
+`persistent_turn_budget`), go as developer messages: the mode's
+instructions ahead of the prompt of the turn where it starts and a notice
+where it stops; ahead of each persistent turn's prompt, its budget and a
+deadline a day after the prompt was written; and after the window on each
+call of a persistent turn, the time (`<current_time_reminder>`), with a
+fresh deadline once twelve hours have passed. All but the time are
+written again the same on every call, so the cache holds. Since the time
+is never stored, a persistent turn's calls go whole rather than continued
+over a socket, which would keep each call's time on the server. A model or
+route that does not serve it, Bedrock's included, refuses it with
+`invalid_effort` at `create` or a change of model, and a turn that asks
+for it fails with that error before any call.
 
 A turn at another effort than its bot's, on a model that takes a change of
 effort inside the conversation, keeps the bot's effort on every request, so
@@ -4449,7 +4469,7 @@ on someone rather than on work still ends on a steer at once: a `wait`
 (`steered: true`, its handles pending), a call waiting for its approval,
 and a client's call one of whose steps waits on a gate, each lifted to
 the background as before (one its client yields is yielded, protocol
-129); parked, a steer resumes the turn only for
+129, and while it runs too, protocol 131); parked, a steer resumes the turn only for
 those, and a step that starts waiting on a gate while a steer waits wakes
 it (or the live turn) then. What a client may yield is declared
 `"yields": true` in place of `lift`.
@@ -4474,26 +4494,30 @@ call of a tool declared `yields` (protocol 92; `lift` before) yields: any
 other tool's is `call_not_yieldable`, and one answered, lifted or out of time already is
 `no_pending_call`.
 
-Protocol version 129 has a steer yield such a call where it lifted it:
-a call of a tool declared `yields`, one of whose steps waits on a gate,
-is no longer answered with the bare `{"handle","background":true,
+Protocol version 129 has a steer yield such a call, and 131 one that
+runs too: a call of a tool declared `yields` still waiting for its
+answer, running (131) or with a step waiting on a gate (129), has its
+client asked to yield it. Before, a steer left a running script alone
+until its `yield_time_ms`, and lifted one whose step waited on a gate
+with the bare `{"handle","background":true,
 "steered":true,"waits_for":"answer"}`, which told the model nothing of
 what the script had done, so it learned which of a script's sends had
 gone only from a later `wait`. The daemon writes `yield_asked`
 `{call_id}`, once a call, for its client to yield it with `yield_call`
 and its output so far, as a time-slice yield does, and the turn waits for
-that, live or parked, as for the call's answer. Codex's code mode does
-the same: a message arriving mid-turn cancels the turn's `preempt`
-token, and a running cell watching it yields early with the ordinary
-yield result (checked 2026-12-12: `core/src/session/turn.rs`
-`watch_user_input`, `code-mode/src/grpc_session/operations.rs`
-`watch_yield`). The step keeps its place at its gate, as a lifted call's
-does. A call of any other tool, with no output of its own to yield, is
-lifted as before. The daemon asks over the event stream its client
-already reads (`call_lifted`, `lifted_ended`) rather than through the
-step's own `approve_step` reply, which must stay open for the verdict;
-a client that never yields leaves the call to yield on its own time, as
-Codex's older code-mode hosts do.
+that, live or parked (a steer resumes a turn parked on such a call to
+ask), as for the call's answer. Codex's code mode does the same: a
+message arriving mid-turn cancels the turn's `preempt` token, and a
+running cell watching it yields early with the ordinary yield result
+(checked 2026-12-12: `core/src/session/turn.rs` `watch_user_input`,
+`code-mode/src/grpc_session/operations.rs` `watch_yield`). A step waiting
+on a gate keeps its place there, as a lifted call's does. A call of any
+other tool, with no output of its own to yield, is lifted as before while
+a step of it waits on a gate, and otherwise answered first. The daemon
+asks over the event stream its client already reads (`call_lifted`,
+`lifted_ended`) rather than through a step's own `approve_step` reply,
+which must stay open for the verdict; a client that never yields leaves
+the call to yield on its own time, as Codex's older code-mode hosts do.
 
 Protocol version 85 also gives `wait` `terminate: true`: each handle,
 every one a `proc:N` (a `BOT/N` is `invalid_handle`), is stopped first as

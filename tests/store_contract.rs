@@ -10569,7 +10569,17 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
         .unwrap()
         .unwrap();
     assert_eq!(next1, None);
-    assert_eq!(w1.efforts, vec![(0, Some(Box::from("high")))]);
+    // Each prompt with its turn's effort; when it was written is read
+    // only for persistent mode, which none of these run in.
+    let efforts = |window: &agent_runtime::store::Window| {
+        (window.efforts.iter())
+            .map(|(index, effort, at)| {
+                assert_eq!(*at, None);
+                (*index, effort.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(efforts(&w1), vec![(0, Some(Box::from("high")))]);
     writer
         .append(turn1, vec![assistant("first reply")], &[], None)
         .unwrap();
@@ -10591,7 +10601,7 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
         .unwrap();
     assert_eq!(next2, None);
     assert_eq!(
-        w2.efforts,
+        efforts(&w2),
         vec![(0, Some(Box::from("high"))), (2, Some(Box::from("low")))]
     );
     writer
@@ -10609,7 +10619,7 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
     let planned = planned.expect("sliding window plans a context_start update");
     assert_eq!(reader.context_start("Bob").unwrap(), before_start);
     assert_eq!(slid.ids[0], planned.start);
-    assert_eq!(slid.efforts, vec![(0, Some(Box::from("low")))]);
+    assert_eq!(efforts(&slid), vec![(0, Some(Box::from("low")))]);
 
     // A stale expected_head is ignored by the guard.
     let mut stale = planned;

@@ -133,7 +133,7 @@ Sonny extends Agent with background companions and shared tools—read [docs/SON
 | Queue a message behind the running turn | `Tab` while running |
 | Insert a newline | `Alt-Enter` or `Ctrl-J` (`Shift-Enter` in supported terminals) |
 | Interrupt the running turn | `Esc` |
-| Boost effort for the next message | `Alt-T` (or `Ctrl-X`) |
+| Boost effort for the next turn (a steer leaves it armed) | `Alt-T` (or `Ctrl-X`) |
 | Run a local shell command and share output | `!COMMAND` |
 | List agents and open their conversations | `/status` |
 | Browse and jump across all projects | `/projects`, or `←` on an empty composer |

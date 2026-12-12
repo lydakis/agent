@@ -887,21 +887,27 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(status, 'completed')
         self.assertIn('ran', results[-1][1])
 
-    def test_a_message_never_moves_a_running_script(self):
-        # As Codex takes a message once the running tool returns: the
-        # script's own result, every step of it run, then the message.
+    def test_a_message_yields_a_running_script_with_its_output_so_far(self):
+        # As Codex's exec yields a running script once a message comes: the
+        # model has its handle and output so far at once, and the script
+        # runs on to its end, every step of it run, its result collected.
         code = ('for (let n = 0; n < 5; n++) {\n'
                 '  const r = await tools.shell({command: `sleep 0.5; echo ${n} >> steps`});\n'
                 '  if (r.isError) { text(r.content[0].text); break; }\n'
+                '  text(`step ${n}`);\n'
                 '}\ntext("all");')
-        results, status = self.steered_script('', code=code, waits=False)
+        results, status = self.steered_script('', code=code)
         self.assertEqual(status, 'completed')
-        [(_, said)] = results
-        self.assertNotIn('"handle"', said)
-        self.assertTrue(said.endswith('all'), said)
+        yielded = json.loads(results[0][1])
+        self.assertTrue(yielded['yielded'], yielded)
+        self.assertTrue(yielded['output'].startswith('Script running'), yielded)
+        self.assertFalse(yielded['output'].endswith('all'), yielded)
+        collected = json.loads(results[-1][1])['results'][yielded['handle']]['answer']
+        self.assertTrue(collected.endswith('step 4\nall'), collected)
         self.assertEqual((self.path / 'steps').read_text(), '0\n1\n2\n3\n4\n')
         events = self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
-        self.assertEqual([e for e in events if e['event'] == 'call_lifted'], [])
+        lifted = [e['data'] for e in events if e['event'] == 'call_lifted']
+        self.assertEqual([d.get('yielded') for d in lifted], [True])
 
     def test_a_message_during_two_scripts_of_one_round_leaves_both_running(self):
         code = ('const r = await tools.shell({command: "sleep 2; echo CALL >> made; echo ran CALL"});\n'

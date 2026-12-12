@@ -129,10 +129,11 @@ pub struct Pane {
     /// agent's own tab in the multiplexer.
     name_at: Option<(u16, u16)>,
     tab: bool,
-    /// A Markdown file's path and the width its rows were laid at, laid
-    /// again at the width it is drawn at whenever that changes, so a
-    /// table or a list is never wrapped into pieces as the pane narrows.
-    laid: Option<(PathBuf, usize)>,
+    /// A Markdown file's cached source text and the width its rows were laid
+    /// at, laid again in memory whenever that width changes, so a table or a
+    /// list is never wrapped into pieces as the pane narrows and resizing
+    /// never re-reads the file from disk.
+    laid: Option<MarkdownCache>,
     /// A code file's rows colored beside the loop, past those colored
     /// before it showed: in place once ready ([`Pane::colored`]).
     coloring: Option<Coloring>,
@@ -142,6 +143,14 @@ pub struct Pane {
     /// The view's find, drawn on the row under the title, which stays
     /// empty at rest so nothing moves when it opens (Rulebook, Find).
     pub find: Option<crate::find::Field>,
+}
+
+/// Cached Markdown file text for in-memory re-layout on terminal resize.
+struct MarkdownCache {
+    folder: PathBuf,
+    text: String,
+    cut: bool,
+    width: usize,
 }
 
 /// The button beside an agent's name that opens it in the main view: the
@@ -189,6 +198,7 @@ impl Pane {
         };
         let mut screen = Screen::default();
         let mut coloring = None;
+        let mut laid = None;
         let tree = std::fs::metadata(&path)
             .is_ok_and(|meta| meta.is_dir())
             .then(|| crate::tree::Tree::new(&path));
@@ -209,11 +219,9 @@ impl Pane {
                 }
                 (0, true)
             }
-            None => preview(&path, width, line, &mut screen, &mut coloring)?,
+            None => preview(&path, width, line, &mut screen, &mut coloring, &mut laid)?,
         };
         screen.show_row(target, ABOVE);
-        let laid =
-            (tree.is_none() && line.is_none() && is_markdown(&path)).then(|| (path.clone(), width));
         // Its escapes kept, as the path read back may hold `#` or `%`;
         // the line left off.
         let link = url.split('#').next().unwrap_or(url);
@@ -893,41 +901,58 @@ impl Pane {
 
 impl Pane {
     /// A Markdown file laid again at the width of `rows` when it was laid
-    /// at another, read anew, the view kept as far through it as it was.
+    /// at another, re-wrapped from its cached text in memory, the view kept
+    /// as far through it as it was.
     fn lay(&mut self, rows: Rect) {
         let width = rows.width as usize;
-        let Some((path, laid)) = &self.laid else {
+        if width == 0 {
+            return;
+        }
+        let Some(laid) = self.laid.as_ref().map(|cache| cache.width) else {
             return;
         };
-        if *laid == width || width == 0 {
+        if laid == width {
             return;
         }
-        let (path, laid) = (path.clone(), *laid);
-        if !self.read_again(&path, laid, width, rows.height as usize) {
-            // Gone or unreadable now: what was read stays as it was.
-            self.laid = None;
-            return;
+        self.relay_markdown(laid, width, rows.height as usize);
+        if let Some(cache) = &mut self.laid {
+            cache.width = width;
         }
-        self.laid = Some((path, width));
+    }
+
+    /// Re-layout cached Markdown source text from `laid` columns to `width`
+    /// columns in memory, keeping the view as far through it as it was.
+    fn relay_markdown(&mut self, laid: usize, width: usize, height: usize) {
+        let Some(cache) = &self.laid else {
+            return;
+        };
+        let mut screen = Screen::default();
+        lay_markdown(&cache.folder, &cache.text, cache.cut, width, &mut screen);
+        self.replace_preview(screen, laid, width, height);
     }
 
     /// The file at `path`, laid at `laid` columns, read anew at `width`,
     /// the view kept as far through it as it was in `height` rows; whether
     /// it could be.
     fn read_again(&mut self, path: &Path, laid: usize, width: usize, height: usize) -> bool {
+        let mut screen = Screen::default();
+        let mut coloring = None;
+        let mut markdown = None;
+        if preview(path, width, None, &mut screen, &mut coloring, &mut markdown).is_err() {
+            return false;
+        }
+        self.coloring = coloring;
+        self.laid = markdown;
+        self.replace_preview(screen, laid, width, height);
+        true
+    }
+
+    fn replace_preview(&mut self, mut screen: Screen, laid: usize, width: usize, height: usize) {
         // Not drawn yet, the view asked for (the file's top, at opening)
         // is where the new rows open; drawn, they open as far through.
         let going_to = self.screen.going_to();
         let before = self.screen.height(laid).saturating_sub(height).max(1);
         let through = 1.0 - self.screen.back().min(before) as f64 / before as f64;
-        let mut screen = Screen::default();
-        let mut coloring = None;
-        if preview(path, width, None, &mut screen, &mut coloring).is_err() {
-            return false;
-        }
-        // The rest of a long source shown in place of its drawing comes
-        // colored beside the loop, as when it opened.
-        self.coloring = coloring;
         match going_to {
             Some((row, above)) => screen.show_row(row, above),
             None => {
@@ -936,7 +961,6 @@ impl Pane {
             }
         }
         self.screen = screen;
-        true
     }
 
     /// The rows of a code file colored beside the loop, in place once
@@ -986,12 +1010,16 @@ impl Pane {
         if !self.screen.waits() {
             return any;
         }
+        if let Some(width) = self.laid.as_ref().map(|cache| cache.width) {
+            self.relay_markdown(width, width, self.area.height as usize);
+            return true;
+        }
         let file = (self.tree.is_none() && self.program.is_none() && self.card.is_none())
             .then(|| self.link.as_deref().and_then(file_url))
             .flatten();
         match file {
             Some((path, None)) => {
-                let width = self.laid.as_ref().map_or(self.width, |(_, laid)| *laid);
+                let width = self.width;
                 let height = self.area.height as usize;
                 self.read_again(&path, width, width, height)
             }
@@ -1008,13 +1036,17 @@ fn is_drawing(path: &Path) -> bool {
     crate::image::bigger_kind(&extension).is_some()
 }
 
-/// Whether `path` is read as Markdown, whose tables and lists are laid
-/// out for the width they are drawn at.
-fn is_markdown(path: &Path) -> bool {
-    let extension = (path.extension().and_then(|e| e.to_str()))
-        .unwrap_or_default()
-        .to_lowercase();
-    matches!(extension.as_str(), "md" | "markdown" | "mdx")
+/// Render Markdown text into `screen` at `width` columns, appending the
+/// truncation notice when `cut` is set.
+fn lay_markdown(folder: &Path, text: &str, cut: bool, width: usize, screen: &mut Screen) {
+    let mut markdown = crate::transcript::Markdown::document(folder);
+    // From the column the title starts at, as every row in the pane.
+    let leads = (Line::from(" "), Line::from(" "));
+    let rows = crate::transcript::markdown(&mut markdown, text, width, leads);
+    screen.push(rows);
+    if cut {
+        screen.push(vec![Line::default(), past_shown()]);
+    }
 }
 
 /// The columns within `keys`, as the title holds them, of the hint that
@@ -1111,6 +1143,7 @@ fn preview(
     citation: Option<Citation>,
     screen: &mut Screen,
     coloring: &mut Option<Coloring>,
+    markdown_cache: &mut Option<MarkdownCache>,
 ) -> Result<(usize, bool), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // A pipe, socket or device may never end, or never start.
@@ -1221,19 +1254,22 @@ fn preview(
     }
     let lines: Vec<&str> = text.lines().collect();
     let shown = lines.len().min(MOST_LINES);
+    let cut = lines.len() > shown || size > MOST_BYTES;
     let target = line.map(|line| line.saturating_sub(1).min(shown.saturating_sub(1)));
     let mut first_row = 0;
     let prose;
     if matches!(extension.as_str(), "md" | "markdown" | "mdx") && line.is_none() {
-        let folder = path.parent().unwrap_or(Path::new("/"));
+        let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         // A document reads at the conversation's width, its pictures too.
         prose = true;
-        let mut markdown = crate::transcript::Markdown::document(folder);
-        // From the column the title starts at, as every row in the pane.
-        let leads = (Line::from(" "), Line::from(" "));
-        let text = lines[..shown].join("\n");
-        let rows = crate::transcript::markdown(&mut markdown, &text, width, leads);
-        screen.push(rows);
+        let body = lines[..shown].join("\n");
+        lay_markdown(&folder, &body, cut, width, screen);
+        *markdown_cache = Some(MarkdownCache {
+            folder,
+            text: body,
+            cut,
+            width,
+        });
     } else {
         let mut code = crate::highlight::Code::file(path, lines.first().unwrap_or(&""));
         // Text no language colors is read as prose.
@@ -1261,7 +1297,6 @@ fn preview(
             numbered.push(screen, at, spans.clone());
             first.push(spans);
         }
-        let cut = lines.len() > shown || size > MOST_BYTES;
         for (at, text) in text.iter().enumerate().skip(now) {
             numbered.push(screen, at, vec![Span::raw(text.clone())]);
         }
@@ -1294,10 +1329,10 @@ fn preview(
                 job,
             });
         }
+        if cut {
+            screen.push(vec![Line::default(), past_shown()]);
+        }
         first_row = target.unwrap_or(0);
-    }
-    if lines.len() > shown || size > MOST_BYTES {
-        screen.push(vec![Line::default(), past_shown()]);
     }
     Ok((first_row, prose))
 }
@@ -2023,6 +2058,8 @@ mod tests {
         // Read for a wider pane than it is drawn in, as a pane opened
         // before the window narrowed is.
         let mut pane = Pane::preview(&url, &dir, 60).unwrap();
+        // Resizing reflows the source already opened, even if gone.
+        std::fs::remove_file(&file).unwrap();
         for width in [40, 30, 50] {
             let shown = rows(&mut pane, width, 12);
             let table: Vec<&String> = shown.iter().filter(|row| row.contains('│')).collect();

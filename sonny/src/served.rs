@@ -1884,6 +1884,7 @@ impl Calls {
         self.jobs.remove(key);
         self.lifted.remove(key);
         self.retired.insert(key.clone(), self.looks);
+        crate::exec::unask(key);
     }
 
     /// The turn `turn` ended: what its calls run stops, and no call of it
@@ -4263,6 +4264,25 @@ mod tests {
         assert_eq!(effects.load(Ordering::SeqCst), 1);
         // Once a listing begun after it has been read, it is forgotten.
         assert!(serving.lock().unwrap().retired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ask_to_yield_a_script_not_yet_listening_goes_with_its_turn() {
+        let mut calls = Calls::default();
+        let key = (41, "setup".to_owned());
+        let job = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        calls.jobs.insert(
+            key.clone(),
+            Job::Running {
+                job,
+                asked: json!({}),
+            },
+        );
+        // Asked while its script sets up, which the turn's end then stops.
+        crate::exec::yield_now(&key);
+        assert!(crate::exec::asked_early(&key));
+        calls.finish(41);
+        assert!(!crate::exec::asked_early(&key));
     }
 
     #[tokio::test]

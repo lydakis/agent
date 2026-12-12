@@ -17515,6 +17515,48 @@ This container ran both sides slower than the one that measured 0.12.10
 (turn p50 near 48 ms, not 44), so compare the two columns here, not with
 the section above.
 
+## Persistent effort and window marks by size (2026-12-12)
+
+The `persistent` effort adds no store job to a turn. Room for marks is
+counted by their real bytes, which are computed in memory from the window.
+Persistent mode is off in every bench, so these runs measure the cost on the
+ordinary path.
+
+A later revision keeps the window walk's SQL as on main. The screen below
+was taken with the walk carrying each node's `written_ms`. That added about
+6% SQLite steps to the walk (21,925 to 23,273 at N in the store-growth
+check), enough to push a lead start's steps per request past the growth
+gate. Now the window read looks up a prompt's `written_ms` by id only when
+the bot's own effort or a turn in the window is `persistent`, so no other
+read pays for it.
+
+Matched screen: base `f8d26b7` (Responses max, #1756's head) against this
+change on it. Three rounds, alternating base and head. Per build and round:
+five admission and five completion bursts, two footprint runs, and one 32-bot
+socket echo lifecycle. Run in a 4-CPU Linux cloud container.
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 30.665 | 30.639 | -0.1% |
+| admission | burst submit p99, ms | 3.49 | 3.656 | +4.7% |
+| completion | release to terminal p99, ms | 8.154 | 8.68 | +6.5% |
+| footprint | idle RSS, MiB | 22.803 | 23.18 | +1.7% |
+| footprint | per idle bot, KiB | 1.636 | 1.286 | -21.4% |
+| footprint | RSS after a turn each, MiB | 46.26 | 50.693 | +9.6% |
+| footprint | CPU per turn, ms | 0.705 | 0.724 | +2.7% |
+| footprint | written to disk per turn, KiB | 42.632 | 47.926 | +12.4% |
+| lifecycle | CPU, s | 0.45 | 0.44 | -2.2% |
+| lifecycle | p95 turn, ms | 574.109 | 573.337 | -0.1% |
+| lifecycle | peak RSS, MiB | 31.488 | 32.082 | +1.9% |
+
+Counted store work was unchanged: 6.01 store jobs per footprint turn on both
+builds. The gate raised no warning. Disk written per turn follows how turns
+fell into group commits: the six footprint runs on each side ranged
+38.9–45.8 KiB (base) and 37.2–50.1 KiB (change), at 0.22–0.33 and
+0.21–0.37 commits per turn. RSS after a turn moves the same way
+(39.2–49.3 MiB base, 38.1–52.7 MiB change). The ranges overlap, so neither
+is a change of this pull request.
+
 ## A steer yields a script waiting on a gate (2026-12-12)
 
 Matched daemon screen of `f5b90d0` (PR #1792, protocol 129) against main
@@ -17547,6 +17589,34 @@ do; it adds no job there either (the ask runs inside the `lift` job it
 replaces). The CPU rows overlap run by run (footprint CPU per turn
 0.665 to 0.824 ms base, 0.756 to 0.946 ms head; admission lone submit
 26.4 to 44.8 ms base, 27.7 to 45.6 ms head), so no change is inferred.
+
+## A steer yields any running script (2026-12-12)
+
+A steer now asks a client to yield its call of a `yields` tool while the
+call runs, not only while a step of it waits on a gate. The ask is the
+same one store job; `wake` adds one indexed read only when a waiting turn
+has a steer joining it.
+
+Screen: base `6ddd91a` (sha256 `491b1ea2d691`) against head `87af1db`
+(`ae0d17eb28bc`), both built in one fresh target folder, two alternating
+rounds on a quiet 4-core box. `bench.perf_gate` reported no counted-op
+failure and no warning (the Sonny screen was not run).
+
+| Bench | Measure | Base | Head |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 37.6 | 32.8 |
+| admission | burst submit p99, ms | 5.16 | 3.61 |
+| completion | release to terminal p99, ms | 11.8 | 9.47 |
+| footprint | idle RSS, MiB | 23.4 | 23.1 |
+| footprint | CPU per turn, ms (runs) | 0.74-1.16 | 0.63-0.82 |
+| footprint | store jobs per turn | 6.008-6.013 | 6.009-6.011 |
+| lifecycle | CPU, s | 0.52 | 0.48 |
+| lifecycle | p95 turn, ms | 574 | 576 |
+| lifecycle | peak RSS, MiB | 31.6 | 32.0 |
+
+Even within noise: no ordinary turn runs the new code. Two earlier runs
+taken while a Rust build shared the box swung the same base binary's idle
+RSS between 16.8 and 23.4 MiB, so they are not counted.
 
 ## Responses max and explicit effort refusals (2026-12-12)
 
