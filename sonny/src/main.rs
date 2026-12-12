@@ -50368,10 +50368,15 @@ mod tests {
                 // The band from the blank column before the `›` to the
                 // blank column after the conversation's edge.
                 assert_ne!(buffer[(0, y)].bg, band, "{}", row(y));
-                assert!((1..39).all(|x| buffer[(x, y)].bg == band), "{}", row(y));
+                let expected = if look::no_color() { Color::Reset } else { band };
+                assert!((1..39).all(|x| buffer[(x, y)].bg == expected), "{}", row(y));
                 assert_eq!(buffer[(38, y)].symbol(), " ");
                 assert_ne!(buffer[(39, y)].bg, band, "{}", row(y));
             }
+        }
+        // In a plain terminal the rule marks the composer instead.
+        if look::no_color() {
+            assert!(all().contains(&format!("  {}  ", "─".repeat(36))));
         }
         // Nothing on the reply's rows.
         assert!((0..40).all(|x| buffer[(x, at)].bg != band));
@@ -50426,7 +50431,12 @@ mod tests {
         let covered: Vec<u16> = (banded.iter().copied())
             .filter(|&y| y >= top && y < listed[listed.len() - 1] + 1)
             .collect();
-        assert!(!covered.is_empty(), "{banded:?} {:?}", all());
+        assert_eq!(
+            covered.is_empty(),
+            look::no_color(),
+            "{banded:?} {:?}",
+            all()
+        );
         for y in covered {
             assert_ne!(buffer[(1, y)].bg, band, "{}", row(y));
             assert_ne!(buffer[(wide - 2, y)].bg, band, "{}", row(y));

@@ -25,6 +25,14 @@ from bench.runtime_client import PROTECTING, Client, node_item, poll, serve_args
 ODD_CALL_ID = "odd $(touch pwned) 'x'\n" + 'L' * 300
 
 
+def alive(pid):
+    """An exited child can still answer signal zero until init reaps it."""
+    import psutil
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
 
 def input_tokens(server, request):
     """What the provider counts for a request: 100, or with
@@ -2382,13 +2390,6 @@ class RuntimeTests(ModelFixture):
             self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
             return output
 
-        def alive(pid):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            return True
-
         def until(what, done):
             deadline = time.monotonic() + 10
             while not done() and time.monotonic() < deadline:
@@ -2991,13 +2992,6 @@ class RuntimeTests(ModelFixture):
             events = client.request('events', bot='Bob', after=0, limit=64)['result']['events']
             completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
             return json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])['pid']
-
-        def alive(pid):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            return True
 
         running = detach('exec sleep 30', 'running')
         # A launcher that leaves its work running in its group and exits.

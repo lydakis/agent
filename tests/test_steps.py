@@ -4,7 +4,6 @@ what the model would have read (`run_step`)."""
 import hashlib
 import json
 import os
-import queue
 import shutil
 import sqlite3
 import sys
@@ -15,7 +14,7 @@ from pathlib import Path
 
 from bench.runtime_client import node_item
 from bench.socket_client import Connection, SocketClient
-from tests.test_runtime import ModelFixture
+from tests.test_runtime import ModelFixture, alive
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENT_TOOLS = ['send_message', 'list_agents', 'pause_agents', 'spawn_agent', 'close_agent']
@@ -641,26 +640,18 @@ class DaemonStepTests(ModelFixture):
                         arguments={'command': 'exec sleep 30', 'detach': True})['result']
         said = json.loads(ran['output'])
         self.assertEqual(said['detached'], True, said)
-        self.addCleanup(lambda: os.kill(said['pid'], 9) if self.alive(said['pid']) else None)
+        self.addCleanup(lambda: os.kill(said['pid'], 9) if alive(said['pid']) else None)
         self.answer(client, turn)
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         # Listed as the bot's, under its own name, past its call's answer.
         [listed] = client.request('processes', bot='Lead')['result']['processes']
         self.assertEqual((listed['handle'], listed['kind'], listed['command'], listed['pid']),
                          (said['handle'], 'detached', 'exec sleep 30', said['pid']))
-        self.assertTrue(self.alive(said['pid']))
+        self.assertTrue(alive(said['pid']))
         stopped = client.request('stop_process', bot='Lead', handle=said['handle'])['result']
         self.assertEqual(stopped['stopped'], True)
         waited = client.request('wait', handles=[said['handle']], timeout_ms=5000)['result']
         self.assertEqual(waited['results'][said['handle']]['error'], 'stopped')
-
-    @staticmethod
-    def alive(pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
 
     def test_the_tools_op_marks_every_tool_a_step_but_those_kept_direct(self):
         client = self.client('echo,shell')
