@@ -31,7 +31,15 @@ pub enum FromWindow {
     Start(Box<Start>),
     Inject {
         text: String,
+        /// A turn's reply: one still waiting to be told when the person
+        /// types is dropped, as typing supersedes it.
+        #[serde(default)]
+        reply: bool,
     },
+    /// The person typed to the agent: the voice stops talking at once and
+    /// says nothing more until it is next told something or hears the
+    /// person, as Codex's typing silences its voice.
+    Typed,
     ToolResult {
         id: String,
         content: String,

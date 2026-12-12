@@ -694,6 +694,9 @@ pub struct Voice {
     /// What the person typed to the agent, by the turn that takes it in
     /// and its message, told with that turn's reply.
     pub typed: Vec<(i64, i64, String)>,
+    /// The turn the person's latest typed message went to: the replies
+    /// of turns before it are not told, as typing supersedes them.
+    pub since: i64,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
@@ -836,6 +839,7 @@ impl Voice {
             waiting: Vec::new(),
             held: Vec::new(),
             typed: Vec::new(),
+            since: 0,
             renewing: false,
             starting: None,
         }
@@ -878,9 +882,18 @@ impl Voice {
         self.write(json!({"type": "background", "context": context}));
     }
 
-    /// Text for the voice model, mid-session.
-    pub fn inject(&mut self, text: String) {
-        self.write(json!({"type": "inject", "text": text}));
+    /// Text for the voice model, mid-session: with `reply`, a turn's
+    /// reply, which the person typing drops while it waits to be told.
+    pub fn inject(&mut self, text: String, reply: bool) {
+        self.write(json!({"type": "inject", "text": text, "reply": reply}));
+    }
+
+    /// The person typed to the agent: the voice stops talking at once, and
+    /// the reply written before goes untold, as Codex's typing silences
+    /// its voice.
+    pub fn hush(&mut self) {
+        self.reply = None;
+        self.write(json!({"type": "typed"}));
     }
 
     /// The answer to the voice model's call `id`.

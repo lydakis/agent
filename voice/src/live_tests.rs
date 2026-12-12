@@ -304,6 +304,7 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     run.window
         .send(FromWindow::Inject {
             text: reply.clone(),
+            reply: false,
         })
         .unwrap();
     let mut said = String::new();
@@ -336,6 +337,7 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Looking.".into(),
+            reply: false,
         })
         .unwrap();
     let said = session.next_not_audio().await;
@@ -385,6 +387,44 @@ async fn speech_plays_and_the_voice_is_speaking_until_it_has_been_played() {
             state: State::Listening
         }
     );
+}
+
+#[tokio::test]
+async fn typing_silences_the_voice_even_muted_until_it_is_next_told_something() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    let speech = |sample: i16| -> Value {
+        let bytes: Vec<u8> = std::iter::repeat_n(sample.to_le_bytes(), 48_000)
+            .flatten()
+            .collect();
+        json!({"type": "session.output_audio.delta", "delta": B64.encode(&bytes)})
+    };
+    session.say(speech(7));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![7; 48_000]));
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    run.window.send(FromWindow::Typed).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    // GPT-Live is told nothing; what it goes on to say is not played.
+    session.say(speech(8));
+    session.say(json!({"type": "session.output_transcript.delta", "delta": "As I said"}));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Told something, the voice is heard again.
+    run.window
+        .send(FromWindow::Inject {
+            text: "[typed] Stop\n[agent] Stopped.".into(),
+            reply: true,
+        })
+        .unwrap();
+    loop {
+        let event = session.next_not_audio().await;
+        if event["type"] == "session.commentary.append" {
+            break;
+        }
+    }
+    session.say(speech(9));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![9; 48_000]));
 }
 
 #[tokio::test]

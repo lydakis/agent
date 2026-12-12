@@ -133,8 +133,8 @@ pub struct Session {
     replay: VecDeque<Vec<i16>>,
     /// Text from the window not yet sent: before the first connection,
     /// while one is being switched to, or while Sonic answers or hears the
-    /// person ([`Self::flush`]).
-    queued: Vec<String>,
+    /// person ([`Self::flush`]); each marked when it is a turn's reply.
+    queued: Vec<(String, bool)>,
     /// Tool calls waiting for the person's words that led to them.
     held: Vec<ToWindow>,
     /// A transcript of the person has begun and its final words have not
@@ -143,6 +143,9 @@ pub struct Session {
     /// Sonic is making an answer, from its first block until the answer
     /// ends in a turn's end, a tool call or the person speaking over it.
     answering: bool,
+    /// The person typed: Sonic's speech is not played until it is next
+    /// told something or hears the person.
+    hushed: bool,
     /// When the speech received so far ends playing: Sonic makes speech
     /// faster than it plays, so its answer ends well before it is heard.
     playing_until: Instant,
@@ -196,6 +199,7 @@ impl Session {
             held: Vec::new(),
             hearing: false,
             answering: false,
+            hushed: false,
             playing_until: Instant::now(),
             pending: HashMap::new(),
             muted: false,
@@ -389,8 +393,8 @@ impl Session {
 
     /// Text from the window, as the person's: sent on the connection in
     /// use when it can be, else kept for the next.
-    fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
-        self.queued.push(text);
+    fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String, reply: bool) {
+        self.queued.push((text, reply));
         if let Some(live) = current.filter(|_| !handing_over) {
             self.flush(live);
         }
@@ -409,12 +413,16 @@ impl Session {
         {
             return;
         }
-        let text = std::mem::take(&mut self.queued).join("\n");
+        let queued = std::mem::take(&mut self.queued);
+        let text = (queued.iter().map(|(text, _)| text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.remember("USER", &text);
         self.inject(live, &text);
     }
 
     fn inject(&mut self, live: &Live, text: &str) {
+        self.hushed = false;
         let content = self.name("text");
         for event in events::text(&live.prompt, &content, "USER", true, text) {
             live.conn.send(&event);
@@ -515,7 +523,18 @@ impl Session {
                                 self.show();
                             }
                         }
-                        FromWindow::Inject { text } => self.told(current.as_ref(), next.is_some(), text),
+                        FromWindow::Inject { text, reply } => self.told(current.as_ref(), next.is_some(), text, reply),
+                        // Typing supersedes what the voice says and the
+                        // replies still waiting to be told, as Codex's: its
+                        // speech is cut off and what it goes on to say is
+                        // not played until it is next told something or
+                        // hears the person. Sonic can't be told to stop, so
+                        // the answer under way runs its course unheard.
+                        FromWindow::Typed => {
+                            self.queued.retain(|(_, reply)| !reply);
+                            self.hushed = true;
+                            self.silence();
+                        }
                         // The window went to another agent: the talk goes on,
                         // with that agent's conversation as the background in
                         // place of the one before, and the voice model is told
@@ -526,7 +545,7 @@ impl Session {
                         // continuation does, at the first quiet moment.
                         FromWindow::Name { name, context } => {
                             self.background(context);
-                            self.queued.push(crate::frames::window_line(&name));
+                            self.queued.push((crate::frames::window_line(&name), false));
                             if current.is_some() && next.is_none() && opening.is_none() {
                                 opening = Some(self.open());
                             }
@@ -861,6 +880,7 @@ impl Session {
                     block.text.push_str(&content);
                 }
             }
+            "audioOutput" if self.hushed => {}
             "audioOutput" => {
                 let content = body
                     .get("content")
@@ -910,6 +930,7 @@ impl Session {
                 match (block.role.as_str(), block.kind.as_str(), block.final_stage) {
                     ("USER", "TEXT", true) => {
                         if !text.is_empty() {
+                            self.hushed = false;
                             self.remember("USER", text);
                             self.tell(ToWindow::Heard {
                                 text: text.to_owned(),
@@ -953,6 +974,12 @@ impl Session {
 
     fn barge_in(&mut self) {
         self.answering = false;
+        self.silence();
+    }
+
+    /// The speech queued to play dropped, here or on the machine lending
+    /// the speaker.
+    fn silence(&mut self) {
         self.playing_until = Instant::now();
         let _ = self.audio.to.send(ToAudio::Flush);
         self.meter.flush();

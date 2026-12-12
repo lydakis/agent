@@ -201,6 +201,9 @@ pub struct Live {
     rate: Rate,
     muted: bool,
     speaking: bool,
+    /// The person typed: GPT-Live's speech is not played until it is next
+    /// told something or hears the person.
+    hushed: bool,
     /// When the speech sent to be played ends, as OpenAI asks the client
     /// to track: GPT-Live marks no end of what it says.
     played_by: Instant,
@@ -232,6 +235,7 @@ impl Live {
             rate: Rate::new(audio::MIC_RATE, SPEAK_RATE),
             muted: false,
             speaking: false,
+            hushed: false,
             played_by: Instant::now(),
             shown: None,
             meter: Meter::default(),
@@ -376,12 +380,30 @@ impl Live {
                             }
                             vec![event]
                         }
-                        FromWindow::Inject { text } => {
+                        FromWindow::Inject { text, .. } => {
+                            self.hushed = false;
                             let delegation = self.delegation.clone();
                             self.appends("commentary", delegation, &text)
                         }
                         FromWindow::ToolResult { id, content } => {
                             self.appends("thinking", Some(id), &content)
+                        }
+                        // Typing supersedes what the voice says, as Codex's:
+                        // its speech is cut off and what it goes on to say
+                        // is not played until it is next told something or
+                        // hears the person. Codex tells GPT-Live nothing of
+                        // it, and neither does this.
+                        FromWindow::Typed => {
+                            self.hushed = true;
+                            self.saying.clear();
+                            self.played_by = Instant::now();
+                            let _ = self.audio.to.send(ToAudio::Flush);
+                            self.meter.flush();
+                            if self.speaking {
+                                self.speaking = false;
+                                self.show();
+                            }
+                            vec![]
                         }
                         FromWindow::Start(_) => {
                             note!("the window sent start again");
@@ -396,6 +418,7 @@ impl Live {
                         // background; a session not asked for yet takes it
                         // in its instructions as it starts.
                         FromWindow::Name { name, context } => {
+                            self.hushed = false;
                             self.delegation = None;
                             let mut told = crate::frames::window_line(&name);
                             if socket.is_some() && !context.is_empty() {
@@ -544,6 +567,7 @@ impl Live {
         let text = |key: &str| event[key].as_str().unwrap_or_default();
         match text("type") {
             "session.started" => return Next::Started,
+            "session.output_audio.delta" | "session.output_transcript.delta" if self.hushed => {}
             "session.output_audio.delta" => {
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text("delta"))
                 else {
@@ -559,10 +583,16 @@ impl Live {
                     self.show();
                 }
             }
-            "session.input_transcript.delta" => self.words.push_back(Words {
-                start_ms: event["start_ms"].as_u64().unwrap_or(0),
-                text: text("delta").to_owned(),
-            }),
+            "session.input_transcript.delta" => {
+                // Words, not a sound the keys made.
+                if !text("delta").trim().is_empty() {
+                    self.hushed = false;
+                }
+                self.words.push_back(Words {
+                    start_ms: event["start_ms"].as_u64().unwrap_or(0),
+                    text: text("delta").to_owned(),
+                });
+            }
             "session.output_transcript.delta" => self.saying.push_str(text("delta")),
             "session.delegation.created" => {
                 let delegation = &event["delegation"];
