@@ -2073,7 +2073,12 @@ impl Session {
             // daemon takes an effort only with its model, and a speed alone.
             let moved = (state.picked.is_some() || state.effort.is_some()).then(|| {
                 let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
-                let effort = state.effort.clone().or_else(|| bound.effort.clone());
+                // The bot's effort goes on only where the model takes it, as
+                // persistent on a model that does not serve it.
+                let kept = (bound.effort.clone()).filter(|effort| {
+                    levels(bound.client.providers(), Some(&model)).contains(&effort.as_str())
+                });
+                let effort = state.effort.clone().or(kept);
                 (model, effort)
             });
             let speed = state.speed.clone();

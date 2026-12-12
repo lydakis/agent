@@ -5000,6 +5000,12 @@ impl Turn {
                     marking.persistent && provider.takes_persistent(model),
                 )
             });
+            // A turn in persistent mode stays in it: a fallback that does
+            // not serve the mode refuses the call rather than run it at
+            // another effort.
+            if record.effort.as_deref() == Some(PERSISTENT) {
+                provider.check_effort(model, PERSISTENT)?;
+            }
             // Each level as this call's model takes it, a fallback's
             // included: one that does not take the bot's own effort runs
             // the turn at the turn's, with no marks over it.
