@@ -652,7 +652,7 @@ async fn follow_rows(socket: &Path, book: &Book) {
         }
         let woken = Arc::new(Notify::new());
         let Some((client, follower, drain)) =
-            standing::follow_apart(socket, crate::EVERY_PROJECT, &woken).await
+            standing::follow_apart_open(socket, crate::EVERY_PROJECT, &woken).await
         else {
             return;
         };
