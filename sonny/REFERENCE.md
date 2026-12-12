@@ -189,7 +189,8 @@ chat keeps to its agent, and `/new` is for the main window only.
 
 Press `/projects` (or `←` on an empty composer) to browse all projects in place, with the side pane previewing the selected project's agents:
 
-- Rows stay in stable title order; nested projects indent beneath parent folders; `superlead` projects are tagged `superlead`; projects inactive for 7+ days fold into `▸ N idle projects`.
+- Rows stay in stable title order; nested projects indent beneath parent folders; projects inactive for 7+ days fold into `▸ N idle projects`.
+- A muted `superlead` or `superfan` beside the title shows the selected lead profile. The label gives way to the name and counts on a narrow screen. An untitled named lead reads `shop superfan ops`; its name is still `shop.lead.ops`.
 - A project is a folder's own lead (`shop.lead`). A folder's other leads (`shop.lead.billing`), whatever made them, are listed apart under `▸ N other leads`, between the projects and the idle fold; folded by default, opened and closed like the idle fold, with those quiet for 7+ days folded inside it to `▸ N idle leads`.
 - **Keys:** `↑`/`↓` select, `Enter`/`→` open lead, `←` jump to parent project, `Ctrl+F` filter, `Esc` return.
 - **Pinned agents:** `/pin` in any agent's window (or `p` on a project's row, or on an agent picked in the pane's list) pins it at the top of Projects, numbered; `←` then its number (`1`–`9`) opens it from anywhere. The same again unpins; nine at most.
@@ -197,6 +198,8 @@ Press `/projects` (or `←` on an empty composer) to browse all projects in plac
   - `Alt+←` / `Alt+→` (or `Ctrl+←` / `Ctrl+→`): step through agents in this project.
   - `→` (or `Tab`): move keyboard focus to the side pane (`←` returns from page 1).
   - `Alt+N` (or click `← ? N` in the footer): jump to the next agent needing your approval or answer across **any** project, landing on its card.
+
+![Projects at 44 and 24 columns: Efficiency keeps its count when the superfan label no longer fits](../docs/sonny/projects-lead-roles.png)
 
 ![Projects at 150, 120, 60 and 44 columns: a superlead with two projects under it, a third outside it, four idle projects folded; the pane shows the picked project's agents where there is room](../docs/sonny/projects-projects.png)
 
@@ -213,7 +216,9 @@ agents, so you go from one lead to another without a multiplexer. A row is
 a project, and a project is its lead: the mark of its most pressing agent,
 its title (its name where it has none), and its counts as the footer writes
 them. The project you are in is bold. A project whose folder is inside
-another's hangs under it, and a superlead's row says a muted `superlead`.
+another's hangs under it. Profile hints come from the lead's own pick,
+otherwise the project's setting, then the configured default. They are
+read afresh when Projects opens, not restored from cached counts.
 Rows keep the order of their titles, so none moves when an agent starts or
 ends a turn. Projects none of whose agents had a turn in seven days fold to
 `▸ N idle projects`. A project is a folder's own lead; the folder's other
@@ -2185,6 +2190,18 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   past back from WHEN (`2h`, `30m` or `1d` ago, or a time such as `02:10`;
   an hour ago when not said); Esc leaves it, and a daemon that goes is
   followed again once it is back.
+
+  In live Sky, `efficiency superfan` and `studio superlead` show which
+  profile is selected without renaming either agent. In a crowd or a
+  narrow list, the shorter `lead` can take its place. Other profiles,
+  unknown roles and replays keep the ordinary labels. Use `/status` for
+  custom profiles. Reopen Sky after editing an idle project's settings;
+  Sky doesn't poll project files. The log, links and names for centring
+  stay the same.
+
+  ![Live Sky showing the two special lead profiles and an ordinary lead](../docs/sonny/sky-lead-roles.png)
+
+  ![Sky's list at 48 and 20 columns, keeping the named lead's ops suffix](../docs/sonny/sky-lead-list.png)
 
   ![/sky in the pane](../docs/sonny/sky.gif)
 

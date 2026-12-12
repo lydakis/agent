@@ -103,6 +103,75 @@ pub fn lead_profile(info: &Value) -> Result<String, String> {
     named(info, "profile", |sonny| sonny.lead_profile, "lead")
 }
 
+/// A hint in Sky and Projects, never an identity or a permission.
+/// Arbitrary profile names belong in the footer and /status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeadLabel {
+    #[default]
+    Lead,
+    Superlead,
+    Superfan,
+}
+
+impl LeadLabel {
+    pub fn named(profile: &str) -> Self {
+        match profile {
+            "superlead" => Self::Superlead,
+            "superfan" => Self::Superfan,
+            _ => Self::Lead,
+        }
+    }
+
+    pub fn special(self) -> Option<&'static str> {
+        match self {
+            Self::Lead => None,
+            Self::Superlead => Some("superlead"),
+            Self::Superfan => Some("superfan"),
+        }
+    }
+
+    /// Keep the project and any distinguishing suffix intact.
+    pub fn label(self, name: &str) -> Option<String> {
+        let role = self.special()?;
+        let project = lead_project(name)?;
+        Some(if name.ends_with(".lead") {
+            format!("{project} {role}")
+        } else {
+            format!("{project} {role} {}", lead_short(name))
+        })
+    }
+}
+
+/// One off-thread snapshot. Read a folder once for both its title and
+/// profile, and the configured default at most once for the whole batch.
+#[derive(Default)]
+pub struct LeadLabels {
+    folders: std::collections::HashMap<String, (Option<String>, LeadLabel)>,
+    default: Option<LeadLabel>,
+}
+
+impl LeadLabels {
+    pub fn folder(&mut self, folder: &str) -> &(Option<String>, LeadLabel) {
+        self.folders.entry(folder.to_owned()).or_insert_with(|| {
+            if folder.is_empty() {
+                return Default::default();
+            }
+            let Ok(info) = read(Path::new(folder)) else {
+                return Default::default();
+            };
+            let label = match info["profile"].as_str() {
+                Some(profile) => LeadLabel::named(profile),
+                None => *self.default.get_or_insert_with(|| {
+                    lead_profile(&info)
+                        .map(|name| LeadLabel::named(&name))
+                        .unwrap_or_default()
+                }),
+            };
+            (crate::title::of_project(&info), label)
+        })
+    }
+}
+
 /// The name of the profile every agent but a lead is told after the rest:
 /// the project file's `task_profile`, else the config's
 /// `[sonny] task_profile`, else `task`.
