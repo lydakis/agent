@@ -55826,6 +55826,8 @@ mod tests {
             "laptop",
             "This machine (desk)",
             "All direct Rex windows",
+            "trusted input only",
+            "Anyone who can type in one can turn on this mic remotely.",
             "save + start",
         ] {
             assert!(drawn_at(&terminal, word).is_some(), "{word}");
@@ -55837,6 +55839,8 @@ mod tests {
         app.destination = Some(link::destination::Selection::fixture(false));
         app.draw(&mut terminal).unwrap();
         assert!(drawn_at(&terminal, "Ask next time").is_some());
+        assert!(drawn_at(&terminal, "trusted input only").is_some());
+        assert!(drawn_at(&terminal, "turn on this mic remotely").is_some());
         assert!(drawn_at(&terminal, "save + start").is_none());
         app.voice_leaves();
         assert!(app.destination.is_none() && app.voice.is_none() && app.voice_seed.is_none());

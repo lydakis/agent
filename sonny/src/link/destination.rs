@@ -5,7 +5,7 @@ use crate::{hint, list};
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers},
     style::Stylize,
-    text::Line,
+    text::{Line, Span},
 };
 use serde_json::{Value, json};
 use std::{cell::Cell, path::Path, sync::Arc};
@@ -238,21 +238,28 @@ impl Picker {
                     .found(found)
             })
             .collect();
-        let available = room.saturating_sub(1);
-        self.shown.set(
-            self.list
-                .chosen()
-                .filter(|&i| available >= 2 && width >= self.items[i].0.len() + 2),
-        );
-        let mut rows = list::lines(&items, self.list.at(), width, available);
-        let note = if self.opts.resolve().is_err() {
-            " · saved link unavailable or changed"
+        let scope = "All direct Rex windows on this host · trusted input only";
+        let warning = "Anyone who can type in one can turn on this mic remotely.";
+        let wrap = |line| crate::transcript::wrap(line, width, Span::raw("  "), Span::raw("  "));
+        let mut notes = wrap(Line::from(scope).dim());
+        notes.extend(wrap(Line::from(warning)));
+        if self.opts.resolve().is_err() {
+            notes.extend(wrap(Line::from("Saved link unavailable or changed").dim()));
         } else if self.opts.links.is_empty() {
-            " · no connected voice links"
-        } else {
-            ""
-        };
-        rows.push(Line::from(format!("  All direct Rex windows on this host{note}")).dim());
+            notes.extend(wrap(Line::from("No connected voice links").dim()));
+        }
+        // Never confirm a destination if the disclosure or row was clipped.
+        let available = room.saturating_sub(notes.len());
+        self.shown.set(self.list.chosen().filter(|&i| {
+            available >= 2
+                && width >= self.items[i].0.len() + 2
+                && notes.iter().all(|row| row.width() <= width)
+        }));
+        if available < 2 || self.list.chosen().is_some() && self.shown.get().is_none() {
+            return vec![Line::from("  Enlarge the window to choose Rex audio").dim()];
+        }
+        let mut rows = list::lines(&items, self.list.at(), width, available);
+        rows.extend(notes);
         rows
     }
 }

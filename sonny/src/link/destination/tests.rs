@@ -114,7 +114,16 @@ fn no_peers_still_needs_a_deliberate_local_pick_and_config_can_clear() {
     assert_eq!(picker.event(&press(KeyCode::Enter)), list::Act::Stay);
     assert_eq!(picker.event(&press(KeyCode::Esc)), list::Act::Close);
     assert!(!state.exists());
-    picker.rows(80, 10);
+    picker.rows(35, 4);
+    assert_eq!(picker.event(&press(KeyCode::Enter)), list::Act::Stay);
+    let rows = picker.rows(35, 10);
+    assert!(rows.iter().all(|row| row.width() <= 35));
+    assert!(
+        rows.iter()
+            .map(Line::to_string)
+            .collect::<String>()
+            .contains("remotely.")
+    );
     assert_eq!(picker.event(&press(KeyCode::Enter)), list::Act::Take(0));
     opts.save(&state, &dir, Some(&Route::Local)).unwrap();
     let picked = Options::read(&state, &dir).unwrap();
