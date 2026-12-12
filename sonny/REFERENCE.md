@@ -2196,7 +2196,9 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   narrow list, the shorter `lead` can take its place. Other profiles,
   unknown roles and replays keep the ordinary labels. Use `/status` for
   custom profiles. Reopen Sky after editing an idle project's settings;
-  Sky doesn't poll project files. The log, links and names for centring
+  Sky doesn't poll project files. If another client changes or clears
+  a lead's pinned profile, Sky shows `lead` until it lists agents again.
+  Reopen Sky for the new selection. The log, links and names for centring
   stay the same.
 
   ![Live Sky showing the two special lead profiles and an ordinary lead](../docs/sonny/sky-lead-roles.png)

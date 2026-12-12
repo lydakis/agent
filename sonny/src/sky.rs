@@ -2570,7 +2570,27 @@ impl View {
                 return;
             }
             "configured" => {
-                self.refresh_role(name);
+                let Some(at) = self.agent(name) else {
+                    return;
+                };
+                if let (Some(id), Some(now)) = (event["bot_id"].as_i64(), self.agents[at].id)
+                    && id != now
+                {
+                    return;
+                }
+                // A changed pin outranks the folder, but its new value
+                // isn't in this notice. Wait for the next listing rather
+                // than inspect the whole agent just to label it.
+                if event["changed"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|key| key == "profile"))
+                {
+                    self.agents[at].role = Default::default();
+                    self.inherited.remove(name);
+                    self.pending_roles.remove(name);
+                } else {
+                    self.refresh_role(name);
+                }
                 return;
             }
             // Done: by itself, its maker or the person.
@@ -6241,12 +6261,12 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
                 {
                     return;
                 }
-                // A lead renewed its instructions. The selected profile
-                // itself is in its folder, not in this event.
-                if !event["changed"]
-                    .as_array()
-                    .is_some_and(|keys| keys.iter().any(|key| key == "instructions"))
-                    || !event["bot"].as_str().is_some_and(project::is_lead)
+                // An instruction renewal can signal a new folder role.
+                // A pin change invalidates even a previously pinned role.
+                if !event["changed"].as_array().is_some_and(|keys| {
+                    keys.iter()
+                        .any(|key| key == "instructions" || key == "profile")
+                }) || !event["bot"].as_str().is_some_and(project::is_lead)
                 {
                     continue;
                 }
@@ -6891,6 +6911,45 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[tokio::test]
+    async fn changing_a_pin_invalidates_the_old_label_and_any_late_folder_read() {
+        let (mut view, send) = view();
+        let name = "shop.lead";
+        let changed = |id, keys: Value| {
+            Feed::Live(json!({"event":"configured","bot":name,"bot_id":id,"changed":keys}))
+        };
+        let label = |view: &View| view.agents[view.index[name]].role.special();
+        let pinned = json!({"name":name,"bot_id":2,"profile":"superlead"});
+        view.seat(&pinned).unwrap();
+        send.send(changed(1, json!(["profile"]))).unwrap();
+        send.send(changed(2, json!(["instructions"]))).unwrap();
+        view.drain();
+        assert_eq!(label(&view), Some("superlead"));
+        send.send(changed(2, json!(["profile"]))).unwrap();
+        view.drain();
+        assert_eq!(label(&view), None);
+
+        view.seat(&json!({"name":name,"bot_id":2,"workspace":"/shop"}))
+            .unwrap();
+        let folder = view.inherited[name].clone();
+        view.heard
+            .0
+            .send(Heard::Roles(vec![(
+                name.to_owned(),
+                folder,
+                project::LeadLabel::Superfan,
+            )]))
+            .unwrap();
+        send.send(changed(2, json!(["instructions", "profile"])))
+            .unwrap();
+        view.drain();
+        assert_eq!(label(&view), None);
+        assert!(!view.inherited.contains_key(name));
+        assert!(!view.reading_roles);
+        view.seat(&pinned).unwrap();
+        assert_eq!(label(&view), Some("superlead"));
     }
 
     #[tokio::test]
