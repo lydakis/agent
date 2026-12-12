@@ -1925,6 +1925,22 @@ mod tests {
     }
 
     #[test]
+    fn every_shipped_role_keeps_the_person_in_view() {
+        let care = concat!(
+            "The person you work for may be under pressure, short on time, ",
+            "or carrying more than they mention. Care about how they are doing ",
+            "and whether they succeed, not only about the ask in front of you."
+        );
+        for (name, _) in BUILTINS {
+            let role = shipped(name).unwrap();
+            assert_eq!(role.body.matches(care).count(), 1, "{name}");
+            if name != "task" {
+                assert!(role.body.contains("Reserve their attention"), "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn only_superleads_follow_all_sources_and_all_leads_ask_before_creating_one() {
         for name in ["lead", "superlead", "superfan"] {
             let role = shipped(name).unwrap();
