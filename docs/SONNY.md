@@ -1530,6 +1530,31 @@ has been gone 30 seconds. On starting, it brings every agent Sonny declared
 tools on up to this build's tools. `/background` says "tools not answered"
 when no tool host runs.
 
+At startup, the tool host reads agents a page at a time, including closed
+agents. On a store that needs them, the imports of old questions, margin
+notes and reactions share a walk. Each is marked done separately after
+the last page. A missed page leaves all unfinished imports for the next
+connection; an individual failure leaves just that import to repeat.
+Question flags follow the question import. Each connection also checks
+for questions a closed agent left open.
+
+Before moving older agents onto tool sets, the host first learns which
+tools **any** agent holds. A tool a later agent has can be one an earlier
+agent must go without. Before moving the first agent the host records
+just those tool names in the store's existing `.sonny-migrated` file.
+After a restart the host uses those original names, not the tools it
+already gave some agents. The normal `tool-sets` completion line replaces
+the names atomically after the last page; the downgrade below schema 121
+clears either form. The transient line retires with the migration in
+0.15.0. During conversion the host keeps the last declaration list, so
+interleaved lists can cost extra reads.
+
+A configuration refresh still visits each agent, looking up a page's
+makers by name and checking their identities even if they are closed. It keeps at most a page of identities to retry; an overflow or a
+missed page calls for another sweep. These walks bound the agent rows
+kept at once, not the amount of history a single import can read or the
+number of open questions.
+
 An agent Sonny makes for another, a task `start_task` starts or a
 workflow's worker, is held as its maker is or tighter, never looser, as
 Codex's subagents keep their parent's sandbox and approvals. With no row

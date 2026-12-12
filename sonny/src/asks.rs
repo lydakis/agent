@@ -2592,7 +2592,7 @@ pub fn answering_typed(ask: &Ask, at: usize, of: usize, width: usize) -> Line<'s
 }
 
 /// What a bot's history said of its asks before Sonny wrote relations,
-/// read once to write them ([`backfill`]): the old readings of a person's
+/// read once to write them ([`backfill_bot`]): the old readings of a person's
 /// `You asked` message and of a taken `close_ask`, kept for that alone.
 /// Read newest first, an entry at a time; each relation is written once
 /// both its ends are read: the node it happens at and the ask's call.
@@ -2799,26 +2799,12 @@ pub fn related_entries(entries: &[Value], turn: impl Fn(&Value) -> i64) -> Vec<V
 }
 
 /// The one-time step writing the relations Sonny's agents' histories said
-/// of their asks before Sonny wrote them ([`backfill`]), once a store.
+/// of their asks before Sonny wrote them ([`backfill_bot`]), once a store.
 pub const RELATED: &str = "ask-relations";
 
-/// Writes on every agent of the store `client` reaches the relations its
-/// history said of its asks before Sonny wrote them ([`Backfill`]): each
-/// ask taken, each answer of the person's, each close taken. Whether every
-/// history was read whole and each relation written: run again, it writes
-/// nothing twice.
-pub async fn backfill(client: &agent_client::Client) -> bool {
-    let (bots, mut whole) = crate::lookout::listed(client).await;
-    for bot in bots {
-        if let Some(name) = bot["name"].as_str() {
-            whole &= backfill_bot(client, name).await;
-        }
-    }
-    whole
-}
-
-/// [`backfill`] of `bot`'s history, read newest first.
-async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
+/// One agent's old asks, newest first. The host marks this step done
+/// only when it has seen every page and every agent has finished.
+pub(crate) async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
     let mut reading = Backfill::default();
     let mut from = Value::Null;
     loop {
@@ -2852,7 +2838,10 @@ async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
                 let Some(&turn) = entry["node"].as_i64().and_then(|node| turns.get(&node)) else {
                     continue;
                 };
-                let steps = crate::needs::steps_before(client, bot, entry).await;
+                let mut steps = Vec::new();
+                if !crate::needs::read_steps_before(client, bot, entry, &mut steps).await {
+                    return false;
+                }
                 for found in reading.entry(turn, entry, &steps) {
                     match client.request("relate", found.request(bot)).await {
                         Ok(_) => {}

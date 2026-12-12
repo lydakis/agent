@@ -724,12 +724,16 @@ def forget(record, *markers):
             lines = f.read().splitlines()
     except FileNotFoundError:
         return
-    if not any(marker in lines for marker in markers):
+    # A tool-sets walk can have saved its original holdings without
+    # finishing. Forget that transient line with the step at schema 121.
+    kept = [line for line in lines if line not in markers
+            and not ("tool-sets" in markers and line.startswith("tool-sets:"))]
+    if len(kept) == len(lines):
         return
     with tempfile.TemporaryDirectory(dir=Path(record).parent) as stage:
         updated = Path(stage) / "record"
         with private(updated, record) as f:
-            f.write("".join(f"{kept}\n" for kept in lines if kept not in markers).encode())
+            f.write("".join(f"{line}\n" for line in kept).encode())
             f.flush()
             os.fsync(f.fileno())
         os.replace(updated, record)
