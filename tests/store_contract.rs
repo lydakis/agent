@@ -11309,15 +11309,23 @@ async fn a_wal_left_without_its_index_is_kept_aside() {
     );
 }
 
-/// A stop after the first part moved: the next open finishes the same
-/// folder, so the set is never split.
+/// The device and inode the store's record of a move names it by.
+fn store_id(searches: &Searches) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let found = std::fs::metadata(&searches.path).unwrap();
+    format!("{} {}", found.dev(), found.ino())
+}
+
+/// A stop after the first part moved: the next open finishes the move
+/// its record names, in the same folder, so the set is never split.
 #[tokio::test]
 async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
     let (searches, expected, theirs) = with_a_bad_index();
     let aside = searches.path.with_file_name("state.sqlite-index.damaged-1");
+    let record = searches.path.with_file_name("state.sqlite-index.aside");
     std::fs::create_dir(&aside).unwrap();
-    std::fs::write(aside.join("incomplete"), b"").unwrap();
     std::fs::write(aside.join("state.sqlite-index-wal"), b"moved first").unwrap();
+    std::fs::write(&record, format!("{} 1\n", store_id(&searches))).unwrap();
     let _store = searched(&searches, &expected).await;
     built_again(&history_index::path(&searches.path)).await;
     assert_eq!(
@@ -11331,7 +11339,74 @@ async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
         std::fs::read(aside.join("state.sqlite-index-wal")).unwrap(),
         b"moved first"
     );
+    assert!(!record.exists());
     assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+}
+
+/// A record that is not plainly this store's (another store's, a folder
+/// it names that isn't there, or not a file) leaves everything as it is:
+/// the index unopened, nothing made, and searches walk the store.
+#[tokio::test]
+async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
+    for (case, record_is) in [
+        ("another store's", Some("1 2 1\n".to_owned())),
+        ("a folder not there", None),
+        ("a folder", Some(String::new())),
+    ] {
+        let (searches, expected, theirs) = with_a_bad_index();
+        let index = history_index::path(&searches.path);
+        let record = searches.path.with_file_name("state.sqlite-index.aside");
+        match record_is {
+            Some(text) if text.is_empty() => std::fs::create_dir(&record).unwrap(),
+            Some(text) => std::fs::write(&record, text).unwrap(),
+            None => std::fs::write(&record, format!("{} 7\n", store_id(&searches))).unwrap(),
+        }
+        let store = searched(&searches, &expected).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(std::fs::read(&index).unwrap(), BAD, "{case}");
+        assert!(beside(&searches).is_empty(), "{case}");
+        assert!(std::fs::symlink_metadata(&record).is_ok(), "{case}");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+        drop(store);
+    }
+}
+
+/// A healthy index stays where it is, whatever else is named like a
+/// folder set aside: nothing in it is moved, marked or changed.
+#[tokio::test]
+async fn a_healthy_index_leaves_folders_named_alike_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let searches = Searches::every().next().unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    let expected = db.history_search("Bob", "needle", None, false).unwrap();
+    drop(db);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let index = history_index::path(&searches.path);
+    let healthy = std::fs::read(&index).unwrap();
+    let alike = searches.path.with_file_name("state.sqlite-index.damaged-1");
+    std::fs::create_dir(&alike).unwrap();
+    std::fs::write(alike.join("incomplete"), b"theirs").unwrap();
+    std::fs::write(alike.join("sentinel"), b"theirs too").unwrap();
+    std::fs::set_permissions(&alike, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _store = searched(&searches, &expected).await;
+    assert_eq!(std::fs::read(&index).unwrap(), healthy);
+    assert_eq!(std::fs::read(alike.join("incomplete")).unwrap(), b"theirs");
+    assert_eq!(
+        std::fs::read(alike.join("sentinel")).unwrap(),
+        b"theirs too"
+    );
+    let mode = std::fs::metadata(&alike).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    assert!(
+        !searches
+            .path
+            .with_file_name("state.sqlite-index.aside")
+            .exists()
+    );
 }
 
 #[tokio::test]

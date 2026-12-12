@@ -1795,10 +1795,12 @@ copy back, and the daemon builds it again. An index whose header SQLite
 rejects, or a WAL or shared memory left without its index, is moved as the
 store opens into a folder made for it alone, `STORE-index.damaged-N`, kept
 as it was, and a fresh index is built in the background while searches
-walk. A folder still marked `incomplete` (a stop midway) is finished first.
-A part that is not a regular file of the store's owner, or a move that
-fails, leaves the rest in place and the index unopened: readers walk, and
-nothing new is made beside what is left. If SQLite rejects one only at attach time, the reader leaves
+walk. While the parts move, `STORE-index.aside` records the store (device
+and inode) and the folder; one found as the store opens is finished first,
+so a set is never split. A record that isn't plainly this store's, a part
+that is not a regular file of the store's owner, a destination taken, a
+look or a move that fails leaves everything in place and the index
+unopened: readers walk, and nothing new is made beside what is left. If SQLite rejects one only at attach time, the reader leaves
 it alone and walks the primary store instead. Errors reading the primary
 still fail the open. A pattern's search still walks.
 

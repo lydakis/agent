@@ -39,42 +39,84 @@ pub fn path(store: &Path) -> PathBuf {
     path.into()
 }
 
+/// `base` with `end` after it, byte for byte.
+fn named(base: &Path, end: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(end);
+    name.into()
+}
+
+/// Whether `place` is absent: only `NotFound` says so. Anything else
+/// found, or a look that fails otherwise, is `None` (unknown).
+fn absent(place: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(place) {
+        Ok(_) => Some(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(true),
+        Err(_) => None,
+    }
+}
+
 /// Whether the store at `store` may open its index as it opens, after
 /// moving aside one SQLite can't read (its header damaged), or the WAL or
 /// shared memory left of one without its file. They go together into a
 /// folder made for them alone, `STORE-index.damaged-N`, kept as they were,
-/// and a fresh index is built in their place. A folder still marked
-/// `incomplete` (a stop midway) is finished first, so a set is never split.
-/// A part that is not a regular file of the store's owner, or a move that
-/// fails, leaves the rest where it is and the index unopened: no fresh
-/// index beside what is left, and searches walk the store.
+/// and a fresh index is built in their place.
+///
+/// While they move, `STORE-index.aside` records the store (its device and
+/// inode) and the folder; one found as the store opens is finished first,
+/// so a set is never split. A record that isn't this store's own regular
+/// file naming a folder of the store's owner, a part that isn't a regular
+/// file of the store's owner, a destination already taken, a look that
+/// fails, or a move that fails leaves everything where it is and the
+/// index unopened: no fresh index beside what is left, and searches walk.
 pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     let index = path(store);
-    let (Some(folder), Some(name)) = (index.parent(), index.file_name()) else {
-        return true;
+    let parts = ["-wal", "-shm", ""].map(|end| named(&index, end));
+    let record = named(&index, ".aside");
+    let Ok(found) = std::fs::metadata(store) else {
+        return false;
     };
-    let name = name.to_string_lossy().into_owned();
-    let parts = ["-wal", "-shm", ""].map(|suffix| folder.join(format!("{name}{suffix}")));
-    let prefix = format!("{name}.damaged-");
-    let unfinished = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find(|entry| {
-            entry.file_name().to_string_lossy().starts_with(&prefix)
-                && std::fs::symlink_metadata(entry.path().join("incomplete"))
-                    .is_ok_and(|found| found.is_file())
-        });
-    let aside = match unfinished {
-        Some(entry) => entry.path(),
-        None => {
+    let (owner, this) = (found.uid(), format!("{} {}", found.dev(), found.ino()));
+    let private = |place: &Path, mode| {
+        std::fs::set_permissions(place, std::fs::Permissions::from_mode(mode)).is_ok()
+    };
+    let aside = match absent(&record) {
+        None => return false,
+        // A move a stop cut short: finish it, if it is plainly this one's.
+        Some(false) => {
+            let Ok(found) = std::fs::symlink_metadata(&record) else {
+                return false;
+            };
+            let Ok(text) = std::fs::read_to_string(&record) else {
+                return false;
+            };
+            let Some((store_was, n)) = text.trim_end().rsplit_once(' ') else {
+                return false;
+            };
+            let aside = named(&index, &format!(".damaged-{n}"));
+            let folder = std::fs::symlink_metadata(&aside);
+            if !found.is_file()
+                || found.uid() != owner
+                || store_was != this
+                || n.parse::<u64>().is_err()
+                || !folder.is_ok_and(|folder| folder.is_dir() && folder.uid() == owner)
+            {
+                return false;
+            }
+            aside
+        }
+        Some(true) => {
             match std::fs::symlink_metadata(&index) {
                 // A link is never opened (see `attach`).
                 Ok(found) if !found.is_file() => return true,
                 Ok(_) => {
-                    // Immutable: the look makes no WAL or shared memory.
-                    let uri = (index.to_string_lossy())
+                    // Immutable: the look makes no WAL or shared memory. A
+                    // path SQLite can't be given as a URI is left as it is.
+                    let Some(uri) = index.to_str() else {
+                        return true;
+                    };
+                    let uri = uri
                         .replace('%', "%25")
                         .replace('?', "%3f")
                         .replace('#', "%23");
@@ -100,46 +142,40 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
                 }
                 // No index: made fresh, unless a WAL or shared memory is left.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if parts[..2]
-                        .iter()
-                        .all(|part| std::fs::symlink_metadata(part).is_err())
-                    {
-                        return true;
+                    match (absent(&parts[0]), absent(&parts[1])) {
+                        (Some(true), Some(true)) => return true,
+                        (Some(_), Some(_)) => {}
+                        _ => return false,
                     }
                 }
                 Err(_) => return false,
             }
-            let made = (1..).find_map(|n| {
-                let aside = folder.join(format!("{prefix}{n}"));
+            let mut n = 1u64;
+            let aside = loop {
+                let aside = named(&index, &format!(".damaged-{n}"));
                 match std::fs::DirBuilder::new().mode(0o700).create(&aside) {
-                    Ok(()) => Some(Some(aside)),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(_) => Some(None),
+                    Ok(()) => break aside,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                    Err(_) => return false,
                 }
-            });
-            let Some(aside) = made.flatten() else {
-                return false;
             };
-            if std::fs::OpenOptions::new()
+            let written = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(aside.join("incomplete"))
-                .is_err()
-            {
+                .mode(0o600)
+                .open(&record)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, format!("{this} {n}\n").as_bytes())?;
+                    file.sync_all()
+                });
+            if written.is_err() {
                 return false;
             }
             aside
         }
     };
-    let Ok(owner) = std::fs::metadata(store).map(|found| found.uid()) else {
-        return false;
-    };
     // The store's user's alone, as the index was meant to be, before
     // anything moves in: what it holds is conversation text.
-    let private = |place: &Path, mode| {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(place, std::fs::Permissions::from_mode(mode)).is_ok()
-    };
     if !private(&aside, 0o700) {
         return false;
     }
@@ -150,17 +186,20 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
             Err(_) => return false,
             Ok(found) => found,
         };
-        let to = aside.join(part.file_name().unwrap_or_default());
+        let Some(name) = part.file_name() else {
+            return false;
+        };
+        let to = aside.join(name);
         if !found.is_file()
             || found.uid() != owner
-            || std::fs::symlink_metadata(&to).is_ok()
+            || absent(&to) != Some(true)
             || !private(part, 0o600)
             || std::fs::rename(part, &to).is_err()
         {
             return false;
         }
     }
-    std::fs::remove_file(aside.join("incomplete")).is_ok()
+    std::fs::remove_file(&record).is_ok()
 }
 
 /// A failed ATTACH leaves the index unattached. A reader can walk the
