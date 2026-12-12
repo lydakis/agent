@@ -21,7 +21,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 type Failed = StreamableHttpError<reqwest::Error>;
 
@@ -35,18 +35,14 @@ pub struct Http {
 
 impl Http {
     pub fn new(sigv4: Option<&Sigv4>) -> Result<Http, String> {
-        // Pool idle keep-alive connections with TCP_NODELAY so MCP calls and
-        // event polls reuse TCP/TLS handshakes without hitting Linux Nagle +
-        // Delayed ACK stalls. Signed requests forbid redirects: a signature
+        // rmcp's default client, but for redirects when signed: a signature
         // is for one host and path, and its session token goes nowhere else.
         let redirect = match sigv4 {
             Some(_) => reqwest::redirect::Policy::none(),
             None => same_origin(),
         };
         let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
+            .pool_max_idle_per_host(0)
             .redirect(redirect)
             .build()
             .map_err(|e| e.to_string())?;
@@ -217,11 +213,9 @@ impl StreamableHttpClient for Http {
         if let Some(name) = named(&message) {
             custom_headers.insert(HeaderName::from_static("mcp-name"), name);
         }
-        if self.aws.is_some() {
-            // The bytes reqwest sends for it: its `json` is serde_json's to_vec.
-            let body = serde_json::to_vec(&message)?;
-            self.sign("POST", &uri, &body, &mut custom_headers).await?;
-        }
+        // The bytes reqwest sends for it: its `json` is serde_json's to_vec.
+        let body = serde_json::to_vec(&message)?;
+        self.sign("POST", &uri, &body, &mut custom_headers).await?;
         self.http
             .post_message_with_response_limits(
                 uri,
@@ -296,9 +290,6 @@ mod tests {
     use super::*;
     use rmcp::model::{CustomRequest, RequestId};
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
 
     fn asking(method: &str, params: serde_json::Value) -> ClientJsonRpcMessage {
         let request = CustomRequest::new(method, Some(params));
@@ -322,70 +313,5 @@ mod tests {
         );
         assert!(name("events/list", json!({})).is_none());
         assert!(name("tools/call", json!({"name": "echo"})).is_none());
-    }
-
-    #[tokio::test]
-    async fn an_http_client_reuses_its_connection_across_requests() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&accepted);
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                seen.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let (read, mut write) = stream.into_split();
-                    let mut reader = BufReader::new(read);
-                    loop {
-                        let mut content_length = 0usize;
-                        let mut line = String::new();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
-                        loop {
-                            line.clear();
-                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                                return;
-                            }
-                            if line == "\r\n" || line == "\n" {
-                                break;
-                            }
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.eq_ignore_ascii_case("content-length")
-                            {
-                                content_length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        let mut body = vec![0u8; content_length];
-                        if reader.read_exact(&mut body).await.is_err() {
-                            break;
-                        }
-                        let reply = b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
-                        if write.write_all(reply).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-
-        let client = Http::new(None).unwrap();
-        let uri: Arc<str> = format!("http://{addr}/mcp").into();
-        for n in 0..5 {
-            let reply = client
-                .post_message(
-                    Arc::clone(&uri),
-                    asking("tools/call", json!({"n": n})),
-                    None,
-                    None,
-                    HashMap::new(),
-                )
-                .await
-                .unwrap();
-            assert!(matches!(reply, StreamableHttpPostResponse::Accepted));
-        }
-        assert_eq!(accepted.load(Ordering::SeqCst), 1);
-        server.abort();
     }
 }

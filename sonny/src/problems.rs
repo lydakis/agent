@@ -86,11 +86,23 @@ fn seen_file(file: &Path) -> PathBuf {
 
 /// The lines of `file`, none when there is none.
 fn lines_of(file: &Path) -> Result<Vec<String>, String> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.to_string()),
+    use std::os::unix::fs::OpenOptionsExt;
+    // The store can live in a workspace. Never copy another file through
+    // a link into a newly published report or seen file.
+    let input = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(file)
+    {
+        Ok(input) => input,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !input.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{}: not a regular file", file.display()));
     }
+    let text = std::io::read_to_string(input).map_err(|e| e.to_string())?;
+    Ok(text.lines().map(str::to_owned).collect())
 }
 
 fn seen_in(file: &Path) -> Result<Seen, String> {
@@ -180,72 +192,25 @@ pub async fn answer(
     Ok(RECORDED.to_owned())
 }
 
-/// Minimal fields needed from an existing line during [`keep`].
-#[derive(serde::Deserialize)]
-struct Line<'a> {
-    #[serde(default)]
-    first_ms: Option<i64>,
-    #[serde(default)]
-    last_ms: i64,
-    #[serde(default)]
-    count: Option<i64>,
-    agent: std::borrow::Cow<'a, str>,
-    problem: std::borrow::Cow<'a, str>,
-}
-
-/// Append `line` to `file`, creating it owner-only when absent.
-fn append_line(file: &Path, line: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let existed = file.exists();
-    let mut out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(file)
-        .map_err(|e| format!("{}: {e}", file.display()))?;
-    if !existed {
-        out.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", file.display()))?;
-    }
-    out.write_all(line)
-        .map_err(|e| format!("{}: {e}", file.display()))
-}
-
 /// `report` kept in `file` at `now_ms`: on the line of the same agent's
 /// same words, counted again, or on a new line after the rest. Every other
 /// line stays as it was, one that is no report too. Every host's reports
-/// reach the file one at a time, under the lock beside it: a new problem
-/// appends its line directly, while a repeat replaces the file whole.
+/// reach the file one at a time, read to replace, under the lock beside it.
 /// Whether it is the first new one: none was new before it.
 fn keep(file: &Path, mut report: Value, now_ms: i64) -> Result<bool, String> {
     let _one = crate::pinned::lock(file)?;
-    let raw = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.to_string()),
-    };
+    let mut lines = lines_of(file)?;
     let seen = seen_in(file)?;
-    let seen_ref: HashMap<(&str, &str), i64> = seen
-        .iter()
-        .map(|((agent, problem), &at)| ((agent.as_str(), problem.as_str()), at))
-        .collect();
-    let target = (report["agent"].as_str(), report["problem"].as_str());
     let mut fresh = true;
     let mut earlier = None;
-    for (at, line) in raw.lines().enumerate() {
-        let Ok(kept) = serde_json::from_str::<Line<'_>>(line) else {
+    for (at, line) in lines.iter().enumerate() {
+        let Ok(kept) = serde_json::from_str::<Report>(line) else {
             continue;
         };
-        if fresh {
-            let new = seen_ref
-                .get(&(kept.agent.as_ref(), kept.problem.as_ref()))
-                .is_none_or(|&at| kept.last_ms > at);
-            if new {
-                fresh = false;
-            }
+        if fresh && is_new(&kept, &seen) {
+            fresh = false;
         }
-        if earlier.is_none() && target == (Some(kept.agent.as_ref()), Some(kept.problem.as_ref())) {
+        if earlier.is_none() && report["agent"] == kept.agent && report["problem"] == kept.problem {
             earlier = Some((at, kept.first_ms, kept.count));
         }
         if !fresh && earlier.is_some() {
@@ -255,32 +220,19 @@ fn keep(file: &Path, mut report: Value, now_ms: i64) -> Result<bool, String> {
     report["last_ms"] = json!(now_ms);
     match earlier {
         Some((at, first_ms, count)) => {
-            report["first_ms"] = first_ms.map_or(Value::Null, |ms| json!(ms));
-            report["count"] = json!(count.unwrap_or(1) + 1);
-            let replacement = report.to_string();
-            let mut text = String::with_capacity(raw.len() + replacement.len() + 1);
-            for (idx, line) in raw.lines().enumerate() {
-                text.push_str(if idx == at { &replacement } else { line });
-                text.push('\n');
-            }
-            agent_client::files::replace_mode(file, text.as_bytes(), 0o600)?;
+            report["first_ms"] = json!(first_ms);
+            report["count"] = json!(count.max(1).saturating_add(1));
+            lines[at] = report.to_string();
         }
         None => {
             report["first_ms"] = json!(now_ms);
             report["count"] = json!(1);
-            let serialized = report.to_string();
-            let prefix = if !raw.is_empty() && !raw.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            let mut appended = String::with_capacity(prefix.len() + serialized.len() + 1);
-            appended.push_str(prefix);
-            appended.push_str(&serialized);
-            appended.push('\n');
-            append_line(file, appended.as_bytes())?;
+            lines.push(report.to_string());
         }
     }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    agent_client::files::replace_mode(file, text.as_bytes(), 0o600)?;
     Ok(fresh)
 }
 
@@ -423,46 +375,45 @@ mod tests {
     }
 
     #[test]
-    fn new_reports_append_in_place_and_repeats_update_cleanly() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(crate::unique("problems-append"));
+    fn read_only_sidecar_open_requires_a_regular_file_at_its_own_name() {
+        let dir = std::env::temp_dir().join(crate::unique("problems-input"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain");
+        let alias = dir.join("alias");
+        assert!(lines_of(&plain).unwrap().is_empty());
+        std::fs::write(&plain, "one\ntwo").unwrap();
+        assert_eq!(lines_of(&plain).unwrap(), ["one", "two"]);
+        std::os::unix::fs::symlink(&plain, &alias).unwrap();
+        assert!(lines_of(&alias).is_err());
+        assert!(lines_of(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_and_repeated_reports_replace_the_file_and_keep_prior_readers_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(crate::unique("problems-replace"));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("state.sqlite.problems");
-        // Seed a non-report line with no trailing newline.
         std::fs::write(&file, "half a li").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let inode = std::fs::metadata(&file).unwrap().ino();
-
-        assert_eq!(
-            keep(&file, json!({"agent": "shop.a", "problem": "p1"}), 10),
-            Ok(true)
-        );
-        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
-        assert_eq!(
-            keep(&file, json!({"agent": "shop.b", "problem": "p2"}), 20),
-            Ok(false)
-        );
-        // Appending a brand-new problem stays in place on the same inode.
-        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-
-        // Updating an existing problem rewrites atomically with incremented count.
-        assert_eq!(
-            keep(&file, json!({"agent": "shop.a", "problem": "p1"}), 30),
-            Ok(false)
-        );
+        for (now, words) in [(10, "one"), (20, "two"), (30, "one")] {
+            let before = std::fs::read_to_string(&file).unwrap();
+            let reader = std::fs::File::open(&file).unwrap();
+            let report = json!({"agent": "shop.a", "problem": words});
+            assert_eq!(keep(&file, report, now), Ok(now == 10));
+            assert_eq!(std::io::read_to_string(reader).unwrap(), before);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let rows = read(&file);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0], "half a li");
-        assert_eq!(rows[1]["agent"], "shop.a");
         assert_eq!(rows[1]["first_ms"], 10);
         assert_eq!(rows[1]["last_ms"], 30);
         assert_eq!(rows[1]["count"], 2);
-        assert_eq!(rows[2]["agent"], "shop.b");
-        assert_eq!(rows[2]["count"], 1);
+        assert_eq!(rows[2]["problem"], "two");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
