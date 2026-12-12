@@ -14154,11 +14154,12 @@ impl App {
     /// message the bot now answers. Drawn `older` than the rest, what
     /// they ran is no part of what this window ran. Words someone else
     /// `attached` to a call are no message the bot answers: they hang
-    /// under what that call carried. Words `spoken` say so.
+    /// under what that call carried. Words `spoken` say so; `pictures`
+    /// its words do not name are labeled over them.
     fn land(
         &mut self,
         node: i64,
-        (said, quotes): (&str, &str),
+        (said, quotes, pictures): (&str, &str, usize),
         (from, attached, spoken): (Option<&str>, bool, bool),
         older: bool,
     ) {
@@ -14185,9 +14186,10 @@ impl App {
             let folder = std::path::PathBuf::from(&self.workspace);
             // A long message's fold row opens the rest of it, and a
             // reply's the rest of what it quotes.
+            let shown = attach::labeled(said, pictures);
             let (lines, folds) = match older {
-                true => landed(said, &mut Vec::new(), prose, &folder),
-                false => landed(said, &mut self.ran_here, prose, &folder),
+                true => landed(&shown, &mut Vec::new(), prose, &folder),
+                false => landed(&shown, &mut self.ran_here, prose, &folder),
             };
             if !lines.is_empty() {
                 let mut lines = match quotes.is_empty() {
@@ -15852,7 +15854,7 @@ impl App {
                         self.dated(node, &item);
                         self.land(
                             node,
-                            (&text(&item), &quotes_of(&item)),
+                            (&text(&item), &quotes_of(&item), attach::pictures_in(&item)),
                             (
                                 item["from"].as_str(),
                                 item["attached"] == true,
@@ -16824,7 +16826,7 @@ impl App {
                     self.dated(node, item);
                     self.land(
                         node,
-                        (&text(item), &quotes_of(item)),
+                        (&text(item), &quotes_of(item), attach::pictures_in(item)),
                         (
                             item["from"].as_str(),
                             item["attached"] == true,
@@ -16860,7 +16862,7 @@ impl App {
                     self.dated(node, item);
                     self.land(
                         node,
-                        (&text(item), &quotes_of(item)),
+                        (&text(item), &quotes_of(item), attach::pictures_in(item)),
                         (
                             item["from"].as_str(),
                             item["attached"] == true,
@@ -39016,7 +39018,12 @@ mod tests {
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         // News in, a plan, a send, a call: none of them a row.
         let updates = "[tasks · calc.neg · calc.neg replied, completed]\ndone";
-        app.land(5, (updates, ""), (Some("the lookout"), false, false), false);
+        app.land(
+            5,
+            (updates, "", 0),
+            (Some("the lookout"), false, false),
+            false,
+        );
         let plan = json!({"steps": ["[x] Read", "[>] Fix", "[ ] Test"]});
         app.commit_call("p1", Some(1), "plan", &plan, "Plan set.", false);
         let steer = json!({"command":
@@ -40639,7 +40646,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.land(5, (&long, ""), (None, false, false), false);
+        app.land(5, (&long, "", 0), (None, false, false), false);
         let texts = |app: &mut App| -> Vec<String> {
             (drawn(app).into_iter())
                 .map(|row| row.trim_end().to_owned())
@@ -40684,7 +40691,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.land(5, (&said, ""), (None, false, false), false);
+        app.land(5, (&said, "", 0), (None, false, false), false);
         let texts = |app: &mut App| -> Vec<String> {
             (drawn(app).into_iter())
                 .map(|row| row.trim_end().to_owned())
@@ -40790,7 +40797,7 @@ mod tests {
         let mut app = app(client);
         app.width = 80;
         let quotes = "\n\ncalc.fix replied:\n> Fixed **it**.\n> 1\n> 2\n> 3\n> 4\n> 5\n> 6\n> 7";
-        app.land(6, ("ship that", quotes), (None, false, false), false);
+        app.land(6, ("ship that", quotes, 0), (None, false, false), false);
         let rows = drawn(&mut app);
         let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
         assert_eq!(
@@ -40824,7 +40831,7 @@ mod tests {
             transcript::reply("Merged it.", 80, std::path::Path::new("/")),
         );
         app.saw_reply(4, "Merged it.");
-        app.land(6, ("and tag it", ""), (None, false, false), false);
+        app.land(6, ("and tag it", "", 0), (None, false, false), false);
         app.commit_said(
             8,
             transcript::reply("Tagged 0.4.0.", 80, std::path::Path::new("/")),
@@ -40957,6 +40964,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pictures_sent_from_outside_the_window_are_labeled_over_the_words() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        // Over `sonny acp`: words and a picture they do not name.
+        app.land(
+            5,
+            ("what is wrong here?", "", 1),
+            (None, false, false),
+            false,
+        );
+        // A picture alone.
+        app.land(6, ("", "", 2), (None, false, false), false);
+        // Typed here: the composer named it.
+        app.land(7, ("and [Image #1]", "", 1), (None, false, false), false);
+        let rows = drawn(&mut app);
+        let rows: Vec<&str> = rows
+            .iter()
+            .map(|row| row.trim_end())
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "› [Image #1]",
+                "  what is wrong here?",
+                "› [Image #1] [Image #2]",
+                "› and [Image #1]"
+            ],
+        );
+    }
+
+    #[tokio::test]
     async fn a_running_turn_the_history_drew_reacts_under_its_message() {
         let client = daemon_answering(|_| json!({})).await;
         let mut app = app(client);
@@ -40970,7 +41009,7 @@ mod tests {
         };
         // Attached mid-turn: the history drew the message and what the bot
         // reacted with so far, and the turn's start comes again after it.
-        app.land(5, ("ship it", ""), (None, false, false), false);
+        app.land(5, ("ship it", "", 0), (None, false, false), false);
         app.daemon(react("c1", "👀")).await;
         app.daemon(turn_event("tool_completed", 4, json!({"call_id": "c1"})))
             .await;
@@ -40996,7 +41035,7 @@ mod tests {
     async fn the_leads_reaction_goes_under_the_persons_message_wherever_it_is() {
         let client = daemon_answering(|_| json!({})).await;
         let mut app = app(client);
-        app.land(5, ("ship it", ""), (None, false, false), false);
+        app.land(5, ("ship it", "", 0), (None, false, false), false);
         app.commit(vec![Line::from("• Shipped.")]);
         app.picked.set(5, "calc.lead", "👀", false);
         app.place_picked(5);
@@ -41022,7 +41061,7 @@ mod tests {
         );
         // Reacted to before it landed: under it once it does.
         app.picked.set(7, "calc.lead", "👀", false);
-        app.land(7, ("and the notes", ""), (None, false, false), false);
+        app.land(7, ("and the notes", "", 0), (None, false, false), false);
         assert_eq!(drawn(&mut app).last().unwrap(), "   👀 calc.lead ");
     }
 
@@ -41936,7 +41975,7 @@ mod tests {
         app.width = 80;
         app.land(
             4,
-            ("The build is green.\nI pushed the fix to calc.add.", ""),
+            ("The build is green.\nI pushed the fix to calc.add.", "", 0),
             (Some("calc.add"), false, false),
             false,
         );
@@ -41971,7 +42010,12 @@ mod tests {
         // Those that come one after another are one row that counts them,
         // and says what the agent did while it said nothing.
         let updates = "[tasks · calc.neg · calc.neg replied, completed]\ndone";
-        app.land(5, (updates, ""), (Some("the lookout"), false, false), false);
+        app.land(
+            5,
+            (updates, "", 0),
+            (Some("the lookout"), false, false),
+            false,
+        );
         let steer =
             r#""$AGENT_BIN" run --detach --delivery steer --bot calc.neg -- 'Check div too.'"#;
         app.commit_call(
@@ -42010,18 +42054,28 @@ mod tests {
         assert_eq!(drawn(&mut app), [shut]);
         // The agent's words end it: what comes after starts anew.
         app.commit(vec![Line::from("• calc.neg is done.")]);
-        app.land(6, (updates, ""), (Some("the lookout"), false, false), false);
+        app.land(
+            6,
+            (updates, "", 0),
+            (Some("the lookout"), false, false),
+            false,
+        );
         assert_eq!(
             drawn(&mut app)[2..],
             ["• calc.neg is done.", "", "↳ Lookout · calc.neg finished ▸"]
         );
         // The person's own words are drawn as ever.
-        app.land(7, ("thanks", ""), (None, false, false), false);
+        app.land(7, ("thanks", "", 0), (None, false, false), false);
         assert_eq!(drawn(&mut app).iter().rev().nth(1).unwrap(), "› thanks");
         // A message a page drawn again put in a newer cluster opens there,
         // not in the cluster its rows were let go from.
         app.next_group = 9;
-        app.land(8, (updates, ""), (Some("the lookout"), false, false), false);
+        app.land(
+            8,
+            (updates, "", 0),
+            (Some("the lookout"), false, false),
+            false,
+        );
         let stale = Cluster {
             entries: vec![Gathered::Message(Clustered {
                 node: 8,
@@ -42059,23 +42113,28 @@ mod tests {
         .await;
         let mut app = app(client);
         app.width = 80;
-        app.land(3, ("What changed?", ""), (None, false, false), false);
+        app.land(3, ("What changed?", "", 0), (None, false, false), false);
         let mine = drawn(&mut app).len();
         // Read with the person's message: right under it, a clip for an
         // arrow, and no message the bot answers.
-        app.land(4, (note, ""), (Some("an automation"), true, false), false);
+        app.land(
+            4,
+            (note, "", 0),
+            (Some("an automation"), true, false),
+            false,
+        );
         let rows = drawn(&mut app);
         assert_eq!(rows[mine..], ["  📎 From an automation ▸"], "{rows:?}");
         assert_eq!(app.answering.as_ref().map(|(_, _, node)| *node), Some(3));
         // Another joins it; a message between agents does not.
-        app.land(5, (note, ""), (Some("calc.add"), true, false), false);
+        app.land(5, (note, "", 0), (Some("calc.add"), true, false), false);
         assert_eq!(
             drawn(&mut app)[mine..],
             ["  📎 2 attached notes · an automation, calc.add ▸"]
         );
         app.land(
             6,
-            ("Check div too.", ""),
+            ("Check div too.", "", 0),
             (Some("calc.add"), false, false),
             false,
         );
@@ -42102,7 +42161,7 @@ mod tests {
             ]
         );
         // The person's own words attached are theirs, as ever.
-        app.land(7, ("thanks", ""), (None, true, false), false);
+        app.land(7, ("thanks", "", 0), (None, true, false), false);
         assert_eq!(drawn(&mut app).iter().rev().nth(1).unwrap(), "› thanks");
     }
 
@@ -50900,7 +50959,7 @@ mod tests {
         let said = format!("{} bb", "a".repeat(33));
         let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(40, 20))).unwrap();
         app.draw(&mut terminal).unwrap();
-        app.land(5, (&said, ""), (None, false, false), false);
+        app.land(5, (&said, "", 0), (None, false, false), false);
         // The same words as a reply, laid as the conversation lays one.
         let reply = transcript::reply(&said, app.prose(), Path::new("/"));
         app.pending.extend(reply);
@@ -50950,7 +51009,7 @@ mod tests {
         app.draw(&mut terminal).unwrap();
         app.land(
             5,
-            ("check the totals\nand the halves", ""),
+            ("check the totals\nand the halves", "", 0),
             (None, false, false),
             false,
         );
@@ -53227,7 +53286,7 @@ mod tests {
         app.width = 120;
         app.commit(vec![Line::from("› check on the tasks")]);
         let note = "[tasks · calc.readme · calc.readme replied, completed]\ndone";
-        app.land(5, (note, ""), (Some("the lookout"), false, false), false);
+        app.land(5, (note, "", 0), (Some("the lookout"), false, false), false);
         let steer = json!({"command":
             r#""$AGENT_BIN" run --detach --delivery steer --bot calc.neg -- 'Check div too.'"#});
         app.commit_call("c1", Some(1), "shell", &steer, "calc.neg/4", false);
@@ -53258,7 +53317,7 @@ mod tests {
         app.commit(vec![Line::from("› and now?")]);
         app.land(
             9,
-            ("Look at div.", ""),
+            ("Look at div.", "", 0),
             (Some("calc.neg"), false, false),
             false,
         );
@@ -53275,7 +53334,7 @@ mod tests {
         app.commit(vec![Line::from("› and div?")]);
         app.land(
             11,
-            ("Div too.", ""),
+            ("Div too.", "", 0),
             (Some("calc.div"), false, false),
             false,
         );
@@ -53312,7 +53371,12 @@ mod tests {
         let plan = json!({"steps": ["[x] Read", "[>] Fix", "[ ] Test"]});
         app.commit_call("p1", Some(1), "plan", &plan, "Plan set.", false);
         let updates = "[tasks · calc.neg · calc.neg replied, completed]\ndone";
-        app.land(5, (updates, ""), (Some("the lookout"), false, false), false);
+        app.land(
+            5,
+            (updates, "", 0),
+            (Some("the lookout"), false, false),
+            false,
+        );
         let steer = |bot: &str| {
             json!({"command": format!(
                 r#""$AGENT_BIN" run --detach --delivery steer --bot {bot} -- 'Check div too.'"#
@@ -53447,7 +53511,7 @@ mod tests {
         let land = |app: &mut App, node: i64, task: &str| {
             app.land(
                 node,
-                (&news(task), ""),
+                (&news(task), "", 0),
                 (Some("the lookout"), false, false),
                 false,
             );

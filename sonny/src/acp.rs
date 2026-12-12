@@ -3428,23 +3428,13 @@ impl Session {
     }
 }
 
-/// A message's content as the client is shown it: its words or, for one
-/// of pictures alone, the pictures as the composer names them
+/// A message's content as the client is shown it: its words, with the
+/// pictures they do not name labeled as the window labels them
 /// (`[Image #1]`), since history keeps no picture's bytes. None for one
 /// with neither.
 fn said(item: &Value, text: String) -> Option<Value> {
-    let pictures = (item["content"].as_array().into_iter().flatten())
-        .filter(|part| part["type"] == "input_image")
-        .count();
-    let text = match text.is_empty() {
-        false => text,
-        true if pictures > 0 => (1..=pictures)
-            .map(|n| format!("[Image #{n}]"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        true => return None,
-    };
-    Some(json!([{"type": "text", "text": text}]))
+    let text = crate::attach::labeled(&text, crate::attach::pictures_in(item));
+    (!text.is_empty()).then(|| json!([{"type": "text", "text": text}]))
 }
 
 /// A task's session bound to its task, behind a box: a lead's session
@@ -6666,13 +6656,22 @@ mod tests {
     }
 
     #[test]
-    fn a_message_of_pictures_alone_is_shown_by_their_names() {
+    fn a_message_names_the_pictures_its_words_do_not() {
         let item = json!({"type": "message", "role": "user", "content": [
             {"type": "input_image", "image_url": "data:image/png;base64,", "omitted_bytes": 9},
             {"type": "input_image", "image_url": "data:image/png;base64,", "omitted_bytes": 9}]});
         assert_eq!(
             said(&item, crate::text(&item)),
             Some(json!([{"type": "text", "text": "[Image #1] [Image #2]"}]))
+        );
+        // Anthropic's form, beside words that name none of them.
+        let item = json!({"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "what is wrong here?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""},
+                "omitted_bytes": 9}]});
+        assert_eq!(
+            said(&item, crate::text(&item)),
+            Some(json!([{"type": "text", "text": "[Image #1]\n\nwhat is wrong here?"}]))
         );
         let empty = json!({"type": "message", "role": "user", "content": []});
         assert_eq!(said(&empty, String::new()), None);

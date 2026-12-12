@@ -31,6 +31,53 @@ pub fn placeholder(number: usize) -> String {
     format!("[Image #{number}]")
 }
 
+/// How many pictures a message item carries, in either form the daemon
+/// keeps one: `input_image` (OpenAI's) or `image` (Anthropic's).
+pub fn pictures_in(item: &serde_json::Value) -> usize {
+    (item["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "input_image" || part["type"] == "image")
+        .count()
+}
+
+/// A message's words as drawn: when they name fewer placeholders than
+/// the message has `pictures`, as words sent from outside the window
+/// (`sonny acp`, `agent run --image`) may, a label for each picture left
+/// over them, numbered with the first numbers the words do not name, as
+/// Codex's TUI labels images a message does not name. The composer names
+/// every picture it sends, perhaps by a number past their count
+/// (`[Image #2]` alone, its first picture dropped), so its words are left
+/// as they are.
+pub fn labeled(text: &str, pictures: usize) -> std::borrow::Cow<'_, str> {
+    let named = named(text);
+    let left = pictures.saturating_sub(named.len());
+    if left == 0 {
+        return text.into();
+    }
+    let labels = (1..)
+        .filter(|number| !named.contains(number))
+        .take(left)
+        .map(placeholder)
+        .collect::<Vec<_>>()
+        .join(" ");
+    match text.is_empty() {
+        true => labels.into(),
+        false => format!("{labels}\n\n{text}").into(),
+    }
+}
+
+/// The numbers of the placeholders words hold: `[Image #` digits `]`.
+fn named(text: &str) -> std::collections::BTreeSet<usize> {
+    (text.match_indices("[Image #"))
+        .filter_map(|(at, open)| {
+            let rest = &text[at + open.len()..];
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            rest[digits..]
+                .starts_with(']')
+                .then(|| rest[..digits].parse().ok())?
+        })
+        .collect()
+}
+
 /// The kind of image a file is, by its name.
 fn media_type(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -423,6 +470,34 @@ fn from_hex(hex: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_the_words_do_not_name_are_labeled_over_them() {
+        assert_eq!(labeled("look", 0), "look");
+        assert_eq!(labeled("look", 2), "[Image #1] [Image #2]\n\nlook");
+        assert_eq!(labeled("", 1), "[Image #1]");
+        // The composer named them, renumbered or not.
+        assert_eq!(labeled("look at [Image #2]", 1), "look at [Image #2]");
+        assert_eq!(
+            labeled("[Image #1] then [Image #1]", 1),
+            "[Image #1] then [Image #1]"
+        );
+        // Words that name some: the rest labeled, by numbers not taken.
+        assert_eq!(
+            labeled("Compare [Image #1] with the other one", 2),
+            "[Image #2]\n\nCompare [Image #1] with the other one"
+        );
+        assert_eq!(labeled("see [Image #2]", 2), "[Image #1]\n\nsee [Image #2]");
+        // Brackets that are no placeholder name nothing.
+        assert_eq!(
+            labeled("[Image #] and [Image #x]", 1),
+            "[Image #1]\n\n[Image #] and [Image #x]"
+        );
+        let item = serde_json::json!({"content": [{"type": "input_text", "text": "hi"},
+            {"type": "input_image", "image_url": "data:image/png;base64,"},
+            {"type": "image", "source": {"media_type": "image/png"}}]});
+        assert_eq!(pictures_in(&item), 2);
+    }
 
     #[test]
     fn a_draft_keeps_its_words_and_the_pictures_they_show() {
