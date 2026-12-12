@@ -28,6 +28,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -333,43 +334,29 @@ def stack(db, copier, leads):
                    (off['node'], off['message'], lead))
 
 
-# Marks a folder a bench run made, so a later run may empty it.
-MARK = '.made-by-bench'
-
-
-def scratch(path):
-    """An empty folder at `path` for this run: made now, or emptied when
-    an earlier bench run made it. Anything else already there is refused,
-    never removed."""
+def folder(path=None, prefix='bench-'):
+    """A folder made for this run alone and private to it: `path`, refused
+    if anything is there, or a new one under the temporary folder. A run
+    removes only folders it made this way, and only once it ends."""
+    if path is None:
+        return Path(tempfile.mkdtemp(prefix=prefix))
     path = Path(path)
-    if path.exists() or path.is_symlink():
-        if path.is_symlink() or not (path / MARK).is_file():
-            raise SystemExit(f'{path} already exists and no bench run made it: remove it or name another')
-        shutil.rmtree(path)
-    path.mkdir(parents=True)
-    (path / MARK).write_text('Made by a bench run, which empties it on the next run.\n')
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        raise SystemExit(f'{path} already exists: a bench run never removes what it finds; name another') from None
     return path
-
-
-def clear(out):
-    """Room for a store at `out`. In a folder a bench run made, the files
-    named after an earlier store there go (its WAL, Sonny's files beside
-    it); anywhere else, anything named so already there is refused."""
-    out = Path(out)
-    there = list(out.parent.glob(out.name + '*'))
-    if there and not (out.parent / MARK).is_file():
-        raise SystemExit(f'{there[0]} already exists outside a folder a bench run made: remove it or name another')
-    for old in there:
-        shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
 
 
 def make(agent, out, root, projects=2, tasks=8, seed_turns=12, lead=None, per=None, k=1, seeds=None):
     """A store at `out`: the seed (kept under `seeds` once grown), then
-    the axes asked for."""
+    the axes asked for. A store already at `out` is refused, never
+    replaced."""
     out = Path(out)
-    if not out.parent.exists():
-        scratch(out.parent)
-    clear(out)
+    for path in (out, *(out.with_name(out.name + end) for end in ('-wal', '-shm', '-journal'))):
+        if path.exists() or path.is_symlink():
+            raise SystemExit(f'{path} already exists: a bench run never removes what it finds; name another')
+    out.parent.mkdir(parents=True, exist_ok=True)
     cached = Path(seeds) / f'seed-{projects}-{tasks}-{seed_turns}.sqlite' if seeds else None
     if cached and cached.exists():
         shutil.copy(cached, out)
