@@ -3,7 +3,7 @@
 use super::*;
 use agent_runtime::{
     store::{DiskCommand, DiskDirectory, DiskRun},
-    tools::DiskLaunch,
+    tools::{DiskLaunch, Queued, Recorded},
 };
 use std::path::Path;
 
@@ -32,6 +32,34 @@ fn environment_key(registry: &Registry) -> Vec<u8> {
     digest.finish().as_ref().to_vec()
 }
 
+/// No process slot while opening or sampling; claim only once.
+fn sample(
+    root: &DiskDirectory,
+    folder: &DiskDirectory,
+    limits: agent_client::disk::Limits,
+    expires: Option<i64>,
+    approval: bool,
+) -> std::result::Result<Option<DiskLaunch>, &'static str> {
+    let root = root.reopen().map_err(|_| "disk_workspace_changed")?;
+    let folder = folder.reopen().map_err(|_| "disk_workspace_changed")?;
+    let checked = std::time::Instant::now();
+    let run = agent_client::config::run().ok_or("disk_unavailable")?;
+    let permit =
+        agent_client::disk::claim(&run, &folder, limits).map_err(|_| "disk_unavailable")?;
+    Ok(permit.map(|permit| DiskLaunch {
+        root,
+        folder,
+        permit,
+        checked,
+        expires,
+        approval,
+    }))
+}
+
+pub(in crate::server) fn receipt(id: i64) -> Outcome {
+    Outcome::text(json!({"handle":format!("proc:{id}"),"background":true}).to_string())
+}
+
 impl Lifts {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::server) async fn guard(
@@ -52,6 +80,7 @@ impl Lifts {
         mut stopping: oneshot::Receiver<&'static str>,
     ) -> Result<Outcome> {
         let budget = self.registry.process_budget();
+        let expected_hold = capture.bot.settings.hold_ms();
         let root = root.to_owned();
         let registry = self.registry.clone();
         let prepare = tokio::task::spawn_blocking(move || {
@@ -73,41 +102,110 @@ impl Lifts {
                 authority,
                 environment: environment_key(&registry),
             };
-            Ok::<_, Error>((root, folder, request))
+            let grant = if expected_hold == 0 {
+                sample(
+                    &root,
+                    &folder,
+                    limits,
+                    launch_until.map(|at| at as i64),
+                    true,
+                )
+                .map_err(Error::new)?
+            } else {
+                None
+            };
+            Ok::<_, Error>((root, folder, request, grant))
         });
-        let (root, folder, request) = tokio::select! {
+        let (root, folder, request, grant) = tokio::select! {
             biased;
             why = &mut stopping => return Err(Error::with("step_stopped", why.unwrap_or("its call ended"))),
             ready = cord.clone().until_pulled(async { prepare.await.map_err(|_| Error::new("disk_workspace_unknown"))? }) => ready?,
         };
         let (parent, call) = (parent.to_owned(), call_id.to_owned());
-        self.register_disk(cord, stopping, move |db| {
-            db.disk_enqueue(
-                turn,
-                &parent,
-                &call,
-                limits,
-                &root,
-                &folder,
-                &request,
-                launch_until,
-                generation,
-                budget,
+        if expected_hold == 0 {
+            // One immediate attempt: a miss creates no executable row.
+            let registry = self.registry.clone();
+            let recording = registry.recording();
+            let attempt = self
+                .register_disk(cord.clone(), stopping, move |db| {
+                    let queued = grant
+                        .filter(|disk| disk.checked.elapsed() < Duration::from_secs(2))
+                        .and_then(|disk| registry.disk_slot(disk));
+                    let (id, run) = db.disk_now(
+                        turn,
+                        &parent,
+                        &call,
+                        limits,
+                        request,
+                        launch_until,
+                        generation,
+                        queued.is_some(),
+                    )?;
+                    Ok((
+                        id,
+                        run,
+                        registry.stopper(id),
+                        queued.expect("grant checked"),
+                    ))
+                })
+                .await;
+            let (id, run, stopper, queued) = match attempt {
+                Ok(start) => start,
+                Err(error) if error.code == "disk_not_started" => {
+                    let mut outcome = Outcome::text(
+                        json!({"error":error.code,"ran":false,"retryable":true,
+                        "detail":"No immediate disk and process capacity. Nothing ran."})
+                        .to_string(),
+                    );
+                    outcome.failed = true;
+                    return Ok(outcome);
+                }
+                Err(error) => return Err(error),
+            };
+            self.launch_disk(
+                id,
+                run,
+                stopper,
+                queued,
+                recording,
+                cord,
+                root.path,
+                folder.path,
             )
-        })
-        .await
+            .await;
+            return Ok(receipt(id));
+        }
+        let (id, expires) = self
+            .register_disk(cord, stopping, move |db| {
+                db.disk_enqueue(
+                    turn,
+                    &parent,
+                    &call,
+                    limits,
+                    &root,
+                    &folder,
+                    &request,
+                    launch_until,
+                    generation,
+                    expected_hold,
+                    budget,
+                )
+            })
+            .await?;
+        self.handles.disk_deadline(expires);
+        self.handles.disk_changed();
+        Ok(receipt(id))
     }
 
     /// Cancellation is ordered at the writer. After the check, wait for
     /// the registration's commit even when a pause reaches the step.
-    pub(in crate::server) async fn register_disk(
+    pub(in crate::server) async fn register_disk<T: Send + 'static>(
         &self,
         cord: Cord,
         mut stopping: oneshot::Receiver<&'static str>,
-        put: impl FnOnce(&mut Database) -> Result<i64> + Send + 'static,
-    ) -> Result<Outcome> {
-        let id = self
-            .store
+        put: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.store
             .op("disk_enqueue", move |db| {
                 use tokio::sync::oneshot::error::TryRecvError;
                 match stopping.try_recv() {
@@ -118,11 +216,50 @@ impl Lifts {
                 cord.check()?;
                 put(db)
             })
-            .await?;
-        self.handles.disk_changed();
-        Ok(Outcome::text(
-            json!({"handle":format!("proc:{id}"),"background":true}).to_string(),
-        ))
+            .await
+    }
+
+    /// Never wait for a sweep, approval, process or volume. The same
+    /// writer chooses between expiry, explicit kill and launch.
+    pub(in crate::server) fn expire_disk(self) {
+        let recording = self.registry.recording();
+        tokio::spawn(async move {
+            let _recording = recording;
+            let expired = self
+                .store
+                .op("disk_expire", |db| {
+                    let due = db.disk_due(now_ms() as i64)?;
+                    let mut ended = Vec::with_capacity(due.len());
+                    for (process, why) in due {
+                        if let Some(Lifted::Ended { result, ready }) =
+                            db.disk_end(process, None, why)?
+                        {
+                            ended.push((process, result, ready));
+                        }
+                    }
+                    Ok((ended, db.disk_deadline()?))
+                })
+                .await;
+            match expired {
+                Ok((ended, deadline)) => {
+                    if let Some(at) = deadline {
+                        self.handles.disk_deadline(at);
+                        if !ended.is_empty() {
+                            self.handles.disk_changed();
+                        }
+                    }
+                    for (process, result, ready) in ended {
+                        self.handles.process_finished(process, result);
+                        if ready {
+                            self.handles.turn_ready();
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = self.failures.send(error);
+                }
+            }
+        });
     }
 
     pub(in crate::server) fn check_disk(self, draining: Arc<AtomicBool>) {
@@ -177,32 +314,18 @@ impl Lifts {
         let mut next = u64::MAX;
         let mut after = None;
         loop {
-            let now = now_ms() as i64;
             let page = self
                 .store
-                .read("disk_candidates", move |db| db.disk_candidates(now, after))
+                .read("disk_candidates", move |db| db.disk_candidates(after))
                 .await?;
-            if !page.due.is_empty() {
-                for (process, closed) in page.due {
-                    self.reject_disk(
-                        process,
-                        if closed {
-                            "disk_authority_changed"
-                        } else {
-                            "approval_expired"
-                        },
-                    )
-                    .await?;
-                }
-                return Ok(Some(now_ms()));
-            }
             if page.heads.is_empty() && after.is_none() {
                 return Ok(None);
             }
-            if let Some(at) = page.deadline {
-                next = next.min(at as u64);
-            }
             for candidate in page.heads {
+                if candidate.expires <= now_ms() as i64 {
+                    self.handles.disk_deadline(0);
+                    continue;
+                }
                 if cord.check().is_err() || draining.load(Relaxed) {
                     return Ok(None);
                 }
@@ -214,30 +337,14 @@ impl Lifts {
                 let root = candidate.root.path.clone();
                 let registry = self.registry.clone();
                 let sample = tokio::task::spawn_blocking(move || {
-                    let root = candidate
-                        .root
-                        .reopen()
-                        .map_err(|_| "disk_workspace_changed")?;
-                    let folder = candidate
-                        .folder
-                        .reopen()
-                        .map_err(|_| "disk_workspace_changed")?;
-                    let checked = std::time::Instant::now();
-                    let run = agent_client::config::run().ok_or("disk_unavailable")?;
-                    let permit = agent_client::disk::claim(&run, &folder, candidate.limits)
-                        .map_err(|_| "disk_unavailable")?;
-                    Ok::<_, &'static str>(permit.map(|permit| {
-                        (
-                            environment_key(&registry),
-                            DiskLaunch {
-                                root,
-                                folder,
-                                permit,
-                                checked,
-                                expires: candidate.expires,
-                            },
-                        )
-                    }))
+                    sample(
+                        &candidate.root,
+                        &candidate.folder,
+                        candidate.limits,
+                        Some(candidate.expires),
+                        candidate.approval,
+                    )
+                    .map(|grant| grant.map(|disk| (environment_key(&registry), disk)))
                 })
                 .await
                 .unwrap_or(Err("disk_unavailable"));
@@ -265,33 +372,24 @@ impl Lifts {
                         Ok(Some((run, registry.stopper(process), queued)))
                     })
                     .await;
-                let (
-                    (
-                        DiskRun {
-                            bot,
-                            turn,
-                            call_id,
-                            request,
-                        },
-                        stopper,
-                        queued,
-                    ),
-                    recording,
-                ) = match claim {
+                let ((run, stopper, queued), recording) = match claim {
                     Ok(Some(run)) => run,
                     Ok(None) => continue,
                     Err(error)
                         if matches!(
                             error.code.as_str(),
-                            "approval_expired" | "disk_authority_changed" | "bot_not_found"
+                            "approval_expired"
+                                | "disk_hold_expired"
+                                | "disk_authority_changed"
+                                | "bot_not_found"
                         ) =>
                     {
                         self.reject_disk(
                             process,
-                            if error.code == "approval_expired" {
-                                "approval_expired"
-                            } else {
-                                "disk_authority_changed"
+                            match error.code.as_str() {
+                                "approval_expired" => "approval_expired",
+                                "disk_hold_expired" => "disk_hold_expired",
+                                _ => "disk_authority_changed",
                             },
                         )
                         .await?;
@@ -300,54 +398,17 @@ impl Lifts {
                     }
                     Err(error) => return Err(error),
                 };
-                let (sender, receiver) = oneshot::channel();
-                let outputs = Outputs::of(&bot, root.clone(), self.registry.daemon());
-                let spill = outputs.clone().map(|outputs| outputs.spill(turn, &call_id));
-                self.collect(
-                    &bot.name, turn, process, &call_id, receiver, outputs, None, false,
-                );
-                drop(recording);
-                let sandbox = if request.confined {
-                    let (settings, daemon, id) = (
-                        bot.settings.clone(),
-                        self.registry.daemon().clone(),
-                        bot.bot_id,
-                    );
-                    match tokio::task::spawn_blocking(move || {
-                        bot_sandbox(&settings, &root, id, &daemon)
-                    })
-                    .await
-                    {
-                        Ok(Ok(Some(policy))) => Some(Arc::new(policy)),
-                        _ => {
-                            let _ = sender.send(fail("sandbox_unavailable"));
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let environment = commands_environment(
-                    &bot,
-                    &request.model,
-                    (&bot.name, bot.bot_id),
-                    turn,
-                    (request.effort.as_deref(), request.speed),
-                    bot.created_by.as_deref().zip(bot.created_by_id),
-                );
-                self.registry.background(
-                    cord.clone(),
+                self.launch_disk(
+                    process,
+                    run,
                     stopper,
-                    bot.bot_id,
-                    request.command,
-                    folder,
-                    request.timeout_ms,
-                    environment,
-                    sandbox,
                     queued,
-                    sender,
-                    spill,
-                );
+                    recording,
+                    cord.clone(),
+                    root,
+                    folder,
+                )
+                .await;
                 next = now_ms();
             }
             after = page.after;
@@ -356,5 +417,71 @@ impl Lifts {
                 return Ok(Some(next.min(now_ms() + 2000)));
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_disk(
+        &self,
+        process: i64,
+        run: DiskRun,
+        stopper: Stopper,
+        queued: Queued,
+        recording: Recorded,
+        cord: Cord,
+        root: PathBuf,
+        folder: PathBuf,
+    ) {
+        let DiskRun {
+            bot,
+            turn,
+            call_id,
+            request,
+        } = run;
+        let (sender, receiver) = oneshot::channel();
+        let outputs = Outputs::of(&bot, root.clone(), self.registry.daemon());
+        let spill = outputs.clone().map(|outputs| outputs.spill(turn, &call_id));
+        self.collect(
+            &bot.name, turn, process, &call_id, receiver, outputs, None, false,
+        );
+        drop(recording);
+        let sandbox = if request.confined {
+            let (settings, daemon, id) = (
+                bot.settings.clone(),
+                self.registry.daemon().clone(),
+                bot.bot_id,
+            );
+            match tokio::task::spawn_blocking(move || bot_sandbox(&settings, &root, id, &daemon))
+                .await
+            {
+                Ok(Ok(Some(policy))) => Some(Arc::new(policy)),
+                _ => {
+                    let _ = sender.send(fail("sandbox_unavailable"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let environment = commands_environment(
+            &bot,
+            &request.model,
+            (&bot.name, bot.bot_id),
+            turn,
+            (request.effort.as_deref(), request.speed),
+            bot.created_by.as_deref().zip(bot.created_by_id),
+        );
+        self.registry.background(
+            cord,
+            stopper,
+            bot.bot_id,
+            request.command,
+            folder,
+            request.timeout_ms,
+            environment,
+            sandbox,
+            queued,
+            sender,
+            spill,
+        );
     }
 }

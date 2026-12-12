@@ -456,6 +456,12 @@ struct Author {
     bot: String,
     turn: i64,
 }
+/// The caller selects the bot's effective hold, not a second lifetime.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields, tag = "wait")]
+enum DiskRequest {
+    Hold { limits: agent_client::disk::Limits },
+}
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
@@ -1012,7 +1018,7 @@ enum Command {
         name: String,
         /// Optional admission constraint for an explicitly background shell.
         #[serde(default, deserialize_with = "present")]
-        disk: Option<agent_client::disk::Limits>,
+        disk: Option<DiskRequest>,
         arguments: Value,
     },
     /// Take up step `step` of a declared call this client answers, which
@@ -4156,7 +4162,10 @@ pub async fn run(config: Configuration) -> Result<()> {
                 () = service.handles.due() => {
                     let due = service.handles.take_due(handles::now_ms());
                     service.check_steps(due, false);
-                    let (lifted, disk) = service.handles.take_launches();
+                    let (lifted, disk, expire) = service.handles.take_launches();
+                    if expire {
+                        service.lifts().expire_disk();
+                    }
                     service.check_lifted(lifted);
                     if disk {
                         if service.held().is_some() {
@@ -5972,11 +5981,12 @@ impl Service {
         let (lifted, disk) = self
             .store
             .read("lifted_waiting", |db| {
-                Ok((db.lifted_waiting()?, db.disk_waiting()?))
+                Ok((db.lifted_waiting()?, db.disk_deadline()?))
             })
             .await?;
         self.check_lifted(lifted);
-        if disk {
+        if let Some(at) = disk {
+            self.handles.disk_deadline(at);
             self.handles.disk_changed();
         }
         Ok(())
@@ -7810,6 +7820,7 @@ impl Service {
                     }
                     _ => return selector(),
                 };
+                self.handles.disk_revoked();
                 // The turn each ran as it was marked stops, as `interrupt`
                 // stops it; one that ended meanwhile stopped nothing. A bot
                 // closing itself is marked, and the turn asking runs on.
@@ -8872,6 +8883,7 @@ impl Service {
                     arguments,
                     links: Default::default(),
                 };
+                let disk = disk.map(|DiskRequest::Hold { limits }| limits);
                 if let Some(limits) = &disk
                     && (!limits.valid()
                         || !matches!(

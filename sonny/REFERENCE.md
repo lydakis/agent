@@ -1965,7 +1965,10 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   For a large build, a local code-mode agent can request
   `background: true, disk_intensive: true` on `tools.shell` and
   `wait` on the returned handle. Sonny passes [fixed numeric limits](../docs/CODE_MODE.md#disk-intensive-commands)
-  for the working volume. Unmarked commands and task creation do not wait.
+  for the working volume. The agent's hold time limits the wait to start
+  (five days by default, zero tries once). Busy process slots can keep a
+  command from starting until that deadline. Its execution timeout starts
+  only when it runs. Unmarked commands and task creation do not wait.
   No files are removed, and running builds are never stopped for pressure.
 
   ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)

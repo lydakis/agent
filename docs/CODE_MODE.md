@@ -1125,9 +1125,14 @@ machines, foreground, detached and terminal calls reject it.
 
 Sonny resolves the turn's working directory plus `workdir`, observes
 the volume, and converts [its settings](LOOKOUT.md#disk-pressure) into
-numeric `run_step.disk` limits: `min_free_bytes = resume_bytes`,
+`run_step.disk` with `wait: "hold"` and numeric `limits`:
+`min_free_bytes = resume_bytes`,
 `bytes_per_active = resume_bytes - critical_bytes`, and an optional
 `max_parallel` cap. Without a cap it uses the full computed headroom.
-Subsequent edits affect new commands, not existing waits. Unmarked work
+The agent's hold time bounds launch, not execution: zero tries once,
+and a shorter approval lifetime wins. Saturation can prevent launch
+before that deadline. Only a confirmed `ran:false` means nothing ran;
+do not repeat an unknown command. Use `stop_process` to cancel a queued
+handle even during a pause. Subsequent edits affect new commands, not existing waits. Unmarked work
 takes the ordinary path. There is no command-name matching or automatic
 cleanup.

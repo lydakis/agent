@@ -2583,7 +2583,7 @@ mod tests {
         b.service.registry.end_running();
         stop(&mut b, Cause::Paused);
         release.send(()).unwrap();
-        let result = job.await.unwrap();
+        let result = job.await.unwrap().map(turn::disk::receipt);
         b.service
             .step_done(b.key.clone(), b.serial, Done::Ran(result));
         b.service.paused = None;

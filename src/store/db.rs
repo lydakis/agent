@@ -5594,12 +5594,13 @@ impl Database {
             CREATE TABLE IF NOT EXISTS disk_waits(
                 process INTEGER PRIMARY KEY REFERENCES processes(id) ON DELETE CASCADE,
                 bot TEXT NOT NULL, root TEXT NOT NULL,
-                folder TEXT NOT NULL, limits TEXT NOT NULL, expires INTEGER, request TEXT NOT NULL,
+                folder TEXT NOT NULL, limits TEXT NOT NULL, expires INTEGER NOT NULL,
+                approval INTEGER NOT NULL, request TEXT NOT NULL,
                 size INTEGER NOT NULL, head INTEGER NOT NULL, closed INTEGER);
             CREATE INDEX IF NOT EXISTS disk_limits ON disk_waits(limits,process);
             CREATE INDEX IF NOT EXISTS disk_heads ON disk_waits(process) WHERE head;
             CREATE INDEX IF NOT EXISTS disk_bot ON disk_waits(bot);
-            CREATE INDEX IF NOT EXISTS disk_due ON disk_waits(expires) WHERE expires IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS disk_due ON disk_waits(expires);
             CREATE TABLE IF NOT EXISTS disk_usage(
                 id INTEGER PRIMARY KEY, pending INTEGER NOT NULL, bytes INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS disk_release AFTER DELETE ON disk_waits

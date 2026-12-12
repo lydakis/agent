@@ -1219,10 +1219,11 @@ pub struct DiskLaunch {
     pub folder: std::fs::File,
     pub checked: std::time::Instant,
     pub expires: Option<i64>,
+    pub approval: bool,
 }
 
 impl DiskLaunch {
-    fn check(checked: std::time::Instant, expires: Option<i64>) -> Result<()> {
+    fn check(checked: std::time::Instant, expires: Option<i64>, approval: bool) -> Result<()> {
         if checked.elapsed() >= Duration::from_secs(2) {
             return fail("disk_reading_stale");
         }
@@ -1231,7 +1232,11 @@ impl DiskLaunch {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(true, |now| now.as_millis() >= at.max(0) as u128)
         }) {
-            return fail("approval_expired");
+            return fail(if approval {
+                "approval_expired"
+            } else {
+                "disk_hold_expired"
+            });
         }
         Ok(())
     }
@@ -6138,7 +6143,7 @@ async fn shell(
         false,
     )?;
     if let Some(launch) = &disk {
-        DiskLaunch::check(launch.checked, launch.expires)?;
+        DiskLaunch::check(launch.checked, launch.expires, launch.approval)?;
         use std::os::fd::AsRawFd;
         let fd = launch.folder.as_raw_fd();
         // SAFETY: the live descriptor pins the verified workdir through
@@ -7088,16 +7093,24 @@ mod tests {
     fn guarded_exec_rejects_stale_measurements_and_expired_authority() {
         let now = std::time::Instant::now();
         assert_eq!(
-            super::DiskLaunch::check(now - Duration::from_secs(3), None)
+            super::DiskLaunch::check(now - Duration::from_secs(3), None, false)
                 .unwrap_err()
                 .code,
             "disk_reading_stale"
         );
         assert_eq!(
-            super::DiskLaunch::check(now, Some(1)).unwrap_err().code,
+            super::DiskLaunch::check(now, Some(1), true)
+                .unwrap_err()
+                .code,
             "approval_expired"
         );
-        assert!(super::DiskLaunch::check(now, None).is_ok());
+        assert_eq!(
+            super::DiskLaunch::check(now, Some(1), false)
+                .unwrap_err()
+                .code,
+            "disk_hold_expired"
+        );
+        assert!(super::DiskLaunch::check(now, None, false).is_ok());
     }
     #[cfg(unix)]
     #[test]

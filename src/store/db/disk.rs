@@ -167,7 +167,8 @@ pub struct DiskCandidate {
     pub root: DiskDirectory,
     pub folder: DiskDirectory,
     pub limits: agent_client::disk::Limits,
-    pub expires: Option<i64>,
+    pub expires: i64,
+    pub approval: bool,
 }
 
 pub struct DiskRun {
@@ -184,17 +185,15 @@ pub struct DiskRun {
 const QUEUE_BYTES: usize = 8 << 20;
 
 pub struct Page {
-    pub due: Vec<(i64, bool)>,
     pub heads: Vec<DiskCandidate>,
     pub after: Option<(i64, i64)>,
-    pub deadline: Option<i64>,
 }
 
 // Process ids increase. Only the first of each distinct set of limits
 // is runnable; the delete trigger promotes the next, even on a cascade.
 const INSERT: &str =
-    "INSERT INTO disk_waits(process,bot,root,folder,limits,expires,request,size,head)
-    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NOT EXISTS(SELECT 1 FROM disk_waits WHERE limits=?5))";
+    "INSERT INTO disk_waits(process,bot,root,folder,limits,expires,request,size,approval,head)
+    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NOT EXISTS(SELECT 1 FROM disk_waits WHERE limits=?5))";
 
 impl Database {
     /// Read in the first decision job, before any gate or path lookup.
@@ -207,6 +206,77 @@ impl Database {
             .query_row([name], |r| r.get(0))
             .optional()?
             .ok_or_else(|| Error::new("disk_authority_changed"))
+    }
+
+    /// Zero takes a different path through the launch worker. A concurrent
+    /// settings change must not silently change either path into the other.
+    pub fn disk_owner(&self, turn: i64, generation: i64, expected_hold: u64) -> Result<Bot> {
+        let name: String = self
+            .conn
+            .prepare_cached(
+                "SELECT t.bot FROM turns t JOIN bots b ON b.name=t.bot
+             WHERE t.id=? AND coalesce(b.last_close_cursor,0)=?",
+            )?
+            .query_row(params![turn, generation], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::new("disk_authority_changed"))?;
+        let bot = self.inspect(&name)?;
+        if bot.settings.hold_ms() != expected_hold
+            || bot
+                .configure_pending
+                .as_ref()
+                .is_some_and(|change| change["settings"].get("hold_ms").is_some())
+        {
+            return fail("disk_authority_changed");
+        }
+        Ok(bot)
+    }
+
+    /// With zero hold, register a running command only with an immediate
+    /// grant. Do not overtake an existing head with identical limits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn disk_now(
+        &mut self,
+        turn: i64,
+        parent: &str,
+        call: &str,
+        limits: agent_client::disk::Limits,
+        request: DiskCommand,
+        approval: Option<u64>,
+        generation: i64,
+        available: bool,
+    ) -> Result<(i64, DiskRun)> {
+        let bot = self.disk_owner(turn, generation, 0)?;
+        if !request.valid(&bot)? {
+            return fail("disk_authority_changed");
+        }
+        if approval.is_some_and(|at| at <= epoch_ms() as u64) {
+            return fail("approval_expired");
+        }
+        if !available
+            || self
+                .conn
+                .prepare_cached("SELECT 1 FROM disk_waits WHERE limits=? LIMIT 1")?
+                .exists([serde_json::to_string(&limits)?])?
+        {
+            return fail("disk_not_started");
+        }
+        let id = self.step_process_start(
+            turn,
+            parent,
+            call,
+            ProcessKind::Background,
+            &request.command,
+        )?;
+        Ok((
+            id,
+            DiskRun {
+                turn,
+                call_id: call.to_owned(),
+                bot,
+                request,
+            },
+        ))
     }
 
     /// One transaction accounts for capacity, creates the handle and
@@ -224,18 +294,11 @@ impl Database {
         request: &DiskCommand,
         launch_until: Option<u64>,
         generation: i64,
+        expected_hold: u64,
         budget: usize,
-    ) -> Result<i64> {
-        let name: String = self
-            .conn
-            .prepare_cached(
-                "SELECT t.bot FROM turns t JOIN bots b ON b.name=t.bot
-             WHERE t.id=? AND coalesce(b.last_close_cursor,0)=?",
-            )?
-            .query_row(params![turn, generation], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| Error::new("disk_authority_changed"))?;
-        let bot = self.inspect(&name)?;
+    ) -> Result<(i64, u64)> {
+        let bot = self.disk_owner(turn, generation, expected_hold)?;
+        let name = &bot.name;
         if !request.valid(&bot)? {
             return fail("disk_authority_changed");
         }
@@ -246,7 +309,17 @@ impl Database {
             serde_json::to_string(request)?,
         );
         let size = root.len() + folder.len() + limits.len() + body.len() + name.len();
-        let expires = launch_until.map(|at| at.min(i64::MAX as u64) as i64);
+        let now = epoch_ms() as u64;
+        let held_until = now.saturating_add(bot.settings.hold_ms());
+        let approval = launch_until.is_some_and(|at| at <= held_until);
+        let expires = held_until.min(launch_until.unwrap_or(u64::MAX));
+        if expires <= now {
+            return fail(if approval {
+                "approval_expired"
+            } else {
+                "disk_not_started"
+            });
+        }
         let tx = Quick::savepoint(&self.conn)?;
         if size > QUEUE_BYTES
             || tx.execute(
@@ -261,50 +334,56 @@ impl Database {
         let id = self.register_process(turn, Some(parent), call, "disk", &request.command)?;
         tx.execute(
             INSERT,
-            params![id, name, root, folder, limits, expires, body, size as i64],
+            params![
+                id,
+                name,
+                root,
+                folder,
+                limits,
+                expires as i64,
+                body,
+                size as i64,
+                approval
+            ],
         )?;
         tx.commit()?;
-        Ok(id)
+        Ok((id, expires))
     }
 
-    pub fn disk_waiting(&self) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM disk_waits WHERE process>0)",
-            [],
-            |r| r.get(0),
-        )?)
+    pub fn disk_deadline(&self) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT min(expires) FROM disk_waits")?
+            .query_row([], |r| r.get(0))?)
     }
 
-    /// Only unstarted commands have rows. Page by ascending process id
-    /// over indexed heads, ending at the last id when the sweep began.
-    /// A higher requirement must not pin a lower one behind it.
-    /// Expiry and closed owners take precedence, even behind a blocked
-    /// head. Neither recovery nor a page reads the command bodies.
-    pub fn disk_candidates(&self, now: i64, after: Option<(i64, i64)>) -> Result<Page> {
+    /// Expire in index order, including non-heads, independently of any
+    /// filesystem probe or slot. Close revocations sort first.
+    pub fn disk_due(&self, now: i64) -> Result<Vec<(i64, &'static str)>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT process,closed IS NOT NULL,approval FROM disk_waits
+             WHERE expires<=? ORDER BY expires LIMIT ?",
+        )?;
+        let rows = statement.query_map(params![now, PROCESSES_PAGE], |row| {
+            let why = if row.get::<_, bool>(1)? {
+                "disk_authority_changed"
+            } else if row.get::<_, bool>(2)? {
+                "approval_expired"
+            } else {
+                "disk_hold_expired"
+            };
+            Ok((row.get(0)?, why))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Page by ascending process id over indexed heads, ending at the
+    /// last id when the sweep began. Never read waiting command bodies.
+    pub fn disk_candidates(&self, after: Option<(i64, i64)>) -> Result<Page> {
         let mut page = Page {
-            due: Vec::new(),
             heads: Vec::new(),
             after: None,
-            deadline: None,
         };
-        if after.is_none() {
-            let mut due = self.conn.prepare_cached(
-                "SELECT process,closed IS NOT NULL,expires FROM disk_waits
-                 WHERE expires IS NOT NULL ORDER BY expires LIMIT ?",
-            )?;
-            let mut rows = due.query([PROCESSES_PAGE])?;
-            while let Some(row) = rows.next()? {
-                let at: i64 = row.get(2)?;
-                if at > now {
-                    page.deadline = Some(at);
-                    break;
-                }
-                page.due.push((row.get(0)?, row.get(1)?));
-            }
-            if !page.due.is_empty() {
-                return Ok(page);
-            }
-        }
         let (after, until) = match after {
             Some(range) => range,
             None => (
@@ -317,7 +396,7 @@ impl Database {
             ),
         };
         let mut first = self.conn.prepare_cached(
-            "SELECT process,root,folder,expires,limits FROM disk_waits INDEXED BY disk_heads
+            "SELECT process,root,folder,expires,limits,approval FROM disk_waits INDEXED BY disk_heads
              WHERE head AND process>? AND process<=? ORDER BY process LIMIT ?",
         )?;
         let mut rows = first.query(params![after, until, PROCESSES_PAGE])?;
@@ -327,6 +406,7 @@ impl Database {
                 root: serde_json::from_str(&row.get::<_, String>(1)?)?,
                 folder: serde_json::from_str(&row.get::<_, String>(2)?)?,
                 expires: row.get(3)?,
+                approval: row.get(5)?,
                 limits: serde_json::from_str(&row.get::<_, String>(4)?)?,
             });
         }
@@ -343,9 +423,9 @@ impl Database {
     /// row and installs the live stopper. A cancellation orders either
     /// before the claim (no row) or after it (the stopper is present).
     pub fn disk_claim(&mut self, process: i64, environment: &[u8]) -> Result<Option<DiskRun>> {
-        type Row = (String, i64, String, String, bool, Option<i64>);
+        type Row = (String, i64, String, String, bool, i64, bool);
         let mut statement = self.conn.prepare_cached(
-            "SELECT d.bot,p.turn,p.call_id,d.request,d.closed IS NOT NULL,d.expires
+            "SELECT d.bot,p.turn,p.call_id,d.request,d.closed IS NOT NULL,d.expires,d.approval
              FROM disk_waits d JOIN processes p ON p.id=d.process WHERE d.process=? AND p.status='running'",
         )?;
         let row: Option<Row> = statement
@@ -357,18 +437,23 @@ impl Database {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             })
             .optional()?;
         drop(statement);
-        let Some((name, turn, call_id, bytes, closed, expires)) = row else {
+        let Some((name, turn, call_id, bytes, closed, expires, approval)) = row else {
             return Ok(None);
         };
         if closed {
             return fail("disk_authority_changed");
         }
-        if expires.is_some_and(|at| at <= epoch_ms()) {
-            return fail("approval_expired");
+        if expires <= epoch_ms() {
+            return fail(if approval {
+                "approval_expired"
+            } else {
+                "disk_hold_expired"
+            });
         }
         let bot = self.inspect(&name)?;
         let request: DiskCommand = serde_json::from_str(&bytes)?;
@@ -405,7 +490,12 @@ impl Database {
         let Some((bot, closed)) = row else {
             return Ok(None);
         };
-        let result = json!({"error":why,"ran":false,"detail":"stopped before it ran while waiting for disk"});
+        let result = if why == "disk_hold_expired" {
+            json!({"error":why,"ran":false,"retryable":true,
+                "detail":"Launch hold expired before disk and process capacity were both available. Nothing ran."})
+        } else {
+            json!({"error":why,"ran":false,"detail":"stopped before it ran while waiting for disk"})
+        };
         // No child, output files or lifted call exist yet. Release both
         // the workspace and the queue line in this savepoint, or neither.
         let tx = Quick::savepoint(&self.conn)?;

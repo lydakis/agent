@@ -139,6 +139,7 @@ enum Due {
     Step(i64),
     Lifted(i64),
     Disk,
+    DiskExpiry,
     Command(u64),
 }
 struct Retained {
@@ -176,6 +177,9 @@ struct Inner {
     disk_due: bool,
     disk_running: bool,
     disk_again: bool,
+    // The earliest expiry is independent of a slow or paused sweep.
+    disk_deadline: Option<u64>,
+    disk_expired: bool,
     /// Each command's own call's time on the schedule, by its number.
     commands: HashMap<u64, u64>,
     /// Commands' calls whose time came, for the run loop to check.
@@ -247,6 +251,27 @@ impl Handles {
             unlist(&mut inner.by_session, session, waiter);
         }
         Some(waiting)
+    }
+
+    /// Insert only an earlier expiry. An old wake after cancellation or
+    /// launch costs one indexed look, never one retained item per handle.
+    pub fn disk_deadline(&self, at: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.disk_deadline.is_some_and(|old| old <= at) {
+            return;
+        }
+        if let Some(old) = inner.disk_deadline.replace(at) {
+            inner.schedule.remove(&(old, Due::DiskExpiry));
+        }
+        Self::schedule_locked(&mut inner, &self.sooner, at, Due::DiskExpiry);
+    }
+
+    /// Closing marks queued rows due immediately in the closing writer.
+    /// Nothing to do when there cannot be a waiting command.
+    pub fn disk_revoked(&self) {
+        if self.inner.lock().unwrap().disk_deadline.is_some() {
+            self.disk_deadline(0);
+        }
     }
 
     /// New work, or the end of a sweep. Coalesce registrations that
@@ -324,11 +349,15 @@ impl Handles {
     }
 
     /// The lifted calls whose time came, for the run loop to check.
-    pub fn take_launches(&self) -> (Vec<i64>, bool) {
+    pub fn take_launches(&self) -> (Vec<i64>, bool, bool) {
         let mut inner = self.inner.lock().unwrap();
         let disk = std::mem::take(&mut inner.disk_due);
         inner.disk_running |= disk;
-        (std::mem::take(&mut inner.lifted_due), disk)
+        (
+            std::mem::take(&mut inner.lifted_due),
+            disk,
+            std::mem::take(&mut inner.disk_expired),
+        )
     }
 
     /// A waiting step was answered, or its turn or call ended: the run
@@ -409,6 +438,10 @@ impl Handles {
                 Due::Lifted(process) => {
                     inner.lifted.remove(&process);
                     inner.lifted_due.push(process);
+                }
+                Due::DiskExpiry => {
+                    inner.disk_deadline = None;
+                    inner.disk_expired = true;
                 }
                 Due::Disk => {
                     inner.disk_at = None;

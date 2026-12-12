@@ -272,14 +272,15 @@ A tool call may finish later than the model call that made it. The following ope
 
 `run_step` accepts an optional `disk` object **beside** `arguments` for
 an explicitly background shell (preliminary protocol 143, schema 132). Any client
-can provide it. The four unsigned integer fields are required:
+can provide it. Select `"wait":"hold"` explicitly and give `limits`.
+The four unsigned integer fields in `limits` are required:
 `device` is the working directory's filesystem device number; the other
 three are positive. Example fragment (device numbers are local):
 
 ```json
 {"name":"shell","arguments":{"command":"make all","background":true},
- "disk":{"device":10,"min_free_bytes":9663676416,
-         "bytes_per_active":4294967296,"max_parallel":2}}
+ "disk":{"wait":"hold","limits":{"device":10,"min_free_bytes":9663676416,
+         "bytes_per_active":4294967296,"max_parallel":2}}}
 ```
 
 Each command waits for `min_free_bytes` plus `bytes_per_active` per
@@ -298,8 +299,23 @@ A returned handle is durable for `rejoin_step` while its call still waits.
 If the daemon stops before confirming the enqueue, an unknown step outcome
 is not permission to repeat it. Read `processes` and the turn's history.
 
-The occupied queue has one wake on the existing run-loop schedule
-(every two seconds, sooner on arrival, progress or an approval deadline).
+The effective bot `hold_ms` bounds the wait to launch, not the command's
+running time. The writer fixes the deadline at registration (five days
+by default), shortened by any earlier approval expiry. Neither rejoining,
+restarting nor changing settings renews it. A concurrent change before
+registration refuses the stale request. With zero hold the command gets
+one immediate attempt: no handle or queued work on a miss
+(`disk_not_started`, `ran:false`, `retryable:true`). A queued request
+that times out returns `disk_hold_expired` with those flags on its handle.
+Stop a queued handle even while paused with `stop_process` and its owner.
+A kill ordered after claim follows normal process cancellation.
+
+Admission is **best effort**. A continuous backlog of ordinary commands
+can keep every process slot busy until the hold expires. A guarded job
+does not reserve a slot or a disk lease in that line. Two entries on the
+existing run-loop schedule suffice for the whole queue: a sweep every two
+seconds (sooner on arrival or progress), and the earliest indexed expiry.
+Expiry can run while paused, behind a blocked head or during a slow sample.
 The oldest request per distinct set of limits (including device) gets
 a fresh off-thread reading and
 competes for nonblocking kernel locks under `~/.agent/run/disk-HEX.lock`,
