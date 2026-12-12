@@ -1,12 +1,12 @@
 //! One diagnostic, not an effort setting. Use the saved ChatGPT grant and
 //! public SIWC endpoint as the daemon does, but never its refresh or retry
 //! paths. Nothing from a failed request or the sign-in may reach the CLI.
+use agent_client::probe;
 use agent_runtime::{Error, Result, fail, provider::login, sse::Decoder};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MODEL: &str = "gpt-6.3-astra";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const LIMIT: usize = 256 * 1024;
 
@@ -49,26 +49,8 @@ fn client() -> Result<Client> {
 
 async fn check(request: RequestBuilder, mut show: impl FnMut(Value)) -> Result<()> {
     let mut history = Vec::new();
-    for (index, effort) in ["high", "disabled", "high"].into_iter().enumerate() {
-        history.push(json!({"role":"user","content":"Reply with the single word OK."}));
-        // Only this request sees the developer reminder. The third call
-        // replays the same conversation, not the temporary instruction.
-        if index == 1 {
-            let now = now();
-            let until = now + TIMEOUT.as_secs();
-            let note = format!(
-                "<persistent_mode>Current Unix time {now}; deadline {until}. Finish the short task now. Do not wait.</persistent_mode>"
-            );
-            history.push(json!({"role":"developer","content":note}));
-        }
-        let body = json!({
-            "model": MODEL, "stream":true, "store":false, "tools":[],
-            "include":["reasoning.encrypted_content"], "input":history,
-            "reasoning":{"effort":effort}
-        });
-        if index == 1 {
-            history.pop();
-        }
+    for (index, effort) in probe::EFFORTS.into_iter().enumerate() {
+        let body = probe::request(&mut history, effort, now(), TIMEOUT.as_secs());
         let post = request
             .try_clone()
             .ok_or(Error::new("probe_client"))?
@@ -178,7 +160,7 @@ fn accept(mut response: Value, receipt: &mut Value) -> Result<Vec<Value>> {
         || reply["status"] != "completed"
         || !matches!(reply["content"].as_array().map(Vec::as_slice),
             Some([part]) if part["type"]=="output_text" &&
-                part["text"].as_str().is_some_and(|s| s.trim()=="OK"))
+                part["text"].as_str().is_some_and(|s| s.trim()==probe::REPLY))
     {
         return fail("probe_unexpected_item");
     }
@@ -285,7 +267,7 @@ mod tests {
             for level in ["high", "disabled", "high"] {
                 let frame = complete(level);
                 let body = reply(&listener, 200, frame.clone()).await;
-                assert_eq!(body["model"], MODEL);
+                assert_eq!(body["model"], "gpt-6.3-astra");
                 assert_eq!(body["reasoning"], json!({"effort":level}));
                 assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
                 assert_eq!(body["tools"], json!([]));

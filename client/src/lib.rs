@@ -12,6 +12,7 @@ pub mod judge;
 pub mod memory;
 pub mod models;
 pub mod policy;
+pub mod probe;
 pub mod process;
 pub mod project;
 pub mod rules;
