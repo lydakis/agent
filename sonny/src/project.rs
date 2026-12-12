@@ -1925,6 +1925,22 @@ mod tests {
     }
 
     #[test]
+    fn every_shipped_role_keeps_the_person_in_view() {
+        let care = concat!(
+            "The person you work for may be under pressure, short on time, ",
+            "or carrying more than they mention. Care about how they are doing ",
+            "and whether they succeed, not only about the ask in front of you."
+        );
+        for (name, _) in BUILTINS {
+            let role = shipped(name).unwrap();
+            assert_eq!(role.body.matches(care).count(), 1, "{name}");
+            if name != "task" {
+                assert!(role.body.contains("Reserve their attention"), "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn shipped_roles_route_lookout_news_and_keep_a_joined_turn_working() {
         for name in ["lead", "superlead", "superfan", "task"] {
             let role = shipped(name).unwrap();
@@ -1934,6 +1950,9 @@ mod tests {
             assert!(body.contains("On noise alone, reply empty"), "{name}");
             assert_eq!(body.matches("end_turn alone").count(), 1, "{name}");
             assert!(body.contains("Answer direct requests"), "{name}");
+            // Silence is for routine updates, not withholding useful advice.
+            assert!(body.contains("Notice what they will need next"), "{name}");
+            assert!(body.contains("at once if it cannot wait"), "{name}");
             if name == "task" {
                 assert!(body.contains("Send material lookout news to LEAD with send_message"));
             } else {
