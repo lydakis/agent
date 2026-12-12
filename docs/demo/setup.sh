@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by demo.tape before recording starts: a fresh copy of the demo
 # project and a throwaway store in a new temporary directory, so the recording
 # starts clean. `demo_stop` stops what this created and removes that directory.
@@ -6,20 +7,21 @@
 # recording with a real model, set AGENT_DEMO_LIVE=1, AGENT_MODEL, and that
 # provider's key, e.g. AGENT_MODEL=anthropic/claude-opus-5-5 with
 # ANTHROPIC_API_KEY; `agent run` then starts the daemon itself.
-demo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-root=$(cd "$demo/../.." && pwd)
+demo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 1
+root=$(cd "$demo/../.." && pwd) || return 1
 export PATH="$root/.local/target/release:$PATH"
 demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-demo.XXXXXX") || return 1
 export AGENT_STORE="$demo_dir/state.sqlite" AGENT_SOCKET="$demo_dir/agent.sock"
-cp -R "$demo/tally" "$demo_dir/tally"
+cp -R "$demo/tally" "$demo_dir/tally" || { rm -rf "$demo_dir"; return 1; }
+demo_model=
 
 demo_stop() {
-  agent shutdown 2>/dev/null
-  [ -n "$demo_model" ] && kill "$demo_model" 2>/dev/null
+  agent shutdown 2>/dev/null || :
+  if [ -n "$demo_model" ]; then kill "$demo_model" 2>/dev/null || :; fi
   rm -rf "$demo_dir"
 }
 
-if [ -z "$AGENT_DEMO_LIVE" ]; then
+if [ -z "${AGENT_DEMO_LIVE:-}" ]; then
   export AGENT_MODEL=demo/scripted
   python3 "$demo/scripted_model.py" 0 >"$demo_dir/model.port" &
   demo_model=$!
@@ -36,5 +38,5 @@ if [ -z "$AGENT_DEMO_LIVE" ]; then
     sleep 0.1
   done
 fi
-cd "$demo_dir/tally"
+cd "$demo_dir/tally" || { demo_stop; return 1; }
 PS1='\[\e[1;34m\]~/tally\[\e[0m\] $ '

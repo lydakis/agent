@@ -242,7 +242,9 @@ agent companion ls
 
 ### Store and socket selection
 
-Every client command accepts `--store` and `--socket`:
+The local `agent tool` command runs without a daemon. It accepts `--workdir DIR` to set its working directory and rejects `--store` and `--socket`.
+
+Commands connecting to a daemon select their store and socket in this order.
 
 1. **Store:** `--store` → `AGENT_STORE` → `~/.agent/state.sqlite`.
 2. **Socket:** `--socket` → `AGENT_SOCKET` (unless `--store` was explicit) → derived from the selected store. A socket path that is not UTF-8, which the ready line cannot carry, is refused before anything starts (`socket_path_unsupported`).
