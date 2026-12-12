@@ -527,12 +527,16 @@ struct WireFrame {
 
 async fn acquire_slot(
     slots: &'static tokio::sync::Semaphore,
+    bytes: usize,
     heard: Option<&AtomicU64>,
 ) -> BulkSlot {
     if let Some(heard) = heard {
         heard.store(u64::MAX, Ordering::Relaxed);
     }
-    let permit = slots.acquire_many(LINE_BYTES as u32).await.unwrap();
+    let permit = slots
+        .acquire_many(bytes.clamp(1, LINE_BYTES) as u32)
+        .await
+        .unwrap();
     if let Some(heard) = heard {
         heard.store(now_ms(), Ordering::Relaxed);
     }
@@ -623,8 +627,9 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
     if len > max.saturating_sub(codec::HEADER_BYTES) {
         return Err(codec::too_long());
     }
-    let slot = if codec::HEADER_BYTES + len > SMALL {
-        Some(acquire_slot(slots, heard).await)
+    let wire_len = codec::HEADER_BYTES + len;
+    let slot = if wire_len > SMALL {
+        Some(acquire_slot(slots, wire_len, heard).await)
     } else {
         None
     };
@@ -958,23 +963,36 @@ async fn send<W: AsyncWrite + Unpin>(
     write_frame(writer, &frame).await
 }
 
-pub(crate) async fn output_slot() -> BulkSlot {
-    static OUTGOING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
-    OUTGOING.acquire_many(LINE_BYTES as u32).await.unwrap()
+static OUTGOING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+
+pub(crate) async fn output_slot(bytes: usize) -> BulkSlot {
+    OUTGOING
+        .acquire_many(bytes.clamp(1, LINE_BYTES) as u32)
+        .await
+        .unwrap()
 }
 
 async fn socket_frame(
     payload: Payload,
     slot: Option<BulkSlot>,
 ) -> std::io::Result<(EncodedFrame, Option<BulkSlot>)> {
+    socket_frame_on(payload, slot, &OUTGOING).await
+}
+
+async fn socket_frame_on(
+    payload: Payload,
+    slot: Option<BulkSlot>,
+    outgoing: &'static tokio::sync::Semaphore,
+) -> std::io::Result<(EncodedFrame, Option<BulkSlot>)> {
     match Frame::prepare(payload)? {
         Frame::Small(frame) => Ok((frame, None)),
         Frame::ReadyLarge(frame) => {
+            let need = frame.capacity().clamp(1, LINE_BYTES);
             let mut slot = match slot {
                 Some(slot) => slot,
-                None => output_slot().await,
+                None => outgoing.acquire_many(need as u32).await.unwrap(),
             };
-            let release = slot.num_permits().saturating_sub(frame.capacity());
+            let release = slot.num_permits().saturating_sub(need);
             drop(slot.split(release));
             Ok((frame, Some(slot)))
         }
@@ -985,7 +1003,10 @@ async fn socket_frame(
         } => {
             let slot = match slot {
                 Some(slot) => slot,
-                None => output_slot().await,
+                None => outgoing
+                    .acquire_many(reserve.clamp(1, LINE_BYTES) as u32)
+                    .await
+                    .unwrap(),
             };
             let (frame, mut slot) = codec::large(payload, initial, reserve, slot).await?;
             let release = slot.num_permits().saturating_sub(frame.capacity());
@@ -3923,7 +3944,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_consumer_bounds_large_reads_while_small_lines_still_pass() {
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        const CAP: usize = 2 * (SMALL + 2048);
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CAP);
         let wire = codec::encode_inline(Message::with_bin(
             json!({"file": true}),
             vec![b'x'; SMALL + 1024],
@@ -3968,6 +3990,98 @@ mod tests {
         held.pop();
         drop(next.await.unwrap());
         drop(held);
+        assert_eq!(SLOTS.available_permits(), CAP);
+    }
+
+    #[tokio::test]
+    async fn medium_frames_run_concurrently_within_bulk_bytes_while_ceiling_still_holds() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        let wire_bin = codec::encode_inline(Message::with_bin(
+            json!({"file": true}),
+            vec![b'x'; 256 << 10],
+        ))
+        .unwrap()
+        .to_bytes();
+        let wire_json = codec::encode_inline(Message::json(Value::String("y".repeat(256 << 10))))
+            .unwrap()
+            .to_bytes();
+        let mut held = Vec::new();
+        let mut total = 0;
+        for wire in std::iter::repeat_n(&wire_bin, 8).chain(std::iter::repeat_n(&wire_json, 8)) {
+            let frame = read_frame(&mut wire.as_slice(), LINE_BYTES, None, &SLOTS, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.slot.as_ref().unwrap().num_permits(), wire.len());
+            total += wire.len();
+            held.push(frame);
+        }
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES - total);
+
+        // A LINE_BYTES frame still waits when fewer than LINE_BYTES permits remain.
+        let pressure = SLOTS
+            .try_acquire_many((BULK_BYTES - total - (LINE_BYTES - 1)) as u32)
+            .unwrap();
+        let mut max_header = [0u8; codec::HEADER_BYTES];
+        max_header[0] = codec::FLAG_BINARY;
+        max_header[1..].copy_from_slice(&((LINE_BYTES - codec::HEADER_BYTES) as u32).to_be_bytes());
+        let mut big = Box::pin(async move {
+            let mut slice = max_header.as_slice();
+            read_frame(&mut slice, LINE_BYTES, None, &SLOTS, None).await
+        });
+        tokio::select! {
+            biased;
+            _ = &mut big => panic!("max-sized frame proceeded past BULK_BYTES"),
+            () = std::future::ready(()) => {}
+        }
+        drop(big);
+        drop(pressure);
+        drop(held);
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES);
+    }
+
+    #[tokio::test]
+    async fn outgoing_socket_frames_acquire_exact_bytes_without_blocking_behind_line_bytes() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        // Hold 49 MiB so fewer than LINE_BYTES (48 MiB) remain free.
+        let pressure = SLOTS
+            .try_acquire_many((BULK_BYTES - (47 << 20)) as u32)
+            .unwrap();
+        let mut held = Vec::new();
+        for i in 0..16 {
+            let msg = match i % 2 {
+                0 => Message::with_bin(json!({"file": true}), vec![b'b'; 256 << 10]),
+                _ => Message::json(Value::String("j".repeat(256 << 10))),
+            };
+            let (frame, room) = socket_frame_on(Payload::Owned(msg), None, &SLOTS)
+                .await
+                .unwrap();
+            let room = room.unwrap();
+            assert_eq!(room.num_permits(), frame.capacity());
+            held.push((frame, room));
+        }
+        // Still obeys BULK_BYTES when remaining permits are below the frame's capacity.
+        let fill = SLOTS
+            .try_acquire_many((SLOTS.available_permits() - (128 << 10)) as u32)
+            .unwrap();
+        let mut blocked = Box::pin(socket_frame_on(
+            Payload::Owned(Message::with_bin(
+                json!({"file": true}),
+                vec![b'z'; 256 << 10],
+            )),
+            None,
+            &SLOTS,
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut blocked => panic!("outgoing frame proceeded past BULK_BYTES"),
+            () = std::future::ready(()) => {}
+        }
+        drop(fill);
+        let (frame, room) = blocked.await.unwrap();
+        assert_eq!(room.unwrap().num_permits(), frame.capacity());
+        drop(held);
+        drop(pressure);
         assert_eq!(SLOTS.available_permits(), BULK_BYTES);
     }
 
