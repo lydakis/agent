@@ -2,6 +2,12 @@
 
 George owns this. Read README.md and docs/NEXT.md before starting work.
 
+## Dependency direction
+
+Agent is a general-purpose runtime. Sonny depends on Agent; neither the Agent
+daemon nor its CLI may depend on Sonny, directly or indirectly. Client-specific
+behavior and policy belong in the client, not in shared code.
+
 ## Preserve the question
 
 This is a software-facing agent runtime investigation. The defining requirement

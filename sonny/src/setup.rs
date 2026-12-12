@@ -1272,7 +1272,7 @@ const TEMPLATE: &str = "\
 #
 # [sonny]
 # lead_effort, task_effort   a new lead's and each new task's effort: low, medium,
-#                            high, xhigh, or max on Claude; unset, the model's own
+#                            high, xhigh, or max where supported; unset, the model's own
 # chime = true               rings when work ends or waits; quiet by default
 # opens = \"work.lead\"        what a bare sonny opens: \"folder\", the default, the
 #                            folder's lead; or an agent by its whole name

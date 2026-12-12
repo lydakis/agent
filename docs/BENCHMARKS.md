@@ -498,6 +498,20 @@ for completions. Positive values cap outstanding submissions at that value.
 Earlier screens using zero incorrectly serialized submissions; discard those
 zero-limit runs as concurrency evidence. This is a driver correction.
 
+The burst waits for all bots by default. Set `--burst-timeout SECONDS` to
+limit the burst, including submissions and retries. The clock starts after
+bot creation. A submission already sent can take time to acknowledge, and
+shutdown takes additional time. Only finishes received before the deadline
+count toward results.
+
+With a timeout set, `phases.burst` in `result.json` includes `timeout_s`,
+`timed_out`, an `unfinished` map from bot to accepted message number, and
+an `unsubmitted` list of bots still waiting for admission. Neither group
+counts as failed. Latencies are null if nothing finished. On timeout the
+driver skips parking and restart, shuts down the daemon, writes the report
+and exits with status 1. Reopening the store can resume unfinished turns
+and incur provider charges.
+
 Results use `fleet_screen_v5`. The `completed` field counts only successful turns,
 `failed` counts all other terminal outcomes, and `finished` is their sum.
 `turns_per_second` measures successful work; `finished_per_second` includes
@@ -939,6 +953,52 @@ groups include the admitted turns' own start-up jobs. One warmup and three
 measured runs are the default. Alternate builds, and compare them under the
 same durability settings; a burst on one connection is not the same arrival
 pattern as many clients, and this is not a capacity measurement.
+
+## Mixed Sonny session
+
+From the repository root with Python 3.11+ and `bench/requirements.txt` installed:
+
+```sh
+cargo build --locked --release -p agent-runtime -p sonny --bin agent --bin sonny
+python3 -m bench.mixed_session --build .local/target/release --smoke
+python3 -m bench.mixed_session --build .local/target/release > .local/mixed.json
+```
+
+This creates a fresh temporary UI fleet with one turn per stored bot,
+including closed tasks. Two leads get 24 additional synthetic turns each.
+One Sonny PTY alternates between them 100 times through Projects while
+another shows /sky. The default is 5,000 bots (`--size 10000` for more).
+Smoke uses 50 bots, four extra turns per lead, eight workers and six switches.
+
+Workers run outside the two foreground projects so task notifications
+do not scroll the expected reply out of view. All 64 workers must reach the loopback provider before the first batch
+is released. Each bot then gets another delayed reply (200–360 ms) after
+its previous result is observed. Initial concurrency is verified, ongoing
+concurrency varies. Halfway through, a socket follower of one worker
+disconnects across a submission and resumes from its last durable cursor.
+The report compares that bot's observed events with replay and checks
+accepted and finished events against submitted turn IDs. This covers
+one follower, not Sonny connection recovery or the whole fleet.
+Counts include the initial batch and the final drain. Unfinished handles
+are those still pending after a ten-second drain budget. Failures,
+unfinished work or a failed audit give a nonzero exit.
+
+The PTY reader timestamps the chunk that first shows each expected
+change on the emulated screen. Each switch contributes one sample to
+each of three independent timings.
+
+- `projects_ms` runs from Left to Projects showing the current lead highlighted.
+- `selected_ms` runs from Down or Up to the destination being highlighted.
+- `switch_ms` runs from Enter to the destination's newest reply with Projects closed.
+
+`key_ms` runs from each typed key to the exact composer prefix. Clearing
+text and the reconnect barrier are outside these latency samples.
+CPU seconds and maximum RSS sampled once per
+switch are per process over the interactive interval, excluding setup
+and drain. The Python provider and screen readers share the machine.
+These are synthetic end-to-end observations, without physical display
+timing or internal event-loop probes. Compare identical driver versions,
+profiles and machines. Smoke tails are usually the maximum.
 
 ## Mixed-workload soak
 

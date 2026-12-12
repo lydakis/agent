@@ -2781,17 +2781,27 @@ impl Halt {
 /// How long the outputs scripts save are kept.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// `dir`, made, with what was saved there over `KEPT` ago removed, so
-/// saved outputs hold a week's worth rather than ever more.
-fn fresh(dir: &Path) -> Result<&Path, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+/// Remove files in `dir` older than [`KEPT`].
+fn prune_old(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let old = (entry.metadata().and_then(|m| m.modified()).ok())
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > KEPT);
         if old {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Make the output folder and prune it off the runtime thread. A
+/// spill in a script need not wait for the scan of earlier outputs.
+fn fresh(dir: &Path) -> Result<&Path, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let dir = dir.to_path_buf();
+        handle.spawn_blocking(move || prune_old(&dir));
+    } else {
+        prune_old(dir);
     }
     Ok(dir)
 }
