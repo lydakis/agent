@@ -17276,7 +17276,7 @@ for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
 
 ## Daemon SQLite store scale (5k–50k bots), 2026-12-11
 
-Five store-scale fixes with zero schema or protocol version bump:
+Four store changes keep the schema, protocol and SQLite page cache budgets unchanged.
 
 - `next_expiry` (`src/store/db.rs`): replaced the combined
   `MIN(CASE WHEN expires_at>?1 ...)` / `COALESCE(MAX(expires_at<=?1),0)`
@@ -17296,12 +17296,14 @@ Five store-scale fixes with zero schema or protocol version bump:
 - `Identities` (`src/store/db.rs`): replaced the 8,192-entry full-table
   `.clear()` cliff with an O(1) array-backed doubly-linked LRU capped at
   8,192 entries so hot bot identities stay cached past 8,192 active bots.
-- SQLite page cache (`src/store.rs`, `src/store/db.rs`): raised writer and
-  shared reader pool budgets from 2 MiB to 4 MiB with a 1 MiB per-reader
-  floor (`READER_CACHE_MIN_KIB = 1024`) so multi-core reader pools do not
-  starve below a B-tree traversal's working set.
 
-### 10,000-bot scale screen (`origin/main` `7e156fb` vs branch)
+### Earlier measurements with a larger cache
+
+The following two screens measured the initial change (`f281fbbe`),
+including the larger SQLite cache. The final cache decision and its
+measurements follow the tables.
+
+#### 10,000-bot scale screen (`origin/main` `7e156fb` vs `f281fbbe`)
 
 One seeded 11.1 MiB store copied identically for each side (2-CPU Linux
 container, release builds): 100 projects (`p001`–`p100`) × 100 bots
@@ -17310,7 +17312,7 @@ and two 20-tool declared lists (`alpha`, `beta`), plus one `note` relation
 on each project's source. Cold drops the store file from the OS page cache
 via `posix_fadvise(POSIX_FADV_DONTNEED)`.
 
-| Workload (10,000 bots, 9,900 expiring forks) | `7e156fb` (base) | Branch (head) | Speedup |
+| Workload (10,000 bots, 9,900 expiring forks) | `7e156fb` (base) | Initial PR | Speedup |
 | --- | ---: | ---: | ---: |
 | `bots` full listing (`records=false`), warm client p50 | 1,222.17 ms | 251.67 ms | 4.9× |
 | `bots` full listing (`records=false`), warm store `list` | 1,034.2 ms | 113.8 ms | 9.1× |
@@ -17321,13 +17323,13 @@ via `posix_fadvise(POSIX_FADV_DONTNEED)`.
 | `next_expiry` (5 expiry sweeps, store `ran_ms`) | 9.6 ms/sweep (48 ms total) | <0.2 ms/sweep (0 ms total) | >48× |
 | `next_expiry` (cold startup, store `ran_ms`) | 5 ms | <1 ms (0 ms) | >5× |
 
-### Matched `bench.perf_gate` screen (`origin/main` `7e156fb` vs branch)
+#### Matched `bench.perf_gate` screen (`origin/main` `7e156fb` vs `f281fbbe`)
 
 Two alternating rounds on the same 2-CPU Linux container (`admission_burst`
 × 5, `completion_burst` × 5, `footprint` × 2, `lifecycle` 32-bot socket
 echo × 1). Same store operation counts per turn; **0 failures, 0 warnings**.
 
-| Bench | Measure | Base (`7e156fb`) | Head | Change |
+| Bench | Measure | Base (`7e156fb`) | Initial PR | Change |
 | --- | --- | ---: | ---: | ---: |
 | admission | lone submit CPU, ms | 69.555 | 76.163 | +9.5% |
 | admission | burst submit p99, ms | 27.883 | 24.393 | -12.5% |
@@ -17341,6 +17343,59 @@ echo × 1). Same store operation counts per turn; **0 failures, 0 warnings**.
 | lifecycle | p95 turn, ms | 742.981 | 722.558 | -2.7% |
 | lifecycle | peak RSS, MiB | 28.373 | 27.656 | -2.5% |
 
+### Cache budget decision, 2026-12-11 (New York)
+
+Keep the writer at 2 MiB and let the readers divide a single 2 MiB
+budget. With eight readers, a 1 MiB minimum per reader made the pool
+alone four times that size. The faster listing survived removing the
+minimum and restoring both budgets.
+
+Release builds on one Linux x86_64 machine, four CPUs, Rust 1.100.0.
+The first comparison lists the same 10,000 bots by name through the
+stdio client in pages of 256. All share one tool set and alternate
+between two lists of 20 declared tools. Each build ran twice on fresh
+copies of one store, discarding the first listing of four each time.
+The table reports the median of the six warm client times. Bot names,
+set membership and declared tool digests matched. These bots have no
+forks, unlike the earlier screen above.
+
+| Build | Warm listing (ms) | Peak RSS under load (MiB) |
+| --- | ---: | ---: |
+| Main `dd8555c9` | 217.62 | 50.88–51.41 |
+| Initial PR `5be71f2a`, 4 MiB each for writer and pool with 1 MiB minimum per reader | 100.44 | 59.16–60.40 |
+| 4 MiB shared pool, 2 MiB writer, no minimum | 103.36 | 54.41–55.01 |
+| Selected `c42181b8`, original budgets | 91.35 | 51.47–51.82 |
+
+Peak RSS comes from a separate workload. Each build ran twice with
+`bench.store_load --point team --bots 10000 --live 32 --turns 4 --prompt-bytes 4096 --idle-s 3 --readers 8`.
+The initial PR ran against main first, followed by alternating main,
+2 MiB and 4 MiB pool runs. The selected build's four burst p95 turn
+times ranged from 114 to 202 ms against 122 to 192 ms on main.
+The median of those p95s rose from 131 to 157 ms. The runs overlap
+and do not establish a latency improvement.
+
+Two alternating rounds of the four daemon benchmarks used the Perf
+workflow's repeat counts and 32-bot socket echo lifecycle. Release
+binary SHA-256 prefixes were `3df62996ff52` (main) and `ac7f38ba09f7`
+(selected). The earlier PR and the 4 MiB pool trial used
+`2ece5dea5ca5` and `deb65fbf1f98` respectively.
+
+The host exposes no power supply information, so the lifecycle runs
+record external power as unknown. The store operation counts matched.
+
+| Benchmark | Measure | Main | Selected | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.315 | 35.885 | +4.6% |
+| admission | burst submit p99, ms | 3.951 | 4.076 | +3.2% |
+| completion | release to terminal p99, ms | 10.236 | 9.793 | -4.3% |
+| footprint | idle RSS, MiB | 17.094 | 18.334 | +7.3% |
+| footprint | per idle bot, KiB | 2.158 | 2.288 | +6.0% |
+| footprint | RSS after a turn each, MiB | 34.314 | 35.918 | +4.7% |
+| footprint | CPU per turn, ms | 0.625 | 0.66 | +5.5% |
+| footprint | written to disk per turn, KiB | 45.592 | 46.036 | +1.0% |
+| lifecycle | CPU, s | 0.425 | 0.465 | +9.4% |
+| lifecycle | p95 turn, ms | 579.703 | 582.789 | +0.5% |
+| lifecycle | peak RSS, MiB | 27.629 | 29.092 | +5.3% |
 
 ## Release 0.12.11 against 0.12.10
 
