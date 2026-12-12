@@ -10568,11 +10568,12 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
         .unwrap()
         .unwrap();
     assert_eq!(next1, None);
-    // Each prompt with its turn's effort and when it was written.
+    // Each prompt with its turn's effort; when it was written is read
+    // only for persistent mode, which none of these run in.
     let efforts = |window: &agent_runtime::store::Window| {
         (window.efforts.iter())
             .map(|(index, effort, at)| {
-                assert!(at.is_some_and(|at| at > 0), "{at:?}");
+                assert_eq!(*at, None);
                 (*index, effort.clone())
             })
             .collect::<Vec<_>>()

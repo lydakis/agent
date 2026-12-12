@@ -17517,10 +17517,18 @@ the section above.
 
 ## Persistent effort and window marks by size (2026-12-12)
 
-The `persistent` effort adds no store job to a turn. The window read also
-returns each prompt's `written_ms`, and room for marks is counted by their
-real bytes, which are computed in memory from the window. Persistent mode is
-off in every bench, so these runs measure the cost on the ordinary path.
+The `persistent` effort adds no store job to a turn. Room for marks is
+counted by their real bytes, which are computed in memory from the window.
+Persistent mode is off in every bench, so these runs measure the cost on the
+ordinary path.
+
+A later revision keeps the window walk's SQL as on main. The screen below
+was taken with the walk carrying each node's `written_ms`. That added about
+6% SQLite steps to the walk (21,925 to 23,273 at N in the store-growth
+check), enough to push a lead start's steps per request past the growth
+gate. Now the window read looks up a prompt's `written_ms` by id only when
+the bot's own effort or a turn in the window is `persistent`, so no other
+read pays for it.
 
 Matched screen: base `f8d26b7` (Responses max, #1756's head) against this
 change on it. Three rounds, alternating base and head. Per build and round:

@@ -8388,7 +8388,6 @@ impl Database {
                 at_start: bool,
                 pictured: Pictured,
                 effort: Option<String>,
-                written_ms: Option<i64>,
             }
             struct State {
                 head: Option<i64>,
@@ -8407,6 +8406,8 @@ impl Database {
                 /// depth, whether the window still starts at the cut, its
                 /// pictures (unless it goes as its stub), and its turn effort.
                 pinned: Option<PinnedPrompt>,
+                /// The bot's own effort.
+                own: Option<String>,
             }
             // Under the bot's own floor (`e`), or an earlier one given by its
             // `through` node (`f`), whose cumulative savings are its own.
@@ -8422,7 +8423,7 @@ impl Database {
                         c.node,c.summary,c.prompts,c.covered_from,c.covered_to,
                         instr(','||b.tools||',',',history,')>0,COALESCE(e.through,f.id,0),COALESCE(e.saved,f.total_elided,0),
                         c.pinned,pn.total_bytes-COALESCE(pp.total_bytes,0),pn.turn_seq,pn.depth,
-                        c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided,pn.effort,pn.written_ms
+                        c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided,pn.effort,b.reasoning
                  FROM bots b LEFT JOIN nodes h ON h.id=b.head
                  LEFT JOIN nodes s ON s.id=b.context_start LEFT JOIN nodes p ON p.id=s.parent
                  LEFT JOIN compactions c ON c.node=b.compaction LEFT JOIN nodes cut ON cut.id=c.cut
@@ -8478,10 +8479,10 @@ impl Database {
                                     at_start: r.get(21)?,
                                     pictured,
                                     effort: r.get(25)?,
-                                    written_ms: r.get(26)?,
                                 })
                             })
                             .transpose()?,
+                        own: r.get(26)?,
                     })
                 })
                 .optional()?
@@ -8506,7 +8507,6 @@ impl Database {
                 pictured: i64,
                 pictures: i64,
                 effort: Option<String>,
-                written_ms: Option<i64>,
             }
             let row = |r: &rusqlite::Row<'_>| {
                 Ok(Row {
@@ -8519,25 +8519,24 @@ impl Database {
                     pictured: r.get(6)?,
                     pictures: r.get(7)?,
                     effort: r.get(8)?,
-                    written_ms: r.get(9)?,
                 })
             };
             let rows: Vec<Row> = match state.start {
                 Some(_) => self
                     .conn
                     .prepare_cached(
-                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,written_ms) AS (
+                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort) AS (
                             SELECT id,parent,depth,total_bytes-MIN(total_elided,?3),thinking,turn_seq,
                                 CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictured END,
                                 CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictures END,
-                                effort,written_ms
+                                effort
                             FROM nodes WHERE id=?1
                             UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?3),
                                 n.thinking,n.turn_seq,CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictured END,
                                 CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictures END,
-                                n.effort,n.written_ms
+                                n.effort
                             FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.depth>?2)
-                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,written_ms FROM chain ORDER BY depth DESC",
+                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort FROM chain ORDER BY depth DESC",
                     )?
                     .query_map(
                         params![head, state.start_depth, state.saved, state.elided],
@@ -8547,19 +8546,19 @@ impl Database {
                 None => self
                     .conn
                     .prepare_cached(
-                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,written_ms) AS (
+                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort) AS (
                             SELECT id,parent,depth,total_bytes-MIN(total_elided,?6),thinking,turn_seq,
                                 CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictured END,
                                 CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictures END,
-                                effort,written_ms
+                                effort
                             FROM nodes WHERE id=?1
                             UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?6),
                                 n.thinking,n.turn_seq,CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictured END,
                                 CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictures END,
-                                n.effort,n.written_ms
+                                n.effort
                             FROM nodes n JOIN chain c ON n.id=c.parent
                             WHERE ?2 - c.total_bytes <= ?3 AND ?4 - c.depth <= ?5)
-                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,written_ms FROM chain ORDER BY depth DESC",
+                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort FROM chain ORDER BY depth DESC",
                     )?
                     .query_map(
                         params![
@@ -8717,7 +8716,7 @@ impl Database {
             // for: the pinned prompt first, then every turn start.
             let ahead = ids.len();
             let mut efforts: Vec<TurnStart> = pinned
-                .map(|p| (0, p.effort.as_deref().map(Box::from), p.written_ms))
+                .map(|p| (0, p.effort.as_deref().map(Box::from), None))
                 .into_iter()
                 .collect();
             efforts.extend(
@@ -8726,11 +8725,23 @@ impl Database {
                     .rev()
                     .enumerate()
                     .filter(|(_, r)| r.turn_seq.is_some())
-                    .map(|(index, r)| {
-                        (ahead + index, r.effort.as_deref().map(Box::from), r.written_ms)
-                    }),
+                    .map(|(index, r)| (ahead + index, r.effort.as_deref().map(Box::from), None)),
             );
             ids.extend(window.iter().rev().map(|r| r.id));
+            // When each prompt was written, for persistent mode's deadlines:
+            // read only where a turn in the window may run in it, so no other
+            // window read pays for it.
+            let persistent = crate::provider::PERSISTENT;
+            if state.own.as_deref() == Some(persistent)
+                || (efforts.iter()).any(|(_, effort, _)| effort.as_deref() == Some(persistent))
+            {
+                let mut written = self
+                    .conn
+                    .prepare_cached("SELECT written_ms FROM nodes WHERE id=?")?;
+                for (index, _, at) in &mut efforts {
+                    *at = written.query_row([ids[*index]], |r| r.get(0))?;
+                }
+            }
             sizes.extend(sent[..=chosen].iter().rev().map(|&b| clamp(b)));
             thinking.extend(window.iter().rev().map(|r| clamp(r.thinking)));
             pictured.extend(window.iter().rev().map(|r| signed(r.pictured)));
