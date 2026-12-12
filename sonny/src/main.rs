@@ -54384,7 +54384,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
-            node: None,
+            node: Some(12),
         };
         left.asks = vec![ask.clone()];
         let (voice, mut hears, mut says) = mock_voice();
@@ -54458,6 +54458,10 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["relates_to"]["target"],
+            json!({"node": 12, "call_id": "c1"})
+        );
         assert_eq!(
             (sent[0]["bot"].as_str(), sent[0]["prompt"].as_str()),
             (
