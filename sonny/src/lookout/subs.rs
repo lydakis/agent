@@ -888,7 +888,9 @@ pub(super) type Revisions = std::collections::HashMap<String, crate::kept::Stamp
 /// stamp: a look at the folder reads only the files that changed since,
 /// so a thousand subscribers cost a thousand stats, not a thousand reads.
 #[derive(Default)]
-pub(super) struct Read(std::collections::HashMap<String, (crate::kept::Stamp, Vec<Sub>)>);
+pub(super) struct Read(
+    std::collections::HashMap<String, (crate::kept::Stamp, Vec<Sub>, Generation)>,
+);
 
 impl Read {
     /// The subscribers whose files may differ from what was read last:
@@ -907,7 +909,7 @@ impl Read {
                 continue;
             };
             let stamp = crate::kept::stamp(&entry.path());
-            if stamp.is_none() || self.0.get(&bot).map(|(had, _)| *had) != stamp {
+            if stamp.is_none() || self.0.get(&bot).map(|(had, ..)| *had) != stamp {
                 changed.insert(bot.clone());
             }
             if let Some(stamp) = stamp {
@@ -934,11 +936,11 @@ impl Read {
         let stamp = crate::kept::stamp(&file(store, bot));
         let (subs, close) = match (stamp, self.0.remove(bot)) {
             (None, _) => (Vec::new(), None),
-            (Some(now), Some((had, subs))) if now == had => (subs, None),
+            (Some(now), Some((had, subs, close))) if now == had => (subs, close),
             _ => active(store, bot),
         };
         if let Some(stamp) = stamp.filter(crate::kept::Stamp::settled) {
-            self.0.insert(bot.to_owned(), (stamp, subs.clone()));
+            self.0.insert(bot.to_owned(), (stamp, subs.clone(), close));
         }
         (stamp, subs, close)
     }
@@ -3321,7 +3323,7 @@ mod tests {
         assert_eq!(changed(&files), ["shop.lead"]);
         assert_eq!(read(&mut files), ["aaaa"]);
         // Kept under its stamp, so the next look reads nothing.
-        let kept = |files: &Read| files.0.get("shop.lead").map(|(stamp, _)| *stamp);
+        let kept = |files: &Read| files.0.get("shop.lead").map(|(stamp, ..)| *stamp);
         assert_eq!(kept(&files), crate::kept::stamp(&path));
         assert!(changed(&files).is_empty());
         // Read again once it changed.

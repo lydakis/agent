@@ -1359,7 +1359,12 @@ impl Service {
             self.subscribers = subs::all(&self.store).into_iter().collect();
         }
         for name in unavailable {
-            self.subscribers.remove(&name);
+            if let Some(subs) = self.subscribers.get_mut(&name) {
+                subs.retain(|s| s.outlives_close);
+                if subs.is_empty() {
+                    self.subscribers.remove(&name);
+                }
+            }
         }
         self.read_at.clear();
         subs::take(&mut self.read_at, &revisions, epoch_ms());
@@ -1548,6 +1553,11 @@ impl Service {
                     {
                         let mut record = event["data"].clone();
                         record["name"] = json!(name);
+                        if let Some(had)=self.records.get(name)
+                            && had["bot_id"]==record["bot_id"]
+                            && let Some(cursor)=had["last_close_cursor"].as_i64() {
+                            record["last_close_cursor"]=json!(cursor);
+                        }
                         if let Some(had) = self.records.insert(name.to_owned(), record.clone()) {
                             self.made.remove(name, &had);
                         }
@@ -2146,10 +2156,19 @@ impl Service {
         let mut took = false;
         for name in names {
             let (revision, mut read, close) = self.files.one(&self.store, &name);
-            if let Some((id, cursor)) = close
-                && let Some(lookout) = self.lookouts.get_mut(&name)
+            if let Some((id, cursor)) = close {
+                self.crossed(&name, id, cursor);
+            }
+            // A failure to read or replace the receipt must not seat
+            // the old definitions on the very next file notification.
+            if let Some(record) = self.records.get(&name)
+                && let (Some(id), Some(cursor)) = (
+                    record["bot_id"].as_i64(),
+                    record["last_close_cursor"].as_i64(),
+                )
+                && close != Some((id, cursor))
             {
-                lookout.crossed(id, cursor);
+                read.retain(|s| s.outlives_close);
             }
             took |= subs::take_one(&mut self.read_at, &name, revision, now);
             for sub in read.iter().filter(|sub| sub.over(now_s)) {
@@ -2294,9 +2313,24 @@ impl Service {
         any
     }
 
+    /// Keep the watermark even when the last subscription goes away:
+    /// after a fast re-add a new seat can still see the old held file.
+    fn crossed(&mut self, name: &str, id: i64, cursor: i64) {
+        if let Some(record) = self.records.get_mut(name)
+            && record["bot_id"] == id
+        {
+            if record["last_close_cursor"].as_i64() < Some(cursor) {
+                record["last_close_cursor"] = json!(cursor);
+            }
+            if let Some(lookout) = self.lookouts.get_mut(name) {
+                lookout.crossed(id, cursor);
+            }
+        }
+    }
+
     /// Retire from the exact stream event, whether or not a later
     /// reopening turn has already started.
-    fn close_event(&self, lineage: &str, event: &Value) -> bool {
+    fn close_event(&mut self, lineage: &str, event: &Value) -> bool {
         let (Some(name), Some(id), Some(cursor)) = (
             event["bot"].as_str(),
             event["data"]["bot_id"].as_i64(),
@@ -2304,18 +2338,19 @@ impl Service {
         ) else {
             return false;
         };
-        if !self.subscribers.contains_key(name)
-            || self
-                .records
-                .get(name)
-                .is_none_or(|record| record["bot_id"] != id)
-        {
+        if self.records.get(name).is_none_or(|record| {
+            record["bot_id"] != id || record["last_close_cursor"].as_i64() > Some(cursor)
+        }) {
             return false;
         }
         let owner = subs::loss::Owner::new(lineage, id);
         let Some(close) = subs::loss::Close::of(event, name, &owner, cursor) else {
             return false;
         };
+        if !self.subscribers.contains_key(name) {
+            self.crossed(name, id, cursor);
+            return false;
+        }
         let spent = |sub: &subs::Sub| -> Option<u64> {
             let lookout = self.lookouts.get(name)?;
             if lookout.lead_id != Some(id) || !lookout.subs.contains(sub) {
@@ -2339,7 +2374,11 @@ impl Service {
             )
         };
         let result = subs::loss::advance(&self.store, name, &owner, close, Some(&spent));
+        self.crossed(name, id, cursor);
         let changed = result.as_ref().is_ok_and(|changed| *changed);
+        if result.is_err() {
+            self.reread_files([name.to_owned()].into());
+        }
         if changed || result.is_err() {
             self.write(
                 &json!({"at_ms":epoch_ms(),"lead":name,"ended":"all but what outlives a close",
@@ -3613,13 +3652,14 @@ impl Lookout {
     /// What `event` says to the subscriptions with a `quiet` that hear it,
     /// its subscriber's own words too: something came, so each watches
     /// afresh.
-    fn not_quiet(&mut self, event: &sources::Event) {
+    fn not_quiet(&mut self, event: &sources::Event, order: i64) {
         if self.quiet.is_empty() || event.lookout {
             return;
         }
         let id = self.lead_id;
+        let before_close = order > 0 && self.record["last_close_cursor"].as_i64() >= Some(order);
         let heard: Vec<String> = (self.hearers(event).into_iter())
-            .filter(|sub| sub.quiet_span().is_some())
+            .filter(|sub| (!before_close || sub.outlives_close) && sub.quiet_span().is_some())
             .map(|sub| sub.identity(id))
             .collect();
         let now = Instant::now();
@@ -3764,7 +3804,7 @@ impl Lookout {
         if event.source == activity::SOURCE && !event.lookout {
             self.sampled.push(event.clone());
         }
-        self.not_quiet(&event);
+        self.not_quiet(&event, order);
         let subs = self.hearing_at(&event, order);
         if subs.is_empty() || self.holds(&event) {
             return;
@@ -8263,6 +8303,18 @@ mod tests {
     }
 
     #[test]
+    fn a_late_close_does_not_move_a_replacement_or_a_new_seat_backwards() {
+        let name = "calc.lead";
+        let bot = json!({"name":name,"bot_id":7});
+        let mut service = service(PathBuf::new(), &[bot]);
+        let close = |cursor, id| json!({"event":"closed","bot":name,"cursor":cursor,"data":{"bot_id":id,"closed_ms":71,"previous_close_cursor":null}});
+        assert!(!service.close_event("a", &close(53, 7)));
+        assert!(!service.close_event("a", &close(7, 7)));
+        assert!(!service.close_event("a", &close(61, 3)));
+        assert_eq!(service.records[name]["last_close_cursor"], 53);
+    }
+
+    #[test]
     fn the_same_follow_added_after_close_does_not_replay_its_old_digest() {
         let dir = std::env::temp_dir().join(format!("sonny-reopened-{}", std::process::id()));
         let path = dir.join("calc.lead.json");
@@ -8287,8 +8339,13 @@ mod tests {
         assert!(live.crossed(7, 83));
         live.answered(Err("quote_gone".into()));
         assert!(live.heard.is_empty());
+        let mut sub = hears("chat");
+        sub.quiet = Some("10m".into());
+        live.resubscribed(vec![sub]);
+        let at = live.quiet.clone();
         live.hear(slack("earlier read", false), 79);
         assert!(live.heard.is_empty());
+        assert_eq!(at, live.quiet);
         live.heard_from(&slack("after", false));
         assert!(!live.crossed(7, 83));
         assert!(!live.crossed(7, 64));
