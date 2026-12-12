@@ -259,10 +259,10 @@ impl Picker {
                 let name = &self.parts[*at].name;
                 let cut = title::cut(name, room);
                 // No letter past the cut is bold, nor its `…`.
-                let kept = match cut == *name {
-                    true => usize::MAX,
-                    false => cut.chars().count().saturating_sub(1),
-                };
+                let kept = cut
+                    .chars()
+                    .count()
+                    .saturating_sub(usize::from(cut != *name));
                 let found: Vec<_> = found.iter().copied().filter(|at| *at < kept).collect();
                 list::Item::new(cut, about).found(&found)
             })
