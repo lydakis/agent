@@ -703,7 +703,8 @@ pub struct Voice {
     /// The turn the person's latest message went to, when they said it
     /// rather than typed it: the only turn whose answer is told.
     pub speaks: Option<i64>,
-    /// That message's own number, until the turn it joined is known.
+    /// That message's own number: the turn it opens, if it waits in line,
+    /// or, as it joins one, what names the turn its steer joined.
     pub spoken: Option<i64>,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.

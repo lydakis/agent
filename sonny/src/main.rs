@@ -16952,8 +16952,7 @@ impl App {
                 if joined.is_some() && self.yours == joined {
                     self.yours = turn;
                 }
-                // What the person said goes to the turn it joined, however
-                // the window guessed it as it went.
+                // What the person said goes to the turn it joined.
                 if let Some(voice) = &mut self.voice
                     && joined.is_some()
                     && voice.spoken == joined
@@ -23076,8 +23075,11 @@ impl App {
                     // to the latest voice input: typed words take that away.
                     if let Some(voice) = &mut self.voice {
                         match &then {
+                            // Its turn is the one the daemon says it
+                            // opened, or, as it joins one, the one its
+                            // steer names: never a guess that may be stale.
                             Then::Spoken { .. } => {
-                                voice.speaks = self.yours;
+                                voice.speaks = reply["turn"].as_i64();
                                 voice.spoken = Some(turn);
                             }
                             Then::Composed { .. } => (voice.speaks, voice.spoken) = (None, None),
@@ -24045,8 +24047,11 @@ impl App {
         let Some(voice) = &mut self.voice else {
             return;
         };
+        // A spoken message that waited in line opens a turn of its own,
+        // numbered as the message is.
+        let spoken = turn == voice.speaks || turn == voice.spoken;
         let reply = (voice.reply.take())
-            .filter(|reply| turn.is_some() && turn == voice.speaks && voice::speakable(reply));
+            .filter(|reply| turn.is_some() && spoken && voice::speakable(reply));
         if let Some(reply) = reply {
             voice.inject(format!("[agent] {reply}"), true);
         }
@@ -55879,6 +55884,79 @@ mod tests {
         app.daemon(turn_event("steered", 4, json!({"message": 5})))
             .await;
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(4));
+    }
+
+    #[tokio::test]
+    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
+        // The window still saw typed turn 1 run; it ended in the daemon and
+        // turn 4 started before the words went, joining 4.
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
+            _ => {
+                let said = |text: &str| {
+                    json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]})
+                };
+                json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                    .map(|node| json!({"node": node, "item": match node.as_i64() {
+                        Some(4) => said("Turn one's answer."),
+                        _ => said("Shipped."),
+                    }}))
+                    .collect::<Vec<_>>()})
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.width = 80;
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        let (voice, mut hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t1", "content": "sent"})
+        );
+        app.daemon(turn_event("message", 1, json!({"node": 4})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        app.daemon(turn_event("accepted", 4, json!({}))).await;
+        app.daemon(turn_event("steered", 4, json!({"message": 5})))
+            .await;
+        app.daemon(turn_event("message", 4, json!({"node": 6})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            4,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        // Only the answer to the turn the words joined.
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "inject", "reply": true, "text": "[agent] Shipped."})
+        );
     }
 
     #[tokio::test]
