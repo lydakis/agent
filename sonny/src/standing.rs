@@ -126,26 +126,37 @@ pub async fn list_open(client: &Client, pattern: &str) -> agent_client::Result<V
 }
 
 /// Every open agent `pattern` names, plus any closed agent whose turn is
-/// still running, deduplicated and ordered by name.
+/// still running and, store-wide, every project's lead, closed or not,
+/// so a project whose agents are all closed still has its row:
+/// deduplicated and ordered by name.
 pub(crate) async fn list_live(client: &Client, pattern: &str) -> agent_client::Result<Vec<Agent>> {
-    let (mut open, active) = tokio::try_join!(
+    let leads = async {
+        if pattern == crate::EVERY_PROJECT {
+            every(client, json!({"name": "*.lead*", "limit": 256})).await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let (mut open, active, leads) = tokio::try_join!(
         list_open(client, pattern),
         every(
             client,
             json!({"name": pattern, "active": true, "limit": 256})
         ),
+        leads,
     )?;
-    if !active.is_empty() {
-        let mut seen: BTreeSet<String> = open.iter().map(|bot| bot.name.clone()).collect();
-        let before = open.len();
-        for bot in active {
-            if seen.insert(bot.name.clone()) {
-                open.push(bot);
-            }
+    let leads = leads
+        .into_iter()
+        .filter(|bot| crate::project::is_lead(&bot.name));
+    let mut seen: BTreeSet<String> = open.iter().map(|bot| bot.name.clone()).collect();
+    let before = open.len();
+    for bot in active.into_iter().chain(leads) {
+        if seen.insert(bot.name.clone()) {
+            open.push(bot);
         }
-        if open.len() > before {
-            open.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        }
+    }
+    if open.len() > before {
+        open.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     }
     Ok(open)
 }
@@ -697,7 +708,7 @@ mod tests {
         let _ = next_snapshot(&follower, &woken).await;
         {
             let first = listings.lock().unwrap();
-            assert_eq!(first.len(), 2);
+            assert_eq!(first.len(), 3);
             assert!(
                 first
                     .iter()
@@ -712,14 +723,14 @@ mod tests {
         assert!(follower.heard(&json!({"event": "pruned", "bot": "*.*", "before": 9})));
         let _ = next_snapshot(&follower, &woken).await;
         let all = listings.lock().unwrap();
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 6);
         assert!(
-            all[2..]
+            all[3..]
                 .iter()
                 .any(|r| r["name"] == "*.*" && r["open"] == true && r["limit"] == 256)
         );
         assert!(
-            all[2..]
+            all[3..]
                 .iter()
                 .any(|r| r["name"] == "*.*" && r["active"] == true && r["limit"] == 256)
         );
@@ -736,10 +747,24 @@ mod tests {
                 {"name": "shop.closing", "bot_id": 3, "running_turn": 9, "closed_ms": 1},
                 {"name": "shop.worker", "bot_id": 2, "running_turn": 5}
             ]}),
+            // Every lead, a whole project closed and a lead's side chat
+            // among them.
+            Some("bots") if request["name"] == "*.lead*" => json!({"bots": [
+                {"name": "done.lead", "bot_id": 4, "closed_ms": 1},
+                {"name": "shop.lead", "bot_id": 1},
+                {"name": "shop.lead.side-1a2b", "bot_id": 5, "closed_ms": 1}
+            ]}),
             _ => json!({}),
         })
         .await;
         let listed = list_live(&client, "*.*").await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["done.lead", "shop.closing", "shop.lead", "shop.worker"]
+        );
+        assert!(listed[0].closed);
+        let listed = list_live(&client, "shop.*").await.unwrap();
         let names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["shop.closing", "shop.lead", "shop.worker"]);
         assert!(listed[0].closed);

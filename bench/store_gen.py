@@ -4,7 +4,8 @@ check (bench.store_growth) and the full-size run (bench.large_store).
 A seed is grown through the daemon itself, so every row in it is one the
 daemon wrote: projects `pN` in folders ROOT/w/pN, each a lead `pN.lead` and
 its tasks `pN.tK`, the leads taking turns of replies and shell rounds and
-the tasks one, every third task closed; then asks settled on the leads, as
+the tasks one, every third task closed and every one past the eighth (as
+the agents axis copies them closed); then asks settled on the leads, as
 `relations` rows the way the daemon keeps them. SQL then makes it bigger
 on three axes, each by copying rows the daemon wrote with their ids moved
 past the store's own, so what a read meets is what the daemon would have
@@ -36,6 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench.ends import connect, need  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 
+# A seed's tasks; past these, tasks are closed, as agents() copies them.
+SEED_TASKS = 8
 # Each column that holds an id, by what it names: a node, a message (and
 # the turn it started, which shares its id), an event, a bot's number or
 # its name. A copy moves each by that kind's offset, or renames it, and
@@ -97,7 +100,7 @@ def folders(root, projects):
     return made
 
 
-def seed(agent, store, root, projects=2, tasks=8, turns=12):
+def seed(agent, store, root, projects=2, tasks=SEED_TASKS, turns=12):
     """A store grown by the daemon: see the module's notes."""
     root = Path(root)
     work = folders(root, projects)
@@ -130,8 +133,9 @@ def seed(agent, store, root, projects=2, tasks=8, turns=12):
             settle(control, handles)
         settle(control, handles)
         for p in range(projects):
-            for t in range(0, tasks, 3):
-                need(control.request('close', bot=f'p{p}.t{t}'), 'close')
+            for t in range(tasks):
+                if t % 3 == 0 or t >= SEED_TASKS:
+                    need(control.request('close', bot=f'p{p}.t{t}'), 'close')
         control.request('shutdown', grace_ms=0)
         daemon.wait(120)
     finally:
@@ -333,7 +337,7 @@ def stack(db, copier, leads):
                    (off['node'], off['message'], lead))
 
 
-def make(agent, out, root, projects=2, tasks=8, seed_turns=12, lead=None, per=None, k=1, seeds=None):
+def make(agent, out, root, projects=2, tasks=SEED_TASKS, seed_turns=12, lead=None, per=None, k=1, seeds=None):
     """A store at `out`: the seed (kept under `seeds` once grown), then
     the axes asked for."""
     out = Path(out)
@@ -366,7 +370,7 @@ def main():
     p.add_argument('out')
     p.add_argument('--root', required=True, help='the projects\' folders go under ROOT/w')
     p.add_argument('--projects', type=int, default=2)
-    p.add_argument('--tasks', type=int, default=8)
+    p.add_argument('--tasks', type=int, default=SEED_TASKS)
     p.add_argument('--seed-turns', type=int, default=12)
     p.add_argument('--seeds', help='keep the grown seed here, and use it again')
     p.add_argument('--lead-turns', type=int)
