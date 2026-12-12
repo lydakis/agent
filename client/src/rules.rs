@@ -14,7 +14,7 @@
 //! status`, is also matched as the command it runs ([`unwrapped`]). Of
 //! the rules a command matches, the strictest decides.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// What a rule says of a command it matches, least strict first.
@@ -86,27 +86,6 @@ impl PrefixRule {
             .all(|(word, pattern)| pattern.matches(word))
             .then_some(prefix)
     }
-
-    /// Whether this rule matches a command split into its first word and the
-    /// remaining words, without allocating a replacement `Vec<String>`.
-    fn matches_parts(&self, first: &str, rest: &[String]) -> bool {
-        let Some((head, tail)) = self.pattern.split_first() else {
-            return true;
-        };
-        rest.len() >= tail.len()
-            && head.matches(first)
-            && (rest.iter().zip(tail)).all(|(word, pattern)| pattern.matches(word))
-    }
-
-    /// Whether `rest` matches `pattern[1..]` after `pattern[0]` was already
-    /// matched by [`PolicyIndex`].
-    fn matches_tail(&self, rest: &[String]) -> bool {
-        let Some((_, tail)) = self.pattern.split_first() else {
-            return true;
-        };
-        rest.len() >= tail.len()
-            && (rest.iter().zip(tail)).all(|(word, pattern)| pattern.matches(word))
-    }
 }
 
 /// A bot's command rules, as its `rules` setting holds them.
@@ -147,142 +126,7 @@ pub struct Verdict {
     pub matched: Vec<Matched>,
 }
 
-/// First-word index over a [`Policy`]'s `prefix_rules`, turning each command
-/// lookup from O(rules) into O(1) in rule count while preserving exact rule
-/// order and precedence.
-#[derive(Debug, Clone, Default)]
-pub struct PolicyIndex {
-    by_first: HashMap<String, Vec<usize>>,
-    /// Rules with an empty pattern (matches any command; refused by
-    /// [`Policy::validate`], kept so unvalidated policies behave identically).
-    any_first: Vec<usize>,
-}
-
-impl PolicyIndex {
-    /// Build a first-word index over `policy.prefix_rules`.
-    pub fn new(policy: &Policy) -> Self {
-        let mut by_first: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut any_first = Vec::new();
-        for (idx, rule) in policy.prefix_rules.iter().enumerate() {
-            match rule.pattern.first() {
-                None => any_first.push(idx),
-                Some(Word::One(word)) => {
-                    by_first.entry(word.clone()).or_default().push(idx);
-                }
-                Some(Word::Any(words)) => {
-                    for word in words {
-                        let bucket = by_first.entry(word.clone()).or_default();
-                        if bucket.last() != Some(&idx) {
-                            bucket.push(idx);
-                        }
-                    }
-                }
-            }
-        }
-        Self {
-            by_first,
-            any_first,
-        }
-    }
-
-    fn match_words(
-        &self,
-        policy: &Policy,
-        first: Option<&str>,
-        rest: &[String],
-        original: &[String],
-    ) -> Vec<Matched> {
-        let push_if = |out: &mut Vec<Matched>, idx: usize, check_tail: bool| {
-            let rule = &policy.prefix_rules[idx];
-            if !check_tail || rule.matches_tail(rest) {
-                out.push(Matched {
-                    prefix: original[..rule.pattern.len()].to_vec(),
-                    decision: rule.decision,
-                    justification: rule.justification.clone(),
-                    source: rule.source.clone(),
-                });
-            }
-        };
-        let Some(first) = first else {
-            let mut out = Vec::with_capacity(self.any_first.len());
-            for &idx in &self.any_first {
-                push_if(&mut out, idx, false);
-            }
-            return out;
-        };
-        let bucket = self.by_first.get(first).map(Vec::as_slice).unwrap_or(&[]);
-        if self.any_first.is_empty() {
-            let mut out = Vec::new();
-            for &idx in bucket {
-                push_if(&mut out, idx, true);
-            }
-            return out;
-        }
-        // Merge the two sorted index lists to preserve exact rule order.
-        let mut out = Vec::new();
-        let (mut i, mut j) = (0, 0);
-        while i < bucket.len() && j < self.any_first.len() {
-            if bucket[i] < self.any_first[j] {
-                push_if(&mut out, bucket[i], true);
-                i += 1;
-            } else {
-                push_if(&mut out, self.any_first[j], false);
-                j += 1;
-            }
-        }
-        for &idx in &bucket[i..] {
-            push_if(&mut out, idx, true);
-        }
-        for &idx in &self.any_first[j..] {
-            push_if(&mut out, idx, false);
-        }
-        out
-    }
-}
-
-/// A [`Policy`] paired with its [`PolicyIndex`] for repeated O(1) command
-/// evaluations.
-#[derive(Debug, Clone, Default)]
-pub struct IndexedPolicy {
-    policy: Policy,
-    index: PolicyIndex,
-}
-
-impl IndexedPolicy {
-    pub fn new(policy: Policy) -> Self {
-        let index = PolicyIndex::new(&policy);
-        Self { policy, index }
-    }
-
-    pub fn policy(&self) -> &Policy {
-        &self.policy
-    }
-
-    pub fn into_policy(self) -> Policy {
-        self.policy
-    }
-
-    pub fn verdict(&self, commands: &[Vec<String>]) -> Verdict {
-        self.policy.verdict_with(&self.index, commands)
-    }
-
-    pub fn matching(&self, command: &[String]) -> Vec<Matched> {
-        self.policy.matching_with(&self.index, command)
-    }
-}
-
 impl Policy {
-    /// Build a first-word index over this policy's `prefix_rules` for O(1)
-    /// repeated lookups via [`Policy::matching_with`] and [`Policy::verdict_with`].
-    pub fn index(&self) -> PolicyIndex {
-        PolicyIndex::new(self)
-    }
-
-    /// Pair this policy with a first-word index for O(1) repeated lookups.
-    pub fn into_indexed(self) -> IndexedPolicy {
-        IndexedPolicy::new(self)
-    }
-
     /// Refuses rules that could never match as written, with why.
     pub fn validate(&self) -> Result<(), String> {
         for rule in &self.prefix_rules {
@@ -326,24 +170,11 @@ impl Policy {
     /// are allowed only when every one is, since one no rule names runs as
     /// it would with none.
     pub fn verdict(&self, commands: &[Vec<String>]) -> Verdict {
-        if commands.len() > 1 && self.prefix_rules.len() >= 16 {
-            let index = self.index();
-            return self.verdict_with(&index, commands);
-        }
-        self.verdict_inner(None, commands)
-    }
-
-    /// [`Policy::verdict`] accelerated by a prebuilt [`PolicyIndex`].
-    pub fn verdict_with(&self, index: &PolicyIndex, commands: &[Vec<String>]) -> Verdict {
-        self.verdict_inner(Some(index), commands)
-    }
-
-    fn verdict_inner(&self, index: Option<&PolicyIndex>, commands: &[Vec<String>]) -> Verdict {
         let mut verdict = Verdict::default();
         let mut all_allowed = true;
         let mut strictest = None;
         for command in commands {
-            let matched = self.matching_inner(index, command);
+            let matched = self.matching(command);
             let decision = matched.iter().map(|m| m.decision).max();
             all_allowed &= decision == Some(Decision::Allow);
             strictest = strictest.max(decision);
@@ -365,22 +196,13 @@ impl Policy {
     /// `PATH`, so it is trusted no more than a program by its name, and a
     /// rule that pins a path would lend its trust to whatever is found.
     pub fn matching(&self, command: &[String]) -> Vec<Matched> {
-        self.matching_inner(None, command)
-    }
-
-    /// [`Policy::matching`] accelerated by a prebuilt [`PolicyIndex`].
-    pub fn matching_with(&self, index: &PolicyIndex, command: &[String]) -> Vec<Matched> {
-        self.matching_inner(Some(index), command)
-    }
-
-    fn matching_inner(&self, index: Option<&PolicyIndex>, command: &[String]) -> Vec<Matched> {
-        let mut matched = self.matching_words(index, command);
+        let mut matched = self.matching_words(command);
         let (mut rest, mut plain) = (command, true);
         // Each wrapper read takes at least its own word, so this ends.
         while let Some(wrapped) = unwrapped(rest) {
             plain &= wrapped.plain;
             let by_path = wrapped.command[0].contains('/');
-            let mut found = self.matching_words(index, wrapped.command);
+            let mut found = self.matching_words(wrapped.command);
             if !plain || by_path {
                 found.retain(|m| m.decision != Decision::Allow);
             }
@@ -395,41 +217,23 @@ impl Policy {
     /// those for the program's name, unless `host_executables` lists other
     /// paths for it; its `allow` rules only when `host_executables` lists
     /// this path.
-    fn matching_words(&self, index: Option<&PolicyIndex>, command: &[String]) -> Vec<Matched> {
-        let found = |first: Option<&str>, rest: &[String]| -> Vec<Matched> {
-            if let Some(index) = index {
-                return index.match_words(self, first, rest, command);
-            }
-            match first {
-                None => (self.prefix_rules.iter())
-                    .filter(|rule| rule.pattern.is_empty())
-                    .map(|rule| Matched {
-                        prefix: Vec::new(),
-                        decision: rule.decision,
-                        justification: rule.justification.clone(),
-                        source: rule.source.clone(),
-                    })
-                    .collect(),
-                Some(first) => (self.prefix_rules.iter())
-                    .filter(|rule| rule.matches_parts(first, rest))
-                    .map(|rule| Matched {
-                        prefix: command[..rule.pattern.len()].to_vec(),
-                        decision: rule.decision,
-                        justification: rule.justification.clone(),
-                        source: rule.source.clone(),
-                    })
-                    .collect(),
-            }
+    fn matching_words(&self, command: &[String]) -> Vec<Matched> {
+        let found = |words: &[String]| -> Vec<Matched> {
+            (self.prefix_rules.iter())
+                .filter(|rule| rule.matches(words).is_some())
+                .map(|rule| Matched {
+                    prefix: command[..rule.pattern.len()].to_vec(),
+                    decision: rule.decision,
+                    justification: rule.justification.clone(),
+                    source: rule.source.clone(),
+                })
+                .collect()
         };
-        let (first, rest) = match command.split_first() {
-            Some((first, rest)) => (Some(first.as_str()), rest),
-            None => (None, &[][..]),
-        };
-        let exact = found(first, rest);
+        let exact = found(command);
         if !exact.is_empty() {
             return exact;
         }
-        let Some(program) = first.map(Path::new).filter(|p| p.is_absolute()) else {
+        let Some(program) = command.first().map(Path::new).filter(|p| p.is_absolute()) else {
             return exact;
         };
         let Some(name) = program.file_name().and_then(|name| name.to_str()) else {
@@ -440,7 +244,10 @@ impl Policy {
             Some(_) => true,
             None => false,
         };
-        let mut matched = found(Some(name), rest);
+        let named: Vec<String> = std::iter::once(name.to_owned())
+            .chain(command[1..].iter().cloned())
+            .collect();
+        let mut matched = found(&named);
         // Where Codex differs: a path no `host_executable` names could be a
         // file the bot wrote itself, so the name's rules may ask about it
         // or refuse it but never let it out unasked.
@@ -877,110 +684,6 @@ mod tests {
             "echo `x`",
         ] {
             assert_eq!(read(script), None, "{script}");
-        }
-    }
-
-    #[test]
-    fn indexed_policy_matches_linear_scan_across_rules_wildcards_and_order() {
-        let mut prefix_rules = Vec::new();
-        // Mix exact rules, Word::Any (including duplicate alternatives), empty
-        // patterns (wildcard fallback), and 500 filler rules in interleaved order.
-        prefix_rules.push(PrefixRule {
-            pattern: vec![Word::One("git".into())],
-            decision: Decision::Prompt,
-            justification: None,
-            source: Some("r:0".into()),
-        });
-        for i in 0..500 {
-            prefix_rules.push(PrefixRule {
-                pattern: vec![
-                    Word::One(format!("tool-{i}")),
-                    Word::Any(vec!["run".into(), "exec".into()]),
-                ],
-                decision: match i % 3 {
-                    0 => Decision::Allow,
-                    1 => Decision::Prompt,
-                    _ => Decision::Forbidden,
-                },
-                justification: None,
-                source: Some(format!("gen:{i}")),
-            });
-        }
-        prefix_rules.push(PrefixRule {
-            pattern: vec![
-                Word::Any(vec!["git".into(), "git".into(), "gh".into()]),
-                Word::One("push".into()),
-                Word::Any(vec!["--force".into(), "-f".into()]),
-            ],
-            decision: Decision::Forbidden,
-            justification: Some("no force push".into()),
-            source: Some("r:force".into()),
-        });
-        prefix_rules.push(PrefixRule {
-            pattern: vec![Word::One("cargo".into()), Word::One("test".into())],
-            decision: Decision::Allow,
-            justification: None,
-            source: Some("r:cargo".into()),
-        });
-        // Include an unvalidated empty-pattern rule to verify exact ordering merge.
-        let mut unvalidated = Policy {
-            prefix_rules: prefix_rules.clone(),
-            host_executables: BTreeMap::from([
-                ("git".into(), vec!["/usr/bin/git".into()]),
-                ("cargo".into(), vec!["/usr/bin/cargo".into()]),
-            ]),
-            invalid: None,
-        };
-        let validated = unvalidated.clone();
-        validated.validate().unwrap();
-        unvalidated.prefix_rules.insert(
-            250,
-            PrefixRule {
-                pattern: vec![],
-                decision: Decision::Prompt,
-                justification: Some("catch-all".into()),
-                source: Some("r:empty".into()),
-            },
-        );
-
-        let probes = [
-            words("git push -f"),
-            words("git status"),
-            words("gh push --force"),
-            words("/usr/bin/git push -f"),
-            words("/tmp/git push -f"),
-            words("/usr/bin/cargo test"),
-            words("/tmp/cargo test"),
-            words("timeout 60 /usr/bin/git push -f"),
-            words("env PATH=/tmp cargo test"),
-            words("tool-499 exec now"),
-            words("tool-0 run"),
-            words("tool-123 other"),
-            words("unknown-cmd arg"),
-            Vec::new(),
-        ];
-
-        for policy in [validated, unvalidated] {
-            let indexed = policy.clone().into_indexed();
-            for cmd in &probes {
-                assert_eq!(
-                    indexed.matching(cmd),
-                    policy.matching(cmd),
-                    "matching mismatch for {cmd:?}"
-                );
-                assert_eq!(
-                    indexed.verdict(std::slice::from_ref(cmd)),
-                    policy.verdict(std::slice::from_ref(cmd)),
-                    "verdict mismatch for {cmd:?}"
-                );
-            }
-            // Multi-command script verdict equivalence.
-            let script_cmds = vec![
-                words("tool-0 run"),
-                words("cargo test"),
-                words("git push -f"),
-            ];
-            assert_eq!(indexed.verdict(&script_cmds), policy.verdict(&script_cmds));
         }
     }
 }

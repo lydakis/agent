@@ -648,23 +648,18 @@ impl ShellEnvironmentPolicy {
 /// Whether `path` matches `pattern`: `*` any run of characters and `?`
 /// any one, in any ASCII case.
 pub fn matches(pattern: &str, path: &str) -> bool {
-    if pattern.is_ascii() && path.is_ascii() {
-        return matches_ascii(pattern.as_bytes(), path.as_bytes());
-    }
-    matches_utf8(pattern, path)
-}
-
-fn matches_ascii(pattern: &[u8], path: &[u8]) -> bool {
+    let pattern: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let path: Vec<char> = path.chars().map(|c| c.to_ascii_lowercase()).collect();
     let (mut p, mut n) = (0, 0);
-    // The last `*` seen, and where in `path` its run ends so far.
+    // The last `*` seen, and where in the path its run ends so far.
     let mut star: Option<(usize, usize)> = None;
     while n < path.len() {
         match pattern.get(p) {
-            Some(b'*') => {
+            Some('*') => {
                 star = Some((p, n));
                 p += 1;
             }
-            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&path[n]) => {
+            Some(&c) if c == '?' || c == path[n] => {
                 p += 1;
                 n += 1;
             }
@@ -678,45 +673,7 @@ fn matches_ascii(pattern: &[u8], path: &[u8]) -> bool {
             },
         }
     }
-    pattern[p..].iter().all(|&b| b == b'*')
-}
-
-fn matches_utf8(pattern: &str, path: &str) -> bool {
-    let (mut p, mut n) = (0, 0);
-    // Byte offsets of the last `*` in `pattern` and where its run ends in `path`.
-    let mut star: Option<(usize, usize)> = None;
-    while n < path.len() {
-        match pattern[p..].chars().next() {
-            Some('*') => {
-                star = Some((p, n));
-                p += 1;
-            }
-            Some(c) => {
-                let nc = path[n..].chars().next().unwrap();
-                if c == '?' || c.eq_ignore_ascii_case(&nc) {
-                    p += c.len_utf8();
-                    n += nc.len_utf8();
-                } else if let Some((at, end)) = star {
-                    let next_end = end + path[end..].chars().next().unwrap().len_utf8();
-                    star = Some((at, next_end));
-                    p = at + 1;
-                    n = next_end;
-                } else {
-                    return false;
-                }
-            }
-            None => match star {
-                Some((at, end)) => {
-                    let next_end = end + path[end..].chars().next().unwrap().len_utf8();
-                    star = Some((at, next_end));
-                    p = at + 1;
-                    n = next_end;
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[p..].bytes().all(|b| b == b'*')
+    pattern[p..].iter().all(|&c| c == '*')
 }
 
 /// Codex's `web_search` modes this runtime serves. Codex's `cached`, an
@@ -4528,70 +4485,5 @@ mod tests {
         let error = read(&dir.join("config.toml")).unwrap_err();
         assert!(error.starts_with("config_"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn matches_handles_ascii_unicode_and_multi_wildcards_identically() {
-        fn reference(pattern: &str, path: &str) -> bool {
-            let pattern: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-            let path: Vec<char> = path.chars().map(|c| c.to_ascii_lowercase()).collect();
-            let (mut p, mut n) = (0, 0);
-            let mut star: Option<(usize, usize)> = None;
-            while n < path.len() {
-                match pattern.get(p) {
-                    Some('*') => {
-                        star = Some((p, n));
-                        p += 1;
-                    }
-                    Some(&c) if c == '?' || c == path[n] => {
-                        p += 1;
-                        n += 1;
-                    }
-                    _ => match star {
-                        Some((at, end)) => {
-                            star = Some((at, end + 1));
-                            p = at + 1;
-                            n = end + 1;
-                        }
-                        None => return false,
-                    },
-                }
-            }
-            pattern[p..].iter().all(|&c| c == '*')
-        }
-
-        let cases = [
-            ("", ""),
-            ("*", ""),
-            ("***", ""),
-            ("?", ""),
-            ("?", "a"),
-            ("?", "é"),
-            ("?", "🚀"),
-            ("?*", "🚀abc"),
-            ("*?", "abc🚀"),
-            ("Anthropic/Claude-*", "anthropic/claude-opus-5-5"),
-            ("bedrock/*openai.*", "BEDROCK/us.OPENAI.gpt-6"),
-            ("a*b*c*d", "axxbxxcxxd"),
-            ("a*b*c*d", "axxbxxcxx"),
-            ("*a*a*a*b", "aaaaaaaaaaab"),
-            ("*a*a*a*b", "aaaaaaaaaaac"),
-            ("café/*-?", "CAFÉ/latte-1"),
-            ("café/*-?", "cafÉ/latte-1"), // non-ASCII case stays sensitive (ASCII case only)
-            ("日本語/*/テスト?", "日本語/abc/テスト🎉"),
-            ("日本語/*/テスト?", "日本語/abc/テスト"),
-            ("foo***bar??", "FOO---BARé🚀"),
-            ("foo***bar??", "FOO---BARé"),
-            ("*KEY*", "MY_API_KEY_1"),
-            ("AWS_?", "aws_1"),
-            ("AWS_?", "aws_12"),
-        ];
-        for (pattern, path) in cases {
-            assert_eq!(
-                matches(pattern, path),
-                reference(pattern, path),
-                "pattern={pattern:?} path={path:?}"
-            );
-        }
     }
 }

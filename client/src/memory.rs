@@ -918,24 +918,8 @@ fn lock(dir: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-fn try_lock(dir: &Path) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".lock"))
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(file)
-}
-
 fn write(path: &Path, text: &str) -> Result<(), String> {
     crate::files::replace_mode(path, text.as_bytes(), 0o600)
-        .map_err(|e| format!("memory_failed: {e}"))
-}
-
-fn write_nosync(path: &Path, text: &str) -> Result<(), String> {
-    crate::files::replace_mode_nosync(path, text.as_bytes(), 0o600)
         .map_err(|e| format!("memory_failed: {e}"))
 }
 
@@ -971,16 +955,8 @@ fn scan_facts(
         }
         let entry = entry.map_err(failed)?;
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file == INDEX || file.starts_with('.') || !file.ends_with(".md") {
-            continue;
-        }
-        let is_dir = match entry.file_type() {
-            Ok(ft) if ft.is_dir() => true,
-            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
-            Ok(_) => false,
-            Err(_) => entry.path().is_dir(),
-        };
-        if is_dir {
+        if file == INDEX || file.starts_with('.') || !file.ends_with(".md") || entry.path().is_dir()
+        {
             continue;
         }
         let path = entry.path();
@@ -1549,117 +1525,13 @@ fn in_head(index: &str, name: &str) -> bool {
     head.lines().any(|shown| shown.starts_with(&line))
 }
 
-/// Compact `.reads` back to a single JSON snapshot once its append log grows
-/// past this size, using a non-blocking folder lock and no fsync.
-const COMPACT_READS: usize = 64 * 1024;
-
-/// Parse a `.reads` file: zero or more JSON snapshot lines (starting with `{`,
-/// as written by compaction, `rm`, or earlier versions) followed by append-only
-/// `NAME YYYY-MM-DD` lines written lock-free by `read`.
-fn parse_reads(text: &str) -> serde_json::Map<String, Value> {
-    let mut map = serde_json::Map::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('{') {
-            if let Ok(Value::Object(snapshot)) = serde_json::from_str::<Value>(line) {
-                for (name, entry) in snapshot {
-                    let count = entry["count"].as_u64().unwrap_or(0);
-                    let last = entry["last"].as_str().unwrap_or_default();
-                    merge_read(&mut map, &name, last, count);
-                }
-            }
-            continue;
-        }
-        if let Some((name, date)) = line.split_once(' ')
-            && !name.is_empty()
-            && date.len() == 10
-        {
-            merge_read(&mut map, name, date, 1);
-        }
-    }
-    map
-}
-
-fn merge_read(map: &mut serde_json::Map<String, Value>, name: &str, date: &str, add: u64) {
-    if let Some(existing) = map.get_mut(name) {
-        let prev_count = existing["count"].as_u64().unwrap_or(0);
-        let prev_last = existing["last"].as_str().unwrap_or_default();
-        let next_last = if date >= prev_last { date } else { prev_last };
-        *existing = json!({"last": next_last, "count": prev_count.saturating_add(add)});
-    } else {
-        map.insert(name.to_owned(), json!({"last": date, "count": add}));
-    }
-}
-
 /// A folder's reads. Reads are bookkeeping, not memory: a record that is
 /// missing or unreadable counts as none rather than failing the read.
 fn reads(dir: &Path) -> serde_json::Map<String, Value> {
     std::fs::read_to_string(dir.join(READS))
         .ok()
-        .map(|text| parse_reads(&text))
+        .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
-}
-
-/// Count how many reads `.reads` currently records for `name` alone, without
-/// allocating a map for every other fact in the folder.
-fn count_reads_for(text: &str, name: &str) -> u64 {
-    let mut count = 0u64;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('{') {
-            if let Ok(Value::Object(snapshot)) = serde_json::from_str::<Value>(line)
-                && let Some(entry) = snapshot.get(name)
-            {
-                count = count.saturating_add(entry["count"].as_u64().unwrap_or(0));
-            }
-            continue;
-        }
-        if let Some((entry_name, date)) = line.split_once(' ')
-            && entry_name == name
-            && date.len() == 10
-        {
-            count = count.saturating_add(1);
-        }
-    }
-    count
-}
-
-/// Record one read of `name` on `last` (`YYYY-MM-DD`) via a single lock-free,
-/// fsync-free atomic `O_APPEND` write, returning `name`'s updated read count.
-/// When `.reads` grows past [`COMPACT_READS`], opportunistically compacts it
-/// under a non-blocking `try_lock` without fsyncing.
-fn record_read(dir: &Path, name: &str, last: &str) -> Result<u64, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let path = dir.join(READS);
-    // Leading newline separates from a JSON snapshot written without one;
-    // total length is at most 78 bytes (well under PIPE_BUF), so a single
-    // O_APPEND write is atomic across concurrent readers.
-    let entry = format!("\n{name} {last}\n");
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut file| file.write_all(entry.as_bytes()))
-        .map_err(|e| format!("memory_failed: {}: {e}", path.display()))?;
-
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let count = count_reads_for(&text, name).max(1);
-    if text.len() > COMPACT_READS
-        && let Some(_guard) = try_lock(dir)
-    {
-        let compacted = reads(dir);
-        let _ = write_nosync(&path, &Value::Object(compacted).to_string());
-    }
-    Ok(count)
 }
 
 /// One fact's whole file, recorded as read today.
@@ -1668,7 +1540,22 @@ fn record_read(dir: &Path, name: &str, last: &str) -> Result<u64, String> {
 fn read(dir: &Path, folder: &Path, name: &str) -> Result<Value, String> {
     let (fact, text, _) = fact_file(dir, name)?;
     let path = dir.join(format!("{name}.md"));
-    let count = record_read(dir, name, &today())?;
+    // Only bookkeeping can skip syncing. Serialize the whole snapshot
+    // with other readers and removals, then release the lock before a fill.
+    let count = {
+        let _lock = lock(dir)?;
+        let mut all = reads(dir);
+        let count = all
+            .get(name)
+            .and_then(|read| read["count"].as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        all.insert(name.to_owned(), json!({"last": today(), "count": count}));
+        let snapshot = Value::Object(all).to_string();
+        crate::files::replace_mode_nosync(&dir.join(READS), snapshot.as_bytes(), 0o600)
+            .map_err(|e| format!("memory_failed: {e}"))?;
+        count
+    };
     let mut found = json!({"read": name, "path": path, "text": text, "reads": count});
     if let Some(fill) = FILL.get().filter(|_| fact.live) {
         let body = text
@@ -1753,7 +1640,7 @@ fn remove(dir: &Path, name: &str, note: Note) -> Result<Value, String> {
     write(&dir.join(INDEX), &index)?;
     let mut all_reads = reads(dir);
     if all_reads.remove(name).is_some() {
-        write_nosync(&dir.join(READS), &Value::Object(all_reads).to_string())?;
+        write(&dir.join(READS), &Value::Object(all_reads).to_string())?;
     }
     Ok(json!({"removed": name, "duplicate": duplicate, "facts": all.len()}))
 }
@@ -4490,69 +4377,38 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_reads_and_compaction_preserve_counts_and_legacy_snapshots() {
+    fn concurrent_reads_and_removal_preserve_the_other_facts_counts() {
         let home = temp("reads-concurrent");
         let root = home.join(".agents/memory");
         save_user(&root, "alpha", "fact alpha", "alpha body").unwrap();
         save_user(&root, "beta", "fact beta", "beta body").unwrap();
-
-        // Seed a legacy JSON snapshot without a trailing newline.
-        let legacy = json!({
-            "alpha": {"last": "2020-01-01", "count": 5},
-            "beta": {"last": "2020-02-02", "count": 3}
-        });
-        write(&root.join(READS), &legacy.to_string()).unwrap();
-
-        // Concurrent lock-free reads across threads must not corrupt `.reads` or lose counts.
-        let threads = 8usize;
-        let per_thread = 25usize;
+        read(&root, &root, "beta").unwrap();
+        let start = std::sync::Barrier::new(5);
         std::thread::scope(|scope| {
-            for t in 0..threads {
-                let root = &root;
-                scope.spawn(move || {
-                    let name = if t % 2 == 0 { "alpha" } else { "beta" };
-                    for _ in 0..per_thread {
-                        let out = read(root, root, name).unwrap();
-                        assert_eq!(out["read"], name);
-                        assert!(out["reads"].as_u64().unwrap() >= 1);
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..25 {
+                        read(&root, &root, "alpha").unwrap();
                     }
                 });
             }
+            start.wait();
+            run(&root, &root, &args(&["rm", "beta", "--user"]), &no_stdin).unwrap();
         });
-
-        let summary = reads(&root);
+        let snapshot = std::fs::read_to_string(root.join(READS)).unwrap();
         assert_eq!(
-            summary["alpha"],
-            json!({"last": today(), "count": 5 + (threads / 2 * per_thread) as u64})
+            serde_json::from_str::<Value>(&snapshot).unwrap(),
+            json!({"alpha": {"last": today(), "count": 100}})
         );
-        assert_eq!(
-            summary["beta"],
-            json!({"last": today(), "count": 3 + (threads / 2 * per_thread) as u64})
-        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
-        // Grow `.reads` past COMPACT_READS and verify the next read compacts it cleanly.
-        let mut padded = std::fs::read_to_string(root.join(READS)).unwrap();
-        while padded.len() <= COMPACT_READS {
-            padded.push_str("\nalpha 2020-03-03\n");
-        }
-        let expected_alpha = parse_reads(&padded)["alpha"]["count"].as_u64().unwrap() + 1;
-        std::fs::write(root.join(READS), &padded).unwrap();
-        let after = read(&root, &root, "alpha").unwrap();
-        assert_eq!(after["reads"], expected_alpha);
-        let on_disk = std::fs::read_to_string(root.join(READS)).unwrap();
-        assert!(
-            on_disk.len() < COMPACT_READS && on_disk.starts_with('{'),
-            "expected compacted JSON snapshot, got {} bytes",
-            on_disk.len()
-        );
-        assert_eq!(reads(&root)["alpha"]["count"], expected_alpha);
-
-        // Removing a fact still clears its read record.
-        run(&root, &root, &args(&["rm", "beta", "--user"]), &no_stdin).unwrap();
-        assert!(reads(&root).get("beta").is_none());
-        assert_eq!(reads(&root)["alpha"]["count"], expected_alpha);
-
-        // Single-pass search still rejects an invalid fact file in the folder.
+    #[test]
+    fn a_search_still_rejects_an_invalid_fact_in_the_folder() {
+        let home = temp("invalid-search");
+        let root = home.join(".agents/memory");
+        save_user(&root, "alpha", "fact alpha", "alpha body").unwrap();
         std::fs::write(root.join("broken.md"), "not front matter").unwrap();
         let err = run(
             &root,
@@ -4562,7 +4418,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.starts_with("memory_invalid: "), "{err}");
-
         std::fs::remove_dir_all(home).unwrap();
     }
 }
