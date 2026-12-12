@@ -2157,7 +2157,9 @@ mod tests {
         }
         // Late in the day, every minute tried each time of the day before
         // it: 1,410 at 23:30. Now one, and one or two for a time an hour.
-        let (every, hourly) = next_times_agree(clock(2026, 10, 30, 0, 0) + 11);
+        // Keep the three days clear of the November clock change. When
+        // an hour repeats the search must consider earlier times too.
+        let (every, hourly) = next_times_agree(clock(2026, 1, 12, 0, 0) + 11);
         assert_eq!(every, 1);
         assert!(hourly <= 2, "{hourly}");
     }

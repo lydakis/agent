@@ -3821,9 +3821,21 @@ struct Held {
     /// not yet written: answered, though no row says so.
     answers: std::collections::HashSet<String>,
 }
-#[derive(Default)]
+const NO_SLOT: u32 = u32::MAX;
+
+struct IdentitySlot {
+    bot_id: i64,
+    identity: Option<Arc<Identity>>,
+    prev: u32,
+    next: u32,
+}
+
 struct Identities {
-    known: HashMap<i64, Arc<Identity>>,
+    known: HashMap<i64, u32>,
+    slots: Vec<IdentitySlot>,
+    free: Vec<u32>,
+    head: u32,
+    tail: u32,
     /// Bots whose identity the group in progress changed, forgotten once
     /// it commits or is abandoned.
     changed: Vec<i64>,
@@ -3831,8 +3843,108 @@ struct Identities {
     /// change is not kept after it.
     generation: u64,
 }
-/// The most identities kept: a few hundred bytes each. Past it they are
-/// read again, which is what every request did before.
+impl Default for Identities {
+    fn default() -> Self {
+        Self {
+            known: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: NO_SLOT,
+            tail: NO_SLOT,
+            changed: Vec::new(),
+            generation: 0,
+        }
+    }
+}
+impl Identities {
+    fn unlink(&mut self, idx: u32) {
+        let (prev, next) = (self.slots[idx as usize].prev, self.slots[idx as usize].next);
+        if prev != NO_SLOT {
+            self.slots[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NO_SLOT {
+            self.slots[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx as usize].prev = NO_SLOT;
+        self.slots[idx as usize].next = NO_SLOT;
+    }
+    fn push_front(&mut self, idx: u32) {
+        let old_head = self.head;
+        self.slots[idx as usize].prev = NO_SLOT;
+        self.slots[idx as usize].next = old_head;
+        if old_head != NO_SLOT {
+            self.slots[old_head as usize].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+    fn get(&mut self, id: i64) -> Option<Arc<Identity>> {
+        let &idx = self.known.get(&id)?;
+        if idx != self.head {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+        self.slots[idx as usize].identity.clone()
+    }
+    fn insert(&mut self, identity: Arc<Identity>) {
+        let id = identity.bot_id;
+        if let Some(&idx) = self.known.get(&id) {
+            self.slots[idx as usize].identity = Some(identity);
+            if idx != self.head {
+                self.unlink(idx);
+                self.push_front(idx);
+            }
+            return;
+        }
+        let idx = if self.known.len() >= IDENTITIES {
+            let victim = self.tail;
+            debug_assert!(victim != NO_SLOT);
+            let old_id = self.slots[victim as usize].bot_id;
+            self.known.remove(&old_id);
+            self.unlink(victim);
+            self.slots[victim as usize].bot_id = id;
+            self.slots[victim as usize].identity = Some(identity);
+            victim
+        } else if let Some(idx) = self.free.pop() {
+            self.slots[idx as usize].bot_id = id;
+            self.slots[idx as usize].identity = Some(identity);
+            idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(IdentitySlot {
+                bot_id: id,
+                identity: Some(identity),
+                prev: NO_SLOT,
+                next: NO_SLOT,
+            });
+            idx
+        };
+        self.push_front(idx);
+        self.known.insert(id, idx);
+    }
+    fn remove(&mut self, id: i64) {
+        if let Some(idx) = self.known.remove(&id) {
+            self.unlink(idx);
+            self.slots[idx as usize].identity = None;
+            self.free.push(idx);
+        }
+    }
+    fn clear(&mut self) {
+        self.known.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.head = NO_SLOT;
+        self.tail = NO_SLOT;
+    }
+}
+/// The most identities kept: a few hundred bytes each. Past it, the least
+/// recently used entry is evicted so hot bots stay cached without a full-table
+/// miss cliff.
 const IDENTITIES: usize = 8192;
 impl Shared {
     /// Until a turn of a bot with packed items ends (at once if one has
@@ -3877,12 +3989,9 @@ impl Shared {
     /// Bot `id`'s identity if kept, or the generation to keep a fresh read
     /// of it under.
     pub fn identity(&self, id: i64) -> std::result::Result<Arc<Identity>, u64> {
-        let identities = self.identities();
-        identities
-            .known
-            .get(&id)
-            .cloned()
-            .ok_or(identities.generation)
+        let mut identities = self.identities();
+        let generation = identities.generation;
+        identities.get(id).ok_or(generation)
     }
     /// Keep `identity`, read under `generation`, unless a change committed
     /// since may have outdated it.
@@ -3891,10 +4000,7 @@ impl Shared {
         if identities.generation != generation {
             return;
         }
-        if identities.known.len() >= IDENTITIES {
-            identities.known.clear();
-        }
-        identities.known.insert(identity.bot_id, identity);
+        identities.insert(identity);
     }
     /// The group in progress changed bot `id`'s identity or deleted it.
     fn identity_changed(&self, id: i64) {
@@ -3908,7 +4014,7 @@ impl Shared {
         }
         let changed = std::mem::take(&mut identities.changed);
         for id in changed {
-            identities.known.remove(&id);
+            identities.remove(id);
         }
         identities.generation += 1;
     }
@@ -3926,7 +4032,7 @@ impl Shared {
     fn sets_changed(&self, sets: Arc<Sets>) {
         *self.sets.lock().unwrap_or_else(|e| e.into_inner()) = sets;
         let mut identities = self.identities();
-        identities.known.clear();
+        identities.clear();
         identities.generation += 1;
     }
     /// The pinned tool sets for running `turn` as of the last commit, if any.
@@ -7663,7 +7769,8 @@ impl Database {
         let (mut taken, mut last) = (0, Value::Null);
         let mut bytes = 0;
         let mut more = false;
-        // Each list's names, read once a page: agents made alike share one.
+        // Each list, and its names, read once a page: agents made alike share one.
+        let mut loaded: HashMap<String, ToolList> = HashMap::new();
         let mut lists: HashMap<String, Value> = HashMap::new();
         while let Some(r) = rows.next()? {
             let bot = json!({"name":r.get::<_, String>(0)?,"bot_id":r.get::<_, i64>(14)?,
@@ -7710,7 +7817,14 @@ impl Database {
                 Some(stored) => {
                     let choice = Choice::from_stored(Some(&stored))?;
                     let own = match own {
-                        Some(digest) => tool_list(&self.conn, &digest)?,
+                        Some(digest) => match loaded.get(&digest) {
+                            Some(list) => list.clone(),
+                            None => {
+                                let list = tool_list(&self.conn, &digest)?;
+                                loaded.insert(digest, list.clone());
+                                list
+                            }
+                        },
                         None => ToolList::default(),
                     };
                     let resolved = self.resolve(&sets, &choice, &own)?;
@@ -7759,7 +7873,10 @@ impl Database {
                         None => {
                             let list = match holds {
                                 Some(list) => list,
-                                None => self.tool_list(digest)?,
+                                None => match loaded.get(digest) {
+                                    Some(list) => list.clone(),
+                                    None => self.tool_list(digest)?,
+                                },
                             };
                             let names = json!(list.iter().map(|t| &t.name).collect::<Vec<_>>());
                             lists.insert(digest.to_owned(), names.clone());
@@ -19954,13 +20071,19 @@ impl Database {
     /// turn's end only moves a bot's time later, so a sweep at the earliest
     /// time is never late.
     pub fn next_expiry(&self, now: i64) -> Result<(Option<i64>, bool)> {
-        Ok(self.conn.query_row(
-            "SELECT MIN(CASE WHEN expires_at>?1 THEN expires_at END),
-                    COALESCE(MAX(expires_at<=?1),0)
-             FROM bots WHERE expires_at IS NOT NULL AND status!='deleting'",
-            [now],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
+        // Two O(log N) index probes on `bots_expiring` in one snapshot instead
+        // of scanning every expiring bot with combined MIN(CASE ...)/MAX(...).
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT
+                    (SELECT expires_at FROM bots
+                     WHERE expires_at IS NOT NULL AND expires_at>?1 AND status!='deleting'
+                     ORDER BY expires_at LIMIT 1),
+                    EXISTS(SELECT 1 FROM bots
+                     WHERE expires_at IS NOT NULL AND expires_at<=?1 AND status!='deleting')",
+            )?
+            .query_row([now], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
     /// When the first attached message that waits only so long is due, in
     /// milliseconds since the Unix epoch. A bot being deleted has none: its
@@ -29063,5 +29186,162 @@ mod tests {
         assert_eq!(planned_calls(anthropic), ["t1", "t2"]);
         let text = br#"{"role":"user","content":"plain"}"#;
         assert!(planned_calls(text).is_empty());
+    }
+
+    #[test]
+    fn identities_lru_preserves_hot_entries_past_capacity() {
+        let shared = Shared::default();
+        let make = |id: i64| {
+            Arc::new(Identity {
+                name: format!("b{id}"),
+                bot_id: id,
+                workspace: None,
+                allowed: None,
+                declared: Holding::default(),
+                chosen: None,
+                settings: Settings::default(),
+            })
+        };
+        let generation = shared.identity(1).unwrap_err();
+        let hot1 = make(1);
+        let hot2 = make(2);
+        shared.know(generation, hot1.clone());
+        shared.know(generation, hot2.clone());
+
+        // Fill past IDENTITIES with cold bots, touching hot1 periodically and
+        // hot2 once halfway through so both remain ahead of cold victims.
+        let total = (IDENTITIES as i64) + 500;
+        for id in 3..=total {
+            shared.know(generation, make(id));
+            if id % 1000 == 0 {
+                assert!(Arc::ptr_eq(&shared.identity(1).unwrap(), &hot1));
+            }
+            if id == (IDENTITIES as i64) / 2 {
+                assert!(Arc::ptr_eq(&shared.identity(2).unwrap(), &hot2));
+            }
+        }
+
+        // Both hot entries survive past 8,192 inserts; cold early entries were evicted.
+        assert!(Arc::ptr_eq(&shared.identity(1).unwrap(), &hot1));
+        assert!(Arc::ptr_eq(&shared.identity(2).unwrap(), &hot2));
+        assert!(shared.identity(3).is_err());
+        assert!(shared.identity(total).is_ok());
+
+        // Bounded size: known and slots stay capped at IDENTITIES, and
+        // removing + reinserting reuses free slots without growing slots.
+        {
+            let guard = shared.identities();
+            assert_eq!(guard.known.len(), IDENTITIES);
+            assert_eq!(guard.slots.len(), IDENTITIES);
+        }
+        shared.identity_changed(1);
+        shared.forget_changed();
+        assert!(shared.identity(1).is_err());
+        let next_gen = shared.identity(1).unwrap_err();
+        shared.know(next_gen, hot1.clone());
+        assert!(Arc::ptr_eq(&shared.identity(1).unwrap(), &hot1));
+        {
+            let guard = shared.identities();
+            assert_eq!(guard.known.len(), IDENTITIES);
+            assert_eq!(guard.slots.len(), IDENTITIES);
+            assert!(guard.free.is_empty());
+        }
+    }
+
+    #[test]
+    fn page_without_records_reads_shared_own_tool_list_once_per_digest() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let make = |name: &str| crate::tools::Declared {
+            name: name.into(),
+            description: format!("{name} tool"),
+            parameters: json!({"type":"object"}),
+            result: "ok".into(),
+            inherit: crate::tools::Inherit::All,
+            answered_by: None,
+            expire_ms: None,
+            grammar: None,
+            steps: false,
+            gate_daemon_steps: false,
+            yields: false,
+            kind: None,
+            description_sandboxed: None,
+            ends_turn: false,
+        };
+        let set_tools = ToolList::new(vec![make("shared_set")]).unwrap();
+        db.declare_set("core", &set_tools, true).unwrap();
+        let own_a = ToolList::new(vec![make("unique_own_a_for_dedup")]).unwrap();
+        let own_b = ToolList::new(vec![make("unique_own_b_for_dedup")]).unwrap();
+        let sets = vec!["core".to_owned()];
+        let tools = vec!["read".to_owned()];
+
+        fn make_binding<'a>(
+            declared: &'a ToolList,
+            sets: &'a [String],
+            tools: &'a [String],
+        ) -> Binding<'a> {
+            Binding {
+                provider: "openai",
+                family: Family::Responses,
+                model: "synthetic",
+                instructions: "test",
+                effort: None,
+                budget_tokens: None,
+                budget_counts: Default::default(),
+                tools,
+                created_by: None,
+                created_by_id: None,
+                compaction_instructions: None,
+                compaction_model: None,
+                fallback: None,
+                gate: None,
+                settings: Default::default(),
+                declared: Some(declared),
+                sets: Some(sets),
+                select: None,
+                request_id: None,
+                starts_line: false,
+                profile: None,
+            }
+        }
+
+        // Two bots (one per unique digest) vs twenty bots (ten per unique digest).
+        for i in 0..2 {
+            let own = if i == 0 { &own_a } else { &own_b };
+            db.create(&format!("a{i:02}"), None, make_binding(own, &sets, &tools))
+                .unwrap();
+        }
+        for i in 0..20 {
+            let own = if i % 2 == 0 { &own_a } else { &own_b };
+            db.create(&format!("b{i:02}"), None, make_binding(own, &sets, &tools))
+                .unwrap();
+        }
+        drop(own_a);
+        drop(own_b);
+
+        let sql = "SELECT tools FROM tool_lists WHERE digest=?";
+        let measure = |prefix: &str| {
+            let before = db
+                .conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let page = db
+                .list(None, 64, Some(prefix), false, None, false, None)
+                .unwrap();
+            let after = db
+                .conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            (page["bots"].as_array().unwrap().len(), after - before)
+        };
+
+        let (count_two, steps_two) = measure("a*");
+        let (count_twenty, steps_twenty) = measure("b*");
+        assert_eq!(count_two, 2);
+        assert_eq!(count_twenty, 20);
+        assert!(steps_two > 0, "expected SQLite lookup for uninterned lists");
+        // 20 bots sharing 2 digests execute the exact same tool_lists query work as 2 bots.
+        assert_eq!(steps_twenty, steps_two);
     }
 }
