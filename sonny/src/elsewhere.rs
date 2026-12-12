@@ -1144,6 +1144,11 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             }
         }
         if changed || read {
+            for bot in needs.waiting() {
+                if made_by.complete(&client, bot, &order).await.is_err() {
+                    return;
+                }
+            }
             tell_waiting(&needs, &order, &made_by, tell);
         }
         if let Some(waited) = narrow.get_mut(&bot) {
@@ -1488,11 +1493,12 @@ fn tell_waiting(
 
 /// Who made each agent an agent made, kept small for a store of
 /// thousands: each agent by a hash of its name, and each maker's name
-/// once, shared by all it made. One no agent made is not kept, nor one its
-/// project's first lead made, which [`above`] finds without it.
+/// once, shared by all it made. Keep just the hash for an agent whose
+/// maker [`above`] infers, to distinguish it from one omitted at startup.
 #[derive(Default)]
 struct Makers {
     by: HashMap<u64, Arc<str>>,
+    implicit: HashSet<u64>,
     names: HashSet<Arc<str>>,
 }
 
@@ -1509,9 +1515,11 @@ impl Makers {
         let first_lead = !crate::project::is_lead(bot)
             && by.strip_suffix(".lead") == Some(project_in(bot, projects));
         if by.is_empty() || first_lead {
-            self.gone(bot);
+            self.by.remove(&Self::key(bot));
+            self.implicit.insert(Self::key(bot));
             return;
         }
+        self.implicit.remove(&Self::key(bot));
         let by = match self.names.get(by) {
             Some(name) => name.clone(),
             None => {
@@ -1525,6 +1533,34 @@ impl Makers {
 
     fn gone(&mut self, bot: &str) {
         self.by.remove(&Self::key(bot));
+        self.implicit.remove(&Self::key(bot));
+    }
+
+    /// A closed agent can resume without a created event, then wait
+    /// itself or make an agent that waits. Read the first unknown row
+    /// and its makers before telling windows whose call it is.
+    async fn complete(
+        &mut self,
+        client: &Client,
+        bot: &str,
+        projects: &HashMap<String, usize>,
+    ) -> agent_client::Result<()> {
+        let mut at = bot;
+        for _ in 0..MOST_ABOVE {
+            if let Some(by) = self.of(at) {
+                at = by;
+                continue;
+            }
+            if !self.implicit.contains(&Self::key(at)) {
+                let rows =
+                    standing::missing(client, std::iter::empty(), std::iter::once(at)).await?;
+                for row in rows {
+                    self.made(&row.name, row.maker(), projects);
+                }
+            }
+            break;
+        }
+        Ok(())
     }
 
     /// The agent that made `bot`, when one did.
@@ -2079,8 +2115,10 @@ mod tests {
                                         {"name": "site.shut", "bot_id": 3, "running_turn": 2,
                                             "closed_ms": 1}]}),
                                     Some("bots") => json!({"bots": [
+                                        {"name": "site.fix", "bot_id": 4},
                                         {"name": "site.lead", "bot_id": 2},
-                                        {"name": "tally.lead", "bot_id": 1}], "cursor": 1}),
+                                        {"name": "tally.lead", "bot_id": 1},
+                                        {"name": "tally.readme", "bot_id": 5}], "cursor": 1}),
                                     Some("approvals") => json!({"approvals": []}),
                                     _ => json!({}),
                                 };
@@ -2389,6 +2427,18 @@ mod tests {
                                     Some("bots") if request["active"] == true => {
                                         json!({"bots": []})
                                     }
+                                    // A closed worker resumed without a created event.
+                                    Some("bots") if request["names"][0] == "site.worker" => {
+                                        json!({"bots": [{"name": "site.worker",
+                                            "created_by": "home.middle"}]})
+                                    }
+                                    Some("bots") if request["names"][0] == "home.middle" => {
+                                        json!({"bots": [{"name": "home.middle",
+                                            "created_by": "home.lead", "closed_ms": 1}]})
+                                    }
+                                    Some("bots") if request["names"][0] == "home.lead" => {
+                                        json!({"bots": [{"name": "home.lead"}]})
+                                    }
                                     // Read by name: closed, made by its task.
                                     Some("bots") if request["names"].is_array() => {
                                         json!({"bots": [{"name": "site.help", "bot_id": 4,
@@ -2496,6 +2546,23 @@ mod tests {
             .map(|(_, _, bot)| bot.clone())
             .collect();
         assert_eq!(bots, ["site.help"]);
+        // The worker and its closed maker were absent at startup. Its
+        // first approval goes to the other project's lead immediately.
+        go.send(at(
+            9,
+            "site.worker",
+            "approval_asked",
+            json!({"call_id": "x3", "tag": "auto"}),
+        ))
+        .unwrap();
+        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.calls.len() == 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            waiting.borrow().above["site.worker"],
+            ["home.middle", "home.lead"]
+        );
         drop(open);
         std::fs::remove_dir_all(dir).unwrap();
     }
