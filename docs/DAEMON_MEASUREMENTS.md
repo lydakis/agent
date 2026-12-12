@@ -17429,3 +17429,61 @@ job. Only the pretty CLI requests saved items during replay.
 The largest median increase was lone submit CPU (+13.7%). Runs ranged
 from 27.3 to 58.7 ms on the base and 34.1 to 47.8 ms on the updated build.
 The gate reported no failures or warnings.
+
+## Batched SQLite node and history reads (2026-12-12)
+
+Compared release builds of `e47169589` and `perf/daemon-batch-node-queries`
+(batched `items_sent`, `thinking_of`, `reasoning_of`, `first_stub`,
+`history_nodes`, and `history_items` with zero schema or protocol bump) on
+the same Linux x86_64 cloud machine (2 CPUs, Rust 1.100.0, Python 3.12.16,
+psutil 7.2.2). The release binary SHA-256 prefixes were `23bde63e2215`
+(base) and `1e0264e18caf` (updated).
+
+### Daemon perf gate
+
+Two alternating rounds of the Perf workflow's four daemon benchmarks used a
+synthetic provider (ten 32-bot admission and completion bursts, four
+1,000-bot footprint runs with fresh binary copies and `POSIX_FADV_DONTNEED`,
+and two 32-bot socket echo lifecycle runs with `echo,shell,read,write,edit`
+per build). Medians exclude warmups. Counted store operations were
+identical, and `bench.perf_gate` reported 0 failures and 0 warnings.
+
+| Benchmark | Measure | Base | Updated | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 62.396 | 56.644 | -9.2% |
+| admission | burst submit p99, ms | 25.188 | 24.178 | -4.0% |
+| completion | release to terminal p99, ms | 35.846 | 37.765 | +5.4% |
+| footprint | idle RSS, MiB | 21.154 | 20.76 | -1.9% |
+| footprint | per idle bot, KiB | 1.81 | 1.808 | -0.1% |
+| footprint | RSS after a turn each, MiB | 33.359 | 32.953 | -1.2% |
+| footprint | CPU per turn, ms | 1.184 | 1.204 | +1.7% |
+| footprint | written to disk per turn, KiB | 30.758 | 30.89 | +0.4% |
+| lifecycle | CPU, s | 0.96 | 1.005 | +4.7% |
+| lifecycle | p95 turn, ms | 683.188 | 700.378 | +2.5% |
+| lifecycle | peak RSS, MiB | 26.982 | 28.32 | +5.0% |
+
+### 400-node history paging and 256-node `items_sent`
+
+Three alternating rounds against copies of the same WAL-checkpointed stores
+through the stdio JSONL protocol: a 500-turn (1,000-node) bot for 400-node
+`history_nodes` (100 reps/round) and `history_items` (40 reps/round, newest
+400 nodes and 400 nodes offset below head), plus a 128-turn (256-node) bot
+taking 30 turns/round against the synthetic provider (150 `items_by_ids`
+chunk reads per round).
+
+| Workload | Measure | Base (median) | Updated (median) | Change |
+| --- | --- | ---: | ---: | ---: |
+| `history_nodes` (400 nodes, newest-first) | wall, ms | 2.879 | 2.489 | -13.5% (1.16x) |
+| `history_nodes` (400 nodes, `oldest_first`) | wall, ms | 2.490 | 2.343 | -5.9% (1.06x) |
+| `history_items` (top 400 nodes) | wall, ms | 15.492 | 9.877 | -36.2% (1.57x) |
+| `history_items` (top 400 nodes) | store `ran_ms` | 10.875 | 5.400 | -50.3% (2.01x) |
+| `history_items` (deep 400 nodes) | wall, ms | 17.315 | 9.809 | -43.3% (1.77x) |
+| `history_items` (deep 400 nodes) | store `ran_ms` | 12.275 | 5.425 | -55.8% (2.26x) |
+| `items_sent` (256-node window) | `items_by_ids` `ran_ms` | 0.240 | 0.100 | -58.3% (2.40x) |
+
+SQLite statement counts (verified by `SQLITE_TRACE_STMT` in
+`tests/store_contract.rs`) dropped to 1 statement per chunk for `items_sent`,
+`thinking_of`, `reasoning_of` (0 when unstripped), and `first_stub`, to
+`<= 10` statements for a 400-node newest-first `history_nodes` page, and to
+`<= 20` statements for a 400-node `history_items` page from `head`.
+

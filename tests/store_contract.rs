@@ -29076,3 +29076,701 @@ fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
     }
     assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
 }
+
+#[test]
+fn batched_items_sent_thinking_reasoning_and_first_stub_match_single_reads() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "prompt 1",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let reasoning = Bytes::from_static(
+        br#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"step"}]}"#,
+    );
+    let thinking_only = Bytes::from_static(
+        br#"{"role":"assistant","content":[{"type":"thinking","thinking":"only","signature":"s"}]}"#,
+    );
+    let blank_only = Bytes::from_static(
+        br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"   "}]}"#,
+    );
+    db.append(
+        turn,
+        vec![
+            reasoning.clone(),
+            Bytes::from_static(THINKING),
+            thinking_only,
+            blank_only,
+            assistant(&"a".repeat(2048)),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    let (_, stub1) = exchange(&mut db, turn, "c1", &lines(1, 200));
+    let (_, stub2) = exchange(&mut db, turn, "c2", &lines(2, 200));
+    db.append(turn, vec![assistant("done")], &[], None).unwrap();
+    db.finish(turn, None).unwrap();
+
+    // Pack idle nodes so batched queries exercise the unpack() path as well as
+    // stub short-circuiting without unpacking elided rows.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(pack_all(&mut db, now + PACK_IDLE_MS + 1) > 0);
+
+    let window = db.window("Bob", 1 << 20, 1024).unwrap().unwrap();
+    let ids = &window.ids;
+    assert!(ids.contains(&stub1) && ids.contains(&stub2));
+    assert!(stub1 < stub2);
+
+    // Empty inputs.
+    assert!(
+        db.items_sent(&[], Strip::default(), false, 0, &[], &mut Joined::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.thinking_of(&[]).unwrap().is_empty());
+    assert!(
+        db.reasoning_of(&[], Strip::from(i64::MAX))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(db.first_stub(&[]).unwrap(), None);
+
+    // first_stub preserves input slice order, not minimum node ID.
+    assert_eq!(db.first_stub(ids).unwrap(), Some(stub1));
+    assert_eq!(db.first_stub(&[stub2, stub1]).unwrap(), Some(stub2));
+    assert_eq!(
+        db.first_stub(&[ids[0], *ids.last().unwrap()]).unwrap(),
+        None
+    );
+
+    // thinking_of matches single-node queries and fails on a missing node.
+    let single_thinking: Vec<u32> = ids
+        .iter()
+        .map(|&id| db.thinking_of(&[id]).unwrap()[0])
+        .collect();
+    assert_eq!(db.thinking_of(ids).unwrap(), single_thinking);
+    assert!(single_thinking.iter().any(|&b| b > 0));
+    assert!(db.thinking_of(&[ids[0], i64::MAX - 1]).is_err());
+
+    // reasoning_of matches single-node queries for empty, partial, and full strips.
+    let partial_strip = Strip::from(ids[ids.len() / 2]);
+    for strip in [Strip::default(), partial_strip, Strip::from(i64::MAX)] {
+        let single_reasoning: Vec<u32> = ids
+            .iter()
+            .map(|&id| db.reasoning_of(&[id], strip).unwrap()[0])
+            .collect();
+        assert_eq!(db.reasoning_of(ids, strip).unwrap(), single_reasoning);
+        if strip == Strip::from(i64::MAX) {
+            assert_eq!(single_reasoning.iter().filter(|&&b| b > 0).count(), 1);
+            assert!(
+                single_reasoning.contains(&((reasoning.len() + 1) as u32)),
+                "{single_reasoning:?}"
+            );
+        }
+    }
+    // An unstripped missing node is skipped (0); a stripped missing node errors.
+    assert_eq!(
+        db.reasoning_of(&[i64::MAX - 1], Strip::default()).unwrap(),
+        vec![0]
+    );
+    assert!(
+        db.reasoning_of(&[i64::MAX - 1], Strip::from(i64::MAX))
+            .is_err()
+    );
+
+    // items_sent matches single-id calls across elision boundaries, strip modes,
+    // reasoning omission, and marks (including a mark on a stubbed node).
+    let marks = vec![
+        (
+            ids[0],
+            Bytes::from_static(br#"{"role":"user","content":"m0"}"#),
+        ),
+        (
+            stub1,
+            Bytes::from_static(br#"{"role":"user","content":"m1"}"#),
+        ),
+    ];
+    for elided in [0, stub1 - 1, stub1, stub2, i64::MAX] {
+        for strip in [Strip::default(), partial_strip, Strip::from(i64::MAX)] {
+            for omit_reasoning in [false, true] {
+                let mut joined_batch = Joined::default();
+                let batch = db
+                    .items_sent(
+                        ids,
+                        strip,
+                        omit_reasoning,
+                        elided,
+                        &marks,
+                        &mut joined_batch,
+                    )
+                    .unwrap();
+                let mut joined_single = Joined::default();
+                let mut single = Vec::new();
+                for &id in ids {
+                    single.extend(
+                        db.items_sent(
+                            &[id],
+                            strip,
+                            omit_reasoning,
+                            elided,
+                            &marks,
+                            &mut joined_single,
+                        )
+                        .unwrap(),
+                    );
+                }
+                assert_eq!(
+                    batch, single,
+                    "mismatch for elided={elided} strip={strip:?} reasoning={omit_reasoning}"
+                );
+            }
+        }
+    }
+    assert!(
+        db.items_sent(
+            &[ids[0], i64::MAX - 1],
+            Strip::default(),
+            false,
+            0,
+            &[],
+            &mut Joined::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn batched_history_nodes_matches_single_step_pagination_across_forks() {
+    let mut db = db();
+    db.create("source", Some("/w0"), binding()).unwrap();
+    let mut checkpoint = None;
+    for n in 1..=6 {
+        let turn = db
+            .begin(
+                "source",
+                &format!("s{n}"),
+                &format!("source prompt {n}"),
+                true,
+                &TurnOptions {
+                    workspace: Some(format!("/w{}", n % 3)),
+                    ..Default::default()
+                },
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.append(
+            turn,
+            vec![
+                assistant(&format!("s{n} part a")),
+                assistant(&format!("s{n} part b")),
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        db.finish(turn, None).unwrap();
+        if n == 3 {
+            checkpoint = db.inspect("source").unwrap().head;
+        }
+    }
+    db.fork(
+        "source",
+        "branch",
+        Fork {
+            checkpoint,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for n in 1..=4 {
+        let turn = db
+            .begin(
+                "branch",
+                &format!("b{n}"),
+                &format!("branch prompt {n}"),
+                true,
+                &TurnOptions {
+                    workspace: Some(format!("/wb{}", n % 2)),
+                    ..Default::default()
+                },
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.append(
+            turn,
+            vec![
+                assistant(&format!("b{n} part a")),
+                assistant(&format!("b{n} part b")),
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        db.finish(turn, None).unwrap();
+    }
+
+    // Full newest-first page matches walking with limit=1 and limit=4 (ending mid-turn).
+    let full = db.history_nodes("branch", None, 400, None, false).unwrap();
+    let full_nodes = full["nodes"].as_array().unwrap();
+    assert_eq!(full_nodes.len(), 21); // 3 shared turns * 3 + 4 branch turns * 3
+    assert_eq!(full["next_from"], Value::Null);
+    assert_eq!(full["next_newer"], Value::Null);
+    for step in [1, 4, 7] {
+        let mut collected = Vec::new();
+        let mut from = None;
+        loop {
+            let page = db.history_nodes("branch", from, step, None, false).unwrap();
+            collected.extend(page["nodes"].as_array().unwrap().iter().cloned());
+            match page["next_from"].as_i64() {
+                Some(next) => from = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(
+            collected, *full_nodes,
+            "newest-first pagination step={step}"
+        );
+    }
+
+    // oldest_first pagination matches the same nodes and turn assignments.
+    let mut oldest_collected = Vec::new();
+    let mut min_node = None;
+    loop {
+        let page = db.history_nodes("branch", None, 4, min_node, true).unwrap();
+        let mut chunk = page["nodes"].as_array().unwrap().clone();
+        chunk.reverse();
+        oldest_collected.extend(chunk);
+        match page["next_newer"].as_i64() {
+            Some(next) => min_node = Some(next),
+            None => break,
+        }
+    }
+    oldest_collected.reverse();
+    assert_eq!(oldest_collected, *full_nodes);
+
+    // min_node past head yields an empty page with no cursors.
+    let head = db.inspect("branch").unwrap().head.unwrap();
+    let past = db
+        .history_nodes("branch", None, 10, Some(head + 1), true)
+        .unwrap();
+    assert_eq!(past["nodes"], json!([]));
+    assert_eq!(past["next_from"], Value::Null);
+    assert_eq!(past["next_newer"], Value::Null);
+    assert_eq!(past["workspaces"], json!([]));
+
+    // Sibling-fork node is refused as `from`.
+    let source_head = db.inspect("source").unwrap().head.unwrap();
+    assert_eq!(
+        db.history_nodes("branch", Some(source_head), 10, None, false)
+            .unwrap_err()
+            .code,
+        "item_not_in_bot_history"
+    );
+}
+
+#[test]
+fn batched_history_items_preserves_metadata_order_and_lineage_checks() {
+    let dir = std::env::temp_dir().join(format!("agent-batch-items-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.sqlite");
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("sender", Some("/synthetic"), binding()).unwrap();
+    let sender_turn = db
+        .begin(
+            "sender",
+            "sr1",
+            "from sender",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sender_turn, vec![assistant("hi")], &[], None)
+        .unwrap();
+    db.finish(sender_turn, None).unwrap();
+
+    db.create("main", Some("/synthetic"), binding()).unwrap();
+    // Turn 1: declined prompt.
+    let t1 = db
+        .begin(
+            "main",
+            "r1",
+            "declined prompt",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(t1, Some(&Error::new("provider_refusal")))
+        .unwrap();
+
+    // Turn 2: sender metadata + cut reply.
+    let t2 = db
+        .begin(
+            "main",
+            "r2",
+            "peer message",
+            true,
+            &TurnOptions {
+                from: Some(("sender".into(), sender_turn)),
+                spoken: true,
+                ..Default::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let cut_facts = json!({"reason":"max_tokens","output_tokens":4096});
+    db.append_under(
+        t2,
+        vec![assistant("partial cut reply")],
+        &[],
+        None,
+        &agent_runtime::rules::Rules::default(),
+        None,
+        0,
+        Some(&cut_facts),
+    )
+    .unwrap();
+    let (_, tool_node) = exchange(&mut db, t2, "call-done", "tool ok");
+    db.finish(t2, None).unwrap();
+
+    // Fork at t2 to produce a sibling branch with nodes at equal, lower, and higher depths.
+    let fork_point = db.inspect("main").unwrap().head;
+    db.fork(
+        "main",
+        "sibling",
+        Fork {
+            checkpoint: fork_point,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let st1 = db
+        .begin(
+            "sibling",
+            "sib1",
+            "sib prompt",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(
+        st1,
+        vec![assistant("sib a"), assistant("sib b"), assistant("sib c")],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(st1, None).unwrap();
+    let sib_nodes: Vec<i64> = db.history_nodes("sibling", None, 400, None, false).unwrap()["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node"].as_i64().unwrap())
+        .collect();
+    let sib_only_high = sib_nodes[0]; // deeper than main will be
+    let sib_only_mid = sib_nodes[2]; // same depth as a node on main
+
+    // Turn 3 on main: cancelled turn (adds stop_note).
+    let t3 = db
+        .begin(
+            "main",
+            "r3",
+            "stopped prompt",
+            true,
+            &TurnOptions {
+                origin: Some("scheduler".into()),
+                ..Default::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(t3, vec![assistant("interrupted")], &[], None)
+        .unwrap();
+    db.finish(t3, Some(&Error::new("cancelled"))).unwrap();
+
+    // Seed stepped_calls rows (one completed, one still running process that must be excluded).
+    {
+        let raw = Connection::open(&path).unwrap();
+        raw.execute(
+            "INSERT INTO stepped_calls(node,call_id,turn) VALUES (?1,'call-done',?2),(?1,'call-running',?2)",
+            rusqlite::params![tool_node, t2],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO processes(turn,bot,call_id,command,status,started_ms)
+             VALUES (?1,'main','call-running','sleep 1','running',1)",
+            rusqlite::params![t2],
+        )
+        .unwrap();
+    }
+
+    // Pack idle nodes so history_items also exercises unpacking.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let _ = pack_all(&mut db, now + PACK_IDLE_MS + 1);
+
+    let main_ids: Vec<i64> = db.history_nodes("main", None, 400, None, false).unwrap()["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node"].as_i64().unwrap())
+        .collect();
+
+    // Batch result matches single-node calls for every node and every field.
+    let batch = db.history_items("main", &main_ids).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(batch.len(), main_ids.len());
+    let singles: Vec<Value> = main_ids
+        .iter()
+        .map(|&id| db.history_items("main", &[id]).unwrap()["items"][0].clone())
+        .collect();
+    assert_eq!(batch, singles);
+
+    // Verify metadata fields actually appeared in the batch.
+    assert!(batch.iter().any(|e| e["stop_note"] == true));
+    assert!(batch.iter().any(|e| e["cut"] == cut_facts));
+    assert!(
+        batch
+            .iter()
+            .any(|e| e["spoken"] == true && e["from"]["bot"] == "sender")
+    );
+    assert!(batch.iter().any(|e| e["origin"] == "scheduler"));
+    let stepped_entry = batch
+        .iter()
+        .find(|e| e["node"] == tool_node)
+        .expect("tool node present");
+    assert_eq!(stepped_entry["stepped"], json!(["call-done"]));
+
+    // Arbitrary reversed/sparse order is preserved verbatim.
+    let sparse = vec![
+        *main_ids.last().unwrap(),
+        main_ids[main_ids.len() / 2],
+        main_ids[0],
+    ];
+    let sparse_batch = db.history_items("main", &sparse).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let sparse_nodes: Vec<i64> = sparse_batch
+        .iter()
+        .map(|e| e["node"].as_i64().unwrap())
+        .collect();
+    assert_eq!(sparse_nodes, sparse);
+
+    // Sibling-fork nodes (same depth, deeper depth, or nonexistent) are rejected even when
+    // mixed with valid nodes.
+    for bad in [sib_only_mid, sib_only_high, i64::MAX - 1] {
+        assert_eq!(
+            db.history_items("main", &[main_ids[0], bad])
+                .unwrap_err()
+                .code,
+            "item_not_in_bot_history",
+            "bad={bad}"
+        );
+    }
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn batched_node_and_history_queries_stay_constant_in_page_size() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STATEMENTS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn count_stmt(
+        _mask: std::ffi::c_uint,
+        _ctx: *mut std::ffi::c_void,
+        _p: *mut std::ffi::c_void,
+        _x: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        STATEMENTS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    let conn = Connection::open_in_memory().unwrap();
+    // SAFETY: `conn` is a live SQLite connection handle, `count_stmt` has C ABI and only
+    // increments a static `AtomicUsize`, and the trace is registered for this test connection.
+    unsafe {
+        rusqlite::ffi::sqlite3_trace_v2(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_TRACE_STMT,
+            Some(count_stmt),
+            std::ptr::null_mut(),
+        );
+    }
+    let mut db = Database::initialize(conn).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=205 {
+        let turn = db
+            .begin(
+                "Bob",
+                &format!("p{n}"),
+                &format!("prompt {n}"),
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.append(turn, vec![assistant(&format!("reply {n}"))], &[], None)
+            .unwrap();
+        db.finish(turn, None).unwrap();
+    }
+    // Add one elided stub near the top so first_stub and items_sent hit stubs too.
+    let turn = db
+        .begin(
+            "Bob",
+            "stub-turn",
+            "stub prompt",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let (_, stub_node) = exchange(&mut db, turn, "c-stub", &lines(1, 200));
+    db.append(turn, vec![assistant("after stub")], &[], None)
+        .unwrap();
+    db.finish(turn, None).unwrap();
+
+    let count = |f: &mut dyn FnMut()| -> usize {
+        STATEMENTS.store(0, Ordering::SeqCst);
+        f();
+        STATEMENTS.load(Ordering::SeqCst)
+    };
+
+    // 400-node history_nodes page (newest-first): O(1) queries, not 400+.
+    let mut page = Value::Null;
+    let nodes_stmts = count(&mut || {
+        page = db.history_nodes("Bob", None, 400, None, false).unwrap();
+    });
+    let ids: Vec<i64> = page["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 400);
+    assert!(
+        nodes_stmts <= 10,
+        "expected O(1) SQLite statements for 400-node history_nodes, got {nodes_stmts}"
+    );
+
+    // 400-node history_nodes page (oldest_first): O(log D) skip walk + 1 CTE, not 400+.
+    let oldest_stmts = count(&mut || {
+        let p = db.history_nodes("Bob", None, 400, None, true).unwrap();
+        assert_eq!(p["nodes"].as_array().unwrap().len(), 400);
+    });
+    assert!(
+        oldest_stmts <= 20,
+        "expected O(log D) SQLite statements for 400-node oldest_first history_nodes, got {oldest_stmts}"
+    );
+    let floored_stmts = count(&mut || {
+        let p = db
+            .history_nodes("Bob", None, 200, Some(ids[250]), true)
+            .unwrap();
+        assert_eq!(p["nodes"].as_array().unwrap().len(), 200);
+    });
+    assert!(
+        floored_stmts <= 80,
+        "expected O(log^2 D) SQLite statements for floored oldest_first history_nodes, got {floored_stmts}"
+    );
+
+    // 400-node history_items page from head: O(1) statements, not ~2,400+.
+    let items_stmts = count(&mut || {
+        let read = db.history_items("Bob", &ids).unwrap();
+        assert_eq!(read["items"].as_array().unwrap().len(), 400);
+    });
+    assert!(
+        items_stmts <= 20,
+        "expected O(1) SQLite statements for 400-node history_items, got {items_stmts}"
+    );
+
+    // 200-node history_items page offset deep below head: O(log D) + O(1), not ~1,400+.
+    let deep_ids = &ids[200..400];
+    let deep_items_stmts = count(&mut || {
+        let read = db.history_items("Bob", deep_ids).unwrap();
+        assert_eq!(read["items"].as_array().unwrap().len(), 200);
+    });
+    assert!(
+        deep_items_stmts <= 35,
+        "expected O(log D) SQLite statements for deep 200-node history_items, got {deep_items_stmts}"
+    );
+
+    // 128-node items_sent, thinking_of, reasoning_of, first_stub: 1 statement each (0 when unstripped).
+    let chunk: Vec<i64> = ids[..128].iter().rev().copied().collect();
+    assert!(chunk.contains(&stub_node));
+    let sent_stmts = count(&mut || {
+        let bytes = db
+            .items_sent(
+                &chunk,
+                Strip::from(i64::MAX),
+                true,
+                stub_node,
+                &[],
+                &mut Joined::default(),
+            )
+            .unwrap();
+        assert!(!bytes.is_empty());
+    });
+    assert_eq!(sent_stmts, 1, "items_sent should execute 1 statement");
+
+    let thinking_stmts = count(&mut || {
+        assert_eq!(db.thinking_of(&chunk).unwrap().len(), 128);
+    });
+    assert_eq!(thinking_stmts, 1, "thinking_of should execute 1 statement");
+
+    let reasoning_empty_stmts = count(&mut || {
+        assert_eq!(
+            db.reasoning_of(&chunk, Strip::default()).unwrap().len(),
+            128
+        );
+    });
+    assert_eq!(
+        reasoning_empty_stmts, 0,
+        "reasoning_of with empty strip should execute 0 statements"
+    );
+
+    let reasoning_full_stmts = count(&mut || {
+        assert_eq!(
+            db.reasoning_of(&chunk, Strip::from(i64::MAX))
+                .unwrap()
+                .len(),
+            128
+        );
+    });
+    assert_eq!(
+        reasoning_full_stmts, 1,
+        "reasoning_of with full strip should execute 1 statement"
+    );
+
+    let stub_stmts = count(&mut || {
+        assert_eq!(db.first_stub(&chunk).unwrap(), Some(stub_node));
+    });
+    assert_eq!(stub_stmts, 1, "first_stub should execute 1 statement");
+}

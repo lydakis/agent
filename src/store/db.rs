@@ -10083,49 +10083,57 @@ impl Database {
         marks: &[(i64, bytes::Bytes)],
         joined: &mut Joined,
     ) -> Result<Vec<u8>> {
-        let mut statement = self.conn.prepare_cached(concat!(
-            "SELECT ",
-            unpacked!(),
-            ",thinking FROM nodes WHERE id=?"
-        ))?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         // A stub replaces its result without the result's row being read.
-        let mut stubs = self
-            .conn
-            .prepare_cached("SELECT item FROM stubs WHERE node=?")?;
+        let mut statement = self.conn.prepare_cached(concat!(
+            "SELECT j.value,s.item,CASE WHEN s.node IS NULL THEN ",
+            unpacked!(n),
+            " END,n.thinking FROM json_each(?1) j",
+            " LEFT JOIN stubs s ON s.node=j.value AND j.value<=?2",
+            " LEFT JOIN nodes n ON n.id=j.value AND s.node IS NULL",
+            " ORDER BY j.rowid"
+        ))?;
         let mut out = Vec::new();
-        for id in ids {
-            if let Ok(at) = marks.binary_search_by_key(id, |(id, _)| *id) {
+        let mut rows = statement.query(params![json_ids(ids), elided])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
                 joined.send(&mut out, &marks[at].1);
             }
-            if *id <= elided
-                && let Some(stub) = stubs
-                    .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
-                    .optional()?
+            if let Some(stub) = r
+                .get_ref(1)?
+                .as_blob_or_null()
+                .map_err(rusqlite::Error::from)?
             {
-                joined.send(&mut out, &stub);
+                joined.send(&mut out, stub);
                 continue;
             }
-            statement.query_row([id], |r| {
-                let item = r.get_ref(0)?.as_blob()?;
-                if reasoning && strip.strips(*id) && super::context::reasoning(item) {
-                    return Ok(());
-                }
-                let item = match (strip.strips(*id) && r.get::<_, i64>(1)? > 0)
-                    .then(|| super::without_thinking(item))
-                    .flatten()
-                {
-                    // Thinking was all it held: left out.
-                    Some(kept) if kept.is_empty() => return Ok(()),
-                    Some(kept) => std::borrow::Cow::Owned(kept),
-                    None => std::borrow::Cow::Borrowed(item),
-                };
-                match super::context::without_blank_text(&item) {
-                    Some(kept) if kept.is_empty() => joined.skip(&mut out, item.len()),
-                    Some(kept) => joined.send(&mut out, &kept),
-                    None => joined.send(&mut out, &item),
-                }
-                Ok(())
-            })?;
+            let Some(item) = r
+                .get_ref(2)?
+                .as_blob_or_null()
+                .map_err(rusqlite::Error::from)?
+            else {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            };
+            if reasoning && strip.strips(id) && super::context::reasoning(item) {
+                continue;
+            }
+            let item = match (strip.strips(id) && r.get::<_, i64>(3)? > 0)
+                .then(|| super::without_thinking(item))
+                .flatten()
+            {
+                // Thinking was all it held: left out.
+                Some(kept) if kept.is_empty() => continue,
+                Some(kept) => std::borrow::Cow::Owned(kept),
+                None => std::borrow::Cow::Borrowed(item),
+            };
+            match super::context::without_blank_text(&item) {
+                Some(kept) if kept.is_empty() => joined.skip(&mut out, item.len()),
+                Some(kept) => joined.send(&mut out, &kept),
+                None => joined.send(&mut out, &item),
+            }
         }
         Ok(out)
     }
@@ -10260,36 +10268,56 @@ impl Database {
     /// names and that is a reasoning item, left out whole with its
     /// separator; 0 for the rest.
     pub fn reasoning_of(&self, ids: &[i64], strip: Strip) -> Result<Vec<u32>> {
-        let mut statement =
-            self.conn
-                .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
-        ids.iter()
-            .map(|id| {
-                if !strip.strips(*id) {
-                    return Ok(0);
-                }
-                Ok(statement.query_row([id], |r| {
-                    let item = r.get_ref(0)?.as_blob()?;
-                    Ok(match super::context::reasoning(item) {
-                        true => (item.len() + 1).min(u32::MAX as usize) as u32,
-                        false => 0,
-                    })
-                })?)
-            })
-            .collect()
+        let mut out = vec![0; ids.len()];
+        let stripped: Vec<(usize, i64)> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &id)| strip.strips(id).then_some((at, id)))
+            .collect();
+        if stripped.is_empty() {
+            return Ok(out);
+        }
+        let mut statement = self.conn.prepare_cached(concat!(
+            "SELECT ",
+            unpacked!(n),
+            " FROM json_each(?1) j LEFT JOIN nodes n ON n.id=j.value ORDER BY j.rowid"
+        ))?;
+        let query_ids: Vec<i64> = stripped.iter().map(|(_, id)| *id).collect();
+        let mut rows = statement.query([json_ids(&query_ids)])?;
+        for (at, _) in stripped {
+            let Some(r) = rows.next()? else {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            };
+            let Some(item) = r
+                .get_ref(0)?
+                .as_blob_or_null()
+                .map_err(rusqlite::Error::from)?
+            else {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            };
+            if super::context::reasoning(item) {
+                out[at] = (item.len() + 1).min(u32::MAX as usize) as u32;
+            }
+        }
+        Ok(out)
     }
     /// Bytes each node loses without its thinking blocks.
     pub fn thinking_of(&self, ids: &[i64]) -> Result<Vec<u32>> {
-        let mut statement = self
-            .conn
-            .prepare_cached("SELECT thinking FROM nodes WHERE id=?")?;
-        ids.iter()
-            .map(|id| {
-                Ok(statement
-                    .query_row([id], |r| r.get::<_, i64>(0))?
-                    .clamp(0, u32::MAX as i64) as u32)
-            })
-            .collect()
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare_cached(
+            "SELECT n.thinking FROM json_each(?1) j LEFT JOIN nodes n ON n.id=j.value ORDER BY j.rowid",
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut rows = statement.query([json_ids(ids)])?;
+        while let Some(r) = rows.next()? {
+            let Some(thinking) = r.get::<_, Option<i64>>(0)? else {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            };
+            out.push(thinking.clamp(0, u32::MAX as i64) as u32);
+        }
+        Ok(out)
     }
     /// Record the context fingerprint a bot's requests now start with, the
     /// nodes they send without thinking, and the elision floor.
@@ -10317,15 +10345,16 @@ impl Database {
     }
     /// The first of `ids` that has a stub.
     pub fn first_stub(&self, ids: &[i64]) -> Result<Option<i64>> {
-        let mut statement = self
-            .conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM stubs WHERE node=?)")?;
-        for id in ids {
-            if statement.query_row([id], |r| r.get::<_, bool>(0))? {
-                return Ok(Some(*id));
-            }
+        if ids.is_empty() {
+            return Ok(None);
         }
-        Ok(None)
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT s.node FROM json_each(?1) j CROSS JOIN stubs s ON s.node=j.value ORDER BY j.rowid LIMIT 1",
+            )?
+            .query_row([json_ids(ids)], |r| r.get(0))
+            .optional()?)
     }
     /// Bytes and items in the active turn alone. Older turns can be removed
     /// from the context window; the current turn cannot, though a compaction
@@ -20719,44 +20748,68 @@ impl Database {
             // nodes at or past the floor are the lineage's newest stretch.
             // Halve depths to find where it starts, then end the first page
             // in it: each probe is one skip-pointer walk.
-            let depth = place(&self.conn, top)?
-                .ok_or_else(|| Error::new("storage_error"))?
-                .depth;
+            let top_place = place(&self.conn, top)?.ok_or_else(|| Error::new("storage_error"))?;
+            let depth = top_place.depth;
             next = None;
             if top >= floor {
-                let (mut low, mut high) = (1, depth);
-                while low < high {
-                    let middle = low + (high - low) / 2;
-                    if ancestor(&self.conn, top, depth, middle)?.is_some_and(|id| id >= floor) {
-                        high = middle;
-                    } else {
-                        low = middle + 1;
+                let mut seen: HashMap<i64, (Option<i64>, Option<i64>)> = HashMap::new();
+                seen.insert(top, (top_place.parent, top_place.skip));
+                let low = if floor <= 1 {
+                    1
+                } else {
+                    let (mut low, mut high) = (1, depth);
+                    while low < high {
+                        let middle = low + (high - low) / 2;
+                        if ancestor_cached(&self.conn, &mut seen, top, depth, middle)?
+                            .is_some_and(|id| id >= floor)
+                        {
+                            high = middle;
+                        } else {
+                            low = middle + 1;
+                        }
                     }
-                }
-                next = ancestor(&self.conn, top, depth, (low + limit as i64 - 1).min(depth))?;
+                    low
+                };
+                next = ancestor_cached(
+                    &self.conn,
+                    &mut seen,
+                    top,
+                    depth,
+                    (low + limit as i64 - 1).min(depth),
+                )?;
             }
         }
         let mut nodes = Vec::with_capacity(limit);
-        let mut statement = self
-            .conn
-            .prepare_cached("SELECT parent,turn,written_ms FROM nodes WHERE id=?")?;
         let mut unassigned = 0;
-        while let Some(id) = next.filter(|id| *id >= floor) {
-            let (parent, turn, written): (Option<i64>, Option<i64>, Option<i64>) =
-                statement.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            nodes.push(json!({"node":id,"turn":null}));
-            if let Some(written) = written {
-                nodes.last_mut().expect("just pushed")["written_ms"] = json!(written);
-            }
-            if let Some(turn) = turn {
-                for node in &mut nodes[unassigned..] {
-                    node["turn"] = json!(turn);
+        if let Some(start) = next.filter(|id| *id >= floor) {
+            let mut statement = self.conn.prepare_cached(
+                "WITH RECURSIVE chain(id,parent,turn,written_ms) AS (
+                    SELECT id,parent,turn,written_ms FROM nodes WHERE id=?1 AND id>=?2
+                    UNION ALL
+                    SELECT n.id,n.parent,n.turn,n.written_ms FROM nodes n JOIN chain c ON n.id=c.parent
+                    WHERE c.parent>=?2
+                 )
+                 SELECT id,parent,turn,written_ms FROM chain LIMIT ?3",
+            )?;
+            let mut rows = statement.query(params![start, floor, limit as i64])?;
+            next = None;
+            while let Some(r) = rows.next()? {
+                let (id, parent, turn, written): (i64, Option<i64>, Option<i64>, Option<i64>) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                nodes.push(json!({"node":id,"turn":null}));
+                if let Some(written) = written {
+                    nodes.last_mut().expect("just pushed")["written_ms"] = json!(written);
                 }
-                unassigned = nodes.len();
+                if let Some(turn) = turn {
+                    for node in &mut nodes[unassigned..] {
+                        node["turn"] = json!(turn);
+                    }
+                    unassigned = nodes.len();
+                }
+                next = parent;
             }
-            next = parent;
-            if nodes.len() == limit {
-                break;
+            if nodes.is_empty() {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
         }
         // Only turn-start nodes carry a turn. A page ending mid-turn takes the
@@ -20764,12 +20817,14 @@ impl Database {
         // nodes of a deleted source.
         if unassigned < nodes.len()
             && let Some(oldest) = nodes.last().and_then(|n| n["node"].as_i64())
-            && let Some(start) = place(&self.conn, oldest)?.and_then(|p| p.start)
-        {
-            let turn: Option<i64> = self
+            && let Some(turn) = self
                 .conn
-                .prepare_cached("SELECT turn FROM nodes WHERE id=?")?
-                .query_row([start], |r| r.get(0))?;
+                .prepare_cached(
+                    "SELECT n.turn FROM lineage l JOIN nodes n ON n.id=l.start WHERE l.node=?",
+                )?
+                .query_row([oldest], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+        {
             for node in &mut nodes[unassigned..] {
                 node["turn"] = json!(turn);
             }
@@ -20780,14 +20835,17 @@ impl Database {
         let mut turns: Vec<i64> = nodes.iter().filter_map(|n| n["turn"].as_i64()).collect();
         turns.sort_unstable();
         turns.dedup();
-        let folders: HashMap<i64, String> = self
-            .conn
-            .prepare_cached(
-                "SELECT id,workspace FROM turns
-                 WHERE id IN (SELECT value FROM json_each(?1)) AND workspace IS NOT NULL",
-            )?
-            .query_map([json!(turns).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let folders: HashMap<i64, String> = if turns.is_empty() {
+            HashMap::new()
+        } else {
+            self.conn
+                .prepare_cached(
+                    "SELECT id,workspace FROM turns
+                     WHERE id IN (SELECT value FROM json_each(?1)) AND workspace IS NOT NULL",
+                )?
+                .query_map([json_ids(&turns)], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
         // A page stays within `HISTORY_PAGE_BYTES` as sent: one whose turns
         // ran in many long folders ends early, from the end the next page
         // continues at (`next_from`, or `next_newer` oldest first). Its
@@ -20856,17 +20914,75 @@ impl Database {
             "next_newer":next_newer,"workspaces":workspaces}),
         )
     }
-    /// The calls the item kept at `node` answers whose scripts ran steps:
-    /// one keyed look. A call a message lifted is named once its wait
-    /// ends, as one not lifted is once it is answered.
-    fn calls_stepped(&self, node: i64) -> Result<Vec<String>> {
+    /// The calls the items kept at `wanted_json` answer whose scripts ran
+    /// steps: one batched keyed look. A call a message lifted is named once
+    /// its wait ends, as one not lifted is once it is answered.
+    fn calls_stepped_batch(&self, wanted_json: &str) -> Result<HashMap<i64, Vec<String>>> {
         let mut stepped = self.conn.prepare_cached(
-            "SELECT c.call_id FROM stepped_calls c WHERE c.node=?
-             AND NOT EXISTS(SELECT 1 FROM processes p WHERE p.turn=c.turn
+            "SELECT c.node,c.call_id FROM json_each(?1) j
+             CROSS JOIN stepped_calls c ON c.node=j.value
+             WHERE NOT EXISTS(SELECT 1 FROM processes p WHERE p.turn=c.turn
                  AND p.call_id=c.call_id AND p.status='running')",
         )?;
-        let calls = stepped.query_map([node], |r| r.get(0))?;
-        Ok(calls.collect::<rusqlite::Result<_>>()?)
+        let mut by_node: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut rows = stepped.query([wanted_json])?;
+        while let Some(r) = rows.next()? {
+            by_node.entry(r.get(0)?).or_default().push(r.get(1)?);
+        }
+        Ok(by_node)
+    }
+    /// Whether every unique node in `wanted` (encoded as `wanted_json`) belongs
+    /// to `head`'s lineage, verified with one batched `lineage` read and one
+    /// descending-depth pass sharing cached skip pointers.
+    fn all_in_lineage(&self, head: Option<i64>, wanted: &[i64], wanted_json: &str) -> Result<bool> {
+        if wanted.is_empty() {
+            return Ok(true);
+        }
+        let Some(head) = head else {
+            return Ok(false);
+        };
+        let Some(top) = place(&self.conn, head)? else {
+            return Ok(false);
+        };
+        if wanted.len() == 1 && wanted[0] == head {
+            return Ok(true);
+        }
+        let mut places = self.conn.prepare_cached(
+            "SELECT l.node,l.parent,l.depth,l.skip FROM json_each(?1) j CROSS JOIN lineage l ON l.node=j.value",
+        )?;
+        let mut cache: HashMap<i64, (Option<i64>, Option<i64>)> =
+            HashMap::with_capacity(wanted.len() + 1);
+        cache.insert(head, (top.parent, top.skip));
+        let mut targets: Vec<(i64, i64)> = Vec::with_capacity(wanted.len());
+        let mut rows = places.query([wanted_json])?;
+        while let Some(r) = rows.next()? {
+            let (node, parent, depth, skip): (i64, Option<i64>, i64, Option<i64>) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            if depth < 1 || depth > top.depth {
+                return Ok(false);
+            }
+            cache.insert(node, (parent, skip));
+            targets.push((depth, node));
+        }
+        if targets.len() != wanted.len() {
+            return Ok(false);
+        }
+        targets.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let (mut cur, mut cur_depth) = (head, top.depth);
+        for (depth, node) in targets {
+            if depth == cur_depth {
+                if node != cur {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if ancestor_cached(&self.conn, &mut cache, cur, cur_depth, depth)? != Some(node) {
+                return Ok(false);
+            }
+            cur = node;
+            cur_depth = depth;
+        }
+        Ok(true)
     }
     /// A page of the steps call `call_id` ran, in the order they were
     /// allowed: each its tool, arguments, and what came of it (`output`
@@ -21014,14 +21130,15 @@ impl Database {
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
         let head = bot.head;
-        for &node in wanted {
-            if !self.in_lineage(head, node)? {
-                return fail("item_not_in_bot_history");
-            }
+        let wanted_json = json_ids(wanted);
+        if !self.all_in_lineage(head, wanted, &wanted_json)? {
+            return fail("item_not_in_bot_history");
         }
         // What the history holds said of each, read for the page at once.
         let (mut related, more) =
             self.relations_on(bot.bot_id, head, wanted, relations::PER_ENTRY)?;
+        // The calls they answer that ran steps, which `step_calls` reads.
+        let mut stepped_by_node = self.calls_stepped_batch(&wanted_json)?;
         let mut items = Vec::new();
         let mut bytes = 0;
         let maximum = crate::output::MAX_EVENT - 1024;
@@ -21030,71 +21147,42 @@ impl Database {
         // A prompt another bot's turn or a named client sent says so. The
         // bound is on the item as read, its pictures left out.
         let mut query = self.conn.prepare_cached(&format!(
-            "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
+            "SELECT n.id,CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
                 s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
-                s.spoken IS NOT NULL
-             FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
-                (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
+                s.spoken IS NOT NULL,cr.facts
+             FROM (SELECT ord,id,{PICTURELESS} AS item,written_ms,message FROM
+                (SELECT j.rowid AS ord,n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message
+                 FROM json_each(?1) j CROSS JOIN nodes n ON n.id=j.value
+                 LEFT JOIN declined d ON d.node=n.id)) n
              LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
-             LEFT JOIN stop_notes x ON x.node=n.id"
+             LEFT JOIN stop_notes x ON x.node=n.id LEFT JOIN cut_replies cr ON cr.node=n.id
+             ORDER BY n.ord"
         ))?;
-        let mut cuts = self
-            .conn
-            .prepare_cached("SELECT facts FROM cut_replies WHERE node=?")?;
-        for &node in wanted {
-            type Row = (
-                Option<Vec<u8>>,
-                Option<String>,
-                Option<i64>,
-                Option<i64>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-                Option<bool>,
-                Option<i64>,
-                Option<String>,
-                bool,
-                bool,
-            );
-            let (
-                raw,
-                from,
-                from_turn,
-                bot_id,
-                origin,
-                person,
-                quotes,
-                written,
-                attached,
-                message,
-                to,
-                stop_note,
-                spoken,
-            ): Row = query.query_row(params![node, maximum as i64], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                    r.get(11)?,
-                    r.get(12)?,
-                ))
-            })?;
-            let mut entry = match raw {
-                Some(raw) => json!({"node":node,"item":serde_json::from_slice::<Value>(&raw)?}),
+        let mut rows = query.query(params![&wanted_json, maximum as i64])?;
+        while let Some(r) = rows.next()? {
+            let node: i64 = r.get(0)?;
+            let mut entry = match r
+                .get_ref(1)?
+                .as_blob_or_null()
+                .map_err(rusqlite::Error::from)?
+            {
+                Some(raw) => json!({"node":node,"item":serde_json::from_slice::<Value>(raw)?}),
                 None => json!({"node":node,"error":"item_too_large"}),
             };
-            // The calls it answers that ran steps, which `step_calls` reads.
-            let stepped = self.calls_stepped(node)?;
-            if !stepped.is_empty() {
+            let from: Option<String> = r.get(2)?;
+            let from_turn: Option<i64> = r.get(3)?;
+            let bot_id: Option<i64> = r.get(4)?;
+            let origin: Option<String> = r.get(5)?;
+            let person: Option<String> = r.get(6)?;
+            let quotes: Option<String> = r.get(7)?;
+            let written: Option<i64> = r.get(8)?;
+            let attached: Option<bool> = r.get(9)?;
+            let message: Option<i64> = r.get(10)?;
+            let to: Option<String> = r.get(11)?;
+            let stop_note: bool = r.get(12)?;
+            let spoken: bool = r.get(13)?;
+            let cut: Option<String> = r.get(14)?;
+            if let Some(stepped) = stepped_by_node.remove(&node) {
                 entry["stepped"] = json!(stepped);
             }
             // When it was written: none for items older than the store
@@ -21115,10 +21203,7 @@ impl Database {
             }
             // A reply the model's output cap cut: what cut it, and what of
             // it was kept beside the item, which the model is not sent.
-            if let Some(facts) = cuts
-                .query_row([node], |r| r.get::<_, String>(0))
-                .optional()?
-            {
+            if let Some(facts) = cut {
                 entry["cut"] = serde_json::from_str(&facts)?;
             }
             if let Some(relations) = related.remove(&node) {
@@ -21150,6 +21235,7 @@ impl Database {
             bytes += size;
             items.push(entry);
         }
+        drop(rows);
         snapshot.commit()?;
         Ok(json!({"items":items}))
     }
@@ -28072,6 +28158,44 @@ fn ancestor(conn: &Connection, node: i64, depth: i64, target: i64) -> Result<Opt
         depth,
         target,
     )
+}
+/// [`ancestor`] sharing previously read `(parent, skip)` entries across walks
+/// within one read transaction.
+fn ancestor_cached(
+    conn: &Connection,
+    cache: &mut HashMap<i64, (Option<i64>, Option<i64>)>,
+    node: i64,
+    depth: i64,
+    target: i64,
+) -> Result<Option<i64>> {
+    ancestor_by(
+        |id| {
+            if let Some(&step) = cache.get(&id) {
+                return Ok(step);
+            }
+            let place = place(conn, id)?.ok_or_else(|| Error::new("storage_error"))?;
+            let step = (place.parent, place.skip);
+            cache.insert(id, step);
+            Ok(step)
+        },
+        node,
+        depth,
+        target,
+    )
+}
+/// Encode node or turn IDs as a compact JSON array for `json_each(?1)`.
+fn json_ids(ids: &[i64]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(ids.len() * 8 + 2);
+    out.push('[');
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{id}");
+    }
+    out.push(']');
+    out
 }
 
 // Last in the file: bench.query_plans audits the statements above the first
