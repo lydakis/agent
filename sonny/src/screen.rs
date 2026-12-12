@@ -1338,6 +1338,24 @@ impl Screen {
         self.go_to = Some((row, above));
     }
 
+    /// Before rewrapping a file, hold the cited line at its current
+    /// offset if still in view. Never jump back after a scroll or find.
+    pub fn hold_line(&mut self, row: usize) {
+        if self.go_to.is_some() || self.finding.is_some() {
+            return;
+        }
+        let view = self.in_view();
+        if let Some((at, _)) = self.shown[..view.end]
+            .iter()
+            .enumerate()
+            .filter(|(_, shown)| shown.first)
+            .nth(row)
+            && at >= view.start
+        {
+            self.show_row(row, at - view.start);
+        }
+    }
+
     /// The view scrolled as little as it takes to show the line `row` of
     /// those pushed and `below` drawn rows under it, or to the top when
     /// that shows it: a picked row in a list.

@@ -2871,10 +2871,15 @@ wrapped over rows comes back as one line, without the bullets and indents
 Sonny drew around it. A click on a web link opens it in the browser, and
 a click on a file opens it in a pane beside the conversation: code in
 syntax colors with its line numbers, at the line the link names
-(`src/main.rs:120`), Markdown as replies read, with its pictures and
-the HTML a README is written with and its math (`$$ … $$`, `\[ … \]`,
-`$…$` and `\(…\)`) drawn as in a reply, and a picture, SVG, Mermaid
-file or HTML page drawn as it looks. Markdown and plain text read at the 100
+(`src/main.rs:120`). A range like `src/main.rs#L40-L44` or a local
+`file://` link ending in `#L40-L44` opens at line 40. The title shows
+`40–44` and the line numbers stay highlighted through line 44, including
+blank lines and wrapped rows. Only lines in the preview are marked.
+
+Without a line number, Markdown opens as it reads in a reply, with its
+pictures, HTML and math (`$$ … $$`, `\[ … \]`, `$…$` and `\(…\)`).
+A picture, SVG, Mermaid file or HTML page opens as it looks.
+Markdown and plain text read at the 100
 columns the conversation is written at; code, pictures, diagrams and
 pages fill the pane. A folder shows as a tree, folders first: a click
 on a folder opens it in place, a chain of folders that each hold only
@@ -3327,6 +3332,8 @@ pictures, and code in syntax colors.
 ![A drag selects two lines and copies them, a double click takes len(values), a triple click a whole line, and the wheel scrolls back](../docs/sonny/fullscreen-copy.gif)
 
 ![A click on calc.py:2 opens calc.py beside the chat at line 2, in syntax colors](../docs/sonny/pane-code.png)
+
+![A click on order.rs#L40-L44 marks the whole range, including a wrapped row and a blank line](../docs/sonny/pane-citation-after.png)
 
 ![A README beside the chat with its logo, a screenshot and a badge's words, from Markdown and HTML pictures](../docs/sonny/pane-readme-pictures.png)
 
