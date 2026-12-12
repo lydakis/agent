@@ -21499,11 +21499,18 @@ impl App {
                     let source = parts.source.clone();
                     match parts.take(at) {
                         parts::Target::File(url) => self.preview_file(&url),
-                        parts::Target::Code(range) => {
-                            // pbcopy can wait; OSC 52 has no receipt. Never
-                            // send these words to the composer or a shell.
-                            tokio::task::spawn_blocking(move || term::copy(&source[range]));
-                            self.notice = Some("copy requested".into());
+                        parts::Target::Code(lines) => {
+                            // pbcopy can wait. Never send these words to
+                            // the composer or a shell.
+                            tokio::task::spawn_blocking(move || {
+                                term::copy(
+                                    &lines
+                                        .into_iter()
+                                        .map(|line| &source[line])
+                                        .collect::<String>(),
+                                )
+                            });
+                            self.notice = Some("copied".into());
                         }
                     }
                 }
@@ -51430,11 +51437,23 @@ mod tests {
         let list::Act::Take(at) = picker.list.event(&pressed(KeyCode::Enter)) else {
             panic!()
         };
-        let parts::Target::Code(range) = picker.take(at) else {
+        let parts::Target::Code(lines) = picker.take(at) else {
             panic!()
         };
-        assert_eq!(&source[range], "  two\n\n");
+        assert_eq!(
+            lines
+                .into_iter()
+                .map(|line| &source[line])
+                .collect::<String>(),
+            "  two\n\n"
+        );
         assert!(app.input.is_empty() && app.staged.is_empty());
+        app.input.set("/parts");
+        app.submit().await;
+        app.beside_done().await;
+        app.key(pressed(KeyCode::Enter)).await;
+        assert_eq!(app.notice.as_deref(), Some("copied"), "as /copy says");
+        assert!(app.parts.is_none() && app.input.is_empty());
         app.input.set("/parts");
         app.submit().await;
         app.zen_view_changed();

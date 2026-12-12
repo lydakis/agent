@@ -2415,12 +2415,17 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   leaves the agents working. An HTML page a reply shows has its file's
   path under it, which opens it in a browser on a click.
 - `/parts` lists local files and fenced code in the last completed reply.
-  Type to narrow, pick with ↑↓, and press Enter to open the file in the pane
-  or copy the block. The footer says which. Esc closes the list. A new reply
-  does not change what you are picking from.
+  Each row leads with the file as cited or the block's first line, then its
+  kind, muted: `file`, the fence's language, or `code`, and `sh · 3 lines`
+  for a block of more than one line. Too narrow, the row is cut at a word and
+  the kind stays. Type to narrow by the row or its kind, pick with ↑↓, and
+  press Enter to open the file in the pane or copy the block, which says
+  `copied`. The footer says which. Esc closes the list. A new reply does not
+  change what you are picking from.
   Code keeps its original indentation and line endings, without the fences.
-  Sonny never runs it. Empty or unfinished blocks, fences inside quotes or
-  lists, and missing files are skipped. The picker checks up to 512 distinct
+  A block in a list item or a quote is copied without the item's indentation
+  or the quote's `>` marks. Sonny never runs it. Empty or unfinished blocks
+  and missing files are skipped. The picker checks up to 512 distinct
   path candidates and lists up to 512 parts; above either limit use `/copy`.
   A remote terminal may not honor clipboard requests.
 
