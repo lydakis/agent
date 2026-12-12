@@ -1751,6 +1751,9 @@ impl Server {
             {
                 self.serving.lock().unwrap().stop(&key());
             }
+            // A script one of whose steps waits on a gate yields for a
+            // message that joined its turn.
+            Some("yield_asked") => crate::exec::yield_now(&key()),
             // A call of Sonny's a message lifted waits on past its turn.
             Some("call_lifted") if event["data"]["waits_for"] == "answer" => {
                 self.serving.lock().unwrap().lifted.insert(key());
@@ -2758,7 +2761,8 @@ async fn script(
             .flatten();
         let lent = json!({"input": input, "bot": bot, "timeout_ms": running(call).as_millis() as u64,
             "whole": whole, "store": client.store().unwrap_or_default()});
-        let answer = crate::link::call(&machine, EXEC, lent, Some(&steps)).await?;
+        let called = crate::link::call(&machine, EXEC, lent, Some(&steps));
+        let answer = crate::exec::yield_lent(&steps, called).await?;
         // Up to megabytes, so off the runtime; its owner's alone, as a
         // file saved here is.
         if let (Some(file), Some(text)) = (whole, answer["whole"].as_str()) {

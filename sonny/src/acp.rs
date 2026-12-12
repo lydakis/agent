@@ -1737,9 +1737,6 @@ impl Session {
                 {
                     asking = Some((client.clone(), bot.clone(), newest));
                 }
-                if let Some(lead) = lead {
-                    follower.adopt_tasks(&agent, client, lead).await;
-                }
             }
             // The lead's open questions are read beside the live follow,
             // not ahead of it: a long-lived lead's week of history takes
@@ -1754,7 +1751,17 @@ impl Session {
                     asker.questions(&agent, client, bot, *newest).await;
                 }
             };
-            tokio::join!(questions, follower.follow(&agent, events));
+            // A partial task list can be retried beside live delivery.
+            let tasks = async {
+                if let (Some(lead), Some((client, _, _))) = (lead, &waiting)
+                    && !asker.adopt_tasks(&agent, client, lead).await
+                    && !client.is_closed()
+                {
+                    tokio::time::sleep(crate::STATUS_AGAIN).await;
+                    asker.adopt_tasks(&agent, client, lead).await;
+                }
+            };
+            tokio::join!(questions, tasks, follower.follow(&agent, events));
         });
         if let Ok(mut old) = session.follower.lock()
             && let Some(old) = old.replace(handle.abort_handle())
@@ -3201,7 +3208,10 @@ impl Session {
     /// after the lead went on to other turns, is put every question still
     /// waiting on the person, however old, as Sonny's windows show them.
     async fn questions(&self, agent: &Arc<Agent>, client: &Arc<Client>, bot: &str, newest: i64) {
-        let (mut open, mut unread) = open_asks(client, bot, newest).await;
+        let Some((mut open, mut unread)) = open_asks(client, bot, newest).await else {
+            self.state.lock().await.heard = None;
+            return;
+        };
         let mut state = self.state.lock().await;
         // What the live follow heard while they were read: one settled
         // meanwhile is not put, and one answered meanwhile waits on that
@@ -3290,9 +3300,14 @@ impl Session {
     /// The lead's tasks that still matter when its session comes, as its
     /// subagents: each running, or with a question open however long it
     /// has been idle.
-    async fn adopt_tasks(self: &Arc<Self>, agent: &Arc<Agent>, client: &Client, lead_id: i64) {
+    async fn adopt_tasks(
+        self: &Arc<Self>,
+        agent: &Arc<Agent>,
+        client: &Client,
+        lead_id: i64,
+    ) -> bool {
         let Ok(tasks) = tasks_of(client, lead_id).await else {
-            return;
+            return false;
         };
         let lead = (self.state.lock().await.bound.as_ref()).map(|b| b.bot.clone());
         let project = lead.as_deref().and_then(project::lead_project);
@@ -3316,7 +3331,8 @@ impl Session {
             }
             _ => None,
         };
-        let asking = asking.unwrap_or_default();
+        let mut complete = true;
+        let mut asking = asking;
         for task in &tasks {
             let Some(name) = task["name"].as_str() else {
                 continue;
@@ -3330,13 +3346,19 @@ impl Session {
             if crate::resolved::done(crate::resolved::closed(task), running) {
                 continue;
             }
-            let waits = !running
-                && (asking.get(name))
-                    .is_some_and(|read| read.as_ref().is_some_and(|read| !read.asks.is_empty()));
-            if running || waits {
-                self.adopt(agent, client, name, None).await;
+            if !running {
+                match asking.as_mut().and_then(|batch| batch.take(name)) {
+                    None => {
+                        complete = false;
+                        continue;
+                    }
+                    Some(read) if read.asks.is_empty() => continue,
+                    Some(_) => {}
+                }
             }
+            self.adopt(agent, client, name, None).await;
         }
+        complete
     }
 
     /// Show `task`, a task the lead started, as the lead session's
@@ -3723,10 +3745,8 @@ async fn open_asks(
     client: &Client,
     bot: &str,
     upto: i64,
-) -> (Vec<asks::Ask>, Vec<(i64, asks::Ask)>) {
-    let Some(read) = crate::needs::scan(client, bot).await else {
-        return Default::default();
-    };
+) -> Option<(Vec<asks::Ask>, Vec<(i64, asks::Ask)>)> {
+    let read = crate::needs::scan_recover(client, bot).await?;
     let in_line = read.in_line.unwrap_or_default();
     let (mut open, mut unread) = (Vec::new(), Vec::new());
     let asked = (read.seen.asks.into_iter())
@@ -3737,7 +3757,7 @@ async fn open_asks(
             None => open.push(ask),
         }
     }
-    (open, unread)
+    Some((open, unread))
 }
 
 /// The turn of `bot`'s newest history node: the one running, or the
@@ -6461,8 +6481,17 @@ mod tests {
         let titles = |asks: Vec<asks::Ask>| -> Vec<String> {
             asks.into_iter().map(|ask| ask.question).collect()
         };
-        assert_eq!(titles(open_asks(&client, "calc.lead", 3).await.0), ["Old?"]);
-        assert!(open_asks(&client, "calc.lead", 1).await.0.is_empty());
+        assert_eq!(
+            titles(open_asks(&client, "calc.lead", 3).await.unwrap().0),
+            ["Old?"]
+        );
+        assert!(
+            open_asks(&client, "calc.lead", 1)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 
     /// A thread that comes is put each question as its card says it, a
@@ -6504,7 +6533,7 @@ mod tests {
             crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
         })
         .await;
-        let (open, unread) = open_asks(&client, "calc.lead", 3).await;
+        let (open, unread) = open_asks(&client, "calc.lead", 3).await.unwrap();
         assert!(unread.is_empty());
         let read: Vec<_> = (open.iter())
             .map(|ask| (ask.question.as_str(), ask.node, ask.deadline))

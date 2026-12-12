@@ -1816,7 +1816,8 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             time.sleep(.05)
         gone = json.loads(self.call('calc.lead', 'exec', '// @exec: {"machine": "laptop"}\ntext(1);'))
         self.assertEqual(gone['error'], 'not_connected')
-        self.assertIn('laptop is not connected; it was last connected', gone['detail'])
+        # It says why: the session that served it ended with its SSH.
+        self.assertIn('laptop is not connected: its SSH session ended; it was last connected', gone['detail'])
 
     def test_a_call_on_the_linked_machine_that_asks_first_asks_the_box_agent_s_gate(self):
         self.linked(approval_mode='prompt')

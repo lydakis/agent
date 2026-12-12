@@ -102,7 +102,7 @@ pub fn pick(title: &str, rows: &[Row], marked: usize, typed: bool) -> Result<Pic
     if let Ok(picked) = &picked {
         let answer = match picked {
             Picked::Row(index) => rows[*index].label.as_str(),
-            Picked::Typed(text) => text.as_str(),
+            Picked::Typed(text) => &shown(text.clone()),
         };
         println!("{BOLD}{title}{RESET} {answer}");
     }
@@ -286,7 +286,7 @@ fn draw(title: &str, rows: &[Row], list: &mut List, hint: Hint, drawn: usize) ->
     }
     out.push_str("\x1b[J");
     let asked = clip(
-        &format!("{title} {}", list.filter),
+        &self::shown(format!("{title} {}", list.filter)),
         columns.saturating_sub(1),
     );
     let at = title.len().min(asked.len());
@@ -317,6 +317,9 @@ fn draw(title: &str, rows: &[Row], list: &mut List, hint: Hint, drawn: usize) ->
         }
         (Hint::Tick, _) => {
             format!("{more}↑↓ pick · space tick · a all · enter choose · esc close")
+        }
+        (Hint::Pick { typed: true }, true) if rows.is_empty() => {
+            "enter choose · esc close".to_owned()
         }
         (Hint::Pick { typed: true }, true) => {
             "nothing listed matches · enter choose what you typed · esc close".to_owned()
