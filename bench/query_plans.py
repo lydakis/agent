@@ -14,8 +14,9 @@ of history reads relations by (`keys`): each node of the page and its
 switch copies, and the sets kept
 for turns a set changed under (`turn_sets`): a row for each such turn
 still running, read at open and when a list is let go, and the forks
-(`forks`), read whole by a page of the relations a pattern names: a row
-for each fork, fewer than the bots the pattern names. Statements inside
+(`forks`), read whole by a page of the relations a prefixless pattern
+names (patterns with a literal prefix seek `bots(name)` and probe
+`forks(bot_id)`). Statements inside
 the one-time migration function are skipped. Exit
 status 1 when any runtime statement scans a table by an unindexed column.
 

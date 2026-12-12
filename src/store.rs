@@ -27,12 +27,12 @@ pub use db::{
     Counts, DENIAL_WINDOW, Database, Decision, Delivery, DetachedRow, Durability, ENV_JSON,
     EVENT_PAGE_KINDS, ElisionPlan, FOLDERS_JSON, Flag, Fork, Gate, Gated, HOLD_MAX_MS, Halt,
     Halted, Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, LostRow, MAX_GATES, Messages,
-    NEVER_ASKS, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Placed, Plan, Planning, ProcessKind,
-    ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim, RelatesTo, Replaced,
-    Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step,
-    StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer,
-    Translation, TurnBudget, TurnOptions, Unproven, UsageQuery, Waiting, Wake, Window, Work,
-    cache_hit, glob, listed_command, share, unserved,
+    NEVER_ASKS, NextReady, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Placed, Plan, Planning,
+    ProcessKind, ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim,
+    RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable,
+    Spend, Started, Step, StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER,
+    TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions, Unproven, UsageQuery,
+    Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, share, unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;
@@ -2467,11 +2467,12 @@ mod tests {
 
     #[tokio::test]
     async fn readers_open_while_reads_wait_and_close_once_idle() {
+        const READERS: usize = 8;
         let path = scratch_path("readers");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let idle = std::time::Duration::from_millis(500);
         let (store, _publications) =
-            Store::open_pooled(&path, 4, idle, Durability::Full, None, None)
+            Store::open_pooled(&path, READERS, idle, Durability::Full, None, None)
                 .await
                 .unwrap();
         let open = |store: &Store| store.stats()["readers"]["open"].as_u64().unwrap();
@@ -2487,11 +2488,11 @@ mod tests {
             }
         };
         assert_eq!(share(&store).await, -(READER_CACHE_KIB as i64));
-        // Four reads that each hold a reader until all four run at once:
-        // the pool opens a reader for each, and they split the budget.
+        // Hold eight reads until they all run at once, so a minimum cache
+        // per reader that exceeds the shared budget would show up.
         let together = |store: &Store| {
-            let gate = Arc::new(Barrier::new(4));
-            let reads: Vec<_> = (0..4)
+            let gate = Arc::new(Barrier::new(READERS));
+            let reads: Vec<_> = (0..READERS)
                 .map(|_| {
                     let (gate, store) = (gate.clone(), store.clone());
                     tokio::spawn(async move {
@@ -2516,11 +2517,12 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), together(&store))
             .await
             .expect("each waiting read gets a reader");
-        assert_eq!(open(&store), 4);
+        assert_eq!(open(&store), READERS as u64);
         let shares = tokio::time::timeout(std::time::Duration::from_secs(10), together(&store))
             .await
             .unwrap();
-        assert_eq!(shares, vec![-(READER_CACHE_KIB as i64) / 4; 4]);
+        let each = (READER_CACHE_KIB / READERS) as i64;
+        assert_eq!(shares, vec![-each; READERS]);
         // Idle past the timeout, the readers past the first close, and the
         // first takes the whole budget back.
         tokio::time::sleep(idle * 3).await;
@@ -2623,16 +2625,25 @@ mod tests {
         // A snapshot holds the counters while the job commits; the worker
         // cannot answer until it lets go.
         let (locked, inside) = std::sync::mpsc::channel();
+        let (inserted, wait) = std::sync::mpsc::channel();
         let counters = store.counters.clone();
         let snapshot = std::thread::spawn(move || {
             let _held = counters.inner.lock().unwrap();
             locked.send(()).unwrap();
+            // Start the measured delay after the insert. On a busy runner
+            // the caller can take the entire delay just to enqueue the job.
+            wait.recv().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(30));
         });
         inside.recv().unwrap();
-        // Nothing holds the worker, so the job may leave its channel before
-        // `queue_labelled` sees it there; wait for the answer alone.
-        store.enqueue("held", None, insert(1)).await.unwrap();
+        store
+            .enqueue("held", None, move |db| {
+                insert(1)(db)?;
+                inserted.send(()).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
         snapshot.join().unwrap();
         let held = &store.stats()["operations"]["held"];
         assert!(held["ran_ms"].as_u64().unwrap() < 30);

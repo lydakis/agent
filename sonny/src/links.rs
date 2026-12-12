@@ -365,10 +365,11 @@ pub fn name_agents(
     let mut lengths: Vec<usize> = set.iter().map(|name| name.len()).collect();
     lengths.sort_unstable_by(|a, b| b.cmp(a));
     lengths.dedup();
-    let mut before = String::new();
+    // What was said before, on this row and those before it: a card of
+    // thousands of rows adds to it, not copies it again for each row.
+    let mut said = String::new();
     let mut out = Vec::new();
     for row in rows {
-        let mut said = before.clone();
         let mut spans = Vec::new();
         let (style, alignment) = (row.style, row.alignment);
         for span in row.spans {
@@ -414,7 +415,8 @@ pub fn name_agents(
             said.push_str(&text);
         }
         // A row's last words may lead to a name the next row starts with.
-        before = format!("{} ", said.trim_end());
+        said.truncate(said.trim_end().len());
+        said.push(' ');
         let mut line = Line::from(spans).style(style);
         line.alignment = alignment;
         out.push(line);
@@ -426,6 +428,10 @@ pub fn name_agents(
 /// on `rows`.
 pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
     let mut links = Agents::new();
+    // Each name's bot, the first listed of a name taking it.
+    let bots: std::collections::HashMap<&str, &str> = (names.iter().rev())
+        .map(|(name, bot)| (name.as_str(), bot.as_str()))
+        .collect();
     for (y, row) in rows.iter().enumerate() {
         let mut column = 0;
         for span in &row.spans {
@@ -436,9 +442,9 @@ pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
             if span.style.fg == Some(Color::Blue)
                 && (!span.style.add_modifier.contains(Modifier::BOLD)
                     || span.style.sub_modifier.contains(Modifier::DIM))
-                && let Some((_, bot)) = names.iter().find(|(name, _)| *name == span.content)
+                && let Some(bot) = bots.get(span.content.as_ref())
             {
-                links.push((y, column as u16, (column + wide) as u16, bot.clone()));
+                links.push((y, column as u16, (column + wide) as u16, (*bot).to_owned()));
             }
             column += wide;
         }
@@ -484,80 +490,6 @@ fn shorten(parts: &mut Vec<Part>, mut lead: usize, mut over: usize) {
     }
 }
 
-/// How many `(root, path)` existence checks are kept cached before evicting.
-const FILE_CACHE_MAX: usize = 2_048;
-/// How long a `(root, path)` existence check stays cached.
-const FILE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Bounded short-TTL cache for `(root, path) -> Option<String>` link checks so
-/// rapid scrolling/streaming over repeated paths avoids redundant `stat()` calls.
-#[derive(Default)]
-struct FileCache {
-    roots: std::collections::HashMap<
-        std::path::PathBuf,
-        std::collections::HashMap<String, (std::time::Instant, Option<String>)>,
-    >,
-    count: usize,
-}
-
-impl FileCache {
-    fn lookup(
-        &mut self,
-        root: &Path,
-        path: &str,
-        now: std::time::Instant,
-        resolve: impl FnOnce() -> Option<String>,
-    ) -> Option<String> {
-        if let Some((at, cached)) = self.roots.get(root).and_then(|inner| inner.get(path))
-            && now >= *at
-            && now.duration_since(*at) < FILE_CACHE_TTL
-        {
-            return cached.clone();
-        }
-        if self.count >= FILE_CACHE_MAX {
-            self.evict(now);
-        }
-        let value = resolve();
-        let inner = self.roots.entry(root.to_path_buf()).or_default();
-        if inner
-            .insert(path.to_owned(), (now, value.clone()))
-            .is_none()
-        {
-            self.count += 1;
-        }
-        value
-    }
-
-    fn evict(&mut self, now: std::time::Instant) {
-        let mut kept = 0usize;
-        self.roots.retain(|_, inner| {
-            inner.retain(|_, (at, _)| now >= *at && now.duration_since(*at) < FILE_CACHE_TTL);
-            kept += inner.len();
-            !inner.is_empty()
-        });
-        if kept >= FILE_CACHE_MAX {
-            self.roots.clear();
-            self.count = 0;
-        } else {
-            self.count = kept;
-        }
-    }
-}
-
-thread_local! {
-    static FILE_CACHE: std::cell::RefCell<FileCache> =
-        std::cell::RefCell::new(FileCache::default());
-}
-
-fn cached_file(
-    root: &Path,
-    path: &str,
-    resolve: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    let now = std::time::Instant::now();
-    FILE_CACHE.with(|cache| cache.borrow_mut().lookup(root, path, now, resolve))
-}
-
 /// Where `word` opens, if it names a file or folder that is there:
 /// relative to `workspace`, absolute, or under `~/`, with any `:LINE`,
 /// `:LINE:COL` or `#L…` after it left off. A `file://` address.
@@ -581,27 +513,14 @@ pub fn file(workspace: &Path, word: &str) -> Option<String> {
     {
         return None;
     }
-    if let Some(rest) = path.strip_prefix("~/") {
-        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-        return cached_file(&home, rest, || {
-            let full = home.join(rest);
-            (full.is_absolute() && full.exists())
-                .then(|| file_url(&full))
-                .flatten()
-        });
+    let full = match path.strip_prefix("~/") {
+        Some(rest) => Path::new(&std::env::var_os("HOME")?).join(rest),
+        None => workspace.join(path),
+    };
+    if !full.is_absolute() || !full.exists() {
+        return None;
     }
-    let rel = Path::new(path);
-    if rel.is_absolute() {
-        return cached_file(Path::new(""), path, || {
-            rel.exists().then(|| file_url(rel)).flatten()
-        });
-    }
-    cached_file(workspace, path, || {
-        let full = workspace.join(path);
-        (full.is_absolute() && full.exists())
-            .then(|| file_url(&full))
-            .flatten()
-    })
+    file_url(&full)
 }
 
 /// Where a `file://` address opens, if the file or folder it names is
@@ -609,24 +528,17 @@ pub fn file(workspace: &Path, word: &str) -> Option<String> {
 /// escapes read back as the path's own characters (an escaped `#` or
 /// `:12` is part of the name, not a line), its `#L…` line kept. An
 /// address on another host opens nothing.
-fn file_address(url: &str) -> Option<String> {
+pub(crate) fn file_address(url: &str) -> Option<String> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if !rest.starts_with('/') {
         return None;
     }
     let (path, line) = crate::pane::file_url(&format!("file://{rest}"))?;
-    let url = match path.to_str() {
-        Some(key) => cached_file(Path::new(""), key, || {
-            path.exists().then(|| file_url(&path)).flatten()
-        })?,
-        None => {
-            if !path.exists() {
-                return None;
-            }
-            file_url(&path)?
-        }
-    };
+    if !path.exists() {
+        return None;
+    }
+    let url = file_url(&path)?;
     Some(match line {
         Some(line) => format!("{url}#L{line}"),
         None => url,
@@ -647,21 +559,56 @@ pub fn file_url(full: &Path) -> Option<String> {
     Some(url)
 }
 
-/// [`file`], with the line `word` names after the path, if any, as
+/// The inclusive, one-based lines named by a local file citation. Keep
+/// only the endpoints, however far apart (or past the preview) they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Citation {
+    pub first: usize,
+    pub last: usize,
+}
+
+impl Citation {
+    /// What follows `#L`. A malformed range opens the file without
+    /// marking an unrelated line.
+    pub fn parse(text: &str) -> Option<Self> {
+        let number = |s: &str| match s.as_bytes().first()? {
+            b'0'..=b'9' => s.parse::<usize>().ok(),
+            _ => None,
+        };
+        let (first, last) = match text.split_once("-L") {
+            Some((a, b)) => (number(a)?, number(b)?),
+            None => {
+                let line = number(text)?;
+                (line, line)
+            }
+        };
+        (first > 0 && first <= last).then_some(Self { first, last })
+    }
+}
+
+impl std::fmt::Display for Citation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.first)?;
+        if self.last != self.first {
+            write!(f, "-L{}", self.last)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`file`], with the lines `word` names after the path, if any, as
 /// `#L…`: where the full screen's preview of it opens.
 pub fn file_line(workspace: &Path, word: &str) -> Option<String> {
     let url = file(workspace, word)?;
-    let line = match word.split_once("#L") {
-        Some((_, line)) => line.split(|c: char| !c.is_ascii_digit()).next(),
-        None => {
-            let numbers: Vec<&str> = (word.rsplit(':'))
-                .take(2)
-                .take_while(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-                .collect();
-            numbers.last().copied()
-        }
+    let line = match word.split_once('#') {
+        Some((_, fragment)) => fragment.strip_prefix('L').and_then(Citation::parse),
+        None => (word.rsplit(':'))
+            .take(2)
+            .take_while(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .last()
+            .and_then(Citation::parse),
     };
-    Some(match line.filter(|line| !line.is_empty()) {
+    Some(match line {
         Some(line) => format!("{url}#L{line}"),
         None => url,
     })
@@ -690,7 +637,7 @@ fn run(row: &[&str], start: usize) -> usize {
 
 /// The address without what ends its sentence: trailing punctuation, and
 /// a closing bracket it does not open.
-fn trim(url: &str) -> String {
+pub(crate) fn trim(url: &str) -> String {
     let mut url = url.to_owned();
     while let Some(last) = url.chars().last() {
         let opens = |open| url.matches(open).count() >= url.matches(last).count();
@@ -1036,10 +983,36 @@ mod tests {
             Some(format!("{main}#L12"))
         );
         assert_eq!(file_line(&dir, "src/main.rs:7"), Some(format!("{main}#L7")));
-        assert_eq!(
-            file_line(&dir, "src/main.rs#L40-L44"),
-            Some(format!("{main}#L40"))
-        );
+        let range = format!("{main}#L40-L44");
+        assert_eq!(file_line(&dir, "src/main.rs#L40-L44"), Some(range.clone()));
+        // Each part of a citation split across rows opens the same range.
+        let (buf, cut) = markdown("See [here](src/main.rs#L40-L44).", 16);
+        let linked = cells(&buf, &cut, |word| file_line(&dir, word));
+        let urls: Vec<_> = linked
+            .iter()
+            .filter_map(|(_, _, cell)| cell.symbol().strip_prefix("\x1b]8;;")?.split('\x1b').next())
+            .collect();
+        assert!(urls.len() >= 3, "{urls:?}");
+        assert!(urls.iter().all(|url| *url == range));
+        for invalid in [
+            "L0",
+            "L1-L0",
+            "L3-L2",
+            "L+2",
+            "L2-L",
+            "L2-L3x",
+            "L1-L18446744073709551616",
+            "L18446744073709551616",
+        ] {
+            assert_eq!(
+                file_line(&dir, &format!("src/main.rs#{invalid}")),
+                Some(main.clone())
+            );
+            assert_eq!(
+                opens(&format!("{main}#{invalid}"), 200),
+                [(2, main.clone())]
+            );
+        }
         assert_eq!(file_line(&dir, "src/main.rs"), Some(main.clone()));
         // A `file://` address opens when its file is there: escapes read
         // back as the name's own characters, its line kept.
@@ -1054,6 +1027,7 @@ mod tests {
         );
         let local = format!("file://localhost{}/src/main.rs", dir.display());
         assert_eq!(opens(&local, 200), [(2, main.clone())]);
+        assert_eq!(opens(&format!("{local}#L40-L44."), 200), [(2, range)]);
         let gone = format!("file://{}/src/gone.rs", dir.display());
         assert!(opens(&format!("see {gone}"), 200).is_empty());
         assert!(opens(&format!("x{main}"), 200).is_empty(), "inside a word");
@@ -1064,6 +1038,10 @@ mod tests {
         std::fs::write(dir.join("report#draft.md"), "").unwrap();
         let hashed = format!("file://{}/report%23draft.md", dir.display());
         assert_eq!(opens(&hashed, 200), [(2, hashed.clone())]);
+        assert_eq!(
+            opens(&format!("{hashed}#L2-L7"), 200),
+            [(2, format!("{hashed}#L2-L7"))]
+        );
         let colon = format!("file://{}/src/main.rs%3A12", dir.display());
         assert!(opens(&colon, 200).is_empty(), "no file is named main.rs:12");
         // A file's `'s` is no part of it, unless its name ends so.
@@ -1130,81 +1108,5 @@ mod tests {
             ["main.rs"],
             "asked again once it was a while"
         );
-    }
-
-    #[test]
-    fn file_cache_hits_expires_after_ttl_and_bounds_entries() {
-        let mut cache = FileCache::default();
-        let root = Path::new("/tmp/root");
-        let t0 = std::time::Instant::now();
-        let mut calls = 0usize;
-        let first = cache.lookup(root, "src/lib.rs", t0, || {
-            calls += 1;
-            Some("file:///tmp/root/src/lib.rs".into())
-        });
-        assert_eq!(first.as_deref(), Some("file:///tmp/root/src/lib.rs"));
-        assert_eq!(calls, 1);
-        // Within TTL: cached hit does not invoke resolver again.
-        let second = cache.lookup(
-            root,
-            "src/lib.rs",
-            t0 + std::time::Duration::from_millis(500),
-            || {
-                calls += 1;
-                None
-            },
-        );
-        assert_eq!(second, first);
-        assert_eq!(calls, 1);
-        // Negative results are cached within TTL too.
-        let miss = cache.lookup(root, "nope.rs", t0, || {
-            calls += 1;
-            None
-        });
-        assert_eq!(miss, None);
-        assert_eq!(calls, 2);
-        let miss2 = cache.lookup(
-            root,
-            "nope.rs",
-            t0 + std::time::Duration::from_millis(500),
-            || {
-                calls += 1;
-                Some("should-not-run".into())
-            },
-        );
-        assert_eq!(miss2, None);
-        assert_eq!(calls, 2);
-        // Past TTL: entry expires and resolver runs again.
-        let refreshed = cache.lookup(root, "src/lib.rs", t0 + FILE_CACHE_TTL, || {
-            calls += 1;
-            None
-        });
-        assert_eq!(refreshed, None);
-        assert_eq!(calls, 3);
-        // Bounded at FILE_CACHE_MAX: inserting past max evicts cleanly.
-        let t1 = t0 + FILE_CACHE_TTL + std::time::Duration::from_secs(1);
-        for i in 0..=FILE_CACHE_MAX + 10 {
-            let _ = cache.lookup(root, &format!("f{i}.rs"), t1, || None);
-        }
-        assert!(cache.count <= FILE_CACHE_MAX);
-    }
-
-    #[test]
-    fn file_lookup_serves_cached_result_without_restatting_within_ttl() {
-        let dir = std::env::temp_dir().join(format!("sonny-link-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ephemeral.rs");
-        std::fs::write(&path, "fn main() {}\n").unwrap();
-        let expected = format!("file://{}/ephemeral.rs", dir.display());
-        assert_eq!(file(&dir, "ephemeral.rs:10"), Some(expected.clone()));
-        // Remove file: within TTL, the cached existence check returns the same URL
-        // without re-statting (and shares the cache across line numbers).
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(file(&dir, "ephemeral.rs:42"), Some(expected));
-        // Clear thread-local cache and verify it now sees the file is gone.
-        FILE_CACHE.with(|cache| *cache.borrow_mut() = FileCache::default());
-        assert_eq!(file(&dir, "ephemeral.rs:42"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

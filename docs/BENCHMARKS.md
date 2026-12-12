@@ -459,7 +459,10 @@ environment and is never printed or stored.
   --out .local/bench/fleet-sonnet-32
 ```
 
-Results are `live_fleet_v1` records with the binary hash. See
+Results are `live_fleet_v1` records with the binary hash. The warmup and
+measured bots all receive `--reasoning` as their CLI effort. Started turns
+count toward overlap until they finish. Only finished turns contribute
+latency. See
 [LIVE_FLEET.md](LIVE_FLEET.md) for the recorded runs and their limits.
 
 ## The 10,000-bot shape
@@ -484,17 +487,21 @@ for completions. Positive values cap outstanding submissions at that value.
 Earlier screens using zero incorrectly serialized submissions; discard those
 zero-limit runs as concurrency evidence. This is a driver correction.
 
-Results use `fleet_screen_v4`: `completed` counts only successful turns,
+Results use `fleet_screen_v5`. The `completed` field counts only successful turns,
 `failed` counts all other terminal outcomes, and `finished` is their sum.
 `turns_per_second` measures successful work; `finished_per_second` includes
 failures. Latency runs from immediately before an accepted submission to the
 controller reader's receipt of its terminal event, including submission
 acknowledgment time and excluding later batch-processing delay. Percentiles
-include all finished outcomes. Earlier v1/v2 latency numbers used batch
-processing time and are not comparable to this boundary. The v4 restart phase
+include all finished outcomes. The controller counts `peak_in_flight` before
+draining each batch of replies. It measures accepted submissions awaiting
+processing, which can exceed simultaneous provider requests.
+Earlier v1/v2 latency numbers used batch
+processing time and are not comparable to this boundary. The v5 restart phase
 holds `min(bots, max-active)` turns open (all bots when the limit is zero),
 waits for process exit before reopening the store, and verifies that every
-submitted bot recovered as interrupted. It works with a single bot and is
+turn held open at the kill continues to completion. Version 4 expected
+interrupted turns. It works with a single bot and is
 independent of reply latency. Its controlled recovery workload differs from
 v1–v3, which tried to kill after half the fleet finished; do not compare their
 restart timings as matched work. Earlier v1 captures named all finished turns
@@ -556,10 +563,25 @@ the pacer, as Bedrock does.
 one daemon against a real provider, resubmitting each bot as soon as its turn
 finishes whatever the outcome. It records completed and failed turns by error
 code per 30 s window with latency percentiles, daemon RSS, threads, and open
-files every 10 s, store growth, and token totals from the turn records.
+files every 10 s, and store growth. The reader timestamps completions, so
+time spent processing earlier replies does not affect the window or latency.
+The last window uses its actual duration. A refused submission ends the run
+because it has no completion event. Fleet, sustained and soak runs use
+nearest-rank percentiles.
+
+At the end of `--minutes` the driver shuts down the daemon without waiting
+for outstanding turns to finish. Only finishes received before the cutoff
+count. The `unfinished` object maps each remaining bot to its message number.
+These turns do not count as failures. The store keeps their history, and
+reopening it can resume work and incur provider charges. After shutdown the
+driver reads `totals` from turns that finished within the window.
+`--keep-turns` prunes older events and tool records. The turn rows used for
+these totals stay in the store.
+
 `--context-items` (default 8) keeps requests the same size as histories grow.
-Paid and explicitly invoked; results are `sustained_v1` records with the
-binary hash. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
+This paid check runs only when invoked. Results use `sustained_v2` and
+include the binary hash. The older `sustained_v1` runs waited for outstanding
+turns and could include later finishes. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
 
 ```sh
 .local/venv/bin/python -m bench.sustained --bots 64 --minutes 5 \

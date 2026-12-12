@@ -19,7 +19,10 @@ mod schema_90;
 use schema_90::Older;
 
 // These tests isolate store contracts; runtime tests cover provider admission.
-fn allow_provider(_: &Bot, _: Option<&str>) -> Result<()> {
+fn allow_provider(bot: &Bot, (_, effort): (Option<&str>, Option<&str>)) -> Result<()> {
+    if let Some(level) = effort {
+        Family::check_effort(bot.family()?.efforts(), level)?;
+    }
     Ok(())
 }
 
@@ -108,6 +111,83 @@ fn result(output: &str) -> Outcome {
         dropped: Vec::new(),
         ends_turn: false,
     }
+}
+
+#[test]
+fn running_context_on_reader_matches_writer_pins_across_commit_and_rollback() {
+    let (mut writer, path) = file_db("reader-running-context-pins");
+    let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+    let v1 = ToolList::new(vec![tool_named("alpha")]).unwrap();
+    let v2 = ToolList::new(vec![tool_named("beta")]).unwrap();
+    let v3 = ToolList::new(vec![tool_named("gamma")]).unwrap();
+    writer.declare_set("shared", &v1, false).unwrap();
+    let sets = vec!["shared".to_owned()];
+    writer
+        .create(
+            "Bob",
+            Some("/synthetic"),
+            Binding {
+                sets: Some(&sets),
+                ..binding()
+            },
+        )
+        .unwrap();
+    let turn = begun(&mut writer, "Bob", "r1");
+    let tool_names = |db: &Database, turn: i64| -> Vec<String> {
+        db.running_context("Bob", turn)
+            .unwrap()
+            .0
+            .declared
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    };
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // An abandoned group that changes the set and pins the running turn must
+    // leave both writer and reader on v1 with no pin.
+    writer.begin_group().unwrap();
+    writer.declare_set("shared", &v2, false).unwrap();
+    assert_eq!(tool_names(&writer, turn), vec!["alpha"]);
+    writer.abandon_group().unwrap();
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // A committed group pins the running turn on v1 while moving the shared
+    // set to v2; the reader sees v1 for the running turn and matches writer.
+    writer.begin_group().unwrap();
+    writer.declare_set("shared", &v2, false).unwrap();
+    writer.commit_group().unwrap();
+    assert_eq!(tool_names(&writer, turn), vec!["alpha"]);
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // A rolled-back atomic finish keeps the pin intact on both writer and reader.
+    writer.begin_group().unwrap();
+    let failed: Result<()> = writer.atomic(|db| {
+        db.finish(turn, None)?;
+        Err(agent_runtime::Error::new("synthetic_rollback"))
+    });
+    assert_eq!(failed.unwrap_err().code, "synthetic_rollback");
+    writer.commit_group().unwrap();
+    assert_eq!(tool_names(&writer, turn), vec!["alpha"]);
+    assert_eq!(tool_names(&reader, turn), vec!["alpha"]);
+
+    // Finishing the turn commits the unpin; the next turn sees v2 on the reader,
+    // and changing the set outside a group pins turn 2 on v2 immediately.
+    writer.begin_group().unwrap();
+    writer.finish(turn, None).unwrap();
+    writer.commit_group().unwrap();
+    assert_eq!(
+        reader.running_context("Bob", turn).err().unwrap().code,
+        "stale_turn"
+    );
+    let turn2 = begun(&mut writer, "Bob", "r2");
+    assert_eq!(tool_names(&reader, turn2), vec!["beta"]);
+    writer.declare_set("shared", &v3, false).unwrap();
+    assert_eq!(tool_names(&reader, turn2), vec!["beta"]);
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -7018,6 +7098,37 @@ fn artifacts_are_scoped_to_the_owning_bot_and_lineage_checks_use_depth() {
 }
 
 #[test]
+fn queued_effort_is_checked_again_against_the_current_binding() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let queue = TurnOptions {
+        model: Some("alias/gpt-6.3-astra".into()),
+        effort: Some("max".into()),
+        delivery: Delivery::Queue,
+        ..Default::default()
+    };
+    let submitted = db
+        .begin("Bob", "r1", "work", false, &queue, |_, (model, effort)| {
+            assert_eq!(model, queue.model.as_deref());
+            assert_eq!(effort, Some("max"));
+            Ok(())
+        })
+        .unwrap();
+    // A reload took away this route's exception. A retry still sees
+    // its original admission; starting it does not use stale options.
+    let retry = db
+        .begin("Bob", "r1", "work", false, &queue, allow_provider)
+        .unwrap();
+    assert_eq!(retry.turn, submitted.turn);
+    assert!(!retry.fresh);
+    assert_eq!(
+        db.start(submitted.turn, allow_provider).unwrap_err().code,
+        "invalid_effort"
+    );
+    assert!(db.inspect("Bob").unwrap().head.is_none());
+}
+
+#[test]
 fn a_turn_runs_at_its_own_effort_or_its_bots() {
     let mut db = db();
     db.create(
@@ -10469,6 +10580,91 @@ fn converse(db: &mut Database, bot: &str, n: usize) {
 }
 
 #[test]
+fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates() {
+    let (mut writer, path) = file_db("reader-window-read");
+    let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+    writer
+        .create("Bob", Some("/synthetic"), binding_for(Family::Responses))
+        .unwrap();
+
+    // First turn: start_locked initializes context_start, so window_read on a
+    // reader needs zero writes and projects effort directly from the CTE.
+    let opts = TurnOptions {
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let turn1 = writer
+        .begin("Bob", "r1", "first prompt", true, &opts, |_, _| Ok(()))
+        .unwrap()
+        .turn;
+    let (w1, next1) = reader
+        .window_read("Bob", 64 << 10, 256, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next1, None);
+    assert_eq!(w1.efforts, vec![(0, Some(Box::from("high")))]);
+    writer
+        .append(turn1, vec![assistant("first reply")], &[], None)
+        .unwrap();
+    writer.finish(turn1, None).unwrap();
+
+    // Second turn fits in the budget: steady-state window_read still returns
+    // next_start == None and reports both turns' efforts in order.
+    let opts2 = TurnOptions {
+        effort: Some("low".into()),
+        ..Default::default()
+    };
+    let turn2 = writer
+        .begin("Bob", "r2", "second prompt", true, &opts2, |_, _| Ok(()))
+        .unwrap()
+        .turn;
+    let (w2, next2) = reader
+        .window_read("Bob", 64 << 10, 256, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next2, None);
+    assert_eq!(
+        w2.efforts,
+        vec![(0, Some(Box::from("high"))), (2, Some(Box::from("low")))]
+    );
+    writer
+        .append(turn2, vec![assistant("second reply")], &[], None)
+        .unwrap();
+    writer.finish(turn2, None).unwrap();
+
+    // Shrinking the budget slides the window: window_read plans a WindowStart
+    // without mutating the store, and set_context_start applies it guardedly.
+    let before_start = reader.context_start("Bob").unwrap();
+    let (slid, planned) = reader
+        .window_read("Bob", 64 << 10, 3, None)
+        .unwrap()
+        .unwrap();
+    let planned = planned.expect("sliding window plans a context_start update");
+    assert_eq!(reader.context_start("Bob").unwrap(), before_start);
+    assert_eq!(slid.ids[0], planned.start);
+    assert_eq!(slid.efforts, vec![(0, Some(Box::from("low")))]);
+
+    // A stale expected_head is ignored by the guard.
+    let mut stale = planned;
+    stale.expected_head += 999;
+    writer.set_context_start("Bob", stale).unwrap();
+    assert_eq!(reader.context_start("Bob").unwrap(), before_start);
+
+    // Matching expected_head and expected_start applies cleanly.
+    writer.set_context_start("Bob", planned).unwrap();
+    assert_eq!(reader.context_start("Bob").unwrap(), Some(planned.start));
+    let (_, steady) = reader
+        .window_read("Bob", 64 << 10, 3, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(steady, None);
+
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn context_windows_start_at_turn_boundaries_and_move_with_hysteresis() {
     let mut db = db();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -11864,6 +12060,137 @@ fn queued_turns_wait_for_the_bot_and_steers_join_the_running_turn() {
 }
 
 #[test]
+fn start_next_ready_claims_in_one_job_and_defers_only_pending_configure() {
+    use agent_runtime::store::NextReady;
+
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    assert!(matches!(
+        db.start_next_ready(|_, _| Ok(())).unwrap(),
+        NextReady::None
+    ));
+
+    // Queue a ready turn (no slot at submit) and a steer behind it;
+    // start_next_ready claims and starts it in one call and reports steers.
+    let queued = db
+        .begin(
+            "Bob",
+            "r1",
+            "queued work",
+            false,
+            &TurnOptions {
+                delivery: Delivery::Queue,
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(queued.status, "ready");
+    db.begin(
+        "Bob",
+        "r2",
+        "steer ahead",
+        false,
+        &TurnOptions {
+            delivery: Delivery::Steer,
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    match db.start_next_ready(|_, _| Ok(())).unwrap() {
+        NextReady::Started { bot, turn, steers } => {
+            assert_eq!((bot.as_str(), turn, steers), ("Bob", queued.turn, true));
+        }
+        _ => panic!("expected Started for Bob"),
+    }
+
+    // Finish Bob's turn and queue work on Carol behind a pending configure:
+    // start_next_ready defers with NextReady::Configure and leaves it ready.
+    db.finish(queued.turn, None).unwrap();
+    db.create("Carol", Some("/synthetic"), binding()).unwrap();
+    let carol_running = begun(&mut db, "Carol", "c1");
+    let pending = db
+        .begin(
+            "Carol",
+            "c2",
+            "after configure",
+            false,
+            &TurnOptions {
+                delivery: Delivery::Queue,
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    db.begin(
+        "Carol",
+        "c3",
+        "steer with effort",
+        false,
+        &TurnOptions {
+            delivery: Delivery::Steer,
+            effort: Some("high".into()),
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    db.finish(carol_running, None).unwrap();
+    // Drain Bob's leftover queued steer first so Carol's ready message is oldest.
+    while let NextReady::Started { turn, .. } = db.start_next_ready(|_, _| Ok(())).unwrap() {
+        db.finish(turn, None).unwrap();
+    }
+    match db.start_next_ready(|_, _| Ok(())).unwrap() {
+        NextReady::Configure { bot, turn } => {
+            assert_eq!((bot.as_str(), turn), ("Carol", pending.turn));
+        }
+        _ => panic!("expected Configure for Carol"),
+    }
+    assert_eq!(db.turn_status("Carol", pending.turn).unwrap(), "ready");
+
+    // Clear Carol's ready turns, then verify validation failures return
+    // NextReady::Failed rather than storage_error.
+    db.end_queued(pending.turn, &agent_runtime::Error::new("cancelled"))
+        .unwrap();
+    while let NextReady::Configure { turn, .. } | NextReady::Started { turn, .. } =
+        db.start_next_ready(|_, _| Ok(())).unwrap()
+    {
+        if db.turn_status("Carol", turn).as_deref() == Ok("ready") {
+            db.end_queued(turn, &agent_runtime::Error::new("cancelled"))
+                .unwrap();
+        } else {
+            db.finish(turn, None).unwrap();
+        }
+    }
+    db.create("Dan", Some("/synthetic"), binding()).unwrap();
+    let dan = db
+        .begin(
+            "Dan",
+            "d1",
+            "bad provider",
+            false,
+            &TurnOptions {
+                delivery: Delivery::Queue,
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    match db
+        .start_next_ready(|_, _| Err(agent_runtime::Error::new("provider_unavailable")))
+        .unwrap()
+    {
+        NextReady::Failed { bot, turn, error } => {
+            assert_eq!(bot, "Dan");
+            assert_eq!(turn, dan.turn);
+            assert_eq!(error.code, "provider_unavailable");
+        }
+        _ => panic!("expected Failed for Dan"),
+    }
+}
+
+#[test]
 fn ready_turns_wait_for_a_slot_and_survive_interrupted_predecessors() {
     let mut db = db();
     db.create("Alice", Some("/synthetic"), binding()).unwrap();
@@ -12404,6 +12731,51 @@ fn steer_batches_bound_count_and_utf8_bytes_without_losing_the_remainder() {
 }
 
 #[test]
+fn a_deletion_is_published_before_a_replacement_in_the_same_commit() {
+    use agent_runtime::store::Publication;
+    let mut db = db();
+    db.create("Source", None, binding()).unwrap();
+    let (first, _) = db
+        .fork(
+            "Source",
+            "Bob",
+            Fork {
+                expire_ms: Some(900_000),
+                ..Fork::default()
+            },
+        )
+        .unwrap();
+    let mut watermark = db.last_event_id().unwrap();
+    let through = watermark;
+    // A rolled back deletion must leave no notice behind.
+    db.begin_group().unwrap();
+    db.delete_bot("Bob").unwrap();
+    db.abandon_group().unwrap();
+    db.begin_group().unwrap();
+    let piece = db
+        .delete_bot_piece("Bob", first.bot_id, Some(first.expires_at.unwrap()), 4)
+        .unwrap();
+    assert_eq!(piece["done"], true);
+    let (second, _) = db.create("Bob", None, binding()).unwrap();
+    db.commit_group().unwrap();
+    let mut seen = Vec::new();
+    db.publish_since(&mut watermark, |publication| {
+        seen.push(publication);
+        true
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            &seen[..],
+            [Publication::Deleted { bot, bot_id, expired: true, through: at }, Publication::Event(created)]
+                if bot == "Bob" && *bot_id == first.bot_id && *at == through
+                    && created["event"] == "created" && created["data"]["bot_id"] == second.bot_id
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
 fn the_worker_publishes_only_what_committed_in_commit_order() {
     use agent_runtime::store::Publication;
     let mut db = db();
@@ -12421,6 +12793,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
         .iter()
         .map(|p| match p {
             Publication::Event(e) => e["event"].as_str().unwrap(),
+            Publication::Deleted { .. } => "deleted",
             Publication::Through(_) => "through",
             Publication::Approval(_) => "approval",
             Publication::Finished { .. } => "finished",
@@ -12483,6 +12856,7 @@ fn the_worker_publishes_only_what_committed_in_commit_order() {
     db.publish_since(&mut watermark, |p| {
         order.push(match p {
             Publication::Event(e) => e["event"].as_str().unwrap().to_owned(),
+            Publication::Deleted { bot_id, .. } => format!("deleted:{bot_id}"),
             Publication::Through(through) => format!("through:{through}"),
             Publication::Approval(a) => format!("approval:{}", a.cursor),
             Publication::Finished { turn, .. } => format!("finished:{turn}"),
@@ -28735,4 +29109,179 @@ fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
         piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
     }
     assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+}
+
+#[test]
+fn next_expiry_handles_empty_expired_future_both_and_deleting() {
+    let mut db = db();
+    // Empty store.
+    assert_eq!(db.next_expiry(1_000).unwrap(), (None, false));
+
+    db.create("src", Some("/synthetic"), binding()).unwrap();
+    converse(&mut db, "src", 1);
+    assert_eq!(db.next_expiry(1_000).unwrap(), (None, false));
+
+    for (name, expire_ms) in [
+        ("f1", 10_000),
+        ("f2", 20_000),
+        ("f3", 30_000),
+        ("f4", 40_000),
+    ] {
+        db.fork(
+            "src",
+            name,
+            Fork {
+                expire_ms: Some(expire_ms),
+                ..Fork::default()
+            },
+        )
+        .unwrap();
+        // Give each fork own turns so `start_delete_bot(..., 1)` leaves it in `deleting`.
+        for n in 1..=3 {
+            converse(&mut db, name, n);
+        }
+    }
+    let at = |db: &Database, name: &str| db.inspect(name).unwrap().expires_at.unwrap();
+    let (t1, t2, t3, t4) = (at(&db, "f1"), at(&db, "f2"), at(&db, "f3"), at(&db, "f4"));
+    assert!(t1 < t2 && t2 < t3 && t3 < t4, "{t1} {t2} {t3} {t4}");
+
+    // Future only.
+    assert_eq!(db.next_expiry(t1 - 1).unwrap(), (Some(t1), false));
+    // Boundary: f1 == now is due; next future is f2.
+    assert_eq!(db.next_expiry(t1).unwrap(), (Some(t2), true));
+    // Both expired (f1, f2) and future (f3, f4).
+    assert_eq!(db.next_expiry(t2 + 1).unwrap(), (Some(t3), true));
+    // Expired only.
+    assert_eq!(db.next_expiry(t4).unwrap(), (None, true));
+    assert_eq!(db.next_expiry(t4 + 10_000).unwrap(), (None, true));
+
+    // Mark earliest due (f1) and earliest future (f3) as deleting: both excluded.
+    for name in ["f1", "f3"] {
+        let (_, piece) = db.start_delete_bot(name, 1).unwrap();
+        assert_eq!(piece["done"], false, "{name} should stay deleting");
+    }
+    // At now=t1, only deleting f1 is <= now, so due=false and next=f2.
+    assert_eq!(db.next_expiry(t1).unwrap(), (Some(t2), false));
+    // At now=t2, f2 is due, deleting f3 is skipped, next=f4.
+    assert_eq!(db.next_expiry(t2).unwrap(), (Some(t4), true));
+    // Mark remaining expiring bots as deleting -> empty result.
+    for name in ["f2", "f4"] {
+        let (_, piece) = db.start_delete_bot(name, 1).unwrap();
+        assert_eq!(piece["done"], false, "{name} should stay deleting");
+    }
+    assert_eq!(db.next_expiry(t2).unwrap(), (None, false));
+}
+
+#[test]
+fn relations_matching_handles_prefix_exact_and_wildcard_with_forks() {
+    let mut db = db();
+    for src in ["p1.src", "p2.src"] {
+        db.create(src, Some("/synthetic"), binding()).unwrap();
+        converse(&mut db, src, 1);
+        let head = db.inspect(src).unwrap().head.unwrap();
+        db.relate(
+            src,
+            head,
+            agent_runtime::store::RelatesTo {
+                kind: "note".into(),
+                node: Some(head),
+                call_id: None,
+                body: Some(json!({"src": src}).to_string()),
+                flag: None,
+            },
+            &format!("rel-{src}"),
+        )
+        .unwrap();
+    }
+    db.fork("p1.src", "p1.fork", Fork::default()).unwrap();
+    db.fork("p1.src", "p1.del", Fork::default()).unwrap();
+    for n in 1..=3 {
+        converse(&mut db, "p1.del", n);
+    }
+    let (_, piece) = db.start_delete_bot("p1.del", 1).unwrap();
+    assert_eq!(piece["done"], false, "p1.del should stay deleting");
+    db.fork("p2.src", "p2.fork", Fork::default()).unwrap();
+    db.fork("p1.src", "other.fork", Fork::default()).unwrap();
+
+    let kinds = vec!["note".to_owned()];
+    let bots_in = |pattern: &str| {
+        let page = db.relations(pattern, &kinds, None, None, 64).unwrap();
+        let mut bots: Vec<String> = page["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["bot"].as_str().unwrap_or(pattern).to_owned())
+            .collect();
+        bots.sort();
+        bots
+    };
+
+    // Prefix glob seeks bots(name) and includes forks in p1.*, excluding deleting.
+    assert_eq!(bots_in("p1.*"), vec!["p1.fork", "p1.src"]);
+    assert_eq!(bots_in("p2.*"), vec!["p2.fork", "p2.src"]);
+    assert_eq!(bots_in("other.*"), vec!["other.fork"]);
+    // Exact name lookup (single-bot path).
+    assert_eq!(bots_in("p1.fork"), vec!["p1.fork"]);
+    // Wildcard and prefixless glob scan forks directly.
+    assert_eq!(
+        bots_in("*"),
+        vec!["other.fork", "p1.fork", "p1.src", "p2.fork", "p2.src"]
+    );
+    assert_eq!(bots_in("*.fork"), vec!["other.fork", "p1.fork", "p2.fork"]);
+}
+
+#[test]
+fn page_without_records_resolves_shared_tool_lists_for_tool_choice_bots() {
+    let mut db = db();
+    let make = |name: &str| Declared {
+        name: name.into(),
+        description: format!("{name} tool"),
+        parameters: json!({"type":"object"}),
+        result: "ok".into(),
+        inherit: Inherit::All,
+        answered_by: None,
+        expire_ms: None,
+        grammar: None,
+        steps: false,
+        gate_daemon_steps: false,
+        yields: false,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    let set_tools = ToolList::new(vec![make("shared_set_tool")]).unwrap();
+    db.declare_set("core", &set_tools, true).unwrap();
+    let own_a = ToolList::new(vec![make("own_a")]).unwrap();
+    let own_b = ToolList::new(vec![make("own_b")]).unwrap();
+    let sets = vec!["core".to_owned()];
+
+    for i in 0..8 {
+        let mut b = binding();
+        b.declared = Some(if i % 2 == 0 { &own_a } else { &own_b });
+        b.sets = Some(&sets);
+        db.create(&format!("w{i:02}"), Some("/synthetic"), b)
+            .unwrap();
+    }
+
+    // Drop local references so weak ToolList interning does not mask DB reloads.
+    drop(own_a);
+    drop(own_b);
+
+    let light = db.list(None, 32, None, false, None, false, None).unwrap();
+    let full = db.records(None, 32, None, false, false).unwrap();
+    let light_bots = light["bots"].as_array().unwrap();
+    let full_bots = full["bots"].as_array().unwrap();
+    assert_eq!(light_bots.len(), 8);
+    assert_eq!(full_bots.len(), 8);
+    for (i, (l, f)) in light_bots.iter().zip(full_bots.iter()).enumerate() {
+        assert_eq!(l["declared_digest"], f["declared_digest"], "bot {i}");
+        assert!(l["declared_digest"].as_str().is_some(), "bot {i}");
+        assert_eq!(l["sets"], json!(["core"]), "bot {i}");
+        let want = if i % 2 == 0 {
+            json!(["shared_set_tool", "own_a"])
+        } else {
+            json!(["shared_set_tool", "own_b"])
+        };
+        assert_eq!(f["declared"], want, "bot {i}");
+    }
 }

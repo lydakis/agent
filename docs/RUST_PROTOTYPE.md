@@ -788,6 +788,35 @@ A model reference is `PROVIDER/MODEL`. A provider spec is
 | `responses` | OpenAI Responses API, streaming SSE | `openai` → `https://api.openai.com/v1`, `OPENAI_API_KEY`; `openrouter` → `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`; `chatgpt` → `https://api.openai.com/v1`, the ChatGPT plan login `agent login chatgpt` saved; `bedrock-openai` → `https://bedrock-mantle.{region}.api.aws/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK`; `bedrock-openai-runtime` → `https://bedrock-runtime.{region}.amazonaws.com/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 | `anthropic` | Anthropic Messages API, streaming SSE | `anthropic` → `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`; `bedrock` → `https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 
+**GPT-6.3 Astra** (reviewed 2026-12-12). The exact id is
+`openai/gpt-6.3-astra` or `chatgpt/gpt-6.3-astra` at the OpenAI endpoint,
+and `openrouter/openai/gpt-6.3-astra` at OpenRouter. All three take the
+additional fixed effort `max`. Fast (`service_tier: priority`) is in the
+built-in list for the first two only; no built-in Ultrafast. Sources:
+[OpenAI model card](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and [Fast](https://developers.openai.com/api/docs/guides/fast-mode),
+[Codex catalog](https://github.com/openai/codex/blob/90404dfbbcb0f7e4f277a34cf47c63aa71b6f60b/codex-rs/models-manager/models.json)
+for the ChatGPT defaults, not a promise of
+[plan access](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference),
+and [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
+(`reasoning.supported_efforts`; its separate batch-only entries are not
+listed as Responses models). [Bedrock](BEDROCK.md#gpt-63-astra) has
+different ids and no such options by default. No Persistent mode, audio
+or video input here; Persistent is not an effort level.
+
+Protocol 126: `ready.providers.NAME.model_efforts` and the same field in
+`provider_models` map exact model ids to the full allowed effort list
+where it differs from `efforts`. Look up the entire id after the first
+slash. This describes request options, not which ids an account lists.
+The new options require the canonical HTTPS endpoint on every instance
+of a binding, independent of its name. Keep accounts that serve different
+models under separate names: discovery asks the first instance.
+The daemon checks an override with the model and effort it would use,
+including an inherited effort. When moving from a bot at `max` to a model
+without it for a turn, pass an effort that model takes. A queued turn
+checks again at start. An incompatible fallback or summarizer call fails
+rather than sending an unsupported level.
+
 A Responses request carries the bot's instructions as the input's first
 item, a `developer` message, rather than in the top-level `instructions`
 field: from GPT-6.2 on, OpenAI places that field after the input, outside
@@ -843,7 +872,7 @@ its own order: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (with
 binding and waited on at most three seconds. Keys the CLI cannot resolve
 by then (no login yet, an expired SSO session, a stalled CLI) do not stop
 the daemon: the binding's `ready.providers` entry (its `family`, `url`,
-`transport`, the `efforts` its family takes, `speeds`, the models its
+`transport`, its default `efforts`, `model_efforts` exceptions, `speeds`, the models its
 built-in list names with the tiers each serves faster than standard, and
 whether it offers `web_search`) carries `unresolved` with
 the reason (its detail clipped to 200 bytes), and its next call resolves
@@ -1039,7 +1068,7 @@ to recognize arbitrary encodings of secrets or unknown credentials.
 History items are stored in the family's native encoding and streamed into
 requests by reference, without translation. A bot is therefore bound to its
 provider family at creation; `create` accepts `model`, `instructions`, and
-`effort` (`low`, `medium`, `high`, `xhigh`, and on Anthropic `max`), and a
+`effort` (`low`, `medium`, `high`, `xhigh`, and on Anthropic and supported GPT-6.3 Astra routes `max`), and a
 fork inherits its source's binding.
 A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
@@ -1301,8 +1330,8 @@ holds (schema 113: the prompt node keeps its turn's effort, so a fork keeps
 it after its source is deleted), the same every time, so they stay in place.
 On a model that takes marks, a window and a summary's copy of it keep room
 for its marks within `context_bytes` and `context_items`, each at the
-longest mark's size. A level the model's family does not take, as `max`
-from before a switch to Responses, runs at the bot's own. A prompt from
+longest mark's size. A historical level the current model does not take,
+as `max` from before a switch to GPT-6.2 Astra, runs at the bot's own. A prompt from
 before schema 113 holds no effort and gets no mark, as its request had
 none; the migration gives a turn still running or parked its own. Other models, a
 fallback to one, and a bot without an effort of its own run the turn at its
@@ -1807,7 +1836,8 @@ does not, and each is one op:
   10 seconds each and 15 for the whole request) and
   answers `providers.NAME.models` as `{id, name?, context_tokens?,
   output_tokens?}`, or `providers.NAME.error` for a provider that would not
-  list, each with `providers.NAME.family` and `providers.NAME.efforts` as the
+  list, each with `providers.NAME.family`, `providers.NAME.efforts` and
+  `providers.NAME.model_efforts` as the
   daemon binds it now, and a listing that answered with
   `providers.NAME.speeds`: `ready`'s, with what the listing says of the
   tiers of the models it offers over them (an entry's `service_tiers`, as
@@ -3303,7 +3333,11 @@ deleted once idle:
   `inspect` reports the status. Shutdown cancels and awaits pending retention
   tasks before closing outputs; committed pieces remain. Whether shutdown
   or a crash interrupts deletion, the next open finishes it before readiness. Live
-  followers receive a non-durable `deleted` notification. `agent rm --bot`.
+  followers receive a non-durable `deleted` notification with the old
+  identity's `bot` and `bot_id` at the top level. The publisher sends it
+  before a replacement's `created` or `forked` event, even when they share a
+  commit. A follow that already replayed the replacement skips the old
+  notice. `agent rm --bot`.
   The first piece marks the bot's original event range as a possible replay
   gap for both bot and global followers. Reads between pieces therefore
   report `pruned_before` even before every event in that range is removed.

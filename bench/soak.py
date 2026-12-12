@@ -33,7 +33,7 @@ from pathlib import Path
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bench.fleet_screen import percentile  # noqa: E402
+from bench.events import percentiles  # noqa: E402
 from bench.runtime_client import Client  # noqa: E402
 from bench.socket_client import Connection  # noqa: E402
 from bench.soak_followers import JournalFollower, SlowFollower  # noqa: E402
@@ -393,17 +393,18 @@ class Soak:
         cut_off = {}
         for (_, bot), turn in zip([b for b in self.bots if b[0] == 'plain'][:16], held):
             if turn:
-                status = self.control.request('turns', bot=bot)['result']['turns'][-1]['status']
+                status = self.control.request('turns', bot=bot, newest=True, limit=1)['result']['turns'][0]['status']
                 cut_off[status] = cut_off.get(status, 0) + 1
         self.control.request('shutdown')
         self.client.close()
+        times = percentiles(self.turn_ms)
         return {'schema': 'soak_v3', 'created_at': datetime.now(timezone.utc).isoformat(),
                 'binary_sha256': file_hash(self.binary), 'minutes': self.minutes, 'roles': ROLES,
                 'counts': self.counts, 'errors': self.errors, 'provider_requests': self.server.requests,
                 'turn_ms': {'boundary': 'before_submit_to_terminal_receive',
-                            'p50': round(percentile(self.turn_ms, .5) or 0), 'p95': round(percentile(self.turn_ms, .95) or 0),
+                            'p50': round(times['p50'] or 0), 'p95': round(times['p95'] or 0),
                             'max': round(max(self.turn_ms) if self.turn_ms else 0), 'n': len(self.turn_ms)},
-                'cancel_ms': {'p50': round(percentile(self.cancel_ms, .5) or 0), 'max': round(max(self.cancel_ms) if self.cancel_ms else 0),
+                'cancel_ms': {'p50': round(percentiles(self.cancel_ms)['p50'] or 0), 'max': round(max(self.cancel_ms) if self.cancel_ms else 0),
                               'n': len(self.cancel_ms)},
                 'follower_mismatches': mismatches, 'slow_followers': slow_status, 'in_flight_at_end': len(self.in_flight),
                 'unfinished_after_drain': unfinished,

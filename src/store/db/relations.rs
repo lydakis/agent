@@ -854,26 +854,41 @@ impl Database {
         }
         let snapshot = self.conn.unchecked_transaction()?;
         // The forks the pattern names, by the bot each reads the relations
-        // of, up to the newest when it forked: read whole, as there are
-        // fewer forks than bots a pattern names.
+        // of, up to the newest when it forked. When the pattern has a literal
+        // prefix, seek directly into `bots(name)` and probe `forks(bot_id)` so
+        // prefix patterns do not scan every fork in the store; without a
+        // prefix, scan `forks` directly rather than every bot.
+        let prefix = super::glob_prefix(pattern);
         let mut forks: HashMap<i64, Vec<Reader>> = HashMap::new();
-        let mut forked = self.conn.prepare_cached(
-            "SELECT forks.source,forks.upto,b.name,b.head FROM forks JOIN bots b ON b.id=forks.bot_id
-             WHERE b.name GLOB ?1 AND b.status!='deleting'",
-        )?;
-        let rows = forked.query_map([pattern], |r| {
+        let read_fork = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, Reader)> {
             Ok((
-                r.get::<_, i64>(0)?,
+                r.get(0)?,
                 Reader {
                     upto: r.get(1)?,
                     name: r.get(2)?,
                     head: r.get(3)?,
                 },
             ))
-        })?;
-        for row in rows {
-            let (source, reader) = row?;
-            forks.entry(source).or_default().push(reader);
+        };
+        if prefix.is_empty() {
+            let mut forked = self.conn.prepare_cached(
+                "SELECT forks.source,forks.upto,b.name,b.head FROM forks JOIN bots b ON b.id=forks.bot_id
+                 WHERE b.name GLOB ?1 AND b.status!='deleting'",
+            )?;
+            for row in forked.query_map([pattern], read_fork)? {
+                let (source, reader) = row?;
+                forks.entry(source).or_default().push(reader);
+            }
+        } else {
+            let mut forked = self.conn.prepare_cached(
+                "SELECT forks.source,forks.upto,b.name,b.head FROM forks JOIN bots b ON b.id=forks.bot_id
+                 WHERE b.name >= ?2 AND b.name < ?2 || CAST(x'ff' AS TEXT)
+                   AND b.name GLOB ?1 AND b.status!='deleting'",
+            )?;
+            for row in forked.query_map([pattern, prefix], read_fork)? {
+                let (source, reader) = row?;
+                forks.entry(source).or_default().push(reader);
+            }
         }
         // Who reads each bot's relations, looked up as a relation of it
         // comes: the bot, if the pattern names it, and its forks.

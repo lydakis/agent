@@ -305,19 +305,37 @@ struct Fed(Feed, Option<tokio::sync::OwnedSemaphorePermit>);
 struct Feeder {
     send: mpsc::UnboundedSender<Fed>,
     room: std::sync::Arc<tokio::sync::Semaphore>,
+    wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl Feeder {
+    #[cfg(test)]
     fn new() -> (Self, mpsc::UnboundedReceiver<Fed>) {
+        Self::with_wake(None)
+    }
+
+    fn with_wake(
+        wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    ) -> (Self, mpsc::UnboundedReceiver<Fed>) {
         let (send, feed) = mpsc::unbounded_channel();
         let room = tokio::sync::Semaphore::new(agent_client::QUEUE_BYTES);
         let room = std::sync::Arc::new(room);
-        (Feeder { send, room }, feed)
+        (Feeder { send, room, wake }, feed)
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
+        }
     }
 
     /// Send what answers a read of the follow's own.
     fn send(&self, feed: Feed) -> Result<(), mpsc::error::SendError<Fed>> {
-        self.send.send(Fed(feed, None))
+        let sent = self.send.send(Fed(feed, None));
+        if sent.is_ok() {
+            self.wake();
+        }
+        sent
     }
 
     /// Send what an event of `bytes`, as it came, brings, once the view
@@ -328,7 +346,11 @@ impl Feeder {
             room = self.room.clone().acquire_many_owned(Self::size(bytes)) => room.ok(),
             _ = self.send.closed() => return false,
         };
-        self.send.send(Fed(feed, room)).is_ok()
+        let sent = self.send.send(Fed(feed, room)).is_ok();
+        if sent {
+            self.wake();
+        }
+        sent
     }
 
     /// Room for an event of `bytes` the follow holds back a while before
@@ -342,7 +364,11 @@ impl Feeder {
 
     /// Send what an event brings with the room held for it.
     fn held(&self, feed: Feed, room: tokio::sync::OwnedSemaphorePermit) -> bool {
-        self.send.send(Fed(feed, Some(room))).is_ok()
+        let sent = self.send.send(Fed(feed, Some(room))).is_ok();
+        if sent {
+            self.wake();
+        }
+        sent
     }
 
     fn size(bytes: usize) -> u32 {
@@ -787,16 +813,6 @@ pub struct View {
     person: Glide,
     /// When the stars last set off for new places.
     moved: Option<Instant>,
-    /// Whether any star is still gliding toward its goal (`t < 1.0`).
-    gliding: bool,
-    /// Bumped whenever agents' state or positions change, invalidating frame caches.
-    agents_rev: u64,
-    /// Monotonic revision assigned to each recomputed `shown_cache`.
-    next_shown_rev: u64,
-    shown_cache: Option<ShownCache>,
-    cloud_cache: Option<CloudCache>,
-    list_cache: Option<ListCache>,
-    footer_counts: Option<(u64, [usize; 5])>,
     /// The pane is too small for the sky, so it shows the list.
     listing: bool,
     down: Option<String>,
@@ -853,47 +869,9 @@ pub struct View {
     /// The stars still setting, by agent, and since when: a few at most,
     /// so a frame with none looks at no agent for them.
     settings: Vec<(usize, Instant)>,
-}
-
-/// How long an agent's glow stays above 0.08 (`0.5^(t / HALF_LIFE) == 0.08`),
-/// conservative by ~1ms so cached states expire before or at the transition.
-const GLOW_REST: Duration = Duration::from_millis(3_278);
-/// How long a non-zero glow or warmth stays strictly positive in f32
-/// (`0.5^(100 / 0.9) > 0`).
-const GLOW_ALIVE: Duration = Duration::from_secs(100);
-
-struct ShownCache {
-    rev: u64,
-    agents_rev: u64,
-    room: usize,
-    always: [Option<usize>; 4],
-    cached_now: Instant,
-    valid_until: Option<Instant>,
-    shown: Vec<bool>,
-    shown_list: Vec<usize>,
-    arm_sizes: HashMap<usize, usize>,
-}
-
-struct CloudCache {
-    agents_rev: u64,
-    shown_rev: u64,
-    dims: (usize, usize),
-    clock: i64,
-    next_clock: Option<i64>,
-    cached_now: Instant,
-    next_glow_end: Option<Instant>,
-    cells: Vec<(usize, u8, Ink)>,
-    clouds: Vec<(usize, (f32, f32))>,
-}
-
-struct ListCache {
-    agents_rev: u64,
-    picked: Option<usize>,
-    rows: usize,
-    cached_now: Instant,
-    valid_until: Option<Instant>,
-    listed: usize,
-    kept: Vec<(usize, usize)>,
+    /// Optional notifier woken when feed messages arrive, so Sonny does not
+    /// have to poll an idle sky at high frequency.
+    wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 /// What the haiku's file work sends back, none of it on the thread that
@@ -1220,10 +1198,27 @@ impl Drop for View {
 
 impl View {
     pub fn open(socket: PathBuf, store: PathBuf) -> Self {
-        let (send, feed) = Feeder::new();
+        Self::open_with_wake(socket, store, None)
+    }
+
+    pub fn open_waking(
+        socket: PathBuf,
+        store: PathBuf,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self::open_with_wake(socket, store, Some(wake))
+    }
+
+    fn open_with_wake(
+        socket: PathBuf,
+        store: PathBuf,
+        wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    ) -> Self {
+        let (send, feed) = Feeder::with_wake(wake.clone());
         let task = tokio::spawn(follow(socket.clone(), store.clone(), send));
         let mut view = Self::with(socket, feed, task);
         view.resolved = store;
+        view.wake = wake;
         view
     }
 
@@ -1289,13 +1284,6 @@ impl View {
             hits: Vec::new(),
             person: Glide::default(),
             moved: None,
-            gliding: false,
-            agents_rev: 0,
-            next_shown_rev: 0,
-            shown_cache: None,
-            cloud_cache: None,
-            list_cache: None,
-            footer_counts: None,
             listing: false,
             down: None,
             replay: None,
@@ -1321,11 +1309,8 @@ impl View {
             bookings: HashMap::new(),
             told: HashMap::new(),
             settings: Vec::new(),
+            wake: None,
         }
-    }
-
-    fn dirty(&mut self) {
-        self.agents_rev = self.agents_rev.wrapping_add(1);
     }
 
     /// Stop following while the view is put aside, so nothing piles up
@@ -1349,7 +1334,7 @@ impl View {
     fn restart(&mut self) {
         self.task.abort();
         self.scans = None;
-        let (send, feed) = Feeder::new();
+        let (send, feed) = Feeder::with_wake(self.wake.clone());
         self.feed = feed;
         self.task = match &mut self.replay {
             Some(replay) => {
@@ -1369,6 +1354,7 @@ impl View {
         self.ready = false;
         self.unread.clear();
         self.reread.clear();
+        self.asked_stirred.clear();
         self.filling.clear();
         self.down = None;
         // The new connection's greeting says whether it still hangs.
@@ -1386,12 +1372,6 @@ impl View {
         self.sent.clear();
         self.settings.clear();
         self.laid = false;
-        self.gliding = false;
-        self.shown_cache = None;
-        self.cloud_cache = None;
-        self.list_cache = None;
-        self.footer_counts = None;
-        self.dirty();
         self.sparks.clear();
     }
 
@@ -1420,6 +1400,71 @@ impl View {
     /// follows again.
     pub fn down(&self) -> bool {
         self.down.is_some()
+    }
+
+    /// Whether anything in the sky is animating at `now` (glides, sparks,
+    /// ripples, twinkles, glows, breathing working stars, pulses, cord,
+    /// haiku streaming/fading, setting stars, opening, or an active replay).
+    pub fn moving(&self, now: Instant) -> bool {
+        if self.opening()
+            || !self.feed.is_empty()
+            || !self.heard.1.is_empty()
+            || self.replay.as_ref().is_some_and(|replay| replay.playing)
+            || !self.sparks.is_empty()
+            || self
+                .moved
+                .is_some_and(|at| now.saturating_duration_since(at) < GLIDE)
+            || self.cord.is_some()
+            || self.fading.is_some()
+            || !self.settings.is_empty()
+            || self
+                .verse
+                .as_ref()
+                .is_some_and(|verse| self.verse_moving(verse, now))
+        {
+            return true;
+        }
+        self.agents.iter().any(|agent| {
+            agent.in_sky()
+                && (agent.running.is_some()
+                    || agent
+                        .ripple
+                        .is_some_and(|(at, _)| now.saturating_duration_since(at) < RIPPLE)
+                    || agent
+                        .twinkle
+                        .is_some_and(|(at, _, _)| now.saturating_duration_since(at) < TWINKLE)
+                    || agent
+                        .fired
+                        .is_some_and(|at| now.saturating_duration_since(at) < TICK_FLASH)
+                    || (agent.state() == Some(State::NeedsYou)
+                        && agent.asked.is_some_and(|at| {
+                            crate::look::beating(now.saturating_duration_since(at))
+                        }))
+                    || agent.glow(now) > 0.08
+                    || agent.heated.is_some_and(|at| {
+                        0.5f32.powf(now.saturating_duration_since(at).as_secs_f32() / HALF_LIFE)
+                            > 0.08
+                    }))
+        })
+    }
+
+    fn verse_moving(&self, verse: &Verse, now: Instant) -> bool {
+        if now < verse.from {
+            return true;
+        }
+        let t = match (verse.story, &self.replay) {
+            (Some(at), Some(replay)) => ((replay.at - at as f64) / 1000.0).max(0.0) as f32,
+            _ => now.saturating_duration_since(verse.from).as_secs_f32(),
+        };
+        let mut word = 0usize;
+        let mut last = 0.0f32;
+        for (row, line) in verse.lines.iter().enumerate() {
+            for _ in line.split_whitespace() {
+                last = word as f32 * WORD + row as f32 * LINE_BREATH;
+                word += 1;
+            }
+        }
+        t < last + LINE_BREATH
     }
 
     /// Take what the follow brought, and let what landed light up.
@@ -1508,7 +1553,6 @@ impl View {
                                 last["status"] == "failed" && last["error"] != "empty_completion";
                         }
                     }
-                    self.dirty();
                 }
                 Feed::Past(event) => self.event(&event, now, false),
                 Feed::Talked(talked) => self.talked(talked, now),
@@ -1533,10 +1577,13 @@ impl View {
                         if agent.gone {
                             continue;
                         }
-                        // The same ended turn is the same question: one
-                        // that ran none since is not read again.
-                        let kept = (self.kept.get(&name)).filter(|(turn, _)| {
-                            agent.running.is_none() && agent.ended == Some(*turn)
+                        // A lead can withdraw a question, or an answer
+                        // wait in line, without advancing the task's turn.
+                        // Only a negative read is reusable at that turn.
+                        let kept = (self.kept.get(&name)).filter(|(turn, seen)| {
+                            agent.running.is_none()
+                                && agent.ended == Some(*turn)
+                                && seen.asks.is_empty()
                         });
                         if let Some((_, seen)) = kept {
                             known.push((name, seen.clone()));
@@ -1576,12 +1623,11 @@ impl View {
                     for (name, seen) in known {
                         self.answered(&name, seen.into());
                     }
-                    self.dirty();
                 }
                 Feed::Scans(scans) => self.scans = Some(scans),
-                // Read as of when it was asked: what an event since left
-                // unsure is read again when its turn ends.
-                Feed::Asked(name, turn, Some(seen), ran) => {
+                // One read outstanding per agent: the generation it
+                // started at still belongs to this result.
+                Feed::Asked(name, turn, seen, ran) => {
                     // An answer came or went in its line since the read was
                     // asked for: what was read is older, and read again.
                     let asked = self.asked_stirred.remove(&name);
@@ -1598,6 +1644,11 @@ impl View {
                             continue;
                         }
                     }
+                    let Some(seen) = seen else {
+                        self.unread.remove(&name);
+                        self.filling.remove(&name);
+                        continue;
+                    };
                     // Read while its turn ran, it holds that turn only so
                     // far: what came after, an answer taken in, is unread.
                     // Ended since, it is read on from there now, and shown
@@ -1635,11 +1686,6 @@ impl View {
                     }
                     self.kept_from = Some(from);
                 }
-                Feed::Asked(name, _, None, _) => {
-                    self.asked_stirred.remove(&name);
-                    self.unread.remove(&name);
-                    self.filling.remove(&name);
-                }
                 Feed::Live(event) => {
                     self.live = true;
                     self.event(&event, now, true);
@@ -1658,9 +1704,14 @@ impl View {
                         let ran = self.agents[at].running.is_some();
                         for (name, turn) in due {
                             let stirred = self.agents[at].waits.stirred(&name);
-                            if let Some(scans) = &self.scans {
-                                self.asked_stirred.entry(name.clone()).or_insert(stirred);
-                                let _ = scans.send((name, turn, ran));
+                            // A newer event makes the in-flight read
+                            // retry. Don't let a second queued result
+                            // consume that retry's generation.
+                            if let Some(scans) = &self.scans
+                                && !self.asked_stirred.contains_key(&name)
+                                && scans.send((name.clone(), turn, ran)).is_ok()
+                            {
+                                self.asked_stirred.insert(name, stirred);
                             }
                         }
                     }
@@ -1674,7 +1725,6 @@ impl View {
                     }
                     if let Some(at) = self.agent(&name) {
                         self.agents[at].set_model(&model);
-                        self.dirty();
                     }
                 }
                 Feed::Ready => (self.live, self.ready) = (true, true),
@@ -1934,7 +1984,6 @@ impl View {
             let agent = &mut self.agents[by];
             (agent.lit, agent.heated, agent.flash) = (Some(now), Some(now), None);
             agent.heat = agent.warmth(now) + 1.0;
-            self.dirty();
             self.sparks.push(Spark {
                 from: End::Agent(by),
                 to: End::Tick(to),
@@ -2187,7 +2236,6 @@ impl View {
         for agent in &mut self.agents {
             agent.setting = false;
         }
-        self.dirty();
     }
 
     /// Let removed agents go for good, and whatever pointed at them.
@@ -2238,7 +2286,6 @@ impl View {
             .map(|(at, agent)| (agent.name.clone(), at))
             .collect();
         self.laid = false;
-        self.dirty();
     }
 
     fn land(&mut self, now: Instant) {
@@ -2253,10 +2300,8 @@ impl View {
             !done
         });
         landed.sort_by_key(|&(at, ..)| at);
-        let mut lit_any = false;
         for (when, to, color) in landed {
             if let End::Agent(at) = to {
-                lit_any = true;
                 let agent = &mut self.agents[at];
                 // A replay's jump can land an older message after the agent
                 // sent a newer one: it adds its heat, decayed to the newer
@@ -2271,9 +2316,6 @@ impl View {
                 agent.heated = Some(when);
                 agent.flash = color;
             }
-        }
-        if lit_any {
-            self.dirty();
         }
         let old = |at: &Instant| now.duration_since(*at) > HOUR;
         while self.recent.front().is_some_and(old) {
@@ -2361,7 +2403,6 @@ impl View {
         if agent.in_sky() != was {
             self.laid = false;
         }
-        self.dirty();
         Some(at)
     }
 
@@ -2421,7 +2462,6 @@ impl View {
         let Some(name) = event["bot"].as_str() else {
             return;
         };
-        self.dirty();
         let data = &event["data"];
         match event["event"].as_str().unwrap_or("") {
             "created" | "forked" => {
@@ -2719,7 +2759,6 @@ impl View {
             self.agents[at].setting = true;
             self.settings.retain(|&(setting, _)| setting != at);
             self.settings.push((at, now));
-            self.dirty();
         }
     }
 
@@ -2736,7 +2775,6 @@ impl View {
         });
         if self.settings.len() < before {
             self.laid = false;
-            self.dirty();
         }
     }
 
@@ -3125,7 +3163,6 @@ impl View {
             agent.heat = agent.warmth(now) + 1.0;
             agent.heated = Some(now);
             agent.flash = color;
-            self.dirty();
         }
         self.sparks.push(Spark {
             from,
@@ -3296,12 +3333,12 @@ impl View {
                 for &(a, b) in self.pairs.keys().filter(|&&(a, b)| here[a] && here[b]) {
                     link(a, b);
                 }
-                let name = |at: usize| match self.agents.get(at) {
-                    Some(agent) => (agent.name.as_str(), 0u8),
-                    None => ("", 1u8),
+                let name = |at: &usize| match self.agents.get(*at) {
+                    Some(agent) => (agent.name.clone(), 0),
+                    None => (String::new(), 1),
                 };
                 for list in &mut near {
-                    list.sort_by(|&a, &b| (name(a), a).cmp(&(name(b), b)));
+                    list.sort_by_cached_key(|at| (name(at), *at));
                     list.dedup();
                 }
                 // Breadth first from the centre: each ring one hop further.
@@ -3353,16 +3390,13 @@ impl View {
         self.person.goal = person;
         if !first {
             self.moved = Some(now);
-            self.gliding = true;
         } else {
             self.person = Glide {
                 at: person,
                 from: person,
                 goal: person,
             };
-            self.gliding = false;
         }
-        self.dirty();
         self.glide(now);
     }
 
@@ -3388,37 +3422,33 @@ impl View {
         // takes the next place rather than reshuffling the rest (Misue et
         // al. 1995: keep the mental map). Roots go by when their project
         // started, its lead first.
-        let project = |at: usize| -> &str {
-            let name = self.agents[at].name.as_str();
-            name.split('.').next().unwrap_or(name)
+        let project = |at: usize| {
+            let name = &self.agents[at].name;
+            name.split('.').next().unwrap_or(name).to_owned()
         };
-        let started = |at: usize| -> (i64, &str) {
+        let started = |at: usize| {
             (
                 self.agents[at].id.unwrap_or(i64::MAX),
-                self.agents[at].name.as_str(),
+                self.agents[at].name.clone(),
             )
         };
-        let mut first: HashMap<&str, (i64, &str)> = HashMap::new();
+        let mut first: HashMap<String, (i64, String)> = HashMap::new();
         for at in (0..count).filter(|&at| !self.agents[at].gone) {
             let when = started(at);
             first
                 .entry(project(at))
-                .and_modify(|was| {
-                    if when < *was {
-                        *was = when;
-                    }
-                })
+                .and_modify(|was| *was = (*was).clone().min(when.clone()))
                 .or_insert(when);
         }
-        roots.sort_by_cached_key(|&at| {
+        roots.sort_by_key(|&at| {
             (
-                first[project(at)],
+                first[&project(at)].clone(),
                 !project::is_lead(&self.agents[at].name),
                 started(at),
             )
         });
         for kids in &mut children {
-            kids.sort_by(|&a, &b| started(a).cmp(&started(b)));
+            kids.sort_by_key(|&at| started(at));
         }
         let mut seen = vec![false; count];
         let mut stack = roots.clone();
@@ -3443,23 +3473,9 @@ impl View {
 
     /// Move each star along its way to its new place, easing in and out.
     fn glide(&mut self, now: Instant) {
-        if !self.gliding {
-            return;
-        }
         let t = self.moved.map_or(1.0, |at| {
             (now.duration_since(at).as_secs_f32() / GLIDE.as_secs_f32()).min(1.0)
         });
-        if t >= 1.0 {
-            for agent in &mut self.agents {
-                if let Some(goal) = agent.goal {
-                    agent.at = goal;
-                }
-            }
-            self.person.at = self.person.goal;
-            self.gliding = false;
-            self.dirty();
-            return;
-        }
         let e = ease(t);
         let mix = |from: (f32, f32), goal: (f32, f32)| {
             (
@@ -3473,7 +3489,6 @@ impl View {
             }
         }
         self.person.at = mix(self.person.from, self.person.goal);
-        self.dirty();
     }
 
     /// The agent in the middle: the one asked for by its name, else by
@@ -3500,46 +3515,13 @@ impl View {
     /// what happens, then place: needs you 1000, failed 500, working 40,
     /// 30 for a glow just lit, 60 for a lead. What needs the person or
     /// failed, and `always`, draw whatever the room.
-    #[cfg(test)]
     fn shown(&self, now: Instant, room: usize, always: &[Option<usize>]) -> Vec<bool> {
-        self.compute_shown(now, room, always).0
-    }
-
-    fn compute_shown(
-        &self,
-        now: Instant,
-        room: usize,
-        always: &[Option<usize>],
-    ) -> (
-        Vec<bool>,
-        Vec<usize>,
-        HashMap<usize, usize>,
-        Option<Instant>,
-    ) {
         let count = self.agents.len();
-        let mut open = vec![false; count];
-        let mut live = 0usize;
-        let mut arm_sizes: HashMap<usize, usize> = HashMap::new();
-        for (at, agent) in self.agents.iter().enumerate() {
-            if agent.open() {
-                open[at] = true;
-                live += 1;
-                *arm_sizes.entry(agent.arm).or_default() += 1;
-            }
-        }
+        let open: Vec<bool> = self.agents.iter().map(Agent::open).collect();
+        let live = open.iter().filter(|&&open| open).count();
         if live <= room {
-            let shown_list: Vec<usize> = (0..count).filter(|&at| open[at]).collect();
-            return (open, shown_list, arm_sizes, None);
+            return open;
         }
-        let base_score = |agent: &Agent| -> f32 {
-            let state = match agent.state() {
-                Some(State::NeedsYou) => 1000.0,
-                Some(State::Failed) => 500.0,
-                Some(State::Working) => 40.0,
-                None => 0.0,
-            };
-            state + if agent.root { 60.0 } else { 0.0 }
-        };
         let interest = |at: usize| {
             let agent = &self.agents[at];
             let state = match agent.state() {
@@ -3562,97 +3544,6 @@ impl View {
         if room > 0 && room < ranked.len() {
             ranked.select_nth_unstable_by(room - 1, order);
         }
-        let mut valid_until: Option<Instant> = None;
-        if room > 0 && room < ranked.len() {
-            let mut max_clamped_rest = f32::NEG_INFINITY;
-            let mut max_base_rest = f32::NEG_INFINITY;
-            let mut rest_tiers: [(f32, f32); 4] = [
-                (0.0, f32::NEG_INFINITY),
-                (40.0, f32::NEG_INFINITY),
-                (60.0, f32::NEG_INFINITY),
-                (100.0, f32::NEG_INFINITY),
-            ];
-            for &(score, at) in &ranked[room..] {
-                if score >= 500.0 || always.contains(&Some(at)) {
-                    continue;
-                }
-                let agent = &self.agents[at];
-                let base = base_score(agent);
-                max_base_rest = max_base_rest.max(base);
-                if agent.warmth(now) > 1.0 {
-                    max_clamped_rest = max_clamped_rest.max(score);
-                }
-                for (tier_base, tier_max) in &mut rest_tiers {
-                    if (*tier_base - base).abs() < 1.0 {
-                        *tier_max = tier_max.max(score);
-                        break;
-                    }
-                }
-            }
-            if max_base_rest.is_finite() {
-                let clamp_until = |valid: &mut Option<Instant>, until: Instant| {
-                    *valid = Some(match *valid {
-                        Some(was) => was.min(until),
-                        None => until,
-                    });
-                };
-                for &(score, at) in &ranked[..room] {
-                    if score >= 500.0 || always.contains(&Some(at)) {
-                        continue;
-                    }
-                    let agent = &self.agents[at];
-                    if agent.lit.is_none() && agent.heated.is_none() {
-                        continue;
-                    }
-                    let base = base_score(agent);
-                    let mut threat = max_clamped_rest;
-                    for &(tier_base, tier_max) in &rest_tiers {
-                        if tier_base > base {
-                            threat = threat.max(tier_max);
-                        }
-                    }
-                    let until = if threat > base {
-                        let frac = (threat - base) / 30.0;
-                        let lit_until = agent.lit.and_then(|t| {
-                            if frac > 0.0 && frac < 1.0 {
-                                let secs = HALF_LIFE * (-frac.log2());
-                                let dur = Duration::from_secs_f32(secs.max(0.0))
-                                    .saturating_sub(Duration::from_millis(1));
-                                Some(t + dur)
-                            } else {
-                                None
-                            }
-                        });
-                        let heat_until = agent.heated.and_then(|t| {
-                            if frac > 0.0 && frac < 1.0 && agent.heat > frac {
-                                let secs = HALF_LIFE * (agent.heat / frac).log2();
-                                let dur = Duration::from_secs_f32(secs.max(0.0))
-                                    .saturating_sub(Duration::from_millis(1));
-                                Some(t + dur)
-                            } else {
-                                None
-                            }
-                        });
-                        lit_until.max(heat_until)
-                    } else if (max_base_rest - base).abs() < 1.0 {
-                        if score > base {
-                            agent
-                                .lit
-                                .map(|t| t + GLOW_ALIVE)
-                                .max(agent.heated.map(|t| t + GLOW_ALIVE))
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    };
-                    match until {
-                        Some(until) if until > now => clamp_until(&mut valid_until, until),
-                        _ => clamp_until(&mut valid_until, now),
-                    }
-                }
-            }
-        }
         let mut shown = vec![false; count];
         for (n, (score, at)) in ranked.into_iter().enumerate() {
             shown[at] = n < room || score >= 500.0;
@@ -3660,140 +3551,7 @@ impl View {
         for &at in always.iter().flatten().filter(|&&at| open[at]) {
             shown[at] = true;
         }
-        let shown_list: Vec<usize> = (0..count).filter(|&at| shown[at]).collect();
-        (shown, shown_list, arm_sizes, valid_until)
-    }
-
-    fn ensure_shown(&mut self, now: Instant, room: usize, always: [Option<usize>; 4]) {
-        let hit = self.shown_cache.as_ref().is_some_and(|cache| {
-            cache.agents_rev == self.agents_rev
-                && cache.room == room
-                && cache.always == always
-                && now >= cache.cached_now
-                && cache.valid_until.is_none_or(|until| now < until)
-        });
-        if hit {
-            return;
-        }
-        let (shown, shown_list, arm_sizes, valid_until) = self.compute_shown(now, room, &always);
-        let rev = match &self.shown_cache {
-            Some(prev) if prev.shown == shown => prev.rev,
-            _ => {
-                self.next_shown_rev = self.next_shown_rev.wrapping_add(1);
-                self.next_shown_rev
-            }
-        };
-        self.shown_cache = Some(ShownCache {
-            rev,
-            agents_rev: self.agents_rev,
-            room,
-            always,
-            cached_now: now,
-            valid_until,
-            shown,
-            shown_list,
-            arm_sizes,
-        });
-    }
-
-    fn ensure_cloud(&mut self, now: Instant, clock: i64, dims: (usize, usize), shown_rev: u64) {
-        let hit = !self.gliding
-            && self.cloud_cache.as_ref().is_some_and(|cache| {
-                cache.agents_rev == self.agents_rev
-                    && cache.shown_rev == shown_rev
-                    && cache.dims == dims
-                    && clock >= cache.clock
-                    && cache.next_clock.is_none_or(|next| clock < next)
-                    && now >= cache.cached_now
-                    && cache.next_glow_end.is_none_or(|end| now < end)
-            });
-        if hit {
-            return;
-        }
-        let shown = &self.shown_cache.as_ref().expect("shown cached").shown;
-        let mut canvas = Sky::new(dims.0, dims.1);
-        let mut folded: HashMap<usize, (usize, (f32, f32))> = HashMap::new();
-        let mut next_clock: Option<i64> = None;
-        let mut next_glow_end: Option<Instant> = None;
-        for (at, agent) in self.agents.iter().enumerate() {
-            if !agent.open() || shown[at] {
-                continue;
-            }
-            if !agent.root && agent.state().is_none() {
-                if agent.glow(now) > 0.08 {
-                    if let Some(lit) = agent.lit {
-                        let end = lit + GLOW_REST;
-                        next_glow_end = Some(match next_glow_end {
-                            Some(was) => was.min(end),
-                            None => end,
-                        });
-                    }
-                } else if let Some(rested) = agent.rested {
-                    let ago = clock.saturating_sub(rested);
-                    let boundary = if ago < HOUR_MS {
-                        rested.checked_add(HOUR_MS)
-                    } else if ago < DAY_MS {
-                        rested.checked_add(DAY_MS)
-                    } else {
-                        None
-                    };
-                    if let Some(t) = boundary.filter(|&t| t > clock) {
-                        next_clock = Some(match next_clock {
-                            Some(was) => was.min(t),
-                            None => t,
-                        });
-                    }
-                }
-            }
-            canvas.dot(agent.at, agent.rest(now, clock).unwrap_or(Ink::Faint));
-            let cloud = folded.entry(agent.arm).or_insert((0, (0.0, 0.0)));
-            cloud.0 += 1;
-            cloud.1 = (cloud.1.0 + agent.at.0, cloud.1.1 + agent.at.1);
-        }
-        let mut cells = Vec::new();
-        for (cell, (&bits, &ink)) in canvas.dots.iter().zip(&canvas.inks).enumerate() {
-            if bits != 0
-                && let Some(ink) = ink
-            {
-                cells.push((cell, bits, ink));
-            }
-        }
-        let mut clouds: Vec<_> = folded.into_iter().collect();
-        clouds.sort_by_key(|&(arm, (n, _))| (std::cmp::Reverse(n), arm));
-        let clouds = clouds.into_iter().map(|(_, cloud)| cloud).collect();
-        self.cloud_cache = Some(CloudCache {
-            agents_rev: self.agents_rev,
-            shown_rev,
-            dims,
-            clock,
-            next_clock,
-            cached_now: now,
-            next_glow_end,
-            cells,
-            clouds,
-        });
-    }
-
-    fn count_footer(&self) -> [usize; 5] {
-        let mut counts = [0usize; 5];
-        for agent in &self.agents {
-            if agent.in_sky() {
-                counts[0] += 1;
-                match agent.state() {
-                    // What needs the person counts every question open, as every
-                    // surface counts it ([`crate::status::needing`]).
-                    Some(State::NeedsYou) => {
-                        counts[1] += crate::status::needing(agent.waits.asks().count());
-                    }
-                    Some(State::Working) => counts[2] += 1,
-                    Some(State::Failed) => counts[3] += 1,
-                    None => {}
-                }
-            } else if !agent.gone {
-                counts[4] += 1;
-            }
-        }
-        counts
+        shown
     }
 
     /// The agent whose star is picked, which Enter goes to.
@@ -3945,16 +3703,13 @@ impl View {
         self.replay.is_none() && self.down.is_none() && (!self.ready || !self.unread.is_empty())
     }
 
-    /// `name`'s question as its history says, unless an event since left
-    /// it unsure: that is read again once its turn ends.
+    /// The generation check in `drain` already rejected stale results.
+    /// A fresh read resolves uncertainty, even while the turn runs.
     fn answered(&mut self, name: &str, seen: crate::needs::Read) {
-        if let Some(at) = self.agent(name)
-            && !self.agents[at].waits.unsure(name)
-        {
+        if let Some(at) = self.agent(name) {
             let running = self.agents[at].running.is_some();
             let closed = self.agents[at].closed;
             self.agents[at].waits.seen(name, seen, closed, running);
-            self.dirty();
         }
     }
 
@@ -3977,12 +3732,6 @@ impl View {
         }
         self.lay(now);
         self.glide(now);
-        if self
-            .footer_counts
-            .is_none_or(|(rev, _)| rev != self.agents_rev)
-        {
-            self.footer_counts = Some((self.agents_rev, self.count_footer()));
-        }
         let cols = cols.max(20);
         if self.agents.iter().all(|a| a.gone) {
             lines.push(Line::from(match (&self.down, self.live) {
@@ -4000,7 +3749,7 @@ impl View {
                 (false, true) => LEGEND,
                 (false, false) => 2,
             };
-            let (list, hits) = self.list_cached(now, cols, rows.saturating_sub(under).max(3));
+            let (list, hits) = self.list(now, cols, rows.saturating_sub(under).max(3));
             lines.extend(list);
             self.hits = hits;
             // The list takes the rows; the log, its newest line, the one
@@ -4037,15 +3786,7 @@ impl View {
         // Who pulled or resumed the cord keeps a star, for it to hang from
         // and ring out of.
         let ends = self.cord_ends();
-        let clock = self.clock(now);
-        self.ensure_shown(now, room, [picked, centre, ends[0], ends[1]]);
-        let shown_rev = self.shown_cache.as_ref().expect("shown cached").rev;
-        self.ensure_cloud(now, clock, (sky_cols, sky_rows), shown_rev);
-        let shown_cache = self.shown_cache.as_ref().expect("shown cached");
-        let shown = &shown_cache.shown;
-        let shown_list = &shown_cache.shown_list;
-        let sizes = &shown_cache.arm_sizes;
-        let cloud_cache = self.cloud_cache.as_ref().expect("cloud cached");
+        let shown = self.shown(now, room, &[picked, centre, ends[0], ends[1]]);
         let cord = self.cord_frame(&sky, now);
         let puller = cord.as_ref().and_then(|cord| cord.puller);
         let resumer = cord.as_ref().and_then(|cord| cord.resumer);
@@ -4068,9 +3809,9 @@ impl View {
         // Who made whom: dotted lines, dim, as all that says how things
         // stand rather than what happens. One whose maker is done hangs
         // from the nearest open agent above it.
-        for &at in shown_list {
-            let agent = &self.agents[at];
-            if !agent.root
+        for (at, agent) in self.agents.iter().enumerate().filter(|(_, a)| !a.gone) {
+            if shown[at]
+                && !agent.root
                 && let Some(by) = self.above(at)
             {
                 sky.line(self.agents[by].at, agent.at, Ink::Muted, 3);
@@ -4130,8 +3871,7 @@ impl View {
             }
         }
         // Ripples and flashes, then sparks, then the stars over them.
-        for &at in shown_list {
-            let agent = &self.agents[at];
+        for (_, agent) in (self.agents.iter().enumerate()).filter(|(at, a)| !a.gone && shown[*at]) {
             if let Some((at, reach)) = agent.ripple {
                 let t = now.duration_since(at).as_secs_f32() / RIPPLE.as_secs_f32();
                 if t < 1.0 {
@@ -4196,6 +3936,7 @@ impl View {
             }
         }
         let shade = Shade::now();
+        let clock = self.clock(now);
         // Only on `m` are stars in their models' colours.
         let hues: HashMap<String, Color> = match self.models {
             true => self.hues().into_iter().collect(),
@@ -4207,11 +3948,15 @@ impl View {
         // a count on each arm. One at rest takes its weight from how long
         // it has rested, so what worked this hour stands out in its cloud;
         // the rest are faint.
-        for &(cell, bits, ink) in &cloud_cache.cells {
-            sky.dots[cell] |= bits;
-            if sky.inks[cell].is_none_or(|was| ink.rank() >= was.rank()) {
-                sky.inks[cell] = Some(ink);
+        let mut folded: HashMap<usize, (usize, (f32, f32))> = HashMap::new();
+        for (at, agent) in self.agents.iter().enumerate() {
+            if !agent.open() || shown[at] {
+                continue;
             }
+            sky.dot(agent.at, agent.rest(now, clock).unwrap_or(Ink::Faint));
+            let cloud = folded.entry(agent.arm).or_insert((0, (0.0, 0.0)));
+            cloud.0 += 1;
+            cloud.1 = (cloud.1.0 + agent.at.0, cloud.1.1 + agent.at.1);
         }
         // A done agent's star sets: one dot, dimming as it sinks toward
         // the rim along its own radius. Nothing names or picks it.
@@ -4221,9 +3966,10 @@ impl View {
             }
         }
         // How big each star is drawn, which its name keeps clear of.
-        let mut drawn: HashMap<usize, Size> = HashMap::with_capacity(shown_list.len());
-        for &index in shown_list {
-            let agent = &self.agents[index];
+        let mut drawn = vec![Size::Dot; self.agents.len()];
+        for (index, agent) in
+            (self.agents.iter().enumerate()).filter(|(at, a)| !a.gone && shown[*at])
+        {
             if let Some((at, color, work)) = agent.twinkle
                 && now.duration_since(at) < TWINKLE
             {
@@ -4265,7 +4011,7 @@ impl View {
                     None => (Ink::Plain, Size::Dot),
                 },
             };
-            drawn.insert(index, size);
+            drawn[index] = size;
             sky.star(agent.at, ink, size);
             // Every row it paints: a blob across a row's edge takes two.
             let (_, cols) = sky.covers(agent.at, size);
@@ -4292,15 +4038,14 @@ impl View {
                 || agent.state().is_some()
                 || (agent.lit).is_some_and(|lit| now.duration_since(lit) < Duration::from_secs(4))
         };
-        let mut named: Vec<usize> = shown_list
-            .iter()
-            .copied()
+        let mut named: Vec<usize> = (0..self.agents.len())
             .filter(|&at| {
+                let agent = &self.agents[at];
+                if agent.gone || !shown[at] {
+                    return false;
+                }
                 if self.zen {
-                    return matches!(
-                        self.agents[at].state(),
-                        Some(State::NeedsYou | State::Failed)
-                    );
+                    return matches!(agent.state(), Some(State::NeedsYou | State::Failed));
                 }
                 true
             })
@@ -4319,6 +4064,10 @@ impl View {
         }
         // The pick, the centre, then what needs the person, so none is
         // ever crowded out; leads of the biggest projects before the rest.
+        let mut sizes: HashMap<usize, usize> = HashMap::new();
+        for agent in self.agents.iter().filter(|agent| agent.open()) {
+            *sizes.entry(agent.arm).or_default() += 1;
+        }
         named.sort_by_key(|&at| {
             let agent = &self.agents[at];
             (
@@ -4367,8 +4116,7 @@ impl View {
                     None => name_style(agent.state(), agent.glow(now)),
                 },
             };
-            let size = drawn.get(&at).copied().unwrap_or(Size::Dot);
-            match sky.label(agent.at, size, mark, &short(&agent.name), style) {
+            match sky.label(agent.at, drawn[at], mark, &short(&agent.name), style) {
                 Some((row, from, to)) => hits.push(Hit {
                     row,
                     from,
@@ -4383,10 +4131,9 @@ impl View {
         }
         for (arm, n) in unnamed {
             let mark = Some(("?", Style::default().fg(NEEDS).bold()));
-            let size = drawn.get(&arm).copied().unwrap_or(Size::Dot);
             sky.label(
                 self.agents[arm].at,
-                size,
+                drawn[arm],
                 mark,
                 &n.to_string(),
                 Style::default().bold(),
@@ -4394,7 +4141,9 @@ impl View {
         }
         // The biggest clouds are counted, as many as a sixth of the rows.
         if !self.zen {
-            for &(n, (x, y)) in cloud_cache.clouds.iter().take((sky_rows / 6).max(2)) {
+            let mut clouds: Vec<_> = folded.into_iter().collect();
+            clouds.sort_by_key(|&(arm, (n, _))| (std::cmp::Reverse(n), arm));
+            for (_, (n, (x, y))) in clouds.into_iter().take((sky_rows / 6).max(2)) {
                 let middle = (x / n as f32, y / n as f32);
                 sky.label(
                     middle,
@@ -4806,123 +4555,42 @@ impl View {
     /// state's mark, and the last it said or was told. When they don't all
     /// fit, what needs the person, what failed, works or is lit come
     /// first, the leads after them.
-    #[cfg(test)]
     fn list(&self, now: Instant, cols: usize, rows: usize) -> (Vec<Line<'static>>, Vec<Hit>) {
         let picked = self.pick.as_deref().and_then(|name| self.star(name));
-        let (listed, kept, _) = self.select_list(now, picked, rows);
-        self.render_list(now, cols, rows, picked, listed, &kept)
-    }
-
-    fn list_cached(
-        &mut self,
-        now: Instant,
-        cols: usize,
-        rows: usize,
-    ) -> (Vec<Line<'static>>, Vec<Hit>) {
-        let picked = self.pick.as_deref().and_then(|name| self.star(name));
-        let hit = self.list_cache.as_ref().is_some_and(|cache| {
-            cache.agents_rev == self.agents_rev
-                && cache.picked == picked
-                && cache.rows == rows
-                && now >= cache.cached_now
-                && cache.valid_until.is_none_or(|until| now < until)
-        });
-        if !hit {
-            let (listed, kept, valid_until) = self.select_list(now, picked, rows);
-            self.list_cache = Some(ListCache {
-                agents_rev: self.agents_rev,
-                picked,
-                rows,
-                cached_now: now,
-                valid_until,
-                listed,
-                kept,
-            });
-        }
-        let cache = self.list_cache.as_ref().expect("list cached");
-        self.render_list(now, cols, rows, picked, cache.listed, &cache.kept)
-    }
-
-    fn select_list(
-        &self,
-        now: Instant,
-        picked: Option<usize>,
-        rows: usize,
-    ) -> (usize, Vec<(usize, usize)>, Option<Instant>) {
-        let mut buckets: [Vec<(usize, usize, usize)>; 7] = Default::default();
-        let mut listed = 0usize;
-        let mut valid_until: Option<Instant> = None;
-        // A done agent leaves the list as it leaves the sky.
-        for (pos, &(at, depth)) in self.order.iter().enumerate() {
+        // Keep only the first screenful of each rank, then restore tree
+        // order for the selected rows. A closed agent leaves the list.
+        let mut ranks: [Vec<usize>; 7] = Default::default();
+        let mut listed = 0;
+        for (pos, &(at, _)) in self.order.iter().enumerate() {
             let agent = &self.agents[at];
             if !agent.open() {
                 continue;
             }
             listed += 1;
-            let bucket = if Some(at) == picked {
-                0
-            } else {
-                match agent.state() {
-                    Some(State::NeedsYou) => 1,
-                    Some(State::Failed) => 2,
-                    Some(State::Working) => 3,
-                    None if agent.glow(now) > 0.08 => {
-                        if let Some(lit) = agent.lit {
-                            let end = lit + GLOW_REST;
-                            valid_until = Some(match valid_until {
-                                Some(was) => was.min(end),
-                                None => end,
-                            });
-                        }
-                        4
-                    }
-                    None if agent.root => 5,
-                    None => 6,
-                }
+            let rank = match agent.state() {
+                _ if Some(at) == picked => 0,
+                Some(State::NeedsYou) => 1,
+                Some(State::Failed) => 2,
+                Some(State::Working) => 3,
+                None if agent.glow(now) > 0.08 => 4,
+                None if agent.root => 5,
+                None => 6,
             };
-            if buckets[bucket].len() < rows {
-                buckets[bucket].push((pos, at, depth));
+            if ranks[rank].len() < rows {
+                ranks[rank].push(pos);
             }
         }
         let take = if listed > rows {
             rows.saturating_sub(1)
         } else {
-            valid_until = None;
             listed
         };
-        let mut chosen: Vec<(usize, usize, usize)> = Vec::with_capacity(take);
-        for bucket in buckets {
-            for item in bucket {
-                if chosen.len() == take {
-                    break;
-                }
-                chosen.push(item);
-            }
-            if chosen.len() == take {
-                break;
-            }
-        }
-        chosen.sort_unstable_by_key(|&(pos, _, _)| pos);
-        let kept = chosen
-            .into_iter()
-            .map(|(_, at, depth)| (at, depth))
-            .collect();
-        (listed, kept, valid_until)
-    }
-
-    fn render_list(
-        &self,
-        now: Instant,
-        cols: usize,
-        rows: usize,
-        picked: Option<usize>,
-        listed: usize,
-        kept: &[(usize, usize)],
-    ) -> (Vec<Line<'static>>, Vec<Hit>) {
-        let more = listed.saturating_sub(rows);
+        let mut kept: Vec<_> = ranks.into_iter().flatten().take(take).collect();
+        kept.sort_unstable();
         let mut lines = Vec::new();
         let mut hits = Vec::new();
-        for &(at, depth) in kept {
+        for pos in kept {
+            let (at, depth) = self.order[pos];
             let agent = &self.agents[at];
             let glow = agent.glow(now);
             let firefly = match glow {
@@ -4973,8 +4641,8 @@ impl View {
             });
             lines.push(line);
         }
-        if more > 0 {
-            let hidden = listed - kept.len();
+        if listed > take {
+            let hidden = listed - take;
             lines.push(Line::from(format!("  … {hidden} more")).dim());
         }
         lines.push(Line::default());
@@ -4992,11 +4660,8 @@ impl View {
         if self.opening() {
             return Line::default();
         }
-        let counts = match self.footer_counts {
-            Some((rev, counts)) if rev == self.agents_rev => counts,
-            _ => self.count_footer(),
-        };
-        let count = counts[0];
+        let shown: Vec<&Agent> = self.agents.iter().filter(|a| a.in_sky()).collect();
+        let count = shown.len();
         let mut spans = vec![
             Span::raw(format!(
                 "  {count} {}",
@@ -5052,13 +4717,18 @@ impl View {
         }
         let states = match self.models {
             true => &[][..],
-            false => &[
-                (State::NeedsYou, counts[1]),
-                (State::Working, counts[2]),
-                (State::Failed, counts[3]),
-            ][..],
+            false => &[State::NeedsYou, State::Working, State::Failed][..],
         };
-        for &(state, n) in states {
+        for &state in states {
+            let agents = shown.iter().filter(|a| a.state() == Some(state));
+            // What needs the person counts every question open, as every
+            // surface counts it ([`crate::status::needing`]).
+            let n: usize = match state {
+                State::NeedsYou => agents
+                    .map(|a| crate::status::needing(a.waits.asks().count()))
+                    .sum(),
+                _ => agents.count(),
+            };
             // A state with none in it is not counted, as `/status` draws
             // no empty group.
             if n > 0 {
@@ -5071,7 +4741,9 @@ impl View {
         }
         // Who is done, out of the sky, muted after the other counts, with
         // the mark every surface gives done; not drawn at none.
-        let done = counts[4];
+        let done = (self.agents.iter())
+            .filter(|a| !a.gone && !a.in_sky())
+            .count();
         if done > 0 {
             spans.push(Span::raw(" · ").dim());
             spans.push(crate::status::sign(crate::status::DONE));
@@ -6564,14 +6236,9 @@ async fn scan_all(socket: PathBuf, mut asked: Asked, told: Feeder) {
         };
         for (bot, turn, ran) in batch {
             let seen = read.remove(&bot).flatten();
-            let bytes = std::mem::size_of::<Feed>()
-                + bot.len()
-                + seen.as_ref().map_or(0, |r| {
-                    std::mem::size_of::<crate::needs::Read>() + r.asks.len() * 256
-                });
-            if !told
-                .event(Feed::Asked(bot, turn, seen.map(Box::new), ran), bytes)
-                .await
+            if told
+                .send(Feed::Asked(bot, turn, seen.map(Box::new), ran))
+                .is_err()
             {
                 return;
             }
@@ -10483,6 +10150,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_live_question_settles_before_its_turn_ends() {
+        let (mut view, send) = view();
+        let (scans, mut asked) = scans();
+        send.send(Feed::Scans(scans)).unwrap();
+        send.send(Feed::Roll(vec![json!({"name":"shop","running_turn":4})]))
+            .unwrap();
+        send.send(Feed::Ready).unwrap();
+        let live = |kind, data: Value| {
+            send.send(Feed::Live(
+                json!({"bot":"shop","turn":4,"event":kind,"data":data}),
+            ))
+            .unwrap()
+        };
+        live("tool_started", json!({"name":"ask","call_id":"q"}));
+        live("related", json!({"kind":"opened","node":8,"call_id":"q"}));
+        view.drain();
+        let at = view.index["shop"];
+        let (bot, turn, ran) = asked.try_recv().unwrap();
+        assert!(ran);
+        assert_eq!(view.agents[at].state(), Some(State::NeedsYou));
+        live("tool_completed", json!({"call_id":"q"}));
+        let mut question = crate::asks::call("ask:4/q", &json!({"question":"Ship it?"})).unwrap();
+        question.node = Some(8);
+        let read = crate::needs::Read::from(crate::needs::Seen {
+            asks: vec![question],
+        });
+        send.send(Feed::Asked(bot, turn, Some(Box::new(read)), ran))
+            .unwrap();
+        view.drain();
+        assert_eq!(view.agents[at].waits.asks().count(), 1);
+        assert!(asked.try_recv().is_err());
+        live(
+            "related",
+            json!({"kind":"answer","node":8,"call_id":"q","body":{"words":"Yes"}}),
+        );
+        view.drain();
+        assert_eq!(view.agents[at].state(), Some(State::Working));
+        assert!(asked.try_recv().is_err(), "settled in place");
+    }
+
     /// A read asked for before an answer came into the agent's line is
     /// older than it: not shown, the agent is read again.
     #[tokio::test]
@@ -11533,182 +11241,44 @@ mod scale {
         drop(replay);
     }
 
-    fn test_view() -> (View, Feeder) {
+    #[tokio::test]
+    async fn sky_moving_is_false_at_rest_and_true_while_animating() {
         let (send, feed) = Feeder::new();
-        let view = View::with(PathBuf::new(), feed, tokio::spawn(async {}));
-        (view, send)
-    }
-
-    #[tokio::test]
-    async fn tree_sort_orders_projects_leads_and_children_deterministically() {
-        let (mut view, send) = test_view();
-        send.send(Feed::Roll(vec![
-            json!({"name": "beta.worker", "bot_id": 10, "created_by": "beta.lead", "created_by_id": 5}),
-            json!({"name": "alpha.z", "bot_id": 3, "created_by": "alpha.lead", "created_by_id": 2}),
-            json!({"name": "alpha.a", "bot_id": 3, "created_by": "alpha.lead", "created_by_id": 2}),
-            json!({"name": "alpha.lead", "bot_id": 2}),
-            json!({"name": "beta.lead", "bot_id": 5}),
-            json!({"name": "beta.solo", "bot_id": 1}),
-        ]))
-        .unwrap();
+        let mut view = View::with(PathBuf::new(), feed, tokio::spawn(std::future::pending()));
+        // Keep the test deterministic: do not depend on any ambient haiku on
+        // disk or spawn async background haiku/schedule reads from card().
+        view.verse = None;
+        view.reading = true;
+        view.booking = true;
+        let now = Instant::now();
+        // Opening until Ready lands.
+        assert!(view.moving(now));
+        send.send(Feed::Roll(vec![json!({"name": "shop.lead", "model": "m"})]))
+            .unwrap();
         send.send(Feed::Ready).unwrap();
         view.drain();
-        let (roots, children) = view.tree();
-        let root_names: Vec<&str> = roots
-            .iter()
-            .map(|&at| view.agents[at].name.as_str())
-            .collect();
-        // beta starts earliest (bot_id 1 via beta.solo), with its lead first, then alpha.
-        assert_eq!(root_names, ["beta.lead", "beta.solo", "alpha.lead"]);
-        let alpha_lead = view.index["alpha.lead"];
-        let alpha_kids: Vec<&str> = children[alpha_lead]
-            .iter()
-            .map(|&at| view.agents[at].name.as_str())
-            .collect();
-        assert_eq!(alpha_kids, ["alpha.a", "alpha.z"]);
-    }
-
-    #[tokio::test]
-    async fn glide_short_circuits_once_settled() {
-        let (mut view, send) = test_view();
-        send.send(Feed::Roll(vec![
-            json!({"name": "shop.lead", "bot_id": 1}),
-            json!({"name": "shop.cart", "bot_id": 2, "created_by": "shop.lead", "created_by_id": 1}),
-        ]))
-        .unwrap();
-        send.send(Feed::Ready).unwrap();
-        view.drain();
-        let t0 = Instant::now();
-        view.card_at(t0, 100, 32);
-        // First layout snaps directly to goals with no active glide.
-        assert!(!view.gliding);
-        // Re-centering starts a glide.
-        view.centre_on(Some("shop.lead".into()));
-        view.card_at(t0, 100, 32);
-        assert!(view.gliding);
-        // Halfway through GLIDE, still gliding.
-        view.glide(t0 + GLIDE / 2);
-        assert!(view.gliding);
-        // Once GLIDE has elapsed, stars snap to goals and gliding turns off.
-        view.glide(t0 + GLIDE);
-        assert!(!view.gliding);
-        let cart = view.index["shop.cart"];
-        assert_eq!(view.agents[cart].at, view.agents[cart].goal.unwrap());
-        // A sentinel position is untouched once glide short-circuits.
-        view.agents[cart].at = (42.0, -42.0);
-        view.glide(t0 + GLIDE + Duration::from_secs(1));
-        assert_eq!(view.agents[cart].at, (42.0, -42.0));
-    }
-
-    #[tokio::test]
-    async fn cached_shown_folded_cloud_and_list_match_uncached() {
-        let (mut view, send) = test_view();
-        let mut bots = vec![json!({"name": "p0.lead", "bot_id": 1})];
-        for i in 2..=300 {
-            bots.push(json!({
-                "name": format!("p0.w{i}"),
-                "bot_id": i,
-                "created_by": "p0.lead",
-                "created_by_id": 1,
-                "last": {"finished_ms": wall_ms() - if i % 3 == 0 { 10_000 } else { 5_000_000 }}
-            }));
-        }
-        send.send(Feed::Roll(bots)).unwrap();
-        send.send(Feed::Ready).unwrap();
-        view.drain();
-        let t0 = Instant::now();
-        let first_sky = view.card_at(t0, 100, 30);
-        let rev_after_first = view.shown_cache.as_ref().unwrap().rev;
-        // Second settled frame reuses shown and cloud caches and produces identical output.
-        let second_sky = view.card_at(t0 + Duration::from_millis(50), 100, 30);
-        assert_eq!(view.shown_cache.as_ref().unwrap().rev, rev_after_first);
-        assert_eq!(first_sky, second_sky);
-        // Clearing caches and redrawing yields identical lines (exact equivalence).
-        view.shown_cache = None;
-        view.cloud_cache = None;
-        let fresh_sky = view.card_at(t0 + Duration::from_millis(50), 100, 30);
-        assert_eq!(second_sky, fresh_sky);
-        // List mode cached frame matches uncached list().
-        let t1 = t0 + Duration::from_millis(60);
-        let first_list = view.card_at(t1, 45, 18);
-        assert!(view.list_cache.is_some());
-        let second_list = view.card_at(t1 + Duration::from_millis(20), 45, 18);
-        assert_eq!(first_list, second_list);
-        let (uncached_rows, _) = view.list(t1 + Duration::from_millis(20), 45, 16);
-        assert_eq!(
-            &second_list[..uncached_rows.len()],
-            uncached_rows.as_slice()
-        );
-    }
-
-    #[tokio::test]
-    async fn fifty_thousand_agents_tree_and_settled_frame_stay_fast() {
-        let (mut view, send) = test_view();
-        let (bots, _) = fleet(50_000);
-        send.send(Feed::Roll(bots)).unwrap();
-        send.send(Feed::Ready).unwrap();
-        view.drain();
-        let t0 = Instant::now();
-        let _ = view.card_at(t0, 120, 36);
-        assert!(!view.gliding);
-        // Settled braille frame hits shown + cloud + footer caches.
-        let start = Instant::now();
-        let _ = view.card_at(t0 + Duration::from_millis(33), 120, 36);
-        let settled_braille = start.elapsed();
+        // Settle initial layout glide by advancing `now` past GLIDE.
+        view.card(80, 24);
+        let settled = Instant::now() + GLIDE + Duration::from_secs(5);
         assert!(
-            settled_braille < Duration::from_secs(1),
-            "settled 50k braille frame took {settled_braille:?}"
+            !view.moving(settled),
+            "idle sky must not claim to be moving"
         );
-        // Settled list frame builds 7-bucket selection once, then hits cache.
-        let _ = view.card_at(t0 + Duration::from_millis(66), 45, 20);
-        let start = Instant::now();
-        let _ = view.card_at(t0 + Duration::from_millis(99), 45, 20);
-        let settled_list = start.elapsed();
-        assert!(
-            settled_list < Duration::from_millis(500),
-            "settled 50k list frame took {settled_list:?}"
-        );
-    }
 
-    #[tokio::test]
-    async fn freshly_lit_equal_base_agents_hit_shown_and_cloud_caches() {
-        let (mut view, send) = test_view();
-        let mut bots = vec![json!({"name": "p0.lead", "bot_id": 1})];
-        for i in 2..=300 {
-            bots.push(json!({
-                "name": format!("p0.w{i}"),
-                "bot_id": i,
-                "created_by": "p0.lead",
-                "created_by_id": 1,
-            }));
-        }
-        send.send(Feed::Roll(bots)).unwrap();
-        send.send(Feed::Ready).unwrap();
-        view.drain();
-        let t0 = Instant::now();
-        // Simulate freshly-created agents whose `lit` timestamps are staggered by 1ms,
-        // so equal-base agents decay together at the exact same rate.
-        for (idx, agent) in view.agents.iter_mut().enumerate() {
-            agent.lit = Some(t0 + Duration::from_millis((idx % 20) as u64));
-        }
-        view.dirty();
-        let t1 = t0 + Duration::from_secs(4);
-        let first = view.card_at(t1, 100, 30);
-        let cache1 = view.shown_cache.as_ref().unwrap();
-        let rev1 = cache1.rev;
-        let cached_now1 = cache1.cached_now;
-        // 50ms later, shown_cache must still hit (not recompute every frame!).
-        let t2 = t1 + Duration::from_millis(50);
-        let second = view.card_at(t2, 100, 30);
-        assert_eq!(view.shown_cache.as_ref().unwrap().cached_now, cached_now1);
-        assert_eq!(view.shown_cache.as_ref().unwrap().rev, rev1);
-        assert_eq!(first, second);
-        // Verify cached shown matches uncached computation at t2.
-        let room = view.shown_cache.as_ref().unwrap().room;
-        let always = view.shown_cache.as_ref().unwrap().always;
-        assert_eq!(
-            view.shown_cache.as_ref().unwrap().shown,
-            view.shown(t2, room, &always)
-        );
+        // An active glide animates until GLIDE elapses.
+        view.moved = Some(settled);
+        assert!(view.moving(settled));
+        assert!(!view.moving(settled + GLIDE));
+
+        // A running agent breathes continuously.
+        view.agents[0].running = Some(1);
+        assert!(view.moving(settled + GLIDE));
+        view.agents[0].running = None;
+        assert!(!view.moving(settled + GLIDE));
+
+        // A commons ripple animates until RIPPLE elapses.
+        view.agents[0].ripple = Some((settled, 0.4));
+        assert!(view.moving(settled));
+        assert!(!view.moving(settled + RIPPLE));
     }
 }

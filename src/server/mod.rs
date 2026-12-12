@@ -3094,6 +3094,18 @@ pub(crate) async fn publish(
                 // A closed stdio owner ends the daemon through its own signal.
                 let _ = hub.durable(&bot, entry).await;
             }
+            Publication::Deleted {
+                bot,
+                bot_id,
+                expired,
+                through,
+            } => {
+                let mut gone = json!({"event":"deleted","bot":bot,"bot_id":bot_id,"durable":false});
+                if expired {
+                    gone["expired"] = json!(true);
+                }
+                let _ = hub.live_through(&bot, gone, through).await;
+            }
             Publication::Through(cursor) => hub.published_to(cursor),
             Publication::Approval(message) => hub.approval(&message),
             Publication::Finished { bot, turn, outcome } => {
@@ -3204,7 +3216,7 @@ impl Binder {
         let (searches, speeds) = (provider.searches(), provider.speeds());
         let mut binding = json!({"family":spec.family.name(),"url":spec.url,
             "transport":spec.transport(),"efforts":spec.family.efforts(),
-            "speeds":speeds,
+            "speeds":speeds,"model_efforts":provider.model_efforts(),
             "web_search":searches});
         if let Some(Value::Object(auth)) = auth {
             binding.as_object_mut().expect("object").extend(auth);
@@ -3236,6 +3248,10 @@ fn over_instances(bound: Instances) -> Result<(Provider, Value)> {
             .map(|(name, provider, _)| (name, provider))
             .collect(),
     )?;
+    if binding["instances"].is_object() {
+        binding["model_efforts"] = provider.model_efforts();
+        binding["speeds"] = provider.speeds();
+    }
     Ok((provider, binding))
 }
 
@@ -4583,11 +4599,11 @@ async fn owned_by(error: Error, socket: Option<&Path>) -> Error {
 fn validate_provider(
     providers: &HashMap<String, Provider>,
     bot: &Bot,
-    model: Option<&str>,
+    (model, effort): (Option<&str>, Option<&str>),
 ) -> Result<()> {
-    let name = match model {
-        Some(model) => split_model(model)?.0,
-        None => &bot.provider,
+    let (name, id) = match model {
+        Some(model) => split_model(model)?,
+        None => (bot.provider.as_str(), bot.model.as_str()),
     };
     let provider = providers
         .get(name)
@@ -4599,6 +4615,9 @@ fn validate_provider(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}/{}", bot.provider, bot.model)),
         );
+    }
+    if let Some(level) = effort {
+        provider.check_effort(id, level)?;
     }
     Ok(())
 }
@@ -5594,14 +5613,13 @@ impl Service {
             }
             // As `delete` does.
             turn::drop_ahead(&self.aheads, &bot);
-            let (store, hub, providers) =
-                (self.store.clone(), self.hub.clone(), self.providers.clone());
+            let (store, providers) = (self.store.clone(), self.providers.clone());
             let daemon = self.registry.daemon().clone();
             self.retention.spawn(async move {
                 // A refusal (new work, a command still running, a turn
                 // that ended since and started its time again) or a
                 // deletion that raced it leaves the bot to a later look.
-                let _ = delete_pieces(store, hub, providers, daemon, bot, bot_id, Some(now)).await;
+                let _ = delete_pieces(store, providers, daemon, bot, bot_id, Some(now)).await;
             });
         }
         self.plan_expiry(overdue).await
@@ -6086,25 +6104,51 @@ impl Service {
         }
     }
     async fn start_ready(&mut self) -> Result<()> {
-        let Some((bot, turn)) = self.store.op("next_ready", |db| db.next_ready()).await? else {
-            self.ready_hint = false;
-            return Ok(());
-        };
-        // Claims made before the look have landed: their turns start first.
-        self.claims_landed().await?;
-        // One its last turn kept and no end took (a store that refused it
-        // then, say) is taken before this one starts; a store refusing it
-        // still leaves the turn ready, as a refused start does.
-        self.take_configure(&bot).await?;
+        use agent_runtime::store::NextReady;
         let providers = self.providers.clone();
-        match self
+        let outcome = self
             .store
-            .op("start", move |db| {
-                db.start(turn, |bot, model| validate_provider(&providers, bot, model))
+            .op("next_ready", move |db| {
+                db.start_next_ready(|bot, model| validate_provider(&providers, bot, model))
             })
-            .await
-        {
-            Ok((_, steers)) => self.spawn(bot, turn, None, steers, false),
+            .await?;
+        let (bot, turn, result) = match outcome {
+            NextReady::None => {
+                self.ready_hint = false;
+                return Ok(());
+            }
+            NextReady::Started { bot, turn, steers } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                self.kept.remove(&bot);
+                self.spawn(bot, turn, None, steers, false);
+                return Ok(());
+            }
+            NextReady::Configure { bot, turn } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                self.kept.insert(bot.clone());
+                // One its last turn kept and no end took (a store that refused it
+                // then, say) is taken before this one starts; a store refusing it
+                // still leaves the turn ready, as a refused start does.
+                self.take_configure(&bot).await?;
+                let providers = self.providers.clone();
+                let started = self
+                    .store
+                    .op("start", move |db| {
+                        db.start(turn, |bot, model| validate_provider(&providers, bot, model))
+                    })
+                    .await;
+                (bot, turn, started.map(|(_, steers)| steers))
+            }
+            NextReady::Failed { bot, turn, error } => {
+                // Claims made before the look have landed: their turns start first.
+                self.claims_landed().await?;
+                (bot, turn, Err(error))
+            }
+        };
+        match result {
+            Ok(steers) => self.spawn(bot, turn, None, steers, false),
             Err(error) if error.code == "bot_busy" => {}
             // Nothing was written: the turn is still ready.
             Err(error) if error.code == "storage_error" => return Err(error),
@@ -6615,7 +6659,7 @@ impl Service {
                 }
                 turn::shaped(served, given.as_ref().unwrap_or(&record.settings))?;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(name, level)?;
                 }
                 for reference in others.into_iter().flatten().flatten() {
                     let (other, _) = split_model(reference)?;
@@ -6838,7 +6882,7 @@ impl Service {
         effort: Option<&str>,
         settings: Option<&serde_json::Map<String, Value>>,
     ) -> Result<Option<agent_runtime::store::Translation>> {
-        let (provider, _) = split_model(reference)?;
+        let (provider, model) = split_model(reference)?;
         let Some(served) = self.providers.get(provider) else {
             return Ok(None);
         };
@@ -6853,7 +6897,7 @@ impl Service {
         }
         // Refused before anything is written, as it would be after.
         if let Some(level) = effort {
-            to.check_effort(level)?;
+            served.check_effort(model, level)?;
         }
         let custom = custom_tools(served, &record);
         // Its window as the settings the same change gives will have it,
@@ -7420,7 +7464,7 @@ impl Service {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))??;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(model, level)?;
                 }
                 let instructions = instructions.ok_or(Error::new("instructions_required"))?;
                 if instructions.len() > 64 * 1024 {
@@ -7735,12 +7779,11 @@ impl Service {
                             .await?
                     }
                 };
-                let (store, hub, output) = (store.clone(), self.hub.clone(), output.clone());
+                let (store, output) = (store.clone(), output.clone());
                 let providers = self.providers.clone();
                 let daemon = self.registry.daemon().clone();
                 self.retention.spawn(carry(async move {
-                    let result =
-                        delete_pieces(store, hub, providers, daemon, bot, bot_id, None).await;
+                    let result = delete_pieces(store, providers, daemon, bot, bot_id, None).await;
                     retention_reply(session, &output, id, result).await;
                 }));
                 Err(Error::new("deferred"))
@@ -8218,17 +8261,27 @@ impl Service {
                 let mut steps = self.steps.counts();
                 // Ended steps of calls still running, held till they end.
                 steps["held"] = json!({"steps": held.0, "bytes": held.1});
-                // A folder read, the process's own record and a statvfs on
-                // each temporary folder, off the run loop.
-                let ((open_files, file_limit), process, temp) = tokio::task::spawn_blocking(|| {
-                    (
-                        agent_runtime::open_files::count(),
-                        agent_runtime::footprint::read(),
-                        agent_runtime::sandbox::temporary_room(),
-                    )
-                })
-                .await
-                .unwrap_or_default();
+                // A folder read, the process's own record, a statvfs on each
+                // temporary folder, and the store's file sizes, off the run loop.
+                let stats_store = store.clone();
+                let ((open_files, file_limit), process, temp, store_stats) =
+                    tokio::task::spawn_blocking(move || {
+                        (
+                            agent_runtime::open_files::count(),
+                            agent_runtime::footprint::read(),
+                            agent_runtime::sandbox::temporary_room(),
+                            stats_store.stats(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            Default::default(),
+                            Default::default(),
+                            Default::default(),
+                            Value::Null,
+                        )
+                    });
                 let providers: serde_json::Map<String, Value> = self
                     .providers
                     .iter()
@@ -8265,7 +8318,7 @@ impl Service {
                     "transport": {"in_flight_by_shard": self.transport.loads()},
                     "providers": providers,
                     "provider_reload": self.reload.as_ref().map(|reload| &reload.last),
-                    "store": store.stats(),
+                    "store": store_stats,
                     "tokens": self.tokens.snapshot(),
                     "handles": {"waiters": waiters, "retained": retained},
                     // Daemon steps asked and not answered, those in line,
@@ -9944,13 +9997,11 @@ async fn reply(
 }
 
 /// Delete a bot one bounded piece per job, on the caller's task, so other
-/// bots' requests and commits interleave with a large deletion; then tell
-/// its followers, saying whether it `expired`. An expiry passes the time
-/// the bot was found due by, and a bot no longer due then stays. What was
-/// freed.
+/// bots' requests and commits interleave with a large deletion. Its last
+/// piece queues the notice for followers as it frees the name. An expiry
+/// passes the time the bot was found due by, so a bot no longer due stays.
 async fn delete_pieces(
     store: Store,
-    hub: Hub,
     providers: Arc<HashMap<String, Provider>>,
     daemon: agent_runtime::sandbox::Daemon,
     bot: String,
@@ -9961,14 +10012,23 @@ async fn delete_pieces(
             "turns":0,"events":0,"nodes":0});
     let reclaim_waits = loop {
         let name = bot.clone();
+        let providers = providers.clone();
         let piece = store
             .op_pruning("delete_bot", name.clone(), move |db| {
-                db.delete_bot_piece(
+                let piece = db.delete_bot_piece(
                     &name,
                     bot_id,
                     due_by,
                     agent_runtime::store::Database::RETENTION_PIECE,
-                )
+                )?;
+                // Connections are keyed by name. Forget them before the
+                // writer can give it to another bot, even in this group.
+                if piece["done"] == true {
+                    for provider in providers.values() {
+                        provider.forget(&name);
+                    }
+                }
+                Ok(piece)
             })
             .await;
         // A resent delete runs beside the first; whichever
@@ -9999,19 +10059,9 @@ async fn delete_pieces(
     if reclaim_waits {
         reclaim(&store).await?;
     }
-    // Its connections go with it, and a later bot of the
-    // same name starts on a fresh one; so does its own socket.
-    for provider in providers.values() {
-        provider.forget(&bot);
-    }
-    // Closing it takes a lock and unlinks a file: off the runtime thread.
+    // Its own socket is keyed by identity and can close later. Closing
+    // it takes a lock and unlinks a file: off the runtime thread.
     let _ = tokio::task::spawn_blocking(move || daemon.release(bot_id)).await;
-    // Followers learn the bot is gone; nothing durable remains to replay.
-    let mut gone = json!({"event":"deleted","bot":bot,"durable":false});
-    if due_by.is_some() {
-        gone["expired"] = json!(true);
-    }
-    hub.live(&bot, gone).await?;
     Ok(deleted)
 }
 
@@ -10130,7 +10180,8 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
     // listing that answered carries its provider's speeds as it has them
     // now, sized with it: the ones `ready` announced were the list's,
     // before any listing answered.
-    const BOUND: usize = 128;
+    // Including the longest exact model_efforts exception (OpenRouter).
+    const BOUND: usize = 224;
     let limit = output::MAX_EVENT.saturating_sub(BOUND * names.len());
     let listed = names.into_iter().zip(listed).map(|(name, listed)| {
         let speeds = providers[&name].speeds();
@@ -10142,6 +10193,7 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
             let family = provider.family();
             entry.insert("family".into(), json!(family.name()));
             entry.insert("efforts".into(), json!(family.efforts()));
+            entry.insert("model_efforts".into(), provider.model_efforts());
         }
     }
     Ok(json!({"providers": answer}))
@@ -13842,6 +13894,85 @@ mod tests {
         assert_eq!(marker["event"], "follow_live");
         paging.await.unwrap().unwrap();
         assert!(!*closed.borrow());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_delayed_deletion_never_follows_a_replacement() {
+        use tokio::io::AsyncBufReadExt;
+        let dir = scratch("delete-recreate");
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1);
+        let hub = service.hub.clone();
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let output = Output::writer(near);
+        let sink = Output::writer(tokio::io::sink());
+        let follow = async |name: &str| {
+            let sub = hub.subscribe(name, 1, output.clone(), 0, None);
+            replay(store.clone(), hub.clone(), name.to_owned(), sub)
+                .await
+                .unwrap();
+        };
+        // The fleet follows live. The publisher has not yet started.
+        follow("*").await;
+        let first = request(&mut service, create("Bob", &dir), &sink)
+            .await
+            .unwrap();
+        let old = first["bot_id"].as_i64().unwrap();
+        delete_pieces(
+            store.clone(),
+            service.providers.clone(),
+            service.registry.daemon().clone(),
+            "Bob".into(),
+            old,
+            None,
+        )
+        .await
+        .unwrap();
+        let second = request(&mut service, create("Bob", &dir), &sink)
+            .await
+            .unwrap();
+        // A second follow has already replayed the new identity by the
+        // time the publisher sends the old one's deletion.
+        follow("B*").await;
+        let last = store.op("last", |db| db.last_event_id()).await.unwrap();
+        let publisher = tokio::spawn(publish(publications, hub.clone(), service.handles.clone()));
+        tokio::time::timeout(Duration::from_secs(5), hub.published_through(last))
+            .await
+            .unwrap();
+        output.try_send(json!({"marker":true})).unwrap();
+        let mut lines = tokio::io::BufReader::new(far).lines();
+        let mut fleet = Vec::new();
+        let mut pattern = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["marker"] == true {
+                break;
+            }
+            let record = match event["event"].as_str() {
+                Some("created") => ("created", event["data"]["bot_id"].clone()),
+                Some("deleted") => ("deleted", event["bot_id"].clone()),
+                _ => continue,
+            };
+            if event["following"] == "B*" {
+                pattern.push(record);
+            } else {
+                fleet.push(record);
+            }
+        }
+        let new = ("created", second["bot_id"].clone());
+        assert_eq!(
+            fleet,
+            [
+                ("created", json!(old)),
+                ("deleted", json!(old)),
+                new.clone()
+            ]
+        );
+        assert_eq!(pattern, [new]);
+        publisher.abort();
+        drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

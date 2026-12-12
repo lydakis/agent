@@ -11,6 +11,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, Once};
 
 /// How well a name matches what was typed, best first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,6 +38,25 @@ fn breaks(c: char) -> bool {
 
 /// How `name` matches `typed`, ignoring case, if it does.
 pub fn find(name: &str, typed: &str) -> Option<Found> {
+    Query::new(typed).find(name)
+}
+
+/// What is typed, lowered once to match a whole list's names.
+pub struct Query(Vec<char>);
+
+impl Query {
+    pub fn new(typed: &str) -> Self {
+        Self(typed.chars().flat_map(char::to_lowercase).collect())
+    }
+
+    /// How `name` matches what is typed, ignoring case, if it does.
+    pub fn find(&self, name: &str) -> Option<Found> {
+        matched(name, &self.0)
+    }
+}
+
+/// How `name` matches `typed`, lowered already, if it does.
+fn matched(name: &str, typed: &[char]) -> Option<Found> {
     // Nothing typed: every name whole, with nothing lowered for it.
     if typed.is_empty() {
         return Some(Found {
@@ -50,21 +70,13 @@ pub fn find(name: &str, typed: &str) -> Option<Found> {
     let (lowered, from): (Vec<char>, Vec<usize>) = (name.chars().enumerate())
         .flat_map(|(at, c)| c.to_lowercase().map(move |l| (l, at)))
         .unzip();
-    let typed: Vec<char> = typed.chars().flat_map(char::to_lowercase).collect();
     let places = |found: &[usize]| {
         let mut at: Vec<usize> = found.iter().map(|&i| from[i]).collect();
         at.dedup();
         at
     };
-    if typed.is_empty() {
-        return Some(Found {
-            tier: Tier::Whole,
-            spread: 0,
-            at: Vec::new(),
-        });
-    }
     let starts = |at: usize| at == 0 || breaks(lowered[at - 1]);
-    let word = (0..lowered.len()).find(|&at| starts(at) && lowered[at..].starts_with(&typed));
+    let word = (0..lowered.len()).find(|&at| starts(at) && lowered[at..].starts_with(typed));
     if let Some(start) = word {
         let tier = match (start, lowered.len() == typed.len()) {
             (0, true) => Tier::Whole,
@@ -129,7 +141,8 @@ pub fn rank<'a>(
     weight: impl Fn(&str) -> f64,
 ) -> Vec<(usize, Found)> {
     let names: Vec<&str> = names.into_iter().collect();
-    let found = names.iter().map(|name| find(name, typed));
+    let query = Query::new(typed);
+    let found = names.iter().map(|name| query.find(name));
     // Nothing typed keeps the list as it reads, so its places are learnt.
     order(found, |at| match typed.is_empty() {
         true => 0.0,
@@ -199,9 +212,22 @@ impl Picks {
     }
 
     pub fn kept(file: &Path, list: &str) -> Self {
-        flush_writes();
+        // Snapshot queued picks before reading. If the rename lands during
+        // the read, taking the larger count won't count a pick twice.
+        let pending: Vec<_> = WRITES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((path, from, _), _)| path == file && from == list)
+            .map(|((_, _, name), pick)| (name.clone(), pick.total))
+            .collect();
+        let mut on = read(file, list);
+        for (name, total) in pending {
+            let previous = on.entry(name).or_default();
+            *previous = (*previous).max(total);
+        }
         Self {
-            on: read(file, list),
+            on,
             file: Some(file.to_owned()),
             list: list.to_owned(),
         }
@@ -225,105 +251,101 @@ impl Picks {
         self.pick(name, now_ms());
     }
 
-    /// Notes a pick of `name` at `now`: updates in-memory state immediately
-    /// and offloads the read-merge-write to a serialized background thread so
-    /// Enter never blocks the UI thread on disk I/O.
+    /// Update the menu immediately. Only the writer touches disk.
     pub fn pick(&mut self, name: &str, now: i64) {
-        let (times, last) = self.on.entry(name.to_owned()).or_default();
-        *times += 1;
-        *last = now;
+        let count = self.on.entry(name.to_owned()).or_default();
+        count.0 = count.0.saturating_add(1);
+        count.1 = now;
         let Some(file) = &self.file else {
             return;
         };
-        let _ = writer().send(WriteJob::Pick {
-            file: file.clone(),
-            list: self.list.clone(),
-            name: name.to_owned(),
-            now,
+        static START: Once = Once::new();
+        START.call_once(|| {
+            std::thread::spawn(write_picks);
         });
+        let mut writes = WRITES.lock().unwrap();
+        let key = (file.clone(), self.list.clone(), name.to_owned());
+        let pick = writes.entry(key).or_default();
+        pick.more = pick.more.saturating_add(1);
+        pick.total = *count;
+        READY.notify_one();
     }
 }
 
-enum WriteJob {
-    Pick {
-        file: PathBuf,
-        list: String,
-        name: String,
-        now: i64,
-    },
-    Flush(std::sync::mpsc::SyncSender<()>),
+// One entry per distinct choice, including the batch on its way to
+// disk. Reopening a menu never waits for the writer to catch up.
+type Choice = (PathBuf, String, String);
+#[derive(Default)]
+struct Pending {
+    more: u64,
+    total: (u64, i64),
 }
+static WRITES: Mutex<BTreeMap<Choice, Pending>> = Mutex::new(BTreeMap::new());
+static READY: Condvar = Condvar::new();
+static DRAINED: Condvar = Condvar::new();
 
-fn writer() -> &'static std::sync::mpsc::Sender<WriteJob> {
-    static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<WriteJob>> =
-        std::sync::OnceLock::new();
-    WRITER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<WriteJob>();
-        let _ = std::thread::Builder::new()
-            .name("sonny-picks".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        WriteJob::Pick {
-                            file,
-                            list,
-                            name,
-                            now,
-                        } => persist_pick(&file, &list, &name, now),
-                        WriteJob::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            });
-        tx
-    })
-}
-
-fn flush_writes() {
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    if writer().send(WriteJob::Flush(done_tx)).is_ok() {
-        let _ = done_rx.recv();
+fn write_picks() {
+    loop {
+        let writes = WRITES.lock().unwrap();
+        let mut writes = READY.wait_while(writes, |w| w.is_empty()).unwrap();
+        let mut batch = BTreeMap::<PathBuf, Vec<_>>::new();
+        for ((file, list, name), pick) in &mut *writes {
+            batch.entry(file.clone()).or_default().push((
+                list.clone(),
+                name.clone(),
+                std::mem::take(&mut pick.more),
+                pick.total.1,
+            ));
+        }
+        drop(writes);
+        for (file, picks) in batch {
+            let _ = persist(&file, picks);
+        }
+        WRITES.lock().unwrap().retain(|_, pick| pick.more != 0);
+        DRAINED.notify_all();
     }
 }
 
-#[cfg(test)]
-static PERSIST_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// One guard around the window loop, so normal exit drains the last
+/// pick after the terminal is restored, even without a second window.
+pub struct DrainPicks;
+impl Drop for DrainPicks {
+    fn drop(&mut self) {
+        let writes = WRITES.lock().unwrap();
+        drop(DRAINED.wait_while(writes, |w| !w.is_empty()).unwrap());
+    }
+}
 
-fn persist_pick(file: &Path, list: &str, name: &str, now: i64) {
-    #[cfg(test)]
-    PERSIST_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn persist(file: &Path, picks: Vec<(String, String, u64, i64)>) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Other windows may be writing too. Lock a stable sibling, since
+    // the picks file itself is replaced by rename.
+    let lock = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(file.with_extension("lock"))?;
+    lock.lock()?;
     let mut all: serde_json::Value = (std::fs::read(file).ok())
         .and_then(|text| serde_json::from_slice(&text).ok())
         .filter(serde_json::Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}));
-    let list_map = all
-        .as_object_mut()
-        .expect("object")
-        .entry(list.to_owned())
-        .or_insert_with(|| serde_json::json!({}));
-    if !list_map.is_object() {
-        *list_map = serde_json::json!({});
-    }
-    let list_obj = list_map.as_object_mut().expect("object");
-    let prev_times = list_obj
-        .get(name)
-        .and_then(|entry| entry["times"].as_u64())
-        .unwrap_or(0);
-    list_obj.insert(
-        name.to_owned(),
-        serde_json::json!({"times": prev_times + 1, "last": now}),
-    );
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    for (list, name, more, last) in picks {
+        if !all[&list].is_object() {
+            all[&list] = serde_json::json!({});
+        }
+        let entry = &mut all[&list][&name];
+        let times = entry["times"].as_u64().unwrap_or(0).saturating_add(more);
+        let last = last.max(entry["last"].as_i64().unwrap_or(last));
+        *entry = serde_json::json!({"times": times, "last": last});
     }
     let next = file.with_extension(format!("{}.next", std::process::id()));
-    if std::fs::write(&next, format!("{all}\n")).is_ok() {
-        let _ = std::fs::rename(&next, file);
-    }
+    std::fs::write(&next, format!("{all}\n"))?;
+    std::fs::rename(&next, file)
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -434,29 +456,59 @@ mod tests {
             Picks::kept(&file, "models").on.is_empty(),
             "one list's picks are its own"
         );
+        drop(DrainPicks);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn picks_pick_reads_once_and_persists_off_thread() {
-        let dir = std::env::temp_dir().join(format!("sonny-picks-single-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let file = dir.join("picks.json");
-        let mut picks = Picks::kept(&file, "commands");
-        let before = PERSIST_READS.load(std::sync::atomic::Ordering::Relaxed);
-        picks.pick("/sky", 1_000);
-        // In-memory state updates immediately without waiting on disk.
-        assert_eq!(picks.weight("/sky", 1_000), 1.0);
-        // Flushing completes the single background read-merge-write.
-        flush_writes();
-        let after = PERSIST_READS.load(std::sync::atomic::Ordering::Relaxed);
+    fn normal_exit_keeps_the_last_pick_without_reopening() {
+        // A child runs this one test in a private directory. The parent
+        // reads the actual file, never the writer's in-memory state.
+        const CHILD: &str = "SONNY_TEST_PICK_EXIT";
+        if std::env::var_os(CHILD).is_some() {
+            let _drain = DrainPicks;
+            let dir = std::env::temp_dir().join(format!("sonny-exit-child-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("picks.json");
+            let mut picks = Picks::kept(&file, "commands");
+            // Keep disk busy throughout the burst. Picks must not wait
+            // for the lock, and the queue must hold only one entry.
+            let busy = std::fs::File::create(file.with_extension("lock")).unwrap();
+            busy.lock().unwrap();
+            for now in 1..=1000 {
+                picks.pick("/sky", now);
+            }
+            assert_eq!(picks.weight("/sky", 1000), 1000.0);
+            let queued = WRITES.lock().unwrap().len();
+            assert_eq!(queued, 1);
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fuzzy::tests::normal_exit_keeps_the_last_pick_without_reopening",
+            ])
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("sonny-exit-child-{}", child.id()));
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if start.elapsed().as_secs() >= 15 {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("pick or exit blocked");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(
-            after - before,
-            1,
-            "each pick reads picks.json once, not twice"
+            read(&dir.join("picks.json"), "commands")["/sky"],
+            (1000, 1000)
         );
-        let reloaded = Picks::kept(&file, "commands");
-        assert_eq!(reloaded.on["/sky"], (1, 1_000));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

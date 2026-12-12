@@ -131,7 +131,7 @@ fn fingerprint(prefix: &[u8], first: i64, url: &str, model: &str) -> i64 {
     hash as i64
 }
 
-/// The bot's own effort and the levels its model's family takes.
+/// The bot's own effort and the levels its model takes.
 pub struct Marking {
     own: Box<str>,
     levels: &'static [&'static str],
@@ -140,7 +140,7 @@ pub struct Marking {
 /// Where a window's turns change effort, and to what: each turn's prompt
 /// (by its index in the window) whose effort differs from the one before
 /// it, the first against the bot's own. A turn that asked for none, or for
-/// a level the family does not take (one from before a switch of family),
+/// a level the model does not take (one from before a switch of model),
 /// runs at the bot's own.
 fn mark_levels<'a>(
     window: &'a agent_runtime::store::Window,
@@ -1009,15 +1009,23 @@ impl Turn {
         floor: Option<i64>,
     ) -> Result<Context> {
         let bot = self.bot.clone();
-        let window = self
+        let Some((window, next_start)) = self
             .store
-            .op("window", move |db| {
-                db.window_under(&bot, bytes as i64, count as i64, floor)
+            .read("window", move |db| {
+                db.window_read(&bot, bytes as i64, count as i64, floor)
             })
-            .await?;
-        let Some(window) = window else {
+            .await?
+        else {
             return Ok(Context::empty());
         };
+        if let Some(next_start) = next_start {
+            let bot = self.bot.clone();
+            self.store
+                .op("set_context_start", move |db| {
+                    db.set_context_start(&bot, next_start)
+                })
+                .await?;
+        }
         let prefix = self.prefix(&window, prefix_budget).await?;
         Ok(Context {
             marks: self.marks_room(&window),
@@ -2247,8 +2255,8 @@ impl Turn {
             ahead.told.notify_waiters();
             return;
         }
-        // Queued while no task of the bot can start reading its view, so
-        // the next one reads the view it leaves.
+        // Installed while no task of the bot can start reading its view, so
+        // the next one reads the committed view even on a reader connection.
         let queued = match (landed.result, ended) {
             (Ok(Summary::Written(written)), Some(ended)) => match self.store.slot().await {
                 Ok(slot) => Some(self.queue_install(slot, *written, Some(ended))),
@@ -2256,6 +2264,9 @@ impl Turn {
             },
             _ => None,
         };
+        if let Some(queued) = queued {
+            let _ = self.installed(queued).await;
+        }
         ahead
             .landed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -2263,9 +2274,6 @@ impl Turn {
         unlanded.0 = None;
         drop(state);
         ahead.told.notify_waiters();
-        if let Some(queued) = queued {
-            let _ = self.installed(queued).await;
-        }
     }
 
     /// Count this task among the bot's running ones for the summary its
@@ -2290,7 +2298,6 @@ impl Turn {
         let Some((landed, ended)) = state.result.take() else {
             return;
         };
-        self.forget(ahead);
         let queued = match (landed.result, ended) {
             (Ok(Summary::Written(written)), Some(ended)) => match self.store.slot().await {
                 Ok(slot) => Some(self.queue_install(slot, *written, Some(ended))),
@@ -2298,10 +2305,11 @@ impl Turn {
             },
             _ => None,
         };
-        drop(state);
         if let Some(queued) = queued {
             let _ = self.installed(queued).await;
         }
+        self.forget(ahead);
+        drop(state);
     }
 
     /// At a boundary: the summary the bot's last turn started, installed
@@ -3155,15 +3163,17 @@ impl Turn {
         );
         let window = self
             .store
-            .op("window", move |db| {
-                match db.window_under(&bot, bytes, items, Some(floor)) {
+            .read("window", move |db| {
+                match db.window_read(&bot, bytes, items, Some(floor)) {
                     Err(error) if error.code == "context_limit" => {
                         if db.context_start(&bot)?.is_none() {
                             return Ok(None);
                         }
-                        db.window_under(&bot, UNBOUNDED, UNBOUNDED, Some(floor))
+                        Ok(db
+                            .window_read(&bot, UNBOUNDED, UNBOUNDED, Some(floor))?
+                            .map(|(window, _)| window))
                     }
-                    read => read,
+                    read => Ok(read?.map(|(window, _)| window)),
                 }
             })
             .await?;
@@ -3411,7 +3421,7 @@ impl Turn {
         let (bot, turn) = (self.bot.clone(), self.turn);
         let (mut record, context) = self
             .store
-            .op("context", move |db| db.running_context(&bot, turn))
+            .read("context", move |db| db.running_context(&bot, turn))
             .await?;
         // A bot that names no fallback takes the person's for this turn's
         // model, as the daemon held them when the turn started.
@@ -3476,6 +3486,10 @@ impl Turn {
                 "provider_family_mismatch",
                 context.model.as_str(),
             ));
+        }
+        // On restart the route may have changed since admission.
+        if let Some(level) = record.effort.as_deref() {
+            provider.check_effort(model, level)?;
         }
         let shaped = shaped(provider, self.settings())?;
         let provider: &Provider = &shaped;
@@ -3787,13 +3801,15 @@ impl Turn {
         // previous turn's. Claude also keeps a history's cache only at
         // the effort that wrote it, unless the model takes a change of
         // effort inside the conversation: then every call keeps the bot's.
-        let marked = record.own_effort.is_some() && provider.takes_effort_marks(model);
+        let marked = record.own_effort.as_deref().is_some_and(|own| {
+            provider.takes_effort_marks(model) && provider.efforts(model).contains(&own)
+        });
         self.marking.get_or_init(|| {
             (record.own_effort.as_deref())
                 .filter(|_| marked)
                 .map(|own| Marking {
                     own: own.into(),
-                    levels: provider.family().efforts(),
+                    levels: provider.efforts(model),
                 })
         });
         let mut inherited = context.view_sent.unwrap_or_else(|| {
@@ -4872,11 +4888,19 @@ impl Turn {
             // Only where the window kept room for them: on the turn's own
             // model, and on a fallback when the turn's model takes them too.
             let room = matches!(self.marking.get(), Some(Some(_)));
-            let own = (record.own_effort.as_deref())
-                .filter(|_| room && window.is_some() && provider.takes_effort_marks(model));
+            // Fallback and summary calls may target another Responses
+            // model. Never send a level it lacks, even as a prefix mark.
+            if let Some(level) = record.effort.as_deref() {
+                provider.check_effort(model, level)?;
+            }
+            let own = (record.own_effort.as_deref()).filter(|level| {
+                room && window.is_some()
+                    && provider.takes_effort_marks(model)
+                    && provider.efforts(model).contains(level)
+            });
             let marks = match (window, own) {
                 (Some(window), Some(own)) => {
-                    effort_marks(window, own, provider.family().efforts(), |level| {
+                    effort_marks(window, own, provider.efforts(model), |level| {
                         provider.effort_mark(level)
                     })?
                 }
@@ -7066,7 +7090,7 @@ impl AgentCall<'_> {
                         None => {
                             let (bot, turn) = (self.bot.to_owned(), self.turn);
                             let (_, context) = (self.store)
-                                .op("context", move |db| db.running_context(&bot, turn))
+                                .read("context", move |db| db.running_context(&bot, turn))
                                 .await?;
                             (context.model, context.effort)
                         }

@@ -310,13 +310,13 @@ pub fn target(arguments: &Value) -> Option<&str> {
         .filter(|bot| !bot.is_empty())
 }
 
+type PickedMap = BTreeMap<i64, Vec<(String, String)>>;
+type PickedCheck = std::sync::mpsc::Receiver<Option<(std::time::SystemTime, PickedMap)>>;
+
 /// What other agents reacted with to the person's messages in one bot,
 /// by node, each with who reacted, in a file beside the bot's own
 /// reactions: Sonny's answer to the call writes it ([`answer`]), and the
 /// bot's window draws it.
-type PickedMap = BTreeMap<i64, Vec<(String, String)>>;
-type PickedCheck = std::sync::mpsc::Receiver<Option<(std::time::SystemTime, PickedMap)>>;
-
 #[derive(Default)]
 pub struct Picked {
     file: Option<PathBuf>,
@@ -722,8 +722,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_lead_s_reaction_in_a_task_is_kept_by_the_person_s_message_and_read_once() {
+    #[tokio::test]
+    async fn a_lead_s_reaction_in_a_task_is_kept_by_the_person_s_message_and_read_once() {
         let dir = std::env::temp_dir().join(format!("sonny-picked-{}", std::process::id()));
         let file = dir.join("t.by.json");
         let mut picked = Picked {
@@ -732,10 +732,20 @@ mod tests {
         };
         assert!(picked.refresh().is_empty());
         Picked::apply_in(&file, 12, "calc.lead", "👀", false).unwrap();
-        assert_eq!(
-            picked.refresh(),
-            [(12, "calc.lead".into(), "👀".into(), true)]
-        );
+        picked.kick_refresh();
+        picked.kick_refresh();
+        let changes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let changes = picked.take_refreshed();
+                if picked.pending.is_none() {
+                    break changes;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(changes, [(12, "calc.lead".into(), "👀".into(), true)]);
         assert!(picked.refresh().is_empty());
         assert_eq!(picked.on(12), [("calc.lead".into(), "👀".into())]);
         // Taken off again, it is gone, and read as taken back once.

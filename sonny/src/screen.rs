@@ -137,6 +137,66 @@ pub enum Mark {
     Written(i64),
 }
 
+/// Hover-relevant role of a row's first shown line, kept on [`Shown`]
+/// so hovering walks locally without scanning every row in `shown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Plain,
+    Tagged,
+    End(i64),
+    Reactions(i64),
+    Hangs,
+    Note(i64),
+    NoteUndated,
+}
+
+impl Role {
+    fn of(row: &Row) -> Self {
+        match row.tag {
+            None => Role::Plain,
+            Some(Tag::End(node)) => Role::End(node),
+            Some(Tag::Reactions(node)) => Role::Reactions(node),
+            Some(Tag::Picked(_) | Tag::SetGoing(_) | Tag::Ran(_)) => Role::Hangs,
+            Some(Tag::Note(_)) => match row.written {
+                Some(ms) => Role::Note(ms),
+                None => Role::NoteUndated,
+            },
+            Some(_) => Role::Tagged,
+        }
+    }
+}
+
+const FLAG_OPENS: u8 = 1 << 0;
+const FLAG_MINE: u8 = 1 << 1;
+const FLAG_OVER: u8 = 1 << 2;
+const FLAG_EMPTY: u8 = 1 << 3;
+
+/// First two characters of `line`, without allocating.
+fn lead_pair(line: &Line) -> (Option<char>, Option<char>) {
+    let mut chars = line.spans.iter().flat_map(|span| span.content.chars());
+    (chars.next(), chars.next())
+}
+
+fn row_flags(row: &Row) -> u8 {
+    let pair = lead_pair(&row.line);
+    let mine = pair == (Some('›'), Some(' '));
+    let opens = row.opens || mine || pair == (Some('•'), Some(' '));
+    let mut flags = 0;
+    if opens {
+        flags |= FLAG_OPENS;
+    }
+    if mine {
+        flags |= FLAG_MINE;
+    }
+    if row.over {
+        flags |= FLAG_OVER;
+    }
+    if row.line.width() == 0 {
+        flags |= FLAG_EMPTY;
+    }
+    flags
+}
+
 /// A row on the screen: one of the conversation's rows, or the part of
 /// one that did not fit the width.
 struct Shown {
@@ -154,6 +214,28 @@ struct Shown {
     buttons: Buttons,
     /// Its row's project bar.
     bar: Option<u8>,
+    /// Its row's hover role (valid when `first` is true).
+    role: Role,
+    /// Bitset of `FLAG_*` for its row (valid when `first` is true).
+    flags: u8,
+}
+
+impl Shown {
+    fn is_opens(&self) -> bool {
+        self.flags & FLAG_OPENS != 0
+    }
+
+    fn is_mine(&self) -> bool {
+        self.flags & FLAG_MINE != 0
+    }
+
+    fn is_over(&self) -> bool {
+        self.flags & FLAG_OVER != 0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.flags & FLAG_EMPTY != 0
+    }
 }
 
 /// A line of the conversation, its wrapped rows joined again, so it can
@@ -308,8 +390,10 @@ pub struct Screen {
     /// conversation's to mark ([`Screen::spare_row`]): the newest
     /// message's react mark goes there.
     spare: bool,
-    /// Skip scanning drawn cells for hyperlinks/file paths (e.g. braille `/sky` cards).
-    no_links: bool,
+    /// Whether any row in this screen has been tagged [`Tag::End`].
+    has_ends: bool,
+    /// Whether any row in this screen has a [`Mark::Written`] timestamp.
+    has_written: bool,
 }
 
 /// What the mark over a message says: its handle, `BOT/N`, the number the
@@ -340,20 +424,11 @@ struct Hovered {
     top: usize,
     /// Its node.
     node: i64,
-    /// Its last row in `rows`, the one tagged [`Tag::End`].
+    /// Its last row in `shown` (the first shown line of the row tagged
+    /// [`Tag::End`]).
     end: usize,
     /// It is the person's own, which the person does not react to.
     mine: bool,
-}
-
-/// A row hung right under a message, with no blank row apart: the
-/// person's reactions or other agents', or a reply's `└` rows. The
-/// message's react mark goes under them.
-fn hangs(row: &Row) -> bool {
-    matches!(
-        row.tag,
-        Some(Tag::Reactions(_) | Tag::Picked(_) | Tag::SetGoing(_) | Tag::Ran(_))
-    )
 }
 
 /// The rows `row` is drawn on at `width`, put after those in `shown`.
@@ -369,6 +444,8 @@ fn lay(row: &Row, width: usize, shown: &mut Vec<Shown>) {
         .is_some_and(|span| !span.content.is_empty() && span.content.chars().all(|c| c == '─'));
     let link = row.link.clone();
     let bar = row.bar;
+    let role = Role::of(row);
+    let flags = row_flags(row);
     let (rows, buttons) = match line.width() <= width || picture {
         true => (vec![line], vec![row.buttons.clone()]),
         false => {
@@ -395,6 +472,8 @@ fn lay(row: &Row, width: usize, shown: &mut Vec<Shown>) {
             first,
             buttons,
             bar,
+            role: if first { role } else { Role::Plain },
+            flags: if first { flags } else { 0 },
         });
     }
 }
@@ -506,14 +585,6 @@ impl Screen {
         self.finding = finding;
     }
 
-    /// Skip link scanning on drawn rows (used for braille `/sky` cards).
-    pub fn set_no_links(&mut self, skip: bool) {
-        if self.no_links != skip {
-            self.no_links = skip;
-            self.linked = None;
-        }
-    }
-
     pub fn push(&mut self, lines: Vec<Line<'static>>) {
         self.push_marked(lines, Vec::new());
     }
@@ -528,6 +599,11 @@ impl Screen {
             self.push_line(line);
             while let Some((_, mark)) = marks.next_if(|(on, _)| *on == at) {
                 if let Some(row) = self.rows.last_mut() {
+                    if matches!(mark, Mark::Tag(Tag::End(_))) {
+                        self.has_ends = true;
+                    } else if matches!(mark, Mark::Written(_)) {
+                        self.has_written = true;
+                    }
                     row.mark(mark);
                 }
             }
@@ -562,12 +638,25 @@ impl Screen {
         let Some(row) = self.rows.last_mut() else {
             return false;
         };
+        if matches!(mark, Mark::Tag(Tag::End(_))) {
+            self.has_ends = true;
+        } else if matches!(mark, Mark::Written(_)) {
+            self.has_written = true;
+        }
         row.mark(mark);
         // Its rows drawn already link where it does now.
         if laid {
             let link = row.link.clone();
-            let from = (self.shown.iter()).rposition(|shown| shown.first);
-            for shown in &mut self.shown[from.unwrap_or(0)..] {
+            let role = Role::of(row);
+            let flags = row_flags(row);
+            let from = (self.shown.iter())
+                .rposition(|shown| shown.first)
+                .unwrap_or(0);
+            if let Some(first) = self.shown.get_mut(from) {
+                first.role = role;
+                first.flags = flags;
+            }
+            for shown in &mut self.shown[from..] {
                 shown.link = link.clone();
             }
             self.linked = None;
@@ -651,7 +740,13 @@ impl Screen {
         let Some(at) = self.tagged(from) else {
             return false;
         };
+        if matches!(to, Tag::End(_)) {
+            self.has_ends = true;
+        }
         self.rows[at].tag = Some(to);
+        if let Some(shown) = self.shown_at(at) {
+            self.shown[shown].role = Role::of(&self.rows[at]);
+        }
         true
     }
 
@@ -874,6 +969,9 @@ impl Screen {
             (Some(line), false) => {
                 let mut row = Row::new(line);
                 row.tag = Some(tag);
+                if matches!(tag, Tag::End(_)) {
+                    self.has_ends = true;
+                }
                 row.buttons = buttons;
                 // Under a row that wears a project bar, it goes on.
                 row.bar = self.rows[at - 1].bar;
@@ -921,6 +1019,8 @@ impl Screen {
             row.tag = Some(tag);
             row.bar = row.bar.or(bar);
         }
+        self.has_ends |= fresh.has_ends || matches!(tag, Tag::End(_));
+        self.has_written |= fresh.has_written;
         let put = fresh.rows.len();
         let grown = put as isize - (end - first) as isize;
         self.rows.splice(first..end, fresh.rows);
@@ -1195,6 +1295,8 @@ impl Screen {
         debug_assert_eq!(styled.rows.len(), self.rows.len());
         let was = std::mem::take(&mut self.shown);
         self.rows = styled.rows;
+        self.has_ends = styled.has_ends;
+        self.has_written = styled.has_written;
         self.wrapped = 0;
         self.relaid = 0;
         if self.width != 0 {
@@ -1234,6 +1336,24 @@ impl Screen {
         // Asked for, it wins over the view kept as it was.
         self.top_row = None;
         self.go_to = Some((row, above));
+    }
+
+    /// Before rewrapping a file, hold the cited line at its current
+    /// offset if still in view. Never jump back after a scroll or find.
+    pub fn hold_line(&mut self, row: usize) {
+        if self.go_to.is_some() || self.finding.is_some() {
+            return;
+        }
+        let view = self.in_view();
+        if let Some((at, _)) = self.shown[..view.end]
+            .iter()
+            .enumerate()
+            .filter(|(_, shown)| shown.first)
+            .nth(row)
+            && at >= view.start
+        {
+            self.show_row(row, at - view.start);
+        }
     }
 
     /// The view scrolled as little as it takes to show the line `row` of
@@ -1332,6 +1452,8 @@ impl Screen {
         );
         self.placed = None;
         self.dates.extend(older.dates);
+        self.has_ends |= older.has_ends;
+        self.has_written |= older.has_written;
         self.swap(0, older.rows);
         self.let_go(None);
     }
@@ -1385,6 +1507,8 @@ impl Screen {
         };
         self.pages[page].drawn = true;
         self.dates.extend(older.dates);
+        self.has_ends |= older.has_ends;
+        self.has_written |= older.has_written;
         self.swap(page, older.rows);
         self.let_go(Some(page));
     }
@@ -1563,6 +1687,8 @@ impl Screen {
                     first: true,
                     buttons: Vec::new(),
                     bar: None,
+                    role: Role::Plain,
+                    flags: FLAG_EMPTY,
                 }),
             );
             self.wrapped = self.wrapped + at.len() - rows;
@@ -2119,11 +2245,7 @@ impl Screen {
             height: (bottom - top) as u16,
             ..area
         };
-        if self.no_links {
-            self.links.clear();
-            self.link_pick = None;
-            self.linked = Some((top, bottom, self.width, area));
-        } else if self.linked != Some((top, bottom, self.width, area)) {
+        if self.linked != Some((top, bottom, self.width, area)) {
             self.linked = Some((top, bottom, self.width, area));
             self.links = self.find_links(drawn, &file);
             // A link picked from the keys and in view stays picked only
@@ -2327,17 +2449,48 @@ impl Screen {
         }
     }
 
+    /// The first shown line of the logical row containing shown index `at`.
+    fn first_of(&self, mut at: usize) -> Option<usize> {
+        loop {
+            if self.shown.get(at)?.first {
+                return Some(at);
+            }
+            at = at.checked_sub(1)?;
+        }
+    }
+
+    /// The first shown line of the logical row immediately before `first`
+    /// (where `first` is itself a row's first shown line).
+    fn prev_row(&self, first: usize) -> Option<usize> {
+        self.first_of(first.checked_sub(1)?)
+    }
+
+    /// The first shown line of the logical row immediately after `first`
+    /// (where `first` is itself a row's first shown line), or `None` if
+    /// `first` is the last laid-out row.
+    fn next_row(&self, first: usize) -> Option<usize> {
+        let mut at = first + 1;
+        while at < self.shown.len() && !self.shown[at].first {
+            at += 1;
+        }
+        (at < self.shown.len()).then_some(at)
+    }
+
     /// The message under the mouse. A message opens on a row that starts
     /// with the agent's `• ` or the person's `› ` and ends on the row
     /// tagged [`Tag::End`]; a row between another opening and that end (a
     /// call, a note) belongs to no message. The rows right under its end,
-    /// the rows hung right under it ([`hangs`]) and the blank row after
-    /// them, are its too, as is the spare row under the conversation for
-    /// its newest message, so the mouse reaches the react mark drawn there.
+    /// the rows hung right under it (reactions, picked, `└` rows) and the
+    /// blank row after them, are its too, as is the spare row under the
+    /// conversation for its newest message, so the mouse reaches the react
+    /// mark drawn there.
     /// The margin note under the mouse: the first shown line of its
     /// first row, and when it was last put up or changed. Its rows run
     /// from that first row to the empty row over the next note.
     fn hovered_note(&self) -> Option<(usize, i64)> {
+        if !self.has_written {
+            return None;
+        }
         let (column, row) = self.hover?;
         if !self.area.contains((column, row).into())
             || self.selection.is_some()
@@ -2346,69 +2499,68 @@ impl Screen {
             return None;
         }
         let (at, _) = self.spot(column, row)?;
-        let firsts: Vec<usize> = (self.shown.iter().enumerate())
-            .filter(|(_, shown)| shown.first)
-            .map(|(at, _)| at)
-            .collect();
-        let row = firsts
-            .partition_point(|&first| first <= at)
-            .checked_sub(1)?;
-        let note = |row: &Row| matches!(row.tag, Some(Tag::Note(_)));
-        if self.rows[row].line.width() == 0 && self.rows.get(row + 1).is_some_and(note) {
+        let cur = self.first_of(at)?;
+        let is_note = |at: usize| matches!(self.shown[at].role, Role::Note(_) | Role::NoteUndated);
+        if self.shown[cur].is_empty() && self.next_row(cur).is_some_and(is_note) {
             return None;
         }
-        let head = (0..=row).rev().find(|&k| note(&self.rows[k]))?;
-        Some((*firsts.get(head)?, self.rows[head].written?))
+        let mut head = cur;
+        loop {
+            match self.shown[head].role {
+                Role::Note(ms) => return Some((head, ms)),
+                Role::NoteUndated => return None,
+                _ => head = self.prev_row(head)?,
+            }
+        }
     }
 
     fn hovered(&self) -> Option<Hovered> {
+        if !self.has_ends {
+            return None;
+        }
         let (column, row) = self.hover?;
         if !self.reaches(column, row) || self.selection.is_some() {
             return None;
         }
         let (at, _) = self.spot(column, row)?;
-        // Each row's first shown line, so rows and shown lines map.
-        let firsts: Vec<usize> = (self.shown.iter().enumerate())
-            .filter(|(_, shown)| shown.first)
-            .map(|(at, _)| at)
-            .collect();
-        let mut row = firsts
-            .partition_point(|&first| first <= at)
-            .checked_sub(1)?;
-        let blank = |row: &Row| row.tag.is_none() && row.line.width() == 0;
-        let ends = |row: &Row| hangs(row) || matches!(row.tag, Some(Tag::End(_)));
-        if row > 0 && blank(&self.rows[row]) && ends(&self.rows[row - 1]) {
-            row -= 1;
+        let mut cur = self.first_of(at)?;
+        let is_blank = |at: usize| self.shown[at].role == Role::Plain && self.shown[at].is_empty();
+        let is_hangs = |at: usize| matches!(self.shown[at].role, Role::Reactions(_) | Role::Hangs);
+        let is_ends = |at: usize| is_hangs(at) || matches!(self.shown[at].role, Role::End(_));
+        if let Some(prev) = self.prev_row(cur)
+            && is_blank(cur)
+            && is_ends(prev)
+        {
+            cur = prev;
         }
-        while row > 0 && hangs(&self.rows[row]) {
-            row -= 1;
+        while let Some(prev) = self.prev_row(cur)
+            && is_hangs(cur)
+        {
+            cur = prev;
         }
-        let lead = |row: &Row| -> String {
-            (row.line.spans.iter())
-                .flat_map(|span| span.content.chars())
-                .take(2)
-                .collect()
-        };
-        let opens = |row: &Row| row.opens || matches!(lead(row).as_str(), "• " | "› ");
         let mut end = None;
-        for (k, candidate) in self.rows.iter().enumerate().skip(row) {
-            if k > row && opens(candidate) {
+        let mut k = cur;
+        loop {
+            if k > cur && self.shown[k].is_opens() {
                 return None;
             }
-            if let Some(Tag::End(node)) = candidate.tag {
+            if let Role::End(node) = self.shown[k].role {
                 end = Some((k, node));
                 break;
             }
+            let Some(next) = self.next_row(k) else {
+                break;
+            };
+            k = next;
         }
         let (end, node) = end?;
-        let start = (0..=end).rev().find(|&k| opens(&self.rows[k]))?;
-        if start > row {
-            return None;
+        let mut first = cur;
+        while !self.shown[first].is_opens() {
+            first = self.prev_row(first)?;
         }
-        let first = *firsts.get(start)?;
         // A hint hung over it is its too: its time goes over the hint.
-        let top = match start.checked_sub(1) {
-            Some(over) if self.rows[over].over => *firsts.get(over)?,
+        let top = match self.prev_row(first) {
+            Some(over) if self.shown[over].is_over() => over,
             _ => first,
         };
         Some(Hovered {
@@ -2416,7 +2568,7 @@ impl Screen {
             top,
             node,
             end,
-            mine: lead(&self.rows[start]) == "› ",
+            mine: self.shown[first].is_mine(),
         })
     }
 
@@ -2429,34 +2581,25 @@ impl Screen {
     /// conversation yet, on the row under the conversation's last
     /// (`shown.len()`), which is drawn only where there is room for it.
     fn react_spot(&self, hovered: &Hovered) -> Option<(usize, usize)> {
-        let first = |row: usize| {
-            (self.shown.iter().enumerate())
-                .filter(|(_, shown)| shown.first)
-                .nth(row)
-                .map(|(at, _)| at)
-        };
-        // A row's last shown line, where it wrapped into several.
-        let last = |row: usize| {
-            first(row)?;
-            let next = first(row + 1).unwrap_or(self.shown.len());
-            next.checked_sub(1)
-        };
-        let mut row = hovered.end + 1;
+        let mut row = self.next_row(hovered.end);
         let mut pill = None;
-        while let Some(next) = self.rows.get(row)
-            && hangs(next)
+        while let Some(at) = row
+            && matches!(self.shown[at].role, Role::Reactions(_) | Role::Hangs)
         {
-            if next.tag == Some(Tag::Reactions(hovered.node)) {
-                pill = Some(row);
+            if self.shown[at].role == Role::Reactions(hovered.node) {
+                pill = Some(at);
             }
-            row += 1;
+            row = self.next_row(at);
         }
         if let Some(pill) = pill {
-            let at = last(pill)?;
+            let next = self.next_row(pill).unwrap_or(self.shown.len());
+            let at = next.checked_sub(1)?;
             return Some((at, self.shown[at].line.width() + 1));
         }
-        match self.rows.get(row) {
-            Some(next) if next.tag.is_none() && next.line.width() == 0 => Some((first(row)?, 3)),
+        match row {
+            Some(at) if self.shown[at].role == Role::Plain && self.shown[at].is_empty() => {
+                Some((at, 3))
+            }
             Some(_) => None,
             None => Some((self.shown.len(), 3)),
         }
@@ -5300,26 +5443,193 @@ mod tests {
     }
 
     #[test]
-    fn set_no_links_skips_file_lookup_and_re_enables_cleanly() {
+    fn hover_matches_reference_across_wrapped_messages_hangs_retag_and_scroll() {
         let mut screen = Screen::default();
-        screen.push(vec![Line::from("⣿ src/main.rs https://example.com")]);
-        screen.set_no_links(true);
-        let area = Rect::new(0, 0, 40, 2);
+        // Push many earlier messages to exercise a large scrolled buffer.
+        for i in 0..200_i64 {
+            screen.push(vec![
+                Line::default(),
+                Line::from(format!(
+                    "› prompt {i} with enough words to wrap across multiple narrow screen lines"
+                )),
+            ]);
+            screen.mark_last(Mark::Tag(Tag::End(i * 2 + 1)));
+            screen.push(vec![Line::default(), Line::from(format!("↳ agent.{i}"))]);
+            screen.mark_last(Mark::Over);
+            screen.push(vec![
+                Line::from(format!(
+                    "• Reply {i} spanning multiple wrapped lines in a narrow viewport for testing."
+                )),
+                Line::from("  Second paragraph of the reply."),
+            ]);
+            screen.mark_last(Mark::Tag(Tag::Streamed(i as u64)));
+            // Also verify retag updates Shown's role cleanly after layout.
+            if i == 199 {
+                let mut buf = Buffer::empty(Rect::new(0, 0, 28, 12));
+                screen.render(Rect::new(0, 0, 28, 12), &mut buf, |_| None);
+            }
+            assert!(screen.retag(Tag::Streamed(i as u64), Tag::End(i * 2 + 2)));
+            screen.push(vec![Line::from("  👍")]);
+            screen.mark_last(Mark::Tag(Tag::Reactions(i * 2 + 2)));
+            screen.push(vec![Line::from("└ started helper")]);
+            screen.mark_last(Mark::Tag(Tag::SetGoing(i as u64)));
+        }
+        screen.push(vec![Line::default()]);
+        let area = Rect::new(0, 0, 28, 16);
         let mut buf = Buffer::empty(area);
-        let lookups = std::cell::Cell::new(0usize);
-        screen.render(area, &mut buf, |_| {
-            lookups.set(lookups.get() + 1);
-            Some("file:///src/main.rs".into())
-        });
-        assert_eq!(lookups.get(), 0);
-        assert!(screen.link_cells(&buf).is_empty());
-        // Re-enabling link scanning invalidates `linked` and finds links again.
-        screen.set_no_links(false);
-        screen.render(area, &mut buf, |_| {
-            lookups.set(lookups.get() + 1);
-            Some("file:///src/main.rs".into())
-        });
-        assert!(lookups.get() > 0);
-        assert!(!screen.link_cells(&buf).is_empty());
+        screen.render(area, &mut buf, |_| None);
+
+        // Reference implementation matching the original full-buffer scan.
+        let ref_hovered = |s: &Screen| -> Option<(usize, usize, i64, usize, bool)> {
+            let (col, row) = s.hover?;
+            if !s.reaches(col, row) || s.selection.is_some() {
+                return None;
+            }
+            let (at, _) = s.spot(col, row)?;
+            let firsts: Vec<usize> = (s.shown.iter().enumerate())
+                .filter(|(_, sh)| sh.first)
+                .map(|(i, _)| i)
+                .collect();
+            let mut r = firsts.partition_point(|&f| f <= at).checked_sub(1)?;
+            let hangs = |row: &Row| {
+                matches!(
+                    row.tag,
+                    Some(Tag::Reactions(_) | Tag::Picked(_) | Tag::SetGoing(_) | Tag::Ran(_))
+                )
+            };
+            let blank = |row: &Row| row.tag.is_none() && row.line.width() == 0;
+            let ends = |row: &Row| hangs(row) || matches!(row.tag, Some(Tag::End(_)));
+            if r > 0 && blank(&s.rows[r]) && ends(&s.rows[r - 1]) {
+                r -= 1;
+            }
+            while r > 0 && hangs(&s.rows[r]) {
+                r -= 1;
+            }
+            let lead = |row: &Row| -> String {
+                (row.line.spans.iter())
+                    .flat_map(|sp| sp.content.chars())
+                    .take(2)
+                    .collect()
+            };
+            let opens = |row: &Row| row.opens || matches!(lead(row).as_str(), "• " | "› ");
+            let mut end = None;
+            for (k, cand) in s.rows.iter().enumerate().skip(r) {
+                if k > r && opens(cand) {
+                    return None;
+                }
+                if let Some(Tag::End(node)) = cand.tag {
+                    end = Some((k, node));
+                    break;
+                }
+            }
+            let (end, node) = end?;
+            let start = (0..=end).rev().find(|&k| opens(&s.rows[k]))?;
+            if start > r {
+                return None;
+            }
+            let first = *firsts.get(start)?;
+            let top = match start.checked_sub(1) {
+                Some(over) if s.rows[over].over => *firsts.get(over)?,
+                _ => first,
+            };
+            let end_shown = *firsts.get(end)?;
+            Some((first, top, node, end_shown, lead(&s.rows[start]) == "› "))
+        };
+
+        // Check every visible row at both bottom and scrolled-up positions.
+        for scroll in [0_isize, 30, 120] {
+            if scroll > 0 {
+                screen.scroll(scroll);
+                screen.render(area, &mut buf, |_| None);
+            }
+            for y in 0..area.height {
+                screen.hover = Some((5, y));
+                let got = screen
+                    .hovered()
+                    .map(|h| (h.first, h.top, h.node, h.end, h.mine));
+                assert_eq!(
+                    got,
+                    ref_hovered(&screen),
+                    "mismatch at scroll={scroll} y={y}"
+                );
+                assert_eq!(screen.hovered_note(), None);
+            }
+        }
+        // Check react_spot on the last agent reply with a Reactions pill.
+        screen.scroll(-10_000);
+        screen.render(area, &mut buf, |_| None);
+        screen.hover = Some((5, area.height - 2));
+        let h = screen.hovered().expect("hovered last agent reply");
+        assert!(!h.mine);
+        let (rx_row, rx_col) = screen.react_spot(&h).expect("react spot on pill");
+        assert!(screen.shown[rx_row].line.to_string().contains("👍"));
+        assert_eq!(rx_col, screen.shown[rx_row].line.width() + 1);
+    }
+
+    #[test]
+    fn hover_note_matches_reference_on_wrapped_and_scrolled_notes() {
+        let mut screen = Screen::default();
+        let ms1 = 1_794_042_780_000;
+        let ms2 = 1_794_042_840_000;
+        let lines = vec![
+            Line::default(),
+            Line::from(" ◆ First note with a long title that wraps across lines"),
+            Line::from("     Body line one with enough text to wrap cleanly."),
+            Line::default(),
+            Line::from(" ◆ Undated note"),
+            Line::from("     No written timestamp here."),
+            Line::default(),
+            Line::from(" ◆ Second dated note"),
+            Line::from("     More wrapped body text for the second note."),
+        ];
+        let marks = vec![
+            (1, Mark::Tag(Tag::Note(1))),
+            (1, Mark::Written(ms1)),
+            (4, Mark::Tag(Tag::Note(2))),
+            (7, Mark::Tag(Tag::Note(3))),
+            (7, Mark::Written(ms2)),
+        ];
+        screen.replace_marked(lines, marks);
+        let area = Rect::new(0, 0, 26, 8);
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+
+        let ref_note = |s: &Screen| -> Option<(usize, i64)> {
+            let (col, row) = s.hover?;
+            if !s.area.contains((col, row).into())
+                || s.selection.is_some()
+                || usize::from(row - s.area.y) >= s.drawn
+            {
+                return None;
+            }
+            let (at, _) = s.spot(col, row)?;
+            let firsts: Vec<usize> = (s.shown.iter().enumerate())
+                .filter(|(_, sh)| sh.first)
+                .map(|(i, _)| i)
+                .collect();
+            let r = firsts.partition_point(|&f| f <= at).checked_sub(1)?;
+            let is_note = |row: &Row| matches!(row.tag, Some(Tag::Note(_)));
+            if s.rows[r].line.width() == 0 && s.rows.get(r + 1).is_some_and(is_note) {
+                return None;
+            }
+            let head = (0..=r).rev().find(|&k| is_note(&s.rows[k]))?;
+            Some((*firsts.get(head)?, s.rows[head].written?))
+        };
+
+        for scroll in [0_isize, 3, 6] {
+            if scroll > 0 {
+                screen.scroll(scroll);
+                screen.render(area, &mut buf, |_| None);
+            }
+            for y in 0..area.height {
+                screen.hover = Some((4, y));
+                assert_eq!(
+                    screen.hovered_note(),
+                    ref_note(&screen),
+                    "note mismatch at scroll={scroll} y={y}"
+                );
+                assert_eq!(screen.hovered().map(|h| h.node), None);
+            }
+        }
     }
 }

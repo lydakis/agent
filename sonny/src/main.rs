@@ -145,6 +145,7 @@ mod workflow;
 mod zen;
 
 use agent_client::{Client, Events};
+use markdown::parts;
 use ratatui::{
     Terminal,
     backend::Backend,
@@ -4204,6 +4205,7 @@ fn main() -> std::process::ExitCode {
         Some((verb, rest)) if verb == acp::VERB => acp::run(rest),
         _ => {
             agent_client::name_program("window");
+            let _drain = fuzzy::DrainPicks;
             // Each window on a runtime of its own: what it left running
             // ends with it, as when the next one replaced the process; the
             // screen, the keys and the terminal's answers stay.
@@ -5621,7 +5623,7 @@ struct MarginReading {
 /// [`App::asks_bring`]'s read of the window's own questions.
 struct AsksReading {
     job: tokio::task::JoinHandle<Option<(needs::Read, needs::Settled)>>,
-    /// An ask it did not draw was put while it was read: read again once in.
+    /// The questions or their answers changed since this read began.
     again: bool,
 }
 
@@ -6093,13 +6095,10 @@ struct Clustered {
 }
 
 /// The efforts Alt+T steps through for `model` (`provider/name`), whose
-/// own is `effort`: `xhigh` or else `high`, then `max`, as the provider's
-/// family takes them, each only when above `effort`.
+/// own is `effort`: `xhigh` or else `high`, then `max`, as that model takes
+/// them, each only when above `effort`.
 fn boosts(providers: &Value, model: &str, effort: Option<&str>) -> Vec<String> {
-    let provider = model
-        .split_once('/')
-        .map_or(model, |(provider, _)| provider);
-    let takes: Vec<&str> = (providers[provider]["efforts"].as_array())
+    let takes: Vec<&str> = (models::efforts(providers, model).as_array())
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -6341,13 +6340,17 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 30] = [
+const COMMANDS: [(&str, &str); 31] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
     ("/reply", "Quote one of the agent's replies to answer it"),
     ("/react", "React to one of the agent's replies"),
     ("/copy", "Copy the last reply as Markdown"),
+    (
+        "/parts",
+        "Open a file or copy a code block from the last reply",
+    ),
     ("/status", "Show this project's agents"),
     ("/projects", "Show every project and go to one"),
     ("/switch", "Open any agent in this window"),
@@ -6499,6 +6502,8 @@ struct TasksAsked {
     seen: HashMap<String, (i64, Seen)>,
     /// The newest node of a running task when it was last read.
     heads: HashMap<String, i64>,
+    /// The fleet's generation for each task before this read.
+    stirred: HashMap<String, u64>,
     /// The tasks that waited on the person when last read.
     waited: std::collections::HashSet<String>,
     /// The window's project and lead, which name an agent a task waits on.
@@ -6516,6 +6521,7 @@ struct TasksRead {
 
 /// What the tasks themselves were found doing.
 struct TasksPass {
+    stirred: HashMap<String, u64>,
     needs: needs::Needs,
     /// Whether the calls waiting could be listed.
     listed: bool,
@@ -6537,6 +6543,7 @@ impl TasksAsked {
             named,
             mut seen,
             heads,
+            stirred,
             waited,
             project,
             lead,
@@ -6661,6 +6668,7 @@ impl TasksAsked {
             states.insert(bot, state);
         }
         came.pass = Some(TasksPass {
+            stirred,
             needs,
             listed: held.is_ok(),
             read,
@@ -6674,9 +6682,8 @@ impl TasksAsked {
     }
 }
 
-/// The question `bot`'s turn `last` ended on: as `seen` kept it, else read
-/// now and kept, there and in what `came`. Either way its question may
-/// have an answer waiting in its line, ready for a turn, read with it.
+/// Questions held at the end of `bot`'s turn `last`, including any
+/// answers waiting in its line. Reuse only an empty read.
 async fn settled_read(
     client: &Client,
     bot: &str,
@@ -6684,12 +6691,13 @@ async fn settled_read(
     seen: &mut HashMap<String, (i64, Seen)>,
     came: &mut TasksRead,
 ) -> Option<needs::Read> {
-    if let Some((_, kept)) = seen.get(bot).filter(|(at, _)| *at == last) {
-        let in_line = needs::in_line_of(client, bot, &kept.asks).await?;
-        return Some(needs::Read {
-            seen: kept.clone(),
-            in_line: Some(in_line),
-        });
+    // A lead can withdraw an idle task's question at its current
+    // head. Its last turn alone cannot prove it still waits.
+    if seen
+        .get(bot)
+        .is_some_and(|(at, kept)| *at == last && kept.asks.is_empty())
+    {
+        return Some(needs::Read::default());
     }
     let read = needs::scan(client, bot).await?;
     seen.insert(bot.to_owned(), (last, read.seen.clone()));
@@ -6992,7 +7000,7 @@ enum CardRead {
     /// What usage read, with the selection it asked for.
     Usage(
         (bool, usage::Period),
-        (i64, i64, usize),
+        usage::Window,
         Result<Value, String>,
         Vec<(String, agent_client::config::Prices)>,
     ),
@@ -7326,10 +7334,10 @@ struct Watch {
     stop: Option<String>,
     /// Whether `/status`'s rows have landed since it opened.
     listed: bool,
-    /// The card as last laid out, with what it was laid out from: a frame
-    /// that changed none of it, as a key typed into the composer, draws it
-    /// again without laying out every row.
-    drawn: std::cell::RefCell<Option<(CardFrom, Card)>>,
+    /// The card as last laid out, with what it was laid out from, and what
+    /// was last pushed to the pane: a frame that changed none of it, as a key
+    /// typed into the composer, skips both laying out and cloning the card.
+    drawn: std::cell::RefCell<WatchCache>,
     /// `ctrl+f` in `/status`: what is typed narrows its rows; `esc` puts
     /// back the pick and the helpers shown as they were.
     finding: Option<find::Find<StatusBefore>>,
@@ -7431,9 +7439,10 @@ type Card = (Vec<Line<'static>>, bool, Vec<(usize, screen::Mark)>);
 
 /// What [`watch_card`] lays the card out from, besides the rows, which
 /// are read whole at `read`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct CardFrom {
     read: Instant,
+    rows: usize,
     listed: bool,
     since: u64,
     width: usize,
@@ -7445,6 +7454,30 @@ struct CardFrom {
     pick: Option<usize>,
     find: Option<String>,
     asked: u64,
+}
+
+#[derive(Default)]
+struct WatchCache {
+    card: Option<(CardFrom, Card)>,
+    pushed: Option<WatchPushed>,
+}
+
+#[derive(PartialEq)]
+enum WatchPushed {
+    List {
+        from: CardFrom,
+        pick: Option<usize>,
+        stop: Option<String>,
+        sent: Option<(String, String)>,
+    },
+    Run {
+        read: Instant,
+        width: usize,
+        id: String,
+        by: String,
+        seconds: u64,
+        stop: Option<String>,
+    },
 }
 
 impl Watch {
@@ -7627,6 +7660,8 @@ struct App {
     /// them, by provider: newer than `ready`'s, which the daemon announced
     /// before its listings said their models' tiers.
     listed_speeds: Value,
+    /// Current bindings for boost after a reload, without the model listings.
+    listed_efforts: Option<Value>,
     /// How big the conversation was after its last model round, as the
     /// next round reads it, once known.
     context: Option<u64>,
@@ -8387,8 +8422,11 @@ struct App {
     /// The mode picked, still to give the agents the lead made: one busy
     /// now takes it once idle.
     spread: Option<Spread>,
-    /// The newest reply's text, for `/copy`.
-    last_reply: String,
+    /// The newest reply for `/copy`. `/parts` keeps that reply and the
+    /// folder it came from even if another turn starts elsewhere.
+    last_reply: Arc<String>,
+    reply_workspace: String,
+    parts: Option<parts::Picker>,
     /// A `!command` of the person's, running.
     shell: Option<user_shell::Running>,
     /// The question it answers once it ends: a step of the person's that
@@ -9515,11 +9553,28 @@ impl Fleet {
 
     /// What a read elsewhere found of what waits on the person, in place of
     /// what was kept: the calls of the agents `calls` names, and the
-    /// questions of those `asks` does, but of none an event left unsure.
-    fn adopt(&mut self, read: &needs::Needs, calls: Option<&[String]>, asks: &[String]) {
+    /// questions of those `asks` does unless an event overtook the
+    /// read. Status can seed a question from its cache only until the
+    /// fleet's own events take over.
+    fn adopt(
+        &mut self,
+        read: &needs::Needs,
+        calls: Option<&[String]>,
+        asks: &[String],
+        before: Option<&HashMap<String, u64>>,
+    ) {
         let mine = |bots: &[String], sure: bool| -> Vec<String> {
             (bots.iter())
-                .filter(|bot| self.below(bot) && (!sure || !self.needs.unsure(bot)))
+                .filter(|bot| {
+                    self.below(bot)
+                        && (!sure
+                            || (!self.needs.unsure(bot)
+                                && self.needs.stirred(bot)
+                                    == before
+                                        .and_then(|at| at.get(*bot))
+                                        .copied()
+                                        .unwrap_or_default()))
+                })
                 .cloned()
                 .collect()
         };
@@ -10148,6 +10203,7 @@ impl App {
             speed: speed(record),
             speeds_set: agent_client::speeds_set(&record["settings"]),
             listed_speeds: Value::Null,
+            listed_efforts: None,
             context: None,
             window: None,
             compacted: None,
@@ -10460,7 +10516,9 @@ impl App {
             approving: None,
             gating: approvals::refresh(record),
             spread: None,
-            last_reply: String::new(),
+            last_reply: Arc::default(),
+            reply_workspace: String::new(),
+            parts: None,
             shell: None,
             shell_answers: None,
             shown: Vec::new(),
@@ -10880,9 +10938,7 @@ impl App {
                 self.cut = false;
                 self.dropped();
             }
-            changed |= self
-                .margin
-                .poll_files(std::path::Path::new(&self.workspace));
+            changed |= self.margin.poll_files();
             let mut nodes: Vec<i64> = (self.picked.take_refreshed().into_iter())
                 .map(|(node, ..)| node)
                 .collect();
@@ -10932,6 +10988,7 @@ impl App {
             self.suggested_now().await;
             self.shell_ran().await;
             self.listed();
+            changed |= self.parts_came();
             self.context_came();
             self.switch_came();
             self.side_came();
@@ -11436,6 +11493,7 @@ impl App {
             self.wrote();
             self.verdicts_came();
             self.hear();
+            self.parts_came();
             self.context_came();
             self.switch_came();
             self.side_came();
@@ -11451,6 +11509,7 @@ impl App {
                 && self.verdicting.is_empty()
                 && self.unheard.is_none()
                 && self.raising.is_none()
+                && !self.parts.as_ref().is_some_and(parts::Picker::waiting)
                 && self.context_reading.is_none()
                 && self.repaint_read.is_none()
                 && self.switch_reading.is_none()
@@ -11859,10 +11918,9 @@ impl App {
         self.mode = approvals::mode(record);
     }
 
-    /// Whether a pick list is open over the composer: `/model`'s or
-    /// `/switch`'s.
+    /// Whether a pick list is open over the composer.
     fn listing_open(&self) -> bool {
-        self.picker.is_some() || self.agents.is_some() || self.new_listing()
+        self.picker.is_some() || self.agents.is_some() || self.parts.is_some() || self.new_listing()
     }
 
     /// Whether one of `/new`'s lists is open: its profiles or places.
@@ -11912,6 +11970,15 @@ impl App {
         // The daemon took these tiers whether or not the picker is still open.
         if let Ok(listing) = &answer {
             keep_listed_speeds(&mut self.listed_speeds, listing);
+            // Efforts describe the binding even when discovery failed.
+            self.listed_efforts = listing["providers"].as_object().map(|providers| {
+                let mut levels = json!({});
+                for (name, entry) in providers {
+                    levels[name] = json!({"efforts":entry["efforts"],
+                        "model_efforts":entry["model_efforts"]});
+                }
+                levels
+            });
         }
         // Closed while it read: what the person did since stands.
         if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
@@ -12480,6 +12547,7 @@ impl App {
         self.client = client;
         // The new `ready` is the daemon's word now, until the next listing.
         self.listed_speeds = Value::Null;
+        self.listed_efforts = None;
         *events = fresh;
         self.down = None;
         self.notice = None;
@@ -13314,6 +13382,12 @@ impl App {
             heads: (bots.iter())
                 .filter_map(|bot| Some((bot.clone(), *self.running_heads.get(bot)?)))
                 .collect(),
+            stirred: (bots.iter())
+                .filter_map(|bot| {
+                    let version = self.fleet.as_ref()?.needs.stirred(bot);
+                    (version != 0).then(|| (bot.clone(), version))
+                })
+                .collect(),
             waited: (bots.iter())
                 .filter(|bot| self.task_needs.waits(bot))
                 .cloned()
@@ -13342,7 +13416,12 @@ impl App {
             self.running_heads.extend(pass.heads);
             let listed: &[String] = if pass.listed { &pass.read } else { &[] };
             if let Some(fleet) = &mut self.fleet {
-                fleet.adopt(&pass.needs, pass.listed.then_some(listed), &pass.ended);
+                fleet.adopt(
+                    &pass.needs,
+                    pass.listed.then_some(listed),
+                    &pass.ended,
+                    Some(&pass.stirred),
+                );
             }
             // A running task not read again this pass keeps what it asked;
             // the calls waiting are as listed, when they could be.
@@ -15401,6 +15480,11 @@ impl App {
         if changed {
             self.settle_asks();
         }
+        for answer in read.in_line.into_iter().flatten() {
+            if !self.answers_in_line.contains(&answer) {
+                self.answer_in_line(answer);
+            }
+        }
         for ask in read.seen.asks {
             self.pin_open(ask);
         }
@@ -15464,12 +15548,15 @@ impl App {
         else {
             return false;
         };
+        // An event can settle an off-page question before this
+        // window has a card to match it to. Never pin the older result.
+        if reading.again {
+            self.asks_bring(false);
+            return true;
+        }
         match (&mut reading.job).await {
             Ok(Some((read, settled))) => self.take_asks(read, settled),
             _ => self.own_asks_unread = true,
-        }
-        if reading.again {
-            self.asks_bring(false);
         }
         true
     }
@@ -15796,7 +15883,7 @@ impl App {
                             self.dated(node, &item);
                             if !older {
                                 self.saw_reply(node, &reply);
-                                self.last_reply = reply;
+                                self.keep_reply(reply);
                             }
                         }
                     }
@@ -15843,6 +15930,14 @@ impl App {
                             unpaired.push((node, item));
                             continue;
                         };
+                        // An unpaired result carried back from the next
+                        // page isn't in this page's turn map. Its call is.
+                        // On reconnect only the result may be local.
+                        let at = call_nodes.remove(id);
+                        let turn = at
+                            .and_then(|node| turns.get(&node))
+                            .or_else(|| turns.get(&node))
+                            .copied();
                         let (output, mut failed) = output(&item);
                         match denial(&item) {
                             Some(reason) => {
@@ -15852,15 +15947,11 @@ impl App {
                                     self.commit_denied(&name, &arguments, &reason);
                                 }
                             }
-                            None => {
-                                let turn = turns.get(&node).copied();
-                                self.commit_call(id, turn, &name, &arguments, &output, failed)
-                            }
+                            None => self.commit_call(id, turn, &name, &arguments, &output, failed),
                         }
                         // A card a page read later draws, unless answered or
                         // closed after it, is open, and pinned.
                         if older && name == asks::TOOL && !failed {
-                            let turn = turns.get(&node).copied();
                             self.pin_unless_settled(&Self::ask_id(turn, id));
                         }
                         if older {
@@ -15876,8 +15967,7 @@ impl App {
                             );
                         }
                         if name == asks::TOOL && !failed && !reactions::refused(&item) {
-                            let at = call_nodes.get(id).copied();
-                            self.asked_at(id, turns.get(&node).copied(), at, &arguments);
+                            self.asked_at(id, turn, at, &arguments);
                         }
                     }
                     _ => {}
@@ -16902,7 +16992,7 @@ impl App {
                             voice.reply = Some(reply.clone());
                             voice.called = false;
                         }
-                        self.last_reply = reply;
+                        self.keep_reply(reply);
                     }
                     if let Some(node) = data["node"].as_i64() {
                         self.saw_reply(node, &text(item));
@@ -18194,7 +18284,11 @@ impl App {
             audit: None,
             commons: None,
             memory: None,
-            sky: Some(sky::View::open(self.options.socket.clone(), self.store())),
+            sky: Some(sky::View::open_waking(
+                self.options.socket.clone(),
+                self.store(),
+                self.woken.clone(),
+            )),
             problems: None,
             picked: None,
             pick: None,
@@ -18741,7 +18835,7 @@ impl App {
         // from its last few items here, so its events keep theirs.
         if let Some(fleet) = &mut self.fleet {
             let calls = read.listed.then_some(&read.read[..]);
-            fleet.adopt(&read.needs, calls, &read.idle);
+            fleet.adopt(&read.needs, calls, &read.idle, None);
         }
         self.reads_unkept |= read.fresh;
         // The head names the project by its title, else its name.
@@ -20977,22 +21071,28 @@ impl App {
             return;
         }
         if link.starts_with("file://") {
-            match self.preview(link) {
-                // After the file shown, as a browser goes on to a page.
-                Ok(pane) => match self.pane.take() {
-                    Some(shown) if shown.url().is_some() => self.open_pane(pane.after(shown)),
-                    // The margin goes under it, as under anything opened.
-                    shown => {
-                        self.pane = shown;
-                        self.open_pane(pane)
-                    }
-                },
-                Err(error) => self.notice = Some(error),
-            }
+            self.preview_file(link);
             return;
         }
         if let Err(error) = open(link) {
             self.notice = Some(error);
+        }
+    }
+
+    /// A file clicked in a reply or chosen in `/parts`. The picker
+    /// only opens the pane, never the desktop's browser or opener.
+    fn preview_file(&mut self, link: &str) {
+        match self.preview(link) {
+            // After the file shown, as a browser goes on to a page.
+            Ok(pane) => match self.pane.take() {
+                Some(shown) if shown.url().is_some() => self.open_pane(pane.after(shown)),
+                // The margin goes under it, as under anything opened.
+                shown => {
+                    self.pane = shown;
+                    self.open_pane(pane)
+                }
+            },
+            Err(error) => self.notice = Some(error),
         }
     }
 
@@ -21392,6 +21492,29 @@ impl App {
         // **Projects** has the keys, the mouse and the wheel while open.
         if self.projects.is_some() {
             self.projects_event(event).await;
+            return;
+        }
+        if let Some(parts) = &mut self.parts
+            && matches!(event, Event::Key(_) | Event::Paste(_))
+            && !self.pane_keys
+        {
+            match parts.list.event(&event) {
+                list::Act::Close => self.parts = None,
+                list::Act::Take(at) => {
+                    let parts = self.parts.take().unwrap();
+                    let source = parts.source.clone();
+                    match parts.take(at) {
+                        parts::Target::File(url) => self.preview_file(&url),
+                        parts::Target::Code(range) => {
+                            // pbcopy can wait; OSC 52 has no receipt. Never
+                            // send these words to the composer or a shell.
+                            tokio::task::spawn_blocking(move || term::copy(&source[range]));
+                            self.notice = Some("copy requested".into());
+                        }
+                    }
+                }
+                list::Act::Stay | list::Act::Other => {}
+            }
             return;
         }
         // Tab takes the guess at the next message into the composer, as
@@ -22077,13 +22200,21 @@ impl App {
         }
     }
 
+    fn boost_levels(&self) -> Vec<String> {
+        let model = self.turn_model.as_deref().unwrap_or(&self.model);
+        let bindings = self
+            .listed_efforts
+            .as_ref()
+            .unwrap_or_else(|| self.client.providers());
+        boosts(bindings, model, self.effort.as_deref())
+    }
+
     /// Alt+T or Ctrl+X: the next message's effort up a step from the agent's own,
     /// to the most the model takes, then back to its own. The steps are
-    /// the model's family's: `xhigh` (else `high`), then `max` where it
+    /// the model's: `xhigh` (else `high`), then `max` where it
     /// has one, each only when above the effort set.
     fn boost_step(&mut self) {
-        let model = self.turn_model.as_deref().unwrap_or(&self.model);
-        let levels = boosts(self.client.providers(), model, self.effort.as_deref());
+        let levels = self.boost_levels();
         if levels.is_empty() && self.boost.take().is_none() {
             self.notice = Some("this model takes no higher effort".into());
             return;
@@ -22424,6 +22555,19 @@ impl App {
                 woken.notify_one();
             });
             self.reaching = Some(receive);
+            return;
+        }
+        if prompt == "/parts" {
+            self.input.clear();
+            if self.last_reply.is_empty() {
+                self.notice = Some("no reply yet".into());
+            } else {
+                self.parts = Some(parts::Picker::open(
+                    self.last_reply.clone(),
+                    self.reply_workspace.clone(),
+                    self.woken.clone(),
+                ));
+            }
             return;
         }
         if prompt == "/copy" {
@@ -23636,6 +23780,30 @@ impl App {
             || (self.replaced.iter()).any(|(_, words)| words.contains(placeholder))
     }
 
+    fn keep_reply(&mut self, reply: String) {
+        // Reuse the slot as history draws each reply. Only a picker or
+        // a copy still using it needs a different allocation.
+        match Arc::get_mut(&mut self.last_reply) {
+            Some(last) => *last = reply,
+            None => self.last_reply = Arc::new(reply),
+        }
+        self.reply_workspace.clone_from(&self.workspace);
+    }
+
+    fn parts_came(&mut self) -> bool {
+        let Some(parts) = &mut self.parts else {
+            return false;
+        };
+        match parts.fill() {
+            Ok(changed) => changed,
+            Err(why) => {
+                self.parts = None;
+                self.notice = Some(why.into());
+                true
+            }
+        }
+    }
+
     /// A reply the bot gave, which `/react` offers until newer ones push
     /// it out.
     fn saw_reply(&mut self, node: i64, reply: &str) {
@@ -24240,6 +24408,9 @@ impl App {
         let Some(state) = asks::state_of(relation) else {
             return;
         };
+        if let Some(reading) = &mut self.asks_reading {
+            reading.again = true;
+        }
         if let Some(id) = self.own_ask(node, call) {
             self.settle(&id, state);
             self.settle_asks();
@@ -24287,6 +24458,9 @@ impl App {
     /// An answer of the person's that waits in this agent's line: its
     /// question answered, not read yet.
     fn answer_in_line(&mut self, answer: asks::InLine) {
+        if let Some(reading) = &mut self.asks_reading {
+            reading.again = true;
+        }
         if let Some(key) = self.own_ask(answer.node, &answer.call) {
             self.settle(&key, answer.state());
             let keys = self.sent_in_line.entry(answer.message).or_default();
@@ -24301,11 +24475,20 @@ impl App {
     /// person's `read` by a turn answers its question, read now; one
     /// that ended unread leaves it open again, as its history says.
     fn answer_left_line(&mut self, message: i64, read: bool) {
+        // A take-back can beat the first scan to discover this
+        // pending answer. A take also carries a settlement event.
+        if !read && let Some(reading) = &mut self.asks_reading {
+            reading.again = true;
+        }
         let mut keys = self.sent_in_line.remove(&message).unwrap_or_default();
         if let Some(at) = (self.answers_in_line.iter()).position(|answer| answer.message == message)
         {
             let answer = self.answers_in_line.remove(at);
-            keys.extend(self.own_ask(answer.node, &answer.call));
+            let question = self.own_ask(answer.node, &answer.call);
+            // A scan may first see the answer and the off-page
+            // question together, so there was never a pin to restore.
+            self.own_asks_unread |= !read && question.is_none();
+            keys.extend(question);
         }
         for key in keys {
             let Some(asks::State::InLine(answer)) = self.settled.get(&key).cloned() else {
@@ -24514,9 +24697,18 @@ impl App {
             let key = ask.key();
             let known = (self.asks.iter().chain(&self.unpinned)).any(|have| have.key() == key)
                 || self.task_answers.iter().any(|answer| answer.key == key);
-            // The person's answer, once read, is final: whatever lists the
-            // question again, it stays answered.
-            if !known && !matches!(self.settled.get(&key), Some(asks::State::Answered(_))) {
+            // A settled question can still take an explicit late pick,
+            // but a stale listing must not put it back in focus.
+            if !known
+                && !matches!(
+                    self.settled.get(&key),
+                    Some(
+                        asks::State::Answered(_)
+                            | asks::State::Recorded { .. }
+                            | asks::State::Withdrawn(_)
+                    )
+                )
+            {
                 // Pinned again, as an answer taken back unread: open anew.
                 self.settled.remove(&key);
                 // The task asking is there: its name opens it at once.
@@ -25156,18 +25348,33 @@ impl App {
         }
     }
 
-    /// Whether something on the screen moves with time alone, so each
-    /// tick draws it: the running turn's shimmer and clock, a shell's
-    /// clock and output, a card beside (the sky, or one read again every
-    /// few seconds), a side chat, a count's pulse on its beats. Whatever
-    /// else changes comes with an event, which draws it.
+    /// Whether something on the screen animates at sub-second speed, so
+    /// each lively tick draws it: the running turn's shimmer and clock, a
+    /// shell's clock and output, an embedded side chat, an actively
+    /// animating `/sky`, or a count/landing mark pulsing on its beats.
+    /// Static cards and 1-second clocks tick on [`IDLE_FRAME`] and wake on
+    /// events or reading signs instead.
     fn moving(&self) -> bool {
+        let now = Instant::now();
         self.running.is_some()
             || self.shell.is_some()
-            || (self.pane.as_ref()).is_some_and(|pane| pane.is_card() || pane.program.is_some())
-            || self.needs_pulse.get().moving(Instant::now())
-            || self.elsewhere_pulse.get().moving(Instant::now())
-            || self.screen.pulsing(Instant::now())
+            || self.pane_moving(now)
+            || self.needs_pulse.get().moving(now)
+            || self.elsewhere_pulse.get().moving(now)
+            || self.screen.pulsing(now)
+    }
+
+    fn pane_moving(&self, now: Instant) -> bool {
+        let Some(pane) = &self.pane else {
+            return false;
+        };
+        if pane.program.is_some() || pane.screen.pulsing(now) {
+            return true;
+        }
+        pane.is_card()
+            && (self.watch.as_ref())
+                .and_then(|watch| watch.sky.as_ref())
+                .is_some_and(|sky| sky.moving(now))
     }
 
     /// Whether only words are drawn: the person's, the agent's, its
@@ -25666,7 +25873,8 @@ impl App {
     /// reply, copy and react point at is found again in what it draws.
     fn zen_view_changed(&mut self) {
         self.replies.clear();
-        self.last_reply.clear();
+        self.last_reply = Arc::default();
+        self.parts = None;
         // A list of the replies goes with them: its rows are of a view
         // no longer drawn.
         self.reacting = None;
@@ -26156,7 +26364,7 @@ impl App {
     ) {
         let mut unread = HashMap::new();
         let mut open = Vec::new();
-        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow().clone());
+        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow());
         for (name, turn) in picker.ended() {
             // Closed, it is done: no question of its is open.
             if closed.contains(name) {
@@ -26179,9 +26387,7 @@ impl App {
                 None => _ = unread.insert(name.to_owned(), turn),
             }
         }
-        for (name, turn) in open {
-            picker.asks(&name, turn);
-        }
+        picker.asks(&open);
         // A part of the list marks what is known; the whole list reads
         // the rest.
         if !read_now {
@@ -26215,21 +26421,25 @@ impl App {
         let Some(told) = &mut self.agents_asked else {
             return;
         };
-        loop {
+        let mut open = Vec::new();
+        let done = loop {
             match told.try_recv() {
                 Ok((name, turn, Some(seen))) => {
-                    if let Some(picker) = &mut self.agents
-                        && !seen.open(false, false).is_empty()
-                    {
-                        picker.asks(&name, turn);
+                    if !seen.open(false, false).is_empty() {
+                        open.push((name, turn));
                     }
                 }
                 Ok((_, _, None)) => {}
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break false,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break true,
             }
+        };
+        if let Some(picker) = &mut self.agents {
+            picker.asks(&open);
         }
-        self.agents_asked = None;
+        if done {
+            self.agents_asked = None;
+        }
     }
 
     /// Takes the agent picked in `/switch`'s list: it opens in this window.
@@ -26933,8 +27143,7 @@ impl App {
         } as usize;
         self.width = width;
         self.height = size.height as usize;
-        let (composer_rows, (cursor_row, cursor_col), input_cursor_row) =
-            self.composer_laid(width.min(measure()));
+        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
         // A short pane keeps the rows around the cursor, where typing goes on.
         let room = (size.height as usize).saturating_sub(VIEWPORT as usize - 1);
         // What is typed to answer a question has the question over it,
@@ -26953,7 +27162,10 @@ impl App {
         // The first of the text's rows shown, for the mouse to find its spot.
         let first_row = match &self.composing {
             Some((_, (_, first, _))) => Some(*first),
-            None => input_cursor_row.map(|row| row - cursor_row),
+            None => (!self.input.is_empty()).then(|| {
+                let layout = self.input.layout(typed(width.min(measure())));
+                self.input.cursor(&layout).0 - cursor_row
+            }),
         };
         cursor_row += headings.len();
         composer_rows.splice(0..0, headings.iter().cloned());
@@ -27022,7 +27234,6 @@ impl App {
             let full = wide.saturating_sub(2) as usize;
             let width = full.min(measure()).saturating_sub(1);
             pane.prose = watch.sky.is_none();
-            pane.screen.set_no_links(watch.sky.is_some());
             if let Some(view) = &mut watch.sky {
                 let width = full;
                 view.drain();
@@ -27047,37 +27258,39 @@ impl App {
                 // kept in view under it; or the page of the thing picked,
                 // whose title's ‹ goes back from it.
                 pane.page = view.on_page();
-                let (card, at, marks) = match view.on_page() {
-                    true => view.page_lines(width),
-                    false => {
-                        let (card, at, starts, links) = view.card_linked(width);
-                        let mut marks = row_marks(&card, &starts);
-                        marks.extend(agent_marks(links));
-                        (card, at, marks)
-                    }
-                };
-                let lines: Vec<Line<'static>> = card
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = view.footer();
                 pane.find = view.field();
-                // A new pick is scrolled to, with the two rows under it; a
-                // page just opened starts at its top; a page whose link
-                // scrolled out of view, so none is picked, stays where the
-                // scroll took it.
-                if watch.picked != Some(at) {
-                    match (view.on_page(), watch.picked.is_none()) {
-                        (true, true) => pane.screen.show_row(0, 0),
-                        (true, false) if !view.link_picked() => {}
-                        _ => pane.screen.keep_in_view(at, 2),
+                if view.fresh(width) {
+                    let (card, at, marks) = match view.on_page() {
+                        true => view.page_lines(width),
+                        false => {
+                            let (card, at, starts, links) = view.card_linked(width);
+                            let mut marks = row_marks(&card, &starts);
+                            marks.extend(agent_marks(links));
+                            (card, at, marks)
+                        }
+                    };
+                    let lines: Vec<Line<'static>> = card
+                        .into_iter()
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    // A new pick is scrolled to, with the two rows under it; a
+                    // page just opened starts at its top; a page whose link
+                    // scrolled out of view, so none is picked, stays where the
+                    // scroll took it.
+                    if watch.picked != Some(at) {
+                        match (view.on_page(), watch.picked.is_none()) {
+                            (true, true) => pane.screen.show_row(0, 0),
+                            (true, false) if !view.link_picked() => {}
+                            _ => pane.screen.keep_in_view(at, 2),
+                        }
+                        watch.picked = Some(at);
                     }
-                    watch.picked = Some(at);
                 }
             } else if let Some(view) = &mut watch.memory {
                 view.drain();
@@ -27110,115 +27323,125 @@ impl App {
             } else if let Some(view) = &mut watch.commons {
                 // A page open: the title's ‹ goes back from it.
                 pane.page = view.on_page();
-                let card = view.card_rows(width);
-                let lines: Vec<Line<'static>> = (card.lines.into_iter())
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                let mut marks = row_marks(&lines, &card.starts);
-                marks.extend(agent_marks(
-                    (card.agents.into_iter())
-                        .map(|(row, from, to, bot)| (row, from as u16, to as u16, bot))
-                        .collect(),
-                ));
-                let mut links: Vec<(usize, screen::Buttons)> = Vec::new();
-                for (row, from, to, at) in card.links {
-                    let button = (
-                        from as u16 + 1,
-                        to as u16 + 1,
-                        format!("{}{}link/{at}", screen::BUTTON, commons::BUTTON),
-                    );
-                    match links.last_mut() {
-                        Some((last, buttons)) if *last == row => buttons.push(button),
-                        _ => links.push((row, vec![button])),
-                    }
-                }
-                marks.extend((links.into_iter()).map(|(row, b)| (row, screen::Mark::Buttons(b))));
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = view.footer();
                 pane.find = view.field();
-                let at = card.at;
-                if view.reading() {
-                    // A thread just opened starts at its top, after the
-                    // card's swap kept the list's scroll.
-                    if watch.picked != Some(usize::MAX) {
-                        watch.picked = Some(usize::MAX);
-                        pane.screen.show_row(0, 0);
+                if view.fresh(width) {
+                    let card = view.card_rows(width);
+                    let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let mut marks = row_marks(&lines, &card.starts);
+                    marks.extend(agent_marks(
+                        (card.agents.into_iter())
+                            .map(|(row, from, to, bot)| (row, from as u16, to as u16, bot))
+                            .collect(),
+                    ));
+                    let mut links: Vec<(usize, screen::Buttons)> = Vec::new();
+                    for (row, from, to, at) in card.links {
+                        let button = (
+                            from as u16 + 1,
+                            to as u16 + 1,
+                            format!("{}{}link/{at}", screen::BUTTON, commons::BUTTON),
+                        );
+                        match links.last_mut() {
+                            Some((last, buttons)) if *last == row => buttons.push(button),
+                            _ => links.push((row, vec![button])),
+                        }
                     }
-                } else if watch.picked != Some(at) {
-                    watch.picked = Some(at);
-                    pane.screen.keep_in_view(at, 2);
+                    marks.extend(
+                        (links.into_iter()).map(|(row, b)| (row, screen::Mark::Buttons(b))),
+                    );
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    let at = card.at;
+                    if view.reading() {
+                        // A thread just opened starts at its top, after the
+                        // card's swap kept the list's scroll.
+                        if watch.picked != Some(usize::MAX) {
+                            watch.picked = Some(usize::MAX);
+                            pane.screen.show_row(0, 0);
+                        }
+                    } else if watch.picked != Some(at) {
+                        watch.picked = Some(at);
+                        pane.screen.keep_in_view(at, 2);
+                    }
                 }
             } else if let Some(view) = &mut watch.problems {
                 view.drain();
                 // A report open: the title's ‹ goes back from it.
                 pane.page = view.on_page();
-                let now = home::now_ms() as i64;
-                let card = view.card(width, now);
-                let lines: Vec<Line<'static>> = (card.lines.into_iter())
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                let mut marks = row_marks(&lines, &card.starts);
-                marks.extend(agent_marks(card.agents));
-                // Each turn shown opens there, as `enter` on its row does.
-                marks.extend((card.turns.into_iter()).map(|(row, from, to, turn)| {
-                    let link = format!("{}turn/{turn}", screen::BUTTON);
-                    (row, screen::Mark::Buttons(vec![(from + 1, to + 1, link)]))
-                }));
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = view.footer();
                 pane.find = view.field();
-                // A new pick is scrolled to, with the two rows under it; a
-                // page just opened starts at its top.
-                if watch.picked != Some(card.at) {
-                    watch.picked = Some(card.at);
-                    match view.on_page() {
-                        true => pane.screen.show_row(0, 0),
-                        false => pane.screen.keep_in_view(card.at, 2),
+                let now = home::now_ms() as i64;
+                if view.fresh(width, now) {
+                    let card = view.card(width, now);
+                    let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let mut marks = row_marks(&lines, &card.starts);
+                    marks.extend(agent_marks(card.agents));
+                    // Each turn shown opens there, as `enter` on its row does.
+                    marks.extend((card.turns.into_iter()).map(|(row, from, to, turn)| {
+                        let link = format!("{}turn/{turn}", screen::BUTTON);
+                        (row, screen::Mark::Buttons(vec![(from + 1, to + 1, link)]))
+                    }));
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    // A new pick is scrolled to, with the two rows under it; a
+                    // page just opened starts at its top.
+                    if watch.picked != Some(card.at) {
+                        watch.picked = Some(card.at);
+                        match view.on_page() {
+                            true => pane.screen.show_row(0, 0),
+                            false => pane.screen.keep_in_view(card.at, 2),
+                        }
                     }
                 }
-            } else if let Some(view) = &watch.audit {
-                let lines: Vec<Line<'static>> = view
-                    .card(width)
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                let mut marks = row_marks(&lines, &view.starts());
-                marks.extend(agent_marks(view.agents()));
-                pane.set_card_marked(lines, marks, &view.keys());
-                pane.foot = None;
+            } else if let Some(view) = &mut watch.audit {
                 pane.find = view.field();
-                // A new pick is scrolled to, with the two rows under it.
-                if let Some(at) = view.picked_row()
-                    && watch.picked != Some(at)
-                {
-                    watch.picked = Some(at);
-                    pane.screen.keep_in_view(at, 2);
+                if view.fresh(width) {
+                    let lines: Vec<Line<'static>> = view
+                        .card(width)
+                        .into_iter()
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let mut marks = row_marks(&lines, &view.starts());
+                    marks.extend(agent_marks(view.agents()));
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = None;
+                    // A new pick is scrolled to, with the two rows under it.
+                    if let Some(at) = view.picked_row()
+                        && watch.picked != Some(at)
+                    {
+                        watch.picked = Some(at);
+                        pane.screen.keep_in_view(at, 2);
+                    }
                 }
-            } else if let Some(view) = &watch.usage {
-                // Each agent a row is named for opens it.
-                let (card, named) = view.card_linked(width, &self.bot);
-                let lines = card
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                pane.set_card_marked(lines, agent_marks(named), &view.keys());
-                pane.foot = None;
+            } else if let Some(view) = &mut watch.usage {
+                if view.fresh(width) {
+                    // Each agent a row is named for opens it.
+                    let (card, named) = view.card_linked(width, &self.bot);
+                    let lines = card
+                        .into_iter()
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    pane.set_card_marked(lines, agent_marks(named), &view.keys());
+                    pane.foot = None;
+                }
             } else if let Some(live) = (watch.run.as_deref())
                 .and_then(|run| run_of(watch, run))
                 .cloned()
@@ -27233,40 +27456,51 @@ impl App {
                     .unwrap_or_default()
                     .as_millis() as u64;
                 let seconds = now.saturating_sub(live.started_ms) / 1000;
-                let (page, (row, start, end)) =
-                    workflow::view::page(&live, &by, seconds, width.saturating_sub(1));
-                let lines: Vec<Line<'static>> = (page.into_iter())
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    })
-                    .collect();
-                // The agent that ran it is the page's link, a column in.
-                let button = Picked::Agent(live.caller.clone()).link();
-                let marks = vec![(
-                    row,
-                    screen::Mark::Buttons(vec![(start as u16 + 1, end as u16 + 1, button)]),
-                )];
-                let keys = match watch.stop.is_some() {
-                    true => hint::Keys::new()
-                        .enter(hint::Enter::Confirm("stop"))
-                        .esc(hint::Esc::Cancel)
-                        .text(),
-                    false => hint::Keys::new()
-                        .enter(hint::Enter::Open)
-                        .key("x", "stop")
-                        .esc(hint::Esc::Close)
-                        .text(),
+                let run_state = WatchPushed::Run {
+                    read: watch.read,
+                    width,
+                    id: live.id.clone(),
+                    by: by.clone(),
+                    seconds,
+                    stop: watch.stop.clone(),
                 };
-                pane.set_card_marked(lines, marks, &keys);
-                // The question names the run it stops, whatever is shown.
-                pane.foot = (watch.stop.as_deref())
-                    .and_then(|run| run_of(watch, run))
-                    .map(workflow::view::stop_question);
-                if watch.picked.is_none() {
-                    watch.picked = Some(0);
-                    pane.screen.show_row(0, 0);
+                if watch.drawn.borrow().pushed.as_ref() != Some(&run_state) {
+                    let (page, (row, start, end)) =
+                        workflow::view::page(&live, &by, seconds, width.saturating_sub(1));
+                    let lines: Vec<Line<'static>> = (page.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    // The agent that ran it is the page's link, a column in.
+                    let button = Picked::Agent(live.caller.clone()).link();
+                    let marks = vec![(
+                        row,
+                        screen::Mark::Buttons(vec![(start as u16 + 1, end as u16 + 1, button)]),
+                    )];
+                    let keys = match watch.stop.is_some() {
+                        true => hint::Keys::new()
+                            .enter(hint::Enter::Confirm("stop"))
+                            .esc(hint::Esc::Cancel)
+                            .text(),
+                        false => hint::Keys::new()
+                            .enter(hint::Enter::Open)
+                            .key("x", "stop")
+                            .esc(hint::Esc::Close)
+                            .text(),
+                    };
+                    pane.set_card_marked(lines, marks, &keys);
+                    // The question names the run it stops, whatever is shown.
+                    pane.foot = (watch.stop.as_deref())
+                        .and_then(|run| run_of(watch, run))
+                        .map(workflow::view::stop_question);
+                    if watch.picked.is_none() {
+                        watch.picked = Some(0);
+                        pane.screen.show_row(0, 0);
+                    }
+                    watch.drawn.borrow_mut().pushed = Some(run_state);
                 }
             } else {
                 // A run's page closes once the run ends.
@@ -27274,70 +27508,105 @@ impl App {
                     watch.run = None;
                 }
                 pane.page = false;
-                let (mut lines, folding, marks) = watch_card(watch, width);
-                let mut picked = None;
-                // The agent picked from the keys is drawn as the picker
-                // draws its pick, reversed.
-                if let Some((row, mark)) = watch.pick.and_then(|pick| marks.get(pick))
-                    && let Some(line) = lines.get_mut(*row)
-                {
-                    // A question's rows are drawn picked already, reversed
-                    // only as far as its words.
-                    let question = format!("{}question/", screen::BUTTON);
-                    if !matches!(mark, screen::Mark::Link(link) if link.starts_with(&question)) {
-                        list::pick(line);
-                    }
-                    picked = Some(*row);
-                }
-                let mut keys = status_keys(watch, folding, width);
-                // A workflow's row picked can be stopped.
-                if let Some((_, screen::Mark::Link(link))) =
-                    watch.pick.and_then(|pick| marks.get(pick))
-                    && link.contains(workflow::view::MARK)
-                {
-                    keys = hint::fit(
-                        &keys.replace(" · esc close", " · x stop workflow · esc close"),
-                        usize::MAX,
-                    );
-                }
-                // The stop asked for, which only `enter` carries out.
-                let asked = (watch.stop.as_deref()).and_then(|run| run_of(watch, run));
-                if asked.is_some() {
-                    keys = hint::Keys::new()
-                        .enter(hint::Enter::Confirm("stop"))
-                        .esc(hint::Esc::Cancel)
-                        .text();
-                }
-                // After an answer from here, to whom it went, a link.
-                let sent = (watch.sent.as_ref()).map(|(name, bot)| {
-                    let from = SENT_TO.width() as u16;
-                    let link = (
-                        from..from + name.width() as u16,
-                        Picked::Agent(bot.clone()).link(),
-                    );
-                    let line = Line::from(vec![
-                        Span::raw(SENT_TO).dim(),
-                        Span::raw(name.clone()).fg(Color::Blue),
-                    ]);
-                    (line, link)
-                });
-                pane.foot_link = sent
-                    .as_ref()
-                    .filter(|_| asked.is_none())
-                    .map(|(_, link)| link.clone());
-                pane.foot = asked
-                    .map(workflow::view::stop_question)
-                    .or(sent.map(|(line, _)| line));
                 pane.find = watch.field();
-                pane.set_card_marked(lines, marks, &keys);
-                // Scrolled to once, as a new pick, so the page keys still
-                // move away from it; after the card, whose swap would
-                // drop the request.
-                if let Some(row) = picked
-                    && watch.picked != Some(row)
-                {
-                    watch.picked = Some(row);
-                    pane.screen.keep_in_view(row, 2);
+                let from = watch_card_from(watch, width);
+                let list_state = WatchPushed::List {
+                    from: from.clone(),
+                    pick: watch.pick,
+                    stop: watch.stop.clone(),
+                    sent: watch.sent.clone(),
+                };
+                if watch.drawn.borrow().pushed.as_ref() != Some(&list_state) {
+                    let from = ensure_watch_card(watch, width, from);
+                    let list_state = WatchPushed::List {
+                        from,
+                        pick: watch.pick,
+                        stop: watch.stop.clone(),
+                        sent: watch.sent.clone(),
+                    };
+                    let (mut lines, folding, marks, picked_item, workflow_picked) = {
+                        let cache = watch.drawn.borrow();
+                        let (_, (cached_lines, folding, cached_marks)) =
+                            cache.card.as_ref().expect("watch card laid out");
+                        let picked_mark = watch.pick.and_then(|pick| cached_marks.get(pick));
+                        let picked_item = picked_mark.and_then(|(_, mark)| match mark {
+                            screen::Mark::Link(link) => Picked::from_link(link),
+                            _ => None,
+                        });
+                        let workflow_picked = matches!(
+                            picked_mark,
+                            Some((_, screen::Mark::Link(link))) if link.contains(workflow::view::MARK)
+                        );
+                        (
+                            cached_lines.clone(),
+                            *folding,
+                            cached_marks.clone(),
+                            picked_item,
+                            workflow_picked,
+                        )
+                    };
+                    let mut picked = None;
+                    // The agent picked from the keys is drawn as the picker
+                    // draws its pick, reversed.
+                    if let Some((row, mark)) = watch.pick.and_then(|pick| marks.get(pick))
+                        && let Some(line) = lines.get_mut(*row)
+                    {
+                        // A question's rows are drawn picked already, reversed
+                        // only as far as its words.
+                        let question = format!("{}question/", screen::BUTTON);
+                        if !matches!(mark, screen::Mark::Link(link) if link.starts_with(&question))
+                        {
+                            list::pick(line);
+                        }
+                        picked = Some(*row);
+                    }
+                    let mut keys = status_keys_for(watch, folding, picked_item.as_ref());
+                    // A workflow's row picked can be stopped.
+                    if workflow_picked {
+                        keys = hint::fit(
+                            &keys.replace(" · esc close", " · x stop workflow · esc close"),
+                            usize::MAX,
+                        );
+                    }
+                    // The stop asked for, which only `enter` carries out.
+                    let asked = (watch.stop.as_deref()).and_then(|run| run_of(watch, run));
+                    if asked.is_some() {
+                        keys = hint::Keys::new()
+                            .enter(hint::Enter::Confirm("stop"))
+                            .esc(hint::Esc::Cancel)
+                            .text();
+                    }
+                    // After an answer from here, to whom it went, a link.
+                    let sent = (watch.sent.as_ref()).map(|(name, bot)| {
+                        let from = SENT_TO.width() as u16;
+                        let link = (
+                            from..from + name.width() as u16,
+                            Picked::Agent(bot.clone()).link(),
+                        );
+                        let line = Line::from(vec![
+                            Span::raw(SENT_TO).dim(),
+                            Span::raw(name.clone()).fg(Color::Blue),
+                        ]);
+                        (line, link)
+                    });
+                    pane.foot_link = sent
+                        .as_ref()
+                        .filter(|_| asked.is_none())
+                        .map(|(_, link)| link.clone());
+                    pane.foot = asked
+                        .map(workflow::view::stop_question)
+                        .or(sent.map(|(line, _)| line));
+                    pane.set_card_marked(lines, marks, &keys);
+                    watch.drawn.borrow_mut().pushed = Some(list_state);
+                    // Scrolled to once, as a new pick, so the page keys still
+                    // move away from it; after the card, whose swap would
+                    // drop the request.
+                    if let Some(row) = picked
+                        && watch.picked != Some(row)
+                    {
+                        watch.picked = Some(row);
+                        pane.screen.keep_in_view(row, 2);
+                    }
                 }
             }
         }
@@ -27429,13 +27698,9 @@ impl App {
             }
             if let (Some(at), Some(open)) = (pane, &mut self.pane) {
                 // Paths in a file are read from its folder first.
-                let base = open
-                    .folder()
-                    .filter(|folder| *folder != workspace.as_path())
-                    .map(std::path::Path::to_path_buf);
+                let base = open.folder().unwrap_or(&workspace).to_owned();
                 let file = |word: &str| {
-                    base.as_deref()
-                        .and_then(|base| links::file_line(base, word))
+                    (links::file_line(&base, word))
                         .or_else(|| links::file_line(&workspace, word))
                         .or_else(|| self.names.borrow_mut().link(word))
                 };
@@ -27615,6 +27880,15 @@ impl App {
                 let mut keys = vec![Span::raw("  ")];
                 keys.extend(hint::spans(&search.text()));
                 let keys = Line::from(keys);
+                frame.render_widget(Paragraph::new(keys), footer);
+                return;
+            }
+            if let Some(parts) = &self.parts {
+                over(frame, parts.rows(width, composer.y as usize), composer);
+                let (line, cursor) = parts.list.line("parts · type to narrow");
+                frame.render_widget(Paragraph::new(line), composer);
+                frame.set_cursor_position((composer.x + cursor, composer.y));
+                let keys = Line::from(hint::under(&parts.keys(), footer.width.into()));
                 frame.render_widget(Paragraph::new(keys), footer);
                 return;
             }
@@ -28121,15 +28395,7 @@ impl App {
     /// is long; or the hint. Also the cursor's row among those and its
     /// column. A list or picker open over the composer keeps it to the
     /// cursor's row.
-    #[cfg(test)]
     fn composer(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
-        let (rows, cursor, _) = self.composer_laid(width);
-        (rows, cursor)
-    }
-
-    /// [`App::composer`], plus the cursor's row in the full laid-out prompt
-    /// when input is non-empty so [`App::frame`] need not lay it out twice.
-    fn composer_laid(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize), Option<usize>) {
         // What is typed wraps at the conversation's edge, as it will read
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
@@ -28179,7 +28445,7 @@ impl App {
                 }
                 spans.push(Span::raw(cue.name().to_owned()).dim());
             }
-            return (vec![Line::from(spans)], (0, prompt::LEAD), None);
+            return (vec![Line::from(spans)], (0, prompt::LEAD));
         }
         if self.input.is_empty() {
             // Named, so a message typed in the wrong pane is caught first.
@@ -28263,10 +28529,10 @@ impl App {
                 spans.push(Span::raw(" · ").dim());
                 spans.extend(hint::spans("? shortcuts"));
             }
-            return (vec![Line::from(spans)], (0, prompt::LEAD), None);
+            return (vec![Line::from(spans)], (0, prompt::LEAD));
         }
         let layout = self.input.layout(typed);
-        let (full_row, col) = self.input.cursor(&layout);
+        let (row, col) = self.input.cursor(&layout);
         // A shell command is marked as one while it is typed.
         let shell = self.input.starts_with('!');
         let selected = self.input.selection();
@@ -28287,13 +28553,13 @@ impl App {
             // found them, so the text under the mouse is what it selects.
             Some((_, (_, first, _))) => {
                 let first = (*first).min(rows - 1);
-                let row = full_row.saturating_sub(first).min(keep - 1);
+                let row = row.saturating_sub(first).min(keep - 1);
                 (layout.iter().copied().skip(first).take(keep).collect(), row)
             }
             None => {
-                let start = rows.saturating_sub(keep).min(full_row);
+                let start = rows.saturating_sub(keep).min(row);
                 let shown: Vec<prompt::Row> = layout[start..].iter().copied().take(keep).collect();
-                (shown, full_row - start)
+                (shown, row - start)
             }
         };
         // Markdown shows as it will read, its marks kept: styled on the
@@ -28325,7 +28591,7 @@ impl App {
                 Line::from(spans)
             })
             .collect();
-        (rows, (row, col), Some(full_row))
+        (rows, (row, col))
     }
 
     #[cfg(test)]
@@ -28905,8 +29171,7 @@ impl App {
             // An armed boost too, quieter than the full footer's: an arrow
             // for each step above the agent's own effort, so ↑ then ↑↑.
             let boost = (self.boost.as_ref()).map(|boost| {
-                let model = self.turn_model.as_deref().unwrap_or(&self.model);
-                let levels = boosts(self.client.providers(), model, self.effort.as_deref());
+                let levels = self.boost_levels();
                 let steps = levels
                     .iter()
                     .position(|level| level == boost)
@@ -29098,10 +29363,13 @@ fn run_named(watch: &Watch, id: &str) -> String {
 }
 
 fn card_picks(watch: &Watch, width: usize) -> Vec<Picked> {
-    (watch_card(watch, width).2)
-        .into_iter()
+    let from = watch_card_from(watch, width);
+    ensure_watch_card(watch, width, from);
+    let cache = watch.drawn.borrow();
+    let (_, (_, _, marks)) = cache.card.as_ref().expect("watch card laid out");
+    (marks.iter())
         .map_while(|(_, mark)| match mark {
-            screen::Mark::Link(link) => Picked::from_link(&link),
+            screen::Mark::Link(link) => Picked::from_link(link),
             _ => None,
         })
         .collect()
@@ -29126,24 +29394,89 @@ fn status_first_match(watch: &Watch, width: usize) -> Option<usize> {
     })
 }
 
+/// Seconds elapsed to pass to `status::card_after`, or the reading-sign phase
+/// while the initial listing is in flight: 0 when no agent is running and the
+/// list has loaded, so idle `/status` never busts its cache every second.
+fn watch_since(watch: &Watch) -> u64 {
+    if watch
+        .rows
+        .iter()
+        .any(|row| row.running && row.seconds.is_some())
+    {
+        watch.read.elapsed().as_secs()
+    } else if !watch.listed && watch.rows.is_empty() {
+        reading::phase(watch.read)
+    } else {
+        0
+    }
+}
+
+/// Cache key for `/status`'s laid-out card at `width`: omits `watch.pick`
+/// whenever selection highlight alone moves without changing row layout
+/// (`!watch.more` and not picking a question).
+fn watch_card_from(watch: &Watch, width: usize) -> CardFrom {
+    let since = watch_since(watch);
+    let mut from = card_from(watch, width, since);
+    normalize_card_pick(watch, &mut from);
+    from
+}
+
+fn normalize_card_pick(watch: &Watch, from: &mut CardFrom) {
+    if watch.more {
+        return;
+    }
+    if watch.asked.here.is_empty() && watch.asked.elsewhere.is_empty() {
+        from.pick = None;
+        return;
+    }
+    let Some(at) = from.pick else {
+        return;
+    };
+    let quiet_from = CardFrom {
+        pick: None,
+        more: false,
+        ..from.clone()
+    };
+    if let Some((cached, picks)) = watch.asked.picks.borrow().as_ref()
+        && *cached == quiet_from
+        && !matches!(picks.get(at), Some(Picked::Question(_)))
+    {
+        from.pick = None;
+    }
+}
+
+/// Populate `watch.drawn.card` if stale for `from`, returning the normalized
+/// key stored in the cache without cloning the card.
+fn ensure_watch_card(watch: &Watch, width: usize, mut from: CardFrom) -> CardFrom {
+    if let Some((drawn, _)) = &watch.drawn.borrow().card
+        && *drawn == from
+    {
+        return from;
+    }
+    let card = lay_out_card(watch, width, from.since);
+    normalize_card_pick(watch, &mut from);
+    watch.drawn.borrow_mut().card = Some((from.clone(), card));
+    from
+}
+
 /// `/status`'s card at `width`, each line after a space, its times
 /// running turns counted on from when its rows were read; whether a row
 /// in it folds; and the rows the keys pick, in the order drawn: each
 /// agent, which a click opens in the pane (this window's own closes
 /// `/status`), and each folding group's heading, which a click opens or
 /// folds.
+#[cfg(test)]
 fn watch_card(watch: &Watch, width: usize) -> Card {
-    // Each running turn's time counts on from when the rows were read.
-    let since = watch.read.elapsed().as_secs();
-    let from = card_from(watch, width, since);
-    if let Some((drawn, card)) = &*watch.drawn.borrow()
-        && *drawn == from
-    {
-        return card.clone();
-    }
-    let card = lay_out_card(watch, width, since);
-    *watch.drawn.borrow_mut() = Some((from, card.clone()));
-    card
+    let from = watch_card_from(watch, width);
+    ensure_watch_card(watch, width, from);
+    watch
+        .drawn
+        .borrow()
+        .card
+        .as_ref()
+        .expect("watch card laid out")
+        .1
+        .clone()
 }
 
 /// What `/status`'s card at `width` is laid out from, its running times
@@ -29151,6 +29484,7 @@ fn watch_card(watch: &Watch, width: usize) -> Card {
 fn card_from(watch: &Watch, width: usize, since: u64) -> CardFrom {
     CardFrom {
         read: watch.read,
+        rows: watch.rows.len(),
         listed: watch.listed,
         since,
         width,
@@ -29434,8 +29768,8 @@ fn row_marks(lines: &[Line<'static>], starts: &[usize]) -> Vec<(usize, screen::M
     sorted.sort_unstable();
     let mut marks = Vec::new();
     for (at, &start) in starts.iter().enumerate() {
-        let next = (sorted.iter())
-            .find(|&&other| other > start)
+        let next = sorted
+            .get(sorted.partition_point(|&other| other <= start))
             .copied()
             .unwrap_or(lines.len());
         let link = format!("{}row/{at}", screen::BUTTON);
@@ -29528,13 +29862,12 @@ fn group_of(id: &str) -> status::Group {
 
 /// The keys `/status`'s title row names: the picks, → and ← where a row
 /// folds (`folding`), more or less.
-fn status_keys(watch: &Watch, folding: bool, width: usize) -> String {
+fn status_keys_for(watch: &Watch, folding: bool, picked: Option<&Picked>) -> String {
     let mut said = hint::Keys::new().pick().enter(hint::Enter::Open);
     // A question picked: the numbers that answer it.
-    let options = (watch.pick)
-        .and_then(|at| card_picks(watch, width).into_iter().nth(at))
+    let options = picked
         .and_then(|picked| match picked {
-            Picked::Question(key) => watch.asked.get(&key),
+            Picked::Question(key) => watch.asked.get(key),
             _ => None,
         })
         .map_or(0, |ask| ask.options.len());
@@ -29556,6 +29889,12 @@ fn status_keys(watch: &Watch, folding: bool, width: usize) -> String {
         false => "more",
     };
     said.key("m", more).esc(hint::Esc::Close).text()
+}
+
+#[cfg(test)]
+fn status_keys(watch: &Watch, folding: bool, width: usize) -> String {
+    let picked = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
+    status_keys_for(watch, folding, picked.as_ref())
 }
 
 /// Codex's sweep: a brighter band moving across the phase every two seconds.
@@ -31657,7 +31996,8 @@ mod tests {
     #[test]
     fn boost_steps_to_the_familys_higher_efforts() {
         let providers = json!({
-            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh"]},
+            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh"],
+                "model_efforts":{"gpt-6.3-astra":["low","medium","high","xhigh","max"]}},
             "anthropic": {"family": "anthropic",
                 "efforts": ["low", "medium", "high", "xhigh", "max"]},
             "old": {"family": "responses", "efforts": ["low", "medium", "high"]},
@@ -31666,6 +32006,7 @@ mod tests {
         assert_eq!(at("anthropic/opus", None), ["xhigh", "max"]);
         assert_eq!(at("anthropic/opus", Some("xhigh")), ["max"]);
         assert_eq!(at("openai/gpt", Some("medium")), ["xhigh"]);
+        assert_eq!(at("openai/gpt-6.3-astra", Some("xhigh")), ["max"]);
         assert_eq!(at("old/gpt", None), ["high"]);
         assert!(at("openai/gpt", Some("xhigh")).is_empty());
         assert!(at("nowhere/x", None).is_empty());
@@ -36375,7 +36716,7 @@ mod tests {
                 .collect()
         };
         let all = listed(&app);
-        assert_eq!(all.len(), 29);
+        assert_eq!(all.len(), COMMANDS.len() - 1);
         assert_eq!(
             all[0],
             ("/side", "Start a side chat with a copy of this agent")
@@ -36625,7 +36966,7 @@ mod tests {
         app.reactions_key = Some(ZEN_KEY.into());
         // A reply drawn before zen, from a turn zen will hide.
         app.saw_reply(5, "Noted what shop.fix said.");
-        app.last_reply = "Noted what shop.fix said.".into();
+        app.keep_reply("Noted what shop.fix said.".into());
         zen::set(Some(ZEN_KEY), Some("the rounding")).unwrap();
         app.daemon(turn_event("accepted", 4, json!({"node": 11})))
             .await;
@@ -41030,6 +41371,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rebound_gateway_loses_the_model_exception_even_when_listing_fails() {
+        let client = daemon_serving(
+            json!({"alias":{"efforts":["xhigh"],
+            "model_efforts":{"gpt-6.3-astra":["xhigh","max"]}}}),
+            |_| {
+                json!({"providers":{"alias":{"family":"responses","efforts":["xhigh"],
+                "model_efforts":{},"error":"provider_http_503"}}})
+            },
+        )
+        .await;
+        let mut app = app(client);
+        app.model = "alias/gpt-6.3-astra".into();
+        app.effort = Some("xhigh".into());
+        assert_eq!(app.boost_levels(), ["max"]);
+        model_picker(&mut app).await;
+        assert!(app.boost_levels().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_listing_that_lands_after_the_picker_closed_still_says_its_speeds() {
         let client = daemon_serving(json!({}), |request| match request["op"].as_str() {
             Some("provider_models") => json!({"providers": {"openai": {
@@ -42492,6 +42852,9 @@ mod tests {
                 if asked["node"].is_null() {
                     scanned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
+                if scanned.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+                    return json!({"relations":[]});
+                }
                 json!({"relations": [opened("calc.ask", 3, "a1", 1)]})
             }
             Some("history_nodes") => json!({"nodes": [{"node": 3, "turn": 1}]}),
@@ -42511,10 +42874,14 @@ mod tests {
         app.commit_call("c", Some(1), served::START, &arguments, "calc.ask/1", false);
         app.read_tasks_through().await;
         assert_eq!(drawn(&mut app)[1], "  ? Fix ask  ask  needs you");
-        // Its questions are read once for the turn it ended.
+        // Withdrawn by its lead at the same head: a positive
+        // read must be rechecked. The empty result can be kept.
         app.tasks_read = None;
         app.read_tasks_through().await;
-        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!app.task_needs.waits("calc.ask"));
+        app.tasks_read = None;
+        app.read_tasks_through().await;
+        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -46015,6 +46382,100 @@ mod tests {
         assert_eq!(fleet.needs.due(), vec![("calc.ask".to_owned(), Some(2))]);
     }
 
+    #[tokio::test]
+    async fn an_idle_tasks_withdrawal_outlives_the_roster_read() {
+        let (client, events) = daemon_with_events(json!({}), |q| match q["op"].as_str() {
+            Some("inspect") => json!({"name":"calc.ask","head":17}),
+            Some("turns") => json!({"turns":[{"turn":4,"status":"completed"}]}),
+            Some("approvals") => json!({"approvals":[]}),
+            Some("messages") => json!({"messages":[]}),
+            _ => history_read(&asked_history(false, false), q).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client.clone());
+        app.bot = "calc.lead".into();
+        app.width = 80;
+        let mut fleet = Fleet::in_memory(client, events, "calc", "calc.lead");
+        fleet.lineage.insert("calc.ask".into());
+        app.fleet = Some(fleet);
+        app.commit_call(
+            "c",
+            Some(1),
+            served::START,
+            &json!({"name":"ask","brief":"Ask"}),
+            "calc.ask/1",
+            false,
+        );
+        drawn(&mut app);
+        app.read_tasks_through().await;
+        app.pin_task_asks();
+        assert_eq!(app.asking().unwrap().key(), "@calc.ask/ask:4/c1");
+        app.tasks_read = None;
+        app.read_tasks().await;
+        let older = app.tasking.take().unwrap().await.unwrap();
+        let close = related_at(16, asks::closed_relation("c1", 17, "withdrawn"));
+        app.fleet
+            .as_mut()
+            .unwrap()
+            .event(&json!({"event":"related","bot":"calc.ask","data":close}));
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        app.tasks_came(older);
+        app.pin_task_asks();
+        assert!(app.asking().is_none());
+        assert!(!app.fleet.as_ref().unwrap().needs.waits("calc.ask"));
+    }
+
+    #[tokio::test]
+    async fn an_off_page_question_first_seen_in_line_can_be_taken_back() {
+        let history = asked_history(false, false);
+        let mut app =
+            app(daemon_answering(move |q| history_read(&history, q).unwrap_or_default()).await);
+        let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
+        ask.node = Some(16);
+        let answer = asks::InLine {
+            message: 30,
+            node: 16,
+            call: "c1".into(),
+            words: "Now".into(),
+        };
+        app.take_asks(
+            needs::Read {
+                seen: Seen { asks: vec![ask] },
+                in_line: Some(vec![answer]),
+            },
+            Vec::new(),
+        );
+        assert!(app.asking().is_none());
+        app.answer_left_line(30, false);
+        app.reread_own_asks();
+        asks_read(&mut app).await;
+        assert_eq!(app.asking().unwrap().id, "ask:4/c1");
+    }
+
+    #[tokio::test]
+    async fn a_remote_answer_overtaking_the_first_read_never_takes_focus() {
+        let history = asked_history(true, false);
+        let client = daemon_answering(move |request| {
+            history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let mut app = app(client);
+        let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
+        ask.node = Some(16);
+        let old = needs::Read::from(Seen { asks: vec![ask] });
+        let job = tokio::spawn(async move { Some((old, Vec::new())) });
+        app.asks_reading = Some(AsksReading { job, again: false });
+        app.related(&related_at(16, asks::answer_relation("c1", 18, "Now")));
+        while !app.asks_in().await {
+            tokio::task::yield_now().await;
+        }
+        assert!(app.asking().is_none());
+        assert!(app.asks_reading.is_some(), "scheduled a fresh read");
+        asks_read(&mut app).await;
+        assert!(app.asking().is_none());
+    }
+
     /// A task at rest whose question was kept from its last turn, and whose
     /// answer waits in its line ready for a turn, waits on nobody: the
     /// lead's refresh reads the line with the kept question.
@@ -46025,6 +46486,8 @@ mod tests {
                 "inspect" => json!({"name": "calc.fix", "head": 9}),
                 "turns" => json!({"turns": [{"turn": 4, "status": "completed"}]}),
                 "approvals" => json!({"approvals": []}),
+                "relations" => json!({"relations":[opened("calc.fix",8,"q1",4)]}),
+                "history_items" => json!({"items":[{"node":8,"item":{"type":"function_call","name":"ask","call_id":"q1","arguments":ship_it().to_string()}}]}),
                 "messages" if waits => json!({"messages": [{"message": 30, "bot": "calc.fix",
                     "status": "ready", "relates_to": {"kind": "answer",
                     "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
@@ -46044,6 +46507,7 @@ mod tests {
                 named: HashMap::new(),
                 seen: HashMap::from([("calc.fix".to_owned(), (4, kept))]),
                 heads: HashMap::new(),
+                stirred: HashMap::new(),
                 waited: Default::default(),
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -49806,11 +50270,19 @@ mod tests {
     /// page comes back before the answer's.
     #[tokio::test]
     async fn a_question_answered_on_a_page_home_walks_past_is_drawn_answered() {
+        for size in [201, 251, 400] {
+            answered_across_pages(size).await;
+        }
+    }
+
+    // 201 and 251 split the call from its result at the initial
+    // and older page boundaries. A bare call ID must never take focus.
+    async fn answered_across_pages(size: i64) {
         let said = |text: String| {
             json!({"type": "message", "role": "assistant",
                 "content": [{"type": "output_text", "text": text}]})
         };
-        let mut history: Vec<(i64, i64, Value)> = (3..=400)
+        let mut history: Vec<(i64, i64, Value)> = (3..=size)
             .rev()
             .map(|node| match node {
                 150 => (
@@ -49900,6 +50372,7 @@ mod tests {
         assert!(app.asking().is_none());
         // Kept cut to its line, as the page that said it was not drawn.
         let card = app.cards[&asks::id(1, "c1")].1.clone();
+        assert!(!app.cards.contains_key("c1"));
         assert_eq!(app.card_state(&card), asks::State::Answered("Now".into()));
     }
 
@@ -50208,10 +50681,15 @@ mod tests {
                 // The band from the blank column before the `›` to the
                 // blank column after the conversation's edge.
                 assert_ne!(buffer[(0, y)].bg, band, "{}", row(y));
-                assert!((1..39).all(|x| buffer[(x, y)].bg == band), "{}", row(y));
+                let expected = if look::no_color() { Color::Reset } else { band };
+                assert!((1..39).all(|x| buffer[(x, y)].bg == expected), "{}", row(y));
                 assert_eq!(buffer[(38, y)].symbol(), " ");
                 assert_ne!(buffer[(39, y)].bg, band, "{}", row(y));
             }
+        }
+        // In a plain terminal the rule marks the composer instead.
+        if look::no_color() {
+            assert!(all().contains(&format!("  {}  ", "─".repeat(36))));
         }
         // Nothing on the reply's rows.
         assert!((0..40).all(|x| buffer[(x, at)].bg != band));
@@ -50266,7 +50744,12 @@ mod tests {
         let covered: Vec<u16> = (banded.iter().copied())
             .filter(|&y| y >= top && y < listed[listed.len() - 1] + 1)
             .collect();
-        assert!(!covered.is_empty(), "{banded:?} {:?}", all());
+        assert_eq!(
+            covered.is_empty(),
+            look::no_color(),
+            "{banded:?} {:?}",
+            all()
+        );
         for y in covered {
             assert_ne!(buffer[(1, y)].bg, band, "{}", row(y));
             assert_ne!(buffer[(wide - 2, y)].bg, band, "{}", row(y));
@@ -50892,6 +51375,77 @@ mod tests {
         app.input.set("/mo");
         app.key(Event::Key(ctrl_h)).await;
         assert_eq!(&*app.input, "/m", "with the command menu open too");
+    }
+
+    #[tokio::test]
+    async fn parts_freezes_the_reply_and_its_folder_and_only_offers_to_copy_code() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let root = std::env::temp_dir().join(format!("sonny-parts-picker-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tax.rs"), "one\ntwo\n").unwrap();
+        app.set_workspace(root.to_str().unwrap());
+        app.keep_reply(
+            "Read `tax.rs:2`.\n\n```sh\ncargo test tax\n```\n\n```sh\ncargo test receipts\n```"
+                .into(),
+        );
+        app.set_workspace("/");
+        app.input.set("/parts");
+        app.submit().await;
+        assert!(app.listing_open());
+        app.keep_reply("A new reply.".into());
+        app.beside_done().await;
+        for width in [44, 80, 150] {
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 20))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            assert!(drawn_at(&terminal, "enter open").is_some());
+            app.key(pressed(KeyCode::Down)).await;
+            app.draw(&mut terminal).unwrap();
+            assert!(drawn_at(&terminal, "enter copy").is_some());
+            assert!(drawn_at(&terminal, "cargo test receipts").is_some());
+            app.key(pressed(KeyCode::Up)).await;
+        }
+        app.key(pressed(KeyCode::Enter)).await;
+        assert!(app.parts.is_none());
+        assert_eq!(
+            app.pane.as_ref().and_then(pane::Pane::url),
+            links::file_url(&root.join("tax.rs"))
+        );
+        assert_eq!(app.last_reply.as_str(), "A new reply.");
+        assert!(app.input.is_empty() && app.staged.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parts_narrows_while_reading_and_esc_drops_even_a_pending_pick() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.input.set("/parts");
+        app.submit().await;
+        assert_eq!(app.notice.as_deref(), Some("no reply yet"));
+        app.keep_reply("```sh\none\n```\n```sh\n  two\n\n```".into());
+        app.input.set("/parts");
+        app.submit().await;
+        app.key(pressed(KeyCode::Esc)).await;
+        assert!(!app.listing_open());
+        app.input.set("/parts");
+        app.submit().await;
+        app.key(Event::Paste("two".into())).await;
+        app.beside_done().await;
+        let mut picker = app.parts.take().unwrap();
+        let source = picker.source.clone();
+        let list::Act::Take(at) = picker.list.event(&pressed(KeyCode::Enter)) else {
+            panic!()
+        };
+        let parts::Target::Code(range) = picker.take(at) else {
+            panic!()
+        };
+        assert_eq!(&source[range], "  two\n\n");
+        assert!(app.input.is_empty() && app.staged.is_empty());
+        app.input.set("/parts");
+        app.submit().await;
+        app.zen_view_changed();
+        app.beside_done().await;
+        assert!(app.parts.is_none() && app.last_reply.is_empty());
     }
 
     #[tokio::test]
@@ -54265,5 +54819,144 @@ mod tests {
             app.notice.as_deref(),
             Some("✗ voice stopped: sonny-voice quit")
         );
+    }
+
+    #[tokio::test]
+    async fn moving_is_false_on_idle_static_cards_and_true_when_animating() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        assert!(!app.moving());
+
+        // Static cards (/status, /shortcuts, /audit, /usage) must not pin moving().
+        app.open_pane(pane::Pane::card("shortcuts", "esc close"));
+        assert!(!app.moving());
+
+        let mut watch = watch_of("calc");
+        watch.listed = true;
+        app.watch = Some(watch);
+        app.open_pane(pane::Pane::card("status", PICK_KEYS));
+        assert!(!app.moving());
+
+        // A pulsing mark on the pane's screen animates.
+        app.pane
+            .as_mut()
+            .unwrap()
+            .screen
+            .land(screen::Tag::Eyes, "•");
+        assert!(app.moving());
+        app.pane.as_mut().unwrap().screen.clear();
+        assert!(!app.moving());
+
+        // A footer pulse animates.
+        let mut pulse = look::Pulse::default();
+        pulse.see(1, Instant::now());
+        app.needs_pulse.set(pulse);
+        assert!(app.moving());
+        app.needs_pulse.set(look::Pulse::default());
+        assert!(!app.moving());
+
+        // An opening /sky animates until settled.
+        app.sky();
+        assert!(app.moving());
+    }
+
+    #[test]
+    fn watch_status_avoids_idle_cache_bust_and_selection_relayout() {
+        let mut watch = watch_of("calc");
+        watch.listed = true;
+        watch.read = Instant::now() - Duration::from_secs(10);
+        watch.rows = vec![
+            status::Row {
+                name: "lead".into(),
+                bot: "calc.lead".into(),
+                group: status::Group::Idle,
+                running: false,
+                seconds: Some(12),
+                ..Default::default()
+            },
+            status::Row {
+                name: "fix".into(),
+                bot: "calc.fix".into(),
+                group: status::Group::Idle,
+                running: false,
+                seconds: Some(4),
+                ..Default::default()
+            },
+        ];
+        // With 0 running agents, watch_since stays 0 even 10s after watch.read.
+        assert_eq!(watch_since(&watch), 0);
+        let key0 = watch_card_from(&watch, 80);
+        let first = watch_card(&watch, 80);
+        // Moving watch.pick in default (!more, no questions) mode keeps the same cache key.
+        watch.pick = Some(1);
+        let key1 = watch_card_from(&watch, 80);
+        assert_eq!(key0, key1);
+        assert_eq!(watch_card(&watch, 80).0, first.0);
+        // With a running agent, watch_since advances with elapsed seconds.
+        watch.rows[0].running = true;
+        assert!(watch_since(&watch) >= 10);
+    }
+
+    #[test]
+    fn row_marks_partition_point_matches_linear_reference() {
+        let lines: Vec<Line<'static>> = (0..120)
+            .map(|i| {
+                if i % 7 == 0 {
+                    Line::default()
+                } else {
+                    Line::from(format!("row {i}"))
+                }
+            })
+            .collect();
+        // Include unsorted, duplicate, and trailing starts.
+        let starts: Vec<usize> = vec![15, 2, 7, 6, 6, 30, 118, 90, 45, 119, 125];
+        let reference = |lines: &[Line<'static>], starts: &[usize]| -> Vec<(usize, screen::Mark)> {
+            let mut sorted = starts.to_vec();
+            sorted.sort_unstable();
+            let mut out = Vec::new();
+            for (at, &start) in starts.iter().enumerate() {
+                let next = sorted
+                    .iter()
+                    .find(|&&other| other > start)
+                    .copied()
+                    .unwrap_or(lines.len());
+                let link = format!("{}row/{at}", screen::BUTTON);
+                let end = next.min(lines.len());
+                for (row, line) in lines.iter().enumerate().take(end).skip(start) {
+                    if row > start && line.spans.iter().all(|s| s.content.trim().is_empty()) {
+                        break;
+                    }
+                    out.push((row, screen::Mark::Link(link.clone())));
+                }
+            }
+            out
+        };
+        assert_eq!(row_marks(&lines, &starts), reference(&lines, &starts));
+    }
+
+    #[test]
+    fn static_card_views_fresh_skip_unchanged_frames() {
+        let scope = background::Scope {
+            project: "calc".into(),
+            lead: "calc.lead".into(),
+            glob: "calc.*".into(),
+        };
+        // audit::View
+        let mut audit = audit::View::new(scope.clone());
+        audit.loaded(Ok(json!({"rows": []})));
+        assert!(audit.fresh(80));
+        assert!(!audit.fresh(80));
+        assert!(audit.fresh(90));
+        assert!(!audit.fresh(90));
+
+        // usage::View
+        let mut usage = usage::View::new(scope.clone());
+        let (_, window) = usage.ask(1_800_000_000_000);
+        usage.loaded(window, Ok(json!({})), Vec::new());
+        assert!(usage.fresh(80));
+        assert!(!usage.fresh(80));
+        usage.key(event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(usage.fresh(80));
+        assert!(!usage.fresh(80));
     }
 }
