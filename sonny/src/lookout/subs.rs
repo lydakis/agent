@@ -1095,9 +1095,16 @@ fn named_plainly(name: &str) -> bool {
 
 /// A change on another agent's behalf may only revise what it still
 /// holds. Never recreate a dropped or retired follow.
-pub fn replace_if(store: &Path, subscriber: &str, old: Sub, new: Sub) -> Result<bool, String> {
+pub fn replace_if(
+    store: &Path,
+    subscriber: &str,
+    old: Sub,
+    new: Sub,
+    fence: Option<&loss::Fence>,
+) -> Result<bool, String> {
     let _held = held(store)?;
     let mut book = read_whole(store, subscriber)?;
+    book.check(fence)?;
     let Some(found) = book.active.iter_mut().find(|s| **s == old) else {
         return Ok(false);
     };

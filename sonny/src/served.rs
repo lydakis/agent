@@ -1386,8 +1386,17 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // follow is how they do, the invite only how it came.
             if (arguments["post"].is_object() || arguments["reply"].is_object())
                 && let Some(thread) = said["thread"].as_str().map(str::to_owned)
-                && let Ok((store, _)) = invocation.daemon()
+                && let Ok((store, socket)) = invocation.daemon()
             {
+                let mut holder = None;
+                if arguments["reply"]["do"] == "drop" && said["dropped_from"].is_object() {
+                    if let Some(fence) = invocation.follows.as_ref() {
+                        holder = fence.holder(&socket, &said["dropped_from"]).await;
+                    }
+                    if holder.is_none() {
+                        said.as_object_mut().map(|s| s.remove("dropped_from"));
+                    }
+                }
                 // Work's thread is followed for why the agent is there,
                 // and work opened or taken follows its board.
                 let on_board = (crate::board::on())
@@ -1398,7 +1407,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                             caller_id,
                             arguments,
                             &said,
-                            invocation.follows.as_ref(),
+                            holder.as_ref().or(invocation.follows.as_ref()),
                         )
                     })
                     .flatten();

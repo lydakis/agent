@@ -95,6 +95,26 @@ impl Fence {
         }
     }
 
+    /// The target of a board handoff is not the caller. Require the
+    /// exact live holder, not just the name from the old work item.
+    pub(crate) async fn holder(&self, socket: &Path, holder: &Value) -> Option<Self> {
+        let name = holder["name"].as_str()?;
+        let id = holder["id"].as_i64()?;
+        let (client, _events) = agent_client::Client::connect(socket).await.ok()?;
+        if client.store() != Some(self.owner.store.as_str()) {
+            return None;
+        }
+        let page = client
+            .request("bots", json!({"name":name,"limit":1}))
+            .await
+            .ok()?;
+        let bot = &page["bots"][0];
+        if bot["name"] != name || bot["bot_id"] != id || !bot["closed_ms"].is_null() {
+            return None;
+        }
+        Self::listed(client.store(), bot)
+    }
+
     /// Called by Sonny's one-call process before a follow edit or read.
     /// Common case: no close, or the matching stream event already landed.
     pub(crate) async fn prepare(
@@ -423,7 +443,7 @@ mod tests {
         let posted = crate::board::post_follow("work", Some(7), crate::board::POSTED);
         assert!(subs::put_at(&store, BOT, old.clone(), Some(&now(7))).is_err());
         assert!(subs::ensure_at(&store, BOT, old.clone(), Some(&now(7))).is_err());
-        assert!(!subs::replace_if(&store, BOT, old, posted).unwrap());
+        assert!(!subs::replace_if(&store, BOT, old, posted, None).unwrap());
         assert!(subs::read(&store, BOT).is_empty());
         let new = Owner::new("store", 9);
         assert_eq!(lost(&store, BOT, &new, None, 0).unwrap()["lost"], json!([]));

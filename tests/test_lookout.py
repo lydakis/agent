@@ -370,6 +370,7 @@ class LookoutTests(ModelFixture):
                 'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'},
                                                                  'lost': {'type': 'boolean'}}}}
         self.make('reviewer', declare=[tool])
+        self.make('ops.deploy')
         self.host()
         script = []
 
@@ -402,6 +403,8 @@ class LookoutTests(ModelFixture):
         self.assertGreater(second['close_cursor'], first['close_cursor'])
         self.start()
         self.assertEqual([r['name'] for r in call({})['follows']], ['deploys'])
+        self.daemon.request('submit', bot='ops.deploy', request_id='d', prompt='new work')
+        self.assertIsNotNone(self.note_for('reviewer', having='reply:new work'))
 
     def test_a_closed_bot_s_follows_end_but_its_commons_ones(self):
         self.make('reviewer', 'ops.deploy')

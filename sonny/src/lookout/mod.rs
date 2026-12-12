@@ -4355,6 +4355,29 @@ impl Lookout {
             self.sourced(false);
             self.unkept_sent = Unkept::default();
         }
+        // For a source without an event cursor the close itself is
+        // an upper bound. Keep it across rereads and restarts, so a
+        // new follow never takes credit for a survivor's older news.
+        let cursor = self.record["last_close_cursor"]
+            .as_i64()
+            .unwrap_or_default();
+        for h in self
+            .heard
+            .iter_mut()
+            .chain(&mut self.resend)
+            .chain(self.sending.iter_mut().flat_map(|(sent, _)| sent))
+        {
+            let remains = |name: &String| self.subs.iter().any(|s| &s.name == name);
+            h.subs.retain(remains);
+            if h.order == 0 {
+                h.order = cursor;
+            }
+            if h.event.steer_by.as_ref().is_some_and(|name| !remains(name)) {
+                h.event.steer_by = None;
+                h.event.steer = false;
+                h.due = false;
+            }
+        }
         self.counting();
         self.watch_quiet();
         self.told_subs
@@ -8338,6 +8361,25 @@ mod tests {
         assert!(!service.close_event("a", &close(7, 7)));
         assert!(!service.close_event("a", &close(61, 3)));
         assert_eq!(service.records[name]["last_close_cursor"], 53);
+    }
+
+    #[test]
+    fn a_survivor_keeps_the_news_but_not_a_lost_follows_steer() {
+        let mut l = seated();
+        l.record = json!({"name":"calc.lead","bot_id":1});
+        let mut survivor = hears("keep");
+        survivor.outlives_close = true;
+        survivor.digest = Some("15m".into());
+        let mut gone = hears("lost");
+        gone.steer = Some(json!({}));
+        l.resubscribed(vec![survivor, gone]);
+        l.heard_from(&slack("news", false));
+        assert_eq!(l.heard[0].event.steer_by.as_deref(), Some("lost"));
+        assert!(l.crossed(1, 73));
+        l.rehear();
+        assert_eq!(l.heard[0].subs, ["keep"]);
+        assert!(!l.heard[0].event.steer);
+        assert!(l.heard[0].event.steer_by.is_none());
     }
 
     #[test]

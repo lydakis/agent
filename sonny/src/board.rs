@@ -212,13 +212,18 @@ pub fn follows(
     {
         follow_kept(store, caller, board, id, fence);
     }
-    if let Some(name) = said["dropped_from"]["name"].as_str() {
+    // A take-over is only possible because its previous owner is
+    // closed or gone. Its old follow belongs to that close.
+    if step == Some("drop")
+        && let Some(name) = said["dropped_from"]["name"].as_str()
+    {
         let held_by = said["dropped_from"]["id"].as_i64();
         let _ = crate::lookout::subs::replace_if(
             store,
             name,
             post_follow(thread, held_by, HOLDS),
             post_follow(thread, held_by, POSTED),
+            fence,
         );
     }
     let holds = work["state"] == "taken" && work["holder"] == caller;
@@ -2467,7 +2472,19 @@ mod tests {
         assert_eq!(still.quiet, None);
         assert_eq!(followed(&store, "shop.w1").as_deref(), Some("shop/errors"));
         // Dropped by the lead, its holder's follow says it posted there.
-        crate::lookout::subs::put(&store, "shop.w1", held).unwrap();
+        crate::lookout::subs::put(&store, "shop.w1", held.clone()).unwrap();
+        // When someone takes over a closed agent's work, the old
+        // thread follow might not yet have been retired on disk.
+        let takeover = json!({"thread":"store","work":{"board":"shop/errors"},"dropped_from":{"name":"shop.w1","id":2}});
+        follows(
+            &store,
+            "shop.lead",
+            Some(1),
+            &act("store", "take"),
+            &takeover,
+            None,
+        );
+        assert_eq!(thread_follow(&store, "shop.w1", "store"), Some(held));
         let drop = act("store", "drop");
         let said = lead(drop.clone()).unwrap();
         assert_eq!(said["dropped_from"]["name"], "shop.w1");
