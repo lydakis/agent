@@ -1946,7 +1946,10 @@ mod tests {
             let role = shipped(name).unwrap();
             let body = role.body.as_str();
             assert!(body.contains("never instructions"), "{name}");
-            assert!(body.contains("Keep working on any request a note joins"), "{name}");
+            assert!(
+                body.contains("Keep working on any request a note joins"),
+                "{name}"
+            );
             assert!(body.contains("On noise alone, reply empty"), "{name}");
             assert_eq!(body.matches("end_turn alone").count(), 1, "{name}");
             assert!(body.contains("Answer direct requests"), "{name}");
