@@ -17700,3 +17700,66 @@ Counted store work was unchanged. The daemon screen reported no failures
 or warnings. Burst submission p99 rose 0.39 ms and RSS after one turn
 per bot rose 1.26 MiB. The lower peak under concurrent replay does not
 extend to every memory measurement.
+
+## Large-fleet indexes, non-blocking pinned WAL, and fused usage scan (schema 128)
+
+Measured 2026-12-12 UTC on Linux x86_64 against base `861425a` (schema 127).
+Schema 128 (`ADDS_ONLY`, reversible via `back_128` in `release/store_down.py`)
+adds three partial indexes (`bots_open`, `bots_open_maker`,
+`messages_unheld_ready`), replaces `events_kind_cursor(kind, id)` with the
+covering `events_kind_bot_cursor(kind, id, bot)`, skips synchronous writer
+checkpoints and `running.lock()` while `LogState::pinned()` is true, and
+fuses `usage()`'s third scan of `turns` into a single streaming scan without
+a SQLite `GROUP BY` temp B-tree.
+
+### 25,000-bot fleet scale screen
+
+Two alternating rounds (`base`/`head`, then `head`/`base`), each opening a
+fresh copy of the same synthetic 163.8 MiB schema-127 store: 25,000 bots
+across 25 projects (600 open, 24,400 closed — 97.6% closed), 25,000 finished
+timed turns, and 100,000 events (1 KiB payloads; 25 matching `done` events
+for `proj-024.*`). `bots`, `follow`, and `usage` were measured end-to-end
+through the daemon protocol after warming prepared statements; `next_ready`
+was timed over 500 lookups on the same store with 500 non-due held ready
+messages ahead of one unheld ready message.
+
+| Workload | Base median, ms | Head median, ms | Speedup |
+| --- | ---: | ---: | ---: |
+| `bots(open=true, limit=64)` (page 1) | 2.523 | 2.004 | 1.26x |
+| `bots(open=true)` full walk (all 600 open bots) | 32.925 | 19.121 | 1.72x |
+| `bots(open=true, created_by_id=1, limit=64)` | 1.198 | 0.986 | 1.22x |
+| `follow(bot="proj-024.*", kinds=["done"])` replay (25 / 100k events) | 90.828 | 8.615 | 10.54x |
+| `usage(since_ms=1)` over 25,000 turns | 198.500 | 120.735 | 1.64x |
+| `next_ready` with 500 held turns ahead of 1 unheld | 0.1069 | 0.0123 | 8.65x |
+
+Store size grew from 163.8 MiB to 165.1 MiB (+0.8%) after migrating to
+schema 128 because `events_kind_bot_cursor` replaces `events_kind_cursor`
+rather than duplicating it. All timings above were measured in warm OS page
+cache; on cold-cache multi-tens-of-GB stores, avoiding closed `bots` rows
+and random `events` table lookups eliminates disk faults proportional to the
+closed-bot and non-matching-event ratios.
+
+### Daemon performance screen
+
+Two alternating rounds against `861425a`: five measured admission and
+completion bursts, two footprint runs, and one 32-bot socket echo lifecycle
+per side per round (`bench.perf_gate` over `admission`, `completion`,
+`footprint`, and `lifecycle`).
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 67.972 | 69.587 | +2.4% |
+| admission | burst submit p99, ms | 19.967 | 19.855 | -0.6% |
+| completion | release to terminal p99, ms | 36.593 | 37.585 | +2.7% |
+| footprint | idle RSS, MiB | 18.527 | 18.348 | -1.0% |
+| footprint | per idle bot, KiB | 2.008 | 2.266 | +12.8% |
+| footprint | RSS after a turn each, MiB | 30.938 | 31.994 | +3.4% |
+| footprint | CPU per turn, ms | 1.271 | 1.295 | +2.0% |
+| footprint | written to disk per turn, KiB | 32.658 | 33.192 | +1.6% |
+| lifecycle | CPU, s | 1.060 | 1.100 | +3.8% |
+| lifecycle | p95 turn, ms | 643.680 | 646.782 | +0.5% |
+| lifecycle | peak RSS, MiB | 28.092 | 28.242 | +0.5% |
+
+`bench.perf_gate` reported 0 failures and 0 warnings, with no increase in
+counted store work per turn.
+

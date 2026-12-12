@@ -32,10 +32,10 @@ impl Database {
         // only the sender and message avoids reading prompt text into Rust.
         let mut stmt = snapshot.prepare_cached(
             "SELECT id,bot,turn,kind,written_ms,json_extract(data,'$.from'),json_extract(data,'$.message')
-             FROM events INDEXED BY events_kind_cursor WHERE kind='accepted' AND id<=?1
+             FROM events INDEXED BY events_kind_bot_cursor WHERE kind='accepted' AND id<=?1
              UNION ALL
              SELECT id,bot,turn,kind,written_ms,json_extract(data,'$.from'),json_extract(data,'$.message')
-             FROM events INDEXED BY events_kind_cursor WHERE kind='steered' AND id<=?1
+             FROM events INDEXED BY events_kind_bot_cursor WHERE kind='steered' AND id<=?1
              ORDER BY id DESC LIMIT ?2"
         )?;
         let mut rows = stmt.query(params![top, SCAN as i64])?;

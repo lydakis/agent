@@ -8,6 +8,9 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    128 -> 127  the partial indexes for open agents and unheld ready
+                messages go, and `events_kind_bot_cursor` goes back to
+                `events_kind_cursor`
     127 -> 126  agents no longer keep how full their context is: a
                 client reads it from their newest rounds again
     126 -> 125  relations no longer raise or lower flags: which flag each
@@ -100,7 +103,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 127
+NEWEST = 128
 OLDEST = 106
 
 
@@ -154,6 +157,19 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_128(conn):
+    """Drop the partial indexes added in 128 and restore `events_kind_cursor`
+    in place of `events_kind_bot_cursor`."""
+    run(
+        conn,
+        "DROP INDEX IF EXISTS bots_open;"
+        "DROP INDEX IF EXISTS bots_open_maker;"
+        "DROP INDEX IF EXISTS messages_unheld_ready;"
+        "DROP INDEX IF EXISTS events_kind_bot_cursor;"
+        "CREATE INDEX IF NOT EXISTS events_kind_cursor ON events(kind,id)",
+    )
 
 
 def back_127(conn):
@@ -588,7 +604,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):
