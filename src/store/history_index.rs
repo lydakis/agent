@@ -134,6 +134,15 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
     let Ok(owner) = std::fs::metadata(store).map(|found| found.uid()) else {
         return false;
     };
+    // The store's user's alone, as the index was meant to be, before
+    // anything moves in: what it holds is conversation text.
+    let private = |place: &Path, mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(place, std::fs::Permissions::from_mode(mode)).is_ok()
+    };
+    if !private(&aside, 0o700) {
+        return false;
+    }
     // The file last: until it moves, the set stays readable as #1815 reads it.
     for part in &parts {
         let found = match std::fs::symlink_metadata(part) {
@@ -145,6 +154,7 @@ pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
         if !found.is_file()
             || found.uid() != owner
             || std::fs::symlink_metadata(&to).is_ok()
+            || !private(part, 0o600)
             || std::fs::rename(part, &to).is_err()
         {
             return false;

@@ -11214,6 +11214,11 @@ async fn a_bad_index_header_is_kept_aside_and_built_again() {
         b"its wal",
     )
     .unwrap();
+    // Readable by anyone, as an index made before owner-only files was.
+    use std::os::unix::fs::PermissionsExt;
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&index, open.clone()).unwrap();
+    std::fs::set_permissions(searches.path.with_file_name("state.sqlite-index-wal"), open).unwrap();
     let _store = searched(&searches, &expected).await;
     built_again(&index).await;
     assert_eq!(
@@ -11232,6 +11237,12 @@ async fn a_bad_index_header_is_kept_aside_and_built_again() {
         std::fs::read(aside.join("state.sqlite-index-wal")).unwrap(),
         b"its wal"
     );
+    // Conversation text: the store's user's alone, folder and files.
+    let mode =
+        |place: std::path::PathBuf| std::fs::metadata(place).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(aside.clone()), 0o700);
+    assert_eq!(mode(aside.join("state.sqlite-index")), 0o600);
+    assert_eq!(mode(aside.join("state.sqlite-index-wal")), 0o600);
     assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
 }
 
