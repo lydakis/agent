@@ -90,44 +90,6 @@ class ResponsesEffortMarkTests(Turns, ModelFixture):
         self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), effort='high'))
         return client
 
-    def test_astra_uses_the_exact_route_on_create_configure_and_submit(self):
-        # All non-local providers have an unset key; neither listing nor
-        # inference can reach them. The openai name points to our fixture.
-        model = 'gpt-6.3-astra'
-        self.model.models = (model,)
-        client = Client(self.binary, self.path / 'state.sqlite', self.url, model=model, extra=(
-            '--provider', 'alias=responses,https://api.openai.com/v1,MISSING_KEY',
-            '--provider', 'gateway=responses,https://openrouter.ai/api/v1,MISSING_KEY',
-            '--provider', 'mantle=responses,https://bedrock-mantle.us-east-1.api.aws/openai/v1,MISSING_KEY',
-            '--provider', 'runtime=responses,https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1,MISSING_KEY'))
-        self.addCleanup(client.close)
-        for providers in (client.ready['providers'], client.request('provider_models')['result']['providers']):
-            self.assertNotIn('max', providers['alias']['efforts'])
-            self.assertEqual(providers['alias']['model_efforts'], {model: ['low', 'medium', 'high', 'xhigh', 'max']})
-            self.assertIn('max', providers['gateway']['model_efforts']['openai/' + model])
-            for name in ('openai', 'runtime', 'mantle'):
-                self.assertEqual(providers[name]['model_efforts'], {})
-        for other in ('alias/gpt-6.2-astra', 'openai/' + model, 'gateway/openai/' + model + ':batch',
-                      'mantle/openai.' + model, 'runtime/us.openai.' + model):
-            refused = client.request('create', bot='Bob', workspace=str(self.path), model=other, effort='max')
-            self.assertEqual(refused['error'], 'invalid_effort', other)
-        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path),
-                                               model='alias/' + model, effort='max'))
-        # A model override may not leak the bot's max into a different route.
-        bad = client.request('submit', bot='Bob', request_id='bad', prompt='bad', model='openai/' + model)
-        self.assertEqual(bad['error'], 'invalid_effort')
-        self.assertEqual(self.turn(client, 'one', model='openai/' + model, effort='high')['reasoning']['effort'],
-                         'high')
-        self.assertIn('result', client.request('configure', bot='Bob', model='gateway/openai/' + model, effort='max'))
-        self.assertEqual(client.request('configure', bot='Bob', model='openai/' + model,
-                                        effort='max')['error'], 'invalid_effort')
-        self.assertIn('result', client.request('configure', bot='Bob', model='openai/' + model, effort='high'))
-        # A compatible gateway gets neither Astra's priority nor configuration_update.
-        request = self.turn(client, 'two', effort='xhigh', speed='fast')
-        self.assertEqual(request['reasoning']['effort'], 'xhigh')
-        self.assertNotIn('service_tier', request)
-        self.assertNotIn('configuration_update', [item.get('type') for item in request['input']])
-
     def test_a_boosted_turn_keeps_the_bots_effort_and_updates_the_configuration(self):
         client = self.responses('gpt-6-sol')
         plain = self.turn(client, 'one')
@@ -156,6 +118,28 @@ class ResponsesEffortMarkTests(Turns, ModelFixture):
         self.assertTrue(any(i.get('type') == 'configuration_update' for r in work for i in r['input']))
         self.assertTrue(all(len(r['input']) <= 6 for r in work), [len(r['input']) for r in work])
 
+    def test_max_is_sent_and_a_refusal_does_not_strip_the_replayed_reasoning(self):
+        client = self.responses('synthetic-model')
+        reasoning = {'type': 'reasoning', 'summary': [], 'encrypted_content': 'opaque'}
+        self.model.history_reasoning = reasoning
+        self.turn(client, 'first')
+        self.model.history_reasoning = None
+        for name, refusal in [
+                ('param', b'{"error":{"param":"reasoning.effort","message":"Unsupported value: max"}}'),
+                ('root', b'{"param":"effort","message":"Unsupported value"}')]:
+            self.model.effort_refusal = refusal
+            turn = client.request('submit', bot='Bob', request_id=name, prompt=name, effort='max')['result']['message']
+            end = client.finished(turn)['data']
+            self.assertEqual((end['status'], end['error']), ('failed', 'provider_effort_refused'))
+            sent = self.model.requests.get(timeout=3)
+            self.assertEqual(sent['reasoning']['effort'], 'max')
+            self.assertIn(reasoning, sent['input'])
+            self.assertTrue(self.model.requests.empty())
+        self.model.effort_refusal = None
+        back = self.turn(client, 'again')
+        self.assertEqual(back['reasoning']['effort'], 'high')
+        self.assertIn(reasoning, back['input'])
+
     def test_an_earlier_model_runs_the_turn_at_its_own_effort(self):
         client = self.responses('synthetic-model')
         self.turn(client, 'one')
@@ -169,7 +153,7 @@ class SwitchedEffortMarkTests(unittest.TestCase):
     start = test_runtime.SwitchFamilyTests.start
     run_turn = test_runtime.SwitchFamilyTests.run_turn
 
-    def test_a_level_the_new_family_does_not_take_runs_at_the_bots_own(self):
+    def test_max_marks_survive_a_switch_to_responses(self):
         client, openai, anthropic, path = self.start()
         openai.models = ('gpt-6-sol',)
         client.request('create', bot='Bob', workspace=str(path), model='anthropic/claude-opus-5-5', effort='high')
@@ -180,7 +164,8 @@ class SwitchedEffortMarkTests(unittest.TestCase):
         self.run_turn(client, '3', 'three')
         request = openai.requests.get(timeout=3)
         self.assertEqual(request['reasoning']['effort'], 'high')
-        self.assertFalse([i for i in request['input'] if i.get('type') == 'configuration_update'])
+        self.assertEqual([i['reasoning']['effort'] for i in request['input'] if i.get('type') == 'configuration_update'],
+                         ['max', 'high'])
 
 
 if __name__ == '__main__':
