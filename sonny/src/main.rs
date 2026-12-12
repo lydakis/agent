@@ -12659,7 +12659,7 @@ impl App {
                 continue;
             }
             self.commit_call(&step, turn, &name, &arguments, &output, failed);
-            if name == asks::TOOL && !failed {
+            if name == asks::TOOL && !failed && !refused {
                 self.asked(&step, turn, &arguments);
             }
             if resolves(&name) && !failed && !refused {
@@ -12681,6 +12681,9 @@ impl App {
         output: &str,
         failed: bool,
     ) {
+        // A question refused put none: drawn as a call that failed, with
+        // no card to answer.
+        let failed = failed || (name == asks::TOOL && reactions::refused_text(output));
         // A workflow it started has its `└` row under the reply in every
         // view: steps draws no row for the call.
         if !self.words() && name == workflow::NAME && !failed {
@@ -17286,10 +17289,11 @@ impl App {
                     }
                     self.commit_call(id, turn, &name, &arguments, &shown.0, shown.1);
                 }
-                if name == asks::TOOL && !shown.1 {
+                let refused = reactions::refused_text(&shown.0);
+                if name == asks::TOOL && !shown.1 && !refused {
                     self.asked(id, turn, &arguments);
                 }
-                if resolves(&name) && !shown.1 && !reactions::refused(&json!({"output": shown.0})) {
+                if resolves(&name) && !shown.1 && !refused {
                     self.resolve(&name, &arguments, &shown.0, turn, true);
                 }
                 if self.calls.is_empty() && !self.held.is_empty() {
@@ -38867,6 +38871,70 @@ mod tests {
             })
             .collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "in order");
+    }
+
+    /// An ask the tool refused put no question: read again, on the first
+    /// page or an older one, it draws no card and pins nothing, but the
+    /// row of a call that failed; the question asked again after it is
+    /// the one open.
+    #[tokio::test]
+    async fn a_refused_ask_read_again_draws_no_card() {
+        let call = |id: &str| {
+            json!({"type": "function_call", "name": asks::TOOL, "call_id": id,
+                "arguments": ship_it().to_string()})
+        };
+        let refused = json!({"error": {"code": "ask_refused",
+            "detail": "invalid_arguments: one_way is required"}});
+        let items = json!({
+            "1": call("c1"),
+            "2": {"type": "function_call_output", "call_id": "c1", "output": refused.to_string()},
+            "3": call("c2"),
+            "4": {"type": "function_call_output", "call_id": "c2", "output": "{\"asked\": true}"},
+        });
+        for older in [false, true] {
+            let client = daemon_with(items.clone()).await;
+            let mut app = app(client.clone());
+            app.width = 80;
+            let nodes = [1, 2, 3, 4];
+            let turns = nodes.iter().map(|node| (*node, 4)).collect();
+            let page = read_gap(&client, &app.bot.clone(), &nodes, &[]).await;
+            (app.draw_nodes(&nodes, &turns, older, Vec::new(), Some(page))).await;
+            let open: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+            assert_eq!(open, ["ask:4/c2"], "older: {older}");
+            assert!(
+                !app.cards.contains_key(&asks::id(4, "c1")),
+                "older: {older}"
+            );
+            let drawn = drawn(&mut app);
+            let tried = (drawn.iter()).filter(|row| row.starts_with("✗ ")).count();
+            assert_eq!(tried, 1, "older: {older}: {drawn:?}");
+        }
+    }
+
+    /// Live, an ask the tool refused pins no card either.
+    #[tokio::test]
+    async fn a_refused_ask_live_pins_no_card() {
+        let refused = json!({"error": {"code": "ask_refused", "detail": "invalid_arguments"}});
+        let client = daemon_with(json!({
+            "5": {"type": "function_call_output", "call_id": "a4", "output": refused.to_string()},
+        }))
+        .await;
+        let mut app = app(client);
+        app.daemon(turn_event("accepted", 4, json!({}))).await;
+        app.daemon(turn_event(
+            "tool_started",
+            4,
+            json!({"call_id": "a4", "name": "ask", "arguments": ship_it().to_string()}),
+        ))
+        .await;
+        app.daemon(turn_event(
+            "tool_completed",
+            4,
+            json!({"call_id": "a4", "node": 5}),
+        ))
+        .await;
+        assert!(app.asks.is_empty());
+        assert!(app.cards.is_empty());
     }
 
     #[tokio::test]
