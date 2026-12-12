@@ -405,10 +405,10 @@ class DaemonStepTests(ModelFixture):
                               ({'call_id': 'nope'}, 'no_pending_call'), ({'bot': 'Other'}, 'turn_not_found'),
                               ({'call_id': ''}, 'invalid_call_id')]:
             self.assertEqual(client.request('run_step', **(ask | change))['error'], error, change)
-        # One daemon step of a call at a time.
+        # Siblings have distinct IDs. The same ID cannot be in flight twice.
         request = self.ask(client, turn)
         self.running(client)
-        self.assertEqual(client.request('run_step', **(ask | {'step': '2'}))['error'], 'step_in_flight')
+        self.assertEqual(client.request('run_step', **ask)['error'], 'step_in_flight')
         self.answer(client, turn)
         self.assertEqual(self.reply(client, request)['error'], 'step_stopped')
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
@@ -416,6 +416,71 @@ class DaemonStepTests(ModelFixture):
         self.assertEqual(client.request('stats')['result']['steps']['in_flight'], 0)
         # Nothing was recorded for a step refused at once.
         self.assertEqual([d['call_id'] for d in self.events(client, turn, 'step_decided')], ['script-0/1'])
+
+    def test_a_pending_write_fences_file_reads_but_not_history(self):
+        # A third-party answerer using only the daemon's steps protocol.
+        client, turn = self.script(tools='echo,write,read,history', approve=['write'], approver='manual')
+        path = self.path / 'target'
+        path.write_text('before')
+        write = self.ask(client, turn, step='w', name='write', arguments={'path': 'target', 'content': 'after'})
+        [call] = client.receive(lambda m: m.get('event') == 'approval_requested')['data']['calls']
+        self.assertEqual(call['call_id'], 'script-0/w')
+        reads = [self.ask(client, turn, step=f'r{i}', name='read', arguments={'path': 'target'})
+                 for i in range(12)]
+        history = self.step(client, turn, step='h', name='history', arguments={'bot': 'Lead'})
+        self.assertIn(f'Lead/{turn}', history['result']['output'])
+        self.assertEqual(path.read_text(), 'before')
+        self.assertEqual(client.request('stats')['result']['steps']['in_flight'], len(reads) + 1)
+        self.assertEqual([e['call_id'] for e in self.events(client, turn, 'step_completed')], ['script-0/h'])
+        # Rejoining the completed sibling cannot take the gate or any of the readers.
+        kept = client.request('rejoin_step', bot='Lead', turn=turn, call_id='script-0', step='h')
+        self.assertEqual(kept['result'], history['result'])
+        client.request('answer', bot='Lead', turn=turn, call_id='script-0/w', request=1,
+                       decision='allow', by='test')
+        self.assertFalse(self.reply(client, write)['result']['failed'])
+        for i, r in enumerate(reads):
+            result = self.reply(client, r)['result']
+            self.assertEqual(result['call_id'], f'script-0/r{i}')
+            self.assertIn('after', result['output'])
+        self.assertEqual(client.request('stats')['result']['steps']['in_flight'], 0)
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+
+    def test_answering_a_parent_cancels_every_child_including_queued_siblings(self):
+        client, turn = self.script(tools='echo,shell,write,read')
+        running = self.ask(client, turn, step='busy')
+        self.running(client)
+        write = self.ask(client, turn, step='blocked', name='write', arguments={'path': 'never', 'content': 'late'})
+        read = self.ask(client, turn, step='next', name='read', arguments={'path': 'never'})
+        self.assertEqual(client.request('stats')['result']['steps']['in_flight'], 3)
+        self.assertIn('result', self.answer(client, turn))
+        for request in (running, write, read):
+            self.assertEqual(self.reply(client, request, timeout=10)['error'], 'step_stopped')
+        self.assertFalse((self.path / 'never').exists())
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        self.assertEqual(client.request('stats')['result']['steps']['in_flight'], 0)
+
+    def test_denied_writer_releases_conflicting_reads_without_permitting_another_writer(self):
+        client, turn = self.script(tools='echo,read,write', approve=['write'], approver='manual')
+        path = self.path / 'target'
+        path.write_text('original')
+        one = self.ask(client, turn, step='one', name='write', arguments={'path': 'target', 'content': 'no'})
+        client.receive(lambda m: m.get('event') == 'approval_requested')
+        read = self.ask(client, turn, step='r', name='read', arguments={'path': 'target'})
+        two = self.ask(client, turn, step='two', name='write', arguments={'path': 'target', 'content': 'yes'})
+        client.request('answer', bot='Lead', turn=turn, call_id='script-0/one', request=1,
+                       decision='deny', reason='no', by='test')
+        self.assertEqual(self.reply(client, one)['result']['decision'], 'deny')
+        self.assertIn('original', self.reply(client, read)['result']['output'])
+        [call] = client.receive(lambda m: m.get('event') == 'approval_requested')['data']['calls']
+        self.assertEqual(call['call_id'], 'script-0/two')
+        self.assertEqual(path.read_text(), 'original')
+        client.request('answer', bot='Lead', turn=turn, call_id='script-0/two', request=1,
+                       decision='allow', by='test')
+        self.assertFalse(self.reply(client, two)['result']['failed'])
+        self.assertEqual(path.read_text(), 'yes')
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
 
     def test_a_step_needs_a_tool_the_bot_may_call_and_a_call_that_takes_steps(self):
         client, turn = self.script(tools='echo')
