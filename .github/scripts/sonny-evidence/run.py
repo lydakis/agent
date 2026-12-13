@@ -1,5 +1,6 @@
 """Run the verified overlay and release trial in order, with independent receipts."""
 
+import ast
 import hashlib
 import json
 import os
@@ -44,6 +45,16 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def order():
+    # The reviewed schedule, without importing the measurement harness.
+    module = ast.parse((HERE / "held_pty.py").read_bytes())
+    (value,) = (node.value for node in module.body if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "ORDER" for t in node.targets))
+    ids = ast.literal_eval(value)
+    assert ids and len(ids) == len(set(ids))
+    return ids
+
+
 def receipt(with_pty=False):
     allowed = MEDIA | {MANIFEST.name}
     if with_pty:
@@ -51,23 +62,35 @@ def receipt(with_pty=False):
     assert not OUT.is_symlink() and {p.name for p in OUT.iterdir()} == allowed
     assert all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in OUT.iterdir())
     data = json.loads(MANIFEST.read_bytes())
+    pins = {"source" if k == "product" else k: list(v) for k, v in PINS.items()}
+    assert data["pins"] == pins
+    assert data["head"] == os.environ["EVIDENCE_COMMIT"] and data["tree"] == git("repo", "rev-parse", "HEAD^{tree}")
+    assert data["job"] == "held" and data["run"] == os.environ["GITHUB_RUN_ID"] and data["attempt"] == 1
+    assert len(set(data["overlay"]["tests"])) == 4 and len(data["overlay"]["cells"]) == 9
     assert data["outputs"] == {name: digest(OUT / name) for name in MEDIA}
     checksum = digest(MANIFEST)
     if with_pty:
         with ORDERED.open() as stream:
             header = json.loads(next(stream))
             assert header["kind"] == "provenance" and header["manifest_sha256"] == checksum
-            assert next(stream).strip()
+            for field in ("pins", "head", "tree", "job", "run", "attempt", "rustc", "python",
+                          "dependencies", "source_hashes", "fixture_sha256"):
+                assert header[field] == data[field]
+            release = Path(os.environ["CARGO_TARGET_DIR"]) / "release"
+            assert header["release"] == {k: digest(release / k) for k in ("agent", "sonny")}
+            assert [json.loads(row)["id"] for row in stream] == header["pty"]["order"] == order()
     return checksum
 
 
 def phase(name, timeout):
-    # Only the phase runner emits diagnostics; keep failures out of the artifact paths.
+    # A phase exits 42 when it already printed a bounded diagnostic.
     process = subprocess.run([PYTHON, "-B", "-u", HERE / "held_switch.py",
                               "--phase", name, "--source", "product", "--harness", "harness",
                               "--adapter", "adapter", "--out", OUT], timeout=timeout,
                              stderr=subprocess.DEVNULL)
     if process.returncode:
+        if process.returncode != 42:
+            print(json.dumps({"failed": name, "reason": "phase_aborted"}))
         raise SystemExit(1)
 
 
@@ -81,6 +104,7 @@ def overlay():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert not OUT.exists() and not OUT.is_symlink()
     print("verified inputs and environment", flush=True)
+    order()
     phase("preflight", min(30, remaining(deadline)))
     remaining(deadline)
     assert not OUT.exists() and not OUT.is_symlink()
