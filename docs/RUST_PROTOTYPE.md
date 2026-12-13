@@ -2101,9 +2101,10 @@ set of recent names, quadratic across a listing). It is
 agents and those with a turn in the last seven days, so a project whose
 recent work was done by an agent since closed is not counted idle.
 
-Protocol 23 adds `usage`, what bots' turns spent, also a read on the reader
-connection: one grouped statement over `turns`, so one snapshot. `name` keeps
-the bots a `bots` GLOB would (absent is every bot), and `since_ms` the turns
+Protocol 23 adds `usage`, what bots' turns spent. The reader takes spend,
+model and timing totals from one snapshot and releases it before ranking
+bots and building the reply. `name` keeps the bots a `bots` GLOB would
+(absent is every bot), and `since_ms` the turns
 started at or after it (absent or 0 is all of them); a turn counts wholly where
 it started, compaction calls included, since they are recorded on
 it. The answer has the totals (`turns`, `input_tokens`, `cached_input_tokens`,
