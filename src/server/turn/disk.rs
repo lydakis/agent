@@ -701,6 +701,94 @@ impl Lifts {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stale_zero_grants_are_disposed_off_loop_outside_the_lock_and_still_charged() {
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("agent-late-grant-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let folder = DiskDirectory::capture(&path).unwrap();
+        let limits = agent_client::disk::Limits {
+            device: folder.dev,
+            min_free_bytes: 1,
+            bytes_per_active: 1,
+            max_parallel: 1,
+        };
+        let device = folder.dev as i64;
+        let workdir = folder.reopen().unwrap();
+        for stage in ["late", "queued", "shutdown"] {
+            let h = Handles::new(tokio::sync::mpsc::unbounded_channel().0);
+            let w = h.request_waiter();
+            let lane = h.prepare_disk(w, device, None, true).unwrap().unwrap();
+            let permit = agent_client::disk::claim(&path, &workdir, limits)
+                .unwrap()
+                .unwrap();
+            let disk = DiskLaunch {
+                permit,
+                root: folder.reopen().unwrap(),
+                folder: folder.reopen().unwrap(),
+                checked: std::time::Instant::now(),
+                expires: None,
+                approval: true,
+                held: None,
+            };
+            let event_loop = std::thread::current().id();
+            let observed = h.clone();
+            let (sent, done) = oneshot::channel();
+            let mut measured = PendingGrant::new((disk, None));
+            measured.observer = Some(Box::new(move || {
+                let _ = sent.send((
+                    std::thread::current().id() != event_loop,
+                    observed.charged_without_blocking(device),
+                ));
+            }));
+            let captured = Box::new(Captured {
+                root: folder.clone(),
+                folder: folder.clone(),
+                authority: vec![],
+                environment: vec![],
+                measured: Some(measured),
+            });
+            if stage == "late" {
+                h.forget(w);
+            }
+            tokio::task::spawn_blocking(move || lane.finish_capture(w, Ok(captured)))
+                .await
+                .unwrap();
+            if stage != "late" {
+                assert!(h.probe(device, None).unwrap().is_none());
+                if stage == "shutdown" {
+                    drop(h.shutdown());
+                } else {
+                    h.forget(w);
+                    drop(h.take_captures());
+                }
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), done)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                (true, true)
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while h.probe(device, None).unwrap().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(h.take_captures().is_empty());
+            assert!(
+                agent_client::disk::claim(&path, &workdir, limits)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn stale_guarded_paths_are_refused_before_any_sandbox_setup() {
         let folder = DiskDirectory::capture(&std::env::temp_dir()).unwrap();
