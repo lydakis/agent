@@ -273,6 +273,10 @@ fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
 /// screenful, drawn at once; the pages above it are read beside the loop
 /// and drawn as they come ([`App::older`]), as on scrolling up.
 const HISTORY_ITEMS: u64 = OLDER_ITEMS;
+/// How many nodes a page of the walk back to the last node drawn reads,
+/// on reconnecting or a repaint: every page is read before any is drawn,
+/// so fewer, larger pages.
+const EVERY_PAGE_NODES: u64 = 200;
 /// The most of a waiting message's words read to stage it: all the
 /// daemon gives one `prompts` read, past what a staged row shows unfolded.
 const PROMPT_READ_BYTES: usize = 256 * 1024;
@@ -31017,6 +31021,7 @@ async fn read_since(client: &Client, bot: &str, after: i64, every: bool) -> Opti
     let mut asked = json!({"bot": bot, "limit": HISTORY_ITEMS});
     if every {
         asked["min_node"] = json!(after + 1);
+        asked["limit"] = json!(EVERY_PAGE_NODES);
     }
     loop {
         let page = client.request("history_nodes", asked.clone()).await.ok()?;
@@ -51715,6 +51720,96 @@ mod tests {
         asks_read(&mut app).await;
         app.draw(&mut terminal).unwrap();
         (app, terminal, reads, tell)
+    }
+
+    /// Opening reads one page of [`HISTORY_ITEMS`] nodes; a reconnect
+    /// walks every page back to the last node drawn in pages of
+    /// [`EVERY_PAGE_NODES`], newest first, each from where the one before
+    /// ended.
+    #[tokio::test]
+    async fn opening_reads_a_screenful_and_a_reconnect_walks_in_large_pages() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering_as_asked(move |asked| {
+            seen.lock().unwrap().push(asked.clone());
+            let limit = asked["limit"].as_i64().unwrap();
+            let from = asked["from"].as_i64().unwrap_or(1_000);
+            let low = asked["min_node"].as_i64().unwrap_or(1);
+            let nodes: Vec<Value> = (((from - limit + 1).max(low))..=from)
+                .rev()
+                .map(|node| json!({"node": node, "turn": 1}))
+                .collect();
+            let next = (from - limit >= low).then_some(from - limit);
+            json!({"nodes": nodes, "next_from": next})
+        })
+        .await;
+        let opened = read_since(&client, "b", 0, false).await.unwrap();
+        assert_eq!(opened.nodes, (951..=1_000).collect::<Vec<i64>>());
+        let walked = read_since(&client, "b", 1, true).await.unwrap();
+        assert_eq!(walked.nodes, (2..=1_000).collect::<Vec<i64>>());
+        let asked = asked.lock().unwrap();
+        let pages: Vec<(i64, Option<i64>)> = (asked.iter())
+            .map(|asked| (asked["limit"].as_i64().unwrap(), asked["from"].as_i64()))
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                (50, None),
+                (200, None),
+                (200, Some(800)),
+                (200, Some(600)),
+                (200, Some(400)),
+                (200, Some(200))
+            ]
+        );
+    }
+
+    /// A page whose scripts' steps were not all read is short, so no
+    /// switch draws it as whole and no read moves past it; the steps that
+    /// were read are kept.
+    #[tokio::test]
+    async fn a_conversation_whose_steps_were_not_all_read_is_short_and_keeps_the_rest() {
+        let output =
+            |call: &str| json!({"type": "function_call_output", "call_id": call, "output": "ok"});
+        let step = |call: &str| {
+            json!({"id": 1, "call_id": format!("{call}/1"), "name": crate::plan::TOOL,
+                "arguments": "{}", "output": "ok"})
+        };
+        let client = daemon_answering_as_asked(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                json!({"nodes": [{"node": 4, "turn": 1}, {"node": 2, "turn": 1}],
+                "next_from": null})
+            }
+            Some("history_items") => json!({"items": [
+                {"node": 2, "item": output("a"), "stepped": ["a"]},
+                {"node": 4, "item": output("b"), "stepped": ["b"]}]}),
+            // A's steps whole; B's go on past the first page, whose read
+            // then fails.
+            Some("step_calls") if asked["calls"].is_array() => json!({"calls": [
+                {"node": 2, "call_id": "a", "steps": [step("a")], "next_after": null},
+                {"node": 4, "call_id": "b", "steps": [step("b")], "next_after": 1}]}),
+            Some("step_calls") => json!({"error": "store_busy"}),
+            Some("prompts") => json!({"prompts": []}),
+            _ => json!({"error": "unexpected"}),
+        })
+        .await;
+        let history = read_conversation(&client, "b", 0, false).await.unwrap();
+        let page = history.page.unwrap();
+        assert!(page.short);
+        let calls: Vec<(i64, &str)> = (page.items.iter())
+            .map(|(node, item)| (*node, item["call_id"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (2, "a/1"),
+                (2, "a/1"),
+                (2, "a"),
+                (4, "b/1"),
+                (4, "b/1"),
+                (4, "b")
+            ]
+        );
     }
 
     /// A card older than the newest items the window drew is answered

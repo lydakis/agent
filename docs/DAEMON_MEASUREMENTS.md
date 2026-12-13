@@ -18313,17 +18313,26 @@ window's reads (1.86 to 3.07 KiB/s), is pushed `margin_ready` events
 alone, no requests, and over four rounds each was even: main 1.21, 2.51,
 2.58, 2.57; this change 2.56, 3.58, 1.61, 2.49.
 
-What it is for: `bench.conversation_open`, a Sonny window opened on a lead
-of 120 code-mode turns (each script six steps, every eighth turn an ask)
-at 50 agents, two rounds of five laps alternating, medians:
+What it is for: `bench.conversation_open`, a Sonny window (150x40)
+opened on a lead of 120 code-mode turns (each script six steps, every
+eighth turn an ask, the newest reply one short line) at 50 agents. Two
+rounds alternating; in each, one window sets up the fresh HOME and is not
+counted, one is cold (binaries and store dropped from the page cache),
+five are warm. Medians, in ms from the window's start; the requests are
+those sent in the first 3 s from the start:
 
 | Moment | Main | This change |
 | --- | ---: | ---: |
-| first frame, idle, ms | 46.2 | 34.3 |
-| first frame, 8 sessions reading history without pause, ms | 130.0 | 57.6 |
-| first frame, every reply 20 ms late, ms | 576.4 | 117.2 |
-| requests in the first 3 s | 203 | 160 |
-| of them `step_calls` | 43 | 1 |
+| first frame, idle, warm / cold | 50.7 / 64.3 | 31.0 / 51.1 |
+| first frame, 8 sessions reading history without pause, warm / cold | 148.9 / 151.7 | 63.2 / 79.4 |
+| first frame, every reply 20 ms late, warm / cold | 582.0 / 604.8 | 117.8 / 135.0 |
+| requests in the first 3 s, warm | 203 | 164 |
+| of them `step_calls`, warm | 43 | 2 |
+
+The screen was filled (the conversation reaching its top rows) at the
+first frame in every lap on both sides: the newest 50 entries fill it.
+Of the requests, `relations` (61 on both) is the asks reader checking
+each open ask, beside the window.
 
 ## Release 0.12.12 against 0.12.11
 

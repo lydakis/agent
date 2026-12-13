@@ -5,15 +5,20 @@ asks among them, as a busy lead's are.
 
 From the window's start, stamped as its bytes arrive:
 
-  first     the lead's newest reply shows
+  first     the lead's newest reply shows (a short one, at the bottom)
+  filled    the screen is filled: the conversation reaches its top rows
   composer  the composer shows
 
-and the requests the window sent in its first --settle seconds (`reads`,
-through a proxy that counts them). Each lap opens a fresh window, as a
-switch to a lead does. With --busy, that many sessions read history without
-pause as agents' own `history` reads do (the tool host's priority), so the
-window's reads wait for seats; with --delay-ms every reply to the window
-waits that long, as behind a busy daemon. Builds alternate on one seed.
+and the requests the window sent in the first --window seconds from its
+start (`reads`, and by op), through a proxy that stamps each. Each lap
+opens a fresh window, as a switch to a lead does. Each round's first
+window sets up the fresh HOME and is not counted; the next is cold (the
+binaries and the store dropped from the page cache) and reported apart;
+the rest are warm. With --busy, that many sessions read
+history without pause as agents' own `history` reads do (the tool host's
+priority), so the window's reads wait for seats; with --delay-ms every
+reply to the window waits that long, as behind a busy daemon. Builds
+alternate on one seed.
 
     python3 -m bench.conversation_open --build main=DIR --build new=DIR --out .local/open
 """
@@ -64,13 +69,13 @@ def scripted(control, turns, steps, asks):
         need(control.request('tool_result', bot='p0.lead', turn=turn, call_id=call['call_id'], output='done'),
              'tool_result')
         wait_all(control, [f'p0.lead/{turn}'])
-    turn = need(control.request('submit', bot='p0.lead', request_id='newest', prompt=f'md:3 {NEWEST}'),
+    turn = need(control.request('submit', bot='p0.lead', request_id='newest', prompt=f'md:0 {NEWEST}'),
                 'submit')['message']
     wait_all(control, [f'p0.lead/{turn}'])
 
 
 def seeded(agent, args):
-    rich = Path(args.seeds) / f'open-{args.turns}-{args.steps}-{args.asks}'
+    rich = Path(args.seeds) / f'open-short-{args.turns}-{args.steps}-{args.asks}'
     if not (rich / '50.sqlite').exists():
         fleet = Fleet(agent, 50, args.seeds, WORK / '50')
         try:
@@ -97,10 +102,10 @@ def readers(sock, leads, stop):
 
 
 class Counted(SlowSocket):
-    """The proxy, counting each request by its op."""
+    """The proxy, stamping each request with its op and when it came."""
 
     async def session(self, reader, writer):
-        counts = self.counts
+        sent = self.sent
 
         class Reader:
             async def readline(self):
@@ -110,18 +115,23 @@ class Counted(SlowSocket):
                 except (ValueError, AttributeError):
                     op = None
                 if op:
-                    counts[op] = counts.get(op, 0) + 1
+                    sent.append((time.monotonic(), op))
                 return line
         await super().session(Reader(), writer)
+
+
+def filled(lines):
+    """The conversation reaches the screen's top rows: bottom-anchored,
+    it leaves them blank until enough of it is read. Its rows are
+    indented; what else a program prints there is not."""
+    return any(line.startswith('  ') and line.strip() for line in lines[:3])
 
 
 def run(build, args, rich):
     fleet = Fleet(build['agent'], 50, rich, WORK / '50')
     fleet.sonny = build['sonny']
-    for path in (build['agent'], build['sonny']):
-        evict(path)
     stop, threads = threading.Event(), []
-    result = {'build': build['name'], 'laps': []}
+    result = {'build': build['name'], 'cold': [], 'laps': []}
     proxy = None
     try:
         leads = [f'p{n}.lead' for n in range(fleet.projects)]
@@ -132,22 +142,26 @@ def run(build, args, rich):
         sock = WORK / 'counted.sock'
         sock.unlink(missing_ok=True)
         proxy = Counted(fleet.sock, sock, args.delay_ms / 1000)
-        for lap in range(args.laps + 1):
-            proxy.counts = {}
+        # A fresh HOME's first window sets the lead up; then one cold lap.
+        for lap in range(-1, args.laps + 1):
+            if lap == 0:
+                for path in (build['agent'], build['sonny'], fleet.store):
+                    evict(path)
+            proxy.sent = []
             began = time.monotonic()
             window = fleet.window(sock=sock)
-            watch = window.expect(first=has(NEWEST), composer=has('Message'))
+            watch = window.expect(first=has(NEWEST), filled=filled, composer=has('Message'))
             watch.began = began
             times = watch.wait(300)
-            time.sleep(args.settle)
-            times['reads'] = sum(proxy.counts.values())
-            times['ops'] = dict(sorted(proxy.counts.items()))
+            time.sleep(max(0, began + args.window - time.monotonic()))
+            asked = [op for at, op in list(proxy.sent) if at - began <= args.window]
+            times['reads'] = len(asked)
+            times['ops'] = {op: asked.count(op) for op in sorted(set(asked))}
             window.close()
             if not args.busy:
                 quiet([fleet.daemon.pid])
-            # The first lap warms the store and the binaries.
-            if lap:
-                result['laps'].append(times)
+            if lap >= 0:
+                result['cold' if lap == 0 else 'laps'].append(times)
     finally:
         stop.set()
         if proxy is not None:
@@ -166,7 +180,7 @@ def main():
     parser.add_argument('--rounds', type=int, default=2)
     parser.add_argument('--busy', type=int, default=0, help='sessions reading history without pause')
     parser.add_argument('--delay-ms', type=float, default=0, help='every reply to the window held this long')
-    parser.add_argument('--settle', type=float, default=3, help='seconds of reads counted after the first frame')
+    parser.add_argument('--window', type=float, default=3, help='seconds from the start whose requests are counted')
     parser.add_argument('--seeds', default='.local/ui-seeds')
     parser.add_argument('--out', default='.local/conversation-open')
     args = parser.parse_args()
@@ -181,10 +195,13 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / 'results.json').write_text(json.dumps(results, indent=1))
     for build in builds:
-        laps = [lap for r in results if r['build'] == build['name'] for lap in r['laps']]
-        line = {key: statistics.median(lap[key] for lap in laps) for key in ('first', 'composer', 'reads')}
-        print(build['name'], json.dumps(line), json.dumps(laps[-1]['ops']))
-
+        for kind in ('laps', 'cold'):
+            laps = [lap for r in results if r['build'] == build['name'] for lap in r[kind]]
+            line = {key: statistics.median(lap[key] for lap in laps)
+                    for key in ('first', 'filled', 'composer', 'reads')}
+            ops = sorted({op for lap in laps for op in lap['ops']})
+            line['ops'] = {op: statistics.median(lap['ops'].get(op, 0) for lap in laps) for op in ops}
+            print(build['name'], 'warm' if kind == 'laps' else 'cold', len(laps), json.dumps(line))
 
 if __name__ == '__main__':
     main()

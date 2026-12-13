@@ -893,7 +893,7 @@ pub async fn together<F: std::future::Future>(
 /// reads them: who sent a prompt marked on it. The note the daemon leaves
 /// the model after a stopped turn is left out: the window already says
 /// the turn was interrupted. Whether the read came back short too, the
-/// daemon gone or the nodes pruned.
+/// daemon gone, the nodes pruned or a script's steps not all read.
 pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Value)>, bool) {
     read_items(client, bot, nodes, false).await
 }
@@ -907,6 +907,7 @@ pub async fn read_items(
     show_gaps: bool,
 ) -> (Vec<(i64, Value)>, bool) {
     let mut items = Vec::new();
+    let mut short = false;
     let mut rest = nodes;
     while !rest.is_empty() {
         // The daemon reads at most `HISTORY_NODES` nodes a call.
@@ -924,10 +925,10 @@ pub async fn read_items(
         let shown: Vec<&Value> = (entries.iter())
             .filter(|entry| entry["stop_note"] != true)
             .collect();
-        // The steps the page's scripts ran, read together; none drawn
-        // when the read fails.
-        let mut stepped =
-            (read_entries_steps(client, bot, shown.iter().copied()).await).unwrap_or_default();
+        // The steps the page's scripts ran, read together; a read that
+        // fails leaves the page short.
+        let (mut stepped, whole) = read_entries_steps(client, bot, shown.iter().copied()).await;
+        short |= !whole;
         for entry in shown {
             let node = entry["node"].as_i64().unwrap_or(0);
             // The steps a call's script ran come before its answer, each as
@@ -992,7 +993,7 @@ pub async fn read_items(
             }
         }
     }
-    (items, false)
+    (items, short)
 }
 
 /// The tools whose calls change what the window shows of the agent past a
@@ -1019,7 +1020,7 @@ pub const DRAWN_STEPS: [&str; 12] = [
 /// [`DRAWN_STEPS`] names, each step its call and, once it ended, its
 /// output, marked `step_of` its call: read from the daemon, which keeps
 /// them with the call. None for an entry answering no call that ran
-/// steps, or when a read fails.
+/// steps; as far as it read when a read fails.
 pub async fn steps_before(client: &Client, bot: &str, entry: &Value) -> Vec<Value> {
     let mut items = Vec::new();
     let _ = read_steps_before(client, bot, entry, &mut items).await;
@@ -1033,24 +1034,21 @@ pub async fn read_steps_before(
     entry: &Value,
     items: &mut Vec<Value>,
 ) -> bool {
-    match read_entries_steps(client, bot, [entry]).await {
-        Some(mut read) => {
-            let node = entry["node"].as_i64().unwrap_or(0);
-            items.extend(read.remove(&node).unwrap_or_default());
-            true
-        }
-        None => false,
-    }
+    let (mut read, whole) = read_entries_steps(client, bot, [entry]).await;
+    let node = entry["node"].as_i64().unwrap_or(0);
+    items.extend(read.remove(&node).unwrap_or_default());
+    whole
 }
 
 /// [`steps_before`] of each of `entries`, by node: the first page of
 /// every call's steps in one read (in reads of up to 400 calls), and the
-/// rest of a call with more after it. None when a read fails.
+/// rest of a call with more after it; and whether every page was read.
+/// A read that fails leaves what the others read.
 pub async fn read_entries_steps<'a>(
     client: &Client,
     bot: &str,
     entries: impl IntoIterator<Item = &'a Value>,
-) -> Option<HashMap<i64, Vec<Value>>> {
+) -> (HashMap<i64, Vec<Value>>, bool) {
     let calls: Vec<(i64, &str)> = (entries.into_iter())
         .filter_map(|entry| Some((entry["node"].as_i64()?, entry["stepped"].as_array()?)))
         .flat_map(|(node, calls)| {
@@ -1060,15 +1058,21 @@ pub async fn read_entries_steps<'a>(
         })
         .collect();
     let mut steps: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut whole = true;
     for asked in calls.chunks(400) {
         let listed: Vec<Value> = (asked.iter())
             .map(|(node, call)| json!({"node": node, "call_id": call}))
             .collect();
         let asked = json!({"bot": bot, "calls": listed, "names": DRAWN_STEPS});
-        let read = client.request("step_calls", asked).await.ok()?;
-        for page in read["calls"].as_array()? {
+        let read = client.request("step_calls", asked).await;
+        let Some(pages) = read.as_ref().ok().and_then(|read| read["calls"].as_array()) else {
+            whole = false;
+            continue;
+        };
+        for page in pages {
             let (Some(node), Some(call)) = (page["node"].as_i64(), page["call_id"].as_str()) else {
-                return None;
+                whole = false;
+                continue;
             };
             let items = steps.entry(node).or_default();
             for step in page["steps"].as_array().into_iter().flatten() {
@@ -1077,11 +1081,11 @@ pub async fn read_entries_steps<'a>(
             if let Some(after) = page["next_after"].as_i64() {
                 let rest = json!({"bot": bot, "node": node, "call_id": call,
                     "names": DRAWN_STEPS, "after": after});
-                read_steps(client, rest, call, items).await.ok()?;
+                whole &= read_steps(client, rest, call, items).await.is_ok();
             }
         }
     }
-    Some(steps)
+    (steps, whole)
 }
 
 /// The items of the steps call `call` of `turn` ran, as [`steps_before`]
