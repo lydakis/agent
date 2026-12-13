@@ -2711,9 +2711,7 @@ mod tests {
     #[tokio::test]
     async fn a_capture_never_resumes_after_pause_drain_or_its_calls_end() {
         for (i, why) in ["paused", "drained", "ended"].into_iter().enumerate() {
-            let dir =
-                std::env::temp_dir().join(format!("agent-step-capture-{}-{i}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = super::super::tests::disk_scratch(&format!("step-capture-{i}"));
             let mut b = bench(&dir, Phase::Running).await;
             let service = &mut b.service;
             let w = service.handles.request_waiter();
@@ -2756,9 +2754,7 @@ mod tests {
     // Hold that writer until the pause reaches the step, then let it commit.
     #[tokio::test]
     async fn a_pause_after_guarded_registration_cannot_mask_the_handle() {
-        let dir =
-            std::env::temp_dir().join(format!("agent-step-registered-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = super::super::tests::disk_scratch("step-registered");
         let mut b = bench(&dir, Phase::Running).await;
         let (entered, ready) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();

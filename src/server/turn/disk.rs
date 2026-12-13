@@ -768,11 +768,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_zero_grants_are_disposed_off_loop_outside_the_lock_and_still_charged() {
-        let path = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("agent-late-grant-{}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
+        let path = crate::server::tests::disk_scratch("late-grant");
         let folder = DiskDirectory::capture(&path).unwrap();
         let limits = agent_client::disk::Limits {
             device: folder.dev,
@@ -851,7 +847,8 @@ mod tests {
                     .is_some()
             );
         }
-        let _ = std::fs::remove_dir_all(path);
+        std::fs::remove_file(path.join(format!("disk-{device:x}.lock"))).unwrap();
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[test]

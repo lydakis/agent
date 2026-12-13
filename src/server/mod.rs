@@ -12972,9 +12972,22 @@ mod tests {
         (held, gate)
     }
 
+    pub(super) fn disk_scratch(name: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("agent-{name}-{}-{nonce:x}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
     #[tokio::test]
     async fn a_hold_change_in_either_direction_cannot_switch_guarded_admission() {
-        let dir = scratch("disk-mode");
+        let dir = disk_scratch("disk-mode");
         let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let turn = running(&store, &["Bob".into()]).await[0].1;
         store
@@ -13017,7 +13030,7 @@ mod tests {
             ("disk-stop", "disk_claim"),
             ("disk-pause", "disk_end"),
         ] {
-            let dir = scratch(stage);
+            let dir = disk_scratch(stage);
             let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
             let service = bare_service(&store);
             let (held, gate) = hold(&store).await;

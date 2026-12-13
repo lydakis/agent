@@ -29122,8 +29122,10 @@ mod tests {
 
     #[test]
     fn a_bad_pending_request_rolls_back_the_whole_probe_upgrade() {
-        let dir = std::env::temp_dir().join(format!("agent-probe-rollback-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = agent_client::test_home::made()
+            .unwrap()
+            .join("agent-probe-rollback");
+        std::fs::create_dir(&dir).unwrap();
         let path = dir.join("old.sqlite");
         let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.conn

@@ -967,8 +967,7 @@ mod tests {
     #[tokio::test]
     async fn a_daemon_without_disk_waits_is_refused_before_a_request() {
         use tokio::io::AsyncReadExt;
-        let path = std::env::temp_dir().join(format!("agent-disk-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let path = crate::test_home::made().unwrap().join("disk.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
