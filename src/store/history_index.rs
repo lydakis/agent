@@ -29,15 +29,17 @@
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// The index's layout. A file with another is built again from the start:
 /// layout 1 asked FTS5 to merge every part into one, which a busy store can
 /// leave stuck with too many parts to write another.
 const VERSION: i32 = 2;
-/// View bytes indexed in one write of the index file.
-const STEP_BYTES: usize = 4 << 20;
+/// View bytes indexed in one write of the index file; a few in unit
+/// tests, so a small history takes many.
+const STEP_BYTES: usize = if cfg!(test) { 1 << 10 } else { 4 << 20 };
 /// The least time between two rounds of indexing, and how long the index
 /// stays open after one for the next.
 const IDLE: Duration = Duration::from_secs(1);
@@ -307,6 +309,14 @@ pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
     {
         return Ok(None);
     }
+    // An index of another layout (one this daemon has yet to build again)
+    // reaches nothing, whatever its `progress` says.
+    let version: i32 = conn
+        .prepare_cached("PRAGMA history_index.user_version")?
+        .query_row([], |r| r.get(0))?;
+    if version != VERSION {
+        return Ok(None);
+    }
     Ok(conn
         .prepare_cached("SELECT indexed_to FROM history_index.progress")?
         .query_row([], |r| r.get(0))
@@ -352,10 +362,18 @@ impl Indexer {
             indexed >= super::db::next_node(&conn)?
         };
         if version != VERSION || ahead {
+            // Emptied whole, at once whatever its size (dropping its tables
+            // would read every page, and keep the file as large): its pages
+            // go back to the disk at the WAL's next checkpoint, and a read
+            // open meanwhile keeps the index it began with. One that begins
+            // before the tables below are made finds no index.
+            let reset = rusqlite::config::DbConfig::SQLITE_DBCONFIG_RESET_DATABASE;
+            conn.set_db_config(reset, true)?;
+            let emptied = conn.execute_batch("VACUUM history_index");
+            conn.set_db_config(reset, false)?;
+            emptied?;
             conn.execute_batch(&format!(
                 "BEGIN;
-                 DROP TABLE IF EXISTS history_index.trigrams;
-                 DROP TABLE IF EXISTS history_index.progress;
                  CREATE VIRTUAL TABLE history_index.trigrams USING fts5(view,
                     content='', tokenize='trigram', detail=none);
                  CREATE TABLE history_index.progress(
@@ -400,7 +418,36 @@ impl Indexer {
     }
 }
 
-/// The thread keeping a store's index; it stops when this is dropped.
+/// How the thread keeping the index fares, for `stats`: its writes, the
+/// writes and opens that failed, and the last failure. A failure is tried
+/// again in the next round, so these show an index that cannot be kept.
+#[derive(Default)]
+pub struct Health {
+    writes: AtomicU64,
+    failed_writes: AtomicU64,
+    failed_opens: AtomicU64,
+    last_error: Mutex<Option<crate::Error>>,
+}
+
+impl Health {
+    fn failed(&self, count: &AtomicU64, error: crate::Error) {
+        count.fetch_add(1, Relaxed);
+        *self.last_error.lock().unwrap() = Some(error);
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        let last = self.last_error.lock().unwrap();
+        serde_json::json!({
+            "writes": self.writes.load(Relaxed),
+            "failed_writes": self.failed_writes.load(Relaxed),
+            "failed_opens": self.failed_opens.load(Relaxed),
+            "last_error": last.as_ref().map(|e| serde_json::json!({"code": e.code, "detail": e.detail})),
+        })
+    }
+}
+
+/// The thread keeping a store's index; it stops when this is dropped,
+/// after the write it is in, if any.
 pub(super) struct Running(Option<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>);
 
 impl Running {
@@ -411,15 +458,14 @@ impl Running {
 
     /// Start keeping the index of the store at `store`, whose index file
     /// exists already with the store's own permissions. It indexes what the
-    /// store holds now, then what each [`Running::wake`] brings. Each write
-    /// of the index is counted in `counters` as `history_index`, failed or
-    /// not, so `stats` shows an index that cannot be written.
-    pub fn start(store: PathBuf, counters: std::sync::Arc<super::Counters>) -> Result<Self> {
+    /// store holds now, then what each [`Running::wake`] brings, and tells
+    /// `counters` how it fares.
+    pub fn start(store: PathBuf, counters: Arc<super::Counters>) -> Result<Self> {
         let (wake, woken) = mpsc::sync_channel(1);
         let _ = wake.try_send(());
         let thread = std::thread::Builder::new()
             .name("agent-history-index".into())
-            .spawn(move || keep(&store, &woken, &counters))?;
+            .spawn(move || keep(&store, &woken, &counters.index))?;
         Ok(Self(Some((wake, thread))))
     }
 
@@ -444,25 +490,30 @@ impl Drop for Running {
 /// goes. Each wake starts a round that indexes everything new, and rounds
 /// come at most once each `IDLE`. Once a round has passed with no wake
 /// after it, the index is let go until the next one, so a quiet daemon
-/// holds no connection for it and does nothing on a timer. A step that
-/// fails (a busy or full disk) is tried again in the next round.
-fn keep(store: &Path, woken: &mpsc::Receiver<()>, counters: &super::Counters) {
+/// holds no connection for it and does nothing on a timer. An open or a
+/// write that fails (a busy or full disk) is told to `health` and tried
+/// again in the next round.
+fn keep(store: &Path, woken: &mpsc::Receiver<()>, health: &Health) {
     while woken.recv().is_ok() {
         let mut indexer = None;
         loop {
             if indexer.is_none() {
-                indexer = Indexer::open(store).ok();
+                match Indexer::open(store) {
+                    Ok(opened) => indexer = Some(opened),
+                    Err(error) => health.failed(&health.failed_opens, error),
+                }
             }
             if let Some(indexer) = &indexer {
                 loop {
-                    let started = std::time::Instant::now();
-                    let stepped = indexer.step();
-                    if let Ok(false) = stepped {
-                        break;
-                    }
-                    counters.record("history_index", None, started, started, stepped.is_err());
-                    if stepped.is_err() {
-                        break;
+                    match indexer.step() {
+                        Ok(false) => break,
+                        Ok(true) => {
+                            health.writes.fetch_add(1, Relaxed);
+                        }
+                        Err(error) => {
+                            health.failed(&health.failed_writes, error);
+                            break;
+                        }
                     }
                     if let Err(mpsc::TryRecvError::Disconnected) = woken.try_recv() {
                         return;

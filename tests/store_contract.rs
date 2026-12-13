@@ -11615,10 +11615,74 @@ async fn a_store_keeps_its_history_index_in_the_background() {
         .await
         .unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 5);
-    // Each write of the index is counted, so `stats` shows one that fails.
-    let written = &store.stats()["operations"]["history_index"];
-    assert!(written["count"].as_u64() > Some(0), "{written}");
-    assert_eq!(written["storage_errors"], 0);
+    // `stats` tells how the index fares, apart from the store's own jobs.
+    let stats = store.stats();
+    let kept = &stats["history_index"];
+    assert!(kept["writes"].as_u64() > Some(0), "{kept}");
+    assert_eq!(
+        (&kept["failed_writes"], &kept["failed_opens"]),
+        (&0.into(), &0.into())
+    );
+    assert!(stats["operations"].get("history_index").is_none());
+    close_store(store, publications).await;
+}
+
+/// An index its thread cannot open (another holds its write lock as it
+/// is to be built again) is told in `stats`, and opened at a later round
+/// once it can be.
+#[tokio::test]
+async fn an_index_that_cannot_be_opened_is_told_and_opened_later() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "a turn", "needle 1", true);
+    drop(db);
+    let index = history_index::path(&searches.path);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let lock = Connection::open(&index).unwrap();
+    lock.execute_batch("PRAGMA user_version=99; BEGIN IMMEDIATE")
+        .unwrap();
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
+    let kept = || store.stats()["history_index"].clone();
+    let started = std::time::Instant::now();
+    while kept()["failed_opens"] == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(kept()["last_error"]["code"], "storage_error", "{}", kept());
+    lock.execute_batch("ROLLBACK").unwrap();
+    // The next commit starts a round, which opens it.
+    store
+        .op("test", |db| {
+            searched_turn(db, "Bob", "k2", "a turn", "needle 2", true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let newest: i64 = Connection::open(&searches.path)
+        .unwrap()
+        .query_row("SELECT max(id) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let indexed = || -> Option<i64> {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .ok()
+    };
+    while indexed() != Some(newest) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found["matches"].as_array().unwrap().len(), 2);
+    assert!(kept()["writes"].as_u64() > Some(0), "{}", kept());
     close_store(store, publications).await;
 }
 
