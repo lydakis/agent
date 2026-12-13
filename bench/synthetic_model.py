@@ -155,7 +155,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             # (a heading, prose, a list, a fenced code block, a table),
             # ending with WORDS, so a window draws what a real one does.
             count, _, said = user[3:].partition(' ')
-            text = markdown(int(count or 1), said)
+            # PTY replay: receipt words known only to the assistant. A
+            # window showing the prompt must not count as showing its reply.
+            text = markdown(int(count or 1), getattr(self.server, 'receipts', {}).get(said, said))
             output = [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]}]
         else:
             # `text:N` replies with N bytes, so histories grow from both sides.

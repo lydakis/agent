@@ -29,7 +29,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
@@ -61,6 +61,9 @@ pub struct Endpoint {
     pub url: url::Url,
     pub key: String,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Holds the connection's writes while closed.
+    #[cfg(test)]
+    gate: Option<Arc<tests::Gate>>,
 }
 
 impl Endpoint {
@@ -77,7 +80,13 @@ impl Endpoint {
             "ws" => None,
             other => return Err(format!("{other} is no WebSocket scheme")),
         };
-        Ok(Endpoint { url, key, tls })
+        Ok(Endpoint {
+            url,
+            key,
+            tls,
+            #[cfg(test)]
+            gate: None,
+        })
     }
 
     async fn connect(&self) -> Result<Socket, Failure> {
@@ -99,6 +108,11 @@ impl Endpoint {
                 Box::pin(tls)
             }
             None => Box::pin(tcp),
+        };
+        #[cfg(test)]
+        let io: Pin<Box<dyn Io>> = match &self.gate {
+            Some(gate) => Box::pin(tests::Gated(io, gate.clone())),
+            None => io,
         };
         let mut request = (self.url.as_str().into_client_request())
             .map_err(|e| Failure::new("network", e.to_string()))?;
@@ -199,6 +213,8 @@ pub struct Live {
     /// The mic heard before the session started.
     opening: VecDeque<Vec<i16>>,
     rate: Rate,
+    mic_floats: Vec<f32>,
+    mic_resampled: Vec<f32>,
     muted: bool,
     speaking: bool,
     /// When the speech sent to be played ends, as OpenAI asks the client
@@ -230,6 +246,8 @@ impl Live {
             queued: Vec::new(),
             opening: VecDeque::new(),
             rate: Rate::new(audio::MIC_RATE, SPEAK_RATE),
+            mic_floats: Vec::new(),
+            mic_resampled: Vec::new(),
             muted: false,
             speaking: false,
             played_by: Instant::now(),
@@ -318,7 +336,7 @@ impl Live {
         let first_mic = tokio::time::sleep(FIRST_MIC);
         tokio::pin!(first_mic);
         let mut connecting: Option<Connecting> = None;
-        let mut socket: Option<Socket> = None;
+        let mut conn: Option<LiveConn> = None;
         let mut started = false;
         // When connecting began, as the log counts.
         let mut since = Instant::now();
@@ -329,7 +347,7 @@ impl Live {
             tokio::select! {
                 connected = async { connecting.as_mut().unwrap().await }, if connecting.is_some() => {
                     connecting = None;
-                    let mut ws = match connected {
+                    let ws = match connected {
                         Ok(ws) => ws,
                         Err(failure) => {
                             note!("not connected after {}: {}: {}", took(since.elapsed()), failure.code, failure.detail);
@@ -342,21 +360,22 @@ impl Live {
                         took(since.elapsed()),
                         self.start.told().len()
                     );
-                    if ws.send(Message::text(hello.to_string())).await.is_err() {
+                    let live_conn = LiveConn::new(ws, self.audio.from.max_capacity());
+                    if !live_conn.send(&hello).await {
                         return self.fail(Failure::new("network", "the connection closed"));
                     }
                     starting.as_mut().reset(Instant::now() + CONNECT);
-                    socket = Some(ws);
+                    conn = Some(live_conn);
                 }
-                _ = &mut starting, if socket.is_some() && !started => {
+                _ = &mut starting, if conn.is_some() && !started => {
                     note!("no session.started within {}", took(CONNECT));
                     return self.fail(Failure::new("network", "the session didn't start"));
                 }
                 Some(frame) = window.recv() => {
                     let sends = match frame {
                         FromWindow::Stop | FromWindow::InputError(_) => {
-                            if let Some(ws) = socket.as_mut() {
-                                close(ws, started).await;
+                            if let Some(live_conn) = conn.take() {
+                                live_conn.close(started).await;
                             }
                             if let FromWindow::InputError(detail) = frame {
                                 return self.fail(Failure::new("invalid_frame", detail));
@@ -398,7 +417,7 @@ impl Live {
                         FromWindow::Name { name, context } => {
                             self.delegation = None;
                             let mut told = crate::frames::window_line(&name);
-                            if socket.is_some() && !context.is_empty() {
+                            if conn.is_some() && !context.is_empty() {
                                 told = format!("{told}\n\n{context}");
                             }
                             self.start.context = context;
@@ -407,10 +426,10 @@ impl Live {
                         // GPT-Live keeps its session: it never asks.
                         FromWindow::Background { .. } | FromWindow::Unknown => vec![],
                     };
-                    match (socket.as_mut(), started) {
-                        (Some(ws), true) => {
+                    match (conn.as_ref(), started) {
+                        (Some(live_conn), true) => {
                             for event in sends {
-                                if ws.send(Message::text(event.to_string())).await.is_err() {
+                                if !live_conn.send(&event).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -438,16 +457,22 @@ impl Live {
                         if self.muted {
                             continue;
                         }
-                        let floats: Vec<f32> = frame.iter().map(|&s| s as f32 / 32768.0).collect();
-                        let samples: Vec<i16> = self.rate.push(&floats).iter()
-                            .map(|&s| (s * 32768.0).clamp(-32768.0, 32767.0) as i16)
-                            .collect();
-                        if samples.is_empty() {
+                        self.mic_floats.clear();
+                        self.mic_floats
+                            .extend(frame.iter().map(|&s| s as f32 / 32768.0));
+                        self.mic_resampled.clear();
+                        self.rate.push_into(&self.mic_floats, &mut self.mic_resampled);
+                        if self.mic_resampled.is_empty() {
                             continue;
                         }
-                        match (socket.as_mut(), started) {
-                            (Some(ws), true) => {
-                                if ws.send(Message::text(mic_event(&samples).to_string())).await.is_err() {
+                        let samples: Vec<i16> = self
+                            .mic_resampled
+                            .iter()
+                            .map(|&s| (s * 32768.0).clamp(-32768.0, 32767.0) as i16)
+                            .collect();
+                        match (conn.as_ref(), started) {
+                            (Some(live_conn), true) => {
+                                if !live_conn.send_mic(&samples) {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -464,8 +489,8 @@ impl Live {
                         return self.fail(Failure::new(code, detail));
                     }
                     Some(FromAudio::Moved(to)) => {
-                        if let Some(ws) = socket.as_mut() {
-                            close(ws, started).await;
+                        if let Some(live_conn) = conn.take() {
+                            live_conn.close(started).await;
                         }
                         return Outcome::Moved(to);
                     }
@@ -481,17 +506,20 @@ impl Live {
                     Some(FromAudio::Asking | FromAudio::Answered) => {}
                     None => return self.fail(Failure::new("device_lost", "the audio ended")),
                 },
-                down = async { socket.as_mut().unwrap().next().await }, if socket.is_some() => {
+                down = async { conn.as_mut().unwrap().down.recv().await }, if conn.is_some() => {
                     let text = match down {
-                        Some(Ok(Message::Text(text))) => text,
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                            note!("the connection closed after {}: {down:?}", took(since.elapsed()));
+                        Some(LiveDown::Text(text)) => text,
+                        Some(LiveDown::Closed(why)) => {
+                            note!("the connection closed after {}: {why}", took(since.elapsed()));
                             return self.fail(Failure::new("network", "the connection closed"));
                         }
-                        Some(Ok(_)) => continue,
+                        None => {
+                            note!("the connection closed after {}", took(since.elapsed()));
+                            return self.fail(Failure::new("network", "the connection closed"));
+                        }
                     };
                     // Passed over: the talk goes on.
-                    let Ok(event) = serde_json::from_str::<Value>(text.as_str()) else {
+                    let Ok(event) = serde_json::from_str::<Value>(&text) else {
                         note!("GPT-Live sent an event that can't be read: {text}");
                         self.tell(ToWindow::error("skipped", "a GPT-Live event sonny-voice can't read"));
                         continue;
@@ -501,11 +529,16 @@ impl Live {
                         Next::Started => {
                             note!("session started after {}", took(since.elapsed()));
                             started = true;
-                            let ws = socket.as_mut().unwrap();
-                            let mut sends: Vec<Value> = self.opening.drain(..).map(|s| mic_event(&s)).collect();
-                            sends.append(&mut self.queued);
-                            for event in sends {
-                                if ws.send(Message::text(event.to_string())).await.is_err() {
+                            let live_conn = conn.as_ref().unwrap();
+                            let opening = std::mem::take(&mut self.opening);
+                            let queued = std::mem::take(&mut self.queued);
+                            for samples in opening {
+                                if !live_conn.send(&mic_event(&samples)).await {
+                                    return self.fail(Failure::new("network", "the connection closed"));
+                                }
+                            }
+                            for event in queued {
+                                if !live_conn.send(&event).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -539,6 +572,17 @@ impl Live {
         self.show();
     }
 
+    /// The person spoke over queued speech: drop unplayed audio immediately
+    /// and reset the voice meter.
+    fn barge_in(&mut self) {
+        self.played_by = Instant::now();
+        let _ = self.audio.to.send(ToAudio::Flush);
+        self.meter.flush();
+        if self.speaking {
+            self.spoke();
+        }
+    }
+
     /// Handles one event from GPT-Live.
     fn output(&mut self, event: &Value) -> Next {
         let text = |key: &str| event[key].as_str().unwrap_or_default();
@@ -559,10 +603,19 @@ impl Live {
                     self.show();
                 }
             }
-            "session.input_transcript.delta" => self.words.push_back(Words {
-                start_ms: event["start_ms"].as_u64().unwrap_or(0),
-                text: text("delta").to_owned(),
-            }),
+            "session.input_transcript.delta" => {
+                let delta = text("delta");
+                // GPT-Live is full-duplex and emits no separate turn-interrupted
+                // event; non-empty input transcript while speech is playing
+                // means the person is speaking over it, so flush local audio.
+                if self.speaking && !delta.trim().is_empty() {
+                    self.barge_in();
+                }
+                self.words.push_back(Words {
+                    start_ms: event["start_ms"].as_u64().unwrap_or(0),
+                    text: delta.to_owned(),
+                });
+            }
             "session.output_transcript.delta" => self.saying.push_str(text("delta")),
             "session.delegation.created" => {
                 let delegation = &event["delegation"];
@@ -624,6 +677,164 @@ impl Live {
     }
 }
 
+/// Events other than live mic frames waiting to go up at once, as Codex
+/// bounds its text queue (`TEXT_IN_QUEUE_CAPACITY`): past them, the next
+/// waits for one to be written.
+const EVENTS: usize = 64;
+
+/// What goes up a GPT-Live WebSocket, in order, written by its dedicated
+/// uplink task so flushes never stall downlink speech reads. Each holds one
+/// of the uplink's seats, a mic seat or an event seat, until it is written.
+/// Pongs are tungstenite's own, sent as it reads a ping.
+enum LiveUp {
+    Event {
+        text: String,
+        seat: OwnedSemaphorePermit,
+    },
+    Close,
+}
+
+/// What comes down a GPT-Live WebSocket.
+enum LiveDown {
+    Text(String),
+    Closed(String),
+}
+
+/// A split WebSocket connection: uplink writer and downlink reader run as
+/// independent tasks, matching `sonic::Connection`. What it can't lose (the
+/// window's events, setup speech) queues in order, up to `EVENTS` waiting,
+/// past which sending waits, as Codex's does; live mic frames past `mic`'s
+/// seats are dropped. A write that takes `CONNECT` closes the connection.
+struct LiveConn {
+    up: mpsc::UnboundedSender<LiveUp>,
+    mic: Arc<Semaphore>,
+    events: Arc<Semaphore>,
+    down: mpsc::UnboundedReceiver<LiveDown>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl LiveConn {
+    fn new(ws: Socket, depth: usize) -> Self {
+        let (mut sink, mut stream) = ws.split();
+        let (up_tx, mut up_rx) = mpsc::unbounded_channel::<LiveUp>();
+        let (down_tx, down_rx) = mpsc::unbounded_channel::<LiveDown>();
+        let up_err = down_tx.clone();
+        let up_task = tokio::spawn(async move {
+            while let Some(item) = up_rx.recv().await {
+                // Each keeps its seat until it is written.
+                let (text, seat) = match item {
+                    LiveUp::Event { text, seat } => (text, seat),
+                    LiveUp::Close => {
+                        let _ = sink.close().await;
+                        return;
+                    }
+                };
+                let why = match tokio::time::timeout(CONNECT, sink.send(Message::text(text))).await
+                {
+                    Ok(Ok(())) => {
+                        drop(seat);
+                        continue;
+                    }
+                    Ok(Err(e)) => format!("send error: {e}"),
+                    Err(_) => "send timed out".into(),
+                };
+                let _ = up_err.send(LiveDown::Closed(why));
+                return;
+            }
+        });
+        let down_task = tokio::spawn(async move {
+            loop {
+                match stream.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        if down_tx.send(LiveDown::Text(text.to_string())).is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        let _ = down_tx.send(LiveDown::Closed(format!("close frame: {frame:?}")));
+                        return;
+                    }
+                    Some(Err(e)) => {
+                        let _ = down_tx.send(LiveDown::Closed(format!("read error: {e}")));
+                        return;
+                    }
+                    None => {
+                        let _ = down_tx.send(LiveDown::Closed("eof".into()));
+                        return;
+                    }
+                    Some(Ok(_)) => continue,
+                }
+            }
+        });
+        LiveConn {
+            up: up_tx,
+            mic: Arc::new(Semaphore::new(depth)),
+            events: Arc::new(Semaphore::new(EVENTS)),
+            down: down_rx,
+            tasks: [up_task, down_task],
+        }
+    }
+
+    // Control events and speech captured during setup stay in order. A
+    // writer that ends drops what waits, freeing every seat.
+    async fn send(&self, event: &Value) -> bool {
+        let Ok(seat) = self.events.clone().acquire_owned().await else {
+            return false;
+        };
+        let text = event.to_string();
+        self.up.send(LiveUp::Event { text, seat }).is_ok()
+    }
+
+    // Match the device queue: drop a live frame when the writer falls
+    // behind, keeping downlink speech and window commands responsive.
+    fn send_mic(&self, samples: &[i16]) -> bool {
+        match self.mic.clone().try_acquire_owned() {
+            Ok(seat) => {
+                let text = mic_event(samples).to_string();
+                self.up.send(LiveUp::Event { text, seat }).is_ok()
+            }
+            Err(_) => !self.up.is_closed(),
+        }
+    }
+
+    /// Closes the session as OpenAI asks: `session.close`, then whatever
+    /// comes until `session.closed`, a moment at most.
+    async fn close(mut self, started: bool) {
+        if started {
+            let close = json!({"type": "session.close", "event_id": "close"});
+            // The time a stop has covers a wait for an event seat too.
+            let _ = tokio::time::timeout(CLOSING, async {
+                if !self.send(&close).await {
+                    return;
+                }
+                while let Some(item) = self.down.recv().await {
+                    match item {
+                        LiveDown::Text(text)
+                            if serde_json::from_str::<Value>(&text)
+                                .is_ok_and(|event| event["type"] == "session.closed") =>
+                        {
+                            return;
+                        }
+                        LiveDown::Closed(_) => return,
+                        LiveDown::Text(_) => {}
+                    }
+                }
+            })
+            .await;
+        }
+        let _ = self.up.send(LiveUp::Close);
+        let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.tasks[0]).await;
+    }
+}
+
+impl Drop for LiveConn {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
 /// What the window is told of an error GPT-Live ended the session with,
 /// by its code, else its type: what it was sent refused, or its own
 /// failure.
@@ -646,28 +857,6 @@ enum Next {
 fn mic_event(samples: &[i16]) -> Value {
     let b64 = base64::engine::general_purpose::STANDARD.encode(audio::to_bytes(samples));
     json!({"type": "session.input_audio.append", "audio": b64})
-}
-
-/// Closes the session as OpenAI asks: `session.close`, then whatever
-/// comes until `session.closed`, a moment at most.
-async fn close(ws: &mut Socket, started: bool) {
-    if started {
-        let close = json!({"type": "session.close", "event_id": "close"});
-        if ws.send(Message::text(close.to_string())).await.is_ok() {
-            let _ = tokio::time::timeout(CLOSING, async {
-                while let Some(Ok(message)) = ws.next().await {
-                    if let Message::Text(text) = message
-                        && serde_json::from_str::<Value>(text.as_str())
-                            .is_ok_and(|event| event["type"] == "session.closed")
-                    {
-                        return;
-                    }
-                }
-            })
-            .await;
-        }
-    }
-    let _ = ws.close(None).await;
 }
 
 #[cfg(test)]

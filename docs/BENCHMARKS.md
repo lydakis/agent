@@ -640,9 +640,57 @@ and the SQLite virtual machine steps of every statement the daemon ran
 statement's steps counted). It fails when a measure grows from N to 4N that
 `KNOWN` does not name, when a known one grows past its recorded ratio by a
 quarter or stops growing (so the list stays true), and when the window asks
-for an op `DECLARED` does not hold. Counts do not move with the machine,
-so it has no millisecond threshold. The Perf workflow runs it on every
-pull request that touches `src/` or `sonny/`.
+for an op `DECLARED` does not hold. There is no millisecond threshold.
+The Perf workflow runs it on every pull request that touches `src/` or
+`sonny/`.
+
+The counted run reports the **first window** separately, from opening it
+through its original display, CPU lull and close. It keeps elapsed seconds,
+window request counts and bytes, and daemon-wide SQLite steps. A second
+interval retains any work between that boundary and the measured window.
+Both intervals and the measured lead step report item and lineage statement
+counts as `[runs, VM steps, most steps in one run]`. The tap sees the
+window's connections, not the companions' direct connections. The SQL
+counter sees both; a statement shape does not identify its caller.
+The tap and SQL snapshots are not atomic. In particular, the lead's
+SQL interval starts at the end of Projects, including the down arrow and
+the next half second. Its window request and byte counts start at Enter.
+The lead's display time ends when the conversation shows, before settling.
+
+This separation matters: [a hosted run](https://github.com/lydakis/agent/actions/runs/49047954316/job/150869831015)
+counted 12,157,037 steps switching leads on the store axis, including
+4,465,369 item and 2,676,014 lineage steps. SQL consistent with initial
+tool-host work appeared in the same interval. This does not attribute all
+the growth, or explain the extra 403,025 window bytes compared with the
+[previous run](https://github.com/lydakis/agent/actions/runs/49033097466/job/150821501661).
+
+The next window is **warmed**, not another cold start. A fresh tool host
+must report a config pass over every fixture bot, none busy or failed.
+The transition records each such pass, including how many agents needed
+configuring (zero is valid).
+Independently the store must record its migrations: asks and flags,
+margin, tool sets, retired question files and, when the host has a home,
+reactions. Update the witness when these retire. Missing evidence after
+120 seconds, a failed pass or a detected host restart invalidates the
+sample. No completion of follow replay or later background work is
+inferred. The gate counts any such work that lands in a measured step.
+
+Which calls land in a step can move with scheduling. On the same startup
+code the small store made 6, 7 or 8 `bots` requests while the store four
+times its size made 14. At 6→14 the measured ratio exceeds the existing
+1.86 × 1.25 bound. The old totals cannot identify the varying call.
+The counted start now retains the op counts and bytes at the original
+boundary (conversation, composer and quiet CPU). The readiness flags
+are read separately just **after** that snapshot. The step waits for the
+idle status bar and store-wide startup reads before advancing to Projects.
+On this fixture one connection must finish the fleet, active and flagged
+walks, in any order, each through its terminal page. The tap correlates
+replies by connection and request id. It emits counts by request shape,
+not rows or cursors. Missing or broken evidence fails the run. The gate
+still counts every request through the end of the step; the diagnostic
+never subtracts a call or raises a bound. This is not proof of quiescence
+of every background task. The separate timed run retains its original
+display boundary.
 
 The stores come from `bench.store_gen`: a seed grown by the daemon itself
 (projects with a lead and tasks, the synthetic model's replies, asks
@@ -654,6 +702,14 @@ N with the daemon alone and fails where its counts differ from the
 generated N's, so the generator stays honest as the schema moves.
 `bench/load_profile.json` holds the shape of a heavy box (counts and
 distributions only).
+
+For a standalone `bench.store_gen` invocation, name a **new** `--root`:
+the project folders stay there, not in the seed daemon's temporary home.
+Give it an unused output path. It refuses the store, its history index,
+either set of SQLite sidecars, the store lock, exit files and index move
+record if already there. Use a private folder, not one being written
+concurrently. An explicit `--seeds` reuses a regular seed file, copying
+it to the new output and rebinding the copy's workspaces to this root.
 
 `bench.large_store` runs the same steps timed, on a store the profile's
 size and on one 3 times it (`--deep` makes each lead's history 3 times as
