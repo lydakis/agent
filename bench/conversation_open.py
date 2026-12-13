@@ -50,6 +50,7 @@ scheduler on the host is reached; a window that tries is a failed run.
 """
 import argparse
 import asyncio
+import difflib
 import json
 import random
 import re
@@ -439,6 +440,12 @@ def summary(results, builds):
     first = next(iter(screens.values()))[0] if screens else None
     differ = [name for name, shown in screens.items() if any(s != first for s in shown)]
     print('final screens', 'differ in ' + ', '.join(differ) if differ else 'the same in every lap and build')
+    # Which rows, so a difference is read rather than only counted.
+    for name in differ:
+        other = next(s for s in screens[name] if s != first)
+        for row in difflib.unified_diff(first, other, lineterm='', n=0):
+            if row[:1] in '+-' and row[:3] not in ('+++', '---'):
+                print(' ', name, row)
 
 
 def main():

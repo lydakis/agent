@@ -714,54 +714,10 @@ pub async fn socket_reader(
             }
         }
     }
-    drop(renewals);
-    if let Some(output) = output.as_ref().filter(|_| hung_up(reader.get_ref())) {
+    if let Some(output) = output.filter(|_| hung_up(reader.get_ref())) {
         output.close();
     }
-    // Done sending, it may still hang up while it waits for its answers:
-    // watched until it does, or the session ends, without holding it.
-    let watched = output.map(|output| (output.closer(), output.subscribe_closed()));
     let _ = sender.send(Inbound::Closed(id)).await;
-    if let Some((closer, ended)) = watched
-        && hangs_up(reader.get_ref(), ended).await
-    {
-        closer.close();
-    }
-}
-
-/// Wait until the client at the other end of `stream` closes its end, or
-/// the session's output ends first: whether the client did.
-async fn hangs_up(
-    stream: &tokio::net::unix::OwnedReadHalf,
-    mut ended: tokio::sync::watch::Receiver<bool>,
-) -> bool {
-    use std::os::fd::AsFd;
-    use tokio::io::{Interest, unix::AsyncFd};
-    // Watched on a copy of the descriptor, its own registration: waiting
-    // on the session's would take the readiness its writer waits on.
-    let stream = AsRef::<tokio::net::UnixStream>::as_ref(stream);
-    let Ok(copy) = stream.as_fd().try_clone_to_owned() else {
-        return false;
-    };
-    // SAFETY: `copy` is an `OwnedFd` the watch owns: open, the same
-    // description, until the watch is dropped.
-    let Ok(watched) = (unsafe { AsyncFd::register_with_interest(copy, Interest::WRITABLE) }) else {
-        return false;
-    };
-    let closed = async {
-        while let Ok(mut ready) = watched.writable().await {
-            if ready.ready().is_write_closed() {
-                return;
-            }
-            ready.clear_ready();
-        }
-        std::future::pending().await
-    };
-    tokio::select! {
-        biased;
-        _ = ended.wait_for(|closed| *closed) => false,
-        () = closed => true,
-    }
 }
 
 /// Whether the client at the other end of `stream` closed its end, not
@@ -1114,84 +1070,6 @@ mod tests {
             assert_eq!(taken, [5, 5]);
             assert_eq!(*closed.borrow(), hangs_up);
         }
-    }
-
-    #[tokio::test]
-    async fn a_client_that_hangs_up_after_it_was_done_sending_closes_its_output() {
-        let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
-        let (read, write) = daemon.into_split();
-        let output = Output::writer(write);
-        let mut closed = output.subscribe_closed();
-        let (sender, mut inbound) = channel(64);
-        // The session's own copy, as the service holds while it answers.
-        let held = output.clone();
-        tokio::spawn(socket_reader(
-            6,
-            BufReader::new(read),
-            sender,
-            Some(output),
-            None,
-        ));
-        let (client_read, mut client_write) = client.into_split();
-        client_write
-            .write_all(b"{\"id\":1,\"op\":\"bots\"}\n")
-            .await
-            .unwrap();
-        // Done sending: its answer is still owed.
-        client_write.shutdown().await.unwrap();
-        while let Some(message) = inbound.recv().await {
-            if matches!(message, Inbound::Closed(_)) {
-                break;
-            }
-        }
-        // An answer written meanwhile does not close it.
-        held.send(serde_json::json!({"event": "x"})).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!*closed.borrow());
-        // Then it hangs up.
-        drop(client_write);
-        drop(client_read);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            closed.wait_for(|closed| *closed),
-        )
-        .await
-        .expect("a hang-up after the end of requests must close the output")
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_session_that_ends_lets_its_hang_up_watch_go() {
-        let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
-        let (read, write) = daemon.into_split();
-        let output = Output::writer(write);
-        let (sender, mut inbound) = channel(64);
-        let reader = tokio::spawn(socket_reader(
-            8,
-            BufReader::new(read),
-            sender,
-            Some(output),
-            None,
-        ));
-        let (mut client_read, mut client_write) = client.into_split();
-        client_write.shutdown().await.unwrap();
-        while let Some(message) = inbound.recv().await {
-            if matches!(message, Inbound::Closed(_)) {
-                break;
-            }
-        }
-        // The service let go of its output: the watch ends, and the socket
-        // closes, though the client never hung up.
-        tokio::time::timeout(std::time::Duration::from_secs(1), reader)
-            .await
-            .expect("the watch must end with its session")
-            .unwrap();
-        let mut rest = Vec::new();
-        let read = tokio::io::AsyncReadExt::read_to_end(&mut client_read, &mut rest);
-        tokio::time::timeout(std::time::Duration::from_secs(1), read)
-            .await
-            .expect("the socket must close")
-            .unwrap();
     }
 
     #[tokio::test]

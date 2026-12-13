@@ -94,28 +94,11 @@ impl Lines {
     }
 }
 
-/// An [`Output`]'s close, for one that watches it without holding it.
-pub struct Closer {
-    budget: std::sync::Weak<Semaphore>,
-    closed: std::sync::Weak<watch::Sender<bool>>,
-}
-
-impl Closer {
-    pub fn close(&self) {
-        if let Some(budget) = self.budget.upgrade() {
-            budget.close();
-        }
-        if let Some(closed) = self.closed.upgrade() {
-            closed.send_replace(true);
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Output {
     sender: mpsc::UnboundedSender<Packet>,
     budget: Arc<Semaphore>,
-    closed: Arc<watch::Sender<bool>>,
+    closed: watch::Sender<bool>,
     /// The session's program and the events delivered to it.
     tally: Arc<Tally>,
 }
@@ -170,7 +153,7 @@ impl Output {
             Self {
                 sender,
                 budget,
-                closed: Arc::new(closed),
+                closed,
                 tally: Arc::default(),
             },
             receiver,
@@ -268,15 +251,6 @@ impl Output {
     pub fn close(&self) {
         self.budget.close();
         self.closed.send_replace(true);
-    }
-
-    /// What closes the output ([`Output::close`]) without holding it open:
-    /// once every holder let go of it, it does nothing.
-    pub fn closer(&self) -> Closer {
-        Closer {
-            budget: Arc::downgrade(&self.budget),
-            closed: Arc::downgrade(&self.closed),
-        }
     }
 
     /// Observe closure without retaining a sender to the output worker.

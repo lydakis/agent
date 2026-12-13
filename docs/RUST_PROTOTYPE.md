@@ -4851,7 +4851,8 @@ once (alone, without `node`, `turn`, `call_id` or `after`, else
 `invalid_step_calls`), so a client drawing a page whose scripts ran
 steps reads them in one request rather than one a call:
 `{"calls":[{"node","call_id","steps","next_after"}]}` in the order asked,
-the pages together within one page's 768 KiB. A call with steps the
+the pages together within one page's 768 KiB, counted as sent (escaped,
+with each call's envelope). A call with steps the
 bound leaves no room for has none there and `next_after` 0, read on from
 its first. A `history` step reads as the bot reads with
 its direct call, in whole pages of 64 KiB, since its script and not its
@@ -4928,7 +4929,9 @@ protocol version 135, where 119 to 134 took one `node`) it lists only those abou
 those entries, each with `node` naming the entry asked for as its
 `history_items` entry would carry it, so a client reads the rest of
 every entry of a page that says `relations_more` in one read, without
-reading the whole history.
+reading the whole history. An entry asked for twice is listed once, and
+such a page stops between relations at half a response (512 KiB), its
+`next_before` reading on.
 From protocol 122 `bot` may be a GLOB pattern, as `messages` takes one:
 the page then lists the relations of `kinds` every bot it names holds,
 each with the `bot` that holds it, so a relation a fork reads from its

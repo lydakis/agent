@@ -491,8 +491,6 @@ impl<'de> serde::de::Visitor<'de> for Routing {
 pub struct Client {
     /// None once the client hung up ([`Client::hang_up`]).
     writer: Mutex<Option<OwnedWriteHalf>>,
-    /// The socket, for a hang-up while a write holds the writer.
-    fd: std::os::fd::RawFd,
     /// The reader, which holds the read half: stopped as the client hangs
     /// up, wherever it waits.
     reader: tokio::task::AbortHandle,
@@ -667,7 +665,6 @@ impl Client {
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let routed = pending.clone();
         let gone = closed.clone();
-        let fd = write.as_ref().as_raw_fd();
         let reader = tokio::spawn(async move {
             // However the reader ends, stopped too: every request still
             // waiting fails with `daemon_disconnected` now, and every
@@ -741,7 +738,6 @@ impl Client {
         Ok((
             Arc::new(Self {
                 writer: Mutex::new(Some(write)),
-                fd,
                 reader: reader.abort_handle(),
                 pending,
                 next: std::sync::atomic::AtomicU64::new(0),
@@ -774,22 +770,14 @@ impl Client {
     /// nothing, so a window can hang up as it is dropped.
     pub fn hang_up(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        match self.writer.try_lock() {
-            // Let go of the write half without shutting it, so the socket
-            // closes as the reader lets go of the read half: the daemon
-            // sees it close, not first an end of requests.
-            Ok(mut writer) => {
-                if let Some(writer) = writer.take() {
-                    writer.forget();
-                }
-            }
-            // A write holds the writer, as one the daemon is not reading:
-            // shut the socket both ways so it fails now.
-            Err(_) => {
-                // SAFETY: the writer is still held, by that write, so `fd`
-                // still names this socket. shutdown does not close it.
-                unsafe { libc::shutdown(self.fd, libc::SHUT_RDWR) };
-            }
+        // Let go of the write half without shutting it, so the socket
+        // closes as the reader lets go of the read half: the daemon sees it
+        // close, not first an end of requests. A write in flight holds it
+        // until it is written.
+        if let Ok(mut writer) = self.writer.try_lock()
+            && let Some(writer) = writer.take()
+        {
+            writer.forget();
         }
         self.reader.abort();
     }
@@ -1118,51 +1106,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hang_up_past_a_write_the_daemon_is_not_reading_closes_the_socket() {
-        use tokio::io::AsyncReadExt;
-        let path = std::env::temp_dir().join(format!("agent-unread-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let (go, gone) = tokio::sync::oneshot::channel::<()>();
-        let daemon = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let ready = json!({"event": "ready", "protocol": PROTOCOL});
-            stream
-                .write_all(format!("{ready}\n").as_bytes())
-                .await
-                .unwrap();
-            // Reads nothing until the client hung up, then all it was sent:
-            // the stream ends.
-            let _ = gone.await;
-            let mut read = Vec::new();
-            stream.read_to_end(&mut read).await.map(|_| read.len())
-        });
-        let (client, _events) = Client::connect(&path).await.unwrap();
-        let asked = tokio::spawn({
-            let client = client.clone();
-            async move {
-                client
-                    .request("submit", json!({"prompt": "x".repeat(4 * 1024 * 1024)}))
-                    .await
-            }
-        });
-        // The request is larger than the socket holds: its write waits,
-        // holding the writer.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!asked.is_finished());
-        client.hang_up();
-        let failed = tokio::time::timeout(Duration::from_secs(1), asked).await;
-        let failed = failed.expect("a hang-up must not wait on the write");
-        assert!(failed.unwrap().is_err());
-        let _ = go.send(());
-        let read = tokio::time::timeout(Duration::from_secs(1), daemon).await;
-        let read = read.expect("the daemon must see the socket close");
-        assert!(read.unwrap().unwrap() < 4 * 1024 * 1024);
-        assert!(client.request("bots", json!({})).await.is_err());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[tokio::test]
     async fn a_client_lets_go_of_a_session_whose_queue_fills() {
         let count = 2 * QUEUE + 7;
         let path = flooding(count).await;
@@ -1286,7 +1229,6 @@ mod tests {
         let (_, write) = stream.into_split();
         let client = Client {
             writer: Mutex::new(Some(write)),
-            fd: -1,
             reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
@@ -1333,7 +1275,6 @@ mod tests {
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
             writer: Mutex::new(Some(write)),
-            fd: -1,
             reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
@@ -1370,7 +1311,6 @@ mod tests {
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
             writer: Mutex::new(Some(write)),
-            fd: -1,
             reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
@@ -1417,7 +1357,6 @@ mod tests {
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
             writer: Mutex::new(Some(write)),
-            fd: -1,
             reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
@@ -1499,7 +1438,6 @@ mod tests {
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
             writer: Mutex::new(Some(write)),
-            fd: -1,
             reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),

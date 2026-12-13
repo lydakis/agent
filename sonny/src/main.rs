@@ -16148,9 +16148,6 @@ impl App {
             }
         }
         let short = self.short_read.replace(false);
-        // An older page gives `/copy` and `/parts` its newest reply when
-        // none newer was drawn or came live.
-        let backfill = older && self.last_reply.is_empty();
         // Read beside the loop already, the page draws without waiting.
         if page.as_ref().is_some_and(|page| page.short) {
             self.short_read.set(true);
@@ -16370,13 +16367,14 @@ impl App {
                         if !lines.is_empty() {
                             said = Some((node, lines));
                             self.dated(node, &item);
-                            if !older {
-                                if node > self.suggestion_after {
-                                    self.new_reply();
-                                }
-                                self.saw_reply(node, &reply);
-                                self.keep_reply(reply);
-                            } else if backfill {
+                            if !older && node > self.suggestion_after {
+                                self.new_reply();
+                            }
+                            // `/copy` and `/parts` take the newest reply
+                            // known, whichever page brought it.
+                            let newest = (self.replies.last()).is_none_or(|(at, _)| node >= *at);
+                            self.saw_reply(node, &reply);
+                            if newest {
                                 self.keep_reply(reply);
                             }
                         }
@@ -24510,8 +24508,10 @@ impl App {
             .lines()
             .find(|line| !line.trim().is_empty())
             .unwrap_or("");
+        // In node order, as an older page brings one after newer ones.
+        let at = self.replies.partition_point(|(seen, _)| *seen < node);
         self.replies
-            .push((node, transcript::cut(first.trim(), QUOTED)));
+            .insert(at, (node, transcript::cut(first.trim(), QUOTED)));
         if self.replies.len() > REACTABLE {
             self.replies.remove(0);
         }
@@ -40359,12 +40359,12 @@ mod tests {
         assert!(defused.request("bots", json!({})).await.is_ok());
     }
 
-    /// The newest page can hold no reply (a prompt and its calls): the
-    /// older page read in after it gives `/copy` and `/parts` the newest
-    /// reply it holds, but never one older than a reply already drawn or
-    /// come live.
+    /// The newest page can hold no reply (a prompt and its calls): older
+    /// pages read in after it, in any order, give `/copy` and `/parts` the
+    /// newest reply known, never one older than a reply already drawn or
+    /// come live, and `/reply` and `/react` their replies in order.
     #[tokio::test]
-    async fn an_older_page_gives_copy_its_newest_reply_unless_a_newer_one_came() {
+    async fn an_older_page_gives_copy_and_the_pickers_its_replies_newest_last() {
         let said = |words: &str| {
             json!({"type": "message", "role": "assistant",
                 "content": [{"type": "output_text", "text": words}]})
@@ -40400,15 +40400,21 @@ mod tests {
             (app.draw_nodes(&newest, &HashMap::new(), false, Vec::new(), Some(page))).await;
             assert!(app.last_reply.is_empty(), "the newest page holds no reply");
             if let Some(live) = live {
+                app.saw_reply(60, live);
                 app.keep_reply(live.into());
             }
-            let page = read_gap(&client, &bot, &[1, 2], &[]).await;
-            (app.draw_nodes(&[1, 2], &HashMap::new(), true, Vec::new(), Some(page))).await;
-            // A page older still never takes it back.
-            let page = read_gap(&client, &bot, &[1], &[]).await;
-            (app.draw_nodes(&[1], &HashMap::new(), true, Vec::new(), Some(page))).await;
+            // Home reads the oldest page first, then the one between.
+            for older in [1, 2] {
+                let page = read_gap(&client, &bot, &[older], &[]).await;
+                (app.draw_nodes(&[older], &HashMap::new(), true, Vec::new(), Some(page))).await;
+            }
             let kept = live.unwrap_or("The reply before the prompt.");
             assert_eq!(app.last_reply.as_str(), kept);
+            // `/reply` and `/react` offer them too, oldest first.
+            let offered: Vec<i64> = app.replies.iter().map(|(node, _)| *node).collect();
+            let mut want = vec![1, 2];
+            want.extend(live.map(|_| 60));
+            assert_eq!(offered, want);
         }
     }
 
