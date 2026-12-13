@@ -12551,7 +12551,8 @@ impl App {
     fn older(&mut self) {
         // Not while the conversation is read again: its pages go back
         // above it first, and older ones are read after.
-        let idle = self.older_read.is_none() && self.repaint_read.is_none() && !self.reads_waiting();
+        let idle =
+            self.older_read.is_none() && self.repaint_read.is_none() && !self.reads_waiting();
         let Some(from) = self.older.filter(|_| idle) else {
             return;
         };
@@ -52301,12 +52302,16 @@ mod tests {
         let client = daemon_answering_as_asked(move |asked| match asked["op"].as_str() {
             Some("history_nodes") => {
                 let listed = |nodes: &[i64]| -> Vec<Value> {
-                    nodes.iter().map(|n| json!({"node": n, "turn": 1})).collect()
+                    nodes
+                        .iter()
+                        .map(|n| json!({"node": n, "turn": 1}))
+                        .collect()
                 };
                 match (asked["from"].as_i64(), asked["min_node"].as_i64()) {
                     (Some(_), _) => json!({"nodes": listed(&[3, 2, 1]), "next_from": null}),
                     (None, Some(min)) => {
-                        let nodes: Vec<i64> = [4, 3, 2, 1].into_iter().filter(|n| *n >= min).collect();
+                        let nodes: Vec<i64> =
+                            [4, 3, 2, 1].into_iter().filter(|n| *n >= min).collect();
                         json!({"nodes": listed(&nodes), "next_from": null})
                     }
                     (None, None) => json!({"nodes": listed(&[4]), "next_from": 3}),
@@ -52414,7 +52419,12 @@ mod tests {
         assert!(app.repaint_at.is_none());
         assert!(!app.short_read.get());
         for words in ["Older words.", "Newest words.", "plan 1/2"] {
-            assert_eq!(rows_with(&mut app, words), 1, "{words}: {:#?}", drawn(&mut app));
+            assert_eq!(
+                rows_with(&mut app, words),
+                1,
+                "{words}: {:#?}",
+                drawn(&mut app)
+            );
         }
     }
 
