@@ -81,6 +81,28 @@ impl Home {
     }
 }
 
+/// A private folder for one test fixture, not shared by parallel tests.
+/// Keep the guard until every user of the path has closed. Unlike the
+/// process home this never changes the environment, even for child tests.
+#[must_use]
+pub struct Scratch(Home);
+
+impl Scratch {
+    pub fn new() -> io::Result<Self> {
+        Home::new(&std::env::temp_dir()).map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.0.cleanup();
+    }
+}
+
 fn pin(path: &Path) -> io::Result<File> {
     let dir = File::options()
         .read(true)
