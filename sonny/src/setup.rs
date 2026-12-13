@@ -373,8 +373,11 @@ pub fn provider(bin: &Path, again: bool) -> Result<(), String> {
         .filter(|(_, command, _)| on_path(command))
         .map(|(name, ..)| *name)
         .collect();
-    WELCOMED.store(true, std::sync::atomic::Ordering::Relaxed);
-    println!("Welcome to Sonny. Your agents need a model to talk to.");
+    // After the first launch's steps, setup has said its welcome.
+    match WELCOMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        true => println!("Your agents need a model to talk to."),
+        false => println!("Welcome to Sonny. Your agents need a model to talk to."),
+    }
     println!(
         "{DIM}Settings go in {}, and keys in {}, which only you can read.{RESET}\n",
         crate::tilde(&config.display().to_string()),
@@ -799,9 +802,7 @@ fn aws_profile(found: &[Profile]) -> Result<Option<String>, String> {
 /// providers list, ranked, and keeps it as the config's `model`.
 pub async fn model(client: &Client, destination_chosen: bool) -> Result<String, String> {
     let file = agent_client::config::path().ok_or("set HOME")?;
-    if !WELCOMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        println!("Welcome to Sonny. A question or two and it's set up.\n");
-    }
+    welcome();
     let model = loop {
         // As the window says it: nothing for half a second, then
         // `reading…`, its time from two seconds.
@@ -828,9 +829,7 @@ pub async fn model(client: &Client, destination_chosen: bool) -> Result<String, 
             }
         }
         let current = agent_client::config::read(&file)?.model;
-        if let Some(model) = pick_model(models, current.as_deref(), |rows, marked| {
-            picker::pick("Default model", rows, marked, true)
-        })? {
+        if let Some(model) = pick_model(models, current.as_deref(), picker::ask)? {
             break model;
         }
     };
@@ -922,6 +921,7 @@ async fn opens(client: &Client, file: &Path) -> Result<(), String> {
             Picked::Typed(text) => {
                 println!("{text} is not an agent's whole name, as work.lead is.")
             }
+            Picked::Back => unreachable!("what sonny opens is no later step"),
         }
     };
     let value = chosen.map(toml::Value::String);
@@ -1100,8 +1100,16 @@ fn summary(model: &str, file: &Path, brought: &[String], backed: bool, destinati
     ));
 }
 
-/// The welcome is said, by the provider's question or the model's.
+/// The welcome is said, by the first launch's steps, the provider's
+/// question or the model's.
 static WELCOMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Setup's first words, once, whichever step comes first.
+pub(crate) fn welcome() {
+    if !WELCOMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        println!("Welcome to Sonny. A question or two and it's set up.\n");
+    }
+}
 
 static JUST_SET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -1426,46 +1434,61 @@ fn ranked(models: Vec<Listed>) -> Vec<Listed> {
 }
 
 /// The next listing on `None`. A model missing after filtering is not
-/// evidence the provider won't run it. Never substitute the first row.
+/// evidence the provider won't run it. Never substitute the first row:
+/// with the saved model missing or none listed, the row marked first
+/// reads the list again.
 fn pick_model(
     models: Vec<Listed>,
     saved: Option<&str>,
-    mut pick: impl FnMut(&[Row], usize) -> Result<Picked, String>,
+    mut pick: impl FnMut(&picker::Ask, &[Row]) -> Result<Picked, String>,
 ) -> Result<Option<String>, String> {
     let models = ranked(models);
     let current = models.iter().position(|m| Some(m.id.as_str()) == saved);
-    let mut rows = Vec::new();
-    if let Some(id) = saved.filter(|_| current.is_none()) {
-        println!(
-            "Saved model {} isn’t listed. Esc keeps it.",
-            picker::shown(id.to_owned())
-        );
-    }
-    if models.is_empty() {
-        println!("No agent models listed.");
-    }
-    let retry = models.is_empty() || (saved.is_some() && current.is_none());
-    if retry {
-        rows.push(Row::new("Read again", "or type PROVIDER/MODEL"));
-    } else {
+    let missing = saved
+        .filter(|_| current.is_none())
+        .map(|id| picker::shown(id.to_owned()));
+    let retry = models.is_empty() || missing.is_some();
+    if !retry {
         println!("{DIM}The model new projects start with; /model changes a lead's later.{RESET}");
     }
-    rows.extend(models.iter().enumerate().map(|(index, model)| {
-        let row = Row::new(model.label(), model.detail());
-        match current {
-            Some(at) if index == at => row.badge("current"),
-            _ if index == 0 => row.badge("recommended"),
-            _ => row,
-        }
-    }));
+    let mut rows: Vec<Row> = (models.iter().enumerate())
+        .map(|(index, model)| {
+            let row = Row::new(model.label(), model.detail());
+            match current {
+                Some(at) if index == at => row.badge("current"),
+                _ if index == 0 => row.badge("recommended"),
+                _ => row,
+            }
+        })
+        .collect();
+    if retry {
+        rows.push(Row::new("Read the list again", ""));
+    }
+    let mut asked = picker::Ask {
+        typed: true,
+        marked: current.unwrap_or(if retry { models.len() } else { 0 }),
+        prompt: Some("type to narrow, or PROVIDER/MODEL"),
+        ..picker::Ask::new("Default model")
+    };
+    if let Some(id) = &missing {
+        asked.aside = Some(format!("{id} is not listed"));
+        asked.esc = format!("keep {id}");
+    }
+    if models.is_empty() {
+        asked.above = vec![
+            ("No agent models are listed.".into(), false),
+            ("type PROVIDER/MODEL, or read the list again".into(), true),
+        ];
+    }
     loop {
-        match pick(&rows, current.unwrap_or(0))? {
-            Picked::Row(0) if retry => return Ok(None),
-            Picked::Row(index) => return Ok(Some(models[index - usize::from(retry)].id.clone())),
+        match pick(&asked, &rows)? {
+            Picked::Row(index) if index == models.len() => return Ok(None),
+            Picked::Row(index) => return Ok(Some(models[index].id.clone())),
             Picked::Typed(text) if whole(&text) => return Ok(Some(text)),
             Picked::Typed(text) => {
                 println!("{text} is not PROVIDER/MODEL, as anthropic/claude-opus-5-5 is.")
             }
+            Picked::Back => unreachable!("the model list is no later step"),
         }
     }
 }
@@ -1588,8 +1611,11 @@ mod tests {
             (Some(ids[0]), 0, [Some("current"), None]),
             (Some(ids[1]), 1, [Some("recommended"), Some("current")]),
         ] {
-            let picked = pick_model(models(&ids), saved, |rows, at| {
+            let picked = pick_model(models(&ids), saved, |asked, rows| {
+                let at = asked.marked;
                 assert_eq!(at, marked);
+                assert_eq!(asked.esc, "close");
+                assert!(asked.aside.is_none());
                 assert_eq!(
                     rows.iter().map(|r| r.badge.as_deref()).collect::<Vec<_>>(),
                     badges
@@ -1609,24 +1635,34 @@ mod tests {
             &["lab/text-embedding"],
             &[],
         ] {
-            let retry = pick_model(models(ids), saved, |rows, at| {
-                assert_eq!(rows[at].label, "Read again");
+            let retry = pick_model(models(ids), saved, |asked, rows| {
+                // Last, and marked first, so Enter reads the list again.
+                let at = asked.marked;
+                assert_eq!(at, rows.len() - 1);
+                assert_eq!(rows[at].label, "Read the list again");
+                assert_eq!(rows[at].detail, "");
                 assert!(rows.iter().all(|r| r.badge.as_deref() != Some("current")));
+                // Said beside the title, and what Esc does on the keys.
+                assert_eq!(asked.aside.as_deref(), Some("other/ridge is not listed"));
+                assert_eq!(asked.esc, "keep other/ridge");
+                assert_eq!(asked.above.is_empty(), rows.len() > 1);
+                assert_eq!(asked.prompt, Some("type to narrow, or PROVIDER/MODEL"));
                 Ok(Picked::Row(at))
             })
             .unwrap();
             assert!(retry.is_none());
         }
         for saved in [None, saved] {
-            let typed = pick_model(models(&["lab/tts"]), saved, |rows, _| {
+            let typed = pick_model(models(&["lab/tts"]), saved, |asked, rows| {
                 assert_eq!(rows.len(), 1);
+                assert_eq!(asked.above[0].0, "No agent models are listed.");
                 Ok(Picked::Typed("lab/manual".into()))
             })
             .unwrap();
             assert_eq!(typed.as_deref(), Some("lab/manual"));
         }
         let explicit = pick_model(models(&["lab/ridge", "lab/alpine"]), saved, |_, _| {
-            Ok(Picked::Row(1))
+            Ok(Picked::Row(0))
         })
         .unwrap();
         assert_eq!(explicit.as_deref(), Some("lab/ridge"));

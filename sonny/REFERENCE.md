@@ -416,23 +416,31 @@ or existing project at the launch location. Explicit destinations, existing
 installs, scripts and ACP skip the choice. Running `sonny setup` first is still
 a separate path: it doesn’t make a project.
 
-“One workspace” asks for an existing projects folder, not home, a checkout,
-an existing project or a task folder. Check the resolved path and name before
-confirming. Sonny creates the folder’s first lead with the `superlead` profile
-and writes `.agents/project.toml`. It saves `[sonny] opens` only after verifying
-the lead. It doesn’t import projects, claim their folders, or add source feeds.
-The built-in Superlead follows its direct child leads and all existing and
-newly added sources by default, including those outside the workspace.
-That’s coverage of sources, not every event from each one. Your filters
-and exclusions still apply. The picker itself adds no subscriptions.
-Leads start broadly within their remit and use what proves useful to refine
-filters. They ask before creating a source and when uncertainty, scope or
-cost calls for a decision. Roots in the same store do not isolate work,
-memory or sources. “Folder by folder”
-keeps the default above. Cancel at either destination picker before confirming
-and no setup runs; later provider setup saves its own choices as usual.
+It is setup’s first steps, drawn by setup’s own picker after its welcome,
+one question a step:
 
-![Confirm the Superlead’s folder and see what it follows before creating it](../docs/sonny/onboarding-check.png)
+1. **Where should Sonny start?** “One workspace” (a superlead for your
+   projects, recommended) or “Folder by folder” (a lead where you run sonny).
+2. **Projects folder**, after One workspace: type an existing folder that
+   holds your projects, not home, a checkout, an existing project or a task
+   folder. One that can’t be used is said on the muted row under it, after a
+   red `✗` (`~/Cod is not there`), and Enter does nothing. Folder by folder
+   from home asks for one project’s folder the same way; anywhere else it
+   asks none.
+3. **Start in ~/Code?** “Create the superlead” (or “Create the lead”), with
+   what it writes, `~/Code/.agents/project.toml`, beside it, or “Go back”.
+   One muted line under it, for a workspace: every project shares one store,
+   so folders are not private.
+
+Esc on step two or three goes back one step; on step one it closes. Nothing
+is written before step three, so closing sets nothing up; later provider
+setup saves its own choices as usual. Sonny creates the folder’s first lead
+with the `superlead` profile, writes `.agents/project.toml`, and saves
+`[sonny] opens` only after verifying the lead. It doesn’t import projects,
+claim their folders, or add source feeds; what the superlead follows is
+under [profiles](#profiles-for-leads-and-tasks). “Folder by folder” keeps the default above.
+
+![The three first-launch steps at 100, 60 and 44 columns: where to start, the projects folder, then what will be written](../docs/sonny/setup-first-3-confirm-dark.png)
 
 **Interactive & scripted `sonny setup`:**
 
@@ -477,13 +485,17 @@ images, realtime) and dated snapshots of a listed name are left out, and
 Bedrock's global inference profiles come first. A provider that will not
 list says how to fix it (`aws sso login --profile NAME` for an expired AWS
 session). Only the exact saved model is marked current. If it isn’t listed,
-or no model remains after filtering, Enter reads again instead of switching
-models. Pick a listed row or type a full `PROVIDER/MODEL` to use that exact
-ID. Esc clears typed text first, then cancels. Keeping the provider and
+a muted phrase beside the title says so (`lab/alpine is not listed`), a last
+row, `Read the list again`, is marked first so Enter reads the list again
+instead of switching models, and the keys say what Esc does:
+`esc keep lab/alpine`. With no model left after filtering, `No agent models
+are listed.` and the same row. Pick a listed row, or type on the composer
+row (`› type to narrow, or PROVIDER/MODEL`) a full `PROVIDER/MODEL` to use
+that exact ID. Esc clears typed text first, then cancels. Keeping the provider and
 cancelling the model picker leaves the config unchanged; changes already
 confirmed for a provider are kept.
 
-![Setup with a saved model missing from the list](../docs/sonny/setup-model-missing.png)
+![Setup with a saved model missing from the list, at 100, 60 and 44 columns](../docs/sonny/setup-model-missing-dark.png)
 
 The pick is kept as `model`, and a new
 `config.toml` starts with comments saying what each setting does. Setup
@@ -641,6 +653,8 @@ Review each task's diff before marking work ready to land.
 | Task profile (appended to every non-lead) | `[sonny] task_profile` | `task_profile` |
 
 `superlead` coordinates projects under an umbrella folder. Choosing it includes watching direct child leads and following **every existing and newly added source**. That means coverage of all sources, not every event. The Superlead refreshes its follow as the lists change, keeping your filters and exclusions. Otherwise a lead watches another lead only at your request.
+
+The first launch’s One workspace makes one: for `~/Code` it is `Code.lead · ~/Code`, the folder’s first lead. It follows its direct child leads and every current and future source, including those outside the folder; your filters and exclusions still apply. Its projects share one store, so separate folders don’t keep private work apart. `sonny .` opens the local folder’s lead instead.
 
 `superfan` is a lead for one recurring outcome that crosses projects and lacks a standing owner. It checks findings a second way, brings evidence to the responsible lead and verifies whether a change helped. It gets no extra authority or automatic cross-project subscriptions. For a one-off investigation, use a task.
 

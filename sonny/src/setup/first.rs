@@ -1,6 +1,9 @@
-//! The destination of a bare first launch. Decide before startup or setup
-//! writes anything, not in the model picker: by then a folder has won.
-use crate::picker::{self, Picked, Row};
+//! The destination of a bare first launch, setup's first steps: where
+//! Sonny starts, the projects folder, then what will be written. Decide
+//! before startup or setup writes anything, not in the model picker: by
+//! then a folder has won. What the superlead follows is in REFERENCE.md,
+//! not on the screen: each step says one thing.
+use crate::picker::{self, Ask, Picked, Row};
 use crate::project;
 use std::path::{Path, PathBuf};
 
@@ -27,14 +30,21 @@ pub struct Choice {
 }
 
 impl Choice {
+    /// Why not, in words for the muted row under the folder typed.
     fn new(home: &Path, path: &Path, workspace: bool) -> Result<Self, String> {
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
-        if !path.is_dir()
-            || home.starts_with(&path)
+        let typed = path;
+        let path = path.canonicalize().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("{} is not there", named(home, typed)),
+            _ => e.to_string(),
+        })?;
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", named(home, typed)));
+        }
+        if home.starts_with(&path)
             || path.starts_with(home.join(".agent"))
             || path.starts_with(home.join(".agents"))
         {
-            return Err("Choose a project folder, not home or Sonny's own folders.".into());
+            return Err("choose a project folder, not home or Sonny's own folders".into());
         }
         if workspace
             && (agent_client::policy::checkout(&path).is_some()
@@ -42,7 +52,7 @@ impl Choice {
                     .map_err(|e| e.to_string())?
                     .is_some())
         {
-            return Err("Choose a folder above your projects, not inside one.".into());
+            return Err("choose a folder above your projects, not inside one".into());
         }
         let (name, dir) = project::folder_project(&path)?;
         if home.starts_with(&dir)
@@ -50,24 +60,13 @@ impl Choice {
             || dir.join(".agents").is_symlink()
             || !missing(&dir.join(agent_client::project::FILE))
         {
-            return Err(
-                "There's a project or a linked settings folder here. Nothing changed.".into(),
-            );
+            return Err("there's a project or a linked settings folder here".into());
         }
         Ok(Self {
             dir,
             name,
             workspace,
         })
-    }
-
-    fn scope(&self) -> Option<&'static str> {
-        self.workspace.then_some(
-            "Your Superlead follows direct child leads and all current and future sources.\n\
-             That doesn’t mean every event. Your filters and exclusions still apply.\n\
-             Projects share a store. Separate folders don’t isolate private work.\n\
-             Use `sonny .` to open the local lead instead.",
-        )
     }
 
     /// Never point future launches at a lead we failed to make.
@@ -138,7 +137,8 @@ pub fn choose(socket: &Path) -> Result<Option<Choice>, String> {
     if !fresh(&home, socket, &here) {
         return Ok(None);
     }
-    let choice = ask(&home, &here, picker::pick)?;
+    super::welcome();
+    let choice = ask(&home, &here, picker::ask)?;
     // Claim the ordinary Sonny state directory after confirmation. If two
     // windows asked, only one starts setup. No extra first-run marker.
     if !fresh(&home, socket, &here) {
@@ -157,72 +157,92 @@ fn claim(home: &Path) -> std::io::Result<()> {
     dir.recursive(false).create(home.join(".agent/sonny"))
 }
 
+/// `path` as the person reads it: under their home, from `~`.
+fn named(home: &Path, path: &Path) -> String {
+    picker::shown(match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    })
+}
+
+/// Which step of the first launch is asked.
+enum At {
+    Where,
+    Folder { workspace: bool },
+    Confirm(Choice),
+}
+
 fn ask(
     home: &Path,
     here: &Path,
-    mut pick: impl FnMut(&str, &[Row], usize, bool) -> Result<Picked, String>,
+    mut pick: impl FnMut(&Ask, &[Row]) -> Result<Picked, String>,
 ) -> Result<Choice, String> {
     let rows = [
-        Row::new("One workspace", "a Superlead for your projects").badge("recommended"),
+        Row::new("One workspace", "a superlead for your projects").badge("recommended"),
         Row::new("Folder by folder", "a lead where you run sonny"),
     ];
+    // A folder is typed for a workspace, or from home, which is no project.
+    let typed = |workspace: bool| workspace || here == home;
+    let path = |text: &str| match Path::new(text).strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => here.join(text),
+    };
+    let mut at = At::Where;
     loop {
-        let workspace = pick("Where should Sonny start?", &rows, 0, false)? == Picked::Row(0);
-        let choice = loop {
-            let path = if workspace || here == home {
-                let title = if workspace {
-                    "Projects folder"
-                } else {
-                    "Project folder"
-                };
-                println!(
-                    "Type an existing folder, such as ~/Code{}.",
-                    if workspace { "" } else { "/app" }
-                );
-                let Picked::Typed(text) = pick(title, &[], 0, true)? else {
-                    unreachable!()
-                };
-                let path = Path::new(&text);
-                match path.strip_prefix("~") {
-                    Ok(rest) => home.join(rest),
-                    Err(_) => here.join(path),
+        at = match at {
+            At::Where => {
+                let workspace =
+                    pick(&Ask::new("Where should Sonny start?"), &rows)? == Picked::Row(0);
+                match typed(workspace) {
+                    true => At::Folder { workspace },
+                    false => At::Confirm(Choice::new(home, here, false)?),
                 }
-            } else {
-                here.to_owned()
-            };
-            match Choice::new(home, &path, workspace) {
-                Ok(choice) => break choice,
-                Err(error) if workspace || here == home => println!("{error}"),
-                Err(error) => return Err(error),
+            }
+            At::Folder { workspace } => {
+                let check = |text: &str| Choice::new(home, &path(text), workspace).map(drop);
+                let (title, what) = match workspace {
+                    true => ("Projects folder", "the folder that holds your projects"),
+                    false => ("Project folder", "the folder of one project"),
+                };
+                let asked = Ask {
+                    typed: true,
+                    below: Some(what.into()),
+                    enter: "next",
+                    check: Some(&check),
+                    ..Ask::new(title).back()
+                };
+                match pick(&asked, &[])? {
+                    Picked::Typed(text) => At::Confirm(Choice::new(home, &path(&text), workspace)?),
+                    _ => At::Where,
+                }
+            }
+            At::Confirm(choice) => {
+                let dir = named(home, &choice.dir);
+                let title = format!("Start in {dir}?");
+                let yes = match choice.workspace {
+                    true => "Create the superlead",
+                    false => "Create the lead",
+                };
+                let rows = [
+                    Row::new(yes, format!("writes {dir}/.agents/project.toml")),
+                    Row::new("Go back", "").back(),
+                ];
+                // The one fact that can change the choice.
+                let asked = Ask {
+                    below: (choice.workspace)
+                        .then(|| "every project shares one store: folders are not private".into()),
+                    ..Ask::new(&title).back()
+                };
+                match pick(&asked, &rows)? {
+                    Picked::Row(0) => return Ok(choice),
+                    _ if typed(choice.workspace) => At::Folder {
+                        workspace: choice.workspace,
+                    },
+                    _ => At::Where,
+                }
             }
         };
-        let dir = picker::shown(crate::tilde(&choice.dir.to_string_lossy()));
-        println!(
-            "\n{}.lead  ·  {dir}\nSonny will write {dir}/.agents/project.toml.",
-            choice.name
-        );
-        if let Some(scope) = choice.scope() {
-            println!("{scope}");
-        }
-        let yes = if workspace {
-            "Create Superlead"
-        } else {
-            "Create lead"
-        };
-        let detail = if workspace {
-            "sonny opens it from anywhere"
-        } else {
-            "sonny opens the folder's lead"
-        };
-        if pick(
-            "Start here?",
-            &[Row::new(yes, detail), Row::new("Go back", "")],
-            0,
-            false,
-        )? == Picked::Row(0)
-        {
-            return Ok(choice);
-        }
     }
 }
 
@@ -241,33 +261,116 @@ mod tests {
     fn a_choice_is_not_a_project_until_confirmed() {
         let home = home();
         let code = home.join("Code");
+        // As the picker answers: typed text its check refuses is not taken,
+        // and the refusal is what the step shows.
         let start = |here: &Path, inputs: Vec<Picked>| {
             let mut inputs = inputs.into_iter();
-            ask(&home, here, |_, _, _, _| {
-                inputs.next().ok_or_else(|| "cancelled".to_owned())
-            })
+            let mut asked = Vec::new();
+            let mut refused = Vec::new();
+            let chosen = ask(&home, here, |ask, rows| {
+                asked.push((
+                    ask.title.to_owned(),
+                    rows.iter()
+                        .map(|r| (r.label.clone(), r.detail.clone()))
+                        .collect::<Vec<_>>(),
+                    ask.below.clone(),
+                    ask.esc.clone(),
+                ));
+                loop {
+                    let input = inputs.next().ok_or_else(|| "cancelled".to_owned())?;
+                    match (&input, ask.check) {
+                        (Typed(text), Some(check)) if let Err(error) = check(text) => {
+                            refused.push(error)
+                        }
+                        _ => return Ok(input),
+                    }
+                }
+            });
+            (chosen, asked, refused)
         };
-        use Picked::{Row, Typed};
+        use Picked::{Back, Row, Typed};
         // Back out after seeing the destination; no fallback to the current folder.
         let workspace = || vec![Row(0), Typed("~/Code".into())];
         for inputs in [vec![], vec![Row(0)], workspace()] {
-            assert_eq!(start(&home, inputs).unwrap_err(), "cancelled");
+            assert_eq!(start(&home, inputs).0.unwrap_err(), "cancelled");
         }
-        let mut inputs = workspace();
-        inputs.extend([Row(1), Row(1), Typed("~/Code/app".into()), Row(0)]);
-        let folder = start(&home, inputs).unwrap();
-        assert!(!folder.workspace);
-        assert_eq!(folder.scope(), None);
-        assert_eq!(folder.dir, code.join("app"));
+        // One fact a step, in setup's words and keys.
         let mut inputs = workspace();
         inputs.push(Row(0));
-        let lead = start(&code.join("app"), inputs).unwrap();
+        let (lead, asked, _) = start(&code.join("app"), inputs);
+        let lead = lead.unwrap();
         assert!(lead.workspace);
-        let scope = lead.scope().unwrap();
-        assert!(scope.contains("direct child leads and all current and future sources"));
-        assert!(scope.contains("doesn’t mean every event"));
-        assert!(scope.contains("filters and exclusions"));
         assert_eq!(lead.dir, code);
+        let (title, rows, below, esc) = &asked[0];
+        assert_eq!(title, "Where should Sonny start?");
+        assert_eq!(rows[0].1, "a superlead for your projects");
+        assert_eq!((below, esc.as_str()), (&None, "close"));
+        let (title, rows, below, esc) = &asked[1];
+        assert_eq!((title.as_str(), rows.len()), ("Projects folder", 0));
+        assert_eq!(
+            below.as_deref(),
+            Some("the folder that holds your projects")
+        );
+        assert_eq!(esc, "back");
+        let (title, rows, below, esc) = &asked[2];
+        assert_eq!(title, "Start in ~/Code?");
+        assert_eq!(
+            rows,
+            &[
+                (
+                    "Create the superlead".to_owned(),
+                    "writes ~/Code/.agents/project.toml".to_owned()
+                ),
+                ("Go back".to_owned(), String::new()),
+            ]
+        );
+        assert_eq!(
+            below.as_deref(),
+            Some("every project shares one store: folders are not private")
+        );
+        assert_eq!(esc, "back");
+        // A folder that is not there is refused where it is typed.
+        let mut inputs = vec![Row(0), Typed("~/Cod".into())];
+        inputs.extend(workspace().into_iter().skip(1));
+        inputs.push(Row(0));
+        let (lead, asked, refused) = start(&home, inputs);
+        assert_eq!(lead.unwrap().dir, code);
+        assert_eq!(refused, ["~/Cod is not there"]);
+        assert_eq!(asked.len(), 3);
+        // Esc or Go back goes back one step: confirm to folder to where.
+        let mut inputs = workspace();
+        inputs.extend([Row(1), Back, Row(1), Typed("~/Code/app".into()), Row(0)]);
+        let (folder, asked, _) = start(&home, inputs);
+        let folder = folder.unwrap();
+        let titles: Vec<&str> = asked.iter().map(|(title, ..)| title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Where should Sonny start?",
+                "Projects folder",
+                "Start in ~/Code?",
+                "Projects folder",
+                "Where should Sonny start?",
+                "Project folder",
+                "Start in ~/Code/app?",
+            ]
+        );
+        assert!(!folder.workspace);
+        assert_eq!(folder.dir, code.join("app"));
+        assert_eq!(asked[6].1[0].0, "Create the lead");
+        assert_eq!(asked[6].2, None);
+        // Folder by folder in a folder asks no folder, and back from its
+        // confirm is the first step.
+        let (_, asked, _) = start(&code.join("app"), vec![Row(1), Back]);
+        let titles: Vec<&str> = asked.iter().map(|(title, ..)| title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Where should Sonny start?",
+                "Start in ~/Code/app?",
+                "Where should Sonny start?"
+            ]
+        );
         assert!(!home.join(".agent").exists());
         assert!(!code.join(".agents").exists());
         std::fs::remove_dir_all(home).unwrap();
