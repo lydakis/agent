@@ -17873,6 +17873,51 @@ operations. A steer rechecks the queued messages inside the existing
 resume job. Multiple steers in line for the same turn share a wake;
 a stale handle wake is dropped before submitting a job.
 
+## Daemon regression screens for steps, Projects and store reads (2026-12-12 UTC)
+
+Each linked Perf job alternated its main base and GitHub's test merge
+twice on one Ubuntu 24.04 runner, using release builds. In each round
+each build ran five admission bursts, five completion bursts, two
+footprint runs and one 32-bot socket echo lifecycle. Compare the medians
+**within** a column, not between jobs on different runners. These are the
+revisions tested, not reruns of the commits that eventually landed.
+
+| Screen | Change | Main base | PR head | Tested merge |
+| --- | --- | --- | --- | --- |
+| [#1811](https://github.com/lydakis/agent/actions/runs/49024289848/job/150793033686) | Step rejoin for a lagging caller | `63336d66` | `b9fa3b0e` | `338ad1bf` |
+| [#1801](https://github.com/lydakis/agent/actions/runs/49024338563/job/150793194587) | Projects bot filters | `5c77e904` | `41677c8a` | `5d013831` |
+| [#1815](https://github.com/lydakis/agent/actions/runs/49025732670/job/150797661084) | History index open | `bff8c104` | `f51fe81c` | `24a79807` |
+| [#1824](https://github.com/lydakis/agent/actions/runs/49032272763/job/150818822720) | Usage snapshot release | `b96e3809` | `9cdd80d0` | `8be4751a` |
+
+For #1801 the merge's first parent was `63336d66`, not the base the job
+built. Only `AGENTS.md` changed between those two revisions. For the
+other three, the first parent was the measured base. The merges for
+#1811 and #1824 had the same trees as their PR heads.
+
+| Base → tested merge | #1811 | #1801 | #1815 | #1824 |
+| --- | ---: | ---: | ---: | ---: |
+| Admission lone submit CPU, ms | 35.868 → 35.868 | 44.067 → 43.524 | 41.988 → 41.513 | 43.592 → 44.181 |
+| Admission burst submit p99, ms | 3.769 → 3.791 | 5.239 → 5.281 | 4.775 → 4.869 | 5.027 → 5.293 |
+| Completion release to terminal p99, ms | 9.074 → 9.323 | 12.370 → 12.796 | 10.371 → 11.116 | 12.255 → 12.204 |
+| Footprint idle RSS, MiB | 21.492 → 21.600 | 21.352 → 21.346 | 21.420 → 21.424 | 21.242 → 20.166 |
+| Footprint per idle bot, KiB | 2.114 → 2.178 | 2.272 → 2.262 | 2.190 → 2.064 | 2.314 → 2.464 |
+| Footprint RSS after a turn each, MiB | 46.295 → 38.469 | 37.719 → 41.564 | 40.771 → 40.154 | 39.096 → 38.027 |
+| Footprint CPU per turn, ms | 0.820 → 0.767 | 1.102 → 1.121 | 0.979 → 0.949 | 1.072 → 1.061 |
+| Footprint written per turn, KiB | 43.298 → 38.588 | 41.374 → 44.292 | 43.152 → 39.932 | 41.922 → 42.124 |
+| Lifecycle CPU, s | 0.500 → 0.515 | 0.700 → 0.705 | 0.625 → 0.610 | 0.670 → 0.685 |
+| Lifecycle turn p95, ms | 739.996 → 572.870 | 576.832 → 583.318 | 575.175 → 573.851 | 577.879 → 577.149 |
+| Lifecycle peak RSS, MiB | 32.824 → 32.695 | 32.658 → 32.377 | 32.355 → 32.021 | 32.494 → 32.525 |
+
+All four passed the store-work gate: none of the peak counts checked by
+`bench/perf_gate.py` rose. The only warning was in the separate Sonny
+screen for #1815: quiet-window CPU rose from 0.39 to 0.59 ms/s. The
+screen does not establish why.
+
+The four daemon workloads above do not measure step rejoin with a full
+output queue, Projects pagination, opening a damaged history index, or
+how long a usage read pins the WAL and holds up a checkpoint. They do
+not establish a speedup on any of those paths.
+
 ## Bots' reads get their own seats (2026-12-12)
 
 December 12, 2026 (New York). Compared main `d0d023f` with the change.
