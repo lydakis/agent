@@ -4470,8 +4470,7 @@ mod tests {
     /// missing, mounted over afresh, never bound from the disk.
     #[test]
     fn a_gone_root_is_skipped_and_an_empty_placeholder_is_missing() {
-        let base = std::env::temp_dir().join(format!("agent-sandbox-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let (_fixture, base) = gone_fixture();
         std::fs::create_dir_all(base.join(".agents")).unwrap();
         std::fs::create_dir_all(base.join(".codex/skills")).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
@@ -4501,7 +4500,6 @@ mod tests {
         // One with something in it is the person's, bound as it is.
         assert!(root.read_only.contains(&base.join(".codex")));
         assert!(!policy.can_write(&base.join(".agents/x")));
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A placeholder stays while any sandbox holds it and goes with the
@@ -4860,8 +4858,7 @@ mod tests {
         if available().is_err() {
             return;
         }
-        let base = std::env::temp_dir().join(format!("agent-sandbox-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let (_fixture, base) = gone_fixture();
         std::fs::create_dir_all(&base).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
         let policy = Policy::new(
@@ -4885,7 +4882,6 @@ mod tests {
             held.release();
             assert!(!git.exists(), "removed once the sandbox is gone");
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A git push over ssh, in a sandbox with the network on, through a
