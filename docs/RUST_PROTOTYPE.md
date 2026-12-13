@@ -347,6 +347,8 @@ per device and one per available CPU (at least two lanes and at most
 one 128-entry page) use the existing blocking pool. A full pass resumes
 at the first unexamined device when a lane frees. If all workers stall,
 no fresh grant is promised; deadlines and stops still run independently.
+Cancelling a step does not interrupt a running OS call. Like other
+blocking work in the daemon, it can delay process exit during shutdown.
 Different limits on one device are considered in the same finite pass.
 
 Schema 134 adds a preflight marker keyed by the audit row. The step’s

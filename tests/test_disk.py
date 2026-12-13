@@ -138,13 +138,17 @@ class DiskTests(ModelFixture):
         client = self.start()
         turn = self.script(client)
         step = dict(bot='Build', turn=turn, call_id='script-0')
-        self.guarded(client, turn, 'queued')
-        self.guarded(client, turn, 'before')
+        self.assertIn('proc:1', self.guarded(client, turn, 'queued')['output'])
+        self.assertIn('proc:2', self.guarded(client, turn, 'before')['output'])
         client.close(kill=True)
         with closing(sqlite3.connect(self.store)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('DELETE FROM processes WHERE id=2')
+            self.assertEqual(db.execute("DELETE FROM events WHERE turn=? AND kind='step_completed'",
+                                        (turn,)).rowcount, 2)
+            self.assertEqual(db.execute("UPDATE audit SET outcome='unknown',ms=NULL WHERE id IN "
+                                        "(SELECT audit FROM steps WHERE turn=?)", (turn,)).rowcount, 2)
             db.execute("UPDATE steps SET ended_ms=NULL WHERE turn=?", (turn,))
             db.execute("UPDATE step_calls SET output=NULL,failed=NULL WHERE turn=?", (turn,))
             db.execute("INSERT INTO disk_preflight SELECT audit FROM steps WHERE turn=? AND call_id='script-0/before'",
@@ -160,6 +164,8 @@ class DiskTests(ModelFixture):
             with closing(sqlite3.connect(self.store)) as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))
                 self.assertEqual(db.execute('SELECT count(*) FROM disk_waits').fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT count(*) FROM events WHERE turn=? AND kind='step_completed'",
+                                            (turn,)).fetchone(), (2,))
             client.close()
         self.assertFalse((self.path / 'ran').exists())
 

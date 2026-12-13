@@ -828,6 +828,9 @@ impl Service {
             return;
         }
         if let Some(guard) = &flight.disk {
+            // The store has the original arguments now. Keep only the
+            // prepared command in RAM and retain the original byte charge.
+            flight.ask.arguments = String::new();
             // Registration begins here, before the first filesystem call.
             // A gated step retains the earliest original approval expiry.
             let now = handles_now();
