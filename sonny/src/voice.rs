@@ -700,12 +700,13 @@ pub struct Voice {
     /// to another agent, each with what it is to send: kept, as what is
     /// typed meanwhile is, for the agent the window lands on.
     held: Vec<(String, String)>,
-    /// The turn the person's latest message went to, when they said it
-    /// rather than typed it: the only turn whose answer is told.
+    /// The last turn known to have taken spoken words since typing.
     pub speaks: Option<i64>,
-    /// That message's own number: the turn it opens, if it waits in line,
-    /// or, as it joins one, what names the turn its steer joined.
+    /// Newer spoken words whose turn is not known yet, by message.
+    /// While they wait, no answer to an earlier turn is told.
     pub spoken: Option<i64>,
+    /// Last steer heard, independent of how far a repaint drew.
+    steered_node: i64,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
@@ -849,6 +850,7 @@ impl Voice {
             held: Vec::new(),
             speaks: None,
             spoken: None,
+            steered_node: 0,
             renewing: false,
             starting: None,
         }
@@ -858,6 +860,7 @@ impl Voice {
     /// window sent and has not heard back on, it never will: its calls
     /// are told so.
     pub fn leave(mut self) {
+        self.steered_node = 0;
         for call in std::mem::take(&mut self.waiting) {
             self.result(&call, LEFT_UNKNOWN);
         }
@@ -895,6 +898,40 @@ impl Voice {
     /// reply, which the person typing drops while it waits to be told.
     pub fn inject(&mut self, text: String, reply: bool) {
         self.write(json!({"type": "inject", "text": text, "reply": reply}));
+    }
+
+    /// The latest spoken message opened or joined a turn. A reply
+    /// written before it joined can only answer earlier speech in
+    /// that very turn, even if a tool defers telling it until the end.
+    pub fn takes(&mut self, message: Option<i64>, turn: Option<i64>) {
+        if message.is_some() && self.spoken == message && turn.is_some() {
+            if self.speaks != turn {
+                self.reply = None;
+            }
+            self.speaks = turn;
+            self.spoken = None;
+        }
+    }
+
+    /// A typed steer from another window ends the spoken part of the
+    /// turn too. A later spoken send may already be on its way here.
+    pub fn steered(&mut self, data: &Value, turn: Option<i64>) {
+        let (Some(node), Some(message)) = (data["node"].as_i64(), data["message"].as_i64()) else {
+            return;
+        };
+        if node <= self.steered_node {
+            return;
+        }
+        self.steered_node = node;
+        if data["spoken"] == true {
+            self.takes(Some(message), turn);
+        } else if data["attached"] != true && crate::needs::from_person(data) {
+            if self.speaks == turn {
+                self.reply = None;
+                self.speaks = None;
+            }
+            self.spoken = self.spoken.filter(|pending| *pending > message);
+        }
     }
 
     /// The person typed to the agent: the voice stops talking at once, and

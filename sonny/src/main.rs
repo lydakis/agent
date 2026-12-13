@@ -16808,8 +16808,11 @@ impl App {
         // A message taken in is out of line, its node drawn or not: one
         // staged from a `queued` event heard after history drew it too.
         if kind == "steered" {
-            self.staged
-                .retain(|(staged, _)| Some(*staged) != data["message"].as_i64());
+            let message = data["message"].as_i64();
+            self.staged.retain(|(staged, _)| Some(*staged) != message);
+            if let Some(voice) = &mut self.voice {
+                voice.steered(data, turn);
+            }
         }
         // So is a message waiting for its own turn: the line is kept
         // whether or not the node is drawn again.
@@ -16877,6 +16880,9 @@ impl App {
                 // A turn of its own opens it again.
                 self.own_closed = false;
                 self.closed_unpinned = false;
+                if let Some(voice) = &mut self.voice {
+                    voice.takes(turn, turn);
+                }
                 self.staged.retain(|(staged, _)| Some(*staged) != turn);
                 self.end_live(Words::Reply);
                 self.live_item = None;
@@ -16951,13 +16957,6 @@ impl App {
                 let joined = data["message"].as_i64().filter(|_| turn.is_some());
                 if joined.is_some() && self.yours == joined {
                     self.yours = turn;
-                }
-                // What the person said goes to the turn it joined.
-                if let Some(voice) = &mut self.voice
-                    && joined.is_some()
-                    && voice.spoken == joined
-                {
-                    voice.speaks = turn;
                 }
                 // A reply that called nothing would have ended the turn but
                 // for this steer: it is the answer, told now, not once the
@@ -23079,8 +23078,8 @@ impl App {
                             // opened, or, as it joins one, the one its
                             // steer names: never a guess that may be stale.
                             Then::Spoken { .. } => {
-                                voice.speaks = reply["turn"].as_i64();
                                 voice.spoken = Some(turn);
+                                voice.takes(Some(turn), reply["turn"].as_i64());
                             }
                             Then::Composed { .. } => (voice.speaks, voice.spoken) = (None, None),
                             _ => {}
@@ -24049,7 +24048,7 @@ impl App {
         };
         // A spoken message that waited in line opens a turn of its own,
         // numbered as the message is.
-        let spoken = turn == voice.speaks || turn == voice.spoken;
+        let spoken = turn == voice.spoken.or(voice.speaks);
         let reply = (voice.reply.take())
             .filter(|reply| turn.is_some() && spoken && voice::speakable(reply));
         if let Some(reply) = reply {
@@ -55823,15 +55822,21 @@ mod tests {
         app.voice = Some(voice);
         app.voice.as_mut().unwrap().speaks = Some(1);
         app.daemon(turn_event("accepted", 1, json!({}))).await;
+        // Another agent's steer isn't the person typing.
+        let note = |id| {
+            turn_event(
+                "steered",
+                1,
+                json!({"message": id, "node": id, "from": {"bot": "shop.fix", "turn": 2}}),
+            )
+        };
         // One that joins before any reply tells nothing.
-        app.daemon(turn_event("steered", 1, json!({"message": 3})))
-            .await;
+        app.daemon(note(3)).await;
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
         // A steer joins after a reply that called nothing: the reply is
         // the answer, told now.
-        app.daemon(turn_event("steered", 1, json!({"message": 5})))
-            .await;
+        app.daemon(note(5)).await;
         assert_eq!(
             told(&mut hears).await,
             json!({"type": "inject", "reply": true, "text": "[agent] All 40 tests pass."})
@@ -55846,8 +55851,7 @@ mod tests {
             json!({"call_id": "c1", "name": "shell"}),
         ))
         .await;
-        app.daemon(turn_event("steered", 1, json!({"message": 8})))
-            .await;
+        app.daemon(note(8)).await;
         app.daemon(turn_event(
             "turn_finished",
             1,
@@ -55912,6 +55916,14 @@ mod tests {
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(5));
     }
 
+    fn spoken_joined(turn: i64, node: i64) -> Value {
+        turn_event(
+            "steered",
+            turn,
+            json!({"message": 5, "node": node, "spoken": true}),
+        )
+    }
+
     #[tokio::test]
     async fn a_spoken_message_that_joined_a_turn_not_yet_heard_is_told_that_turn() {
         // Nothing ran as far as the window knew, but another client had
@@ -55934,8 +55946,7 @@ mod tests {
         )
         .await;
         app.beside_done().await;
-        app.daemon(turn_event("steered", 3, json!({"message": 5})))
-            .await;
+        app.daemon(spoken_joined(3, 5)).await;
         assert_eq!(app.yours, Some(3));
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(3));
     }
@@ -55971,15 +55982,13 @@ mod tests {
         )
         .await;
         app.beside_done().await;
-        app.daemon(turn_event("steered", 4, json!({"message": 5})))
-            .await;
+        app.daemon(spoken_joined(4, 5)).await;
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(4));
     }
 
-    #[tokio::test]
-    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
-        // The window still saw typed turn 1 run; it ended in the daemon and
-        // turn 4 started before the words went, joining 4.
+    /// While turn 1 runs, spoken message 5 goes out. The window learns
+    /// where it went only after reading the answer already written at 4.
+    async fn pending_spoken_steer(first_spoken: bool) -> (App, std::os::unix::net::UnixStream) {
         let client = daemon_answering(|asked| match asked["op"].as_str() {
             Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
             _ => {
@@ -55990,6 +55999,8 @@ mod tests {
                 json!({"items": asked["nodes"].as_array().into_iter().flatten()
                     .map(|node| json!({"node": node, "item": match node.as_i64() {
                         Some(4) => said("Turn one's answer."),
+                        Some(5) => json!({"role": "user", "content": [
+                            {"type": "input_text", "text": "Ship it."}]}),
                         _ => said("Shipped."),
                     }}))
                     .collect::<Vec<_>>()})
@@ -56007,7 +56018,8 @@ mod tests {
             acted: false,
             paced: None,
         });
-        let (voice, mut hears, mut says) = mock_voice();
+        let (mut voice, mut hears, mut says) = mock_voice();
+        voice.speaks = first_spoken.then_some(1);
         app.voice = Some(voice);
         helper_says(
             &mut app,
@@ -56025,6 +56037,132 @@ mod tests {
         );
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
+        (app, hears)
+    }
+
+    #[tokio::test]
+    async fn a_spoken_steer_does_not_make_an_earlier_typed_answer_spoken() {
+        for (first_spoken, drawn) in [(false, false), (false, true), (true, false)] {
+            let (mut app, mut hears) = pending_spoken_steer(first_spoken).await;
+            let steer = spoken_joined(1, 5);
+            // A repaint can draw the steer before the window hears it.
+            if drawn {
+                app.seen_node = 5;
+            }
+            app.daemon(steer.clone()).await;
+            assert!(app.voice.as_ref().unwrap().reply.is_none());
+            if first_spoken {
+                assert_eq!(told(&mut hears).await["text"], "[agent] Turn one's answer.");
+            }
+            app.daemon(turn_event("message", 1, json!({"node": 6})))
+                .await;
+            app.daemon(steer).await;
+            assert!(app.voice.as_ref().unwrap().reply.is_some(), "replay");
+            app.daemon(turn_event(
+                "turn_finished",
+                1,
+                json!({"status": "completed"}),
+            ))
+            .await;
+            assert_eq!(
+                told(&mut hears).await,
+                json!({"type": "inject", "reply": true, "text": "[agent] Shipped."})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_typed_update_before_a_tool_is_not_a_spoken_steers_empty_answer() {
+        let (mut app, mut hears) = pending_spoken_steer(false).await;
+        app.daemon(turn_event(
+            "tool_started",
+            1,
+            json!({"call_id": "c1", "name": "shell"}),
+        ))
+        .await;
+        app.daemon(spoken_joined(1, 5)).await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        app.voice.as_mut().unwrap().inject("next".into(), false);
+        assert_eq!(told(&mut hears).await["text"], "next");
+    }
+
+    #[tokio::test]
+    async fn typing_elsewhere_ends_spoken_replies_in_the_same_turn() {
+        for drawn in [false, true] {
+            let (mut app, mut hears) = pending_spoken_steer(false).await;
+            app.daemon(spoken_joined(1, 5)).await;
+            assert_eq!(app.voice.as_ref().unwrap().speaks, Some(1));
+            if drawn {
+                app.seen_node = 6;
+            }
+            // A person's typed steer has no sender or spoken marker.
+            app.daemon(turn_event("steered", 1, json!({"message": 6, "node": 6})))
+                .await;
+            app.daemon(turn_event("message", 1, json!({"node": 7})))
+                .await;
+            app.daemon(turn_event(
+                "turn_finished",
+                1,
+                json!({"status": "completed"}),
+            ))
+            .await;
+            app.voice.as_mut().unwrap().inject("next".into(), false);
+            assert_eq!(told(&mut hears).await["text"], "next");
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_between_spoken_messages_does_not_cancel_the_later_one() {
+        let (mut app, mut hears) = pending_spoken_steer(true).await;
+        let typed = turn_event("steered", 1, json!({"message": 3, "node": 6}));
+        app.daemon(typed.clone()).await;
+        let voice = app.voice.as_ref().unwrap();
+        assert_eq!((voice.speaks, voice.spoken), (None, Some(5)));
+        app.daemon(turn_event("message", 1, json!({"node": 7})))
+            .await;
+        app.daemon(turn_event(
+            "tool_started",
+            1,
+            json!({"call_id": "c1", "name": "shell"}),
+        ))
+        .await;
+        app.daemon(spoken_joined(1, 8)).await;
+        assert!(app.voice.as_ref().unwrap().reply.is_none());
+        app.daemon(typed).await;
+        app.daemon(turn_event("message", 1, json!({"node": 9})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        assert_eq!(told(&mut hears).await["text"], "[agent] Shipped.");
+    }
+
+    #[tokio::test]
+    async fn pending_speech_can_open_its_own_turn_without_telling_the_previous_one() {
+        let (mut app, mut hears) = pending_spoken_steer(true).await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        reply_and_end(&mut app, 5, 6).await;
+        assert_eq!(told(&mut hears).await["text"], "[agent] Shipped.");
+    }
+
+    #[tokio::test]
+    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
+        // The window still saw typed turn 1 run; it ended in the daemon and
+        // turn 4 started before the words went, joining 4.
+        let (mut app, mut hears) = pending_spoken_steer(false).await;
         app.daemon(turn_event(
             "turn_finished",
             1,
@@ -56032,8 +56170,7 @@ mod tests {
         ))
         .await;
         app.daemon(turn_event("accepted", 4, json!({}))).await;
-        app.daemon(turn_event("steered", 4, json!({"message": 5})))
-            .await;
+        app.daemon(spoken_joined(4, 5)).await;
         app.daemon(turn_event("message", 4, json!({"node": 6})))
             .await;
         app.daemon(turn_event(
