@@ -23,8 +23,8 @@ it was sent. Count through startup readiness, not a CPU lull alone.
 For that step, also report the original boundary and the kinds of bot
 listing requests. Never subtract a probe or a slow listing from the gate.
 
-A window has run on each store first, so Sonny's one-time work for a
-store is not counted.
+Report the first window and any transition to a migrated store separately.
+The measured startup is the next window, not a cold start.
 
 It fails when, from N to K times N, a step's requests of an op, its bytes
 or SQLite steps per request, or a statement's most steps in one run grow
@@ -280,6 +280,98 @@ class Walks:
                 self.start.finished.set()
 
 
+def warm_sample(sql, elapsed):
+    """Daemon-wide counters. A statement shape is not a caller identity."""
+    def counts(prefix):
+        rows = [row for statement, row in sql.items() if statement.startswith(prefix)]
+        return [sum(r[0] for r in rows), sum(r[1] for r in rows), max((r[2] for r in rows), default=0)]
+
+    return dict(seconds=round(elapsed, 3), steps=sum(row[1] for row in sql.values()),
+                items=counts('SELECT CASE WHEN length(n.item)<=?2 THEN n.item END'),
+                lineage=counts('SELECT parent,depth,skip,start FROM lineage WHERE node=?'))
+
+
+class Warmup:
+    """One fresh store and one host generation. Its initial config pass
+    and its migrations run concurrently, so require both independently."""
+    def __init__(self, store, bots, home):
+        self.bots = bots
+        self.record = Path(str(store) + '.sonny-migrated')
+        self.log = Path(str(store) + '.companions') / 'sonny-tool-host.log'
+        if self.record.exists() or self.log.exists():
+            raise RuntimeError('warmup needs a fresh store and companion log')
+        self.required = {'ask-relations', 'ask-flags-2', 'margin-relations', 'tool-sets', 'question-reads-gone'}
+        if home:  # tool_host::follow_config imports reactions only with HOME.
+            self.required.add('reaction-relations')
+        self.missing = self.required
+        self.config = None
+        self.owner = None
+
+    def ready(self):
+        try:
+            self.missing = self.required.difference(self.record.read_text().splitlines())
+        except FileNotFoundError:
+            self.missing = self.required
+        # The fresh fixture's host logs only startup and configuration.
+        # Re-read bounded diagnostics, ignoring an unfinished last line.
+        try:
+            with self.log.open('rb') as stream:
+                raw = stream.read(1 << 20)
+                inode = os.fstat(stream.fileno()).st_ino
+        except FileNotFoundError:
+            return False
+        if len(raw) == 1 << 20:
+            raise RuntimeError('warmup host evidence reached 1 MiB')
+        serving = None
+        self.config = None
+        for line in raw.split(b'\n')[:-1]:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                raise RuntimeError('invalid warmup host log') from None
+            if not isinstance(entry, dict):
+                raise RuntimeError('invalid warmup host log')
+            event = entry.get('event')
+            if event == 'serving':
+                if serving or type(entry.get('pid')) is not int or entry['pid'] <= 0:
+                    raise RuntimeError('warmup host restart or missing identity')
+                serving = (inode, entry['pid'])
+                if self.owner and self.owner != serving:
+                    raise RuntimeError('warmup host restart')
+                self.owner = serving
+            elif event in ('disconnected', 'follow_refused', 'daemon_gone', 'already_serving'):
+                raise RuntimeError('warmup host disconnected')
+            elif event == 'pass' and entry.get('config') is True:
+                # The fixture's turns have all finished. A busy agent would
+                # leave work on the next config tick; a no-op is fine.
+                counts = {key: entry.get(key) for key in ('read', 'bots', 'busy', 'failed')}
+                if (not serving or any(type(n) is not int for n in counts.values())
+                        or counts != dict(read=self.bots, bots=self.bots, busy=0, failed=0)):
+                    raise RuntimeError('incomplete warmup config pass')
+                self.config = counts
+        return raw.endswith(b'\n') and self.config is not None and not self.missing
+
+    def finish(self, name, counted, began, original, limit=120):
+        # The count socket drains at each read. Retain both disjoint
+        # intervals, including any late work after the old boundary.
+        edge = time.monotonic()
+        cold = warm_sample(counted(), edge - began)
+        cold.update(requests=original[0], bytes=original[2])
+        print(f'{name} first window: {json.dumps(cold, sort_keys=True)}', flush=True)
+        complete = False
+        try:
+            while not self.ready():
+                if time.monotonic() >= edge + limit:
+                    raise RuntimeError('incomplete warmup: no measured start')
+                time.sleep(.1)
+            complete = True
+        finally:
+            transition = warm_sample(counted(), time.monotonic() - edge)
+            transition.update(complete=complete, config=self.config, missing=sorted(self.missing))
+            print(f'{name} warmup transition: {json.dumps(transition, sort_keys=True)}', flush=True)
+        return dict(first=cold, transition=transition)
+
+
 def run(args, store, root, name):
     """The steps on one store; each step's counts."""
     # Absolute: the window runs in a project's folder.
@@ -353,14 +445,20 @@ def run(args, store, root, name):
                            '--no-sound', '--no-layout'], env, str(root / 'w' / 'p0'))
             return window.expect(composer=has('Message'), conversation=has('hello from p0.lead'))
 
-        # A window has run on this store before, as on any box: Sonny's
-        # one-time steps for a store (such as writing the relations old
-        # histories said of their asks) are done, and not counted.
+        warmup = None
+        if args.counted:
+            bots = N['projects'] * N['agents'] * (args.k if name in ('agents', 'store') else 1)
+            warmup = Warmup(store, bots, home='HOME' in os.environ)
+        began = time.monotonic()
         open_window().wait(300)
         quiet([window.pid, daemon.pid], limit=600)
         window.close()
-        counted()
+        window = None
+        if warmup:
+            first = warmup.finish(name, counted, began, tap.observe(None))
         measure('start', open_window, limit=300)
+        if warmup:
+            steps['start']['warmup'] = first
         measure('projects', LEFT, page=has('every project'))
         os.write(window.fd, DOWN)
         time.sleep(.5)
@@ -376,6 +474,13 @@ def run(args, store, root, name):
         measure('scroll', scroll)
         measure('type', b'growth check', typed=composer_reads('growth check'))
         measure('idle', lambda: time.sleep(args.idle))
+        if warmup:
+            if not warmup.ready():
+                raise RuntimeError('warmup evidence lost during measurement')
+            lead = steps['lead']
+            report = warm_sample(lead['statements'], lead['seconds'])
+            report.update(requests=lead['requests'], bytes=lead['bytes'], shown_seconds=report.pop('seconds'))
+            print(f'{name} lead: {json.dumps(report, sort_keys=True)}', flush=True)
     finally:
         if window:
             window.close()
