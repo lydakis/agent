@@ -117,15 +117,16 @@ impl Lane {
         let (deliver, seats) = (self.deliver, self.seats.clone());
         let mut closed = output.subscribe_closed();
         let task = self.running.spawn(carry(async move {
-            let answer = {
-                // A session that closed while its read waited for a seat
-                // can take no answer: the read is dropped, not made.
-                let _seat = tokio::select! {
-                    biased;
-                    Ok(_) = closed.wait_for(|closed| *closed) => return false,
-                    seat = seats.take() => seat,
-                };
-                read.await.map(Into::into)
+            // A session that closed can take no answer: its read is
+            // dropped where it is, waiting for a seat or for the store, and
+            // what it had not yet asked of the store is never made.
+            let answer = tokio::select! {
+                biased;
+                Ok(_) = closed.wait_for(|closed| *closed) => return false,
+                answer = async {
+                    let _seat = seats.take().await;
+                    read.await.map(Into::into)
+                } => answer,
             };
             deliver(session, output, id, answer).await
         }));
@@ -262,6 +263,35 @@ mod tests {
             "a read nobody takes was made"
         );
         assert!(answered(52).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_whose_session_closed_while_it_waited_on_the_store_lets_go() {
+        let mut lane = Lane::new(1, noted);
+        let seats = lane.seats();
+        let gone = asker(61);
+        let output = gone.output.clone();
+        let (asked, waits) = oneshot::channel::<()>();
+        let (_store, answers) = oneshot::channel::<()>();
+        lane.observe(gone, async move {
+            // Seated, it waits on the store, as for a reader to take it.
+            let _ = asked.send(());
+            let _ = answers.await;
+            Ok(Value::from("late"))
+        });
+        waits.await.unwrap();
+        output.close();
+        let next = tokio::time::timeout(Duration::from_secs(1), lane.next()).await;
+        let (closed, sent) = next
+            .expect("a closed session's read must not wait on the store")
+            .unwrap();
+        assert_eq!((closed.session, sent), (61, false));
+        // Its seat is free for the next read.
+        lane.observe(asker(62), async { Ok(Value::from("next")) });
+        let (asker, sent) = lane.next().await.unwrap();
+        assert_eq!((asker.session, sent), (62, true));
+        assert_eq!(seats.free(), 2);
+        assert!(answered(61).is_empty());
     }
 
     #[tokio::test]

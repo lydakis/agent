@@ -1707,6 +1707,12 @@ impl Reader {
             .map_err(|_| Error::new("storage_worker_failed"))?;
         pool.push(
             Box::new(move |db, free| {
+                // Whoever asked let go of the read while it waited, as a
+                // session that closed does: it is not made.
+                if sender.is_closed() {
+                    free();
+                    return;
+                }
                 let started = std::time::Instant::now();
                 let outcome = operation(db);
                 counters.record(
@@ -2566,6 +2572,59 @@ mod tests {
         // Some 1,900 pages came after the reader let go, on top of the
         // 8,800 it held.
         assert!(frames < 2000, "the WAL went on from {frames} frames");
+    }
+
+    #[tokio::test]
+    async fn a_read_let_go_of_while_it_waits_for_a_reader_is_not_made() {
+        let path = scratch_path("let-go");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let idle = std::time::Duration::from_secs(5);
+        let (store, _publications) =
+            Store::open_pooled(&path, 1, idle, Durability::Full, None, None)
+                .await
+                .unwrap();
+        // The only reader is busy.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel::<()>();
+        let busy = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .read("held", move |_| {
+                        let _ = started.send(());
+                        let _ = held.recv();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        running.await.unwrap();
+        // A read queues behind it, and whoever asked lets go.
+        let made = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiting = tokio::spawn({
+            let (store, made) = (store.clone(), made.clone());
+            async move {
+                store
+                    .read("let go", move |_| {
+                        made.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        waiting.abort();
+        let _ = waiting.await;
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        // The reader goes on to the next read, past the one let go.
+        store.read("after", |_| Ok(())).await.unwrap();
+        assert!(
+            !made.load(std::sync::atomic::Ordering::SeqCst),
+            "a read nobody waits for was made"
+        );
+        assert_eq!(store.stats()["readers"]["open"], 1);
     }
 
     #[tokio::test]
