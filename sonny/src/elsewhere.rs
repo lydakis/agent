@@ -1880,10 +1880,6 @@ mod tests {
         );
     }
 
-    /// Every agent's row is followed only while a window asks for them: a
-    /// window that hears the one that follows gets every row, then only
-    /// the rows that moved, and once none asks the follow is let go; the
-    /// window that follows asks for them the same way.
     #[tokio::test]
     async fn projects_keeps_the_idle_agents_question_across_row_round_trips() {
         // The daemon omits the time or gives null while open. One
@@ -1949,6 +1945,10 @@ mod tests {
         crate::testing::cleaned(root, &dir);
     }
 
+    /// Every agent's row is followed only while a window asks for them: a
+    /// window that hears the one that follows gets every row, then only
+    /// the rows that moved, and once none asks the follow is let go; the
+    /// window that follows asks for them the same way.
     #[tokio::test]
     async fn every_agents_row_is_followed_once_for_the_windows_that_ask_and_only_while_they_do() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
