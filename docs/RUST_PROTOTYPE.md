@@ -1552,8 +1552,13 @@ session, so one client's deep history read or search across every bot
 holds up no other client's submit, interrupt or pause. The session that
 asked waits for its read's answer before its next request is taken, so its
 own requests keep their order and each session has at most one read
-running or waiting. At shutdown, reads still running get a few seconds to
-answer. A read whose task fails answers `observation_failed`. HTTP client internal buffers,
+running or waiting. A client that hangs up, closing its end of the
+socket rather than only shutting it for writing, can take no answer:
+its read still waiting for a seat is dropped unread, as an HTTP server
+drops a request whose client left, so whatever asks next does not wait
+behind it; a read already running ends as it would, and one from a
+client that only stopped sending is still answered. At shutdown, reads
+still running get a few seconds to answer. A read whose task fails answers `observation_failed`. HTTP client internal buffers,
 active histories, allocator retention, and filesystem cache remain part of the
 memory accounting.
 
@@ -4839,7 +4844,16 @@ and any written early; one of the two (else `invalid_step_calls`). `names`
 keeps only steps of those tools. A page holds up to `limit` (default 200,
 at most 1,000) steps and 768 KiB: `{"steps":[{"id","call_id","name",
 "arguments","output"?,"failed"?}],"next_after"}`, `next_after` passed as
-`after` reading the next. A `history` step reads as the bot reads with
+`after` reading the next. From protocol 135,
+`{"op":"step_calls","bot","calls":[{"node","call_id"}],"names"?,"limit"?}`
+reads the first page of each of up to 400 calls kept in the history at
+once (alone, without `node`, `turn`, `call_id` or `after`, else
+`invalid_step_calls`), so a client drawing a page whose scripts ran
+steps reads them in one request rather than one a call:
+`{"calls":[{"node","call_id","steps","next_after"}]}` in the order asked,
+the pages together within one page's 768 KiB. A call with steps the
+bound leaves no room for has none there and `next_after` 0, read on from
+its first. A `history` step reads as the bot reads with
 its direct call, in whole pages of 64 KiB, since its script and not its
 model's context reads them. A `wait` step checks its handles as the
 direct call does (a message's turn never the step's own, a command one
@@ -4905,14 +4919,16 @@ relations of the entry they copy, both ways. Each `history_items` entry
 carries the relations it is the target of, oldest first, in `relations`,
 read for the whole page in one statement; past 64 it says
 `relations_more: true`. Each step of `step_calls` carries those about it,
-up to 64. `{"op":"relations","bot","kinds","node"?,"before"?,"limit"?}`
+up to 64. `{"op":"relations","bot","kinds","nodes"?,"before"?,"limit"?}`
 lists the relations of `kinds` (1 to 16) the bot's history holds, newest
 first, up to `limit` (default 64, at most 256, else
 `invalid_relation_page`) looked at: `{"relations","next_before"}`,
-`next_before` passed as `before` reading the next. With `node` (protocol
-version 119) it lists only those about that entry, as its
-`history_items` entry would carry them, so a client reads the rest of an
-entry that says `relations_more` without reading the whole history.
+`next_before` passed as `before` reading the next. With `nodes` (1 to 400,
+protocol version 135, where 119 to 134 took one `node`) it lists only those about
+those entries, each with `node` naming the entry asked for as its
+`history_items` entry would carry it, so a client reads the rest of
+every entry of a page that says `relations_more` in one read, without
+reading the whole history.
 From protocol 122 `bot` may be a GLOB pattern, as `messages` takes one:
 the page then lists the relations of `kinds` every bot it names holds,
 each with the `bot` that holds it, so a relation a fork reads from its
@@ -4921,7 +4937,7 @@ newest first, looks at up to `limit` of the named bots' (here at most
 1024) and holds as many as fit in half a response, at least one. It
 goes past at most 16,384 relations of bots the pattern leaves out, so a
 page may list none and still give `next_before`, which goes on.
-`node` names one bot's entry, so it takes no pattern
+`nodes` names one bot's entries, so it takes no pattern
 (`invalid_relation_page`). Schema 124 adds `relations` and `forks` (which bots a
 fork reads relations of, and the last relation of each it reads, filled
 at migration from the `forked` events kept). `release/store_down.py` takes it back, writing both to

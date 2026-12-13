@@ -146,7 +146,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 134;
+pub const PROTOCOL: u64 = 135;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -475,7 +475,10 @@ impl<'de> serde::de::Visitor<'de> for Routing {
 }
 
 pub struct Client {
-    writer: Mutex<OwnedWriteHalf>,
+    /// None once the client hung up ([`Client::hang_up`]).
+    writer: Mutex<Option<OwnedWriteHalf>>,
+    /// Tells the reader to let go of the socket, as the client hangs up.
+    hang_up: Arc<tokio::sync::Notify>,
     pending: Pending,
     next: std::sync::atomic::AtomicU64,
     /// Set by the reader on its way out. A request made after it can still
@@ -647,9 +650,17 @@ impl Client {
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let routed = pending.clone();
         let gone = closed.clone();
+        let hang_up: Arc<tokio::sync::Notify> = Arc::default();
+        let hung_up = hang_up.clone();
         tokio::spawn(async move {
             let mut lagged = false;
-            while let Ok(Some(line)) = lines.next_line().await {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    () = hung_up.notified() => break,
+                    line = lines.next_line() => line,
+                };
+                let Ok(Some(line)) = line else { break };
                 let Ok(Envelope(id)) = serde_json::from_str::<Envelope>(&line) else {
                     continue;
                 };
@@ -718,7 +729,8 @@ impl Client {
         });
         Ok((
             Arc::new(Self {
-                writer: Mutex::new(write),
+                writer: Mutex::new(Some(write)),
+                hang_up,
                 pending,
                 next: std::sync::atomic::AtomicU64::new(0),
                 closed,
@@ -738,7 +750,22 @@ impl Client {
     /// of the stream and closes its side, the reader ends, and whoever is
     /// waiting on the notifications sees them close.
     pub async fn close(&self) {
-        let _ = self.writer.lock().await.shutdown().await;
+        if let Some(writer) = self.writer.lock().await.as_mut() {
+            let _ = writer.shutdown().await;
+        }
+    }
+
+    /// Hang up: the socket closes both ways at once, so the daemon drops
+    /// what this client asked that it has not started reading, which no
+    /// one would take, where [`Client::close`] leaves it owed an answer.
+    /// Every request waiting fails, and every later one.
+    pub async fn hang_up(&self) {
+        // Let go of the write half without shutting it, so the daemon sees
+        // the socket close at once rather than first an end of requests.
+        if let Some(writer) = self.writer.lock().await.take() {
+            writer.forget();
+        }
+        self.hang_up.notify_one();
     }
 
     /// Whether the connection is gone: the daemon closed it, or this
@@ -757,9 +784,12 @@ impl Client {
         let _ = LABEL.set(label.to_owned());
         let Some(line) = hello() else { return Ok(()) };
         let mut writer = self.writer.lock().await;
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        let Some(writer) = writer
+            .as_mut()
+            .filter(|_| !self.closed.load(std::sync::atomic::Ordering::SeqCst))
+        else {
             return Err(Error::new("daemon_disconnected"));
-        }
+        };
         let mut frame = FrameWrite {
             fd: writer.as_ref().as_raw_fd(),
             closed: &self.closed,
@@ -894,9 +924,12 @@ impl Client {
         line.push(b'\n');
         {
             let mut writer = self.writer.lock().await;
-            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            let Some(writer) = writer
+                .as_mut()
+                .filter(|_| !self.closed.load(std::sync::atomic::Ordering::SeqCst))
+            else {
                 return Err(Error::new("daemon_disconnected"));
-            }
+            };
             let mut frame = FrameWrite {
                 fd: writer.as_ref().as_raw_fd(),
                 closed: &self.closed,
@@ -1151,7 +1184,8 @@ mod tests {
         let (stream, _peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            hang_up: Arc::default(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1196,7 +1230,8 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            hang_up: Arc::default(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1231,7 +1266,8 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            hang_up: Arc::default(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1276,7 +1312,8 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            hang_up: Arc::default(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1356,7 +1393,8 @@ mod tests {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            hang_up: Arc::default(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),

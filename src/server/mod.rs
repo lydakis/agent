@@ -449,6 +449,13 @@ impl Relation {
         })
     }
 }
+/// A call kept in a bot's history: the node whose item answers it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptCall {
+    node: i64,
+    call_id: String,
+}
 /// Who wrote a submitted prompt: a bot's turn. Declared by the submitter.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -847,12 +854,14 @@ enum Command {
     /// The steps a call's script ran, in the order they were allowed, each
     /// its call and what came of it: the call answered at `node` of the
     /// bot's history (a `history_items` entry's `stepped`), or one of the
-    /// bot's own `turn`, still running. A read.
+    /// bot's own `turn`, still running; or the first page of each of
+    /// `calls`, calls of the history, at once. A read.
     StepCalls {
         bot: String,
         node: Option<i64>,
         turn: Option<i64>,
-        call_id: String,
+        call_id: Option<String>,
+        calls: Option<Vec<KeptCall>>,
         /// Only steps of these tools.
         names: Option<Vec<String>>,
         after: Option<i64>,
@@ -1085,7 +1094,7 @@ enum Command {
     Relations {
         bot: String,
         kinds: Vec<String>,
-        node: Option<i64>,
+        nodes: Option<Vec<i64>>,
         before: Option<i64>,
         limit: Option<usize>,
     },
@@ -9260,7 +9269,7 @@ impl Service {
             Command::Relations {
                 bot,
                 kinds,
-                node,
+                nodes,
                 before,
                 limit,
             } => {
@@ -9268,7 +9277,8 @@ impl Service {
                 self.observe(session, output, id, async move {
                     reader
                         .read("relations", move |db| {
-                            db.relations(&bot, &kinds, node, before, limit.unwrap_or(64))
+                            let nodes = nodes.as_deref();
+                            db.relations(&bot, &kinds, nodes, before, limit.unwrap_or(64))
                         })
                         .await
                 })
@@ -9299,20 +9309,45 @@ impl Service {
                 node,
                 turn,
                 call_id,
+                calls,
                 names,
                 after,
                 limit,
             } => {
-                let at = match (node, turn) {
-                    (Some(node), None) => agent_runtime::store::StepsOf::Node(node),
-                    (None, Some(turn)) => agent_runtime::store::StepsOf::Turn(turn),
-                    _ => return fail_with("invalid_step_calls", "name a node or a turn"),
-                };
+                let limit = limit.unwrap_or(200);
                 let reader = store.reader();
+                if let Some(calls) = calls {
+                    if node.is_some() || turn.is_some() || call_id.is_some() || after.is_some() {
+                        return fail_with(
+                            "invalid_step_calls",
+                            "name calls, or a node or a turn and a call_id",
+                        );
+                    }
+                    let calls: Vec<(i64, String)> = calls
+                        .into_iter()
+                        .map(|call| (call.node, call.call_id))
+                        .collect();
+                    return self.observe(session, output, id, async move {
+                        (reader.read("step_calls", move |db| {
+                            db.calls_steps(&bot, &calls, names.as_deref(), limit)
+                        }))
+                        .await
+                    });
+                }
+                let (at, Some(call_id)) = (
+                    match (node, turn) {
+                        (Some(node), None) => agent_runtime::store::StepsOf::Node(node),
+                        (None, Some(turn)) => agent_runtime::store::StepsOf::Turn(turn),
+                        _ => return fail_with("invalid_step_calls", "name a node or a turn"),
+                    },
+                    call_id,
+                ) else {
+                    return fail_with("invalid_step_calls", "name the call_id");
+                };
                 self.observe(session, output, id, async move {
                     (reader.read("step_calls", move |db| {
                         let names = names.as_deref();
-                        db.step_calls(&bot, at, &call_id, names, after, limit.unwrap_or(200))
+                        db.step_calls(&bot, at, &call_id, names, after, limit)
                     }))
                     .await
                 })

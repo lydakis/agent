@@ -18278,6 +18278,53 @@ The listing itself, under load: `bench.held_reads --agents 5000 --busy 30
 | `take_call` p50 / p99, ms | 3.8 / 21.2 | 4.0 / 19.9 |
 | `tool_result` p50 / p99, ms | 3.3 / 21.2 | 3.4 / 18.4 |
 
+## A window reads its conversation in fewer trips (protocol 135), 2026-12-13
+
+`step_calls` takes `calls`, the first page of each of up to 400 calls in
+one read within one page's 768 KiB, and `relations` takes `nodes`, every
+entry's relations in one read. A session's read still waiting for a seat
+is dropped when its client has hung up (closed both ways): the session's
+output closes, and the read's task, which now also watches that, ends
+without reading. Each lane read subscribes to its output's closed flag,
+one watch receiver; the session reader polls its socket once, at its end.
+Release builds of main (10c6740) and this change on a 4-CPU cloud
+container. The four screens of the Perf workflow, two rounds alternating,
+compared by `bench.perf_gate` (medians):
+
+| Bench | Measure | Main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 48.4 | 50.1 | +3.7% |
+| admission | burst submit p99, ms | 5.15 | 6.34 | +23.1% |
+| completion | release to terminal p99, ms | 12.73 | 12.63 | -0.8% |
+| footprint | idle RSS, MiB | 23.6 | 25.5 | +8.0% |
+| footprint | per idle bot, KiB | 1.81 | 1.79 | -1.2% |
+| footprint | RSS after a turn each, MiB | 42.9 | 42.0 | -1.9% |
+| footprint | CPU per turn, ms | 1.02 | 1.06 | +4.2% |
+| footprint | written to disk per turn, KiB | 43.8 | 47.6 | +8.6% |
+| lifecycle | CPU, s | 0.790 | 0.775 | -1.9% |
+| lifecycle | p95 turn, ms | 579 | 581 | +0.3% |
+| lifecycle | peak RSS, MiB | 33.9 | 34.5 | +1.8% |
+
+Store work per turn is counted the same on both sides. None of these paths
+changed; each rise is inside the other side's spread (burst submit p99:
+main's runs 4.0 to 6.0 ms, this change's 4.3 to 21.9; idle RSS: main 22.2
+to 25.3 MiB, this change 25.3 to 26.0). The one warning, the quiet Sonny
+window's reads (1.86 to 3.07 KiB/s), is pushed `margin_ready` events
+alone, no requests, and over four rounds each was even: main 1.21, 2.51,
+2.58, 2.57; this change 2.56, 3.58, 1.61, 2.49.
+
+What it is for: `bench.conversation_open`, a Sonny window opened on a lead
+of 120 code-mode turns (each script six steps, every eighth turn an ask)
+at 50 agents, two rounds of five laps alternating, medians:
+
+| Moment | Main | This change |
+| --- | ---: | ---: |
+| first frame, idle, ms | 46.2 | 34.3 |
+| first frame, 8 sessions reading history without pause, ms | 130.0 | 57.6 |
+| first frame, every reply 20 ms late, ms | 576.4 | 117.2 |
+| requests in the first 3 s | 203 | 160 |
+| of them `step_calls` | 43 | 1 |
+
 ## Release 0.12.12 against 0.12.11
 
 0.12.12 is a patch release. It holds every pull request merged since

@@ -269,8 +269,10 @@ fn tick_every(moving: bool, quiet: Duration) -> Duration {
 fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
     moving || !lively || drawn.is_none_or(|ago| ago >= IDLE_FRAME)
 }
-/// How much history is shown on attach.
-const HISTORY_ITEMS: u64 = 200;
+/// How much history a window reads before its first frame: about a
+/// screenful, drawn at once; the pages above it are read beside the loop
+/// and drawn as they come ([`App::older`]), as on scrolling up.
+const HISTORY_ITEMS: u64 = OLDER_ITEMS;
 /// The most of a waiting message's words read to stage it: all the
 /// daemon gives one `prompts` read, past what a staged row shows unfolded.
 const PROMPT_READ_BYTES: usize = 256 * 1024;
@@ -4566,6 +4568,10 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
     app.drafts = std::mem::take(drafts);
     app.arriving = arriving;
     let result = app.main(&mut terminal, &mut events).await;
+    // What the window still reads beside it, no one will see: hung up,
+    // the daemon drops those reads not yet started, rather than make the
+    // next window's wait behind them.
+    app.client.hang_up().await;
     if app.drafts.returning() {
         *drafts = std::mem::take(&mut app.drafts);
         drafts.go_back();
@@ -32039,36 +32045,53 @@ const RELATION_KINDS: [&str; 4] = [asks::OPENED, asks::ANSWERED, asks::CLOSED, r
 
 /// `history_items` as `query` asks for it, an entry that carries fewer
 /// relations than are about it (`relations_more`) given the rest of those
-/// of Sonny's kinds, read by its node, so whatever reads its asks and
-/// reactions reads them all.
+/// of Sonny's kinds, read for every such entry together, so whatever
+/// reads its asks and reactions reads them all.
 pub async fn history_items(client: &Client, query: Value) -> agent_client::Result<Value> {
     let bot = query["bot"].clone();
     let mut read = client.request("history_items", query).await?;
-    for entry in read["items"].as_array_mut().into_iter().flatten() {
-        if entry["relations_more"] != true {
-            continue;
-        }
-        let mut relations = entry["relations"].as_array().cloned().unwrap_or_default();
+    let more = |entry: &Value| entry["relations_more"] == true;
+    let nodes: Vec<i64> = (read["items"].as_array().into_iter().flatten())
+        .filter(|entry| more(entry))
+        .filter_map(|entry| entry["node"].as_i64())
+        .collect();
+    if nodes.is_empty() {
+        return Ok(read);
+    }
+    let mut rest: HashMap<i64, Vec<Value>> = HashMap::new();
+    // The daemon takes up to 400 entries a read.
+    for nodes in nodes.chunks(400) {
         let mut before = Value::Null;
         loop {
             let page = client
                 .request(
                     "relations",
-                    json!({"bot": bot, "kinds": RELATION_KINDS, "node": entry["node"],
+                    json!({"bot": bot, "kinds": RELATION_KINDS, "nodes": nodes,
                         "before": before, "limit": 256}),
                 )
                 .await?;
-            let carried = |id: &Value| relations.iter().any(|kept| kept["id"] == *id);
-            let rest: Vec<Value> = (page["relations"].as_array().into_iter().flatten())
-                .filter(|relation| !carried(&relation["id"]))
-                .cloned()
-                .collect();
-            relations.extend(rest);
+            for relation in page["relations"].as_array().into_iter().flatten() {
+                if let Some(node) = relation["node"].as_i64() {
+                    rest.entry(node).or_default().push(relation.clone());
+                }
+            }
             before = page["next_before"].clone();
             if before.is_null() {
                 break;
             }
         }
+    }
+    let entries = read["items"].as_array_mut().into_iter().flatten();
+    for entry in entries.filter(|entry| more(entry)) {
+        let mut relations = entry["relations"].as_array().cloned().unwrap_or_default();
+        let carried: Vec<Value> = relations.iter().map(|kept| kept["id"].clone()).collect();
+        let node = entry["node"].as_i64().unwrap_or_default();
+        let others = rest.remove(&node).unwrap_or_default();
+        relations.extend(
+            others
+                .into_iter()
+                .filter(|other| !carried.contains(&other["id"])),
+        );
         relations.sort_by_key(|relation| relation["id"].as_i64());
         entry["relations"] = Value::Array(relations);
         if let Some(entry) = entry.as_object_mut() {
@@ -32719,6 +32742,23 @@ mod tests {
         providers: Value,
         answer: impl Fn(&Value) -> Value + Send + 'static,
     ) -> (Arc<Client>, Events) {
+        stand_in(providers, answer, true).await
+    }
+
+    /// A stand-in daemon that hands `answer` every request as it came,
+    /// where [`daemon_answering`]'s answers a read of many calls' steps
+    /// and of what is flagged from reads `answer` gives one at a time.
+    pub(crate) async fn daemon_answering_as_asked(
+        answer: impl Fn(&Value) -> Value + Send + 'static,
+    ) -> Arc<Client> {
+        stand_in(json!({}), answer, false).await.0
+    }
+
+    async fn stand_in(
+        providers: Value,
+        answer: impl Fn(&Value) -> Value + Send + 'static,
+        emulated: bool,
+    ) -> (Arc<Client>, Events) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         // Tests start stand-ins at once, within the same millisecond.
         static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -32742,7 +32782,13 @@ mod tests {
             let mut lines = BufReader::new(read).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let asked: Value = serde_json::from_str(&line).unwrap();
-                let mut answer = match needs::flags_of_relations(&asked, &answer) {
+                let answered = match emulated {
+                    true => needs::flags_of_relations(&asked, &|asked: &Value| {
+                        needs::steps_of_calls(asked, &answer)
+                    }),
+                    false => answer(&asked),
+                };
+                let mut answer = match answered {
                     refused if refused.get("error").is_some() => refused,
                     result => json!({"result": result}),
                 };
@@ -44607,7 +44653,7 @@ mod tests {
         let client = daemon_answering(move |asked| match asked["op"].as_str() {
             Some("relations") => {
                 // Not the read of one ask's own relations as it is taken.
-                if asked["node"].is_null() {
+                if asked["nodes"].is_null() {
                     scanned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 if scanned.load(std::sync::atomic::Ordering::SeqCst) > 1 {
@@ -51671,11 +51717,11 @@ mod tests {
         (app, terminal, reads, tell)
     }
 
-    /// A card older than the newest 200 items the window drew is answered
+    /// A card older than the newest items the window drew is answered
     /// from the start, and read back to a page at a time, beside the loop,
     /// and drawn once, open.
     #[tokio::test]
-    async fn a_card_beyond_the_first_200_items_is_read_back_to() {
+    async fn a_card_beyond_the_first_page_is_read_back_to() {
         let (mut app, mut terminal, reads, _tell) = asked_past_the_replay(Default::default()).await;
         let cards = |app: &mut App| {
             (drawn(app).iter())
@@ -51697,9 +51743,10 @@ mod tests {
             app.land_tick();
         }
         assert!(app.landing.is_none());
-        // A page at a time: 50 items each, two pages back to it.
+        // A page at a time: 50 items each, five pages back to it past
+        // the 50 drawn first.
         let pages: Vec<Value> = reads.lock().unwrap()[first..].to_vec();
-        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert_eq!(pages.len(), 5, "{pages:?}");
         assert!(pages.iter().all(|read| read["limit"] == OLDER_ITEMS));
         app.draw(&mut terminal).unwrap();
         assert!(drawn_at(&terminal, "? Ship it?").is_some());
@@ -51708,7 +51755,7 @@ mod tests {
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:1/c1"));
     }
 
-    /// A window's own questions open, one asked past the newest 200 items
+    /// A window's own questions open, one asked past the newest items drawn
     /// and one among them, are pinned together once read beside it, with
     /// no store follow to tell of the older; one answered stays shut.
     #[tokio::test]
@@ -51921,12 +51968,12 @@ mod tests {
     /// already, is read back to its start before it is brought into view.
     #[tokio::test]
     async fn a_long_turn_partly_drawn_is_read_back_to_its_start() {
-        // Turn 40 runs from node 40 to node 250; the window draws the
-        // newest 200 nodes, its tail only.
+        // Turn 40 runs from node 40 to node 280; the window draws the
+        // newest 50 nodes, its tail only.
         let history: Vec<(i64, i64, Value)> = (1..=300)
             .rev()
             .map(|node| {
-                let turn = if (40..=250).contains(&node) { 40 } else { node };
+                let turn = if (40..=280).contains(&node) { 40 } else { node };
                 let text = format!("worked on {node}");
                 (
                     node,

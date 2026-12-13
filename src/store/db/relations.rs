@@ -736,14 +736,14 @@ impl Database {
 
     /// A page of the relations of `kinds` bot `name`'s history holds,
     /// newest first, below `before`: all of them, or those about the
-    /// entry at `node`, past what its entry carries. Up to `limit` are
-    /// looked at; a page that leaves some out is shorter, and
+    /// entries at `nodes`, past what their entries carry. Up to `limit`
+    /// are looked at; a page that leaves some out is shorter, and
     /// `next_before` goes on.
     pub fn relations(
         &self,
         name: &str,
         kinds: &[String],
-        node: Option<i64>,
+        nodes: Option<&[i64]>,
         before: Option<i64>,
         limit: usize,
     ) -> Result<Value> {
@@ -756,6 +756,9 @@ impl Database {
                 "kinds names 1 to 16 kinds and limit is 1 to 256, or to 1024 with a pattern",
             );
         }
+        if nodes.is_some_and(|nodes| nodes.is_empty() || nodes.len() > 400) {
+            return fail_with("invalid_relation_page", "nodes names 1 to 400 entries");
+        }
         if pattern {
             if name.len() > 256 {
                 return fail_with(
@@ -763,10 +766,10 @@ impl Database {
                     "bot is a GLOB pattern of 1 to 256 bytes",
                 );
             }
-            if node.is_some() {
+            if nodes.is_some() {
                 return fail_with(
                     "invalid_relation_page",
-                    "node names an entry of one bot's history, not of a pattern's",
+                    "nodes names entries of one bot's history, not of a pattern's",
                 );
             }
             return self.relations_matching(name, kinds, before, limit);
@@ -775,9 +778,9 @@ impl Database {
         let bot = self.inspect(name)?;
         let rooms: Vec<(i64, i64)> = serde_json::from_str(&rooms(&self.conn, bot.bot_id)?)?;
         let before = before.unwrap_or(i64::MAX);
-        // Each bot's newest of each kind, by its index, or by the entry's
-        // when one entry's are asked for, merged.
-        let mut statement = self.conn.prepare_cached(&match node {
+        // Each bot's newest of each kind, by its index, or by the entries'
+        // when some entries' are asked for, merged.
+        let mut statement = self.conn.prepare_cached(&match nodes {
             None => format!(
                 "SELECT {RELATION} FROM relations WHERE bot_id=?1 AND kind=?2 AND id<?3
                     AND at IS NOT NULL ORDER BY id DESC LIMIT ?4"
@@ -789,7 +792,7 @@ impl Database {
                  ORDER BY id DESC LIMIT ?4"
             ),
         })?;
-        let page = node.map(|node| json!([node]).to_string());
+        let page = nodes.map(|nodes| json!(nodes).to_string());
         let mut found = Vec::new();
         for &(room, upto) in &rooms {
             let before = before.min(upto.saturating_add(1));
@@ -808,6 +811,22 @@ impl Database {
         let more = found.len() > limit;
         found.truncate(limit);
         let next = more.then(|| found.last().map(|relation| relation["id"].clone()));
+        // Each relation about the entries asked for is about each of them
+        // it was found by, as their `history_items` entries carry it.
+        let asked = match &page {
+            Some(page) => {
+                let mut keys = self.conn.prepare_cached(&format!(
+                    "WITH page(p) AS (SELECT value FROM json_each(?1)), {KEYS} SELECT p,k FROM keys"
+                ))?;
+                let mut by_key: HashMap<i64, Vec<i64>> = HashMap::new();
+                for row in keys.query_map([page], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? {
+                    let (entry, key) = row?;
+                    by_key.entry(key).or_default().push(entry);
+                }
+                Some(by_key)
+            }
+            None => None,
+        };
         let mut held = HashMap::new();
         let mut entries = HashMap::new();
         let mut relations = Vec::new();
@@ -821,6 +840,13 @@ impl Database {
                 continue;
             }
             let node = relation["node"].as_i64().unwrap_or_default();
+            if let Some(asked) = &asked {
+                for entry in asked.get(&node).into_iter().flatten() {
+                    relation["node"] = json!(entry);
+                    relations.push(relation.clone());
+                }
+                continue;
+            }
             let entry = match entries.get(&node) {
                 Some(entry) => *entry,
                 None => *entries.entry(node).or_insert(self.held_as(bot.head, node)?),
