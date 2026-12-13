@@ -5,6 +5,7 @@ pub mod approver;
 pub mod aws;
 pub mod clock;
 pub mod config;
+pub mod disk;
 pub mod env_file;
 pub mod files;
 pub mod hidden;
