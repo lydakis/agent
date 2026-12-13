@@ -240,8 +240,9 @@ fn open(store: &Path, path: &Path) -> io::Result<File> {
     file.try_lock().map_err(io::Error::other)?;
     let meta = file.metadata()?;
     // SAFETY: geteuid has no arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
     if !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.uid() != uid
         || meta.nlink() != 1
         || meta.mode() & 0o777 != 0o600
         || meta.len() > FILE_BYTES
