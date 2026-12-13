@@ -13191,6 +13191,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_that_hangs_up_while_its_history_waits_for_a_reader_is_never_read() {
+        use agent_runtime::store::{Who, asked_by};
+        let dir = scratch("hung-up-reads");
+        let (store, _publications) = Store::open_with(&dir.join("state.sqlite"), 1)
+            .await
+            .unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        requests(&mut service, vec![create("A", &dir)], &output).await;
+        let reads = || {
+            store.stats()["operations"]["history_nodes"]["count"]
+                .as_u64()
+                .unwrap_or(0)
+        };
+        // Every reader runs a read: a bot's, and the one more a person's
+        // read opens.
+        let mut releases = Vec::new();
+        let mut running = Vec::new();
+        for person in [false, true] {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (began, started) = tokio::sync::oneshot::channel::<()>();
+            let store = store.clone();
+            let read = async move {
+                store
+                    .read("running", move |_| {
+                        let _ = began.send(());
+                        let _ = held.recv();
+                        Ok(())
+                    })
+                    .await
+            };
+            running.push(tokio::spawn(async move {
+                match person {
+                    true => asked_by(Who::default(), read).await,
+                    false => read.await,
+                }
+            }));
+            started.await.unwrap();
+            releases.push(release);
+        }
+        let history = || Command::HistoryNodes {
+            bot: "A".into(),
+            from: None,
+            limit: None,
+            min_node: None,
+            oldest_first: false,
+        };
+        // A window asks for its history, which waits for a reader, and
+        // hangs up, as Esc during a held switch does.
+        let (daemon, _client) = tokio::io::duplex(1 << 16);
+        let window = Output::writer(daemon);
+        let asked = service.dispatch(history(), 1, &window, json!("h"), Bound::default());
+        let deferred = asked_by(Who::default(), asked).await;
+        assert_eq!(deferred.unwrap_err().code, "deferred");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        window.close();
+        let (asker, sent) = tokio::time::timeout(Duration::from_secs(1), service.lane.next())
+            .await
+            .expect("a hung-up window's read waits for no reader")
+            .unwrap();
+        assert_eq!((asker.session, sent), (1, false));
+        // The window opened again asks again, with every reader still busy.
+        let (daemon, client) = tokio::io::duplex(1 << 16);
+        let again = Output::writer(daemon);
+        let asked = service.dispatch(history(), 2, &again, json!("h"), Bound::default());
+        let deferred = asked_by(Who::default(), asked).await;
+        assert_eq!(deferred.unwrap_err().code, "deferred");
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        let (asker, sent) = tokio::time::timeout(Duration::from_secs(5), service.lane.next())
+            .await
+            .expect("the window opened again is answered")
+            .unwrap();
+        assert_eq!((asker.session, sent), (2, true));
+        let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(client));
+        let line = lines.next_line().await.unwrap().unwrap();
+        assert!(serde_json::from_str::<Value>(&line).unwrap()["result"]["nodes"].is_array());
+        // What ran finished; what waited for the window that hung up was
+        // never read.
+        for read in running {
+            read.await.unwrap().unwrap();
+        }
+        assert_eq!(reads(), 1);
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_slow_store_job_names_the_bot_and_program_that_asked() {
         let dir = scratch("asked");
         let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();

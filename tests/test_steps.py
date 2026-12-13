@@ -211,6 +211,40 @@ class DaemonStepTests(ModelFixture):
                       dict(calls=calls * 134)]:
             self.assertEqual(client.request('step_calls', bot='Lead', **asked)['error'], 'invalid_step_calls', asked)
 
+    def test_steps_full_of_quotes_are_bounded_as_they_are_sent(self):
+        client, turn = self.script()
+        # Each quote takes two bytes as sent, and an argument's, kept as
+        # JSON already, four: kept, the eight steps would fit one bound.
+        quoted = '"' * (40 * 1024)
+        for step in range(1, 9):
+            self.assertIn('result', self.step(client, turn, step=str(step), arguments={'text': quoted}))
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        nodes = client.request('history_nodes', bot='Lead', limit=64)['result']['nodes']
+        items = client.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+        [node] = [entry['node'] for entry in items if 'stepped' in entry]
+
+        def walk(page):
+            steps = list(page['steps'])
+            while page['next_after'] is not None:
+                page = client.request('step_calls', bot='Lead', node=node, call_id='script-0',
+                                      after=page['next_after'])['result']
+                self.assertTrue(page['steps'])
+                steps += page['steps']
+            return steps
+
+        alone = walk(client.request('step_calls', bot='Lead', node=node, call_id='script-0')['result'])
+        self.assertEqual([s['call_id'] for s in alone], [f'script-0/{n}' for n in range(1, 9)])
+        self.assertEqual(alone[0]['output'], quoted)
+        calls = [{'node': node, 'call_id': 'script-0'}, {'node': node, 'call_id': 'script-0'}]
+        read = client.request('step_calls', bot='Lead', calls=calls)
+        self.assertIn('result', read, read)
+        self.assertLess(len(json.dumps(read)), 1024 * 1024)
+        first, second = read['result']['calls']
+        self.assertTrue(first['steps'])
+        self.assertEqual(walk(first), alone)
+        self.assertEqual(walk(second), alone)
+
     def test_wait_and_history_run_as_steps_as_their_direct_calls(self):
         client, turn = self.script(tools='echo,shell,wait,history')
         started = self.step(client, turn, name='shell',

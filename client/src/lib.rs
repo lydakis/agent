@@ -773,6 +773,7 @@ impl Client {
     /// Every request waiting fails, and every later one. It waits on
     /// nothing, so a window can hang up as it is dropped.
     pub fn hang_up(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         match self.writer.try_lock() {
             // Let go of the write half without shutting it, so the socket
             // closes as the reader lets go of the read half: the daemon
@@ -1024,8 +1025,13 @@ mod tests {
     /// A daemon that greets, and answers a client's `stats` only after
     /// `count` notifications, numbered, as a replay ahead of a reply.
     async fn flooding(count: usize) -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("agent-flood-{}-{count}.sock", std::process::id()));
+        // Tests flood at once: each its own socket.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-flood-{}-{count}-{next}.sock",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         tokio::spawn(async move {

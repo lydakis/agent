@@ -792,6 +792,13 @@ impl Database {
                  ORDER BY id DESC LIMIT ?4"
             ),
         })?;
+        // Each entry once, however often it was asked for.
+        let nodes = nodes.map(|nodes| {
+            let mut nodes = nodes.to_vec();
+            nodes.sort_unstable();
+            nodes.dedup();
+            nodes
+        });
         let page = nodes.map(|nodes| json!(nodes).to_string());
         let mut found = Vec::new();
         for &(room, upto) in &rooms {
@@ -810,7 +817,7 @@ impl Database {
         found.sort_by_key(|relation| std::cmp::Reverse(relation["id"].as_i64()));
         let more = found.len() > limit;
         found.truncate(limit);
-        let next = more.then(|| found.last().map(|relation| relation["id"].clone()));
+        let mut next = more.then(|| found.last().and_then(|relation| relation["id"].as_i64()));
         // Each relation about the entries asked for is about each of them
         // it was found by, as their `history_items` entries carry it.
         let asked = match &page {
@@ -823,6 +830,10 @@ impl Database {
                     let (entry, key) = row?;
                     by_key.entry(key).or_default().push(entry);
                 }
+                for entries in by_key.values_mut() {
+                    entries.sort_unstable();
+                    entries.dedup();
+                }
                 Some(by_key)
             }
             None => None,
@@ -830,29 +841,46 @@ impl Database {
         let mut held = HashMap::new();
         let mut entries = HashMap::new();
         let mut relations = Vec::new();
+        // As many as fit in half a response, at least one: a page ends
+        // before the relation that would take it past, all its copies.
+        let (room, mut bytes, mut last) = (crate::output::MAX_EVENT / 2, 0, None);
         for mut relation in found {
+            let id = relation["id"].as_i64();
             let at = relation["at"].as_i64().unwrap_or_default();
             let seen = match held.get(&at) {
                 Some(seen) => *seen,
                 None => *held.entry(at).or_insert(self.holds_entry(bot.head, at)?),
             };
             if !seen {
+                last = id;
                 continue;
             }
             let node = relation["node"].as_i64().unwrap_or_default();
+            let mut copies = Vec::new();
             if let Some(asked) = &asked {
                 for entry in asked.get(&node).into_iter().flatten() {
                     relation["node"] = json!(entry);
-                    relations.push(relation.clone());
+                    copies.push(relation.clone());
                 }
-                continue;
+            } else {
+                let entry = match entries.get(&node) {
+                    Some(entry) => *entry,
+                    None => *entries.entry(node).or_insert(self.held_as(bot.head, node)?),
+                };
+                relation["node"] = json!(entry);
+                copies.push(relation);
             }
-            let entry = match entries.get(&node) {
-                Some(entry) => *entry,
-                None => *entries.entry(node).or_insert(self.held_as(bot.head, node)?),
-            };
-            relation["node"] = json!(entry);
-            relations.push(relation);
+            let mut size = 0;
+            for copy in &copies {
+                size += crate::output::encoded_len(copy)? + 1;
+            }
+            if !relations.is_empty() && bytes + size > room {
+                next = Some(last);
+                break;
+            }
+            bytes += size;
+            relations.append(&mut copies);
+            last = id;
         }
         snapshot.commit()?;
         Ok(json!({"relations":relations,"next_before":next.flatten()}))

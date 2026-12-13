@@ -21399,15 +21399,16 @@ impl Database {
     ) -> Result<Value> {
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
-        let page = self.steps_page(&bot, at, call_id, names, after, limit, STEP_PAGE_BYTES)?;
+        let page = self.steps_page(&bot, at, call_id, names, after, limit, None)?;
         snapshot.commit()?;
         Ok(json!({"steps":page.steps,"next_after":page.next}))
     }
     /// The first page of the steps of each of `calls`, a node of the
     /// bot's history and a call its item answers, as [`Database::step_calls`]
-    /// reads one, in one read: in the order asked, the pages sharing one
-    /// [`STEP_PAGE_BYTES`]. A call with steps the bound leaves no room
-    /// for has none here and `next_after` 0, which reads it from its first.
+    /// reads one, in one read: in the order asked, the pages and what names
+    /// them sharing one [`STEP_PAGE_BYTES`], as they are sent. A call with
+    /// steps the bound leaves no room for has none here and `next_after`
+    /// 0, which reads it from its first.
     pub fn calls_steps(
         &self,
         name: &str,
@@ -21423,21 +21424,24 @@ impl Database {
         let mut room = STEP_PAGE_BYTES;
         let mut pages = Vec::with_capacity(calls.len());
         for (node, call_id) in calls {
+            // What names the call's page, as long as it can be.
+            let mut named = json!({"node":node,"call_id":call_id,"steps":[],"next_after":i64::MIN});
+            room = room.saturating_sub(crate::output::encoded_len(&named)? + 1);
             let at = StepsOf::Node(*node);
-            let page = self.steps_page(&bot, at, call_id, names, None, limit, room)?;
-            // The first page may run past the bound by its one step.
-            room = room.saturating_sub(page.bytes);
-            pages.push(
-                json!({"node":node,"call_id":call_id,"steps":page.steps,"next_after":page.next}),
-            );
+            let page = self.steps_page(&bot, at, call_id, names, None, limit, Some(room))?;
+            room -= page.bytes;
+            named["steps"] = json!(page.steps);
+            named["next_after"] = json!(page.next);
+            pages.push(named);
         }
         snapshot.commit()?;
         Ok(json!({"calls":pages}))
     }
     /// A page of the steps call `call_id` ran, as [`Database::step_calls`]
-    /// says, of up to `room` bytes. The page holds at least one step only
-    /// when `room` is the whole bound: one of several read together may
-    /// hold none, `next_after` then where it starts.
+    /// says, of up to [`STEP_PAGE_BYTES`] as they are sent, at least one
+    /// step; or, one of several read together, of up to `room`, which may
+    /// hold none, `next_after` then where it starts. With no room left,
+    /// only whether there are steps is read.
     #[allow(clippy::too_many_arguments)]
     fn steps_page(
         &self,
@@ -21447,7 +21451,7 @@ impl Database {
         names: Option<&[String]>,
         after: Option<i64>,
         limit: usize,
-        room: usize,
+        room: Option<usize>,
     ) -> Result<StepsPage> {
         let head = bot.head;
         let turn = match at {
@@ -21479,16 +21483,30 @@ impl Database {
         let Some(turn) = turn else {
             return Ok(page);
         };
-        // A page may hold nothing only when it is not the whole bound.
-        let full = |bytes: usize, read: usize| bytes > room && (read > 0 || room < STEP_PAGE_BYTES);
+        // A page may hold nothing only when it is one of several.
+        let full = |bytes: usize, read: usize| match room {
+            Some(room) => bytes > room,
+            None => bytes > STEP_PAGE_BYTES && read > 0,
+        };
         let (from, to) = steps_range(call_id);
+        let names = names.map(|names| json!(names).to_string());
+        if room == Some(0) {
+            let some = self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM step_calls WHERE turn=?1 AND call_id>=?2 AND call_id<?3
+                        AND (?4 IS NULL OR name IN (SELECT value FROM json_each(?4)))",
+                )?
+                .exists(params![turn, from, to, names])?;
+            page.next = some.then(|| json!(0));
+            return Ok(page);
+        }
         let mut read = self.conn.prepare_cached(
             "SELECT id,call_id,name,arguments,output,failed FROM step_calls
              WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
                 AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
              ORDER BY id LIMIT ?5",
         )?;
-        let names = names.map(|names| json!(names).to_string());
         let rows = read.query_map(
             params![
                 turn,
@@ -21527,18 +21545,25 @@ impl Database {
                 page.next = resume(&read);
                 break;
             }
-            let size =
+            // What it holds, as few bytes as it can take as sent: past
+            // the room, it is not built.
+            let least =
                 step.len() + tool.len() + arguments.len() + output.as_ref().map_or(0, String::len);
-            if full(bytes + size, read.len()) {
+            if full(bytes + least, read.len()) {
                 page.next = resume(&read);
                 break;
             }
-            bytes += size;
             let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
             if let Some(output) = output {
                 kept["output"] = json!(output);
                 kept["failed"] = json!(failed.unwrap_or(false));
             }
+            let size = crate::output::encoded_len(&kept)? + 1;
+            if full(bytes + size, read.len()) {
+                page.next = resume(&read);
+                break;
+            }
+            bytes += size;
             read.push((kept, size));
         }
         let from = match at {
@@ -21558,7 +21583,9 @@ impl Database {
                 .and_then(|step| related.remove(step));
             let size = size
                 + match &relations {
-                    Some(relations) => serde_json::to_vec(relations)?.len(),
+                    Some(relations) => {
+                        crate::output::encoded_len(relations)? + r#","relations":"#.len()
+                    }
                     None => 0,
                 };
             if full(page.bytes + size, page.steps.len()) {

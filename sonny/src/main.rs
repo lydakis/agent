@@ -40174,6 +40174,22 @@ mod tests {
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "in order");
     }
 
+    #[tokio::test]
+    async fn an_opening_dropped_before_its_window_is_up_hangs_up() {
+        let client = daemon_answering_as_asked(|_| json!({})).await;
+        let defused = daemon_answering_as_asked(|_| json!({})).await;
+        // Esc while `/switch` held the screen drops the opening.
+        drop(HangUpUnlessOpened(Some(client.clone())));
+        let mut opened = HangUpUnlessOpened(Some(defused.clone()));
+        opened.0 = None;
+        drop(opened);
+        let asked = client.request("bots", json!({}));
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(1), asked).await;
+        assert!(failed.expect("a hung-up client asks nothing").is_err());
+        assert!(client.is_closed());
+        assert!(defused.request("bots", json!({})).await.is_ok());
+    }
+
     /// The newest page can hold no reply (a prompt and its calls): the
     /// older page read in after it gives `/copy` and `/parts` the newest
     /// reply it holds, but never one older than a reply already drawn or
