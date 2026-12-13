@@ -642,6 +642,74 @@ async fn speech_plays_and_the_person_speaking_over_it_flushes_it() {
 }
 
 #[tokio::test]
+async fn typing_silences_the_voice_and_drops_the_replies_waiting_to_be_told() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    run.seen().await;
+    run.seen().await;
+    let speech = |sample: i16| vec![sample; 2400];
+    let audio = |id: &str, sample: i16| {
+        json!({"audioOutput": {"contentId": id,
+            "content": B64.encode(crate::audio::to_bytes(&speech(sample)))}})
+    };
+    taken.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(audio("a", 7));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(speech(7)));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    // Told while Sonic talks, these wait; the person types.
+    let inject = |text: &str, reply| FromWindow::Inject {
+        text: text.into(),
+        reply,
+    };
+    run.window
+        .send(inject("[agent] Older answer.", true))
+        .unwrap();
+    run.window.send(inject("[ask] #1 Ship it?", false)).unwrap();
+    run.window.send(FromWindow::Typed).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    // The rest of the answer under way is not played; once it ends, the
+    // question goes in and the reply that waited does not.
+    taken.say(audio("a", 8));
+    taken.say(json!({"contentEnd": {"contentId": "a", "type": "AUDIO", "stopReason": "END_TURN"}}));
+    taken.next_not_audio().await;
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[ask] #1 Ship it?"
+    );
+    // What it says of the question is not played either: only the
+    // person's words bring the voice back, as Codex's.
+    taken.say(json!({"contentStart": {"contentId": "b", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(audio("b", 9));
+    taken.say(json!({"contentEnd": {"contentId": "b", "type": "AUDIO", "stopReason": "END_TURN"}}));
+    user_final(&taken, "u");
+    taken.say(json!({"textOutput": {"contentId": "u", "role": "USER", "content": "Ship it."}}));
+    taken.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "Ship it.".into()
+        }
+    );
+    taken.say(json!({"contentStart": {"contentId": "c", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(audio("c", 10));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(speech(10)));
+}
+
+#[tokio::test]
 async fn text_from_the_window_goes_in_as_the_person_s_and_mute_sends_silence() {
     let mut mock = mock(None).await;
     let mut run = run(&mock, Timing::default());
@@ -653,6 +721,7 @@ async fn text_from_the_window_goes_in_as_the_person_s_and_mute_sends_silence() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Tests pass.".into(),
+            reply: false,
         })
         .unwrap();
     let start = taken.next_not_audio().await;
@@ -693,7 +762,10 @@ async fn text_waits_while_sonic_answers_or_hears_the_person_then_goes_as_one_blo
     setup(&mut taken).await;
     run.seen().await;
     run.seen().await;
-    let inject = |text: &str| FromWindow::Inject { text: text.into() };
+    let inject = |text: &str| FromWindow::Inject {
+        text: text.into(),
+        reply: false,
+    };
     // Sonic answering: what the window sends waits, so it never cuts the
     // answer off.
     taken.say(
@@ -797,6 +869,7 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
     run.window
         .send(FromWindow::Inject {
             text: "[agent] All 40 pass.".into(),
+            reply: false,
         })
         .unwrap();
     first.next_not_audio().await;
@@ -868,6 +941,7 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Done.".into(),
+            reply: false,
         })
         .unwrap();
     second.next_not_audio().await;
@@ -891,7 +965,10 @@ async fn sonic_continuation_history_counts_the_formatted_words_against_its_byte_
     setup(&mut first).await;
     for text in ["old", "new"] {
         run.window
-            .send(FromWindow::Inject { text: text.into() })
+            .send(FromWindow::Inject {
+                text: text.into(),
+                reply: false,
+            })
             .unwrap();
         loop {
             if first.next_not_audio().await["event"]["textInput"]["content"] == text {
@@ -970,6 +1047,7 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Done.".into(),
+            reply: false,
         })
         .unwrap();
     for _ in 0..3 {
@@ -1603,6 +1681,7 @@ async fn a_second_start_is_passed_over_and_the_talk_goes_on() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Done.".into(),
+            reply: false,
         })
         .unwrap();
     first.next_not_audio().await;
@@ -1700,6 +1779,7 @@ async fn text_waits_until_the_speech_received_has_played() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Done.".into(),
+            reply: false,
         })
         .unwrap();
     let start = taken.next_not_audio().await;
@@ -1721,6 +1801,7 @@ async fn text_waits_until_the_speech_received_has_played() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Again.".into(),
+            reply: false,
         })
         .unwrap();
     taken.next_not_audio().await;

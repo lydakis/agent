@@ -217,6 +217,10 @@ pub struct Live {
     mic_resampled: Vec<f32>,
     muted: bool,
     speaking: bool,
+    /// The person typed: GPT-Live's speech is not played until it hears
+    /// the person, as Codex's speaker stays quiet until the voice answers
+    /// newer spoken input.
+    hushed: bool,
     /// When the speech sent to be played ends, as OpenAI asks the client
     /// to track: GPT-Live marks no end of what it says.
     played_by: Instant,
@@ -250,6 +254,7 @@ impl Live {
             mic_resampled: Vec::new(),
             muted: false,
             speaking: false,
+            hushed: false,
             played_by: Instant::now(),
             shown: None,
             meter: Meter::default(),
@@ -395,12 +400,23 @@ impl Live {
                             }
                             vec![event]
                         }
-                        FromWindow::Inject { text } => {
+                        FromWindow::Inject { text, .. } => {
                             let delegation = self.delegation.clone();
                             self.appends("commentary", delegation, &text)
                         }
                         FromWindow::ToolResult { id, content } => {
                             self.appends("thinking", Some(id), &content)
+                        }
+                        // Typing supersedes what the voice says, as Codex's:
+                        // its speech is cut off and nothing it goes on to
+                        // say is played until it hears the person, even what
+                        // it is told meanwhile. Codex tells GPT-Live nothing of
+                        // it, and neither does this.
+                        FromWindow::Typed => {
+                            self.hushed = true;
+                            self.saying.clear();
+                            self.barge_in();
+                            vec![]
                         }
                         FromWindow::Start(_) => {
                             note!("the window sent start again");
@@ -588,6 +604,7 @@ impl Live {
         let text = |key: &str| event[key].as_str().unwrap_or_default();
         match text("type") {
             "session.started" => return Next::Started,
+            "session.output_audio.delta" | "session.output_transcript.delta" if self.hushed => {}
             "session.output_audio.delta" => {
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text("delta"))
                 else {
@@ -608,8 +625,12 @@ impl Live {
                 // GPT-Live is full-duplex and emits no separate turn-interrupted
                 // event; non-empty input transcript while speech is playing
                 // means the person is speaking over it, so flush local audio.
-                if self.speaking && !delta.trim().is_empty() {
-                    self.barge_in();
+                // Words, not a sound the keys made, also end a hush.
+                if !delta.trim().is_empty() {
+                    self.hushed = false;
+                    if self.speaking {
+                        self.barge_in();
+                    }
                 }
                 self.words.push_back(Words {
                     start_ms: event["start_ms"].as_u64().unwrap_or(0),
