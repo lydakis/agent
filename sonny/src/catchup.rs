@@ -393,6 +393,39 @@ mod tests {
         assert!(paint(&mut window, &mut screen).contains("── new ─"));
     }
 
+    #[test]
+    fn a_reply_taller_than_the_view_is_read_once_its_last_row_shows() {
+        let mut window = Tracker::at(10);
+        window.reply(10, 10);
+        window.reply(24, 24);
+        let mut screen = Screen::default();
+        screen.push(vec![Line::default(), Line::from("• 10")]);
+        screen.mark_last(Mark::Opens);
+        screen.mark_last(Mark::Tag(Tag::End(10)));
+        let long = format!("• 24 {}", "word ".repeat(30));
+        screen.push(vec![Line::default(), Line::from(long)]);
+        screen.mark_last(Mark::Opens);
+        screen.mark_last(Mark::Tag(Tag::End(24)));
+        let area = Rect::new(0, 0, 20, 6);
+        let paint = |window: &mut Tracker, screen: &mut Screen| {
+            let mut buf = Buffer::empty(area);
+            screen.render(area, &mut buf, |_| None);
+            window.paint(screen, &mut buf, area, true);
+            window.finish(true);
+            buf.content.iter().map(|c| c.symbol()).collect::<String>()
+        };
+        // Its end shows but its opening was never seen: not read yet.
+        assert!(!paint(&mut window, &mut screen).contains("• 24"));
+        assert_eq!(window.through(), 10);
+        // Up to its opening, then down to its end, which is all that shows.
+        screen.scroll(isize::MAX);
+        assert!(paint(&mut window, &mut screen).contains("• 24"));
+        assert_eq!(window.through(), 10);
+        screen.latest();
+        assert!(!paint(&mut window, &mut screen).contains("• 24"));
+        assert_eq!(window.through(), 24);
+    }
+
     #[tokio::test]
     async fn the_cursor_survives_switches_but_never_crosses_an_identity_or_fork() {
         let home = std::env::temp_dir().join(format!("sonny-catchup-{}", std::process::id()));

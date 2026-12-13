@@ -1401,30 +1401,50 @@ impl Screen {
 
     /// Message starts and completed ends on the actual viewport, not
     /// the retained transcript. An end on a wrapped line counts only
-    /// once its last part is in view too. Never decorate a selection.
+    /// once its last part is in view too, even after its first part has
+    /// scrolled out of it. Never decorate a selection.
     pub fn boundaries(&self) -> impl Iterator<Item = (u16, Option<i64>, Option<i64>)> + '_ {
         let view = self.in_view();
         let shown = &self.shown[view.clone()];
-        shown.iter().enumerate().filter_map(move |(y, row)| {
-            if self.selection.is_some() {
-                return None;
-            }
+        let at = move |y: usize| {
             let over = y > 0 && shown[y - 1].is_over();
-            let y_at = self.area.y + (y - usize::from(over)) as u16;
-            match row.role {
-                Role::Begin(key) => Some((y_at, Some(key), None)),
-                Role::End(node) => {
-                    let complete = self.shown.get(view.end).is_none_or(|next| next.first)
-                        || shown[y + 1..].iter().any(|next| next.first);
-                    Some((
-                        y_at,
-                        (row.flags & FLAG_FIRST != 0).then_some(node),
-                        complete.then_some(node),
-                    ))
+            self.area.y + (y - usize::from(over)) as u16
+        };
+        // A reply's last line that wrapped in from above the view: it
+        // ends where its last part shows, its opening already scrolled by.
+        let carried = (self.selection.is_none() && shown.first().is_some_and(|row| !row.first))
+            .then(|| {
+                let owner = self.shown[..view.start].iter().rposition(|row| row.first)?;
+                let Role::End(node) = self.shown[owner].role else {
+                    return None;
+                };
+                let rest = shown.iter().position(|row| row.first);
+                let complete =
+                    rest.is_some() || self.shown.get(view.end).is_none_or(|next| next.first);
+                complete.then(|| (at(rest.unwrap_or(shown.len()) - 1), None, Some(node)))
+            })
+            .flatten();
+        carried
+            .into_iter()
+            .chain(shown.iter().enumerate().filter_map(move |(y, row)| {
+                if self.selection.is_some() {
+                    return None;
                 }
-                _ => None,
-            }
-        })
+                let y_at = at(y);
+                match row.role {
+                    Role::Begin(key) => Some((y_at, Some(key), None)),
+                    Role::End(node) => {
+                        let complete = self.shown.get(view.end).is_none_or(|next| next.first)
+                            || shown[y + 1..].iter().any(|next| next.first);
+                        Some((
+                            y_at,
+                            (row.flags & FLAG_FIRST != 0).then_some(node),
+                            complete.then_some(node),
+                        ))
+                    }
+                    _ => None,
+                }
+            }))
     }
 
     /// Back to the newest rows.
