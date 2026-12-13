@@ -55776,16 +55776,23 @@ mod tests {
         .await;
     }
 
+    async fn screen_context(hears: &mut std::os::unix::net::UnixStream, expected: &str) {
+        let event = told(hears).await;
+        assert_eq!(event["type"], "screen", "{event}");
+        assert_eq!(event["text"], expected);
+        assert_eq!(event["pending"], false);
+    }
+
     #[tokio::test]
-    async fn only_the_answer_to_what_the_person_said_is_told_to_the_voice_as_codex() {
+    async fn both_replies_reach_the_voice_but_only_the_spoken_one_asks_for_speech() {
         let mut app = app(replying("All 40 tests pass.").await);
         app.width = 80;
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
-        // A turn nothing spoken went to is not told; the one the person
-        // last spoke to is, as it ends.
+        // A turn nothing spoken went to is available without narration.
         app.voice.as_mut().unwrap().speaks = Some(2);
         reply_and_end(&mut app, 1, 4).await;
+        screen_context(&mut hears, "[agent] All 40 tests pass.").await;
         reply_and_end(&mut app, 2, 5).await;
         assert_eq!(
             told(&mut hears).await,
@@ -55794,7 +55801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_too_long_to_say_is_not_told_to_the_voice_as_codex() {
+    async fn an_answer_too_long_to_say_is_still_context() {
         let mut app = app(replying("unused").await);
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
@@ -55811,6 +55818,7 @@ mod tests {
         ))
         .await;
         app.voice.as_mut().unwrap().inject("next".into(), false);
+        screen_context(&mut hears, &format!("[agent] {long}a")).await;
         assert_eq!(told(&mut hears).await["text"], "next");
     }
 
@@ -55865,7 +55873,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typing_stops_the_voice_and_no_answer_is_told_until_the_person_speaks() {
+    async fn typing_stops_speech_but_the_exchange_is_available_before_another_word() {
         let client =
             daemon_answering(|_| json!({"message": 7, "turn": 7, "status": "accepted"})).await;
         let mut app = app(client);
@@ -55877,11 +55885,32 @@ mod tests {
         app.input.set("Run the tests");
         app.submit().await;
         // The voice stops talking as the person sends, before the daemon
-        // has the message, and nothing is told for the turn it joins.
+        // has the message. The prompt is not shared until accepted.
         assert_eq!(told(&mut hears).await, json!({"type": "typed"}));
+        screen_context(&mut hears, "[agent] Looking at the logs.").await;
+        let pending = told(&mut hears).await;
+        assert_eq!(pending["type"], "screen");
+        assert_eq!(pending["pending"], true);
+        assert_eq!(pending["text"], "");
         assert_eq!(app.voice.as_ref().unwrap().reply, None);
         app.beside_done().await;
+        screen_context(&mut hears, "[typed] Run the tests").await;
         assert_eq!(app.voice.as_ref().unwrap().speaks, None);
+        let prompt = turn_event("accepted", 7, json!({"node": 3}));
+        app.heard(prompt, Read {
+            items: vec![json!({"role":"user","content":[{"text":"Run the tests"}]})],
+            ..Read::default()
+        });
+        let answer = turn_event("message", 7, json!({"node": 4}));
+        app.heard(answer.clone(), Read {
+            items: vec![json!({"role":"assistant","content":[{"text":"All pass."}]})],
+            ..Read::default()
+        });
+        app.daemon(answer).await;
+        app.daemon(turn_event("turn_finished", 7, json!({"status":"completed"}))).await;
+        app.voice.as_mut().unwrap().inject("next".into(), false);
+        screen_context(&mut hears, "[agent] All pass.").await;
+        assert_eq!(told(&mut hears).await["text"], "next");
     }
 
     #[tokio::test]
@@ -56037,6 +56066,9 @@ mod tests {
         );
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
+        if !first_spoken {
+            screen_context(&mut hears, "[agent] Turn one's answer.").await;
+        }
         (app, hears)
     }
 
@@ -56112,6 +56144,7 @@ mod tests {
             ))
             .await;
             app.voice.as_mut().unwrap().inject("next".into(), false);
+            screen_context(&mut hears, "[agent] Shipped.").await;
             assert_eq!(told(&mut hears).await["text"], "next");
         }
     }
@@ -56142,6 +56175,8 @@ mod tests {
             json!({"status": "completed"}),
         ))
         .await;
+        screen_context(&mut hears, "[agent] Turn one's answer.").await;
+        screen_context(&mut hears, "[agent] Shipped.").await;
         assert_eq!(told(&mut hears).await["text"], "[agent] Shipped.");
     }
 
@@ -56155,6 +56190,7 @@ mod tests {
         ))
         .await;
         reply_and_end(&mut app, 5, 6).await;
+        screen_context(&mut hears, "[agent] Turn one's answer.").await;
         assert_eq!(told(&mut hears).await["text"], "[agent] Shipped.");
     }
 

@@ -384,6 +384,25 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     assert_eq!(thinking["type"], "session.thinking.append");
     assert_eq!(thinking["delegation_id"], "del_1");
     assert_eq!(thinking["content"], "sent");
+    // Even with a live delegation, the screen is shared context.
+    let exchange = format!("[typed] Which one?\n[agent] {}", "é".repeat(301));
+    run.window
+        .send(FromWindow::Screen {
+            text: exchange.clone(),
+            pending: false,
+            serial: 1,
+        })
+        .unwrap();
+    let mut received = String::new();
+    while received.len() < exchange.len() {
+        let event = session.next_not_audio().await;
+        assert_eq!(event["type"], "session.thinking.append");
+        assert_eq!(event["delegation_id"], Value::Null);
+        let part = event["content"].as_str().unwrap();
+        assert!(part.len() <= live::APPEND_BYTES);
+        received.push_str(part);
+    }
+    assert_eq!(received, exchange);
     let reply = format!("[agent] {}", "é".repeat(300));
     run.window
         .send(FromWindow::Inject {
@@ -898,6 +917,32 @@ async fn past_its_events_a_stalled_writer_makes_the_next_wait() {
 /// The real session with its writer held and speech playing: the window's
 /// append waits, a ping is read, and the person's first words flush the
 /// speaker before the writer moves; once it does, everything goes, in order.
+#[tokio::test]
+async fn a_screen_burst_behind_a_held_writer_cannot_hold_the_speaker_open() {
+    let (port, mut taken) = mock(None).await;
+    let gate = Arc::new(Gate::default());
+    let mut run = run_gated(port, Some(gate.clone()));
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    gate.close();
+    // More than twice the writer's non-mic capacity. The screen must
+    // yield to playback controls, even before a single seat is freed.
+    for serial in 1..=20 {
+        run.window
+            .send(FromWindow::Screen {
+                text: "q".repeat(4000),
+                serial,
+                pending: false,
+            })
+            .unwrap();
+    }
+    run.window.send(FromWindow::Typed).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    gate.open();
+    let first = session.next_not_audio().await;
+    assert_eq!(first["type"], "session.thinking.append");
+    assert!(first["delegation_id"].is_null());
+}
+
 #[tokio::test]
 async fn a_held_writer_never_holds_the_person_s_words() {
     let (port, mut taken) = mock(None).await;
