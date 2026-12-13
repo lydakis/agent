@@ -3821,6 +3821,9 @@ pub struct Shared {
     resolved: std::sync::Mutex<HashMap<Box<str>, ToolList>>,
     /// A turn of a bot with packed items ended: packing unpacks them.
     woken: tokio::sync::Notify,
+    /// The store left its history index unopened as it opened (one it
+    /// could not set aside whole): readers walk without attaching it.
+    index_unopened: std::sync::atomic::AtomicBool,
 }
 /// One running turn's verdicts and answers the worker holds, as `Live`
 /// keeps them.
@@ -3958,6 +3961,10 @@ impl Identities {
 /// miss cliff.
 const IDENTITIES: usize = 8192;
 impl Shared {
+    /// Readers opened from now on leave the history index unattached.
+    pub fn leave_index_unopened(&self) {
+        (self.index_unopened).store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Until a turn of a bot with packed items ends (at once if one has
     /// since this was last awaited).
     pub async fn woken(&self) {
@@ -5074,7 +5081,9 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
-        super::history_index::attach_reader(&conn)?;
+        if !(shared.index_unopened).load(std::sync::atomic::Ordering::Relaxed) {
+            super::history_index::attach_reader(&conn)?;
+        }
         conn.execute_batch(&format!(
             "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;
@@ -15762,7 +15771,9 @@ impl Database {
         // one written since is in the rows.
         let held = self.held_view();
         let mut statement = self.conn.prepare_cached(
-            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent
+            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent,
+                    a.process IS NULL AND EXISTS(SELECT 1 FROM events e WHERE e.turn=a.turn
+                      AND e.kind='yield_asked' AND json_extract(e.data,'$.call_id')=a.call_id)
              FROM answers a
              JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
@@ -15793,6 +15804,11 @@ impl Database {
             // One a command made names the call or step that launched it.
             if let Some(parent) = r.get::<_, Option<String>>(9)? {
                 entry["parent"] = parent.into();
+            }
+            // One its client was asked to yield and has not yet, so a
+            // client that missed the ask still yields it.
+            if r.get::<_, bool>(10)? {
+                entry["yield_asked"] = true.into();
             }
             let size = crate::output::encoded_len(&entry)? + 1;
             if listed.len() == limit || (!listed.is_empty() && bytes + size > 256 * 1024) {

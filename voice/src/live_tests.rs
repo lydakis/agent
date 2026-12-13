@@ -822,6 +822,7 @@ fn stalled(seats: usize) -> (live::LiveConn, mpsc::UnboundedReceiver<live::LiveU
     let conn = live::LiveConn {
         up,
         mic: Arc::new(tokio::sync::Semaphore::new(seats)),
+        events: Arc::new(tokio::sync::Semaphore::new(live::EVENTS)),
         down,
         tasks: [tokio::spawn(async {}), tokio::spawn(async {})],
     };
@@ -859,13 +860,39 @@ async fn a_stalled_writer_keeps_the_window_s_events_in_order() {
     assert!(conn.send_mic(&[1]));
     let first = json!({"type": "session.commentary.append", "content": "one"});
     let second = json!({"type": "session.commentary.append", "content": "two"});
-    assert!(conn.send(&first));
+    assert!(conn.send(&first).await);
     assert!(conn.send_mic(&[2]));
-    assert!(conn.send(&second));
+    assert!(conn.send(&second).await);
     assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
     assert_eq!(written(&mut pending), first.to_string());
     assert_eq!(written(&mut pending), second.to_string());
     assert!(pending.is_empty());
+}
+
+/// As Codex's text queue: past `EVENTS` events waiting, the next waits
+/// until one is written, and a writer that ends lets it go, refused.
+#[tokio::test]
+async fn past_its_events_a_stalled_writer_makes_the_next_wait() {
+    let (conn, mut pending) = stalled(1);
+    let event = |n: usize| json!({"type": "session.commentary.append", "content": n.to_string()});
+    for n in 0..live::EVENTS {
+        assert!(conn.send(&event(n)).await);
+    }
+    let next = event(live::EVENTS);
+    let waits = tokio::time::timeout(Duration::from_millis(50), conn.send(&next)).await;
+    assert!(waits.is_err());
+    assert_eq!(written(&mut pending), event(0).to_string());
+    assert!(conn.send(&next).await);
+    let last = event(live::EVENTS + 1);
+    let send = conn.send(&last);
+    tokio::pin!(send);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut send)
+            .await
+            .is_err()
+    );
+    drop(pending);
+    assert!(!send.await);
 }
 
 /// The real session with its writer held and speech playing: the window's
