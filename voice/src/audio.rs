@@ -2,6 +2,8 @@
 //! machine the audio half runs on: echo-cancelled mic frames up (16 kHz,
 //! 512 samples, 32 ms), speech down (24 kHz), and a few words of control.
 use crate::log::note;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -292,7 +294,7 @@ impl AudioLink {
 /// carried beside, so a full pipe one way never holds up the other.
 struct Leg {
     said: mpsc::Receiver<FromAudio>,
-    tell: mpsc::UnboundedSender<ToAudio>,
+    tell: RemoteSender,
 }
 
 impl Leg {
@@ -316,7 +318,7 @@ impl Leg {
                 .kill_on_drop(true),
         )
         .map_err(|e| ("device_lost", format!("{program}: {e}")))?;
-        let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(("device_lost", format!("{program}: no pipes")));
         };
         let (tx, said) = mpsc::channel(256);
@@ -329,46 +331,78 @@ impl Leg {
                 }
             }
         });
-        let (tell, mut told) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            // A write that fails is a leg that ended: its read says so.
-            // A `Flush` preempts any unsent `Speak` chunks queued ahead of it
-            // so barge-in cuts remote playback immediately.
-            let mut pending = std::collections::VecDeque::new();
-            while let Some(first) = told.recv().await {
-                enqueue_to_audio(&mut pending, first);
-                while let Ok(next) = told.try_recv() {
-                    enqueue_to_audio(&mut pending, next);
-                }
-                while let Some(to) = pending.pop_front() {
-                    while let Ok(next) = told.try_recv() {
-                        enqueue_to_audio(&mut pending, next);
-                    }
-                    if matches!(to, ToAudio::Speak(_))
-                        && pending.iter().any(|item| matches!(item, ToAudio::Flush))
-                    {
-                        continue;
-                    }
-                    if pipe::write(&mut stdin, &pipe::encode_to(&to))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        });
+        let (tell, writer) = remote_queue();
+        tokio::spawn(writer.write_to(stdin));
         Ok(Leg { said, tell })
     }
 }
 
-/// Queues `item`, dropping any unsent `Speak` chunks ahead of a `Flush` while
-/// preserving control ordering (`Mute`) and any speech queued after the flush.
-fn enqueue_to_audio(pending: &mut std::collections::VecDeque<ToAudio>, item: ToAudio) {
-    if matches!(item, ToAudio::Flush) {
-        pending.retain(|queued| !matches!(queued, ToAudio::Speak(_)));
+/// One FIFO per leg. The sole sender announces a Flush before queueing it,
+/// so the writer knows whether speech at the head has already been cut off
+/// without draining or searching the tail. No extra field on each chunk.
+struct RemoteSender {
+    commands: mpsc::UnboundedSender<ToAudio>,
+    flushes: Arc<AtomicUsize>,
+}
+
+struct RemoteWriter {
+    commands: mpsc::UnboundedReceiver<ToAudio>,
+    flushes: Arc<AtomicUsize>,
+}
+
+fn remote_queue() -> (RemoteSender, RemoteWriter) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let sender = RemoteSender {
+        commands: tx,
+        flushes: flushes.clone(),
+    };
+    let writer = RemoteWriter {
+        commands: rx,
+        flushes,
+    };
+    (sender, writer)
+}
+
+impl RemoteSender {
+    fn send(&mut self, to: ToAudio) {
+        if matches!(to, ToAudio::Flush) {
+            self.flushes.fetch_add(1, Ordering::Release);
+        }
+        // No await between announcing a Flush and sending it. A failed
+        // send means this leg's only reader (and counter user) is gone.
+        let _ = self.commands.send(to);
     }
-    pending.push_back(item);
+}
+
+impl RemoteWriter {
+    async fn next(&mut self) -> Option<ToAudio> {
+        // recv cooperatively yields even while skipping a long stale run.
+        while let Some(to) = self.commands.recv().await {
+            match to {
+                ToAudio::Speak(_) if self.flushes.load(Ordering::Acquire) != 0 => continue,
+                ToAudio::Flush => {
+                    self.flushes.fetch_sub(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            return Some(to);
+        }
+        None
+    }
+
+    async fn write_to(mut self, mut stdin: impl tokio::io::AsyncWrite + Unpin) {
+        // Once selected, finish the frame even if a Flush arrives mid-write.
+        // A failed write ends this leg; its read says so.
+        while let Some(to) = self.next().await {
+            if pipe::write(&mut stdin, &pipe::encode_to(&to))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// Carries frames between the session's `end` and the audio command's
@@ -412,7 +446,7 @@ async fn carry(
                             if let ToAudio::Mute(on) = to {
                                 muted = on;
                             }
-                            let _ = leg.tell.send(to);
+                            leg.tell.send(to);
                         }
                         None => return,
                     }
@@ -448,10 +482,10 @@ async fn carry(
             }
         }
         leg = Leg::open(&argv, &opening).map_err(|(_, why)| format!("it didn't start: {why}"));
-        if let Ok(leg) = &leg
+        if let Ok(leg) = &mut leg
             && muted
         {
-            let _ = leg.tell.send(ToAudio::Mute(true));
+            leg.tell.send(ToAudio::Mute(true));
         }
     }
 }
@@ -734,22 +768,73 @@ mod tests {
         assert_eq!(pipe::read_from(&mut huge.as_slice()).await, None);
     }
 
-    #[test]
-    fn flush_preempts_queued_speak_chunks_while_preserving_mute_and_post_flush_speech() {
-        let mut pending = std::collections::VecDeque::new();
-        enqueue_to_audio(&mut pending, ToAudio::Speak(vec![1, 2]));
-        enqueue_to_audio(&mut pending, ToAudio::Mute(true));
-        enqueue_to_audio(&mut pending, ToAudio::Speak(vec![3, 4]));
-        enqueue_to_audio(&mut pending, ToAudio::Flush);
-        enqueue_to_audio(&mut pending, ToAudio::Speak(vec![5, 6]));
-        assert_eq!(
-            pending.into_iter().collect::<Vec<_>>(),
-            vec![
-                ToAudio::Mute(true),
-                ToAudio::Flush,
-                ToAudio::Speak(vec![5, 6]),
-            ]
-        );
+    #[tokio::test]
+    async fn flush_preempts_queued_speak_chunks_while_preserving_mute_and_post_flush_speech() {
+        let (mut tell, mut writer) = remote_queue();
+        tell.send(ToAudio::Speak(vec![1, 2]));
+        tell.send(ToAudio::Mute(true));
+        tell.send(ToAudio::Speak(vec![3, 4]));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![5, 6]));
+        drop(tell);
+        assert_eq!(writer.next().await, Some(ToAudio::Mute(true)));
+        assert_eq!(writer.next().await, Some(ToAudio::Flush));
+        assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![5, 6])));
+        assert_eq!(writer.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn remote_speech_takes_one_command_per_chunk_without_looking_ahead() {
+        let (mut tell, mut writer) = remote_queue();
+        for sample in 0..1024 {
+            tell.send(ToAudio::Speak(vec![sample]));
+        }
+        // The channel has no peek or scan. Each call must leave the entire
+        // tail there, even as more speech keeps coming.
+        for sample in 0..1024 {
+            tell.send(ToAudio::Speak(vec![1024 + sample]));
+            assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![sample])));
+            assert_eq!(writer.commands.len(), 1024);
+        }
+        drop(tell);
+        for sample in 1024..2048 {
+            assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![sample])));
+            assert_eq!(writer.commands.len(), 2047 - sample as usize);
+        }
+        assert_eq!(writer.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn remote_flushes_during_a_write_spare_only_the_started_frame_and_new_speech() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut tell, writer) = remote_queue();
+        let (mut reader, pipe) = tokio::io::duplex(1);
+        tell.send(ToAudio::Speak(vec![1]));
+        tell.send(ToAudio::Speak(vec![2]));
+        let writing = tokio::spawn(writer.write_to(pipe));
+        // One byte crossed. The first frame must finish, but its writer
+        // cannot take another command until we read the rest.
+        let mut bytes = vec![reader.read_u8().await.unwrap()];
+        tell.send(ToAudio::Mute(true));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![3]));
+        tell.send(ToAudio::Mute(false));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![4]));
+        drop(tell);
+        reader.read_to_end(&mut bytes).await.unwrap();
+        writing.await.unwrap();
+        let expected = [
+            ToAudio::Speak(vec![1]),
+            ToAudio::Mute(true),
+            ToAudio::Flush,
+            ToAudio::Mute(false),
+            ToAudio::Flush,
+            ToAudio::Speak(vec![4]),
+        ];
+        let wire: Vec<_> = expected.iter().flat_map(pipe::encode_to).collect();
+        assert_eq!(bytes, wire);
     }
 
     /// Cost of reading 1,000 one-second (48 KiB) PCM frames from the audio pipe.

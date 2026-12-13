@@ -26,6 +26,7 @@ Run from the repo root after `cargo build --release --bin agent --bin sonny`:
 """
 import argparse
 import asyncio
+from concurrent.futures import Future
 import fcntl
 import json
 import os
@@ -50,6 +51,7 @@ class Tap:
     def __init__(self, daemon, path):
         self.daemon, self.path = str(daemon), str(path)
         self.ops, self.sent, self.read, self.lines = {}, 0, 0, 0
+        self.observer = None
         self.ready = threading.Event()
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.serve, daemon=True).start()
@@ -58,15 +60,19 @@ class Tap:
     def serve(self):
         asyncio.set_event_loop(self.loop)
 
-        async def pipe(reader, writer, upward):
+        async def pipe(reader, writer, upward, witness):
             try:
                 while line := await reader.readline():
                     if upward:
                         self.sent += len(line)
                         try:
-                            op = json.loads(line).get('op', '?')
+                            request = json.loads(line)
                         except ValueError:
-                            op = '?'
+                            request = {}
+                        op = request.get('op', '?')
+                        if witness is not None and witness.start is self.observer:
+                            witness.request(request)
+                        del request
                         self.ops[op] = self.ops.get(op, 0) + 1
                         if os.environ.get('SS_TAP_LOG'):
                             with open(os.environ['SS_TAP_LOG'], 'a') as log:
@@ -74,6 +80,8 @@ class Tap:
                     else:
                         self.read += len(line)
                         self.lines += 1
+                        if witness is not None and witness.start is self.observer:
+                            witness.reply(line)
                     writer.write(line)
                     await writer.drain()
             except (ConnectionError, asyncio.LimitOverrunError, ValueError):
@@ -82,8 +90,9 @@ class Tap:
                 writer.close()
 
         async def client(reader, writer):
+            witness = self.observer.connection() if self.observer is not None else None
             up_reader, up_writer = await asyncio.open_unix_connection(self.daemon, limit=64 << 20)
-            await asyncio.gather(pipe(reader, up_writer, True), pipe(up_reader, writer, False))
+            await asyncio.gather(pipe(reader, up_writer, True, witness), pipe(up_reader, writer, False, witness))
 
         async def main():
             await asyncio.start_unix_server(client, self.path, limit=64 << 20)
@@ -94,6 +103,17 @@ class Tap:
 
     def counts(self):
         return dict(self.ops), self.sent, self.read
+
+    def observe(self, observer):
+        """Switch observation of new connections at an exact count boundary."""
+        boundary = Future()
+
+        def switch():
+            self.observer = observer
+            boundary.set_result(self.counts())
+
+        self.loop.call_soon_threadsafe(switch)
+        return boundary.result(timeout=5)
 
 
 class Terminal(pyte.Screen):

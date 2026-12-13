@@ -640,9 +640,26 @@ and the SQLite virtual machine steps of every statement the daemon ran
 statement's steps counted). It fails when a measure grows from N to 4N that
 `KNOWN` does not name, when a known one grows past its recorded ratio by a
 quarter or stops growing (so the list stays true), and when the window asks
-for an op `DECLARED` does not hold. Counts do not move with the machine,
-so it has no millisecond threshold. The Perf workflow runs it on every
-pull request that touches `src/` or `sonny/`.
+for an op `DECLARED` does not hold. There is no millisecond threshold.
+The Perf workflow runs it on every pull request that touches `src/` or
+`sonny/`.
+
+Which calls land in a step can move with scheduling. On the same startup
+code the small store made 6, 7 or 8 `bots` requests while the store four
+times its size made 14. At 6→14 the measured ratio exceeds the existing
+1.86 × 1.25 bound. The old totals cannot identify the varying call.
+The counted start now retains the op counts and bytes at the original
+boundary (conversation, composer and quiet CPU). The readiness flags
+are read separately just **after** that snapshot. The step waits for the
+idle status bar and store-wide startup reads before advancing to Projects.
+On this fixture one connection must finish the fleet, active and flagged
+walks, in any order, each through its terminal page. The tap correlates
+replies by connection and request id. It emits counts by request shape,
+not rows or cursors. Missing or broken evidence fails the run. The gate
+still counts every request through the end of the step; the diagnostic
+never subtracts a call or raises a bound. This is not proof of quiescence
+of every background task. The separate timed run retains its original
+display boundary.
 
 The stores come from `bench.store_gen`: a seed grown by the daemon itself
 (projects with a lead and tasks, the synthetic model's replies, asks
