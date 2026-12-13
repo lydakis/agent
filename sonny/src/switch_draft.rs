@@ -436,6 +436,10 @@ impl Opening {
             let rows = self.draft.input.layout(super::typed(width));
             let (at, x) = self.draft.input.cursor(&rows);
             let room = usize::from(bottom.pad.saturating_sub(4)).min(super::COMPOSER_ROWS);
+            if room == 0 {
+                // No row for the composer on a screen this short.
+                return Ok(());
+            }
             let start = (at + 1).saturating_sub(room);
             let shown = &rows[start..rows.len().min(start + room)];
             let (on, reach) = self.reach.get();
@@ -979,6 +983,15 @@ mod tests {
         let at = rows.iter().position(|r| r.contains("› one")).unwrap();
         assert_eq!(at, 17, "{rows:#?}");
         assert_eq!(rows[at - 3].trim(), "reading beta.lead…");
+    }
+
+    #[test]
+    fn a_screen_with_no_row_for_the_composer_paints_nothing() {
+        let mut opening = Opening::new("beta.lead".into(), Draft::default());
+        opening.edit(Event::Paste("one".into()));
+        let mut term = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        opening.paint(term.backend_mut()).unwrap();
+        assert!((0..6).all(|y| row(&term, y).trim().is_empty()));
     }
 
     #[test]
