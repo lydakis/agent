@@ -11045,10 +11045,22 @@ fn with_a_bad_index() -> (Searches, Value, std::path::PathBuf) {
 
 const BAD: [u8; 4096] = [0x55; 4096];
 
+type Publications = tokio::sync::mpsc::Receiver<agent_runtime::store::Publication>;
+
+/// Wait for the writer to finish closing its connection and index thread
+/// before a reopen or teardown can touch their files.
+async fn close_store(store: Store, mut publications: Publications) {
+    drop(store);
+    let closed = async { while publications.recv().await.is_some() {} };
+    tokio::time::timeout(std::time::Duration::from_secs(10), closed)
+        .await
+        .expect("the store is still held elsewhere");
+}
+
 /// Open the store and search it: a broken derivative must never strand an
 /// intact store, and its searches find what they did.
-async fn searched(searches: &Searches, expected: &Value) -> Store {
-    let (store, _publications) = Store::open(&searches.path).await.unwrap();
+async fn searched(searches: &Searches, expected: &Value) -> (Store, Publications) {
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
     let found = store
         .read("history_search", |db| {
             db.history_search("Bob", "needle", None, false)
@@ -11056,7 +11068,7 @@ async fn searched(searches: &Searches, expected: &Value) -> Store {
         .await
         .unwrap();
     assert_eq!(&found, expected);
-    store
+    (store, publications)
 }
 
 /// A fresh index, built in the background: it reads and has indexed.
@@ -11113,7 +11125,7 @@ async fn a_bad_index_header_is_kept_aside_and_built_again() {
     let open = std::fs::Permissions::from_mode(0o644);
     std::fs::set_permissions(&index, open.clone()).unwrap();
     std::fs::set_permissions(searches.path.with_file_name("state.sqlite-index-wal"), open).unwrap();
-    let _store = searched(&searches, &expected).await;
+    let (store, publications) = searched(&searches, &expected).await;
     built_again(&index).await;
     assert_eq!(
         beside(&searches),
@@ -11138,6 +11150,7 @@ async fn a_bad_index_header_is_kept_aside_and_built_again() {
     assert_eq!(mode(aside.join("state.sqlite-index")), 0o600);
     assert_eq!(mode(aside.join("state.sqlite-index-wal")), 0o600);
     assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+    close_store(store, publications).await;
 }
 
 #[tokio::test]
@@ -11146,7 +11159,7 @@ async fn a_folder_already_set_aside_is_never_replaced() {
     let taken = searches.path.with_file_name("state.sqlite-index.damaged-1");
     std::fs::create_dir(&taken).unwrap();
     std::fs::write(taken.join("sentinel"), b"earlier").unwrap();
-    let _store = searched(&searches, &expected).await;
+    let (store, publications) = searched(&searches, &expected).await;
     built_again(&history_index::path(&searches.path)).await;
     assert_eq!(
         beside(&searches),
@@ -11157,6 +11170,7 @@ async fn a_folder_already_set_aside_is_never_replaced() {
     );
     assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"earlier");
     assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+    close_store(store, publications).await;
 }
 
 /// A part that can't be moved as a file of the store's owner stops the
@@ -11174,13 +11188,13 @@ async fn a_wal_or_shared_memory_that_cannot_move_leaves_the_index_unopened() {
         let elsewhere = searches.path.with_file_name("elsewhere");
         std::fs::write(&elsewhere, b"left alone").unwrap();
         std::os::unix::fs::symlink(&elsewhere, &odd).unwrap();
-        let store = searched(&searches, &expected).await;
+        let (store, publications) = searched(&searches, &expected).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(std::fs::read(&index).unwrap(), BAD, "{part}");
         assert!(std::fs::symlink_metadata(&odd).unwrap().is_symlink());
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"left alone");
         assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-        drop(store);
+        close_store(store, publications).await;
     }
 }
 
@@ -11195,12 +11209,13 @@ async fn a_wal_left_without_its_index_is_kept_aside() {
         b"stale",
     )
     .unwrap();
-    let _store = searched(&searches, &expected).await;
+    let (store, publications) = searched(&searches, &expected).await;
     built_again(&index).await;
     assert_eq!(
         beside(&searches),
         ["state.sqlite-index.damaged-1/state.sqlite-index-wal"]
     );
+    close_store(store, publications).await;
 }
 
 /// The device and inode the store's record of a move names it by.
@@ -11220,7 +11235,7 @@ async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
     std::fs::create_dir(&aside).unwrap();
     std::fs::write(aside.join("state.sqlite-index-wal"), b"moved first").unwrap();
     std::fs::write(&record, format!("{} 1\n", store_id(&searches))).unwrap();
-    let _store = searched(&searches, &expected).await;
+    let (store, publications) = searched(&searches, &expected).await;
     built_again(&history_index::path(&searches.path)).await;
     assert_eq!(
         beside(&searches),
@@ -11235,6 +11250,7 @@ async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
     );
     assert!(!record.exists());
     assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+    close_store(store, publications).await;
 }
 
 /// A record that is not plainly this store's (another store's, a folder
@@ -11278,13 +11294,13 @@ async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
                 assert_eq!(made, 0);
             }
         }
-        let store = searched(&searches, &expected).await;
+        let (store, publications) = searched(&searches, &expected).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(std::fs::read(&index).unwrap(), BAD, "{case}");
         assert!(beside(&searches).is_empty(), "{case}");
         assert!(std::fs::symlink_metadata(&record).is_ok(), "{case}");
         assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-        drop(store);
+        close_store(store, publications).await;
     }
 }
 
@@ -11325,7 +11341,7 @@ async fn an_index_part_not_plainly_the_owner_s_file_keeps_its_mode() {
         } else {
             std::os::unix::fs::symlink(&elsewhere, &odd).unwrap();
         }
-        let store = searched(&searches, &expected).await;
+        let (store, publications) = searched(&searches, &expected).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let mode = |place: &std::path::Path| {
             std::fs::symlink_metadata(place)
@@ -11350,7 +11366,7 @@ async fn an_index_part_not_plainly_the_owner_s_file_keeps_its_mode() {
         }
         assert!(beside(&searches).is_empty(), "{case}");
         assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-        drop(store);
+        close_store(store, publications).await;
     }
 }
 
@@ -11368,7 +11384,7 @@ async fn a_record_cut_off_while_written_is_never_read() {
     let sentinel = searches.path.with_file_name("state.sqlite-index.aside.new");
     std::fs::write(&sentinel, b"the person's too").unwrap();
     std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let _store = searched(&searches, &expected).await;
+    let (store, publications) = searched(&searches, &expected).await;
     built_again(&history_index::path(&searches.path)).await;
     assert_eq!(
         beside(&searches),
@@ -11391,6 +11407,7 @@ async fn a_record_cut_off_while_written_is_never_read() {
             .exists()
     );
     assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
+    close_store(store, publications).await;
 }
 
 /// A healthy index stays where it is, whatever else is named like a
@@ -11414,7 +11431,7 @@ async fn a_healthy_index_leaves_folders_named_alike_alone() {
     std::fs::write(alike.join("incomplete"), b"theirs").unwrap();
     std::fs::write(alike.join("sentinel"), b"theirs too").unwrap();
     std::fs::set_permissions(&alike, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let _store = searched(&searches, &expected).await;
+    let (store, publications) = searched(&searches, &expected).await;
     assert_eq!(std::fs::read(&index).unwrap(), healthy);
     assert_eq!(std::fs::read(alike.join("incomplete")).unwrap(), b"theirs");
     assert_eq!(
@@ -11429,6 +11446,7 @@ async fn a_healthy_index_leaves_folders_named_alike_alone() {
             .with_file_name("state.sqlite-index.aside")
             .exists()
     );
+    close_store(store, publications).await;
 }
 
 #[tokio::test]
@@ -11489,7 +11507,7 @@ async fn a_store_keeps_its_history_index_in_the_background() {
         );
     }
     drop(db);
-    let (store, _publications) = Store::open(&searches.path).await.unwrap();
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
     let index = history_index::path(&searches.path);
     let mode = std::fs::metadata(&index).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "{mode:o}");
@@ -11515,7 +11533,7 @@ async fn a_store_keeps_its_history_index_in_the_background() {
         .await
         .unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 5);
-    drop(store);
+    close_store(store, publications).await;
 }
 
 #[test]
@@ -28447,7 +28465,7 @@ fn shrinkable_store() -> (Scratch, std::path::PathBuf, Vec<i64>, Vec<Value>) {
 #[tokio::test]
 async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
     let (_root, path, turns, before) = shrinkable_store();
-    let (store, _publications) = Store::open(&path).await.unwrap();
+    let (store, publications) = Store::open(&path).await.unwrap();
     let now = epoch_now() as i64;
     let plan = store.shrink_plan(now, |_| Some(u64::MAX)).await.unwrap();
     assert_eq!(plan.found.due_bots, 1);
@@ -28491,7 +28509,7 @@ async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
     // Nothing left to pack: a second shrink packs nothing.
     let again = store.shrink(now, |_| Some(u64::MAX)).await.unwrap();
     assert_eq!((again.packed_bots, again.packed_items), (0, 0));
-    drop(store);
+    close_store(store, publications).await;
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let reads = every_read(&mut db, "Bob", &turns);
     let carol = (written.iter())
@@ -28522,7 +28540,7 @@ async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
 #[tokio::test]
 async fn a_shrink_without_room_is_refused_and_changes_nothing() {
     let (_root, path, _, _) = shrinkable_store();
-    let (store, _publications) = Store::open(&path).await.unwrap();
+    let (store, publications) = Store::open(&path).await.unwrap();
     let now = epoch_now() as i64;
     let file = || std::fs::read(&path).unwrap();
     let before = file();
@@ -28545,7 +28563,7 @@ async fn a_shrink_without_room_is_refused_and_changes_nothing() {
         .unwrap();
     assert_eq!(packed, 0);
     assert_eq!(file(), before);
-    drop(store);
+    close_store(store, publications).await;
 }
 
 /// What a client reads of a bot's history, every way it can.
