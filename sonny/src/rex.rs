@@ -622,14 +622,17 @@ if out is not None:
     print(json.dumps(out))
 "#;
 
-    fn fake(name: &str, state: serde_json::Value) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("sonny-rex-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn fake(
+        name: &str,
+        state: serde_json::Value,
+    ) -> (agent_client::test_home::Scratch, PathBuf, PathBuf) {
+        let (fixture, dir) = crate::testing::fixture();
+        let dir = dir.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("rex");
         crate::testing::script(&bin, FAKE);
         std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
-        (bin, dir)
+        (fixture, bin, dir)
     }
 
     fn block(id: &str, label: &str) -> serde_json::Value {
@@ -662,7 +665,7 @@ if out is not None:
     #[test]
     fn a_fleet_never_closes_or_reuses_a_switched_or_unconfirmed_task() {
         use crate::mux::Layout;
-        let (bin, dir) = fake(
+        let (_fixture, bin, dir) = fake(
             "switched",
             serde_json::json!({
                 "session:desk": {"label":"shop", "blocks":[
@@ -710,13 +713,12 @@ if out is not None:
             !calls.contains("block close") && !calls.contains("rename"),
             "{calls}"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn showing_yourself_keeps_the_selector_until_the_replacement_exists() {
         use crate::mux::{Layout, Placement};
-        let (bin, dir) = fake(
+        let (_fixture, bin, dir) = fake(
             "replace",
             serde_json::json!({
                 "session:desk": {"label":"desk", "blocks":[
@@ -751,14 +753,13 @@ if out is not None:
             layout.focus("shop.fix").unwrap();
             assert_eq!(labels(&dir, "session:desk"), ["shop.lead", "shop.fix"]);
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_named_split_follows_another_agents_marker_not_a_lookalike_label() {
         use crate::mux::{Layout, Placement};
         use serde_json::json;
-        let (bin, dir) = fake(
+        let (_fixture, bin, dir) = fake(
             "anchor",
             json!({
                 "session:desk": {"label":"desk", "blocks":[
@@ -797,7 +798,6 @@ if out is not None:
             labels(&dir, "session:desk"),
             ["shop.fix", "shop.lead", "my notes", "shop.docs"]
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Run in a child so the process environment, including HOME and the
@@ -808,7 +808,7 @@ if out is not None:
         use serde_json::json;
         let name = "rex::tests::a_rex_terminal_follows_its_block_not_its_original_session";
         let Some(dir) = std::env::var_os("SONNY_REX_TEST").map(PathBuf::from) else {
-            let (bin, dir) = fake(
+            let (_fixture, bin, dir) = fake(
                 "transfer",
                 json!({
                     "session:first": {"label": "shop", "blocks": [block("block:mine", "my notes")]},
@@ -845,7 +845,6 @@ if out is not None:
                     .any(|c| c.starts_with("ls ") || c.starts_with("new ")),
                 "{calls}"
             );
-            let _ = std::fs::remove_dir_all(dir);
             return;
         };
         assert_eq!(super::find(), Some(dir.join("rex")));
@@ -916,8 +915,101 @@ if out is not None:
     }
 
     #[test]
+    fn remote_tasks_count_and_close_only_by_their_own_block() {
+        use crate::mux::{self, Marker, Place, Room, Shown};
+        use std::sync::Arc;
+
+        let Some(dir) = std::env::var_os("SONNY_REX_REMOTE").map(PathBuf::from) else {
+            let (_fixture, bin, dir) = fake(
+                "remote",
+                serde_json::json!({
+                    "session:desk": {"label":"shop", "blocks":[block("block:child", "shop.fix")]}
+                }),
+            );
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("REX", bin)
+                .env("HOME", &dir)
+                .env("AGENT_TEST_HOME", "1")
+                .env("SONNY_REX_REMOTE", &dir)
+                .args([
+                    "--exact",
+                    "rex::tests::remote_tasks_count_and_close_only_by_their_own_block",
+                    "--nocapture",
+                ]);
+            for block in ["", "block:child"] {
+                let out = agent_client::process::output(command.env("REX_BLOCK", block)).unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+            assert!(calls.lines().all(|c| c.starts_with("-S elsewhere ")));
+            assert_eq!(calls.matches("block close").count(), 1, "{calls}");
+            assert!(calls.contains("block close block:child -s session:desk"));
+            return;
+        };
+        assert_eq!(super::find(), Some(dir.join("rex")));
+        let socket = dir.join("sock");
+        let server = Some("elsewhere");
+        let mut fleet = mux::here(&socket, "shop", "shop.lead", server).unwrap();
+        let given = Place::decode(&Place::encode(&Some(fleet.kept())));
+        let bot = "shop.fix";
+        let task = |host, place| Marker::agent(&socket, "shop", bot, true, host, place).unwrap();
+        // A controller switching agents keeps --rex-host. Its own local
+        // block cannot identify a window on the remote server.
+        assert_eq!(task(server, given.clone()).known(), given);
+        if super::block().is_none() {
+            // A lost child block must not copy the parent's selector.
+            let parent = Place::Rex {
+                session: "block:parent".into(),
+                host: Some("elsewhere".into()),
+            };
+            assert_eq!(task(None, Some(Some(parent))).known(), Some(None));
+            return;
+        }
+        // Even the same block ID on a different server cannot authorize a close.
+        task(None, None).mark();
+        fleet.close(bot);
+        assert_eq!(labels(&dir, "session:desk"), [bot]);
+
+        // A new task receives only --window-place. Its live marker now
+        // counts against the limit, even on the fleet's cached listing.
+        let mut child = task(None, given);
+        assert_eq!(
+            child.known(),
+            Some(Some(Place::Rex {
+                session: "block:child".into(),
+                host: Some("elsewhere".into()),
+            }))
+        );
+        child.mark();
+        let room = Room {
+            most: 1,
+            project: "shop".into(),
+            mine: [bot.into()].into(),
+            keep: Default::default(),
+            used: Arc::new(|_| None),
+            held: Arc::new(|_| false),
+        };
+        assert_eq!(
+            fleet
+                .show_task("shop.next", "next", &[], &room, false)
+                .unwrap(),
+            Shown::NoRoom
+        );
+        fleet.close(bot);
+        assert!(labels(&dir, "session:desk").is_empty());
+    }
+
+    #[test]
     fn only_a_matching_resolved_session_counts_and_the_host_is_explicit() {
-        let (bin, dir) = fake(
+        let (_fixture, bin, dir) = fake(
             "resolve",
             serde_json::json!({
                 "session:remote":{"label":"desk", "blocks":[block("block:mine", "shop.lead")]}
@@ -943,12 +1035,11 @@ if out is not None:
             crate::testing::script(&bin, &format!("#!/bin/sh\necho '{response}'\n"));
             assert!(super::resolve(&bin, None, "block:mine").is_err());
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_lead_opened_from_another_gets_a_session_of_its_own() {
-        let (bin, dir) = fake(
+        let (_fixture, bin, dir) = fake(
             "lead",
             serde_json::json!({"01ws": {"label": "ws", "blocks": [block("block:ws", "ws.lead")]}}),
         );
@@ -971,25 +1062,23 @@ if out is not None:
         let rex = super::Rex::open(dir.join("rex"), None, "web", None).unwrap();
         let mut layout = crate::mux::Layout::new(Box::new(rex));
         assert!(!layout.show("web.lead", "lead", &sonny).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn another_project_s_lead_gets_its_own_session_never_the_one_it_was_shown_in() {
         // Its lead was shown in the caller's session.
-        let (bin, dir) = fake(
+        let (_fixture, bin, _dir) = fake(
             "own",
             serde_json::json!({"01ws": {"label": "desk", "blocks": [block("block:web", "web.lead")]}}),
         );
         let rex = super::Rex::own(bin, None, "web").unwrap();
         assert!(crate::mux::Backend::made(&rex));
         assert_eq!(rex.session, "01made");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_agent_floats_over_the_window_it_is_put_beside() {
-        let (bin, dir) = fake(
+        let (_fixture, bin, dir) = fake(
             "float",
             serde_json::json!({"01home": {"label": "graft", "blocks": [block("block:task", "graft.fix")]}}),
         );
@@ -1018,14 +1107,13 @@ if out is not None:
                 && calls[1].ends_with(r#""bounds":[0.1,0.1,0.8,0.8]}"#),
             "{calls:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_task_opens_in_its_leads_session_and_closes_there() {
         // The lead was opened in a session named for something else; a
         // session labelled with the project is a stray.
-        let (bin, dir) = fake(
+        let (_fixture, bin, dir) = fake(
             "home",
             serde_json::json!({
                 "01home": {"label": "home", "blocks": [block("block:lead", "graft.lead")]},
@@ -1085,6 +1173,5 @@ if out is not None:
         mark();
         rex.close("graft.fix");
         assert_eq!(labels(&dir, "01home"), ["graft.lead"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -856,10 +856,12 @@ If Rex can't find that block, Sonny doesn't pick another session or
 create one. You can still read the agent in Sonny. SSH alone doesn't
 select Rex. An explicit `--rex-host HOST` asks for the project's home
 on that server instead: the session with its lead, else one labelled
-with the project's name, created if missing. New Rex tabs use automatic
-titles. Sonny does not rename an existing tab or overwrite a custom
-name on the terminal pane you opened it in. After `/switch`, a live
-Sonny window's record takes precedence over the pane's old label.
+with the project's name, created if missing. Task tabs there keep the
+server and identify themselves by their own block, not the lead's session.
+New Rex tabs use automatic titles. Sonny does not rename an existing
+tab or overwrite a custom name on the terminal pane you opened it in.
+After `/switch`, a live Sonny window's record takes precedence over
+the pane's old label.
 A label alone never authorizes the lead to close a Rex task pane.
 If the task can't be confirmed, the pane stays open.
 
