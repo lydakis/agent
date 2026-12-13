@@ -4575,7 +4575,7 @@ async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
     // What the window still reads beside it, no one will see: hung up,
     // the daemon drops those reads not yet started, rather than make the
     // next window's wait behind them.
-    app.client.hang_up().await;
+    app.client.hang_up();
     if app.drafts.returning() {
         *drafts = std::mem::take(&mut app.drafts);
         drafts.go_back();
@@ -4775,6 +4775,10 @@ async fn attach_window(
             connect(&options, Asking::AtStart).await?
         }
     };
+    // Esc while `/switch` held the screen drops this opening wherever it
+    // waits: hung up, the daemon drops what it read for it that it has not
+    // started, rather than make the window that stays wait behind it.
+    let mut unopened = HangUpUnlessOpened(Some(client.clone()));
     trigger::restamp_at_start(client.identity(), client.store());
     // A lead made just now starts in the row new leads start in.
     let mut fresh = false;
@@ -5090,7 +5094,20 @@ async fn attach_window(
         app.prepare_window(&mut terminal).await;
         app.confirm_history()?;
     }
+    unopened.0 = None;
     Ok((app, terminal, events))
+}
+
+/// A window's connection while it opens: hung up ([`Client::hang_up`]) if
+/// the opening is dropped or fails before the window is up.
+struct HangUpUnlessOpened(Option<Arc<Client>>);
+
+impl Drop for HangUpUnlessOpened {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            client.hang_up();
+        }
+    }
 }
 
 /// This window opened as `program`, the Sonny auto update just linked,
@@ -16045,6 +16062,9 @@ impl App {
             }
         }
         let short = self.short_read.replace(false);
+        // An older page gives `/copy` and `/parts` its newest reply when
+        // none newer was drawn or came live.
+        let backfill = older && self.last_reply.is_empty();
         // Read beside the loop already, the page draws without waiting.
         if page.as_ref().is_some_and(|page| page.short) {
             self.short_read.set(true);
@@ -16269,6 +16289,8 @@ impl App {
                                     self.new_reply();
                                 }
                                 self.saw_reply(node, &reply);
+                                self.keep_reply(reply);
+                            } else if backfill {
                                 self.keep_reply(reply);
                             }
                         }
@@ -40150,6 +40172,59 @@ mod tests {
             })
             .collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "in order");
+    }
+
+    /// The newest page can hold no reply (a prompt and its calls): the
+    /// older page read in after it gives `/copy` and `/parts` the newest
+    /// reply it holds, but never one older than a reply already drawn or
+    /// come live.
+    #[tokio::test]
+    async fn an_older_page_gives_copy_its_newest_reply_unless_a_newer_one_came() {
+        let said = |words: &str| {
+            json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": words}]})
+        };
+        let mut items = serde_json::Map::new();
+        items.insert("1".into(), said("An older reply."));
+        items.insert("2".into(), said("The reply before the prompt."));
+        items.insert(
+            "3".into(),
+            json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "go on"}]}),
+        );
+        for pair in 0..25 {
+            let id = format!("c{pair}");
+            items.insert(
+                (4 + 2 * pair).to_string(),
+                json!({"type": "function_call",
+                "name": "shell", "call_id": id, "arguments": "{}"}),
+            );
+            items.insert(
+                (5 + 2 * pair).to_string(),
+                json!({"type": "function_call_output",
+                "call_id": id, "output": "ok"}),
+            );
+        }
+        let newest: Vec<i64> = (3..=54).collect();
+        for live in [None, Some("A reply that came live.")] {
+            let client = daemon_with(Value::Object(items.clone())).await;
+            let mut app = app(client.clone());
+            app.width = 80;
+            let bot = app.bot.clone();
+            let page = read_gap(&client, &bot, &newest, &[]).await;
+            (app.draw_nodes(&newest, &HashMap::new(), false, Vec::new(), Some(page))).await;
+            assert!(app.last_reply.is_empty(), "the newest page holds no reply");
+            if let Some(live) = live {
+                app.keep_reply(live.into());
+            }
+            let page = read_gap(&client, &bot, &[1, 2], &[]).await;
+            (app.draw_nodes(&[1, 2], &HashMap::new(), true, Vec::new(), Some(page))).await;
+            // A page older still never takes it back.
+            let page = read_gap(&client, &bot, &[1], &[]).await;
+            (app.draw_nodes(&[1], &HashMap::new(), true, Vec::new(), Some(page))).await;
+            let kept = live.unwrap_or("The reply before the prompt.");
+            assert_eq!(app.last_reply.as_str(), kept);
+        }
     }
 
     /// An ask the tool refused put no question: read again, on the first
