@@ -1077,7 +1077,7 @@ impl Store {
                     // One SQLite can't read is kept aside and built anew.
                     let indexing = if history_index::set_aside_if_damaged(&path) {
                         owner_only(&history_index::path(&path))?;
-                        history_index::Running::start(path.clone())?
+                        history_index::Running::start(path.clone(), worker_counters.clone())?
                     } else {
                         db.shared().leave_index_unopened();
                         history_index::Running::none()

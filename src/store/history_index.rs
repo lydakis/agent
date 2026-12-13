@@ -18,14 +18,24 @@
 //! changes once written and a node ID is never used twice, so an indexed
 //! row stays true. A freed node's row stays until the index is built again,
 //! and a search passes over it.
+//!
+//! Each write of the index adds a part, and FTS5's own merging (its
+//! `automerge`, on by default) folds parts together as writes come, so the
+//! parts stay few however long the history. Nothing asks FTS5 to merge every
+//! part into one: such a merge holds back that merging until it ends, and on
+//! a store whose bots keep writing it rewrites the whole index again and
+//! again while a part is added for each write, up to FTS5's most (2,000),
+//! where every write fails.
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// The index's layout. A file with another is built again from the start.
-const VERSION: i32 = 1;
+/// The index's layout. A file with another is built again from the start:
+/// layout 1 asked FTS5 to merge every part into one, which a busy store can
+/// leave stuck with too many parts to write another.
+const VERSION: i32 = 2;
 /// View bytes indexed in one write of the index file.
 const STEP_BYTES: usize = 4 << 20;
 /// The least time between two rounds of indexing, and how long the index
@@ -350,8 +360,8 @@ impl Indexer {
                     content='', tokenize='trigram', detail=none);
                  CREATE TABLE history_index.progress(
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    indexed_to INTEGER NOT NULL, merged INTEGER NOT NULL);
-                 INSERT INTO history_index.progress VALUES (1,0,0);
+                    indexed_to INTEGER NOT NULL);
+                 INSERT INTO history_index.progress VALUES (1,0);
                  PRAGMA history_index.user_version={VERSION};
                  COMMIT;"
             ))?;
@@ -360,47 +370,31 @@ impl Indexer {
     }
 
     /// Index the next nodes past `indexed_to`, up to `STEP_BYTES` of their
-    /// views, in one write. Once the index first reaches the newest node,
-    /// merge it into one part, a step at a time, each a write of its own:
-    /// a build over a long history leaves it in many parts, and a search
-    /// looks each piece of its query up in every part. FTS5 merges what
-    /// comes after as it goes. False when there was nothing to do.
+    /// views, in one write. False when there was nothing to do.
     pub fn step(&self) -> Result<bool> {
-        let (from, merged): (i64, bool) = self.conn.query_row(
-            "SELECT indexed_to,merged FROM history_index.progress",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let from: i64 =
+            self.conn
+                .query_row("SELECT indexed_to FROM history_index.progress", [], |r| {
+                    r.get(0)
+                })?;
         // The store is read in a read of its own, so no snapshot of it is
         // held while the index is written.
         let read = self.conn.unchecked_transaction()?;
         let views = super::db::history_views(&self.conn, from, STEP_BYTES)?;
         read.commit()?;
-        let write = self.conn.unchecked_transaction()?;
-        if let Some(&(last, _)) = views.last() {
-            let mut insert = self
-                .conn
-                .prepare_cached("INSERT INTO history_index.trigrams(rowid,view) VALUES (?,?)")?;
-            for (id, view) in &views {
-                insert.execute(params![id, view])?;
-            }
-            self.conn
-                .prepare_cached("UPDATE history_index.progress SET indexed_to=?")?
-                .execute([last])?;
-        } else if !merged {
-            let before = self.conn.total_changes();
-            self.conn.execute(
-                "INSERT INTO history_index.trigrams(trigrams,rank) VALUES('merge',-4000)",
-                [],
-            )?;
-            // A merge that wrote nothing found one part left.
-            if self.conn.total_changes() - before < 2 {
-                self.conn
-                    .execute("UPDATE history_index.progress SET merged=1", [])?;
-            }
-        } else {
+        let Some(&(last, _)) = views.last() else {
             return Ok(false);
+        };
+        let write = self.conn.unchecked_transaction()?;
+        let mut insert = self
+            .conn
+            .prepare_cached("INSERT INTO history_index.trigrams(rowid,view) VALUES (?,?)")?;
+        for (id, view) in &views {
+            insert.execute(params![id, view])?;
         }
+        self.conn
+            .prepare_cached("UPDATE history_index.progress SET indexed_to=?")?
+            .execute([last])?;
         write.commit()?;
         Ok(true)
     }
@@ -417,13 +411,15 @@ impl Running {
 
     /// Start keeping the index of the store at `store`, whose index file
     /// exists already with the store's own permissions. It indexes what the
-    /// store holds now, then what each [`Running::wake`] brings.
-    pub fn start(store: PathBuf) -> Result<Self> {
+    /// store holds now, then what each [`Running::wake`] brings. Each write
+    /// of the index is counted in `counters` as `history_index`, failed or
+    /// not, so `stats` shows an index that cannot be written.
+    pub fn start(store: PathBuf, counters: std::sync::Arc<super::Counters>) -> Result<Self> {
         let (wake, woken) = mpsc::sync_channel(1);
         let _ = wake.try_send(());
         let thread = std::thread::Builder::new()
             .name("agent-history-index".into())
-            .spawn(move || keep(&store, &woken))?;
+            .spawn(move || keep(&store, &woken, &counters))?;
         Ok(Self(Some((wake, thread))))
     }
 
@@ -450,7 +446,7 @@ impl Drop for Running {
 /// after it, the index is let go until the next one, so a quiet daemon
 /// holds no connection for it and does nothing on a timer. A step that
 /// fails (a busy or full disk) is tried again in the next round.
-fn keep(store: &Path, woken: &mpsc::Receiver<()>) {
+fn keep(store: &Path, woken: &mpsc::Receiver<()>, counters: &super::Counters) {
     while woken.recv().is_ok() {
         let mut indexer = None;
         loop {
@@ -458,7 +454,16 @@ fn keep(store: &Path, woken: &mpsc::Receiver<()>) {
                 indexer = Indexer::open(store).ok();
             }
             if let Some(indexer) = &indexer {
-                while let Ok(true) = indexer.step() {
+                loop {
+                    let started = std::time::Instant::now();
+                    let stepped = indexer.step();
+                    if let Ok(false) = stepped {
+                        break;
+                    }
+                    counters.record("history_index", None, started, started, stepped.is_err());
+                    if stepped.is_err() {
+                        break;
+                    }
                     if let Err(mpsc::TryRecvError::Disconnected) = woken.try_recv() {
                         return;
                     }

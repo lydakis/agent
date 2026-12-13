@@ -11005,6 +11005,9 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
     };
     for change in [
         "UPDATE progress SET indexed_to=indexed_to+1",
+        // Layout 1, which a busy store could leave with too many parts to
+        // write another.
+        "PRAGMA user_version=1",
         "PRAGMA user_version=99",
     ] {
         let indexer = history_index::Indexer::open(&searches.path).unwrap();
@@ -11533,6 +11536,10 @@ async fn a_store_keeps_its_history_index_in_the_background() {
         .await
         .unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 5);
+    // Each write of the index is counted, so `stats` shows one that fails.
+    let written = &store.stats()["operations"]["history_index"];
+    assert!(written["count"].as_u64() > Some(0), "{written}");
+    assert_eq!(written["storage_errors"], 0);
     close_store(store, publications).await;
 }
 

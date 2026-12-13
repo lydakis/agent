@@ -18404,3 +18404,33 @@ turn's agent, about 1,900 inspects a second, and those reads land on the
 window's: under 0.12.12 that replay ran fast enough to double lead switch
 time (77 against 107 to 138 ms), and under 0.12.11 it was slow enough to
 hold the first Projects open for 28 to 56 s. Neither is what a person sees.
+
+## The history index folds its own parts (index layout 2), 2026-12-13
+
+On a 70 GB store whose bots kept writing, the history index of 0.12.12
+stopped for good: its structure held 2,000 parts (FTS5's most), 1,998 of
+them on one level under one open merge, and every write of a new part
+failed with `SQLITE_FULL` though the disk had 323 GB free. Layout 1 asked
+FTS5 to merge every part into one once the index first reached the
+store's newest node (`('merge', -4000)`, a step at a time). While such a
+merge is open it is the one FTS5's own merging (`automerge`) works on, so
+the part each new write adds is never folded; when the merge ends, the
+parts added meanwhile start another over the whole index.
+
+The indexer's loop replayed in plain SQLite (Python's 3.53.1; the daemon
+bundles 3.54.1): FTS5 `trigram`, `content=''`, `detail=none`, a 60 MB
+store indexed in 4 MiB writes, then a writer adding three items every 50
+ms, as bots do, for five to ten minutes on a 4-CPU container:
+
+| Loop | Parts at the end | Index | Written to disk |
+| --- | ---: | ---: | ---: |
+| Layout 1, merge every part into one (10 min) | 1,671, climbing about 4 a second | 778 MB | 77.7 GB |
+| Layout 2, no merge asked for (5 min) | 12 | 108 MB | 0.9 GB |
+
+With the merge's steps made 20 times smaller, as for an index 20 times
+larger, the parts climbed the same way. Layout 2 asks for no merge; a
+layout-1 index is built again from the start, as any index of another
+layout is. Each write of the index is now counted in `stats` as the
+`history_index` operation, with its storage errors, where layout 1's
+failures were retried every second without a trace. Script:
+`python3 -m bench.history_index_parts DIR --mode neg` (and `--mode none`).
