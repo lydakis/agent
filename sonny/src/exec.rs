@@ -6424,16 +6424,60 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
         said.split_once("Output:\n").unwrap().1
     }
 
+    fn replay_dir(name: &str) -> PathBuf {
+        let dir = agent_client::test_home::made().unwrap().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn claimed(path: &Path) -> Journal {
+        match Journal::claim(path) {
+            Claim::Taken(journal) => *journal,
+            Claim::Held => panic!("the finished run still holds the journal"),
+            Claim::None => panic!("the journal was missing or unreadable"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_script_leaves_no_yielder_holding_its_journal() {
+        let dir = replay_dir("done");
+        let hub = Hub::new(None);
+        let (client, _asked) = gate(&dir, Duration::ZERO, None).await;
+        let call = (7, "done".to_owned());
+        let path = journal::path(&dir.join("journals"), call.0, &call.1);
+        let steps = Steps::new(client, "shop.lead".into(), call.0, call.1.clone());
+        let script = r#"text("done")"#;
+        let journal = Journal::begin(path.clone()).unwrap();
+        assert!(matches!(Journal::claim(&path), Claim::Held));
+        let answer = run_keeping(
+            &hub,
+            Some(&dir),
+            &Whole::Saved(Some(&dir)),
+            "shop.lead",
+            script,
+            Duration::from_secs(30),
+            Some(steps),
+            Some(journal),
+        )
+        .await
+        .unwrap();
+        // No rewrite, yield to the runtime, retry or simulated host crash.
+        let stored = claimed(&path);
+        assert_eq!(stored.replay.lock().unwrap().end.as_ref(), Some(&answer));
+        assert!(answer.as_str().unwrap().ends_with("Output:\ndone"));
+        assert!(!ASKED.lock().unwrap().contains_key(&call));
+    }
+
     #[tokio::test]
     async fn only_a_proven_not_started_tail_is_submitted_with_its_original_id() {
-        let dir = scratch("replay-tail");
+        let dir = replay_dir("tail");
         let hub = hub(&dir).await;
         let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
-        let path = journal::path(&dir.join("journals"), 7, "c1");
+        let path = journal::path(&dir.join("journals"), 7, "tail");
         let run = |journal| {
             let (client, dir, hub) = (client.clone(), dir.clone(), hub.clone());
             async move {
-                let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+                let steps = Steps::new(client, "shop.lead".into(), 7, "tail".into());
                 run_keeping(
                     &hub, Some(&dir), &Whole::Saved(Some(&dir)), "shop.lead",
                     r#"await tools.shell({command:"a"}); text((await tools.shell({command:"b"})).content[0].text);"#,
@@ -6451,11 +6495,9 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
                 Some("step") if line["n"] == 2 => Some(json!({"t":"step","n":2,"step":id})),
                 _ => Some(line.clone()),
             });
-            let Claim::Taken(journal) = Journal::claim(&path) else {
-                panic!("unclaimed")
-            };
+            let journal = claimed(&path);
             assert_eq!(journal.replay.lock().unwrap().sequential_tail, Some(2));
-            let second = run(*journal).await;
+            let second = run(journal).await;
             let mut ops = vec![];
             while let Ok(ask) = asked.try_recv() {
                 if matches!(ask["op"].as_str(), Some("run_step" | "rejoin_step")) {
@@ -6482,21 +6524,22 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
                 );
             }
         }
+        hub.stop().await;
     }
 
     #[tokio::test]
     async fn replay_rejoins_only_missing_results_without_inserting_late_effects() {
-        let dir = scratch("replay-siblings");
+        let dir = replay_dir("siblings");
         let hub = hub(&dir).await;
         let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
-        let path = journal::path(&dir.join("journals"), 7, "c1");
+        let path = journal::path(&dir.join("journals"), 7, "siblings");
         let script = r#"const r = await Promise.all(["a","b","c","d"].map(
             command => tools.shell({command}).then(x => x.content[0].text, e => e.message)));
             text(r.join(";"));"#;
         let run = |journal| {
             let (client, dir, hub) = (client.clone(), dir.clone(), hub.clone());
             async move {
-                let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+                let steps = Steps::new(client, "shop.lead".into(), 7, "siblings".into());
                 run_keeping(
                     &hub,
                     Some(&dir),
@@ -6533,10 +6576,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
             }
             _ => Some(line.clone()),
         });
-        let Claim::Taken(journal) = Journal::claim(&path) else {
-            panic!("unclaimed")
-        };
-        let second = run(*journal).await;
+        let second = run(claimed(&path)).await;
         let said = second.as_str().unwrap();
         assert!(said.contains("interrupted before it ran"), "{said}");
         assert!(
@@ -6553,10 +6593,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
         assert_eq!(rejoined, ["absent", "lost", "finished"]);
         // Interrupted/unknown answers are durable too.
         rewrite(&path, |line| (line["t"] != "end").then(|| line.clone()));
-        let Claim::Taken(journal) = Journal::claim(&path) else {
-            panic!("unclaimed")
-        };
-        let third = run(*journal).await;
+        let third = run(claimed(&path)).await;
         assert_eq!(printed(third.as_str().unwrap()), printed(said));
         while let Ok(ask) = asked.try_recv() {
             assert!(!matches!(
