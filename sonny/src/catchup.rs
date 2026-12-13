@@ -428,7 +428,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_cursor_survives_switches_but_never_crosses_an_identity_or_fork() {
-        let home = std::env::temp_dir().join(format!("sonny-catchup-{}", std::process::id()));
+        let (fixture, home) = crate::testing::fixture();
         let store = home.join("store");
         let identity = "a".repeat(32);
         let other = "b".repeat(32);
@@ -478,6 +478,6 @@ mod tests {
         std::fs::write(&path, b"invalid").unwrap();
         assert!(advance(&path, 70).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
-        std::fs::remove_dir_all(home).unwrap();
+        crate::testing::cleaned(fixture, &home);
     }
 }
