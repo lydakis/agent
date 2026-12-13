@@ -14463,6 +14463,14 @@ impl Database {
         if self.request(turn, &id)?.is_some() {
             return fail_with("step_waiting", format!("step {step} is waiting already"));
         }
+        // A repeated client request can still name its own step, never
+        // one the daemon took, even before a gate allows the client.
+        if self.daemon_step(turn, &id)? {
+            return fail_with(
+                "step_exists",
+                format!("step {step} of {call_id} was asked already"),
+            );
+        }
         // A step that names one of the bot's own tools, other than its
         // call's, is decided as that call from the model would be, by the
         // plan every caller shares; its client does what it allows.
@@ -15020,6 +15028,7 @@ impl Database {
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM artifacts WHERE turn=?1 AND call_id=?2)
                     OR EXISTS(SELECT 1 FROM steps WHERE turn=?1 AND call_id=?2)
+                    OR EXISTS(SELECT 1 FROM step_calls WHERE turn=?1 AND call_id=?2)
                     OR EXISTS(SELECT 1 FROM approvals WHERE turn=?1 AND call_id=?2)",
             )?
             .query_row(params![turn, id], |r| r.get(0))?;
@@ -15354,6 +15363,13 @@ impl Database {
         };
         Ok(json!({"call_id":id,"output":output,"failed":failed}))
     }
+    fn daemon_step(&self, turn: i64, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM steps WHERE turn=? AND call_id=?")?
+            .exists(params![turn, id])?)
+    }
+
     /// Record how a step its gates allowed ended once its client ran it,
     /// so a judge of a later call sees it among the turn's calls as done.
     /// Told twice, it keeps the first.
@@ -15370,11 +15386,7 @@ impl Database {
         let id = format!("{call_id}/{step}");
         // A client cannot finish a daemon-owned shell with a fabricated
         // receipt while its real preflight or registration is in flight.
-        if self
-            .conn
-            .prepare_cached("SELECT 1 FROM steps WHERE turn=? AND call_id=?")?
-            .exists(params![turn, id])?
-        {
+        if self.daemon_step(turn, &id)? {
             return fail("no_allowed_step");
         }
         // The step's row in the audit trail, written after its call's own:
