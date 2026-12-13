@@ -644,6 +644,37 @@ for an op `DECLARED` does not hold. There is no millisecond threshold.
 The Perf workflow runs it on every pull request that touches `src/` or
 `sonny/`.
 
+The counted run reports the **first window** separately, from opening it
+through its original display, CPU lull and close. It keeps elapsed seconds,
+window request counts and bytes, and daemon-wide SQLite steps. A second
+interval retains any work between that boundary and the measured window.
+Both intervals and the measured lead step report item and lineage statement
+counts as `[runs, VM steps, most steps in one run]`. The tap sees the
+window's connections, not the companions' direct connections. The SQL
+counter sees both; a statement shape does not identify its caller.
+The tap and SQL snapshots are not atomic. In particular, the lead's
+SQL interval starts at the end of Projects, including the down arrow and
+the next half second. Its window request and byte counts start at Enter.
+The lead's display time ends when the conversation shows, before settling.
+
+This separation matters: [a hosted run](https://github.com/lydakis/agent/actions/runs/49047954316/job/150869831015)
+counted 12,157,037 steps switching leads on the store axis, including
+4,465,369 item and 2,676,014 lineage steps. SQL consistent with initial
+tool-host work appeared in the same interval. This does not attribute all
+the growth, or explain the extra 403,025 window bytes compared with the
+[previous run](https://github.com/lydakis/agent/actions/runs/49033097466/job/150821501661).
+
+The next window is **warmed**, not another cold start. A fresh tool host
+must report a config pass over every fixture bot, none busy or failed.
+The transition records each such pass, including how many agents needed
+configuring (zero is valid).
+Independently the store must record its migrations: asks and flags,
+margin, tool sets, retired question files and, when the host has a home,
+reactions. Update the witness when these retire. Missing evidence after
+120 seconds, a failed pass or a detected host restart invalidates the
+sample. No completion of follow replay or later background work is
+inferred. The gate counts any such work that lands in a measured step.
+
 Which calls land in a step can move with scheduling. On the same startup
 code the small store made 6, 7 or 8 `bots` requests while the store four
 times its size made 14. At 6→14 the measured ratio exceeds the existing
