@@ -10,6 +10,41 @@ pub const PROTOCOL: u64 = 2;
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = 1 << 20;
 
+/// Remember a call for the entire /voice, including replacement streams.
+/// Without a provider replay watermark eviction could reauthorize a send.
+/// Charge one helper frame's worth of IDs and their handles, excluding
+/// allocator and table overhead; check duplicates even when full.
+#[derive(Default)]
+pub struct CallIds {
+    ids: std::collections::HashSet<Box<str>>,
+    bytes: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Admission {
+    New,
+    Ignore,
+    Full,
+}
+
+impl CallIds {
+    pub const FULL: &'static str =
+        "voice call history is full; check the conversation before restarting /voice";
+
+    pub fn admit(&mut self, id: &str) -> Admission {
+        if id.is_empty() || self.ids.contains(id) {
+            return Admission::Ignore;
+        }
+        let charge = size_of::<Box<str>>() + id.len();
+        if charge > MAX_FRAME - self.bytes {
+            return Admission::Full;
+        }
+        self.ids.insert(id.into());
+        self.bytes += charge;
+        Admission::New
+    }
+}
+
 /// What the voice model is told when the window goes to another agent,
 /// voice still on: who it talks with from then on.
 pub fn window_line(name: &str) -> String {
@@ -32,14 +67,18 @@ pub enum FromWindow {
     Inject {
         text: String,
         /// A turn's reply: one still waiting to be told when the person
-        /// types is dropped, as typing supersedes it.
+        /// types becomes background instead of a request for speech.
         #[serde(default)]
         reply: bool,
     },
     /// The person typed to the agent: the voice stops talking at once and
     /// says nothing more until it hears the person, as Codex's typing
     /// silences its voice.
-    Typed,
+    Typed {
+        /// The same conversation will supply a screen update. Seal
+        /// Sonic on this frame, not a later receipt.
+        screen: bool,
+    },
     /// Context for later questions, never a request to speak or act.
     /// While a submission is pending Sonic holds new mic input, not
     /// the person's draft. Only committed text follows.
@@ -49,6 +88,11 @@ pub enum FromWindow {
         serial: u64,
     },
     ScreenOverflow,
+    /// The window won't accept input from before a destination or mic
+    /// change. Reply in the same FIFO as transcripts and tool calls.
+    Fence {
+        serial: u64,
+    },
     ToolResult {
         id: String,
         content: String,
@@ -187,8 +231,11 @@ pub enum ToWindow {
     /// The next connection is opening to continue the talk: the window
     /// sends its agent's conversation as it stands.
     Background,
-    /// Sonic has sealed the old input and taken this screen generation.
-    ScreenReady { serial: u64 },
+    /// The helper has taken this screen generation, past any outstanding
+    /// mic cut. On Sonic the stream has switched too. Not a provider ACK.
+    ScreenReady {
+        serial: u64,
+    },
     Error {
         code: String,
         detail: String,
@@ -282,6 +329,32 @@ pub async fn write<W: AsyncWrite + Unpin, T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_call_ids_are_not_limited_by_a_call_count() {
+        let mut ids = CallIds::default();
+        for n in 0..5_000 {
+            assert_eq!(ids.admit(&format!("tool-{n}")), Admission::New);
+        }
+        assert_eq!(ids.admit("tool-0"), Admission::Ignore);
+        assert_eq!(ids.admit("tool-4999"), Admission::Ignore);
+    }
+
+    #[test]
+    fn one_frame_of_id_storage_fits_exactly_and_never_evicts_a_prior_call() {
+        let mut ids = CallIds::default();
+        let width = MAX_FRAME / 2 - size_of::<Box<str>>();
+        let a = "a".repeat(width);
+        let b = "b".repeat(width);
+        assert_eq!(ids.admit(""), Admission::Ignore);
+        assert_eq!(ids.admit(&a), Admission::New);
+        assert_eq!(ids.admit(&a), Admission::Ignore);
+        assert_eq!(ids.admit(&format!("{b}x")), Admission::Full);
+        assert_eq!(ids.admit(&b), Admission::New);
+        assert_eq!(ids.admit(&a), Admission::Ignore);
+        assert_eq!(ids.admit("c"), Admission::Full);
+        assert_eq!(ids.admit(&b), Admission::Ignore);
+    }
     use serde_json::json;
 
     #[tokio::test]

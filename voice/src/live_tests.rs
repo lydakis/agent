@@ -208,6 +208,16 @@ struct Run {
 }
 
 impl Run {
+    async fn captured(&mut self) {
+        let ToAudio::Cut(serial) = self.heard_by_audio().await else {
+            panic!("mic cut")
+        };
+        self.audio
+            .to
+            .send(FromAudio::Captured(serial))
+            .await
+            .unwrap();
+    }
     async fn seen(&mut self) -> ToWindow {
         tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
             .await
@@ -434,9 +444,14 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     let told = session.next_not_audio().await;
     assert_eq!(told["type"], "session.instructions.append");
     assert_eq!(told["delegation_id"], Value::Null);
+    assert_eq!(told["content"], "[window] reviewer");
+    run.mic(9000).await;
+    run.captured().await;
+    let background = session.next_not_audio().await;
+    assert_eq!(background["type"], "session.thinking.append");
     assert_eq!(
-        told["content"],
-        "[window] reviewer\n\n<startup_context>Two nits.</startup_context>"
+        background["content"],
+        "<startup_context>Two nits.</startup_context>"
     );
     run.window
         .send(FromWindow::Inject {
@@ -447,18 +462,32 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     let said = session.next_not_audio().await;
     assert_eq!(said["type"], "session.commentary.append");
     assert_eq!(said["delegation_id"], Value::Null);
-    // The words after the delegation wait for the next one, in the same
-    // session.
+    // A different ID is no authority to send old words to a new agent.
     session.say(
         json!({"type": "session.delegation.created", "offset_ms": 3000,
         "delegation": {"id": "del_2", "target": "client"}}),
     );
-    assert_eq!(
-        run.seen().await,
-        ToWindow::Heard {
-            text: "Thanks".into()
+    for _ in 0..4 {
+        run.mic(4000).await;
+    }
+    while session.next().await["type"] != "session.input_audio.append" {}
+    session.say(json!({"type":"session.input_transcript.delta","delta":"Too late.", "start_ms":2400,"end_ms":2600}));
+    session.say(json!({"type":"session.input_transcript.delta","delta":"New words.", "start_ms":3200,"end_ms":3600}));
+    for id in ["del_1", "del_3"] {
+        session.say(json!({"type":"session.delegation.created","offset_ms":4000,
+            "delegation":{"id":id,"target":"client"}}));
+    }
+    loop {
+        match run.seen().await {
+            ToWindow::Levels { .. } => continue,
+            ToWindow::Heard { text } => {
+                assert_eq!(text, "New words.");
+                break;
+            }
+            other => panic!("{other:?}"),
         }
-    );
+    }
+    assert!(matches!(run.seen().await, ToWindow::Tool { id, .. } if id == "del_3"));
 }
 
 #[tokio::test]
@@ -508,7 +537,9 @@ async fn typing_silences_the_voice_even_muted_until_it_hears_the_person() {
     assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![7; 48_000]));
     run.window.send(FromWindow::Mute { on: true }).unwrap();
     assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
-    run.window.send(FromWindow::Typed).unwrap();
+    run.window
+        .send(FromWindow::Typed { screen: false })
+        .unwrap();
     assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
     // GPT-Live is told nothing; what it goes on to say is not played.
     session.say(speech(8));
@@ -534,7 +565,20 @@ async fn typing_silences_the_voice_even_muted_until_it_hears_the_person() {
     );
     session.say(speech(9));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // The person's words bring it back.
+    session.say(json!({"type":"session.input_transcript.delta","delta":"Old words.","start_ms":230,"end_ms":250}));
+    session.say(speech(11));
+    run.window.send(FromWindow::Mute { on: false }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(false));
+    run.captured().await;
+    assert_eq!(
+        session.next_not_audio().await["type"],
+        "session.input_audio.unmute"
+    );
+    // The person's fresh mic input and new words bring it back.
+    for _ in 0..4 {
+        run.mic(4000).await;
+    }
+    while session.next().await["type"] != "session.input_audio.append" {}
     session.say(
         json!({"type": "session.input_transcript.delta", "delta": "Ship it.",
         "start_ms": 300, "end_ms": 900}),
@@ -712,6 +756,33 @@ async fn the_meter_hears_the_mic_and_the_speech_and_is_quiet_while_muted() {
 }
 
 #[tokio::test]
+async fn a_missing_capture_ack_never_authorizes_queued_audio() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (_session, _) = started(&mut run, &mut taken).await;
+    run.window
+        .send(FromWindow::Name {
+            name: "new".into(),
+            context: String::new(),
+        })
+        .unwrap();
+    run.window.send(FromWindow::Fence { serial: 9 }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Cut(1));
+    run.mic(7000).await;
+    tokio::time::pause();
+    tokio::time::advance(audio::HANDOFF).await;
+    let (frames, outcome) = run.ended().await;
+    assert_eq!(outcome, Outcome::Failed("catch_up".into()));
+    assert!(frames.iter().any(
+        |f| matches!(f, ToWindow::Error {detail,..} if detail.contains("matching voice helpers"))
+    ));
+    assert!(frames.iter().all(|f| !matches!(
+        f,
+        ToWindow::ScreenReady { .. } | ToWindow::Heard { .. } | ToWindow::Tool { .. }
+    )));
+}
+
+#[tokio::test]
 async fn a_switch_while_the_session_starts_is_told_once_it_has() {
     let (port, mut taken) = mock(None).await;
     let mut run = run(port);
@@ -744,9 +815,12 @@ async fn a_switch_while_the_session_starts_is_told_once_it_has() {
     );
     let told = session.next_not_audio().await;
     assert_eq!(told["type"], "session.instructions.append");
+    assert_eq!(told["content"], "[window] reviewer");
+    let background = session.next_not_audio().await;
+    assert_eq!(background["type"], "session.thinking.append");
     assert_eq!(
-        told["content"],
-        "[window] reviewer\n\n<startup_context>Review the diff.</startup_context>"
+        background["content"],
+        "<startup_context>Review the diff.</startup_context>"
     );
 }
 
@@ -865,16 +939,16 @@ fn written(pending: &mut mpsc::UnboundedReceiver<live::LiveUp>) -> String {
 #[tokio::test]
 async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
     let (conn, mut pending) = stalled(1);
-    assert!(conn.send_mic(&[1]));
+    assert_eq!(conn.send_mic(&[1]), Ok(true));
     for _ in 0..100 {
-        assert!(conn.send_mic(&[2]));
+        assert_eq!(conn.send_mic(&[2]), Ok(false));
     }
     assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
     assert!(pending.is_empty());
-    assert!(conn.send_mic(&[3]));
+    assert_eq!(conn.send_mic(&[3]), Ok(true));
     assert_eq!(written(&mut pending), live::mic_event(&[3]).to_string());
     drop(pending);
-    assert!(!conn.send_mic(&[4]));
+    assert_eq!(conn.send_mic(&[4]), Err(()));
 }
 
 /// The window's events queue in order among the mic frames, never
@@ -882,11 +956,11 @@ async fn a_stalled_writer_drops_excess_live_mic_frames_and_recovers() {
 #[tokio::test]
 async fn a_stalled_writer_keeps_the_window_s_events_in_order() {
     let (conn, mut pending) = stalled(1);
-    assert!(conn.send_mic(&[1]));
+    assert_eq!(conn.send_mic(&[1]), Ok(true));
     let first = json!({"type": "session.commentary.append", "content": "one"});
     let second = json!({"type": "session.commentary.append", "content": "two"});
     assert!(conn.send(&first).await);
-    assert!(conn.send_mic(&[2]));
+    assert_eq!(conn.send_mic(&[2]), Ok(false));
     assert!(conn.send(&second).await);
     assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
     assert_eq!(written(&mut pending), first.to_string());
@@ -938,12 +1012,73 @@ async fn a_screen_burst_behind_a_held_writer_cannot_hold_the_speaker_open() {
             })
             .unwrap();
     }
-    run.window.send(FromWindow::Typed).unwrap();
+    for serial in 1..=20 {
+        assert_eq!(run.seen().await, ToWindow::ScreenReady { serial });
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.held() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer held");
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Earlier.".into(),
+            reply: true,
+        })
+        .unwrap();
+    run.window.send(FromWindow::Typed { screen: true }).unwrap();
     assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
     gate.open();
-    let first = session.next_not_audio().await;
-    assert_eq!(first["type"], "session.thinking.append");
-    assert!(first["delegation_id"].is_null());
+    let mut bytes = 0;
+    for _ in 0..160 {
+        let part = session.next_not_audio().await;
+        assert_eq!(part["type"], "session.thinking.append");
+        assert!(part["delegation_id"].is_null());
+        bytes += part["content"].as_str().unwrap().len();
+    }
+    assert_eq!(bytes, 80_000);
+    let kept = session.next_not_audio().await;
+    assert_eq!(kept["type"], "session.thinking.append");
+    assert_eq!(kept["content"], "[agent] Earlier.");
+    session.say(json!({"type":"error", "error":{"client_event_id":kept["event_id"], "message":"not accepted"}}));
+    assert!(matches!(run.seen().await, ToWindow::Error { code, .. } if code == "skipped"));
+}
+
+#[tokio::test]
+async fn a_stalled_opening_with_more_mic_than_seats_still_flushes_and_mutes() {
+    let (port, mut taken) = mock(None).await;
+    let gate = Arc::new(Gate::default());
+    let mut run = run_gated(port, Some(gate.clone()));
+    run.seen().await;
+    run.mic(100).await;
+    let mut session = tokio::time::timeout(Duration::from_secs(5), taken.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.next().await["type"], "session.start");
+    gate.close();
+    for _ in 0..90 {
+        run.mic(100).await;
+    }
+    session.say(json!({"type":"session.started","session":{"id":"held"}}));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.held() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer held during opening");
+    run.window.send(FromWindow::Typed { screen: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    gate.open();
+    assert_eq!(
+        session.next_not_audio().await["type"],
+        "session.input_audio.mute"
+    );
 }
 
 /// A ping is read and the person's first words flush the speaker before

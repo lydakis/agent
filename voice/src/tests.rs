@@ -299,6 +299,16 @@ struct Run {
 }
 
 impl Run {
+    async fn captured(&mut self) {
+        let ToAudio::Cut(serial) = self.heard_by_audio().await else {
+            panic!("mic cut")
+        };
+        self.audio
+            .to
+            .send(FromAudio::Captured(serial))
+            .await
+            .unwrap();
+    }
     async fn seen(&mut self) -> ToWindow {
         tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
             .await
@@ -542,6 +552,8 @@ async fn a_tool_call_waits_for_the_words_that_led_to_it_and_its_result_goes_back
             state: State::Listening
         }
     );
+    run.mic(1800).await;
+    while crate::audio::from_bytes(&taken.next_audio().await)[0] != 1800 {}
     // A speculative transcript, then the tool call, then the final words.
     taken.say(
         json!({"contentStart": {"contentId": "s", "type": "TEXT", "role": "USER",
@@ -645,8 +657,8 @@ async fn speech_plays_and_the_person_speaking_over_it_flushes_it() {
 async fn sonic_refreshes_once_before_the_immediate_follow_up_and_never_replays_a_send() {
     let mut mock = mock(None).await;
     let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
-    run.mic(13).await;
-    while crate::audio::from_bytes(&old.next_audio().await)[0] != 13 {}
+    run.mic(1300).await;
+    while crate::audio::from_bytes(&old.next_audio().await)[0] != 1300 {}
     user_final(&old, "u");
     old.say(json!({"textOutput": {"contentId": "u", "content": "Check."}}));
     old.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
@@ -658,18 +670,24 @@ async fn sonic_refreshes_once_before_the_immediate_follow_up_and_never_replays_a
         text: text.into(),
         pending,
     };
-    run.window.send(FromWindow::Typed).unwrap();
+    run.window.send(FromWindow::Typed { screen: true }).unwrap();
     run.window.send(screen(1, "", true)).unwrap();
     assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
     // The old input stream is sealed before the delayed submit returns.
     assert_eq!(kind(&old.next_not_audio().await), "contentEnd");
-    run.mic(17).await;
-    run.window.send(screen(2, "[typed] Which one?", true)).unwrap();
-    run.window.send(screen(3, "[agent] Indigo.", false)).unwrap();
-    run.window.send(FromWindow::ToolResult {
-        id: "old".into(),
-        content: "sent".into(),
-    }).unwrap();
+    run.mic(1700).await;
+    run.window
+        .send(screen(2, "[typed] Which one?", true))
+        .unwrap();
+    run.window
+        .send(screen(3, "[agent] Indigo.", false))
+        .unwrap();
+    run.window
+        .send(FromWindow::ToolResult {
+            id: "old".into(),
+            content: "sent".into(),
+        })
+        .unwrap();
     let mut next = mock.take().await;
     let events = setup(&mut next).await;
     let blocks = told_blocks(&events);
@@ -678,8 +696,11 @@ async fn sonic_refreshes_once_before_the_immediate_follow_up_and_never_replays_a
     assert!(!blocks[1].1);
     assert!(blocks[1].2.contains("[typed] Which one?\n[agent] Indigo."));
     run.mic(18).await;
-    for sample in [17, 18] {
-        assert_eq!(crate::audio::from_bytes(&next.next_audio().await), vec![sample; MIC_FRAME]);
+    for sample in [1700, 18] {
+        assert_eq!(
+            crate::audio::from_bytes(&next.next_audio().await),
+            vec![sample; MIC_FRAME]
+        );
     }
     // No words to act on in the new generation, not even if the
     // provider tries to send again before the next transcript.
@@ -687,7 +708,9 @@ async fn sonic_refreshes_once_before_the_immediate_follow_up_and_never_replays_a
     user_final(&next, "new");
     next.say(json!({"textOutput": {"contentId": "new", "content": "Why?"}}));
     next.say(json!({"contentEnd": {"contentId": "new", "type": "TEXT"}}));
+    next.say(json!({"toolUse": {"toolName": "send", "toolUseId": "old", "content": "{}"}}));
     next.say(json!({"toolUse": {"toolName": "send", "toolUseId": "fresh", "content": "{}"}}));
+    next.say(json!({"toolUse": {"toolName": "send", "toolUseId": "also-fresh", "content": "{}"}}));
     let mut heard = false;
     loop {
         match run.seen().await {
@@ -705,18 +728,177 @@ async fn sonic_refreshes_once_before_the_immediate_follow_up_and_never_replays_a
         }
     }
     assert!(mock.taken.try_recv().is_err());
+    // A new ID after dispatch cannot act on the same words. Both
+    // rejected calls are answered directly on their own live stream.
+    for id in ["stale", "also-fresh"] {
+        assert_eq!(
+            next.next_not_audio().await["event"]["contentStart"]["toolResultInputConfiguration"]["toolUseId"],
+            id
+        );
+        assert!(
+            next.next_not_audio().await["event"]["toolResult"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("not sent")
+        );
+        next.next_not_audio().await;
+    }
+    assert!(run.seen.try_recv().is_err());
     assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn sonic_screen_bursts_measure_fresh_audio_against_the_same_warm_stream() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    // Simulated provider with no think time. Start both clocks at the
+    // post-flush mic frame; only the refresh arm needs a new stream.
+    async fn answer(run: &mut Run, stream: &mut Taken, marker: i16) {
+        let samples = crate::audio::from_bytes(&stream.next_audio().await);
+        assert_eq!(samples, vec![marker; MIC_FRAME]);
+        user_final(stream, "u");
+        stream.say(json!({"textOutput":{"contentId":"u","content":"Why?"}}));
+        stream.say(json!({"contentEnd":{"contentId":"u","type":"TEXT"}}));
+        stream.say(json!({"contentStart":{"contentId":"a","type":"AUDIO","role":"ASSISTANT"}}));
+        stream.say(json!({"audioOutput":{"contentId":"a","content":B64.encode([1_u8,0])}}));
+        stream.say(json!({"contentEnd":{"contentId":"a","type":"AUDIO","stopReason":"END_TURN"}}));
+        assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![1]));
+    }
+
+    let mut mock = mock(None).await;
+    let (mut run, mut stream) = listening(&mut mock, Timing::default()).await;
+    stream.next_audio().await;
+    let (mut warm, mut fresh, mut flush) = (Vec::new(), Vec::new(), Vec::new());
+    let mut history_bytes = 0;
+    for n in 1..=10 {
+        let marker = 1000 + n as i16;
+        let start = Instant::now();
+        run.mic(marker).await;
+        answer(&mut run, &mut stream, marker).await;
+        warm.push(start.elapsed().as_micros());
+        let start = Instant::now();
+        run.window.send(FromWindow::Typed { screen: true }).unwrap();
+        assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+        flush.push(start.elapsed().as_micros());
+        let start = Instant::now();
+        run.mic(marker + 100).await;
+        for (serial, text) in [
+            (n * 2 - 1, format!("[typed] Which {n}?")),
+            (n * 2, format!("[agent] Indigo {n}.")),
+        ] {
+            run.window
+                .send(FromWindow::Screen {
+                    text,
+                    serial,
+                    pending: serial % 2 != 0,
+                })
+                .unwrap();
+        }
+        stream = mock.take().await;
+        let blocks = told_blocks(&setup(&mut stream).await);
+        assert_eq!(blocks.len(), 2);
+        assert!(!blocks[1].1);
+        assert!(
+            blocks[1]
+                .2
+                .contains(&format!("[typed] Which {n}?\n[agent] Indigo {n}."))
+        );
+        history_bytes += blocks[1].2.len();
+        answer(&mut run, &mut stream, marker + 100).await;
+        fresh.push(start.elapsed().as_micros());
+    }
+    assert!(mock.taken.try_recv().is_err());
+    assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
+    for times in [&mut warm, &mut fresh, &mut flush] {
+        times.sort_unstable();
+    }
+    // Aggregate synthetic timings only; no voice data in the report.
+    let _ = writeln!(
+        std::io::stderr(),
+        "sonic-screen stand-in n=10 p50/p95 us: warm={}/{} refresh={}/{} flush={}/{}; 10 streams, {history_bytes} history bytes, 20 distinct mic markers",
+        warm[4],
+        warm[9],
+        fresh[4],
+        fresh[9],
+        flush[4],
+        flush[9]
+    );
+}
+
+#[tokio::test]
+async fn slow_receipt_keeps_only_fresh_audio_and_releases_it_in_order_with_a_pace() {
+    use std::io::Write;
+    let mut mock = mock(None).await;
+    let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
+    old.next_audio().await;
+    run.window
+        .send(FromWindow::Screen {
+            serial: 1,
+            text: String::new(),
+            pending: true,
+        })
+        .unwrap();
+    old.next_not_audio().await;
+    let mut new = mock.take().await;
+    const COUNT: i16 = 80;
+    for n in 1..=COUNT {
+        run.mic(n).await;
+    }
+    // The first loud frame with the previous 80 quiet ones accounts for
+    // a minimum 81-frame FIFO, not merely admission to the audio pipe.
+    for _ in 0..3 {
+        run.mic(2300).await;
+    }
+    assert!(matches!(run.seen().await, ToWindow::Levels { .. }));
+    run.window
+        .send(FromWindow::Screen {
+            serial: 2,
+            text: "[typed] Delayed.".into(),
+            pending: false,
+        })
+        .unwrap();
+    assert!(
+        told_blocks(&setup(&mut new).await)[1]
+            .2
+            .contains("[typed] Delayed.")
+    );
+    let start = std::time::Instant::now();
+    for n in 1..=COUNT {
+        assert_eq!(
+            crate::audio::from_bytes(&new.next_audio().await),
+            vec![n; MIC_FRAME]
+        );
+    }
+    for _ in 0..3 {
+        assert_eq!(
+            crate::audio::from_bytes(&new.next_audio().await),
+            vec![2300; MIC_FRAME]
+        );
+    }
+    assert!(mock.taken.try_recv().is_err());
+    let _ = writeln!(
+        std::io::stderr(),
+        "sonic-screen slow receipt: 83 frames, at least {} bytes buffered before receipt, 0 lost/duplicate, {} ms drain",
+        81 * MIC_FRAME * 2,
+        start.elapsed().as_millis()
+    );
 }
 
 #[tokio::test]
 async fn sonic_never_sends_the_tail_of_an_overfull_follow_up() {
     let mut mock = mock(None).await;
     let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
-    run.window.send(FromWindow::Screen {
-        serial: 1, pending: true, text: String::new(),
-    }).unwrap();
+    old.next_audio().await;
+    run.window
+        .send(FromWindow::Screen {
+            serial: 1,
+            pending: true,
+            text: String::new(),
+        })
+        .unwrap();
     old.next_not_audio().await;
-    for _ in 0..=crate::session::REPLAY_FRAMES {
+    for _ in 0..=crate::session::HELD_FRAMES {
         run.mic(1).await;
     }
     loop {
@@ -734,7 +916,7 @@ async fn sonic_never_sends_the_tail_of_an_overfull_follow_up() {
 }
 
 #[tokio::test]
-async fn typing_silences_the_voice_and_drops_the_replies_waiting_to_be_told() {
+async fn typing_silences_the_voice_and_demotes_replies_waiting_to_be_told() {
     let mut mock = mock(None).await;
     let mut run = run(&mock, Timing::default());
     run.mic(0).await;
@@ -765,7 +947,9 @@ async fn typing_silences_the_voice_and_drops_the_replies_waiting_to_be_told() {
         .send(inject("[agent] Older answer.", true))
         .unwrap();
     run.window.send(inject("[ask] #1 Ship it?", false)).unwrap();
-    run.window.send(FromWindow::Typed).unwrap();
+    run.window
+        .send(FromWindow::Typed { screen: false })
+        .unwrap();
     assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
     assert_eq!(
         run.seen().await,
@@ -787,6 +971,8 @@ async fn typing_silences_the_voice_and_drops_the_replies_waiting_to_be_told() {
     taken.say(json!({"contentStart": {"contentId": "b", "type": "AUDIO", "role": "ASSISTANT"}}));
     taken.say(audio("b", 9));
     taken.say(json!({"contentEnd": {"contentId": "b", "type": "AUDIO", "stopReason": "END_TURN"}}));
+    run.mic(3000).await;
+    while crate::audio::from_bytes(&taken.next_audio().await)[0] != 3000 {}
     user_final(&taken, "u");
     taken.say(json!({"textOutput": {"contentId": "u", "role": "USER", "content": "Ship it."}}));
     taken.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT", "stopReason": "END_TURN"}}));
@@ -799,6 +985,87 @@ async fn typing_silences_the_voice_and_drops_the_replies_waiting_to_be_told() {
     taken.say(json!({"contentStart": {"contentId": "c", "type": "AUDIO", "role": "ASSISTANT"}}));
     taken.say(audio("c", 10));
     assert_eq!(run.heard_by_audio().await, ToAudio::Speak(speech(10)));
+    run.window.send(FromWindow::Fence { serial: 4 }).unwrap();
+    let mut next = mock.take().await;
+    let blocks = told_blocks(&setup(&mut next).await);
+    assert!(blocks[1].2.contains("[agent] Older answer."));
+    assert!(!blocks[1].1);
+}
+
+#[tokio::test]
+async fn mute_reopen_fences_old_tools_before_receipting_the_new_mic() {
+    let mut mock = mock(None).await;
+    let (mut run, old) = listening(&mut mock, Timing::default()).await;
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    user_final(&old, "old");
+    old.say(json!({"textOutput":{"contentId":"old","content":"Stale."}}));
+    old.say(json!({"contentEnd":{"contentId":"old","type":"TEXT"}}));
+    old.say(json!({"toolUse":{"toolName":"send","toolUseId":"late","content":"{}"}}));
+    run.window.send(FromWindow::Mute { on: false }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(false));
+    // Backlog already travelling up the pipe cannot rearm a new stream.
+    for _ in 0..8 {
+        run.mic(4200).await;
+    }
+    run.captured().await;
+    // The device caught up before the window's fence. The old stream
+    // still has no right to the first new syllable or a late transcript.
+    for _ in 0..3 {
+        run.mic(2200).await;
+    }
+    loop {
+        match run.seen().await {
+            ToWindow::State { .. } => {}
+            ToWindow::Levels { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    user_final(&old, "late");
+    run.window.send(FromWindow::Fence { serial: 3 }).unwrap();
+    let mut new = mock.take().await;
+    setup(&mut new).await;
+    loop {
+        match run.seen().await {
+            ToWindow::State { .. } => {}
+            ToWindow::ScreenReady { serial: 3 } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    for _ in 0..3 {
+        assert_eq!(crate::audio::from_bytes(&new.next_audio().await)[0], 2200);
+    }
+}
+
+#[tokio::test]
+async fn an_isolated_click_does_not_stop_typing_but_a_possible_split_request_does() {
+    for count in [1, 4] {
+        let mut mock = mock(None).await;
+        let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
+        old.next_audio().await;
+        for _ in 0..count {
+            run.mic(2500).await;
+            old.next_audio().await;
+        }
+        run.window
+            .send(FromWindow::Screen {
+                serial: 1,
+                text: "[typed] prompt".into(),
+                pending: false,
+            })
+            .unwrap();
+        if count == 1 {
+            let mut stream = mock.take().await;
+            assert!(
+                told_blocks(&setup(&mut stream).await)[1]
+                    .2
+                    .contains("[typed] prompt")
+            );
+        } else {
+            assert_eq!(run.done.await.unwrap(), Outcome::Failed("catch_up".into()));
+            assert!(mock.taken.try_recv().is_err());
+        }
+    }
 }
 
 #[tokio::test]
@@ -926,9 +1193,10 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
         quiet: Duration::from_millis(50),
     };
     let mut run = run(&mock, timing);
-    run.mic(0).await;
+    run.mic(1800).await;
     let mut first = mock.take().await;
     setup(&mut first).await;
+    first.next_audio().await;
     run.seen().await;
     run.seen().await;
     let said = |taken: &Taken, id: &str, text: &str| {
@@ -1020,7 +1288,10 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
     // The first already heard the mic, including the spoken request:
     // the second gets only the mic from now on, even on a quiet switch.
     run.mic(5).await;
-    assert_eq!(crate::audio::from_bytes(&second.next_audio().await), vec![5; MIC_FRAME]);
+    assert_eq!(
+        crate::audio::from_bytes(&second.next_audio().await),
+        vec![5; MIC_FRAME]
+    );
     // Text that comes after goes to the second.
     run.window
         .send(FromWindow::Inject {
@@ -1068,6 +1339,7 @@ async fn sonic_continuation_history_counts_the_formatted_words_against_its_byte_
             context,
         })
         .unwrap();
+    run.window.send(FromWindow::Fence { serial: 1 }).unwrap();
     let mut second = mock.take().await;
     let events = setup(&mut second).await;
     let history = &told_blocks(&events)[1].2;
@@ -1079,6 +1351,7 @@ async fn sonic_continuation_history_counts_the_formatted_words_against_its_byte_
             context: format!("{}é", "x".repeat(HISTORY_BYTES - 1)),
         })
         .unwrap();
+    run.window.send(FromWindow::Fence { serial: 2 }).unwrap();
     let mut third = mock.take().await;
     let events = setup(&mut third).await;
     assert_eq!(told_blocks(&events)[1].2.len(), HISTORY_BYTES - 1);
@@ -1150,6 +1423,7 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     run.window
         .send(name("reviewer", "Review the diff."))
         .unwrap();
+    run.window.send(FromWindow::Fence { serial: 2 }).unwrap();
     let mut third = mock.take().await;
     let events = setup(&mut third).await;
     assert_eq!(
@@ -1206,9 +1480,10 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
 async fn a_connection_lost_after_a_send_is_replaced_with_the_agent_s_conversation_as_it_stands() {
     let mut mock = mock(None).await;
     let mut run = run(&mock, Timing::default());
-    run.mic(0).await;
+    run.mic(1800).await;
     let mut first = mock.take().await;
     setup(&mut first).await;
+    first.next_audio().await;
     run.seen().await;
     run.seen().await;
     // The person asks and the voice sends; then the link goes.
@@ -1396,9 +1671,10 @@ async fn a_connection_opened_as_the_answer_starts_takes_over_with_that_answer() 
         quiet: Duration::from_millis(50),
     };
     let mut run = run(&mock, timing);
-    run.mic(0).await;
+    run.mic(1800).await;
     let mut first = mock.take().await;
     setup(&mut first).await;
+    first.next_audio().await;
     run.seen().await;
     run.seen().await;
     user_final(&first, "u");
@@ -1453,9 +1729,10 @@ async fn a_send_made_as_the_next_connection_waits_is_in_the_conversation_it_is_t
         quiet: Duration::from_millis(50),
     };
     let mut run = run(&mock, timing);
-    run.mic(0).await;
+    run.mic(1800).await;
     let mut first = mock.take().await;
     setup(&mut first).await;
+    first.next_audio().await;
     run.seen().await;
     run.seen().await;
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1587,6 +1864,8 @@ async fn a_tool_call_held_on_a_connection_lost_never_reaches_the_window() {
     answer_background(&mut run, "").await;
     setup(&mut second).await;
     // The replacement's own turn ends: nothing of the old call comes out.
+    run.mic(1600).await;
+    second.next_audio().await;
     user_final(&second, "v");
     second.say(json!({"textOutput": {"contentId": "v", "content": "hello"}}));
     second.say(json!({"contentEnd": {"contentId": "v", "type": "TEXT"}}));
@@ -1674,12 +1953,17 @@ async fn the_meter_is_told_two_levels_as_they_change_only_while_the_mic_is_open(
     // slice that sounds is.
     tokio::time::sleep(Duration::from_millis(100)).await;
     run.window.send(FromWindow::Mute { on: false }).unwrap();
+    run.window.send(FromWindow::Fence { serial: 1 }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(false));
+    run.captured().await;
     assert_eq!(
         run.seen().await,
         ToWindow::State {
             state: State::Listening
         }
     );
+    assert_eq!(run.seen().await, ToWindow::ScreenReady { serial: 1 });
     for _ in 0..25 {
         run.mic(3000).await;
     }
@@ -1895,12 +2179,70 @@ async fn text_waits_until_the_speech_received_has_played() {
 }
 
 #[tokio::test]
+async fn switching_windows_during_refresh_flushes_pending_audio_and_forgets_the_old_screen() {
+    let mut mock = mock(None).await;
+    let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
+    run.window
+        .send(FromWindow::Screen {
+            text: "[typed] Old topic".into(),
+            serial: 1,
+            pending: true,
+        })
+        .unwrap();
+    old.next_not_audio().await;
+    let mut new = mock.take().await;
+    for _ in 0..3 {
+        run.mic(6000).await;
+    }
+    // A level proves the old mic frames have entered the bounded FIFO.
+    assert!(matches!(run.seen().await, ToWindow::Levels { .. }));
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: "New topic".into(),
+        })
+        .unwrap();
+    run.window.send(FromWindow::Fence { serial: 2 }).unwrap();
+    let blocks = told_blocks(&setup(&mut new).await);
+    assert_eq!(blocks[1].2, "New topic");
+    run.mic(6200).await;
+    run.captured().await;
+    user_final(&new, "stale");
+    new.say(json!({"textOutput":{"contentId":"stale","content":"Prior words."}}));
+    new.say(json!({"contentEnd":{"contentId":"stale","type":"TEXT"}}));
+    new.say(json!({"toolUse":{"toolName":"send","toolUseId":"old","content":"{}"}}));
+    for kind_expected in ["contentStart", "textInput", "contentEnd"] {
+        assert_eq!(kind(&new.next().await), kind_expected);
+    }
+    let result = new.next().await;
+    assert_eq!(
+        result["event"]["contentStart"]["toolResultInputConfiguration"]["toolUseId"],
+        "old"
+    );
+    run.mic(23).await;
+    assert_eq!(
+        crate::audio::from_bytes(&new.next_audio().await),
+        vec![23; MIC_FRAME]
+    );
+    while let Ok(frame) = run.seen.try_recv() {
+        assert!(!matches!(
+            frame,
+            ToWindow::Heard { .. } | ToWindow::Tool { .. }
+        ));
+    }
+}
+
+#[tokio::test]
 async fn a_failed_screen_replacement_neither_falls_back_nor_sends_the_follow_up() {
     let mut mock = mock(None).await;
     let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
-    run.window.send(FromWindow::Screen {
-        serial: 1, pending: true, text: "[typed] A fact.".into(),
-    }).unwrap();
+    run.window
+        .send(FromWindow::Screen {
+            serial: 1,
+            pending: true,
+            text: "[typed] A fact.".into(),
+        })
+        .unwrap();
     let next = mock.take().await;
     run.mic(17).await;
     next.say.send(None).unwrap();
@@ -1922,7 +2264,7 @@ async fn sonic_reuses_http2_connection_across_switches() {
         switch_by: Duration::from_secs(120),
         quiet: Duration::from_millis(50),
     };
-    let (run, mut first) = listening(&mut mock, timing).await;
+    let (mut run, mut first) = listening(&mut mock, timing).await;
     // Wait until the first connection has consumed a mic frame.
     run.mic(0).await;
     first.next_audio().await;
@@ -1934,8 +2276,10 @@ async fn sonic_reuses_http2_connection_across_switches() {
             context: "<startup_context>Reviewing.</startup_context>".into(),
         })
         .unwrap();
+    run.window.send(FromWindow::Fence { serial: 1 }).unwrap();
     let mut second = mock.take().await;
     setup(&mut second).await;
+    run.captured().await;
     // Send a distinctive live marker frame and confirm it reaches the second stream.
     run.mic(77).await;
     loop {
@@ -2111,6 +2455,11 @@ async fn synthetic_voice_latency() {
             .send(FromWindow::Name {
                 name: format!("reviewer-{i}"),
                 context: "<startup_context>Reviewing.</startup_context>".into(),
+            })
+            .unwrap();
+        window
+            .send(FromWindow::Fence {
+                serial: i as u64 + 1,
             })
             .unwrap();
         let mut next_taken = mock.take().await;
