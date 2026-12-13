@@ -79,12 +79,18 @@ jobs:
           python3 -m venv .local/venv
           .local/venv/bin/pip install --quiet -r bench/requirements.txt
           py=.local/venv/bin/python
+          # Observe the same measured footprint runs on both sides of B1.
+          footprint=()
+          if [[ ! -f .local/base/src/store/db/workspace.rs && -f src/store/db/workspace.rs ]]; then
+            footprint=(--workspace-rss)
+          fi
           for round in 1 2; do
             for side in base head; do
               bin=.local/perf/agent-$side
               $py -m bench.admission_burst --binary $bin --repeat 5 --out .local/perf/admission-$side-$round
               $py -m bench.completion_burst --binary $bin --repeat 5 --out .local/perf/completion-$side-$round
-              $py -m bench.footprint --binary $bin --repeat 2 --out .local/perf/footprint-$side-$round
+              echo "Footprint: $side round $round"
+              $py -m bench.footprint --binary $bin --repeat 2 --out .local/perf/footprint-$side-$round "${footprint[@]}"
               $py -m bench.lifecycle --binary $bin --transport socket --agents 32 --mode echo \
                 --tools echo,shell,read,write,edit --repeat 1 --out .local/perf/lifecycle-$side-$round
               $py -m bench.sonny_screen --agent .local/perf/$side/agent --sonny .local/perf/$side/sonny \

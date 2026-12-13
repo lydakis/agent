@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bench.footprint import owner_index, rss_checkpoint
-
 from bench.lookout_scale import Bench
 from bench.perf_gate import compare
 
@@ -45,6 +44,7 @@ class WorkspaceFootprintTests(unittest.TestCase):
                                                  'owner_pages_bytes': 0})
             size, = db.execute('PRAGMA page_size').fetchone()
             db.execute('CREATE INDEX workspace_owners ON bots(workspace,id) WHERE workspace IS NOT NULL')
+            db.commit()
             self.assertEqual(owner_index(path)['owner_pages_bytes'], size)
 
 
