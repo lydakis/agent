@@ -104,6 +104,34 @@ class DiskTests(ModelFixture):
                               name='shell', arguments=dict(command=command, background=True, **args),
                               disk=self.guard())['result']
 
+    def test_a_client_step_cannot_be_reused_as_a_guarded_step_even_before_a_gate(self):
+        client = self.start()
+        turn = self.script(client, approve=['shell'], approver='manual', approve_expire_ms=2000)
+        key = dict(bot='Build', turn=turn, call_id='script-0', step='taken')
+        args = dict(name='shell', arguments={'command': 'touch ran', 'background': True})
+        for _ in range(2):
+            # A client retry with the same owner stays a client step.
+            self.assertEqual(client.request('approve_step', **key, **args, record=True)['result']['decision'],
+                             'allow')
+        self.assertEqual(client.request('run_step', **key, **args, disk=self.guard())['error'], 'step_exists')
+        self.assertIn('result', client.request('step_result', **key, output='client result'))
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM events WHERE turn=? AND kind=?',
+                                        (turn, 'approval_requested')).fetchone(), (0,))
+            self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))
+            self.assertEqual(db.execute('SELECT count(*) FROM processes').fetchone(), (0,))
+
+    def test_an_allowed_daemon_step_is_not_available_for_client_execution(self):
+        client = self.start()
+        turn = self.script(client)
+        key = dict(bot='Build', turn=turn, call_id='script-0', step='owned')
+        receipt = self.guarded(client, turn, 'owned')
+        for record in (False, True):
+            self.assertEqual(client.request('approve_step', **key, name='shell', record=record,
+                                            arguments={'command': 'touch other'})['error'], 'step_exists')
+        self.assertEqual(client.request('step_result', **key, output='client result')['error'], 'no_allowed_step')
+        self.assertEqual(client.request('rejoin_step', **key)['result']['output'], receipt['output'])
+
     def test_only_unclaimed_preparation_recovers_a_definite_miss(self):
         # Reconstruct the two commit boundaries without relying on a slow mount:
         # one step still has its marker, one already consumed it to claim.
@@ -112,8 +140,6 @@ class DiskTests(ModelFixture):
         step = dict(bot='Build', turn=turn, call_id='script-0')
         self.guarded(client, turn, 'queued')
         self.guarded(client, turn, 'before')
-        self.assertEqual(client.request('step_result', **step, step='queued', output='not the daemon')['error'],
-                         'no_allowed_step')
         client.close(kill=True)
         with closing(sqlite3.connect(self.store)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))
