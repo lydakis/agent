@@ -29,9 +29,12 @@ checks and, after a release build of the daemon and Sonny, the runtime suite
 with `tests.run` on Linux ([test.yml](../.github/workflows/test.yml)).
 
 The Rust tests of the daemon, the client and Sonny run in a home of their
-own: each test binary is given a fresh, empty folder as `HOME` before its
-first test and removes it as it exits, so no test reads the person's
-settings or writes among their things
+own: each test binary gets a fresh, empty `HOME` inside an exclusively
+created private directory or stops before running tests. On normal exit
+it removes the home only if both directories still match the ones it
+opened, and removes the parent only if empty. Crashes and moved homes can
+leave files behind; another run never adopts them. This isolates test
+settings, not untrusted code running as the same user
 ([test_home.rs](../client/src/test_home.rs)). A process started with
 `AGENT_TEST_HOME` set keeps the `HOME` it was given; set it by hand to run
 an ignored tool against the person's own home.
