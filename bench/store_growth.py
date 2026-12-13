@@ -44,6 +44,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -109,6 +110,12 @@ FIRST_OPEN = ("a lead opened the first time since this build reads each of its p
               'items (sonny/src/main.rs read_agent), closed ones too')
 WINDOW = ("the window read walks the lead's whole context, which grows with its history until "
           'compaction (bench/store_gen.py keeps the daemon\'s window start, as grown)')
+OPEN = ('Projects reads the open agents and every lead by filter, which walks every agent\'s row '
+        '(no index on open agents or on the `.lead` name end)')
+PROJECTS = 'Projects lists every project, and this axis has 4 times as many'
+RAN = ('Projects reads the agents with a turn in the last week (bots `turn_since_ms`), closed ones '
+       'too, and bench/store_gen.py dates every copied agent\'s turns now, so this whole axis ran '
+       'this week: on a real store the read is bounded by a week\'s turns, not by history')
 KIN = ('a lead attached with a changed `env` rewrites it on every agent it made, and theirs '
        '(daemon configure, INHERITED keys)')
 KNOWN = {
@@ -116,17 +123,21 @@ KNOWN = {
     'agents lead one run 4dd443db': (4.02, KIN),
     'agents start requests bots': (2.14, FLEET),
     'agents start bytes per request': (2.75, FLEET),
-    'agents projects requests bots': (4.0, FLEET),
-    'agents projects bytes per request': (1.6, FLEET),
-    'agents projects steps per request': (1.55, FLEET),
+    'agents projects steps per request': (3.29, OPEN),
+    'agents projects one run 66206750': (3.46, OPEN),
+    'agents projects one run 6be63958': (3.84, OPEN),
+    'agents projects requests bots': (2.5, RAN),
+    'agents projects bytes per request': (1.93, RAN),
     'agents lead requests bots': (2.33, PROJECT),
     'agents lead requests history_nodes': (3.98, FIRST_OPEN),
     'agents lead requests history_items': (3.95, FIRST_OPEN),
     'store start requests bots': (1.86, FLEET),
     'store start bytes per request': (2.27, FLEET),
-    'store projects requests bots': (4.0, FLEET),
-    'store projects bytes per request': (1.6, FLEET),
-    'store projects steps per request': (1.55, FLEET),
+    'store projects bytes per request': (3.75, PROJECTS),
+    'store projects steps per request': (3.62, OPEN),
+    'store projects one run 66206750': (3.99, OPEN),
+    'store projects one run 6be63958': (3.98, OPEN),
+    'store projects requests bots': (2.5, RAN),
     'store lead requests bots': (2.0, FLEET),
     'store lead bytes per request': (2.2, FLEET),
 }
@@ -152,9 +163,8 @@ def statements(path):
 def run(args, store, root, name):
     """The steps on one store; each step's counts."""
     # Absolute: the window runs in a project's folder.
-    work = Path(args.out).resolve() / name
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = Path(args.scratch) / name
+    work.mkdir()
     home = work / 'home'
     (home / '.agent').mkdir(parents=True)
     (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
@@ -314,13 +324,17 @@ def main():
     p.add_argument('--axes', default='lead,agents,store')
     p.add_argument('--idle', type=int, default=IDLE)
     p.add_argument('--out', default='.local/growth')
-    p.add_argument('--root', default='/tmp/store-growth', help='the projects\' folders, which stores name')
+    p.add_argument('--root', help='the projects\' folders, which stores name: made for this run and refused '
+                   'if already there (a new temporary folder by default)')
     args = p.parse_args()
     args.sonny, args.counted = Path(args.sonny).resolve(), Path(args.counted).resolve()
-    out, root = Path(args.out).resolve(), Path(args.root)
+    out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(root, ignore_errors=True)
-    seeds = out / 'seeds'
+    # The stores, their seeds and each step's folder go in a folder of
+    # this run's own, removed with its root once it ends.
+    args.scratch = Path(tempfile.mkdtemp(prefix='run-', dir=out))
+    root = store_gen.folder(args.root, 'store-growth-')
+    stores = seeds = args.scratch
     sizes = {'N': {}, 'lead': {'lead': N['lead_turns'] * args.k}, 'agents': {'per': N['agents'] * args.k},
              'store': {'k': args.k}}
     results = {}
@@ -328,16 +342,18 @@ def main():
     for name in ['N', 'grown'] + axes:
         if name == 'grown':
             # N grown by the daemon alone, which the generated N must match.
-            store = store_gen.make(args.agent, out / 'grown.sqlite', root, projects=N['projects'],
+            store = store_gen.make(args.agent, stores / 'grown.sqlite', root, projects=N['projects'],
                                    tasks=N['agents'] - 1, seed_turns=N['lead_turns'])
         else:
             given = {'lead': N['lead_turns'], 'per': N['agents'], 'k': 1, **sizes[name]}
-            store = store_gen.make(args.agent, out / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
+            store = store_gen.make(args.agent, stores / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
                                    **given)
         results[name] = run(args, store, root, name)
         print(f'{name}: ' + ', '.join(f'{s} {sum(v["requests"].values())} requests' for s, v in results[name].items()),
               file=sys.stderr)
     (out / 'counts.json').write_text(json.dumps(results, indent=1))
+    shutil.rmtree(args.scratch)
+    shutil.rmtree(root)
     found = {}
     for axis in axes:
         found.update(growth(axis, results['N'], results[axis]))

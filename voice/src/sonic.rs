@@ -52,12 +52,18 @@ pub struct Endpoint {
 }
 
 /// An HTTP client for connections: HTTP/2 only, no redirects (a signature
-/// is for one host and path), no pooled connections kept between them.
+/// is for one host and path), pooling idle HTTP/2 connections with PING
+/// keepalives so renewals and agent switches reuse warm TLS+H2 state.
 pub fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .http2_prior_knowledge()
+        .http2_keep_alive_interval(std::time::Duration::from_secs(30))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
+        .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -77,7 +83,19 @@ impl Endpoint {
     /// once the response's headers came back with 200; events sent before
     /// then wait in order. The setup goes up before then: Bedrock may hold
     /// its answer until the session is started.
-    pub async fn open(&self, model: &str, setup: &[Value]) -> Result<Connection, Failure> {
+    pub async fn open(
+        &self,
+        model: &str,
+        setup: &[Value],
+        prefetched: Option<tokio::sync::oneshot::Receiver<agent_client::aws::Result<()>>>,
+    ) -> Result<Connection, Failure> {
+        // Mic permission can take longer than the lifetime of the keys.
+        // Keep the prefetch error, but always sign with the current keys.
+        if let Some(rx) = prefetched
+            && let Ok(Err(e)) = rx.await
+        {
+            return Err(Failure::new("no_credentials", e.detail.unwrap_or(e.code)));
+        }
         let keys = self
             .aws
             .current()

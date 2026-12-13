@@ -1791,7 +1791,10 @@ index names (they are every bot's), as a walk's ends after 64 MiB read. A
 freed node's ID is never another's, so an indexed row stays true. A store
 brought forward is indexed in the background while its searches walk;
 release/store_down.py removes the index on the way back and when it puts a
-copy back, and the daemon builds it again. A pattern's search still walks.
+copy back, and the daemon builds it again. If SQLite rejects a malformed
+index at attach time, the reader leaves it alone and walks the primary
+store instead. Errors reading the primary still fail the open. A pattern's
+search still walks.
 
 `history_nodes` lists immutable node references in a bot's lineage, newest first,
 including inherited fork history. `from` is an inclusive node ID and defaults to
@@ -2089,10 +2092,19 @@ sees none of that one's. Filtered pages page and bound like any
 other. `bots` and `turns` run on the store's reader connections, beside the
 service loop ([observation reads](#observation-reads)), so a listing never
 waits behind, or holds up, the writer or another client.
+Protocol 133 adds `turn_since_ms` (Unix ms, 0 or more), which keeps the bots
+with a turn running or whose last turn ended (or, ending, started) at or
+after it, closed or not: a filter on the rows the name's range reads, as
+`open` is (an index of turn times would have each page rebuild the whole
+set of recent names, quadratic across a listing). It is
+`close`'s `no_turn_since_ms` turned around. Sonny's Projects reads open
+agents and those with a turn in the last seven days, so a project whose
+recent work was done by an agent since closed is not counted idle.
 
-Protocol 23 adds `usage`, what bots' turns spent, also a read on the reader
-connection: one grouped statement over `turns`, so one snapshot. `name` keeps
-the bots a `bots` GLOB would (absent is every bot), and `since_ms` the turns
+Protocol 23 adds `usage`, what bots' turns spent. The reader takes spend,
+model and timing totals from one snapshot and releases it before ranking
+bots and building the reply. `name` keeps the bots a `bots` GLOB would
+(absent is every bot), and `since_ms` the turns
 started at or after it (absent or 0 is all of them); a turn counts wholly where
 it started, compaction calls included, since they are recorded on
 it. The answer has the totals (`turns`, `input_tokens`, `cached_input_tokens`,

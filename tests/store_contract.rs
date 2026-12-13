@@ -7857,7 +7857,7 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
     }
     db.close("bot-001", 7).unwrap();
     let written = |after: Option<&str>, limit, name: Option<&str>| match db
-        .list_json(after, limit, name, false, None, false, None)
+        .list_json(after, limit, name, false, None, false, None, None)
         .unwrap()
     {
         agent_runtime::output::Reply::Json(json) => json,
@@ -7886,6 +7886,59 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
         }
     }
     assert!(pages > 4);
+}
+
+#[test]
+fn a_bot_page_since_a_time_keeps_the_bots_with_a_turn_since_closed_or_not() {
+    let mut db = db();
+    for name in ["shop.done", "shop.idle", "shop.lead", "shop.running"] {
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+    }
+    let start = |db: &mut Database, name: &str| {
+        db.begin(
+            name,
+            "r1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn
+    };
+    let done = start(&mut db, "shop.done");
+    db.finish(done, None).unwrap();
+    db.close("shop.done", 7).unwrap();
+    start(&mut db, "shop.running");
+    let since = |db: &Database, ms: i64, name: Option<&str>| -> Vec<String> {
+        let page = match db
+            .list_json(None, 64, name, false, None, false, Some(ms), None)
+            .unwrap()
+        {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // A turn that ended since counts though its bot closed; one never run
+    // does not; a running one counts whenever it started.
+    assert_eq!(since(&db, 0, None), ["shop.done", "shop.running"]);
+    assert_eq!(since(&db, 0, Some("*.done")), ["shop.done"]);
+    assert_eq!(since(&db, i64::MAX, None), ["shop.running"]);
+    assert_eq!(
+        db.list_json(None, 64, None, false, None, false, Some(-1), None)
+            .err()
+            .unwrap()
+            .code,
+        "invalid_bot_filter"
+    );
 }
 
 #[test]
@@ -11076,6 +11129,46 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
         assert_eq!(found["matches"][0]["turn"], 1);
         drop(indexer);
     }
+}
+
+/// A broken derivative must not strand an intact store. Open the whole
+/// store, so this exercises the first reader as well as the indexer.
+#[tokio::test]
+async fn a_bad_index_header_leaves_the_store_searchable_without_rewriting_the_index() {
+    let searches = Searches::every().next().unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    searched_turn(&mut db, "Bob", "k2", "second", "another NEEDLE", true);
+    let expected = db.history_search("Bob", "needle", None, false).unwrap();
+    assert_eq!(expected["matches"].as_array().unwrap().len(), 2);
+    drop(db);
+
+    let index = history_index::path(&searches.path);
+    let bad = [0x55; 4096];
+    std::fs::write(&index, bad).unwrap();
+    assert!(history_index::Indexer::open(&searches.path).is_err());
+    let (store, _publications) = Store::open(&searches.path).await.unwrap();
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found, expected);
+    assert_eq!(std::fs::read(&index).unwrap(), bad);
+}
+
+#[tokio::test]
+async fn a_bad_primary_header_still_fails_without_resetting_the_store() {
+    let searches = Searches::every().next().unwrap();
+    let bad = [0x55; 4096];
+    std::fs::write(&searches.path, bad).unwrap();
+    let Err(error) = Store::open(&searches.path).await else {
+        panic!("a malformed primary store was accepted");
+    };
+    assert_eq!(error.code, "storage_error");
+    assert_eq!(std::fs::read(&searches.path).unwrap(), bad);
 }
 
 /// An index that is a link is never opened: what it points to stays as it
@@ -21115,6 +21208,73 @@ fn a_cut_s_kept_pictures_count_toward_the_picture_bound() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn usage_keeps_one_snapshot_through_the_model_and_timing_reads() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let (mut writer, path) = file_db("usage-snapshot");
+    writer.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = begun(&mut writer, "Bob", "r1");
+    let shared = writer.shared();
+    let mut conn = Connection::open(&path).unwrap();
+    // Commit on the other connection as SQLite prepares the model read,
+    // after usage read the turn's spend. Neither models nor clocks may
+    // reflect that commit until the next request.
+    let mut charged = false;
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if !charged
+            && matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "turn_models",
+                    ..
+                }
+            )
+        {
+            let spend = Usage {
+                input_tokens: 17,
+                output_tokens: 4,
+                model_ms: 10,
+                ..Usage::default()
+            };
+            writer.begin_group().unwrap();
+            writer
+                .append(turn, vec![assistant("done")], &[], Some(&spend))
+                .unwrap();
+            writer.finish(turn, None).unwrap();
+            writer.commit_group().unwrap();
+            charged = true;
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    let reader = Database::reader(conn, shared).unwrap();
+    let read = || {
+        reader
+            .usage(&agent_runtime::store::UsageQuery {
+                name: None,
+                names: None,
+                since_ms: 0,
+                until_ms: None,
+                bucket_ms: None,
+                limit: 1,
+            })
+            .unwrap()
+    };
+    let first = read();
+    assert_eq!(first["turns"], 1);
+    assert_eq!(first["input_tokens"], 0);
+    assert_eq!(first["models"], json!([]));
+    assert_eq!(first["time"]["turns"], 0);
+    let next = read();
+    assert_eq!(next["input_tokens"], 17);
+    assert_eq!(next["models"][0]["input_tokens"], 17);
+    assert_eq!(next["time"]["turns"], 1);
+    drop(reader);
+    let _ = std::fs::remove_file(history_index::path(&path));
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
