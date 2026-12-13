@@ -82,9 +82,12 @@ class ReleaseSmoke(ServedFixture):
         every agent of Sonny's: the gate checked here is Sonny's own."""
         self.row = row
         settings = {**ROWS[row]['settings'], 'steps_only': ['*']}
-        self.daemon.request('create', bot='calc.lead', workspace=str(self.work), model='openai/synthetic-model',
-                            instructions='Lead.', tools=['echo', 'shell', 'read', 'write', 'edit', 'apply_patch'],
-                            declare=[self.tool], **{**ROWS[row], 'settings': settings})
+        created = self.daemon.request(
+            'create', bot='calc.lead', workspace=str(self.work), model='openai/synthetic-model',
+            instructions='Lead.', tools=['echo', 'shell', 'read', 'write', 'edit', 'apply_patch'],
+            declare=[self.tool], **{**ROWS[row], 'settings': settings})
+        # A refused creation will never produce tools_refreshed.
+        self.assertIn('result', created, created)
         host = self.host()
         while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
             pass

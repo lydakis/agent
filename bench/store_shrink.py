@@ -20,6 +20,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .events import nearest_rank
 from . import coding_model
 from .runtime_client import Client
 
@@ -42,8 +43,8 @@ def summary(rows):
     xs = sorted(rows)
     if not xs:
         return {'turns': 0}
-    q = lambda f: round(xs[min(len(xs) - 1, int(len(xs) * f))], 1)
-    return {'turns': len(xs), 'p50': q(.5), 'p99': q(.99), 'max': round(xs[-1], 1)}
+    return {'turns': len(xs), 'p50': round(nearest_rank(xs, 50), 1),
+            'p99': round(nearest_rank(xs, 99), 1), 'max': round(xs[-1], 1)}
 
 
 def stretch(finishes, lo, hi):

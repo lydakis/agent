@@ -1321,8 +1321,7 @@ mod tests {
     #[test]
     fn an_upgrade_tells_what_changed_and_offers_new_setup_once() {
         use crate::setup::Step;
-        let home = std::env::temp_dir().join(format!("sonny-news-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let (_fixture, home) = crate::testing::fixture();
         let steps = [
             Step {
                 id: "backup",
@@ -1388,7 +1387,6 @@ mod tests {
         let upgrades = upgraded_with(&home, two, &steps, &[]).unwrap();
         assert_eq!(upgrades.note(), "");
         upgrades.told();
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

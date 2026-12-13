@@ -5,7 +5,7 @@
 //! A session serving a gate tag receives only the calls announced for it.
 use agent_runtime::{
     Error, Result, fail,
-    output::{Frame, Output},
+    output::{Frame, Output, Room},
     store::{Database, EVENT_PAGE_KINDS, Served, Store, glob},
 };
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 pub struct Subscription {
     session: u64,
@@ -91,8 +91,7 @@ pub fn is_pattern(bot: &str) -> bool {
     bot != ALL && bot.contains(['*', '?', '['])
 }
 /// Keep `subs` other than `session`'s, cancelling that session's. The
-/// session is read without locking, since a replay's switch to live holds
-/// its subscription's lock across a store job.
+/// session is read without locking another follower's subscription.
 fn retain_other_session(subs: &mut Vec<(u64, Sub)>, session: u64) {
     subs.retain(|(id, sub)| {
         if *id == session {
@@ -249,10 +248,10 @@ pub struct Hub {
     inner: Arc<Mutex<HubInner>>,
     /// The newest durable cursor delivered to every live follower.
     published: Arc<watch::Sender<i64>>,
-    /// Seats for replay pages on the reader pool: all readers but one, as
-    /// the observation lane takes them, so a turn's own reads always find
-    /// a connection however many followers are catching up.
-    pages: Arc<Semaphore>,
+    /// Seats for replay pages on the reader pool, the observation lane's,
+    /// so a turn's own reads always find a connection however many
+    /// followers are catching up.
+    pages: Arc<super::lane::Seats>,
     counts: Arc<Counts>,
 }
 /// What the hub carried since the daemon started, for `stats`: events
@@ -293,7 +292,7 @@ impl Default for Hub {
                 ..HubInner::default()
             })),
             published: Arc::default(),
-            pages: Arc::new(Semaphore::new(1)),
+            pages: Arc::new(super::lane::Seats::new(1)),
             counts: Arc::default(),
         }
     }
@@ -370,7 +369,7 @@ fn lost(tag: &str, lease: u64) -> Value {
 impl Hub {
     /// Replay pages take `seats`, shared with the observation lane, so
     /// together they leave a reader for turns' own reads.
-    pub fn with_page_seats(mut self, seats: Arc<Semaphore>) -> Self {
+    pub fn with_page_seats(mut self, seats: Arc<super::lane::Seats>) -> Self {
         self.pages = seats;
         self
     }
@@ -671,7 +670,7 @@ impl Hub {
     /// Whether one of `session`'s follows that receives `bot`'s events is
     /// still paging history: the publisher passes those follows by, and
     /// their replay delivers the events when it reaches them. A follow busy
-    /// with a page counts as replaying, so this never waits on a store job.
+    /// queuing its marker counts as replaying, so this never waits for it.
     pub fn replaying(&self, bot: &str, session: u64) -> bool {
         let inner = self.inner.lock().unwrap();
         let replaying = |name: &str| {
@@ -700,7 +699,7 @@ impl Hub {
     /// The event is encoded on its first delivery, and every follower
     /// after queues the same bytes: an event nobody follows is never
     /// encoded, and one many follow is encoded once.
-    fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>) {
+    fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>, through: i64) {
         let subs: Vec<Sub> = {
             let inner = self.inner.lock().unwrap();
             let followers = |name: &str| {
@@ -723,7 +722,11 @@ impl Hub {
         for sub in subs {
             let (session, output, pattern) = {
                 let mut s = sub.lock().unwrap();
-                if s.cancelled || !s.live || cursor.is_some_and(|c| c <= s.last_cursor) {
+                if s.cancelled
+                    || !s.live
+                    || s.last_cursor > through
+                    || cursor.is_some_and(|c| c <= s.last_cursor)
+                {
                     continue;
                 }
                 if let Some(c) = cursor {
@@ -778,7 +781,7 @@ impl Hub {
         let cursor = entry["cursor"].as_i64();
         self.counts.durable.fetch_add(1, Ordering::Relaxed);
         let mut event = Encoding::of(&entry);
-        self.fan_out(bot, &mut event, cursor);
+        self.fan_out(bot, &mut event, cursor, i64::MAX);
         let mut sent = Ok(());
         for output in self.firehose() {
             sent = match event.frame() {
@@ -817,9 +820,15 @@ impl Hub {
         let _ = published.wait_for(|published| *published >= cursor).await;
     }
     pub async fn live(&self, bot: &str, event: Value) -> Result<()> {
+        self.live_through(bot, event, i64::MAX).await
+    }
+    /// A deletion reaches only followers still at or before the cursor
+    /// where its name was freed. A replay may already have delivered a
+    /// replacement's creation before the publisher caught up.
+    pub(super) async fn live_through(&self, bot: &str, event: Value, through: i64) -> Result<()> {
         self.counts.live.fetch_add(1, Ordering::Relaxed);
         let mut event = Encoding::of(&event);
-        self.fan_out(bot, &mut event, None);
+        self.fan_out(bot, &mut event, None, through);
         for output in self.firehose() {
             output.send_frame(event.frame()?).await?;
             self.counts.delivered(&output);
@@ -864,11 +873,57 @@ enum Switch {
     Live,
 }
 
+/// Run on the writer. No commit can land between the last check and
+/// going live. Until then only replay advances the cursor, so the
+/// publisher and a session closing need never wait for SQLite on this lock.
+fn switch_to_live(
+    db: &Database,
+    hub: &Hub,
+    bot: &str,
+    sub: &Sub,
+    room: &mut Room,
+    page_pruned: Option<i64>,
+) -> Result<Switch> {
+    let (after, kinds) = {
+        let s = sub.lock().unwrap();
+        if s.cancelled {
+            return Ok(Switch::Paging);
+        }
+        (s.last_cursor, s.kinds.clone())
+    };
+    let behind = event_page(db, bot, kinds.as_ref(), after, 1)?;
+    if behind["events"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Ok(Switch::Paging);
+    }
+    let mut s = sub.lock().unwrap();
+    if s.cancelled {
+        return Ok(Switch::Paging);
+    }
+    // A deletion since the empty page may have removed events past the
+    // cursor. Report the switch's own check ahead of what is live.
+    if let Some(before) = behind["pruned_before"].as_i64().or(page_pruned) {
+        let notice = json!({"event":"pruned","bot":bot,"before":before,"durable":false});
+        if s.output.send_in(room, &notice).is_err() {
+            return Ok(Switch::Closed);
+        }
+    }
+    // A page of some kinds ends at the last one it found, which can sit
+    // far behind what was committed. Nothing wanted lies past it, so a
+    // follow resumed from this marker can skip everything published.
+    s.last_cursor = s.last_cursor.max(hub.published());
+    let marker = json!({"event":"follow_live","bot":bot,"cursor":s.last_cursor});
+    if s.output.send_in(room, &marker).is_err() {
+        return Ok(Switch::Closed);
+    }
+    s.live = true;
+    Ok(Switch::Live)
+}
+
 /// Page durable history to a follower, then hand it to live delivery, as a
 /// catch-up subscription does. Pages are read on the reader pool without
 /// the subscription's lock, so they hold up neither commits nor the
 /// publisher. Once a page comes back empty, the switch to live is a store
-/// job: under the lock it checks that nothing was committed past the
+/// job: it checks that nothing was committed past the
 /// follower's cursor, and goes live only then, so no committed event can
 /// fall between the last page and the first live delivery. Otherwise it
 /// pages on.
@@ -892,12 +947,7 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
         let (page_bot, page_kinds) = (bot.clone(), kinds.clone());
         // The seat goes with the read itself: a replay cancelled while its
         // page waits or runs on a reader keeps it until the read is done.
-        let seat = hub
-            .pages
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("page seats are never closed");
+        let seat = hub.pages.take().await;
         let mut page = reader
             .read("events_after", move |db| {
                 let _seat = seat;
@@ -936,39 +986,16 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
             };
             let page_pruned = page.get("pruned_before").and_then(Value::as_i64);
             let (switch_sub, switch_bot, switch_hub) = (sub.clone(), bot.clone(), hub.clone());
-            let switch_output = output.clone();
             let switched = store
                 .op("follow_live", move |db| {
-                    let mut s = switch_sub.lock().unwrap();
-                    // Only a wanted event behind it keeps the follow paging:
-                    // for every bot's, one index probe a kind.
-                    let behind = event_page(db, &switch_bot, s.kinds.as_ref(), s.last_cursor, 1)?;
-                    if s.cancelled || behind["events"].as_array().is_some_and(|e| !e.is_empty()) {
-                        return Ok(Switch::Paging);
-                    }
-                    // Retention removed events the follower asked for: say
-                    // so once, ahead of what is live. A deletion since the
-                    // empty page may have removed events past the cursor:
-                    // the switch's own check is the one to report.
-                    if let Some(before) = behind["pruned_before"].as_i64().or(page_pruned) {
-                        let notice_event = json!({"event":"pruned","bot":switch_bot,"before":before,"durable":false});
-                        if switch_output.send_in(&mut room, &notice_event).is_err() {
-                            return Ok(Switch::Closed);
-                        }
-                    }
-                    // A page of some kinds ends at the last one it found,
-                    // which can sit far behind what was committed. Nothing
-                    // wanted lies past it, so the follow has seen everything
-                    // published: its boundary is the newer of the two, and a
-                    // follow resumed from it replays nothing from before.
-                    s.last_cursor = s.last_cursor.max(switch_hub.published());
-                    let marker_event =
-                        json!({"event":"follow_live","bot":switch_bot,"cursor":s.last_cursor});
-                    if switch_output.send_in(&mut room, &marker_event).is_err() {
-                        return Ok(Switch::Closed);
-                    }
-                    s.live = true;
-                    Ok(Switch::Live)
+                    switch_to_live(
+                        db,
+                        &switch_hub,
+                        &switch_bot,
+                        &switch_sub,
+                        &mut room,
+                        page_pruned,
+                    )
                 })
                 .await?;
             match switched {
@@ -1009,10 +1036,38 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[tokio::test]
+    async fn the_last_replay_read_leaves_the_subscription_unlocked() {
+        let hub = Hub::default();
+        let output = Output::writer(tokio::io::sink());
+        let sub = hub.subscribe(ALL, 1, output.clone(), 0, None);
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        // Check the publisher's lock from inside SQLite, interrupting the
+        // query if it would block. No race against a timer or another thread.
+        let steps = Arc::new(AtomicUsize::new(0));
+        let (probe, count) = (sub.clone(), steps.clone());
+        conn.progress_handler(
+            1,
+            Some(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                probe.try_lock().is_err()
+            }),
+        )
+        .unwrap();
+        let db = Database::initialize(conn).unwrap();
+        steps.store(0, Ordering::Relaxed);
+        let marker = json!({"event":"follow_live","bot":ALL,"cursor":0});
+        let mut room = output.reserve(&[marker]).await.unwrap();
+        let switched = switch_to_live(&db, &hub, ALL, &sub, &mut room, None).unwrap();
+        assert!(steps.load(Ordering::Relaxed) > 0);
+        assert!(matches!(switched, Switch::Live));
+        assert!(sub.lock().unwrap().live);
+    }
+
+    #[tokio::test]
     async fn counting_deliveries_waits_for_no_replay() {
         let hub = Hub::default();
         let sub = hub.subscribe("B", 1, Output::writer(tokio::io::sink()), 0, None);
-        // A replay holds its subscription's lock across a store page.
+        // A replay holds its subscription's lock as it queues its marker.
         let (locked, inside) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let replaying = std::thread::spawn(move || {

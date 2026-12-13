@@ -29,8 +29,6 @@ import json
 import os
 import re
 import signal
-import statistics
-import subprocess
 import sys
 import threading
 import time
@@ -42,7 +40,7 @@ from bench.project_workspace import project_workspace  # noqa: E402
 from bench.runtime_client import Client  # noqa: E402
 from bench.socket_client import Connection  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
-from bench.ui_loads import WORK, Fleet, Term, bar, builds, composer_reads, evict, has  # noqa: E402
+from bench.ui_loads import WORK, Fleet, Term, bar, builds, composer_reads, evict, has, input_latencies  # noqa: E402
 
 # A request answered after a few held commits is still answered: the
 # clients here wait for it as long as a person's window does.
@@ -95,12 +93,10 @@ def where(lines):
 
 
 def summary(took):
-    took = sorted(took)
     if not took:
         return {'count': 0}
-    return {'count': len(took), 'p50_ms': round(statistics.median(took), 1),
-            'p99_ms': took[min(len(took) - 1, int(len(took) * .99))], 'max_ms': took[-1],
-            'over_100ms': sum(t > 100 for t in took), 'over_250ms': sum(t > 250 for t in took)}
+    return {'count': len(took), **input_latencies(took),
+            'over_250ms': sum(t > 250 for t in took)}
 
 
 def run(build, size, ms, args):

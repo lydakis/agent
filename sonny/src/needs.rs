@@ -286,15 +286,34 @@ pub async fn open_by_relations(
     )
 }
 
-/// The asks flagged open ([`crate::asks::FLAG`]) in the histories of the
-/// bots `bot` names, a name or a GLOB pattern, by bot, of those `wanted`
-/// keeps: each by its node, call and turn, oldest first. What is open
-/// now is read, never every ask there was. None unless every page came.
+/// A missing row means no open questions only after a complete read.
+/// Failed checks belong to the affected bot, not the rest of a batch.
+#[derive(Default)]
+struct Candidates {
+    open: HashMap<String, Asked>,
+    unread: HashSet<String>,
+}
+
+/// Repairs and single-bot reads need every candidate accounted for.
 pub(crate) async fn flagged(
     client: &Client,
     bot: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Option<HashMap<String, Asked>> {
+    let found = candidates(client, bot, wanted).await?;
+    found.unread.is_empty().then_some(found.open)
+}
+
+/// The asks flagged open ([`crate::asks::FLAG`]) in the histories of the
+/// bots `bot` names, a name or a GLOB pattern, by bot, of those `wanted`
+/// keeps: each by its node, call and turn, oldest first, less those their
+/// own relations settle ([`crate::asks::settles`]). What is open now is
+/// read, never every ask there was. None unless every page came.
+async fn candidates(
+    client: &Client,
+    bot: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<Candidates> {
     let mut by_bot: HashMap<String, Asked> = HashMap::new();
     let mut after = Value::Null;
     loop {
@@ -323,10 +342,36 @@ pub(crate) async fn flagged(
             break;
         }
     }
+    // The flag nominates; each ask's own relations decide.
+    let asked: Vec<(String, i64, String)> = (by_bot.iter())
+        .flat_map(|(of, open)| {
+            (open.iter()).map(move |(node, call, _)| (of.clone(), *node, call.clone()))
+        })
+        .collect();
+    let settled = together(
+        (asked.iter()).map(|(of, node, call)| crate::asks::settles(client, of, *node, call)),
+    )
+    .await;
+    let mut unread = HashSet::new();
+    for ((of, node, call), settled) in asked.iter().zip(settled) {
+        match settled {
+            Some(false) => {}
+            Some(true) => by_bot
+                .get_mut(of)?
+                .retain(|(at, asked, _)| (at, asked) != (node, call)),
+            None => {
+                unread.insert(of.clone());
+            }
+        }
+    }
+    by_bot.retain(|bot, open| !open.is_empty() && !unread.contains(bot));
     for open in by_bot.values_mut() {
         open.sort_unstable();
     }
-    Some(by_bot)
+    Some(Candidates {
+        open: by_bot,
+        unread,
+    })
 }
 
 /// `bot`'s questions open, oldest first, and the answers in its line to
@@ -335,6 +380,17 @@ pub(crate) async fn flagged(
 /// whole.
 pub async fn scan(client: &Client, bot: &str) -> Option<Read> {
     scan_whole(client, bot, &[]).await.map(|(read, _)| read)
+}
+
+/// Where replay has no refresh of its own, give a transient failure one
+/// more chance. The live follow runs alongside it and supersedes it.
+pub async fn scan_recover(client: &Client, bot: &str) -> Option<Read> {
+    let read = scan(client, bot).await;
+    if read.is_some() || client.is_closed() {
+        return read;
+    }
+    tokio::time::sleep(crate::STATUS_AGAIN).await;
+    scan(client, bot).await
 }
 
 /// [`scan`], with where each of the asks `held` stands that is open no
@@ -394,6 +450,69 @@ pub async fn scan_whole(
     Some((read, settled))
 }
 
+/// A successful enumeration of a scope. Take each requested agent once:
+/// omission means confirmed empty, an explicit failed row means unknown.
+/// No empty row is allocated for the common case of an idle agent.
+#[derive(Default)]
+pub struct Batch(HashMap<String, Option<Read>>);
+
+impl Batch {
+    pub fn take(&mut self, bot: &str) -> Option<Read> {
+        self.0.remove(bot).unwrap_or_else(|| {
+            Some(Read {
+                seen: Seen::default(),
+                in_line: Some(Vec::new()),
+            })
+        })
+    }
+}
+
+/// Failed reads, coalesced at the window's usual refresh interval.
+/// One deadline per reader, none while healthy. A fresh event needn't
+/// wait for it. A reconnect discards the reader and its pending work.
+#[derive(Default, Clone, Debug)]
+pub struct Retry {
+    bots: HashSet<String>,
+    at: Option<std::time::Instant>,
+    backoff: u32,
+}
+
+impl Retry {
+    pub fn failed(&mut self, bot: &str) {
+        self.bots.insert(bot.to_owned());
+        self.at.get_or_insert_with(|| {
+            std::time::Instant::now() + crate::STATUS_AGAIN * (1 << self.backoff)
+        });
+    }
+
+    pub fn clear(&mut self, bot: &str) {
+        self.bots.remove(bot);
+        if self.bots.is_empty() {
+            self.backoff = 0;
+            self.at = None;
+        }
+    }
+
+    pub fn ready(&mut self, now: std::time::Instant) -> HashSet<String> {
+        if self.at.take_if(|at| *at <= now).is_some() {
+            self.backoff = (self.backoff + 1).min(5);
+            return std::mem::take(&mut self.bots);
+        }
+        HashSet::new()
+    }
+
+    pub async fn wait(&self) {
+        match self.at {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub fn pending(&self) -> &HashSet<String> {
+        &self.bots
+    }
+}
+
 /// [`scan`] of every bot `pattern` names that `wanted` keeps, at once: one
 /// paged read of what is flagged open, the questions of those with any
 /// read together, and one read of their lines. Those with none open are
@@ -402,20 +521,20 @@ pub async fn scan_all(
     client: &Client,
     pattern: &str,
     wanted: impl Fn(&str) -> bool,
-) -> Option<HashMap<String, Option<Read>>> {
-    let open = flagged(client, pattern, wanted).await?;
+) -> Option<Batch> {
+    let Candidates { open, unread } = candidates(client, pattern, wanted).await?;
+    let mut by_bot: HashMap<_, _> = unread.into_iter().map(|bot| (bot, None)).collect();
     if open.is_empty() {
-        return Some(HashMap::new());
+        return Some(Batch(by_bot));
     }
     let read = together((open.into_iter()).map(|(bot, open)| async move {
         let asks = asks_at(client, &bot, open).await;
         (bot, asks)
     }))
     .await;
-    let lines = crate::asks::in_lines(client, pattern).await.ok()?;
-    let mut by_bot = HashMap::new();
+    let lines = crate::asks::in_lines(client, pattern).await.ok();
     for (bot, asks) in read {
-        let Some(asks) = asks else {
+        let (Some(asks), Some(lines)) = (asks, lines.as_ref()) else {
             by_bot.insert(bot, None);
             continue;
         };
@@ -431,7 +550,7 @@ pub async fn scan_all(
             }),
         );
     }
-    Some(by_bot)
+    Some(Batch(by_bot))
 }
 
 /// For a stand-in daemon that lists relations: its answer to a `flagged`
@@ -977,6 +1096,8 @@ pub struct Needs {
     /// Agents whose questions an event left unsure, to read again once
     /// their turn ends.
     unsure: HashSet<String>,
+    /// Only a reader with failed work has a retry queue.
+    retry: Option<Box<Retry>>,
     /// The scripts, by agent, that asked or closed a question as a step:
     /// read again once the call ends, when its history holds the steps.
     script_asks: HashMap<String, HashSet<(i64, String)>>,
@@ -990,8 +1111,8 @@ pub struct Needs {
     version: u64,
 }
 
-/// An agent's questions open: the call that asked the newest, when an
-/// event said, and each question whole, oldest first, once read, as a
+/// An agent's questions open: the newest ask call still running, and
+/// each question whole, oldest first, once read, as a
 /// window that answers it shows it.
 #[derive(Clone, Debug, Default)]
 struct Open {
@@ -1000,6 +1121,63 @@ struct Open {
 }
 
 impl Needs {
+    pub fn unread(&self) -> impl Iterator<Item = &String> {
+        self.retry.iter().flat_map(|retry| retry.pending())
+    }
+
+    pub fn failed(&mut self, bot: &str) {
+        self.retry.get_or_insert_with(Default::default).failed(bot);
+    }
+
+    fn recovered(&mut self, bot: &str) {
+        if let Some(retry) = &mut self.retry {
+            retry.clear(bot);
+            if retry.bots.is_empty() {
+                self.retry = None;
+            }
+        }
+    }
+
+    pub async fn retry_due(&self) {
+        match self.retry.as_ref() {
+            None => std::future::pending().await,
+            Some(retry) => retry.wait().await,
+        }
+    }
+
+    /// Keep this set unread while the repair runs. A fresh read or
+    /// deletion cancels its result, and any intervening event invalidates it.
+    pub fn retrying(&mut self) -> HashMap<String, u64> {
+        let Some(retry) = self.retry.as_mut() else {
+            return HashMap::new();
+        };
+        retry.at = None;
+        retry.backoff = (retry.backoff + 1).min(5);
+        self.unread()
+            .map(|bot| (bot.clone(), self.stirred(bot)))
+            .collect()
+    }
+
+    pub fn repair(&mut self, bot: &str, started: u64, read: Option<Read>, closed: bool) {
+        if !self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.bots.contains(bot))
+        {
+            return;
+        }
+        match read {
+            Some(read) if self.stirred(bot) == started => {
+                let running = self.unsure(bot);
+                self.seen(bot, read, closed, running);
+                if running {
+                    self.read_at_end(bot);
+                }
+            }
+            _ => self.failed(bot),
+        }
+    }
+
     /// Whether `bot` waits on the person: a call held, or a question open
     /// that no answer in its line answers, or one asked not read yet.
     pub fn waits(&self, bot: &str) -> bool {
@@ -1014,6 +1192,14 @@ impl Needs {
     fn open<'a>(&'a self, bot: &str, open: &'a Open) -> impl Iterator<Item = &'a crate::asks::Ask> {
         let in_line = self.in_line.get(bot).map_or(&[][..], Vec::as_slice);
         (open.asks.iter()).filter(move |ask| !in_line.iter().any(|answer| answer.answers(ask)))
+    }
+
+    /// A queued answer heard locally suppresses the matching card even
+    /// before the shared follow has heard the same event.
+    pub fn queued(&self, bot: &str, ask: &crate::asks::Ask) -> bool {
+        self.in_line
+            .get(bot)
+            .is_some_and(|answers| answers.iter().any(|a| a.answers(ask)))
     }
 
     /// Whether an answer of the person's waits in `bot`'s line: its events
@@ -1137,6 +1323,7 @@ impl Needs {
     /// opens its question again with nothing read. A read begun before an
     /// answer came or went is older than it ([`Needs::stirred`]).
     pub fn seen(&mut self, bot: &str, read: Read, closed: bool, running: bool) {
+        self.recovered(bot);
         let Read { seen, in_line } = read;
         if let Some(in_line) = in_line {
             match in_line.is_empty() {
@@ -1182,6 +1369,16 @@ impl Needs {
 
     /// `bot` is gone, or resolved: nothing of its waits now.
     pub fn forget(&mut self, bot: &str) {
+        // A reused name has no claim on the deleted bot's in-flight read.
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.bots.contains(bot))
+        {
+            self.recovered(bot);
+            self.version += 1;
+            self.stir(bot);
+        }
         self.calls.remove(bot);
         self.lifted.remove(bot);
         self.steps.remove(bot);
@@ -1365,6 +1562,12 @@ impl Needs {
                     // Sonny took it as: read now, not when the turn ends,
                     // as a turn may go on meanwhile.
                     if asking && !refused && kind == "tool_completed" {
+                        // The call no longer holds a place of its own.
+                        // Otherwise settling the last question leaves an
+                        // empty Open counting as a question yet to read.
+                        if let Some(open) = self.asks.get_mut(bot) {
+                            open.call = None;
+                        }
                         self.due.push((bot.to_owned(), event["turn"].as_i64()));
                     }
                 }
@@ -1659,6 +1862,144 @@ mod tests {
     fn ask(call: &str, question: &str) -> Value {
         let arguments = json!({"question": question, "why": "w", "options": [{"label": "a"}]});
         json!({"name": "ask", "call_id": call, "arguments": arguments.to_string()})
+    }
+
+    #[test]
+    fn retries_coalesce_and_back_off_even_without_another_event() {
+        let mut retry = Retry::default();
+        retry.failed("p.a");
+        let first = retry.at.unwrap();
+        retry.failed("p.a");
+        retry.failed("p.b");
+        assert!(retry.ready(std::time::Instant::now()).is_empty());
+        assert_eq!(
+            retry.ready(first),
+            HashSet::from(["p.a".into(), "p.b".into()])
+        );
+        retry.failed("p.b");
+        assert!(retry.at.unwrap() > first);
+        retry.clear("p.b");
+        assert!(retry.at.is_none() && retry.pending().is_empty());
+    }
+
+    #[test]
+    fn a_repair_cannot_overwrite_a_newer_event_or_a_new_incarnation() {
+        let mut view = Needs::default();
+        let stale = || {
+            Some(Read::from(Seen {
+                asks: vec![whole("Ship?")],
+            }))
+        };
+        view.failed("p.a");
+        let started = view.retrying()["p.a"];
+        view.event(&event(
+            "p.a",
+            1,
+            "related",
+            crate::asks::closed_relation("c", 3, "done"),
+        ));
+        view.repair("p.a", started, stale(), false);
+        assert!(!view.waits("p.a"));
+        assert_eq!(view.unread().count(), 1);
+        let again = view.retrying()["p.a"];
+        view.forget("p.a");
+        view.failed("p.a");
+        view.repair("p.a", again, stale(), false);
+        assert!(!view.waits("p.a"));
+        let current = view.retrying()["p.a"];
+        view.repair("p.a", current, stale(), false);
+        assert!(view.waits("p.a"));
+        assert!(view.unread().next().is_none());
+        view.failed("p.a");
+        let old_empty = view.retrying()["p.a"];
+        view.seen("p.a", stale().unwrap(), false, false);
+        view.repair("p.a", old_empty, Some(Read::default()), false);
+        assert!(view.waits("p.a"));
+    }
+
+    /// A window reads one agent; the project follow reads that agent and
+    /// its sibling in one batch. Neither can infer a verdict from a failed
+    /// relation read, even if the question text was available.
+    #[tokio::test]
+    async fn two_readers_agree_on_an_unread_candidate_and_its_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stage = Arc::new(AtomicUsize::new(0));
+        let now = stage.clone();
+        let client = crate::tests::daemon_answering(move |q| {
+            let flagged = |bot: &str| {
+                json!({"bot":bot, "node":16, "call_id":"c1",
+                "relation":{"by":{"from":{"turn":4}}}})
+            };
+            match q["op"].as_str() {
+                Some("flagged") => json!({"flagged":[flagged("p.a"),flagged("p.b")]}),
+                Some("relations") if q["bot"] == "p.a" => match now.load(Ordering::SeqCst) {
+                    0 => json!({"error":"store_busy","detail":"read failed"}),
+                    2 => json!({"relations":[crate::tests::related_at(16,
+                        crate::asks::closed_relation("c1",16,"no longer needed"))]}),
+                    _ => json!({"relations":[]}),
+                },
+                Some("relations") => json!({"relations":[]}),
+                _ => crate::tests::history_read(&crate::tests::asked_history(false, false), q)
+                    .unwrap_or_else(|| json!({"messages":[]})),
+            }
+        })
+        .await;
+        for (at, count) in [None, Some(1), Some(0)].into_iter().enumerate() {
+            stage.store(at, Ordering::SeqCst);
+            let own = scan(&client, "p.a").await;
+            let mut batch = scan_all(&client, "p.*", |_| true).await.unwrap();
+            let other = batch.take("p.b").unwrap();
+            assert_eq!(other.asks.len(), 1);
+            let shared = batch.take("p.a");
+            assert_eq!(own.as_ref().map(|r| r.asks.len()), count);
+            assert_eq!(shared.as_ref().map(|r| r.asks.len()), count);
+        }
+    }
+
+    /// An ask still flagged open that its own relations settle, as an
+    /// older Sonny's answer, which lowered nothing, left it, is open no
+    /// longer, and its flag is lowered at that answer. One they cannot be
+    /// read for keeps its bot unread.
+    #[tokio::test]
+    async fn a_flag_its_ask_s_own_relations_settle_is_lowered_as_it_is_read() {
+        let related: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let heard = related.clone();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("flagged") => {
+                let flagged = |node: i64, call: &str| {
+                    json!({"bot": "calc.lead", "node": node, "call_id": call,
+                        "relation": {"by": {"from": {"turn": 1}}}})
+                };
+                json!({"flagged": [flagged(3, "c1"), flagged(5, "c2"), flagged(7, "c3")],
+                    "next_after": null})
+            }
+            // `c1` answered, with no flag lowered; `c2` open; `c3` unread.
+            Some("relations") => match asked["node"].as_i64() {
+                Some(3) => json!({"relations": [
+                    {"id": 40, "kind": crate::asks::ANSWERED, "node": 3, "call_id": "c1",
+                        "at": 9, "body": {"words": "Yes"}},
+                    {"id": 4, "kind": crate::asks::OPENED, "node": 3, "call_id": "c1", "at": 3}],
+                    "next_before": null}),
+                Some(5) => json!({"relations": [
+                    {"id": 6, "kind": crate::asks::OPENED, "node": 5, "call_id": "c2", "at": 5}],
+                    "next_before": null}),
+                _ => json!({"error": "store_failed", "detail": "no"}),
+            },
+            Some("relate") => {
+                heard.lock().unwrap().push(asked.clone());
+                json!({"relation": {}})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let found = candidates(&client, "calc.lead", |_| true).await.unwrap();
+        assert!(found.open.is_empty());
+        assert!(found.unread.contains("calc.lead"));
+        let related = related.lock().unwrap();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0]["lower"], crate::asks::FLAG);
+        assert_eq!(related[0]["at"], 9);
+        assert_eq!(related[0]["target"], json!({"node": 3, "call_id": "c1"}));
     }
 
     #[tokio::test]
@@ -2361,6 +2702,26 @@ mod tests {
         // Closed, none is open.
         assert!(!needs.read("p.fix", &seen(&["Tag it?"]), true, false));
         assert!(!needs.waits("p.fix"));
+    }
+
+    #[test]
+    fn a_completed_call_does_not_keep_its_settled_question_waiting() {
+        let mut needs = Needs::default();
+        let bot = "p.fix";
+        needs.event(&event(bot, 6, "tool_started", ask("q", "Ship it?")));
+        needs.event(&event(bot, 6, "tool_completed", json!({"call_id":"q"})));
+        needs.due();
+        needs.asked(bot, vec![whole_at("Ship it?", 7, "q")]);
+        needs.event(&answer_queued(bot, 40, 7, "q"));
+        assert!(!needs.waits(bot));
+        needs.event(&event(
+            bot,
+            6,
+            "related",
+            json!({"kind":"answer","node":7,"call_id":"q","body":{"words":"Yes"}}),
+        ));
+        assert!(!needs.waits(bot) && !needs.answering(bot));
+        assert!(needs.due().is_empty());
     }
 
     #[test]

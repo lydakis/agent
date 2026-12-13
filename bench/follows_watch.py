@@ -27,6 +27,7 @@ from pathlib import Path
 
 import subprocess
 
+from bench.events import nearest_rank
 from bench.lookout_scale import Bench, Sampler, cpu_seconds, rss_mib
 
 
@@ -162,9 +163,9 @@ def memory(pid):
 
 def summary(waits, count):
     def pct(q):
-        return round(waits[min(len(waits) - 1, int(q * len(waits)))]) if waits else None
-    return {'written': count, 'live': len(waits), 'live_ms_p50': pct(.5),
-            'live_ms_p95': pct(.95), 'live_ms_max': round(waits[-1]) if waits else None}
+        return round(nearest_rank(waits, q)) if waits else None
+    return {'written': count, 'live': len(waits), 'live_ms_p50': pct(50),
+            'live_ms_p95': pct(95), 'live_ms_max': round(waits[-1]) if waits else None}
 
 
 def main():

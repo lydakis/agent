@@ -25,13 +25,13 @@ import threading
 import time
 from pathlib import Path
 
+from bench.events import nearest_rank
 from bench.lookout_scale import TICK, Bench, Sampler
 from bench.slow_socket import SlowSocket
 
 
 def pct(values, q):
-    values = sorted(values)
-    return round(values[min(len(values) - 1, int(q * len(values)))], 2) if values else None
+    return round(nearest_rank(values, q), 2) if values else None
 
 
 def restart(bench, gated, store_ms, limit_s):
@@ -83,16 +83,16 @@ def restart(bench, gated, store_ms, limit_s):
     slow.close()
     (bench.out / 'reviewer.jsonl').write_text(''.join(json.dumps({'at_s': round(at, 3), **l}) + '\n'
                                                       for at, l in lines))
-    at = [at for at, _ in verdicts()]
+    at = sorted(at for at, _ in verdicts())
     serving = next((at for at, l in lines if l.get('event') == 'serving'), None)
     end = ended()
     return {'gated': gated, 'store_ms': store_ms, 'judge_ms_model': bench.args.judge_ms,
             'decided': len(at), 'allowed': sum(c['decision'] == 'allow' for _, c in verdicts()),
             'seconds': round(took, 2),
             'serving_s': round(serving, 2) if serving is not None else None,
-            'first_verdict_s': round(min(at), 2) if at else None,
-            'verdict_s_p50': pct(at, .5), 'verdict_s_p99': pct(at, .99),
-            'verdict_s_max': round(max(at), 2) if at else None,
+            'first_verdict_s': round(at[0], 2) if at else None,
+            'verdict_s_p50': pct(at, 50), 'verdict_s_p99': pct(at, 99),
+            'verdict_s_max': round(at[-1], 2) if at else None,
             'peak_rss_mib': stats['peak_rss_mib'], 'cpu_s': stats['cpu_s'],
             'cpu_user_s': user, 'cpu_system_s': system,
             'renewals': slow.renewals, 'alive': alive, 'requests': requests,

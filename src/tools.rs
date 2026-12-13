@@ -420,9 +420,12 @@ pub struct Declared {
     /// Whether its client may hand a call still waiting for its answer
     /// back to the model, with its output so far (`yield_call`), as
     /// Codex's exec yields: for a tool whose calls may run long, a script
-    /// say. A steer never moves a running call; it is taken once the call
-    /// is answered or yielded, as Codex takes a message once the running
-    /// tool returns.
+    /// say. A steer asks its client to yield a call still waiting for its
+    /// answer (`yield_asked`), as Codex's exec yields once a message comes,
+    /// and is taken once the call is answered or yielded. A steer never
+    /// moves a running call of any other tool, as Codex takes a message
+    /// once the running tool returns; it lifts one while a step of it
+    /// waits on a gate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yields: bool,
     /// What kind of tool it is, one of the audit trail's kinds, which its
@@ -4069,6 +4072,20 @@ impl Cord {
             result = run => result,
         }
     }
+
+    /// [`until_pulled`](Self::until_pulled), but the daemon's stop, once
+    /// begun, is `run`'s to end: a command ends itself with what it wrote.
+    pub async fn until_paused<T, F>(mut self, run: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.check()?;
+        tokio::select! {
+            biased;
+            Ok(()) = self.0.changed() => Err(stopped_by_pause()),
+            result = run => result,
+        }
+    }
 }
 
 /// How a command the daemon's stop came before answers.
@@ -5740,7 +5757,7 @@ fn leader_since(_: u32) -> Option<u64> {
 fn leader_runs(pid: u32, since: u64) -> bool {
     leader_since(pid) == Some(since)
         && stat(Path::new(&format!("/proc/{pid}/stat")))
-            .is_some_and(|(state, _)| !exited(state) || threads_run(&pid.to_string()))
+            .is_some_and(|info| !exited(info.state) || threads_run(&pid.to_string()))
 }
 #[cfg(all(unix, not(target_os = "linux")))]
 fn leader_runs(pid: u32, since: u64) -> bool {
@@ -5794,10 +5811,10 @@ fn group_members(group: i32) -> Members {
         else {
             return false;
         };
-        let Some((state, pgrp)) = stat(&entry.path().join("stat")) else {
+        let Some(info) = stat(&entry.path().join("stat")) else {
             return false;
         };
-        pgrp == Some(group) && (!exited(state) || threads_run(pid))
+        info.group == group && (!exited(info.state) || threads_run(pid))
     });
     if running {
         Members::Running
@@ -5805,19 +5822,28 @@ fn group_members(group: i32) -> Members {
         Members::Exited
     }
 }
-/// The state and process group in a `/proc` stat file, `pid (comm) state
+#[cfg(target_os = "linux")]
+struct ProcessStat {
+    state: u8,
+    parent: u32,
+    group: i32,
+}
+
+/// Read the first fields of a `/proc` stat file, `pid (comm) state
 /// ppid pgrp ...`. comm is the process's name, any bytes up to 15 of them:
 /// spaces, parens, and UTF-8 the kernel cut short included.
 #[cfg(target_os = "linux")]
-fn stat(path: &Path) -> Option<(u8, Option<i32>)> {
+fn stat(path: &Path) -> Option<ProcessStat> {
     let stat = std::fs::read(path).ok()?;
     let after = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
     let mut fields = after
         .split(u8::is_ascii_whitespace)
         .filter(|field| !field.is_empty());
-    let state = *fields.next()?.first()?;
-    let pgrp = (fields.nth(1)).and_then(|pgrp| std::str::from_utf8(pgrp).ok()?.parse().ok());
-    Some((state, pgrp))
+    Some(ProcessStat {
+        state: *fields.next()?.first()?,
+        parent: std::str::from_utf8(fields.next()?).ok()?.parse().ok()?,
+        group: std::str::from_utf8(fields.next()?).ok()?.parse().ok()?,
+    })
 }
 #[cfg(target_os = "linux")]
 fn exited(state: u8) -> bool {
@@ -5831,7 +5857,7 @@ fn threads_run(pid: &str) -> bool {
     };
     tasks
         .flatten()
-        .any(|task| stat(&task.path().join("stat")).is_some_and(|(state, _)| !exited(state)))
+        .any(|task| stat(&task.path().join("stat")).is_some_and(|info| !exited(info.state)))
 }
 #[cfg(all(unix, not(target_os = "linux")))]
 fn group_members(group: i32) -> Members {
@@ -5862,10 +5888,33 @@ async fn end_namespace(_: u32) {}
 /// its children.
 #[cfg(target_os = "linux")]
 async fn namespace_inits(pid: u32) -> Vec<i32> {
-    // Read off the runtime thread, as every file is.
-    let children = tokio::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).await;
-    (children.unwrap_or_default().split_whitespace())
-        .filter_map(|c| c.parse::<i32>().ok())
+    tokio::task::spawn_blocking(move || {
+        let path = format!("/proc/{pid}/task/{pid}/children");
+        if let Ok(children) = std::fs::read_to_string(path) {
+            return children
+                .split_whitespace()
+                .filter_map(|c| c.parse().ok())
+                .collect();
+        }
+        children_by_parent(pid)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Linux can be built without CONFIG_PROC_CHILDREN. On those hosts only,
+/// find the direct children by their parent field when stopping a command.
+#[cfg(target_os = "linux")]
+fn children_by_parent(parent: u32) -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            (stat(&entry.path().join("stat"))?.parent == parent).then_some(pid)
+        })
         .collect()
 }
 
@@ -6168,6 +6217,20 @@ async fn shell(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kernel_without_children_lists_still_identifies_a_commands_children() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let children = children_by_parent(std::process::id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(children.contains(&(child.id() as i32)));
+        assert!(!children.contains(&(std::process::id() as i32)));
+    }
+
     fn defined(name: &str, description: &str) -> Declared {
         serde_json::from_value(json!({"name":name,"description":description,
             "parameters":{"type":"object"}}))

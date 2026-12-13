@@ -36,6 +36,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import nearest_rank, percentiles  # noqa: E402
+
 TICK = os.sysconf('SC_CLK_TCK')
 PAGE = os.sysconf('SC_PAGE_SIZE')
 
@@ -407,7 +410,7 @@ class Bench:
         time.sleep(seconds)
         return {'lookout': sampler.done(), 'daemon': daemon.done()}
 
-    def load(self, seconds, with_lookout=True, rounds=None):
+    def load(self, seconds, with_lookout=True, rounds=None, batch_done=None):
         """Every task runs turns back to back for `seconds`, or for exactly
         `rounds` rounds when given, so two builds face the same work."""
         self.phase = getattr(self, 'phase', 0) + 1
@@ -428,12 +431,17 @@ class Bench:
                                           'turn': self.from_turn[task.split('.')[0] + '.lead']}})
                      for task in tasks]
             n += 1
+            if batch_done:
+                offered_at = time.monotonic_ns()
             replies = self.control.many(batch)
-            submitted += sum('result' in r for r in replies)
+            accepted = sum('result' in r for r in replies)
+            submitted += accepted
             time.sleep(count * ms / 1000 * .8)
             deadline = (time.monotonic() if rounds else stop) + 600
-            while self.running_tasks() and time.monotonic() < deadline:
+            while (busy := self.running_tasks()) and time.monotonic() < deadline:
                 time.sleep(.2)
+            if batch_done:
+                batch_done(offered_at, time.monotonic_ns(), len(batch), accepted, not busy)
         ran = time.monotonic() - started
         time.sleep(self.args.settle)
         result = {'submitted_turns': submitted, 'ran_s': round(ran, 1),
@@ -542,9 +550,9 @@ class Bench:
                 untold.append(finished)
         now = int(time.time() * 1000)
 
-        def pct(values, q):
-            values = sorted(values)
-            return values[min(len(values) - 1, int(q * len(values)))] if values else None
+        submit = percentiles(sent)
+        delay = percentiles(begun)
+        read_times = percentiles(reads)
         return {'leads': len(leads), 'tasks': len(tasks), 'tasks_per_lead': self.args.tasks,
                 'turns_ended': len(ended), 'told': len(begun), 'untold': len(untold),
                 'oldest_untold_ms': now - min(untold) if untold else None,
@@ -552,13 +560,13 @@ class Bench:
                 'notes_undelivered': sum(
                     (note['lead'], note.get('request_id') or f"lookout-{fnv(','.join(note['woke']))}")
                     not in started for note in notes),
-                'submit_ms_p50': pct(sent, .5), 'submit_ms_p95': pct(sent, .95),
-                'submit_ms_p99': pct(sent, .99),
-                'delay_ms_p50': pct(begun, .5), 'delay_ms_p95': pct(begun, .95),
-                'delay_ms_p99': pct(begun, .99),
+                'submit_ms_p50': submit['p50'], 'submit_ms_p95': submit['p95'],
+                'submit_ms_p99': submit['p99'],
+                'delay_ms_p50': delay['p50'], 'delay_ms_p95': delay['p95'],
+                'delay_ms_p99': delay['p99'],
                 'delay_ms_max': max(begun) if begun else None,
-                'read_ms_p50': pct(reads, .5), 'read_ms_p95': pct(reads, .95),
-                'read_ms_p99': pct(reads, .99)}
+                'read_ms_p50': read_times['p50'], 'read_ms_p95': read_times['p95'],
+                'read_ms_p99': read_times['p99']}
 
     def stop_lookout(self):
         if self.lookout and self.lookout.poll() is None:
@@ -603,7 +611,7 @@ class Bench:
             reasons[key] = reasons.get(key, 0) + 1
         return {'gated': gated, 'judge_ms_model': self.args.judge_ms, 'decided': len(calls),
                 'seconds': round(took, 1), 'decisions': reasons,
-                'round_ms_p50': judge_ms[len(judge_ms) // 2] if judge_ms else None,
+                'round_ms_p50': nearest_rank(judge_ms, 50),
                 'round_ms_max': judge_ms[-1] if judge_ms else None, 'approver': stats,
                 'approver_alive': alive}
 

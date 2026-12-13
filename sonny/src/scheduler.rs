@@ -20,8 +20,8 @@
 //! ([`crate::away`]), and runs `sonny away` to tell the leads when they are.
 //!
 //! A write to its doorbell (`~/.agent/automations/.ring`, a FIFO) has it look
-//! again at once: Sonny rings it when a definition or a queue changes, and
-//! a fire's end wakes it for that trigger alone. Else it looks at least
+//! again at once: a definition change rings it for every trigger, an ask or
+//! a fire's end for that trigger alone. Else it looks at least
 //! every minute, and at a watched path every two seconds. It sleeps until
 //! the next calendar time, and takes no process between fires. A wake
 //! looks only at the triggers it may start: calendar times are kept
@@ -810,8 +810,9 @@ impl Schedule {
 
     /// One wake: the calendar times that came by `now`, the watched paths
     /// when `watch`, the queues of every trigger when `asks` and of those
-    /// whose fire `ended`, and those due again whose wait is over or that
-    /// now have room, then those [`Schedule::admit`] may start, started.
+    /// `woken` by an ask or the end of a fire, and those due again whose
+    /// wait is over or that now have room, then those [`Schedule::admit`]
+    /// may start, started.
     /// `fresh` are those read again. Whether `kept` changed.
     #[allow(clippy::too_many_arguments)]
     fn pass(
@@ -821,7 +822,7 @@ impl Schedule {
         instant: std::time::Instant,
         watch: bool,
         asks: bool,
-        ended: &std::collections::HashSet<String>,
+        woken: &std::collections::HashSet<String>,
         fresh: &[String],
         asked: &mut dyn FnMut(&str) -> bool,
         kept: &mut Kept,
@@ -857,7 +858,7 @@ impl Schedule {
                 ready.again(&name);
             }
         }
-        for name in fresh.iter().chain(ended) {
+        for name in fresh.iter().chain(woken) {
             visit();
             if self.followed.get(name).is_some_and(|f| f.again) {
                 ready.again(name);
@@ -883,7 +884,7 @@ impl Schedule {
         // the one it is taking is no ask for another.
         let looked: Box<dyn Iterator<Item = &String>> = match asks {
             true => Box::new(self.followed.keys()),
-            false => Box::new(ended.iter()),
+            false => Box::new(woken.iter()),
         };
         for name in looked {
             visit();
@@ -1112,7 +1113,7 @@ pub fn run() -> i32 {
     let mut folder = None;
     let mut last_look: Option<std::time::Instant> = None;
     let mut last_watch: Option<std::time::Instant> = None;
-    let mut rang = true;
+    let mut ring = Ringed::default();
     let mut first = true;
     loop {
         if orphaned() {
@@ -1135,7 +1136,7 @@ pub fn run() -> i32 {
             );
         }
         // Fires that ended: their queues are looked at again.
-        let mut ended = std::collections::HashSet::new();
+        let mut woken = ring.queues;
         loop {
             let mut status = 0;
             // SAFETY: waitpid only writes the status it is given.
@@ -1144,7 +1145,7 @@ pub fn run() -> i32 {
                 break;
             }
             if let Some(name) = fleet.ended(pid) {
-                ended.insert(name);
+                woken.insert(name);
             }
             if syncing == Some(pid) {
                 syncing = None;
@@ -1173,7 +1174,7 @@ pub fn run() -> i32 {
         let now_folder = modified(&places.jobs);
         let mut fired = false;
         let mut read = Vec::new();
-        if rang || every_minute || now_folder != folder {
+        if ring.all || every_minute || now_folder != folder {
             folder = now_folder;
             fired = read_jobs(&places, &mut schedule.followed, &mut kept, &mut read);
         }
@@ -1192,8 +1193,8 @@ pub fn run() -> i32 {
             now,
             instant,
             watch,
-            rang || every_minute,
-            &ended,
+            ring.all || every_minute,
+            &woken,
             &read,
             &mut |name| asked(&places, name),
             &mut kept,
@@ -1223,7 +1224,7 @@ pub fn run() -> i32 {
             WATCH_EVERY.saturating_sub(at.elapsed())
         });
         let wake = schedule.wake(&fleet, minute, watch_in);
-        rang = bell.wait(wake.max(Duration::from_millis(50)));
+        ring = bell.wait(wake.max(Duration::from_millis(50)));
     }
 }
 
@@ -1755,8 +1756,7 @@ fn written(bytes: usize) {
 static BELL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// The byte a fire's end writes on the doorbell: it wakes the scheduler
-/// for the fires that ended, and is no ring, which every other writer's
-/// byte is, to read the definitions and every queue again.
+/// for the fires that ended, whose names waitpid supplies.
 const ENDED: u8 = 2;
 
 extern "C" fn rung(_: libc::c_int) {
@@ -1764,6 +1764,40 @@ extern "C" fn rung(_: libc::c_int) {
     if fd >= 0 {
         // SAFETY: write is async-signal-safe; a full pipe drops the byte.
         unsafe { libc::write(fd, [ENDED].as_ptr().cast(), 1) };
+    }
+}
+
+/// A definition change calls for a full pass. A named ask only needs
+/// the same look at its queue that the end of its fire would get.
+#[derive(Default)]
+struct Ringed {
+    all: bool,
+    queues: std::collections::HashSet<String>,
+}
+
+impl Ringed {
+    /// Each writer sends one atomic record. A read can still split a
+    /// record, so fall back to a full pass for any unrecognized input.
+    fn read(mut bytes: &[u8]) -> Self {
+        let mut ring = Self::default();
+        while let Some((&byte, rest)) = bytes.split_first() {
+            bytes = rest;
+            if byte == ENDED {
+                continue;
+            }
+            if byte == b'?'
+                && let Some(end) = rest.iter().position(|&b| b == b'\n')
+                && let Ok(name) = std::str::from_utf8(&rest[..end])
+                && trigger::valid_name(name).is_ok()
+            {
+                ring.queues.insert(name.to_owned());
+                bytes = &rest[end + 1..];
+            } else {
+                ring.all = true;
+                break;
+            }
+        }
+        ring
     }
 }
 
@@ -1832,8 +1866,8 @@ impl Doorbell {
         }))
     }
 
-    /// Wait up to `wait` for a ring or a fire's end; whether a ring came.
-    fn wait(&self, wait: Duration) -> bool {
+    /// Wait up to `wait` for a ring or a fire's end.
+    fn wait(&self, wait: Duration) -> Ringed {
         use std::io::Read;
         use std::os::fd::AsRawFd;
         let mut poll = libc::pollfd {
@@ -1845,17 +1879,25 @@ impl Doorbell {
         // SAFETY: poll reads and writes the one pollfd it is given.
         let ready = unsafe { libc::poll(&mut poll, 1, ms) };
         if ready <= 0 {
-            return false;
+            return Ringed::default();
         }
-        let mut buffer = [0u8; 256];
-        let mut rang = false;
-        while let Ok(n @ 1..) = (&self.read).read(&mut buffer) {
-            rang |= buffer[..n].iter().any(|byte| *byte != ENDED);
-            if n < buffer.len() {
-                break;
-            }
+        let mut buffer = [0u8; 4096];
+        let Ok(n) = (&self.read).read(&mut buffer) else {
+            return Ringed::default();
+        };
+        // A full pipe may have dropped a ring. Drain the burst and
+        // check every queue once, as on a general ring.
+        if n == buffer.len() {
+            while (&self.read)
+                .read(&mut buffer)
+                .is_ok_and(|n| n == buffer.len())
+            {}
+            return Ringed {
+                all: true,
+                ..Ringed::default()
+            };
         }
-        rang
+        Ringed::read(&buffer[..n])
     }
 }
 
@@ -2123,34 +2165,53 @@ mod tests {
         (every, hourly)
     }
 
+    /// A timezone-specific check runs in a separate process so its clock
+    /// does not change under the other tests.
+    fn in_zone(test: &str, zone: &str) -> bool {
+        if std::env::var("TZ").as_deref() == Ok(zone) {
+            return true;
+        }
+        let me = std::env::current_exe().unwrap();
+        let out = agent_client::process::output(
+            std::process::Command::new(me)
+                .arg("--exact")
+                .arg(format!("scheduler::tests::{test}"))
+                .arg("--nocapture")
+                .env("TZ", zone),
+        )
+        .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     #[test]
     fn the_next_time_tries_no_time_of_the_day_before_the_first_it_may_be() {
+        if !in_zone(
+            "the_next_time_tries_no_time_of_the_day_before_the_first_it_may_be",
+            "UTC",
+        ) {
+            return;
+        }
         // Late in the day, every minute tried each time of the day before
         // it: 1,410 at 23:30. Now one, and one or two for a time an hour.
-        let (every, hourly) = next_times_agree(clock(2026, 10, 30, 0, 0) + 11);
+        // Keep the three days clear of the November clock change. When
+        // an hour repeats the search must consider earlier times too.
+        let (every, hourly) = next_times_agree(clock(2026, 1, 12, 0, 0) + 11);
         assert_eq!(every, 1);
         assert!(hourly <= 2, "{hourly}");
     }
 
     #[test]
     fn the_next_time_agrees_across_the_nights_the_clock_changes() {
-        if std::env::var_os("AGENT_TEST_DST").is_none() {
-            let me = std::env::current_exe().unwrap();
-            let out = agent_client::process::output(std::process::Command::new(me)
-                .args([
-                    "--exact",
-                    "scheduler::tests::the_next_time_agrees_across_the_nights_the_clock_changes",
-                    "--nocapture",
-                ])
-                .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York"))
-                .unwrap();
-            assert!(
-                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !in_zone(
+            "the_next_time_agrees_across_the_nights_the_clock_changes",
+            "America/New_York",
+        ) {
             return;
         }
         // The days around 2026-11-01, when 01:00 to 02:00 comes twice, and
@@ -2645,6 +2706,43 @@ mod tests {
     }
 
     #[test]
+    fn a_named_ask_checks_only_its_queue() {
+        let mut schedule = Schedule::default();
+        for i in 0..5000 {
+            schedule
+                .followed
+                .insert(format!("t{i}"), followed(false, None, 0));
+        }
+        let ring = Ringed::read(b"\x02?t42\n?t42\n\x02");
+        assert!(!ring.all);
+        let mut checked = Vec::new();
+        let mut started = Vec::new();
+        schedule.pass(
+            &mut Fleet::new(),
+            0,
+            std::time::Instant::now(),
+            false,
+            ring.all,
+            &ring.queues,
+            &[],
+            &mut |name| {
+                checked.push(name.to_owned());
+                true
+            },
+            &mut Kept::default(),
+            &mut |name, _| {
+                started.push(name.to_owned());
+                Ok(Some(1))
+            },
+        );
+        assert_eq!(checked, ["t42"]);
+        assert_eq!(started, ["t42"]);
+        assert!(Ringed::read(b"?t42\n\x01?t12\n").all);
+        assert!(Ringed::read(b"?t42").all);
+        assert!(Ringed::read(b"?bad/name\n").all);
+    }
+
+    #[test]
     fn a_fire_ending_looks_at_the_triggers_it_may_start_not_at_every_one() {
         // `triggers` due at once, a fleet of 64 at a time: the triggers
         // looked at by each wake a fire's end brings, and by them all.
@@ -2716,19 +2814,10 @@ mod tests {
     /// its TZ is no other test's.
     #[test]
     fn the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute() {
-        if std::env::var_os("AGENT_TEST_DST").is_none() {
-            let me = std::env::current_exe().unwrap();
-            let out = agent_client::process::output(std::process::Command::new(me)
-                .args(["--exact", "scheduler::tests::the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute", "--nocapture"])
-                .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York"))
-                .unwrap();
-            assert!(
-                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !in_zone(
+            "the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute",
+            "America/New_York",
+        ) {
             return;
         }
         // 2026-11-01 01:00 EST, the second 01:00 of that night.

@@ -2,6 +2,12 @@
 
 George owns this. Read README.md and docs/NEXT.md before starting work.
 
+## Dependency direction
+
+Agent is a general-purpose runtime. Sonny depends on Agent; neither the Agent
+daemon nor its CLI may depend on Sonny, directly or indirectly. Client-specific
+behavior and policy belong in the client, not in shared code.
+
 ## Preserve the question
 
 This is a software-facing agent runtime investigation. The defining requirement
@@ -19,14 +25,19 @@ and continuation features from this project.
 
 ## No compatibility branches
 
-This is an experiment with no users. Optimize for the current design,
-correctness, and performance; earlier Agent revisions impose no requirements.
+Optimize for the current design, correctness, and performance, not compatibility
+with earlier Agent revisions. Releases must install and upgrade cleanly.
 
 - Breaking protocols, CLI defaults, or configuration formats between revisions
   is acceptable. Do not report those breaks as review findings.
 - The runtime has one behavior. Do not add or retain legacy modes, fallback
   branches, or shims that keep earlier Agent behavior alive alongside the
   current one. Delete them when found.
+- An upgrade may interrupt a turn or cause it to fail if the next turn works
+  automatically or the agent can use durable state to reconcile what happened
+  and safely unblock itself. If the outcome is unknown, don’t risk duplicating
+  a side effect. Never strand an agent or leave the person to repair the
+  upgrade. Test recovery, not uninterrupted execution.
 - A one-way store migration is not a compatibility branch: it converts old data
   once at open and the rest of the code knows only the current format. Keep
   migrations small and tested; reject what cannot be converted clearly rather
@@ -102,6 +113,16 @@ migrations, cleanups or backfills, and no logic for one source: what a
 source needs lives in the source, one-time upgrade work in `upgrade.rs`
 (run at Sonny's start), and anything else wherever it belongs, never the
 lookout (George, 11-17).
+
+## No broken windows
+
+Don't walk past a flaky test, a correctness bug, a performance regression or
+a misleading benchmark because your change didn't cause it. Fix it or get
+a named owner to take it on. Either way, follow through until the fix is
+verified. Keep unrelated fixes in separate pull requests.
+
+An intermittent failure may expose a race in production. Rerun to diagnose
+it, never to get a green check. Don't weaken assertions to make it pass.
 
 ## Working rules
 

@@ -22,7 +22,6 @@ import argparse
 import json
 import os
 import random
-import shutil
 import sqlite3
 import statistics
 import subprocess
@@ -30,6 +29,7 @@ import threading
 import time
 from pathlib import Path
 
+from .events import nearest_rank
 from . import coding_model
 from .targets import clean_env
 
@@ -179,11 +179,6 @@ def relate_all(branch, path, urls, bots, leads, forks):
     return newest
 
 
-def percentile(values, p):
-    values = sorted(values)
-    return values[min(len(values) - 1, int(round(p / 100 * (len(values) - 1))))]
-
-
 def reads(daemons, groups, writers, rng):
     """Each page read on each side in turn, request by request, while four
     turns run on each side's writers: page latencies by side and group,
@@ -259,8 +254,9 @@ def writes(daemon, submitters, askers, branch):
 def summary(values):
     if not values:
         return '-'
-    return (f'p50 {statistics.median(values):.2f} p90 {percentile(values, 90):.2f} '
-            f'p99 {percentile(values, 99):.2f} n {len(values)}')
+    values = sorted(values)
+    return (f'p50 {nearest_rank(values, 50):.2f} p90 {nearest_rank(values, 90):.2f} '
+            f'p99 {nearest_rank(values, 99):.2f} n {len(values)}')
 
 
 def main():
@@ -322,7 +318,7 @@ def main():
                 totals[side]['submit'][k] += submits[k]
                 totals[side]['result'][k] += results[k]
             print(f'round {round_ + 1} {side}: ' + '; '.join(
-                f'{g} p50 {statistics.median(v):.2f}' for g, v in took[side].items()) + f'; cpu {cpu[side]:.2f} s',
+                f'{g} p50 {nearest_rank(sorted(v), 50):.2f}' for g, v in took[side].items()) + f'; cpu {cpu[side]:.2f} s',
                 flush=True)
     for side, total in totals.items():
         print(f'== {side}')

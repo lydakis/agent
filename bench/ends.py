@@ -44,7 +44,6 @@ import pty
 import select
 import shutil
 import signal
-import statistics
 import struct
 import subprocess
 import sys
@@ -54,6 +53,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import nearest_rank  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
 from bench.socket_client import Connection  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
@@ -316,8 +316,8 @@ def spread(values):
     if not values:
         return {'n': 0}
     values = sorted(values)
-    return {'n': len(values), 'p50': round(statistics.median(values), 2),
-            'p99': round(values[min(len(values) - 1, int(len(values) * .99))], 2),
+    return {'n': len(values), 'p50': round(nearest_rank(values, 50), 2),
+            'p99': round(nearest_rank(values, 99), 2),
             'max': round(values[-1], 2), 'over_100ms': sum(v > 100 for v in values)}
 
 

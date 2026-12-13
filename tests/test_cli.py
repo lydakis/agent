@@ -1,4 +1,5 @@
 """The agent command: daemon startup, run/follow/ls, peers, and socket rendezvous."""
+import contextlib
 from contextlib import closing
 import fcntl
 import functools
@@ -619,11 +620,11 @@ class SocketAndCliTests(ModelFixture):
         created = json.loads(replay.stdout.splitlines()[0])
         self.assertEqual((created['event'], created['data']['effort']), ('created', 'xhigh'))
         # A level the model's family does not take is refused before the bot exists.
-        refused = self.agent('run', *self.common, '--effort', 'max', '--new', '--bot', 'Max', 'hi', check=False)
+        refused = self.agent('run', *self.common, '--effort', 'ultra', '--new', '--bot', 'Ultra', 'hi', check=False)
         self.assertEqual(refused.returncode, 1)
         level = json.loads(refused.stderr)
         self.assertEqual(level['error'], 'invalid_effort')
-        self.assertIn('xhigh', level['efforts'])
+        self.assertIn('max', level['efforts'])
         # On an existing bot a level is that turn's alone, as --model is.
         for name in ('Alice', 'Carol', 'Dan'):
             turn = json.loads(self.agent('turns', '--store', str(self.store), '--bot', name).stdout)[-1]['turn']
@@ -846,6 +847,10 @@ class SocketAndCliTests(ModelFixture):
                 result = self.agent(*args)
                 self.assertIn('Usage:', result.stdout)
                 self.assertEqual(result.stderr, '')
+        tool = self.agent('tool', '--help').stdout
+        self.assertIn('--workdir DIR', tool)
+        self.assertNotIn('--store', tool)
+        self.assertNotIn('--socket', tool)
         # One line per command, and a new bot's settings apart from run's everyday flags.
         top = self.agent('--help').stdout
         self.assertRegex(top, r'\n  wait {7}A turn.s or command.s result: status, text, usage; --timeout 0 polls\n')
@@ -1068,6 +1073,24 @@ class SocketAndCliTests(ModelFixture):
         self.agent('rm', '--store', str(self.store), '--bot', 'Once')
         resent = json.loads(self.agent(*kept).stdout)
         self.assertEqual((resent['bot_id'], resent['duplicate']), (made['bot_id'], True))
+
+    def test_pretty_replays_saved_replies_once_and_leaves_json_as_events(self):
+        store = ['--store', str(self.store), '--bot', 'Bob']
+        live = self.agent('run', *self.common, '--new', '--bot', 'Bob', '--pretty', 'first')
+        self.assertEqual(live.stdout.strip(), 'reply:first')
+        second = ['run', *store, '--request-id', 'later', '--pretty', 'second']
+        self.assertEqual(self.agent(*second).stdout.strip(), 'reply:second')
+        # A retry uses a fresh replay of just the requested turn.
+        self.assertEqual(self.agent(*second).stdout.strip(), 'reply:second')
+        follow = ['follow', *store]
+        self.assertEqual(self.agent(*follow, '--pretty').stdout.splitlines(), ['reply:first', 'reply:second'])
+        events = [json.loads(line) for line in self.agent(*follow).stdout.splitlines()]
+        self.assertNotIn('text_delta', [event['event'] for event in events])
+        messages = [event for event in events if event['event'] == 'message']
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(all('node' in event['data'] for event in messages))
+        later = self.agent(*follow, '--pretty', '--after', str(messages[0]['cursor']))
+        self.assertEqual(later.stdout.strip(), 'reply:second')
 
     def test_retry_of_pruned_turn_exits_and_retained_retry_still_replays(self):
         self.agent('run', *self.common, '--new', '--bot', 'Bob', '--request-id', 'old', 'first')
@@ -1821,6 +1844,21 @@ class CliTests(ModelFixture):
             if pipe is not None:
                 pipe.close()
 
+    def test_client_disk_policy_is_not_required_by_agent_tool(self):
+        home = self.path / '.agent'
+        home.mkdir(exist_ok=True)
+        for invalid in ('[sonny.disk]\ncritical_bytes=10\nresume_bytes=1', '[sonny]\ndisk=false'):
+            (home / 'config.toml').write_text(invalid)
+            # The one-call CLI reads the shared settings but refuses background
+            # commands before needing any host sandbox or starting a process.
+            ran = subprocess.run([str(self.binary), 'tool', 'shell',
+                                  json.dumps({'command': 'true', 'background': True})],
+                                 env={**clean_env(), 'HOME': str(self.path)}, cwd=self.path,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(json.loads(json.loads(ran.stdout)['output'])['error'], 'tool_refused')
+            self.assertFalse((home / 'run/volumes.json').exists())
+
     def test_cli_follow_keeps_the_terminal_event_when_a_turn_finishes_during_attach(self):
         for status, expected_code in [('completed', 0), ('failed', 1)]:
             with self.subTest(status=status), tempfile.TemporaryDirectory(dir='/tmp') as directory:
@@ -2140,6 +2178,27 @@ class CliTests(ModelFixture):
                     self.assertIn(b'daemon_protocol_mismatch', stderr)
                     self.assertIsNone(daemon.poll())
 
+    def stop_replaced(self, daemon, server, owned, store, path):
+        # The stand-in goes first, its socket and locks with it, so the
+        # socket left is the replacement's, if one started. That one is
+        # asked to stop (shutdown waits for its process to exit), and the
+        # store and socket are let go before the case's folder is removed.
+        self.stop_process(daemon)
+        if server.is_alive():
+            # Wakes its accept, which then sees the stand-in gone.
+            with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX) as poke:
+                poke.connect(str(path))
+        server.join(timeout=10)
+        self.assertFalse(server.is_alive())
+        for lock in owned:
+            lock.close()
+        subprocess.run([str(self.binary), 'shutdown', '--store', str(store), '--socket', str(path)],
+                       env=clean_env(), capture_output=True, timeout=30)
+        for place in (store, path):
+            with open(f'{place}.owner-lock', 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertFalse(path.exists())
+
     def test_start_replaces_an_older_daemon_once_its_turns_end(self):
         # An upgrade leaves the older daemon running. Starting asks it to
         # stop with a grace for its running turns (SIGTERM when it refuses
@@ -2157,8 +2216,10 @@ class CliTests(ModelFixture):
                  ('ok', False, provider, 'ls'), ('ok', True, provider, 'ls'),
                  ('ok', False, provider, 'ls --no-spawn'), ('ok', False, provider, 'ls elsewhere'))
         for answer, inside, flags, command in cases:
+            # The stack closes inside the folder: each case's daemons are
+            # gone before its folder is, whether the case passed or failed.
             with self.subTest(answer=answer, inside=inside, provider=bool(flags), command=command), \
-                    tempfile.TemporaryDirectory(dir='/tmp') as directory:
+                    tempfile.TemporaryDirectory(dir='/tmp') as directory, contextlib.ExitStack() as stack:
                 store = Path(directory)/'state.db'
                 # The older daemon's store, which `ls` never creates.
                 store.touch()
@@ -2169,7 +2230,7 @@ class CliTests(ModelFixture):
                 path = Path(directory)/('state.db.sock' if own else 'daemon.sock')
                 extra = [flag for flag in extra if flag.startswith('--')]
                 daemon = subprocess.Popen(['sleep', '30'])
-                self.addCleanup(self.stop_process, daemon)
+                stack.callback(self.stop_process, daemon)
                 env = {**clean_env(), **({'AGENT_BOT_ID': '7'} if inside else {})}
                 if command == 'ls':
                     # A command on the bots takes its provider as a default,
@@ -2226,6 +2287,7 @@ class CliTests(ModelFixture):
                             lock.close()
                 server = threading.Thread(target=older, daemon=True)
                 server.start()
+                stack.callback(self.stop_replaced, daemon, server, owned, store, path)
                 result = subprocess.run([str(self.binary), command, '--store', str(store), '--socket', str(path), *flags, *extra],
                                         env=env, capture_output=True, timeout=40)
                 if inside or extra or not own and command == 'ls' or not (flags or command == 'ls'):
@@ -2234,11 +2296,7 @@ class CliTests(ModelFixture):
                     self.assertIn(b'nothing was sent', result.stderr.lower())
                     self.assertIsNone(daemon.poll())
                     self.assertEqual(asked, [])
-                    for lock in owned:
-                        lock.close()
                     continue
-                self.addCleanup(subprocess.run, [str(self.binary), 'shutdown', '--store', str(store), '--socket', str(path)],
-                                env=clean_env(), capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 server.join(timeout=5)
                 if answer == 'replaced':

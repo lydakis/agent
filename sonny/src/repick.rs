@@ -24,9 +24,10 @@ pub enum Verdict {
     /// The person answered it already, as this says: read, or still in
     /// its agent's line. Nothing goes.
     Answered(asks::State),
-    /// Named by its call alone, it is no question its agent has open
-    /// now, or where it stands could not be read: nothing goes, since an
-    /// answer naming no turn answers nothing.
+    /// Its call put no question (the tool refused it); or, named by its
+    /// call alone, it is no question its agent has open now, or where it
+    /// stands could not be read: nothing goes, since an answer to no
+    /// question answers nothing.
     Unknown(String),
 }
 
@@ -50,24 +51,26 @@ pub fn held_open(needs: &needs::Needs, bot: &str, id: &str) -> bool {
 
 /// Where `bot`'s ask `ask`, as a card names it, stands now, read from its
 /// history: one read of that agent, as a pick goes. A pick goes unless
-/// the person answered it already; one named whole goes too when the read
-/// fails, since the daemon refuses a second answer under its request id.
+/// the person answered it already, or its call put no question; one
+/// named whole goes too when the read fails, since the daemon refuses a
+/// second answer under its request id.
 pub async fn check(client: &Client, bot: &str, ask: &asks::Ask) -> Verdict {
     let named = (ask.id.strip_prefix("ask:"))
         .and_then(|rest| rest.split_once('/'))
         .and_then(|(turn, call)| Some((turn.parse::<i64>().ok()?, call)));
     let read = match named {
-        Some((turn, call)) => asks::standing(client, bot, turn, call).await,
-        None => by_call(client, bot, ask).await,
+        Some((turn, call)) => asks::standing_of_call(client, bot, turn, call).await,
+        None => by_call(client, bot, ask).await.map(|found| found.map(Some)),
     };
     match (read, named.is_some()) {
-        (Ok(Some((_, state @ (asks::State::Answered(_) | asks::State::InLine(_))))), _) => {
+        (Ok(Some(Some((_, state @ (asks::State::Answered(_) | asks::State::InLine(_)))))), _) => {
             Verdict::Answered(state)
         }
-        (Ok(Some((mut found, _))), _) => {
+        (Ok(Some(Some((mut found, _)))), _) => {
             found.task = ask.task.clone();
             Verdict::Send(Box::new(found))
         }
+        (Ok(Some(None)), _) => Verdict::Unknown("that call asked no question".into()),
         (Ok(None) | Err(_), true) => Verdict::Send(Box::new(ask.clone())),
         (Ok(None), false) => Verdict::Unknown("that question is no longer open".into()),
         (Err(error), false) => Verdict::Unknown(format!("could not read that question: {error}")),
@@ -216,6 +219,36 @@ mod tests {
         assert_eq!(
             check(&client, "shop.lead", &ask("ask:4/c1")).await,
             Verdict::Answered(asks::State::InLine("Later".into()))
+        );
+    }
+
+    /// A pick on the card of an ask the tool refused goes nowhere: its
+    /// call put no question, so no answer goes to it.
+    #[tokio::test]
+    async fn a_pick_on_a_refused_ask_goes_nowhere() {
+        let arguments = json!({"question": "Ship it?", "options": [{"label": "Now"}]});
+        let refused = json!({"error": {"code": "ask_refused", "detail": "invalid_arguments"}});
+        let history = vec![
+            (
+                17,
+                4,
+                json!({"type": "function_call_output", "call_id": "c1",
+                "output": refused.to_string()}),
+            ),
+            (
+                16,
+                4,
+                json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
+                "arguments": arguments.to_string()}),
+            ),
+        ];
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_default()
+        })
+        .await;
+        assert_eq!(
+            check(&client, "shop.lead", &ask("ask:4/c1")).await,
+            Verdict::Unknown("that call asked no question".into())
         );
     }
 

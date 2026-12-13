@@ -932,22 +932,20 @@ fn entries(dir: &Path) -> Result<usize, String> {
     }
 }
 
-/// Every fact in the folder, sorted by name, or the first file that is not
-/// one: a fact the index would leave out is refused, not skipped.
-fn facts(dir: &Path) -> Result<Vec<Fact>, String> {
-    Ok(stamped(dir)?.into_iter().map(|(fact, _)| fact).collect())
-}
-
-/// [`facts`], each with when its file was last written, in ms, taken from
-/// the file it was read from, so a save that replaces the file meanwhile
-/// cannot pair the old fact with the new time.
-fn stamped(dir: &Path) -> Result<Vec<(Fact, u64)>, String> {
+/// Walk every fact file in `dir` once, validating its size and front matter,
+/// and hand `(fact, whole_text, modified_ms)` to `on_fact`. `modified_ms` is
+/// read only when `want_modified` is true, avoiding an extra `fstat` per file
+/// on callers that do not need timestamps.
+fn scan_facts(
+    dir: &Path,
+    want_modified: bool,
+    mut on_fact: impl FnMut(Fact, String, u64),
+) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("memory_failed: {}: {e}", dir.display());
     let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         entries => entries.map_err(failed)?,
     };
-    let mut found = Vec::new();
     for (n, entry) in entries.enumerate() {
         if n == MAX_ENTRIES {
             return Err(format!(
@@ -965,9 +963,13 @@ fn stamped(dir: &Path) -> Result<Vec<(Fact, u64)>, String> {
         let invalid = |why: String| format!("memory_invalid: {}: {why}", path.display());
         let mut text = String::new();
         let opened = std::fs::File::open(&path).map_err(|e| invalid(e.to_string()))?;
-        let modified = (opened.metadata().and_then(|m| m.modified()).ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as u64);
+        let modified = if want_modified {
+            (opened.metadata().and_then(|m| m.modified()).ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64)
+        } else {
+            0
+        };
         opened
             .take(LIMIT as u64 + 1)
             .read_to_string(&mut text)
@@ -975,8 +977,27 @@ fn stamped(dir: &Path) -> Result<Vec<(Fact, u64)>, String> {
         if text.len() > LIMIT {
             return Err(invalid(format!("larger than {LIMIT} bytes")));
         }
-        found.push((Fact::parse(&file, &text).map_err(invalid)?, modified));
+        let fact = Fact::parse(&file, &text).map_err(invalid)?;
+        on_fact(fact, text, modified);
     }
+    Ok(())
+}
+
+/// Every fact in the folder, sorted by name, or the first file that is not
+/// one: a fact the index would leave out is refused, not skipped.
+fn facts(dir: &Path) -> Result<Vec<Fact>, String> {
+    let mut found = Vec::new();
+    scan_facts(dir, false, |fact, _, _| found.push(fact))?;
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// [`facts`], each with when its file was last written, in ms, taken from
+/// the file it was read from, so a save that replaces the file meanwhile
+/// cannot pair the old fact with the new time.
+fn stamped(dir: &Path) -> Result<Vec<(Fact, u64)>, String> {
+    let mut found = Vec::new();
+    scan_facts(dir, true, |fact, _, modified| found.push((fact, modified)))?;
     found.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     Ok(found)
 }
@@ -1377,13 +1398,10 @@ fn search(dirs: &[(Option<String>, PathBuf)], words: &str) -> Result<Value, Stri
     }
     let mut found = Vec::new();
     for (project, dir) in dirs {
-        for fact in facts(dir)? {
-            let path = dir.join(format!("{}.md", fact.name));
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("memory_failed: {}: {e}", path.display()))?;
+        scan_facts(dir, false, |fact, text, _| {
             let lower = text.to_lowercase();
             if !words.iter().all(|word| lower.contains(word.as_str())) {
-                continue;
+                return;
             }
             let head = format!("{} {}", fact.name, fact.description).to_lowercase();
             let score: usize = (words.iter())
@@ -1407,7 +1425,7 @@ fn search(dirs: &[(Option<String>, PathBuf)], words: &str) -> Result<Value, Stri
                 json!({"name": fact.name, "project": project, "line": fact.line().trim_end(),
                     "lines": lines}),
             ));
-        }
+        })?;
     }
     found.sort_by(|a, b| {
         (b.0.cmp(&a.0)).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str()))
@@ -1522,17 +1540,22 @@ fn reads(dir: &Path) -> serde_json::Map<String, Value> {
 fn read(dir: &Path, folder: &Path, name: &str) -> Result<Value, String> {
     let (fact, text, _) = fact_file(dir, name)?;
     let path = dir.join(format!("{name}.md"));
-    // Locked only to record it, so a read of no fact makes no folder.
-    let _lock = lock(dir)?;
-    let mut all = reads(dir);
-    let count = all
-        .get(name)
-        .and_then(|read| read["count"].as_u64())
-        .unwrap_or(0)
-        + 1;
-    let last = today();
-    all.insert(name.to_owned(), json!({"last": last, "count": count}));
-    write(&dir.join(READS), &Value::Object(all).to_string())?;
+    // Only bookkeeping can skip syncing. Serialize the whole snapshot
+    // with other readers and removals, then release the lock before a fill.
+    let count = {
+        let _lock = lock(dir)?;
+        let mut all = reads(dir);
+        let count = all
+            .get(name)
+            .and_then(|read| read["count"].as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        all.insert(name.to_owned(), json!({"last": today(), "count": count}));
+        let snapshot = Value::Object(all).to_string();
+        crate::files::replace_mode_nosync(&dir.join(READS), snapshot.as_bytes(), 0o600)
+            .map_err(|e| format!("memory_failed: {e}"))?;
+        count
+    };
     let mut found = json!({"read": name, "path": path, "text": text, "reads": count});
     if let Some(fill) = FILL.get().filter(|_| fact.live) {
         let body = text
@@ -4351,5 +4374,50 @@ mod tests {
         assert_eq!(head_within(&index, folder, 60), None);
         // An empty index is an empty head, whatever the room.
         assert_eq!(head_within("", folder, 0).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn concurrent_reads_and_removal_preserve_the_other_facts_counts() {
+        let home = temp("reads-concurrent");
+        let root = home.join(".agents/memory");
+        save_user(&root, "alpha", "fact alpha", "alpha body").unwrap();
+        save_user(&root, "beta", "fact beta", "beta body").unwrap();
+        read(&root, &root, "beta").unwrap();
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..25 {
+                        read(&root, &root, "alpha").unwrap();
+                    }
+                });
+            }
+            start.wait();
+            run(&root, &root, &args(&["rm", "beta", "--user"]), &no_stdin).unwrap();
+        });
+        let snapshot = std::fs::read_to_string(root.join(READS)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&snapshot).unwrap(),
+            json!({"alpha": {"last": today(), "count": 100}})
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_search_still_rejects_an_invalid_fact_in_the_folder() {
+        let home = temp("invalid-search");
+        let root = home.join(".agents/memory");
+        save_user(&root, "alpha", "fact alpha", "alpha body").unwrap();
+        std::fs::write(root.join("broken.md"), "not front matter").unwrap();
+        let err = run(
+            &root,
+            &root,
+            &args(&["search", "alpha", "--user"]),
+            &no_stdin,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("memory_invalid: "), "{err}");
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -12,7 +12,8 @@ Run from the repo root after `cargo build --release --bin agent`:
 import argparse, asyncio, json, subprocess, sys, tempfile, time
 from pathlib import Path
 
-from bench.scale_screen import Conn, stop, pct
+from bench.events import percentiles
+from bench.scale_screen import Conn, stop
 from bench.targets import clean_env
 
 HERE = Path(__file__).resolve().parent
@@ -117,10 +118,11 @@ async def run(a):
         lead_open = (time.monotonic() - sub['lead']) if 'lead' in sub else None
         mstats = json.loads((out / 'mock.json').read_text())
         st = (await ctl.request('stats'))['result']
+        worker = percentiles(lat['w'])
         res = dict(
             bots=a.bots, seconds=a.seconds, lead_bytes=a.lead_bytes, worker_bytes=a.worker_bytes,
             worker_turns=len(lat['w']),
-            worker_p50=round(pct(lat['w'], .5) or 0, 1), worker_p95=round(pct(lat['w'], .95) or 0, 1),
+            worker_p50=round(worker['p50'] or 0, 1), worker_p95=round(worker['p95'] or 0, 1),
             worker_max=round(max(lat['w'] or [0]), 1),
             workers_min_turns=min(per_worker.values()), workers_max_turns=max(per_worker.values()),
             lead_turns=len(lat['lead']), lead_lat=[round(x, 1) for x in lat['lead']],

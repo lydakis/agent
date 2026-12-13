@@ -18,6 +18,7 @@
 //! tokens only.
 use crate::background::Scope;
 use crate::reading::{self, Before};
+use agent_client::clock::{DAYS, MONTHS, local};
 use agent_client::config::Prices;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -40,6 +41,7 @@ const ROWS: usize = 8;
 /// The most agents or models listed, the rest summed on one row.
 const LISTED: usize = 8;
 const HOUR: i64 = 3_600_000;
+#[cfg(test)]
 const DAY: i64 = 24 * HOUR;
 
 /// What a stacked bar is made of, bottom up (or left to right): output,
@@ -73,20 +75,53 @@ impl Period {
         }
     }
 
-    /// Where its chart starts, its bars' width, and how many there are,
-    /// at `now`: whole local hours for a day, quarter days for a week and
-    /// days for a month, the last bar the one now is in.
-    fn window(self, now: i64) -> (i64, i64, usize) {
-        match self {
-            Period::Day => {
-                let at = local(now / 1000);
-                let hour = now - (at.minute * 60 + at.second) * 1000;
-                (hour - 23 * HOUR, HOUR, 24)
+    /// The day follows elapsed hours. Longer charts follow the local clock,
+    /// including the quarter days starting at midnight, 06:00, noon and 18:00.
+    fn window(self, now: i64) -> Window {
+        let seconds = now.div_euclid(1000);
+        let at = local(seconds);
+        if self == Period::Day {
+            let hour = (seconds - i64::from(at.tm_min * 60 + at.tm_sec)) * 1000;
+            let since = hour - 23 * HOUR;
+            return Window {
+                starts: (0..24).map(|i| since + i * HOUR).collect(),
+                before: since - (now - since),
+                bucket: HOUR,
+            };
+        }
+        let (days, hours) = if self == Period::Week {
+            (7, 6)
+        } else {
+            (30, 24)
+        };
+        let mut starts = Vec::with_capacity((days * 24 / hours) as usize);
+        for back in (0..days).rev() {
+            for hour in (0..24).step_by(hours as usize) {
+                starts.push(local_start(at, back, hour));
             }
-            Period::Week => (midnight(now) - 6 * DAY, 6 * HOUR, 28),
-            Period::Month => (midnight(now) - 29 * DAY, DAY, 30),
+        }
+        // The daemon groups by elapsed time. Ask for the widest uniform
+        // buckets whose edges include every bar that has started.
+        let mut bucket = i64::from(hours) * HOUR;
+        for &start in starts.iter().take_while(|&&start| start <= now) {
+            let mut rest = (start - starts[0]) % bucket;
+            while rest != 0 {
+                (bucket, rest) = (rest, bucket % rest);
+            }
+        }
+        Window {
+            starts,
+            before: local_start(at, 2 * days - 1, 0),
+            bucket,
         }
     }
+}
+
+#[derive(Clone)]
+pub struct Window {
+    starts: Vec<i64>,
+    before: i64,
+    bucket: i64,
 }
 
 /// What some turns spent.
@@ -206,12 +241,16 @@ pub struct View {
     /// The daemon's own state from its last two `stats` reads, which a
     /// read beside the window fills in ([`stats`]).
     daemon: Arc<std::sync::Mutex<Readings>>,
+    /// Bumped whenever the view's state changes, so [`View::fresh`] skips
+    /// rebuilding the card on frames where nothing moved.
+    changed: u64,
+    /// `(width, changed, daemon_version, reading_phase)` last drawn.
+    drawn: Option<(usize, u64, u64, Option<u64>)>,
 }
 
 struct Read {
-    since: i64,
-    bucket: i64,
-    buckets: usize,
+    starts: Vec<i64>,
+    bars: Vec<Spent>,
     /// When it came back.
     now: i64,
     all: bool,
@@ -233,7 +272,23 @@ impl View {
             prices: Vec::new(),
             scroll: 0,
             daemon: Arc::default(),
+            changed: 0,
+            drawn: None,
         }
+    }
+
+    /// Whether the card at `width` differs from the one last drawn.
+    pub fn fresh(&mut self, width: usize) -> bool {
+        let daemon = self
+            .daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .version;
+        let waiting = self.at.is_none().then(|| reading::phase(self.asked));
+        let now = (width, self.changed, daemon, waiting);
+        let fresh = self.drawn != Some(now);
+        self.drawn = Some(now);
+        fresh
     }
 
     /// Whether it should be read again now.
@@ -241,25 +296,44 @@ impl View {
         self.at.is_none_or(|at| at.elapsed() >= FRESH)
     }
 
-    /// The `usage` request for what it shows, at `now`, and the window
-    /// it asks for, by the chart's bars.
-    pub fn query(&self, now: i64) -> (Value, (i64, i64, usize)) {
-        let (since, bucket, buckets) = self.period.window(now);
-        let mut query = json!({"since_ms": since, "bucket_ms": bucket, "limit": 256});
-        if !self.all {
-            query["name"] = json!(self.scope.glob);
+    /// The usage request and the chart boundaries used to draw its reply.
+    pub fn ask(&self, now: i64) -> (Ask, Window) {
+        let window = self.period.window(now);
+        let since = window.starts[0];
+        let name = (!self.all).then(|| self.scope.glob.clone());
+        let mut usage = json!({"since_ms": since, "limit": 256});
+        if let Some(name) = &name {
+            usage["name"] = json!(name);
         }
-        (query, (since, bucket, buckets))
-    }
-
-    /// What [`read`] asks the daemon for what it shows, at `now`, and the
-    /// window it asks for.
-    pub fn ask(&self, now: i64) -> (Ask, (i64, i64, usize)) {
-        let (usage, window) = self.query(now);
+        let mut series = Vec::new();
+        if self.period != Period::Day {
+            usage["until_ms"] = json!(now);
+        }
+        // A month crossing a half-hour change can exceed the protocol's
+        // limit of fewer than 1024 buckets. Keep one read for the totals
+        // and split only the series into adjacent, nonoverlapping ranges.
+        let span = 1023 * window.bucket;
+        if now - since <= span {
+            usage["bucket_ms"] = json!(window.bucket);
+        } else {
+            let mut start = since;
+            while start < now {
+                let end = (start + span).min(now);
+                let mut part = usage.clone();
+                part["since_ms"] = json!(start);
+                part["until_ms"] = json!(end);
+                part["limit"] = json!(1);
+                part["bucket_ms"] = json!(window.bucket);
+                series.push(part);
+                start = end;
+            }
+        }
         let ask = Ask {
             usage,
-            name: (!self.all).then(|| self.scope.glob.clone()),
-            since: window.0,
+            series,
+            name,
+            since,
+            before: window.before.max(0),
             now,
         };
         (ask, window)
@@ -275,20 +349,28 @@ impl View {
     /// `prices`.
     pub fn loaded(
         &mut self,
-        window: (i64, i64, usize),
+        window: Window,
         usage: Result<Value, String>,
         prices: Vec<(String, Prices)>,
     ) {
+        self.changed = self.changed.wrapping_add(1);
         self.at = Some(Instant::now());
         self.prices = prices;
         match usage {
-            Ok(usage) => {
-                let (since, bucket, buckets) = window;
+            Ok(mut usage) => {
+                let starts = window.starts;
+                let mut bars = vec![Spent::default(); starts.len()];
+                let series = usage["series"].take();
+                for row in series.as_array().into_iter().flatten() {
+                    let at = row["at_ms"].as_i64().unwrap_or(0);
+                    if let Some(index) = starts.partition_point(|&t| t <= at).checked_sub(1) {
+                        bars[index].add(Spent::of(row));
+                    }
+                }
                 self.error = None;
                 self.read = Some(Read {
-                    since,
-                    bucket,
-                    buckets,
+                    starts,
+                    bars,
                     now: epoch_ms(),
                     all: self.all,
                     period: self.period,
@@ -300,6 +382,7 @@ impl View {
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Key {
+        self.changed = self.changed.wrapping_add(1);
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -588,24 +671,17 @@ impl View {
         )];
         if turns > 0 {
             out.push(Line::default());
-            let hours = ((read.now - read.since) as f64 / HOUR as f64).max(1.0);
-            let busiest = (usage["series"].as_array().into_iter().flatten())
-                .map(|hour| count(&hour["turns"]))
-                .max()
-                .unwrap_or(0);
+            let hours = ((read.now - read.starts[0]) as f64 / HOUR as f64).max(1.0);
+            let busiest = read.bars.iter().map(|bar| bar.turns).max().unwrap_or(0);
             // The names give way first, down to the longest, then the
             // columns from the right, each whole.
             // The busiest bar of the chart, by the bar's width.
-            let busiest_bar = match read.bucket {
-                HOUR => "busiest hour".to_owned(),
-                DAY => "busiest day".to_owned(),
-                width => format!("busiest {} hours", width / HOUR),
+            let busiest_bar = match read.period {
+                Period::Day => "busiest hour",
+                Period::Week => "busiest 6 hours",
+                Period::Month => "busiest day",
             };
-            let columns = [
-                (13, "in the period"),
-                (14, "each hour"),
-                (18, busiest_bar.as_str()),
-            ];
+            let columns = [(13, "in the period"), (14, "each hour"), (18, busiest_bar)];
             let name = (width.saturating_sub(45)).clamp(15, NAME);
             let kept = (1..=3)
                 .rev()
@@ -705,17 +781,7 @@ impl View {
     /// The stacked bars over time, with the most a bar holds at the top
     /// of the axis and the times under it.
     fn chart(&self, read: &Read, width: usize) -> Vec<Line<'static>> {
-        let mut buckets = vec![Spent::default(); read.buckets];
-        for row in read.usage["series"].as_array().into_iter().flatten() {
-            let at = row["at_ms"].as_i64().unwrap_or(0);
-            let index = (at - read.since) / read.bucket.max(1);
-            if let Some(bucket) = usize::try_from(index)
-                .ok()
-                .and_then(|index| buckets.get_mut(index))
-            {
-                bucket.add(Spent::of(row));
-            }
-        }
+        let buckets = &read.bars;
         let most = buckets
             .iter()
             .map(|b| b.total(self.cached))
@@ -726,7 +792,7 @@ impl View {
         let axis = top.width().max(1);
         // Each bar as wide as fits, up to four columns with a gap.
         let room = width.saturating_sub(axis + 2);
-        let step = (room / read.buckets.max(1)).clamp(1, 4);
+        let step = (room / buckets.len()).clamp(1, 4);
         let bar = if step >= 3 { step - 1 } else { step };
         let eighths = (ROWS * 8) as u64;
         let heights: Vec<[u64; 3]> = buckets
@@ -762,8 +828,7 @@ impl View {
         // would run into the one before left out.
         let mut times = " ".repeat(axis + 2);
         let mut at = 0;
-        for index in 0..read.buckets {
-            let start = read.since + index as i64 * read.bucket;
+        for (index, &start) in read.starts.iter().enumerate() {
             let Some(text) = time_label(read.period, start, index) else {
                 continue;
             };
@@ -1020,12 +1085,14 @@ pub struct Readings {
     before: Option<Reading>,
     error: Option<String>,
     asked: bool,
+    version: u64,
 }
 
 impl Readings {
     /// What a `stats` read came back with.
     pub fn came(&mut self, read: Result<Value, String>) {
         self.asked = false;
+        self.version = self.version.wrapping_add(1);
         let reading = match read {
             Ok(stats) => Reading::of(&stats).ok_or_else(|| "no uptime".to_owned()),
             Err(error) => Err(error),
@@ -1372,64 +1439,26 @@ pub fn tokens(n: u64) -> String {
 fn time_label(period: Period, start: i64, index: usize) -> Option<String> {
     let at = local(start / 1000);
     match period {
-        Period::Day => (at.hour % 6 == 0).then(|| format!("{:02}", at.hour)),
-        Period::Week => (at.hour < 6).then(|| {
-            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.weekday as usize % 7].to_owned()
-        }),
+        Period::Day => (at.tm_hour % 6 == 0).then(|| format!("{:02}", at.tm_hour)),
+        Period::Week => index
+            .is_multiple_of(4)
+            .then(|| DAYS[at.tm_wday as usize % 7].to_owned()),
         Period::Month => index
             .is_multiple_of(5)
-            .then(|| format!("{} {}", MONTHS[at.month as usize % 12], at.day)),
+            .then(|| format!("{} {}", MONTHS[at.tm_mon as usize % 12], at.tm_mday)),
     }
 }
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// A local wall-clock time, with its weekday (0 is Sunday) and month (0
-/// is January).
-pub(crate) struct Local {
-    pub month: i64,
-    pub day: i64,
-    pub weekday: i64,
-    pub hour: i64,
-    pub minute: i64,
-    pub second: i64,
-}
-
-pub(crate) fn local(epoch: i64) -> Local {
-    // SAFETY: localtime_r fills the zeroed struct it is given and nothing else.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&(epoch as libc::time_t), &mut tm);
-        tm
-    };
-    Local {
-        month: tm.tm_mon as i64,
-        day: tm.tm_mday as i64,
-        weekday: tm.tm_wday as i64,
-        hour: tm.tm_hour as i64,
-        minute: tm.tm_min as i64,
-        second: tm.tm_sec as i64,
-    }
-}
-
-/// The local midnight that starts the day `now` (in milliseconds) is in.
-fn midnight(now: i64) -> i64 {
-    // SAFETY: localtime_r fills the zeroed struct, and mktime reads and
-    // normalizes it.
-    let epoch = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&((now / 1000) as libc::time_t), &mut tm);
-        tm.tm_hour = 0;
-        tm.tm_min = 0;
-        tm.tm_sec = 0;
-        tm.tm_isdst = -1;
-        libc::mktime(&mut tm)
-    };
-    if epoch == -1 {
-        return now - now.rem_euclid(DAY);
-    }
+/// Resolve each boundary from the same civil date so a clock change
+/// never shifts the next day. mktime normalizes month and year crossings.
+fn local_start(mut tm: libc::tm, days_back: i32, hour: i32) -> i64 {
+    tm.tm_mday -= days_back;
+    tm.tm_hour = hour;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    // SAFETY: mktime reads and normalizes the initialized local time.
+    let epoch = unsafe { libc::mktime(&mut tm) };
     epoch as i64 * 1000
 }
 
@@ -1670,8 +1699,10 @@ fn meter(part: u64, of: u64, room: usize) -> Vec<Span<'static>> {
 /// What `/usage` reads for a selection: its `usage` request, and the
 /// tasks it covers from `since` to `now` and over the period before.
 pub struct Ask {
-    pub usage: Value,
+    usage: Value,
+    series: Vec<Value>,
     name: Option<String>,
+    before: i64,
     since: i64,
     now: i64,
 }
@@ -1688,8 +1719,19 @@ pub async fn read(
     let (read, this) = tokio::sync::oneshot::channel();
     let usage = async {
         let usage = window.request("usage", ask.usage.clone()).await;
-        let _ = read.send(usage.as_ref().ok().cloned());
-        usage
+        let _ = read.send(usage.as_ref().ok().and_then(complete));
+        let mut usage = usage?;
+        if !ask.series.is_empty() {
+            let mut series = Vec::new();
+            for part in &ask.series {
+                let mut page = window.request("usage", part.clone()).await?;
+                if let Value::Array(rows) = page["series"].take() {
+                    series.extend(rows);
+                }
+            }
+            usage["series"] = Value::Array(series);
+        }
+        Ok::<_, agent_client::Error>(usage)
     };
     let identity = window.identity().map(str::to_owned);
     let (usage, tasks) = tokio::join!(usage, tasks(&socket, &ask, store, identity, this));
@@ -1717,10 +1759,10 @@ async fn tasks(
     ask: &Ask,
     store: PathBuf,
     identity: Option<String>,
-    usage: tokio::sync::oneshot::Receiver<Option<Value>>,
+    usage: tokio::sync::oneshot::Receiver<Option<HashMap<String, Worked>>>,
 ) -> Option<Tasks> {
     let (since, now) = (ask.since, ask.now);
-    let before = (since - (now - since).max(1)).max(0);
+    let before = ask.before;
     let mut connects = tokio::task::JoinSet::new();
     for _ in 0..=AT_ONCE {
         let socket = socket.to_owned();
@@ -1737,17 +1779,15 @@ async fn tasks(
         // Each period's usage in one read when its bots fit one; else by
         // the tasks' names, once they are listed.
         let name = ask.name.as_deref();
-        let (tasks, this, last) = tokio::join!(
-            listed(&clients[0], name, before),
-            async { Some(complete(&usage.await.ok()??)) },
-            async { Some(complete(&spent_in(&clients[2], name, before, since).await?)) },
-        );
+        let (tasks, this, last) = tokio::join!(listed(&clients[0], name, before), usage, async {
+            Some(complete(&spent_in(&clients[2], name, before, since).await?))
+        },);
         let tasks = tasks?;
         let names: Vec<&str> = tasks.iter().map(|task| task.bot.as_str()).collect();
         let (this, last) = tokio::join!(
             async {
                 match this {
-                    Some(Some(this)) => Some(this),
+                    Ok(Some(this)) => Some(this),
                     _ => spent(&clients, &names, since, now).await,
                 }
             },
@@ -2382,7 +2422,7 @@ mod tests {
     #[test]
     fn tasks_show_with_no_turn_started_in_the_period() {
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
+        let (_, window) = view.ask(1_800_000_000_000);
         let tasks = Tasks {
             worked: 1,
             working: 1,
@@ -2486,7 +2526,7 @@ mod tests {
         // Long names and details in a narrow pane: the bar gives way to
         // its least, then the detail and the name are cut.
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
+        let (_, window) = view.ask(1_800_000_000_000);
         view.loaded(
             window,
             Ok(json!({
@@ -2529,7 +2569,7 @@ mod tests {
     #[test]
     fn each_agent_a_row_is_named_for_opens_it_but_this_windows_own() {
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
+        let (_, window) = view.ask(1_800_000_000_000);
         let bot = |bot: &str| {
             json!({"bot": bot, "turns": 1, "input_tokens": 1000,
             "cached_input_tokens": 500, "output_tokens": 100})
@@ -2623,11 +2663,11 @@ mod tests {
         let mut view = View::new(scope());
         assert!(view.due());
         let now = 1_800_000_000_000;
-        let (query, window) = view.query(now);
-        assert_eq!(query["name"], "p.*");
-        assert_eq!(query["bucket_ms"], HOUR);
-        assert_eq!(window.2, 24);
-        let (since, bucket, _) = window;
+        let (ask, window) = view.ask(now);
+        assert_eq!(ask.usage["name"], "p.*");
+        assert_eq!(ask.usage["bucket_ms"], HOUR);
+        assert_eq!(window.starts.len(), 24);
+        let (since, bucket) = (window.starts[0], window.bucket);
         view.loaded(
             window,
             Ok(json!({
@@ -2690,13 +2730,17 @@ mod tests {
         // Every agent's, by project, asks with no name.
         view.key(KeyEvent::from(KeyCode::Char('a')));
         assert!(view.due());
-        assert!(view.query(now).0.get("name").is_none());
+        assert!(view.ask(now).0.usage.get("name").is_none());
         view.key(KeyEvent::from(KeyCode::Right));
         view.key(KeyEvent::from(KeyCode::Right));
-        let (query, window) = view.query(now);
+        let (ask, window) = view.ask(now);
         // Read by the chart's bars, days for a month.
         assert_eq!(
-            (query["bucket_ms"].as_i64(), window.1, window.2),
+            (
+                ask.usage["bucket_ms"].as_i64(),
+                window.bucket,
+                window.starts.len()
+            ),
             (Some(DAY), DAY, 30)
         );
         // Enter opens nothing here and never closes it; Esc does.
@@ -2752,11 +2796,12 @@ mod tests {
         // A week: read by the chart's six-hour bars, the busiest the
         // most turns any bar had.
         view.key(KeyEvent::from(KeyCode::Right));
-        let (query, window) = view.query(1_800_000_000_000);
-        assert_eq!(query["bucket_ms"], 6 * HOUR);
-        view.loaded(window, Ok(daemon_usage(window.0)), Vec::new());
+        let (ask, window) = view.ask(1_800_000_000_000);
+        assert_eq!(ask.usage["bucket_ms"], 6 * HOUR);
+        let usage = daemon_usage(window.starts[0]);
+        view.loaded(window, Ok(usage), Vec::new());
         let read = view.read.as_mut().unwrap();
-        read.now = read.since + 168 * HOUR;
+        read.now = read.starts[0] + 168 * HOUR;
         let card = text(&view.card(90));
         assert_eq!(
             block(&card)[..13],
@@ -2801,9 +2846,10 @@ mod tests {
     fn the_busiest_column_is_the_busiest_bar_of_the_chart() {
         let mut view = View::new(scope());
         for head in ["busiest hour", "busiest 6 hours", "busiest day"] {
-            let (query, window) = view.query(1_800_000_000_000);
-            assert_eq!(query["bucket_ms"], window.1);
-            view.loaded(window, Ok(daemon_usage(window.0)), Vec::new());
+            let (ask, window) = view.ask(1_800_000_000_000);
+            assert_eq!(ask.usage["bucket_ms"], window.bucket);
+            let usage = daemon_usage(window.starts[0]);
+            view.loaded(window, Ok(usage), Vec::new());
             assert!(text(&view.card(90)).contains(head), "{head}");
             view.key(KeyEvent::from(KeyCode::Right));
         }
@@ -2812,10 +2858,10 @@ mod tests {
     #[test]
     fn a_period_with_no_timed_turns_says_nothing_of_calls_or_time() {
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
-        let mut usage = daemon_usage(window.0);
+        let (_, window) = view.ask(1_800_000_000_000);
+        let mut usage = daemon_usage(window.starts[0]);
         usage["time"] = json!({"turns": 0, "turn_ms": 0, "tool_calls": 0, "timed_rounds": 0});
-        view.loaded(window, Ok(usage), Vec::new());
+        view.loaded(window.clone(), Ok(usage), Vec::new());
         let card = text(&view.card(90));
         assert_eq!(block(&card)[0], "Daemon  9,214 turns", "{card}");
         assert!(!card.contains("model calls"), "{card}");
@@ -2958,8 +3004,9 @@ mod tests {
     #[test]
     fn no_row_of_the_daemon_block_is_wider_than_the_card() {
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
-        view.loaded(window, Ok(daemon_usage(window.0)), Vec::new());
+        let (_, window) = view.ask(1_800_000_000_000);
+        let usage = daemon_usage(window.starts[0]);
+        view.loaded(window, Ok(usage), Vec::new());
         let mut readings = view.daemon.lock().unwrap();
         readings.came(Ok(daemon_stats(187_200, 3_931_200)));
         readings.came(Ok(daemon_stats(187_260, 3_933_480)));
@@ -3004,7 +3051,7 @@ mod tests {
     #[test]
     fn each_model_is_priced_from_the_sheet_and_one_it_does_not_name_says_so() {
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
+        let (_, window) = view.ask(1_800_000_000_000);
         let usage = json!({
             "turns": 2, "input_tokens": 3_000_000, "cached_input_tokens": 1_000_000, "output_tokens": 300_000,
             "bots": [{"bot": "p.lead", "turns": 2, "input_tokens": 3_000_000, "cached_input_tokens": 1_000_000, "output_tokens": 300_000}],
@@ -3021,7 +3068,7 @@ mod tests {
             "series": [],
         });
         // Without a sheet, tokens alone, as before.
-        view.loaded(window, Ok(usage.clone()), Vec::new());
+        view.loaded(window.clone(), Ok(usage.clone()), Vec::new());
         let card = text(&view.card(80));
         assert!(!card.contains('$'), "{card}");
         view.loaded(
@@ -3067,7 +3114,7 @@ mod tests {
     #[test]
     fn each_speed_is_a_row_of_its_own_priced_at_its_rates() {
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
+        let (_, window) = view.ask(1_800_000_000_000);
         let usage = json!({
             "turns": 2, "input_tokens": 2_000_000, "cached_input_tokens": 0, "output_tokens": 200_000,
             "bots": [{"bot": "p.lead", "turns": 2, "input_tokens": 2_000_000, "cached_input_tokens": 0, "output_tokens": 200_000}],
@@ -3108,7 +3155,7 @@ mod tests {
     #[test]
     fn a_long_context_request_is_a_row_of_its_own_priced_at_its_rates() {
         let mut view = View::new(scope());
-        let (_, window) = view.query(1_800_000_000_000);
+        let (_, window) = view.ask(1_800_000_000_000);
         let row = |speed: &str, tier: &str| {
             json!({"model": "bedrock/us.openai.gpt-6.1-sol", "speed": speed, "tier": tier,
                 "turns": 1, "input_tokens": 1_000_000, "cached_input_tokens": 0,
@@ -3175,11 +3222,124 @@ mod tests {
     }
 
     #[test]
+    fn hourly_buckets_stay_on_the_hour_between_refreshes() {
+        let now = 1_800_000_000_000;
+        let window = Period::Day.window(now);
+        assert_eq!(Period::Day.window(now + 999).starts, window.starts);
+        assert_eq!((window.bucket, window.starts.len()), (HOUR, 24));
+        let since = window.starts[0];
+        let at = local(since / 1000);
+        assert_eq!((at.tm_min, at.tm_sec, since % 1000), (0, 0, 0));
+    }
+
+    // Give each zone its own process so other tests keep their clock.
+    fn in_zone(zone: &str) -> bool {
+        if std::env::var("TZ").as_deref() == Ok(zone) {
+            return true;
+        }
+        let thread = std::thread::current();
+        let out = agent_client::process::output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env("TZ", zone),
+        )
+        .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{zone}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn calendar_bars_and_comparisons_follow_the_local_clock() {
+        if !in_zone("America/New_York") {
+            return;
+        }
+        // Midnight on the day of the change and on the next day.
+        for (start, end) in [
+            (1_772_946_000_000, 1_773_028_800_000), // March 8, 2026
+            (1_793_505_600_000, 1_793_595_600_000), // November 1
+        ] {
+            let now = end + 12 * HOUR;
+            for (period, days, index) in [(Period::Week, 7, 20), (Period::Month, 30, 28)] {
+                let mut view = View::new(scope());
+                view.period = period;
+                let (ask, window) = view.ask(now);
+                assert_eq!(ask.since, start - (days - 2) * DAY);
+                assert_eq!(ask.before, ask.since - days * DAY);
+                assert_eq!(ask.usage["bucket_ms"], HOUR);
+                assert_eq!(window.starts[index], start);
+                let next = if period == Period::Week {
+                    end - 18 * HOUR
+                } else {
+                    end
+                };
+                assert_eq!(window.starts[index + 1], next);
+                // Both sides of a repeated hour (or the skipped hour)
+                // belong in the first bar. Its end starts the next.
+                let series = json!([
+                    {"at_ms": start + HOUR, "turns": 3, "input_tokens": 10},
+                    {"at_ms": start + 2 * HOUR, "turns": 4, "input_tokens": 20},
+                    {"at_ms": next, "turns": 5, "input_tokens": 40}
+                ]);
+                view.loaded(window, Ok(json!({"series": series})), Vec::new());
+                let bars = &view.read.as_ref().unwrap().bars;
+                assert_eq!((bars[index].turns, bars[index].fresh), (7, 30));
+                assert_eq!(bars[index + 1].turns, 5);
+
+                // Move the same clock change into the comparison.
+                let (ask, _) = view.ask(now + days * DAY);
+                assert_eq!(ask.since, end + DAY);
+                assert_eq!(ask.before, start - (days - 2) * DAY);
+            }
+            let day = Period::Day.window(end);
+            assert_eq!(day.starts.len(), 24);
+            assert!(day.starts.windows(2).all(|pair| pair[1] - pair[0] == HOUR));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_month_with_a_half_hour_change_reads_the_series_in_two_parts() {
+        if !in_zone("Australia/Lord_Howe") {
+            return;
+        }
+        let mut view = View::new(scope());
+        view.period = Period::Month;
+        let (ask, window) = view.ask(1_775_395_800_000 + HOUR); // April 6, 2026
+        assert_eq!(window.bucket, HOUR / 2);
+        assert_eq!(window.starts[29] - window.starts[28], DAY + HOUR / 2);
+        assert!(ask.usage.get("bucket_ms").is_none());
+        assert_eq!(ask.series.len(), 2);
+        assert_eq!(ask.series[0]["since_ms"], ask.since);
+        assert_eq!(ask.series[0]["until_ms"], ask.series[1]["since_ms"]);
+        assert_eq!(ask.series[1]["until_ms"], ask.now);
+        let client = crate::tests::daemon_answering(|q| {
+            assert_eq!(q["name"], "p.*");
+            if q.get("bucket_ms").is_none() {
+                return json!({"turns": 2});
+            }
+            let span = q["until_ms"].as_i64().unwrap() - q["since_ms"].as_i64().unwrap();
+            assert!(span / (HOUR / 2) < 1024);
+            json!({"series": [{"at_ms": q["since_ms"], "turns": 1}]})
+        })
+        .await;
+        let usage = read(client, PathBuf::new(), ask, PathBuf::new())
+            .await
+            .unwrap();
+        assert_eq!(usage["turns"], 2);
+        assert_eq!(usage["series"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_week_starts_at_a_midnight_six_days_back() {
         let now = 1_800_000_000_000;
-        let (since, bucket, buckets) = Period::Week.window(now);
-        assert_eq!((bucket, buckets), (6 * HOUR, 28));
-        assert_eq!(local(since / 1000).hour, 0);
+        let window = Period::Week.window(now);
+        assert_eq!((window.bucket, window.starts.len()), (6 * HOUR, 28));
+        let since = window.starts[0];
+        assert_eq!(local(since / 1000).tm_hour, 0);
         assert!(now - since <= 7 * DAY && now - since > 6 * DAY - 2 * HOUR);
     }
     #[tokio::test]

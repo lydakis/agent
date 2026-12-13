@@ -14,8 +14,9 @@ of history reads relations by (`keys`): each node of the page and its
 switch copies, and the sets kept
 for turns a set changed under (`turn_sets`): a row for each such turn
 still running, read at open and when a list is let go, and the forks
-(`forks`), read whole by a page of the relations a pattern names: a row
-for each fork, fewer than the bots the pattern names. Statements inside
+(`forks`), read whole by a page of the relations a prefixless pattern
+names (patterns with a literal prefix seek `bots(name)` and probe
+`forks(bot_id)`). Statements inside
 the one-time migration function are skipped. Exit
 status 1 when any runtime statement scans a table by an unindexed column.
 
@@ -38,11 +39,12 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{maker}': ('', ' AND created_by_id = ?4'),
             '{running}': ('', ' AND running_turn IS NOT NULL'),
             '{open}': ('', ' AND closed_ms IS NULL'),
+            '{ran}': ('', ' AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)'),
             '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
-            '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE bot=?1 AND status='queued' "
-                           "UNION ALL SELECT id FROM messages WHERE bot=?1 AND status='ready')"),
-            '{bots}': ('m.bot=?1', 'm.bot GLOB ?1'),
+            '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "
+                           "UNION ALL SELECT id FROM messages WHERE {pick} AND status='ready')"),
+            '{pick}': ('bot=?1', 'bot GLOB ?1'),
             '{kinds}': ('', ' AND m.from_bot IS NULL AND m.origin IS NULL', ' AND m.from_bot IS NOT NULL'),
             '{quiet}': ('', ' AND running_turn IS NULL AND COALESCE(last_finished_ms,last_started_ms,-1) < ?5'),
             '{text}': ('',),
@@ -108,6 +110,12 @@ def connect(path):
     a bound value, and with foreign keys on, to include the daemon's
     constraint-check plans."""
     conn = sqlite3.connect(path)
+    # The history index beside the store, as the daemon's readers attach
+    # it, made from its own statements in src/store/history_index.rs.
+    conn.execute("ATTACH DATABASE ':memory:' AS history_index")
+    index = (Path(__file__).resolve().parent.parent / 'src/store/history_index.rs').read_text()
+    for table in re.findall(r'CREATE (?:VIRTUAL )?TABLE history_index\.\w+.*?\);', index, re.S):
+        conn.execute(table)
     # The daemon's `unpack`, for planning: what it returns does not matter.
     conn.create_function('unpack', 2, lambda item, _: item, deterministic=True)
     conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_QPSG, True)

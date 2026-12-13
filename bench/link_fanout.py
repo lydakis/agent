@@ -8,7 +8,6 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack
 import json
-import math
 import multiprocessing
 import os
 from pathlib import Path
@@ -21,6 +20,7 @@ import time
 
 import psutil
 
+from bench.events import nearest_rank
 from bench.link_wire import encode_binary, encode_json, read_frame
 from bench.socket_client import SocketClient
 from bench.targets import clean_env
@@ -217,7 +217,7 @@ def run(args):
             waves.append([round(max(r[i] for r in samples), 1) for i in (1, 2)])
 
         def p99(values):
-            return round(sorted(values)[math.ceil(.99 * len(values)) - 1], 3)
+            return round(nearest_rank(sorted(values), 99), 3)
 
         return dict(links=args.links, bulk=args.bulk, raw_MiB=args.mib, rate_MiB_s=args.rate,
                     cycles=[len(t) for t in ends], elapsed_s=round(duration, 3),

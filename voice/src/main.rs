@@ -75,12 +75,12 @@ async fn serve() -> i32 {
     let start: Start = match frames::read(&mut stdin).await {
         Ok(FromWindow::Start(start)) => *start,
         Ok(_) => {
-            failed("protocol", "the first frame was not start".into());
+            failed("invalid_frame", "the first frame was not start".into());
             return finish(out_tx, writer, 1).await;
         }
         Err(ReadError::Closed) => return 0,
         Err(e) => {
-            failed("protocol", e.to_string());
+            failed("invalid_frame", e.to_string());
             return finish(out_tx, writer, 1).await;
         }
     };
@@ -119,6 +119,37 @@ async fn serve() -> i32 {
             return finish(out_tx, writer, 1).await;
         }
     };
+    // Start reading window frames before opening devices so buffered messages
+    // (early Stop/Mute or malformed frames) are observed even if device open
+    // or credential lookup finishes immediately.
+    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let errors = out_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            let end = match frames::read(&mut stdin).await {
+                Ok(frame) => {
+                    if in_tx.send(frame).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                // A complete body was consumed, so the next frame can still be read.
+                Err(ReadError::Json(e)) => {
+                    note!("a frame from the window could not be read: {e}");
+                    let detail = "a message from this window sonny-voice can't read";
+                    let _ = errors.send(ToWindow::error("skipped", detail));
+                    continue;
+                }
+                Err(ReadError::Closed) => FromWindow::Stop,
+                Err(ReadError::Io(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    FromWindow::Stop
+                }
+                Err(e) => FromWindow::InputError(e.to_string()),
+            };
+            let _ = in_tx.send(end);
+            return;
+        }
+    });
     // The mic and speaker here, or a command that serves the audio pipe
     // (`sonny-voice audio`, here or through a link to another machine).
     let command: Option<Vec<String>> =
@@ -129,10 +160,12 @@ async fn serve() -> i32 {
         speaker: start.speaker.clone(),
     };
     let audio = match (start.audio.as_str(), command) {
-        (Some("local"), _) => devices::open(&opening),
+        (Some("local"), _) => tokio::task::spawn_blocking(move || devices::open(&opening))
+            .await
+            .unwrap_or_else(|e| Err(("audio", format!("opening audio panicked: {e}")))),
         (None, Some(argv)) => audio::AudioLink::spawn(&argv, &opening),
         _ => Err((
-            "protocol",
+            "invalid_frame",
             format!("audio {} is not one this helper knows", start.audio),
         )),
     };
@@ -143,30 +176,6 @@ async fn serve() -> i32 {
             return finish(out_tx, writer, 1).await;
         }
     };
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
-    let errors = out_tx.clone();
-    tokio::spawn(async move {
-        loop {
-            match frames::read(&mut stdin).await {
-                Ok(frame) => {
-                    if in_tx.send(frame).is_err() {
-                        return;
-                    }
-                }
-                // The window is gone: end as stop would.
-                Err(ReadError::Closed) | Err(ReadError::Io(_)) => {
-                    let _ = in_tx.send(FromWindow::Stop);
-                    return;
-                }
-                // Passed over: the talk goes on.
-                Err(e) => {
-                    note!("a frame from the window could not be read: {e}");
-                    let detail = "a message from this window sonny-voice can't read";
-                    let _ = errors.send(ToWindow::error("skipped", detail));
-                }
-            }
-        }
-    });
     let outcome = match model {
         Model::Sonic(endpoint, name) => {
             let start = Start {

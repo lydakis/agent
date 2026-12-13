@@ -1554,6 +1554,10 @@ fn store_files(store: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         ".owner-lock",
         ".sock",
         ".exits",
+        "-index",
+        "-index-wal",
+        "-index-shm",
+        "-index-journal",
     ]
     .into_iter()
     .map(move |suffix| {
@@ -1563,18 +1567,27 @@ fn store_files(store: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
-/// SQLite's journals beside `store`, made empty where they are not there,
-/// on Linux, where a read-only mount needs something to mount: a missing
-/// one the command could make, a write-ahead log or a hot journal that
-/// SQLite would play into the store as it next opens it. Empty, each is
-/// what SQLite takes a missing one for. Made only beside a store that is
-/// there, and never over anything, a link included.
+/// SQLite's journals beside `store`, and its history index with its
+/// journals, made empty where they are not there, on Linux, where a
+/// read-only mount needs something to mount: a missing one the command
+/// could make, a write-ahead log or a hot journal that SQLite would play
+/// into the store as it next opens it, or a link the daemon would open as
+/// the index. Empty, each is what SQLite takes a missing one for. Made only
+/// beside a store that is there, and never over anything, a link included.
 fn hold_journals(store: &Path) {
     use std::os::unix::fs::OpenOptionsExt;
     if !cfg!(target_os = "linux") || !std::fs::metadata(store).is_ok_and(|meta| meta.is_file()) {
         return;
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
+    for suffix in [
+        "-wal",
+        "-shm",
+        "-journal",
+        "-index",
+        "-index-wal",
+        "-index-shm",
+        "-index-journal",
+    ] {
         let mut file = store.as_os_str().to_owned();
         file.push(suffix);
         let _ = std::fs::OpenOptions::new()
@@ -3344,7 +3357,13 @@ mod tests {
         // Its own daemon is not another.
         assert_eq!(policy.daemons, std::slice::from_ref(&socket));
         let root = policy.roots.iter().find(|root| root.path == work).unwrap();
-        for kept in [store.clone(), work.join("side.sqlite-wal"), socket.clone()] {
+        for kept in [
+            store.clone(),
+            work.join("side.sqlite-wal"),
+            work.join("side.sqlite-index"),
+            work.join("side.sqlite-index-wal"),
+            socket.clone(),
+        ] {
             assert!(root.others.contains(&kept), "{}", kept.display());
             assert!(!policy.can_write(&kept), "{}", kept.display());
         }
@@ -3376,7 +3395,15 @@ mod tests {
             assert!(has("--ro-bind-try", &store, &store));
             // Its journals, absent while it is stopped, are there to be
             // kept, empty, so none can be made for SQLite to play back.
-            for journal in ["-wal", "-shm", "-journal"] {
+            for journal in [
+                "-wal",
+                "-shm",
+                "-journal",
+                "-index",
+                "-index-wal",
+                "-index-shm",
+                "-index-journal",
+            ] {
                 let kept = work.join(format!("side.sqlite{journal}"));
                 assert_eq!(std::fs::read(&kept).unwrap(), b"", "{}", kept.display());
                 assert!(has("--ro-bind-try", &kept, &kept));
@@ -4418,13 +4445,32 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    // Leave the workspace itself for the test to create as before.
+    fn gone_fixture() -> (agent_client::test_home::Scratch, std::path::PathBuf) {
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let base = root.path().join("workspace");
+        (root, base)
+    }
+
+    #[test]
+    fn two_gone_fixtures_keep_their_own_placeholders() {
+        let (first, a) = gone_fixture();
+        std::fs::create_dir_all(a.join(".agents")).unwrap();
+        let (_second, b) = gone_fixture();
+        assert!(!b.try_exists().unwrap());
+        std::fs::create_dir_all(b.join(".git")).unwrap();
+        assert!(!a.join(".git").try_exists().unwrap());
+        drop(first);
+        assert!(!a.try_exists().unwrap());
+        assert!(b.join(".git").is_dir());
+    }
+
     /// A folder named since but gone is skipped, as Codex skips it, rather
     /// than refusing every command; an empty protected folder is taken as
     /// missing, mounted over afresh, never bound from the disk.
     #[test]
     fn a_gone_root_is_skipped_and_an_empty_placeholder_is_missing() {
-        let base = std::env::temp_dir().join(format!("agent-sandbox-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let (_fixture, base) = gone_fixture();
         std::fs::create_dir_all(base.join(".agents")).unwrap();
         std::fs::create_dir_all(base.join(".codex/skills")).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
@@ -4454,7 +4500,6 @@ mod tests {
         // One with something in it is the person's, bound as it is.
         assert!(root.read_only.contains(&base.join(".codex")));
         assert!(!policy.can_write(&base.join(".agents/x")));
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A placeholder stays while any sandbox holds it and goes with the
@@ -4813,8 +4858,7 @@ mod tests {
         if available().is_err() {
             return;
         }
-        let base = std::env::temp_dir().join(format!("agent-sandbox-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let (_fixture, base) = gone_fixture();
         std::fs::create_dir_all(&base).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
         let policy = Policy::new(
@@ -4838,7 +4882,6 @@ mod tests {
             held.release();
             assert!(!git.exists(), "removed once the sandbox is gone");
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A git push over ssh, in a sandbox with the network on, through a

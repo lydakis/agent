@@ -8,6 +8,8 @@
 //! `~/.agent/config.toml`, and keys in `~/.agent/keys/env`, which Sonny applies
 //! to the daemon and everything else it starts, so no shell profile needs
 //! them.
+pub mod first;
+
 use crate::picker::{self, Picked, Row};
 use agent_client::Client;
 use ratatui::crossterm::{
@@ -371,8 +373,11 @@ pub fn provider(bin: &Path, again: bool) -> Result<(), String> {
         .filter(|(_, command, _)| on_path(command))
         .map(|(name, ..)| *name)
         .collect();
-    WELCOMED.store(true, std::sync::atomic::Ordering::Relaxed);
-    println!("Welcome to Sonny. Your agents need a model to talk to.");
+    // After the first launch's steps, setup has said its welcome.
+    match WELCOMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        true => println!("Your agents need a model to talk to."),
+        false => println!("Welcome to Sonny. Your agents need a model to talk to."),
+    }
     println!(
         "{DIM}Settings go in {}, and keys in {}, which only you can read.{RESET}\n",
         crate::tilde(&config.display().to_string()),
@@ -795,11 +800,9 @@ fn aws_profile(found: &[Profile]) -> Result<Option<String>, String> {
 
 /// Asks for the default model of new projects from what the daemon's
 /// providers list, ranked, and keeps it as the config's `model`.
-pub async fn model(client: &Client) -> Result<String, String> {
+pub async fn model(client: &Client, destination_chosen: bool) -> Result<String, String> {
     let file = agent_client::config::path().ok_or("set HOME")?;
-    if !WELCOMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        println!("Welcome to Sonny. A question or two and it's set up.\n");
-    }
+    welcome();
     let model = loop {
         // As the window says it: nothing for half a second, then
         // `reading…`, its time from two seconds.
@@ -825,46 +828,15 @@ pub async fn model(client: &Client) -> Result<String, String> {
                 println!("  {hint}");
             }
         }
-        if models.is_empty() {
-            // A sign-in done in another terminal lists them next time.
-            let typed = line("Press Enter to read again, or type a model as PROVIDER/MODEL: ")?;
-            match whole(&typed) {
-                true => break typed,
-                false => continue,
-            }
-        }
-        let models = ranked(models);
-        // Asked again, the model chosen before is marked.
         let current = agent_client::config::read(&file)?.model;
-        let marked = (models.iter())
-            .position(|model| current.as_ref() == Some(&model.id))
-            .unwrap_or(0);
-        let rows: Vec<Row> = models
-            .iter()
-            .enumerate()
-            .map(|(index, model)| {
-                let row = Row::new(model.label(), model.detail());
-                match (index == marked && current.is_some(), index) {
-                    (true, _) => row.badge("current"),
-                    (_, 0) => row.badge("recommended"),
-                    _ => row,
-                }
-            })
-            .collect();
-        println!("{DIM}The model new projects start with; /model changes a lead's later.{RESET}");
-        let typed = loop {
-            match picker::pick("Default model", &rows, marked, true)? {
-                Picked::Row(index) => break models[index].id.clone(),
-                Picked::Typed(text) if whole(&text) => break text,
-                Picked::Typed(text) => {
-                    println!("{text} is not PROVIDER/MODEL, as anthropic/claude-opus-5-5 is.")
-                }
-            }
-        };
-        break typed;
+        if let Some(model) = pick_model(models, current.as_deref(), picker::ask)? {
+            break model;
+        }
     };
     save(&file, Some(("model", &model)))?;
-    opens(client, &file).await?;
+    if !destination_chosen {
+        opens(client, &file).await?;
+    }
     // Servers the person's other agents reach, offered once a model can
     // use them; a refusal leaves setup done.
     crate::skills::note_offered("mcp-import");
@@ -890,7 +862,7 @@ pub async fn model(client: &Client) -> Result<String, String> {
     {
         println!("{DIM}Browser profile not set: {error}{RESET}");
     }
-    summary(&model, &file, &brought, backed);
+    summary(&model, &file, &brought, backed, destination_chosen);
     Ok(model)
 }
 
@@ -949,6 +921,7 @@ async fn opens(client: &Client, file: &Path) -> Result<(), String> {
             Picked::Typed(text) => {
                 println!("{text} is not an agent's whole name, as work.lead is.")
             }
+            Picked::Back => unreachable!("what sonny opens is no later step"),
         }
     };
     let value = chosen.map(toml::Value::String);
@@ -1086,7 +1059,7 @@ fn whole(text: &str) -> bool {
 }
 
 /// What setup chose, and where to change it.
-fn summary(model: &str, file: &Path, brought: &[String], backed: bool) {
+fn summary(model: &str, file: &Path, brought: &[String], backed: bool, destination_chosen: bool) {
     let sonny = agent_client::config::read(file).map(|c| c.sonny).ok();
     let effort = |effort: Option<String>| effort.unwrap_or_else(|| "the model's own".into());
     let opens = match sonny.as_ref().map(|s| &s.opens) {
@@ -1097,7 +1070,9 @@ fn summary(model: &str, file: &Path, brought: &[String], backed: bool) {
     let file = crate::tilde(&file.display().to_string());
     println!("\n{BOLD}Sonny is set up.{RESET}");
     println!("  Model       {model}");
-    println!("  Opens       {opens}");
+    if !destination_chosen {
+        println!("  Opens       {opens}");
+    }
     println!(
         "  Effort      leads {}, tasks {}",
         effort(lead),
@@ -1125,8 +1100,16 @@ fn summary(model: &str, file: &Path, brought: &[String], backed: bool) {
     ));
 }
 
-/// The welcome is said, by the provider's question or the model's.
+/// The welcome is said, by the first launch's steps, the provider's
+/// question or the model's.
 static WELCOMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Setup's first words, once, whichever step comes first.
+pub(crate) fn welcome() {
+    if !WELCOMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        println!("Welcome to Sonny. A question or two and it's set up.\n");
+    }
+}
 
 static JUST_SET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -1232,7 +1215,7 @@ pub async fn again(store: &Path, socket: &Path) -> Result<(), String> {
         crate::start_daemon(store, socket, false).map_err(|e| e.to_string())?;
     }
     let (client, _events) = Client::connect(socket).await.map_err(|e| e.to_string())?;
-    model(&client).await.map(|_| ())
+    model(&client, false).await.map(|_| ())
 }
 
 /// What decides how the daemon reaches a model, as setup leaves it.
@@ -1272,7 +1255,7 @@ const TEMPLATE: &str = "\
 #
 # [sonny]
 # lead_effort, task_effort   a new lead's and each new task's effort: low, medium,
-#                            high, xhigh, or max on Claude; unset, the model's own
+#                            high, xhigh, or max where supported; unset, the model's own
 # chime = true               rings when work ends or waits; quiet by default
 # opens = \"work.lead\"        what a bare sonny opens: \"folder\", the default, the
 #                            folder's lead; or an agent by its whole name
@@ -1292,6 +1275,11 @@ const TEMPLATE: &str = "\
 /// so `--json` keeps stdout); the person may edit them after. A new file
 /// starts with [`TEMPLATE`].
 fn save(file: &Path, chosen: Option<(&str, &str)>) -> Result<(), String> {
+    // Keeping the provider changes nothing. Defer suggested efforts to
+    // the model pick, so cancelling there leaves the file alone.
+    if chosen.is_none() {
+        return Ok(());
+    }
     let suggested = save_quietly(file, chosen)?;
     if let Some(said) = wrote_defaults(file, &suggested) {
         eprintln!("{said}");
@@ -1445,6 +1433,66 @@ fn ranked(models: Vec<Listed>) -> Vec<Listed> {
     kept
 }
 
+/// The next listing on `None`. A model missing after filtering is not
+/// evidence the provider won't run it. Never substitute the first row:
+/// with the saved model missing or none listed, the row marked first
+/// reads the list again.
+fn pick_model(
+    models: Vec<Listed>,
+    saved: Option<&str>,
+    mut pick: impl FnMut(&picker::Ask, &[Row]) -> Result<Picked, String>,
+) -> Result<Option<String>, String> {
+    let models = ranked(models);
+    let current = models.iter().position(|m| Some(m.id.as_str()) == saved);
+    let missing = saved
+        .filter(|_| current.is_none())
+        .map(|id| picker::shown(id.to_owned()));
+    let retry = models.is_empty() || missing.is_some();
+    if !retry {
+        println!("{DIM}The model new projects start with; /model changes a lead's later.{RESET}");
+    }
+    let mut rows: Vec<Row> = (models.iter().enumerate())
+        .map(|(index, model)| {
+            let row = Row::new(model.label(), model.detail());
+            match current {
+                Some(at) if index == at => row.badge("current"),
+                _ if index == 0 => row.badge("recommended"),
+                _ => row,
+            }
+        })
+        .collect();
+    if retry {
+        rows.push(Row::new("Read the list again", ""));
+    }
+    let mut asked = picker::Ask {
+        typed: true,
+        marked: current.unwrap_or(if retry { models.len() } else { 0 }),
+        prompt: Some("type to narrow, or PROVIDER/MODEL"),
+        ..picker::Ask::new("Default model")
+    };
+    if let Some(id) = &missing {
+        asked.aside = Some(format!("{id} is not listed"));
+        asked.esc = format!("keep {id}");
+    }
+    if models.is_empty() {
+        asked.above = vec![
+            ("No agent models are listed.".into(), false),
+            ("type PROVIDER/MODEL, or read the list again".into(), true),
+        ];
+    }
+    loop {
+        match pick(&asked, &rows)? {
+            Picked::Row(index) if index == models.len() => return Ok(None),
+            Picked::Row(index) => return Ok(Some(models[index].id.clone())),
+            Picked::Typed(text) if whole(&text) => return Ok(Some(text)),
+            Picked::Typed(text) => {
+                println!("{text} is not PROVIDER/MODEL, as anthropic/claude-opus-5-5 is.")
+            }
+            Picked::Back => unreachable!("the model list is no later step"),
+        }
+    }
+}
+
 /// The name of a dated snapshot without its date, as `gpt-x` of
 /// `gpt-x-2026-05-01` or `claude-y` of `claude-y-20260501`.
 fn undated(id: &str) -> Option<&str> {
@@ -1543,6 +1591,101 @@ mod tests {
         assert_eq!(models[1].detail(), "");
         assert_eq!(refused, vec![("openai".into(), "provider_http_401".into())]);
         assert!(hint("openai", "provider_http_401").is_some());
+    }
+
+    fn models(ids: &[&str]) -> Vec<Listed> {
+        ids.iter()
+            .map(|id| Listed {
+                id: id.to_string(),
+                name: None,
+                context: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_an_exact_saved_model_is_current() {
+        let ids = ["lab/ridge", "lab/alpine"];
+        for (saved, marked, badges) in [
+            (None, 0, [Some("recommended"), None]),
+            (Some(ids[0]), 0, [Some("current"), None]),
+            (Some(ids[1]), 1, [Some("recommended"), Some("current")]),
+        ] {
+            let picked = pick_model(models(&ids), saved, |asked, rows| {
+                let at = asked.marked;
+                assert_eq!(at, marked);
+                assert_eq!(asked.esc, "close");
+                assert!(asked.aside.is_none());
+                assert_eq!(
+                    rows.iter().map(|r| r.badge.as_deref()).collect::<Vec<_>>(),
+                    badges
+                );
+                Ok(Picked::Row(at))
+            })
+            .unwrap();
+            assert_eq!(picked.as_deref(), Some(ids[marked]));
+        }
+    }
+
+    #[test]
+    fn absent_or_filtered_out_is_not_a_silent_switch() {
+        let saved = Some("other/ridge");
+        for ids in [
+            &["lab/ridge", "lab/alpine"][..],
+            &["lab/text-embedding"],
+            &[],
+        ] {
+            let retry = pick_model(models(ids), saved, |asked, rows| {
+                // Last, and marked first, so Enter reads the list again.
+                let at = asked.marked;
+                assert_eq!(at, rows.len() - 1);
+                assert_eq!(rows[at].label, "Read the list again");
+                assert_eq!(rows[at].detail, "");
+                assert!(rows.iter().all(|r| r.badge.as_deref() != Some("current")));
+                // Said beside the title, and what Esc does on the keys.
+                assert_eq!(asked.aside.as_deref(), Some("other/ridge is not listed"));
+                assert_eq!(asked.esc, "keep other/ridge");
+                assert_eq!(asked.above.is_empty(), rows.len() > 1);
+                assert_eq!(asked.prompt, Some("type to narrow, or PROVIDER/MODEL"));
+                Ok(Picked::Row(at))
+            })
+            .unwrap();
+            assert!(retry.is_none());
+        }
+        for saved in [None, saved] {
+            let typed = pick_model(models(&["lab/tts"]), saved, |asked, rows| {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(asked.above[0].0, "No agent models are listed.");
+                Ok(Picked::Typed("lab/manual".into()))
+            })
+            .unwrap();
+            assert_eq!(typed.as_deref(), Some("lab/manual"));
+        }
+        let explicit = pick_model(models(&["lab/ridge", "lab/alpine"]), saved, |_, _| {
+            Ok(Picked::Row(0))
+        })
+        .unwrap();
+        assert_eq!(explicit.as_deref(), Some("lab/ridge"));
+    }
+
+    #[test]
+    fn keeping_the_provider_then_cancelling_preserves_the_file() {
+        let file = std::env::temp_dir().join(crate::unique("sonny-picker"));
+        let before = "# keep\nprovider = 'lab'\nmodel = 'lab/gone'\n";
+        std::fs::write(&file, before).unwrap();
+        save(&file, None).unwrap();
+        let current = agent_client::config::read(&file).unwrap().model;
+        let cancel = pick_model(models(&["lab/ridge"]), current.as_deref(), |_, _| {
+            Err("setup cancelled".into())
+        });
+        assert_eq!(cancel.unwrap_err(), "setup cancelled");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        save(&file, Some(("model", "lab/ridge"))).unwrap();
+        let config = agent_client::config::read(&file).unwrap();
+        assert_eq!(config.sonny.lead_effort.as_deref(), Some("medium"));
+        assert_eq!(config.sonny.task_effort.as_deref(), Some("high"));
+        assert_eq!(config.provider.as_deref(), Some("lab"));
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

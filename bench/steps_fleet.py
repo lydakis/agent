@@ -25,12 +25,12 @@ import json
 import multiprocessing
 import os
 import socket
-import statistics
 import threading
 import time
 import unittest
 from pathlib import Path
 
+from bench.events import nearest_rank
 from bench.socket_client import SocketClient
 from tests.test_runtime import ModelFixture, PROTECTING
 
@@ -172,13 +172,6 @@ def store_bytes(path):
     except sqlite3.Error:
         pass
     return {'store_bytes': on_disk, 'kept_steps_bytes': steps}
-
-
-def percentile(values, p):
-    if not values:
-        return None
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, round(p / 100 * (len(ordered) - 1)))]
 
 
 def rss_kib(pid):
@@ -407,20 +400,22 @@ class StepsFleet(ModelFixture):
             assert kind == 'busy'
             sider.join(timeout=60)
             asked = agents * STEPS
+            for samples in (alone, waits, idle, side_times):
+                samples.sort()
             return {
                 'agents': agents, 'steps_each': STEPS, 'steps': len(waits),
-                'alone_ms_p50': round(percentile(alone, 50), 3), 'alone_ms_p99': round(percentile(alone, 99), 3),
+                'alone_ms_p50': round(nearest_rank(alone, 50), 3), 'alone_ms_p99': round(nearest_rank(alone, 99), 3),
                 'calls_ready_s': round(calls_s, 2), 'steps_s': round(steps_s, 2),
                 'steps_per_s': round(len(waits) / steps_s),
-                'step_ms_p50': round(percentile(waits, 50), 3), 'step_ms_p99': round(percentile(waits, 99), 3),
-                'step_ms_max': round(max(waits), 3),
+                'step_ms_p50': round(nearest_rank(waits, 50), 3), 'step_ms_p99': round(nearest_rank(waits, 99), 3),
+                'step_ms_max': round(waits[-1], 3),
                 'refused': refused, 'daemon_refused': after['steps']['refused'] - before['steps']['refused'],
                 'store_ops': ops, 'cpu_share_by_thread': cpu,
                 'store_ops_per_step': round(sum(v for k, v in ops.items() if k in ('step_open', 'step_close')) / asked, 3),
                 'peak': peak, 'after': {k: after['steps'][k] for k in ('in_flight', 'in_line', 'commands', 'bytes')},
-                'side_idle_ms_p50': round(percentile(idle, 50), 2), 'side_idle_ms_p99': round(percentile(idle, 99), 2),
-                'side_busy_ms_p50': round(percentile(side_times, 50), 2) if side_times else None,
-                'side_busy_ms_p99': round(percentile(side_times, 99), 2) if side_times else None,
+                'side_idle_ms_p50': round(nearest_rank(idle, 50), 2), 'side_idle_ms_p99': round(nearest_rank(idle, 99), 2),
+                'side_busy_ms_p50': round(nearest_rank(side_times, 50), 2) if side_times else None,
+                'side_busy_ms_p99': round(nearest_rank(side_times, 99), 2) if side_times else None,
                 'side_busy_turns': len(side_times),
                 'daemon_rss_kib': rss_kib(pid),
                 'footprint': footprint,
@@ -466,8 +461,9 @@ class StepsFleet(ModelFixture):
         pipe.wait(lambda: all(finished(t) for t in turns.values()), 600)
         after = store_ops(pipe.request('stats')['result'])
         jobs = after.get('yield_call', 0) - before.get('yield_call', 0)
-        return {'yields': len(times), 'yield_ms_p50': round(percentile(times, 50), 3),
-                'yield_ms_p99': round(percentile(times, 99), 3),
+        times.sort()
+        return {'yields': len(times), 'yield_ms_p50': round(nearest_rank(times, 50), 3),
+                'yield_ms_p99': round(nearest_rank(times, 99), 3),
                 'yield_jobs_per_call': round(jobs / agents, 3),
                 'yielded_rss_kib': self.settled(pid)}
 

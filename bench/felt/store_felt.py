@@ -12,18 +12,15 @@ import json
 import sqlite3
 import sys
 import time
+from pathlib import Path
 
-
-def pct(values, q):
-    if not values:
-        return None
-    values = sorted(values)
-    return values[min(len(values) - 1, int(q * len(values)))]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from bench.events import percentiles  # noqa: E402
 
 
 def dist(values):
-    return {'n': len(values), 'p50': pct(values, .5), 'p90': pct(values, .9),
-            'p99': pct(values, .99), 'max': max(values) if values else None,
+    return {'n': len(values), **percentiles(values, (50, 90, 99)),
+            'max': max(values) if values else None,
             'sum': sum(values)}
 
 

@@ -9,7 +9,6 @@ files are synthetic.
 """
 import argparse
 import json
-import math
 import multiprocessing
 import os
 from pathlib import Path
@@ -22,6 +21,7 @@ import time
 
 import psutil
 
+from bench.events import nearest_rank
 from bench.link_wire import PROTOCOL, encode_binary, encode_json, read_frame
 from bench.targets import clean_env
 
@@ -125,7 +125,7 @@ def run(binary, size, calls):
     return dict(binary=str(binary), payload_bytes=size, calls=calls, seconds=elapsed,
                 cpu_seconds=end.user + end.system - cpu.user - cpu.system,
                 peak_MiB=usage.ru_maxrss / ((1 << 20) if sys.platform == 'darwin' else 1024),
-                probes=len(samples), p99_ms=samples[math.ceil(.99 * len(samples)) - 1],
+                probes=len(samples), p99_ms=nearest_rank(samples, 99),
                 max_ms=samples[-1])
 
 

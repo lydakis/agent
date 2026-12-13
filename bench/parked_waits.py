@@ -22,6 +22,7 @@ import subprocess
 
 import psutil
 
+from .events import nearest_rank
 from .runtime_client import serve_args
 from .socket_client import Connection
 from .synthetic_model import start
@@ -111,7 +112,7 @@ def run(binary, bots, timeout_ms, connections):
             'bots': bots,
             'drain_ms': round((last - due) * 1000, 1),
             'stall_max_ms': round(max(during, default=0) * 1000, 1),
-            'probe_p50_before_ms': round(sorted(before)[len(before) // 2] * 1000, 2) if before else None,
+            'probe_p50_before_ms': round(nearest_rank(sorted(before), 50) * 1000, 2) if before else None,
             'probes_during': len(during),
             'drain_cpu_ms': round((cpu.user + cpu.system - cpu_due.user - cpu_due.system) * 1000),
         }

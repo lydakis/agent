@@ -25,6 +25,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+from .events import percentiles
 from .targets import clean_env
 
 import psutil
@@ -58,13 +59,6 @@ def proc_cpu(pid):
     return t.user + t.system
 
 
-def pct(values, p):
-    if not values:
-        return None
-    values = sorted(values)
-    return values[min(len(values) - 1, int(p * len(values)))]
-
-
 def from_store(path, window):
     """What the store's timestamps say about the window's turns: the wait
     from the message's submission to its turn's start, and the pacing and
@@ -84,7 +78,8 @@ def from_store(path, window):
         retried += bool(rt)
     db.close()
     n = max(1, len(turns))
-    return dict(start_wait_p50_ms=pct(waits, .5), start_wait_p95_ms=pct(waits, .95),
+    start = percentiles(waits)
+    return dict(start_wait_p50_ms=start['p50'], start_wait_p95_ms=start['p95'],
                 paced_ms_per_turn=round(paced_ms / n, 1), retries_per_turn=round(retries / n, 3),
                 turns_paced=paced, turns_retried=retried)
 
@@ -308,6 +303,7 @@ async def run(args):
         kind_bytes = {k: fire.kind_bytes.get(k, 0) - fkb0.get(k, 0) for k in fire.kind_bytes}
         mstats = json.loads((out / 'mock.json').read_text())
         spread = sorted(per_bot.values())
+        latency = percentiles(latencies)
         pools = s1['providers']['openai']['pools']
         result = dict(
             bots=args.bots, seconds=round(dt, 2),
@@ -319,7 +315,7 @@ async def run(args):
             model_ms=round(d('tokens.model_ms') / max(1, timed), 1),
             daemon_ms_per_call=round(d('tokens.daemon_ms') / max(1, timed), 2),
             timed_rounds=timed,
-            latency_p50_ms=round(pct(latencies, .5) or 0), latency_p95_ms=round(pct(latencies, .95) or 0),
+            latency_p50_ms=round(latency['p50'] or 0), latency_p95_ms=round(latency['p95'] or 0),
             latency_max_ms=round(max(latencies) if latencies else 0),
             ideal_ms=round(args.ttft_ms + args.tokens / args.tps * 1000),
             daemon_cpu_pct=round(daemon_cpu / dt * 100, 1),
@@ -347,8 +343,9 @@ async def run(args):
             mock=mstats, pools=pools, paced_turns=s1['paced_turns'],
             transport=s1['transport'],
         )
-        result['submit_reply_p50_ms'] = round(pct(replies, .5) or 0, 1)
-        result['submit_reply_p95_ms'] = round(pct(replies, .95) or 0, 1)
+        reply = percentiles(replies)
+        result['submit_reply_p50_ms'] = round(reply['p50'] or 0, 1)
+        result['submit_reply_p95_ms'] = round(reply['p95'] or 0, 1)
         (out / 'stats0.json').write_text(json.dumps(s0))
         (out / 'stats1.json').write_text(json.dumps(s1))
         # Let in-flight turns end before shutdown.

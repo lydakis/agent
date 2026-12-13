@@ -32,6 +32,8 @@ pub const IDLE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub struct Project {
     /// Its lead, which `enter` goes to, by its own name.
     pub lead: String,
+    /// The agent this row meant when it was read, even after name reuse.
+    pub bot_id: Option<i64>,
     /// What it is called where it has no title: its project's name, or
     /// `shop lead billing` for another lead of the same folder.
     pub name: String,
@@ -39,8 +41,9 @@ pub struct Project {
     pub title: String,
     /// The folder its lead works in, which nests it.
     pub folder: String,
-    /// Whether its lead runs as the superlead.
-    pub superlead: bool,
+    /// Shown only from a fresh read, never the counts kept on disk.
+    #[serde(skip)]
+    pub role: crate::project::LeadLabel,
     /// Its agents' counts, as `/status`'s head counts them.
     pub counts: Counts,
     /// The state of its most pressing agent, as **States** orders them.
@@ -417,18 +420,26 @@ impl View {
     /// Each project's holder: the project whose folder is the nearest
     /// one its own folder is inside of. Another lead of a folder holds
     /// nothing and is held by nothing: it is listed in its own section.
+    /// Each folder is looked up among those it is inside of, the
+    /// nearest first, not tried against every project: thousands of
+    /// projects nest in a pass.
     fn holders(&self) -> Vec<Option<usize>> {
-        let projects: Vec<usize> = (0..self.projects.len())
-            .filter(|at| self.projects[*at].is_project())
+        // Of two projects of one folder, the later holds.
+        let by_folder: std::collections::HashMap<&str, usize> = (self.projects.iter().enumerate())
+            .filter(|(_, project)| project.is_project())
+            .map(|(at, project)| (project.folder.as_str(), at))
             .collect();
         (self.projects.iter())
             .map(|project| {
                 if !project.is_project() {
                     return None;
                 }
-                (projects.iter().copied())
-                    .filter(|at| inside(&project.folder, &self.projects[*at].folder))
-                    .max_by_key(|at| self.projects[*at].folder.len())
+                // A folder it is inside of ends where a `/` ends or starts.
+                let folder = project.folder.as_bytes();
+                (1..folder.len())
+                    .rev()
+                    .filter(|&end| folder[end - 1] == b'/' || folder[end] == b'/')
+                    .find_map(|end| by_folder.get(&project.folder[..end]).copied())
             })
             .collect()
     }
@@ -933,12 +944,6 @@ impl View {
             }
         }
         self.top = self.top.min(body.len().saturating_sub(room_rows));
-        let labels: Vec<usize> = (shown.iter())
-            .map(|row| match row {
-                Shown::Project(at, depth) => label_width(&self.projects[*at], *depth),
-                Shown::Fold(..) => 0,
-            })
-            .collect();
         let counted: Vec<usize> = (shown.iter())
             .map(|row| match row {
                 Shown::Project(at, _) => spans_width(&counts(&self.projects[*at].counts)),
@@ -949,8 +954,16 @@ impl View {
         // leaves the widest counts room.
         let room = width.saturating_sub(1);
         let widest = counted.iter().copied().max().unwrap_or(0);
-        let column =
-            (labels.iter().copied().max().unwrap_or(0)).min(room.saturating_sub(2 + widest));
+        let column = shown
+            .iter()
+            .zip(&counted)
+            .map(|(row, count)| match row {
+                Shown::Project(at, depth) => label_width(&self.projects[*at], *depth, *count, room),
+                Shown::Fold(..) => 0,
+            })
+            .max()
+            .unwrap_or(0)
+            .min(room.saturating_sub(2 + widest));
         let top = self.top;
         for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
             let (mut line, row) = match part {
@@ -1077,68 +1090,50 @@ impl View {
     }
 
     /// A project's row: indent, its mark, its title (bold for the project
-    /// the window is in), a muted `superlead`, then its counts in the
-    /// column. Too long, the counts go first, then the title is cut at a
-    /// word; the mark stays.
+    /// the window is in), a muted role, then its counts. The role yields
+    /// first, then the counts, then the title is cut. The mark stays.
     fn row(&self, at: usize, depth: usize, column: usize, room: usize) -> Line<'static> {
         let project = &self.projects[at];
         let indent = 2 * depth;
         let counts = counts(&project.counts);
-        let tail = match project.superlead {
-            true => "  superlead",
-            false => "",
-        };
-        let label = label_width(project, depth);
-        let goes = label + 2 + spans_width(&counts) > room;
-        // Where the title must be cut: room for the indent, the mark and
-        // its space, and the `superlead` where it fits.
         let fixed = indent + 2;
-        // The muted `superlead` gives way before the title is cut.
-        let mut tail = tail;
-        if fixed + project.called().width() + tail.width() > room {
-            tail = "";
-        }
-        let called = crate::title::cut(project.called(), room.saturating_sub(fixed + tail.width()));
+        let count = spans_width(&counts);
+        let label = label_width(project, depth, count, room);
+        let called = crate::title::cut(project.called(), room.saturating_sub(fixed));
         let mut spans = vec![
             Span::raw(format!(" {}", " ".repeat(indent))),
             status::mark(&project.state),
         ];
         spans.push(match project.lead == self.here {
-            true => Span::raw(called.clone()).bold(),
-            false => Span::raw(called.clone()),
+            true => Span::raw(called).bold(),
+            false => Span::raw(called),
         });
-        if !tail.is_empty() {
-            spans.push(Span::raw(tail).dim());
+        if label > fixed + project.called().width()
+            && let Some(role) = project.role.word(&project.lead)
+        {
+            spans.push(Span::raw(format!("  {role}")).dim());
         }
-        if !goes && !counts.is_empty() {
-            let drawn = fixed + called.width() + tail.width();
-            let at = match drawn <= column {
-                true => column,
-                false => drawn,
-            };
-            spans.push(Span::raw(" ".repeat(at - drawn + 2)));
+        if count > 0 && label + 2 + count <= room {
+            spans.push(Span::raw(" ".repeat(column.saturating_sub(label) + 2)));
             spans.extend(counts);
         }
         Line::from(spans)
     }
 }
 
-/// Whether `folder` is inside `other`, not `other` itself.
-fn inside(folder: &str, other: &str) -> bool {
-    !other.is_empty()
-        && folder.len() > other.len()
-        && folder.starts_with(other)
-        && (other.ends_with('/') || folder.as_bytes()[other.len()] == b'/')
-}
-
-/// The columns a project's row takes before its counts.
-fn label_width(project: &Project, depth: usize) -> usize {
-    let tail = if project.superlead {
-        "  superlead".width()
-    } else {
-        0
+/// The columns a project's row takes before its counts: its role's two
+/// spaces and word too, where the row has room for them and its counts.
+fn label_width(project: &Project, depth: usize, count: usize, room: usize) -> usize {
+    let base = 2 * depth + 2 + project.called().width();
+    let Some(role) = project.role.word(&project.lead) else {
+        return base;
     };
-    2 * depth + 2 + project.called().width() + tail
+    let full = base + 2 + role.width();
+    if full + if count == 0 { 0 } else { 2 + count } <= room {
+        full
+    } else {
+        base
+    }
 }
 
 fn spans_width(spans: &[Span]) -> usize {
@@ -1237,7 +1232,7 @@ mod tests {
     /// outside it, four idle ones folded.
     fn rulebook() -> View {
         let mut books = project("books.lead", "Bookkeeping", "/h/books", (0, 0, 0));
-        books.superlead = true;
+        books.role = crate::project::LeadLabel::Superlead;
         let mut projects = vec![
             books,
             project("tally.lead", "Tally invoices", "/h/books/tally", (1, 0, 2)),
@@ -1427,6 +1422,51 @@ mod tests {
     }
 
     #[test]
+    fn too_long_for_its_row_the_role_goes_then_the_counts_then_the_title_is_cut() {
+        let mut view = rulebook();
+        let mut projects = view.projects().to_vec();
+        projects[0].counts.failed = 1;
+        projects[0].state = "failed".into();
+        view.set(projects, NOW);
+        assert_eq!(text(&mut view, 30)[4], " ✗ Bookkeeping  superlead  ✗ 1");
+        // The role gives way first, so the row still says what is wrong.
+        let narrow = &text(&mut view, 29)[4];
+        assert!(
+            narrow.starts_with(" ✗ Bookkeeping  ") && narrow.ends_with("✗ 1"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("superlead"));
+        assert_eq!(text(&mut view, 18)[4], " ✗ Bookkeeping");
+        assert_eq!(text(&mut view, 12)[4], " ✗ Bookkeep…");
+    }
+
+    #[test]
+    fn another_lead_s_role_is_a_muted_word_after_its_name_never_inside_it() {
+        let mut view = with_others("tally.lead");
+        let key = |view: &mut View, code| view.key(&KeyEvent::from(code), NOW);
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Right] {
+            key(&mut view, code);
+        }
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Right] {
+            key(&mut view, code);
+        }
+        let lines = view.lines(70, 40, NOW);
+        assert_eq!(
+            lines[12].to_string().trim_end(),
+            "     ○ books lead ops  superlead"
+        );
+        let spans = &lines[12].spans;
+        assert_eq!(spans[2].content, "books lead ops");
+        assert_eq!(spans[3].content, "  superlead");
+        assert!(spans[3].style.add_modifier.contains(Modifier::DIM));
+        // An ordinary lead says no role.
+        assert_eq!(
+            lines[9].to_string().trim_end(),
+            "   ? site lead billing            ? 1"
+        );
+    }
+
+    #[test]
     fn the_project_the_window_is_in_opens_the_fold_when_idle() {
         let mut view = rulebook();
         let mut projects = view.projects().to_vec();
@@ -1477,9 +1517,27 @@ mod tests {
         projects[0].last = 0;
         view.set(projects, NOW);
         assert!(text(&mut view, 70).contains(&" ○ Bookkeeping  superlead".to_owned()));
-        assert!(!inside("/h/booksy", "/h/books"));
-        assert!(inside("/h/books/x", "/h/books"));
-        assert!(!inside("/h/books", "/h/books"));
+    }
+
+    #[test]
+    fn a_project_is_held_by_the_nearest_folder_it_is_inside_of() {
+        let mut view = View::new("books.lead");
+        view.set(
+            vec![
+                project("books.lead", "Books", "/h/books", (0, 0, 0)),
+                project("booksy.lead", "Booksy", "/h/booksy", (0, 0, 0)),
+                project("x.lead", "X", "/h/books/x", (0, 0, 0)),
+                project("again.lead", "Again", "/h/books", (0, 0, 0)),
+                project("root.lead", "Root", "/", (0, 0, 0)),
+                project("deep.lead", "Deep", "/h/books/x/", (0, 0, 0)),
+                project("books.review", "Review", "/h/books/y", (0, 0, 0)),
+            ],
+            NOW,
+        );
+        assert_eq!(
+            view.holders(),
+            [Some(4), Some(4), Some(3), Some(4), None, Some(2), None]
+        );
     }
 
     /// The Rulebook's screen with three pinned: a task that needs the
@@ -1826,7 +1884,9 @@ mod tests {
             other.name = lead.replace('.', " ");
             other.last = last;
             // A lead of a superlead's folder is a superlead too.
-            other.superlead = lead.starts_with("books.");
+            if lead.starts_with("books.") {
+                other.role = crate::project::LeadLabel::Superlead;
+            }
             projects.push(other);
         }
         let mut view = View::new(here);

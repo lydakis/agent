@@ -9,6 +9,8 @@
 //! line comes, as Words and Codex read one, and its rows are handed out as
 //! soon as a new line leaves them as they were. A fence that is still open
 //! is read a line at a time, so a long one costs its length once.
+pub(crate) mod parts;
+
 use pulldown_cmark::{
     BrokenLink, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
 };

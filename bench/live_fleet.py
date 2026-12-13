@@ -15,14 +15,37 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
 
+from .events import percentiles
 from .targets import file_hash
 
 PROMPT = 'Run wc -l notes.txt with the shell tool and report just the number.'
+
+
+def turn_times(turns):
+    """Count overlap on [start, finish). Only a finished turn has a latency."""
+    events, latencies = [], []
+    for turn in turns:
+        start, end = turn['started_ms'], turn['finished_ms']
+        if start is None:
+            continue
+        events.append((start, 1))
+        if end is not None:
+            events.append((end, -1))
+            latencies.append(end - start)
+    current = peak = 0
+    for _, delta in sorted(events):
+        current += delta
+        peak = max(peak, current)
+    if not latencies:
+        return peak, None
+    times = percentiles(latencies)
+    return peak, dict(p50=times['p50'], p95=times['p95'], max=max(latencies))
 
 
 def run(agent, out, bots, model, max_connecting, reasoning):
@@ -33,15 +56,26 @@ def run(agent, out, bots, model, max_connecting, reasoning):
     provider = model.split('/', 1)[0]
     env = os.environ.copy()
     tools = 'shell,read,write,edit,wait'
-    common = ['--store', str(store), '--provider', provider, '--model', model, '--effort', reasoning,
-              '--tools', tools, '--workspace', str(workspace),
-              *(['--max-connecting', str(max_connecting)] if max_connecting is not None else [])]
+    common = ['--store', str(store), '--model', model, '--effort', reasoning,
+              '--tools', tools, '--workspace', str(workspace)]
+    startup = ['--provider', provider]
+    if max_connecting is not None:
+        startup.extend(['--max-connecting', str(max_connecting)])
     # One detached turn starts the daemon so every fleet submission races a live one.
-    subprocess.run([str(agent), 'run', *common, '--new', '--bot', 'warm', '--detach',
+    subprocess.run([str(agent), 'run', *common, *startup, '--new', '--bot', 'warm', '--detach',
                     'reply with the single word ready'], check=True, capture_output=True, env=env)
+    done = threading.Event()
+    try:
+        return measure(agent, store, bots, model, max_connecting, reasoning, common, env, done)
+    finally:
+        done.set()
+        subprocess.run([str(agent), 'shutdown', '--store', str(store)], capture_output=True, env=env)
+
+
+def measure(agent, store, bots, model, max_connecting, reasoning, common, env, done):
     daemon = next(p for p in psutil.process_iter(['cmdline'])
-                  if p.info['cmdline'] and 'serve' in p.info['cmdline'] and str(store) in ' '.join(p.info['cmdline']))
-    samples, done = [], threading.Event()
+                  if p.info['cmdline'] and 'serve' in p.info['cmdline'] and str(store) in p.info['cmdline'])
+    samples = []
 
     def sample():
         while not done.is_set():
@@ -49,43 +83,37 @@ def run(agent, out, bots, model, max_connecting, reasoning):
                 samples.append((daemon.memory_info().rss, daemon.num_threads()))
             except psutil.Error:
                 break
-            time.sleep(.2)
+            done.wait(.2)
 
     threading.Thread(target=sample, daemon=True).start()
     started = time.monotonic()
-    handles, failures, lock = [], [], threading.Lock()
+    handles, failures, results = [], [], {}
 
     def submit(i):
-        r = subprocess.run([str(agent), 'run', '--store', str(store), '--workspace', str(workspace), '--new',
-                            '--model', model, '--tools', tools, '--bot', f'f{i}', '--detach', PROMPT],
+        r = subprocess.run([str(agent), 'run', *common, '--new', '--bot', f'f{i}', '--detach', PROMPT],
                            capture_output=True, text=True, env=env)
-        with lock:
-            if r.returncode == 0:
-                handles.append(json.loads(r.stdout)['handle'])
-            else:
-                failures.append(r.stderr.strip()[:200])
-
-    threads = [threading.Thread(target=submit, args=(i,)) for i in range(bots)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    submit_seconds = time.monotonic() - started
-    results = {}
+        if r.returncode == 0:
+            return json.loads(r.stdout)['handle'], None
+        return None, r.stderr.strip()[:200]
 
     def waiter(chunk):  # wait accepts at most 64 handles per request
         r = subprocess.run([str(agent), 'wait', '--store', str(store), '--timeout', '10m', *chunk],
                            capture_output=True, text=True, env=env)
-        got = json.loads(r.stdout)['results'] if r.stdout.strip() else {
+        return json.loads(r.stdout)['results'] if r.stdout.strip() else {
             h: {'error': 'wait_failed', 'detail': r.stderr.strip()[:120]} for h in chunk}
-        with lock:
-            results.update(got)
 
-    waiters = [threading.Thread(target=waiter, args=(handles[i:i + 64],)) for i in range(0, len(handles), 64)]
-    for t in waiters:
-        t.start()
-    for t in waiters:
-        t.join()
+    # Preserve the simultaneous burst, but propagate worker exceptions to
+    # the caller instead of reporting an incomplete run as successful.
+    with ThreadPoolExecutor(max_workers=bots) as pool:
+        for handle, error in pool.map(submit, range(bots)):
+            if handle is not None:
+                handles.append(handle)
+            else:
+                failures.append(error)
+        submit_seconds = time.monotonic() - started
+        chunks = (handles[i:i + 64] for i in range(0, len(handles), 64))
+        for got in pool.map(waiter, chunks):
+            results.update(got)
     total_seconds = time.monotonic() - started
     done.set()
     turns = []
@@ -93,13 +121,7 @@ def run(agent, out, bots, model, max_connecting, reasoning):
         out_text = subprocess.run([str(agent), 'turns', '--store', str(store), '--bot', f'f{i}'],
                                   capture_output=True, text=True, env=env).stdout
         turns.extend(json.loads(out_text) if out_text.strip() else [])
-    subprocess.run([str(agent), 'shutdown', '--store', str(store)], capture_output=True, env=env)
-    events = sorted([(t['started_ms'], 1) for t in turns] + [(t['finished_ms'] or 0, -1) for t in turns])
-    current = peak = 0
-    for _, delta in events:
-        current += delta
-        peak = max(peak, current)
-    latency = sorted((t['finished_ms'] or 0) - t['started_ms'] for t in turns)
+    peak, latency = turn_times(turns)
     statuses = {}
     for t in turns:
         statuses[t['status']] = statuses.get(t['status'], 0) + 1
@@ -110,8 +132,7 @@ def run(agent, out, bots, model, max_connecting, reasoning):
                 submitted=len(handles), submit_failures=failures[:5], statuses=statuses, errors=errors,
                 peak_overlapping_turns=peak, submit_seconds=round(submit_seconds, 2),
                 total_seconds=round(total_seconds, 2),
-                turn_ms=dict(p50=latency[len(latency) // 2], p95=latency[max(int(len(latency) * .95) - 1, 0)],
-                             max=latency[-1]) if latency else None,
+                turn_ms=latency,
                 input_tokens=sum(t['input_tokens'] for t in turns), output_tokens=sum(t['output_tokens'] for t in turns),
                 daemon_rss_mib=dict(start=round(rss[0] / 2**20, 2), peak=round(max(rss) / 2**20, 2)) if rss else None,
                 daemon_threads_max=max(s[1] for s in samples) if samples else None,

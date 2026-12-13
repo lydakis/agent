@@ -24,11 +24,11 @@ tool sets runs too, so this screen compares a build with sets against main).
 import argparse
 import json
 import platform
-import statistics
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .events import nearest_rank
 from .footprint import pipelined
 from .runtime_client import Client
 from .synthetic_model import start
@@ -49,8 +49,8 @@ def tool(n, version=0):
 
 def summary(times):
     times = sorted(times)
-    return {'p50_ms': round(statistics.median(times), 2),
-            'p95_ms': round(times[min(len(times) - 1, int(round(.95 * (len(times) - 1))))], 2)}
+    return {'p50_ms': round(nearest_rank(times, 50), 2),
+            'p95_ms': round(nearest_rank(times, 95), 2)}
 
 
 def operations(client):

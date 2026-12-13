@@ -366,6 +366,16 @@ pub struct Bot {
     /// it: a fact about the bot, kept and listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// What its next model call reads before anything new, in tokens: its
+    /// last round's input and what that round wrote, the last attempt's
+    /// after a fallback. A summary's own call is not its conversation's.
+    /// `None` until its first round; a fork's until its own first.
+    #[serde(rename = "context_tokens", skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    /// The context window of the model that served that round, when the
+    /// daemon knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 /// A bot's denials under one gate tag in the turn that gave the last: how
 /// many in a row, reset when a call every gate allowed starts, and which of
@@ -1940,6 +1950,14 @@ fn ended_as(result: &Value) -> Value {
 #[derive(Debug)]
 pub enum Publication {
     Event(Value),
+    /// A live deletion between durable events: the next event assigned
+    /// after the name was freed has a cursor greater than `through`.
+    Deleted {
+        bot: String,
+        bot_id: i64,
+        expired: bool,
+        through: i64,
+    },
     /// Every event up to this cursor was published or removed before it
     /// could be: a job that deletes events can share a group with the job
     /// that wrote them.
@@ -2707,6 +2725,9 @@ fn planned_calls(item: &[u8]) -> Vec<Cow<'_, str>> {
         .filter_map(|block| block.id)
         .collect()
 }
+/// A turn's prompt in a [`Window`]: its index in `ids`, the effort its turn
+/// asked for, if one of its own, and when it was written, in Unix ms.
+pub type TurnStart = (usize, Option<Box<str>>, Option<i64>);
 /// The bounded request context: ordered node ids and exact item bytes.
 #[derive(Debug, Clone)]
 pub struct Window {
@@ -2722,8 +2743,9 @@ pub struct Window {
     /// sent with `sizes` plus these bytes.
     pub pictured: Vec<i32>,
     /// Where each turn's prompt sits in `ids`, in order, with the effort
-    /// its turn asked for when it asked for one of its own.
-    pub efforts: Vec<(usize, Option<Box<str>>)>,
+    /// its turn asked for when it asked for one of its own, and when its
+    /// prompt was written.
+    pub efforts: Vec<TurnStart>,
     /// Sum of item weights, without separators.
     pub item_bytes: i64,
     /// Full unsummarized span, even when the bounded window omits a backlog.
@@ -2744,6 +2766,63 @@ pub struct Window {
     pub elided: i64,
     /// How many pictures the window's items send.
     pub pictures: i64,
+}
+/// A deferred `bots.context_start` update computed by [`Database::window_read`]
+/// when a bot had no saved start or its window slid; applied on the writer
+/// guarded by the head and previous start observed when it was planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowStart {
+    pub start: i64,
+    pub expected_head: i64,
+    pub expected_start: Option<i64>,
+}
+/// Result of claiming and starting the oldest due ready message in one
+/// storage job ([`Database::start_next_ready`]).
+pub enum NextReady {
+    /// No ready message is due.
+    None,
+    /// Started `(bot, turn)`, with whether steers already wait for it.
+    Started {
+        bot: String,
+        turn: i64,
+        steers: bool,
+    },
+    /// `(bot, turn)` has a pending `configure` the service must take first.
+    Configure { bot: String, turn: i64 },
+    /// `(bot, turn)` could not start for a non-storage cause.
+    Failed {
+        bot: String,
+        turn: i64,
+        error: Error,
+    },
+}
+struct QueuedStart {
+    name: String,
+    request_id: String,
+    prompt: String,
+    status: String,
+    workspace: Option<String>,
+    model: Option<String>,
+    strict: bool,
+    reasoning: Option<String>,
+    waiting: i64,
+    speed: Option<crate::provider::Speed>,
+}
+impl QueuedStart {
+    fn from_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            name: r.get(offset)?,
+            request_id: r.get(offset + 1)?,
+            prompt: r.get(offset + 2)?,
+            status: r.get(offset + 3)?,
+            workspace: r.get(offset + 4)?,
+            model: r.get(offset + 5)?,
+            strict: r.get(offset + 6)?,
+            reasoning: r.get(offset + 7)?,
+            waiting: r.get(offset + 8)?,
+            speed: stored_speed(r.get(offset + 9)?),
+        })
+    }
 }
 /// Where a request's items stand as the next is read: whether one came
 /// before it, and whether one was sent. A message of only blank text is
@@ -2880,6 +2959,7 @@ impl Part {
 /// ([`Bot::summary_setup`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterTurn {
+    pub bot_id: i64,
     pub turn: i64,
     pub base: Option<i64>,
     pub setup: u64,
@@ -3015,6 +3095,8 @@ type CatchUpRow = (
 /// budget however long the backlog is.
 #[derive(Debug)]
 pub struct CatchUp {
+    bot_id: i64,
+    base: Option<i64>,
     head: i64,
     previous_cut: i64,
     /// The head's bytes, and the bytes and depth before the previous cut,
@@ -3401,6 +3483,8 @@ pub struct Database {
     /// events. Captured inside the job, so retention in the same job
     /// cannot remove what a waiter is owed.
     outcomes: Vec<(String, i64, Value)>,
+    /// Live notices for names freed in this group, dropped on rollback.
+    deletions: Vec<Publication>,
     /// A group was abandoned and `pending` not yet recounted from the rows;
     /// no job runs until a recount succeeds.
     pending_stale: bool,
@@ -3418,8 +3502,9 @@ pub struct Database {
     /// ends; memory only, so a turn resumed after a restart reads the
     /// stored sets.
     pins: HashMap<i64, Arc<Sets>>,
-    /// The turns the group in progress pinned, unpinned if it abandons.
-    pinned_now: Vec<i64>,
+    /// Pin changes made by the group in progress, restored in reverse order
+    /// on rollback or abandon and mirrored into `shared` on commit.
+    pins_undo: Vec<(i64, Option<Arc<Sets>>)>,
     /// A reader: held verdicts are the shared copy, not `live`.
     reading: bool,
     /// Each turn's `live` entry as it was before the current group changed
@@ -3608,6 +3693,13 @@ impl HeldSteps {
                 .push(HeldUndo::Ended(turn, call.to_owned(), step.audit));
         }
     }
+    /// How daemon step `id` of `turn` ended, once it did: its tool, its
+    /// output, and whether it failed.
+    fn ended(&self, turn: i64, id: &str) -> Option<(&str, &str, bool)> {
+        let steps = self.turns.get(&turn)?.get(step_parent(id)?)?;
+        let step = steps.iter().rev().find(|step| step.id() == id)?;
+        Some((step.name(), step.output()?, step.failed?))
+    }
     /// Whether any step of call `call` of `turn` is held.
     fn any(&self, turn: i64, call: &str) -> bool {
         (self.turns.get(&turn))
@@ -3725,9 +3817,16 @@ pub struct Shared {
     /// a commit that changed one, and what each bot's choice of them
     /// resolved to, by the digests it depends on (`Choice::resolve`).
     sets: std::sync::Mutex<Arc<Sets>>,
+    /// The tool-set pins of running turns as of the last commit, mirrored
+    /// from the writer so reader connections resolve running turns' tools
+    /// identically.
+    pins: std::sync::Mutex<HashMap<i64, Arc<Sets>>>,
     resolved: std::sync::Mutex<HashMap<Box<str>, ToolList>>,
     /// A turn of a bot with packed items ended: packing unpacks them.
     woken: tokio::sync::Notify,
+    /// The store left its history index unopened as it opened (one it
+    /// could not set aside whole): readers walk without attaching it.
+    index_unopened: std::sync::atomic::AtomicBool,
 }
 /// One running turn's verdicts and answers the worker holds, as `Live`
 /// keeps them.
@@ -3739,9 +3838,21 @@ struct Held {
     /// not yet written: answered, though no row says so.
     answers: std::collections::HashSet<String>,
 }
-#[derive(Default)]
+const NO_SLOT: u32 = u32::MAX;
+
+struct IdentitySlot {
+    bot_id: i64,
+    identity: Option<Arc<Identity>>,
+    prev: u32,
+    next: u32,
+}
+
 struct Identities {
-    known: HashMap<i64, Arc<Identity>>,
+    known: HashMap<i64, u32>,
+    slots: Vec<IdentitySlot>,
+    free: Vec<u32>,
+    head: u32,
+    tail: u32,
     /// Bots whose identity the group in progress changed, forgotten once
     /// it commits or is abandoned.
     changed: Vec<i64>,
@@ -3749,10 +3860,114 @@ struct Identities {
     /// change is not kept after it.
     generation: u64,
 }
-/// The most identities kept: a few hundred bytes each. Past it they are
-/// read again, which is what every request did before.
+impl Default for Identities {
+    fn default() -> Self {
+        Self {
+            known: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: NO_SLOT,
+            tail: NO_SLOT,
+            changed: Vec::new(),
+            generation: 0,
+        }
+    }
+}
+impl Identities {
+    fn unlink(&mut self, idx: u32) {
+        let (prev, next) = (self.slots[idx as usize].prev, self.slots[idx as usize].next);
+        if prev != NO_SLOT {
+            self.slots[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NO_SLOT {
+            self.slots[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx as usize].prev = NO_SLOT;
+        self.slots[idx as usize].next = NO_SLOT;
+    }
+    fn push_front(&mut self, idx: u32) {
+        let old_head = self.head;
+        self.slots[idx as usize].prev = NO_SLOT;
+        self.slots[idx as usize].next = old_head;
+        if old_head != NO_SLOT {
+            self.slots[old_head as usize].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+    fn get(&mut self, id: i64) -> Option<Arc<Identity>> {
+        let &idx = self.known.get(&id)?;
+        if idx != self.head {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+        self.slots[idx as usize].identity.clone()
+    }
+    fn insert(&mut self, identity: Arc<Identity>) {
+        let id = identity.bot_id;
+        if let Some(&idx) = self.known.get(&id) {
+            self.slots[idx as usize].identity = Some(identity);
+            if idx != self.head {
+                self.unlink(idx);
+                self.push_front(idx);
+            }
+            return;
+        }
+        let idx = if self.known.len() >= IDENTITIES {
+            let victim = self.tail;
+            debug_assert!(victim != NO_SLOT);
+            let old_id = self.slots[victim as usize].bot_id;
+            self.known.remove(&old_id);
+            self.unlink(victim);
+            self.slots[victim as usize].bot_id = id;
+            self.slots[victim as usize].identity = Some(identity);
+            victim
+        } else if let Some(idx) = self.free.pop() {
+            self.slots[idx as usize].bot_id = id;
+            self.slots[idx as usize].identity = Some(identity);
+            idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(IdentitySlot {
+                bot_id: id,
+                identity: Some(identity),
+                prev: NO_SLOT,
+                next: NO_SLOT,
+            });
+            idx
+        };
+        self.push_front(idx);
+        self.known.insert(id, idx);
+    }
+    fn remove(&mut self, id: i64) {
+        if let Some(idx) = self.known.remove(&id) {
+            self.unlink(idx);
+            self.slots[idx as usize].identity = None;
+            self.free.push(idx);
+        }
+    }
+    fn clear(&mut self) {
+        self.known.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.head = NO_SLOT;
+        self.tail = NO_SLOT;
+    }
+}
+/// The most identities kept: a few hundred bytes each. Past it, the least
+/// recently used entry is evicted so hot bots stay cached without a full-table
+/// miss cliff.
 const IDENTITIES: usize = 8192;
 impl Shared {
+    /// Readers opened from now on leave the history index unattached.
+    pub fn leave_index_unopened(&self) {
+        (self.index_unopened).store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Until a turn of a bot with packed items ends (at once if one has
     /// since this was last awaited).
     pub async fn woken(&self) {
@@ -3795,12 +4010,9 @@ impl Shared {
     /// Bot `id`'s identity if kept, or the generation to keep a fresh read
     /// of it under.
     pub fn identity(&self, id: i64) -> std::result::Result<Arc<Identity>, u64> {
-        let identities = self.identities();
-        identities
-            .known
-            .get(&id)
-            .cloned()
-            .ok_or(identities.generation)
+        let mut identities = self.identities();
+        let generation = identities.generation;
+        identities.get(id).ok_or(generation)
     }
     /// Keep `identity`, read under `generation`, unless a change committed
     /// since may have outdated it.
@@ -3809,10 +4021,7 @@ impl Shared {
         if identities.generation != generation {
             return;
         }
-        if identities.known.len() >= IDENTITIES {
-            identities.known.clear();
-        }
-        identities.known.insert(identity.bot_id, identity);
+        identities.insert(identity);
     }
     /// The group in progress changed bot `id`'s identity or deleted it.
     fn identity_changed(&self, id: i64) {
@@ -3826,7 +4035,7 @@ impl Shared {
         }
         let changed = std::mem::take(&mut identities.changed);
         for id in changed {
-            identities.known.remove(&id);
+            identities.remove(id);
         }
         identities.generation += 1;
     }
@@ -3844,8 +4053,36 @@ impl Shared {
     fn sets_changed(&self, sets: Arc<Sets>) {
         *self.sets.lock().unwrap_or_else(|e| e.into_inner()) = sets;
         let mut identities = self.identities();
-        identities.known.clear();
+        identities.clear();
         identities.generation += 1;
+    }
+    /// The pinned tool sets for running `turn` as of the last commit, if any.
+    fn pin(&self, turn: i64) -> Option<Arc<Sets>> {
+        self.pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&turn)
+            .cloned()
+    }
+    /// Mirror committed pin additions and removals for `turns` into the
+    /// shared map, called before `sets_changed` so readers never observe
+    /// updated sets without the pins protecting running turns.
+    fn commit_pins<'a>(
+        &self,
+        pins: &HashMap<i64, Arc<Sets>>,
+        turns: impl Iterator<Item = &'a i64>,
+    ) {
+        let mut shared = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        for turn in turns {
+            match pins.get(turn) {
+                Some(sets) => {
+                    shared.insert(*turn, sets.clone());
+                }
+                None => {
+                    shared.remove(turn);
+                }
+            }
+        }
     }
 }
 /// What a bot's own requests are held to: who it is, its tools, and where
@@ -4351,6 +4588,9 @@ fn creation(request_id: Option<&str>, request: Option<Value>) -> Option<String> 
 const HISTORY_MATCHES: usize = 20;
 /// Item bytes one history search reads before it stops at a turn's start.
 const HISTORY_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
+/// Nodes the history index names that one history search looks at before
+/// it stops at a turn's start: the index names every bot's nodes.
+const HISTORY_SEARCH_NODES: usize = 65_536;
 /// Nodes a history search walks in one read of the store: each piece is a
 /// snapshot of its own, so a search through a long history never holds one
 /// for long, as a long read would keep every commit since from being
@@ -4358,6 +4598,17 @@ const HISTORY_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
 /// still read).
 const SEARCH_PIECE: i64 = 256;
 const HISTORY_QUERY_BYTES: usize = 256;
+/// Whether node `?1`'s item may hold `?2`, lowercased, as a history search
+/// reads it: SQLite's lower() folds ASCII only, as to_ascii_lowercase
+/// does. A multiline item reads with its whitespace compacted, so text the
+/// view has may not be in the item as stored; the view decides those.
+const SEARCH_CONTAINS: &str = concat!(
+    "SELECT instr(item,x'0a')>0 OR instr(item,x'0d')>0
+        OR instr(lower(CAST(item AS TEXT)),?2)>0
+     FROM (SELECT COALESCE(d.item,",
+    unpacked!(n),
+    ") AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)"
+);
 /// Text shown on each side of a history search's match.
 const HISTORY_AROUND_BYTES: usize = 160;
 
@@ -4584,7 +4835,11 @@ fn conflict(name: &str, field: &str) -> Error {
 }
 /// Durable events and their live copies share one shape.
 fn entry(cursor: i64, bot: &str, turn: Option<i64>, kind: &str, data: Value) -> Value {
-    json!({"cursor":cursor,"bot":bot,"turn":turn,"event":kind,"data":data})
+    // Move the payload in. Putting it inside json! serializes the tree
+    // into a second Value, including every string in it.
+    let mut event = json!({"cursor":cursor,"bot":bot,"turn":turn,"event":kind});
+    event["data"] = data;
+    event
 }
 /// An entry about a message: the message it names, and the turn that took
 /// it in once one did.
@@ -4652,15 +4907,17 @@ fn re_spaced(sql: &str) -> String {
 /// A stored event as read back: its entry with `written_ms`, the Unix ms
 /// it joined the store, when it has one (events from before the column
 /// existed have none).
-fn stored_entry(
-    cursor: i64,
-    bot: &str,
-    turn: Option<i64>,
-    message: Option<i64>,
-    kind: &str,
-    data: Value,
-    written_ms: Option<i64>,
-) -> Value {
+fn stored_entry(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<(i64, Value)> {
+    // Publication and replay select the same columns. Borrow the text
+    // until the next row, so only the event owns a copy of its strings.
+    let text = |i: usize| -> rusqlite::Result<&str> { Ok(row.get_ref(i)?.as_str()?) };
+    let cursor = row.get(0)?;
+    let turn = row.get(1)?;
+    let kind = text(2)?;
+    let data = spelled(conn, kind, serde_json::from_str(text(3)?)?)?;
+    let bot = text(4)?;
+    let written_ms: Option<i64> = row.get(5)?;
+    let message = row.get(6)?;
     let mut event = match message {
         Some(message) => message_entry(cursor, bot, turn, message, kind, data),
         None => entry(cursor, bot, turn, kind, data),
@@ -4668,7 +4925,7 @@ fn stored_entry(
     if let Some(written_ms) = written_ms {
         event["written_ms"] = json!(written_ms);
     }
-    event
+    Ok((cursor, event))
 }
 
 /// What packing does next (see [`Database::to_pack`]).
@@ -4799,7 +5056,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 126;
+    pub const SCHEMA: i32 = 128;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -4827,6 +5084,9 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
+        if !(shared.index_unopened).load(std::sync::atomic::Ordering::Relaxed) {
+            super::history_index::attach_reader(&conn)?;
+        }
         conn.execute_batch(&format!(
             "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;
@@ -4840,6 +5100,7 @@ impl Database {
             pending: (0, 0),
             approvals: 0,
             outcomes: Vec::new(),
+            deletions: Vec::new(),
             pending_stale: false,
             live: HashMap::new(),
             shared,
@@ -4856,7 +5117,7 @@ impl Database {
             call_ends: None,
             sets_changed: None,
             pins: HashMap::new(),
-            pinned_now: Vec::new(),
+            pins_undo: Vec::new(),
         })
     }
 
@@ -5152,7 +5413,8 @@ impl Database {
                 started_ms INTEGER, waiting_on TEXT, last_turn INTEGER, last_status TEXT,
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
-                family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER);
+                family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
+                context_tokens INTEGER, context_window INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -5417,6 +5679,7 @@ impl Database {
             pending: (0, 0),
             approvals: 0,
             outcomes: Vec::new(),
+            deletions: Vec::new(),
             pending_stale: false,
             live: HashMap::new(),
             shared: Arc::default(),
@@ -5433,7 +5696,7 @@ impl Database {
             call_ends: None,
             sets_changed: None,
             pins: HashMap::new(),
-            pinned_now: Vec::new(),
+            pins_undo: Vec::new(),
             lost,
         };
         // A switch a stop cut short is let go: what it wrote goes, and the
@@ -5515,6 +5778,7 @@ impl Database {
         *db.shared.sets.lock().unwrap_or_else(|e| e.into_inner()) =
             Arc::new(stored_sets(&db.conn)?);
         db.pins = stored_pins(&db.conn)?;
+        *db.shared.pins.lock().unwrap_or_else(|e| e.into_inner()) = db.pins.clone();
         Ok(db)
     }
     /// What the worker shares with the readers and the service.
@@ -5554,6 +5818,7 @@ impl Database {
             self.abandon_group()?;
         }
         self.live_before.clear();
+        self.pins_undo.clear();
         self.held_steps.undo.clear();
         // IMMEDIATE takes the write lock here, where SQLite waits out the
         // busy timeout for it. A group that read first and asked later would
@@ -5575,7 +5840,9 @@ impl Database {
             self.calls_ended.len(),
         );
         let announced = self.outcomes.len();
+        let deleted = self.deletions.len();
         let held = self.held_steps.undo.len();
+        let pins = self.pins_undo.len();
         let done = work(self);
         if done.is_ok() {
             self.conn.execute_batch("RELEASE atomic")?;
@@ -5588,7 +5855,9 @@ impl Database {
             self.files_gone.truncate(files);
             self.calls_ended.truncate(ended);
             self.outcomes.truncate(announced);
+            self.deletions.truncate(deleted);
             self.restore_steps(gone);
+            self.restore_pins(pins);
             self.held_steps.undo_to(held);
             self.recount_pending()?;
         }
@@ -5629,10 +5898,16 @@ impl Database {
         if !self.live_before.is_empty() {
             self.shared.commit_held(&self.live, self.live_before.keys());
         }
+        // Publish pins before sets_changed so a concurrent reader that sees
+        // updated sets always observes the pins protecting running turns.
+        if !self.pins_undo.is_empty() {
+            self.shared
+                .commit_pins(&self.pins, self.pins_undo.iter().map(|(turn, _)| turn));
+            self.pins_undo.clear();
+        }
         if let Some(sets) = self.sets_changed.take() {
             self.shared.sets_changed(sets);
         }
-        self.pinned_now.clear();
         self.shared.forget_changed();
         self.live_before.clear();
         self.steps_gone.clear();
@@ -5654,6 +5929,15 @@ impl Database {
             self.steps.insert(approval, turn);
             // Waiting again: how it ended is not so.
             self.steps_ended.retain(|_, (ended, _)| *ended != approval);
+        }
+    }
+    /// Undo pin mutations recorded since `kept`, in reverse order.
+    fn restore_pins(&mut self, kept: usize) {
+        for (turn, before) in self.pins_undo.drain(kept..).rev() {
+            match before {
+                Some(sets) => self.pins.insert(turn, sets),
+                None => self.pins.remove(&turn),
+            };
         }
     }
     /// A waiting step is decided or gone: no longer registered, and told of
@@ -5694,10 +5978,9 @@ impl Database {
     pub fn abandon_group(&mut self) -> Result<()> {
         self.shared.forget_changed();
         self.sets_changed = None;
-        for turn in std::mem::take(&mut self.pinned_now) {
-            self.pins.remove(&turn);
-        }
+        self.restore_pins(0);
         self.outcomes.clear();
+        self.deletions.clear();
         self.served.clear();
         self.stepped.clear();
         self.calls_ended.clear();
@@ -5737,29 +6020,25 @@ impl Database {
         watermark: &mut i64,
         mut sink: impl FnMut(Publication) -> bool,
     ) -> Result<()> {
+        // A later job of the very same group can reuse a name. All of
+        // its old events are gone, so tell of the deletion before any
+        // surviving event for that name, including the new creation.
+        for deletion in self.deletions.drain(..) {
+            if !sink(deletion) {
+                self.outcomes.clear();
+                self.served.clear();
+                self.stepped.clear();
+                return Ok(());
+            }
+        }
         loop {
             let mut statement = self.conn.prepare_cached(
-                "SELECT id,bot,turn,kind,data,written_ms,message FROM events WHERE id>? ORDER BY id LIMIT 256",
+                "SELECT id,turn,kind,data,bot,written_ms,message FROM events WHERE id>? ORDER BY id LIMIT 256",
             )?;
             let mut rows = statement.query([*watermark])?;
             let mut delivered = 0;
             while let Some(row) = rows.next()? {
-                let cursor: i64 = row.get(0)?;
-                let kind: String = row.get(3)?;
-                let data = spelled(
-                    &self.conn,
-                    &kind,
-                    serde_json::from_str(&row.get::<_, String>(4)?)?,
-                )?;
-                let event = stored_entry(
-                    cursor,
-                    &row.get::<_, String>(1)?,
-                    row.get(2)?,
-                    row.get(6)?,
-                    &kind,
-                    data,
-                    row.get(5)?,
-                );
+                let (cursor, event) = stored_entry(&self.conn, row)?;
                 *watermark = cursor;
                 delivered += 1;
                 if !sink(Publication::Event(event)) {
@@ -6005,6 +6284,12 @@ impl Database {
             missing_sets: Vec::new(),
             sets: Arc::default(),
             profile: r.get(53)?,
+            context: r
+                .get::<_, Option<i64>>(55)?
+                .map(|tokens| tokens.max(0) as u64),
+            context_window: r
+                .get::<_, Option<i64>>(56)?
+                .map(|tokens| tokens.max(0) as u64),
         })
     }
     /// A bot's row and the digest of its declared tools.
@@ -6060,7 +6345,7 @@ impl Database {
         tool_list(&self.conn, digest)
     }
     /// A bot's row and its instructions, read from `texts`.
-    const COLUMNS: &str = "name,head,workspace,status,running_turn,provider,family,model,it.text,reasoning,budget_tokens,tokens_used,tools,input_tokens,cached_input_tokens,bots.id,created_by,created_by_id,compaction,ct.text,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,elision,thinking_from,thinking_to,thinking_elided,gates,denials,allowed,closed,settings,expire_ms,expires_at,sent_bytes,sent_tokens,compact_asked,declared,work,work_read,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,last_started_ms,last_finished_ms,last_error,configure_pending,closed_ms,profile,tool_choice";
+    const COLUMNS: &str = "name,head,workspace,status,running_turn,provider,family,model,it.text,reasoning,budget_tokens,tokens_used,tools,input_tokens,cached_input_tokens,bots.id,created_by,created_by_id,compaction,ct.text,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,elision,thinking_from,thinking_to,thinking_elided,gates,denials,allowed,closed,settings,expire_ms,expires_at,sent_bytes,sent_tokens,compact_asked,declared,work,work_read,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,last_started_ms,last_finished_ms,last_error,configure_pending,closed_ms,profile,tool_choice,context_tokens,context_window";
     /// Validate the caller's captured identity in the same transaction that
     /// creates the child. Never resolve a stale shell's name to a new bot.
     /// Its id and depth, read in the same query.
@@ -6433,10 +6718,15 @@ impl Database {
         }
         drop_list(&tx, old.as_deref())?;
         tx.commit()?;
-        for turn in pins {
-            self.pins.insert(turn, sets.clone());
-            if self.in_group() {
-                self.pinned_now.push(turn);
+        if !pins.is_empty() {
+            for &turn in &pins {
+                let prev = self.pins.insert(turn, sets.clone());
+                if self.in_group() {
+                    self.pins_undo.push((turn, prev));
+                }
+            }
+            if !self.in_group() {
+                self.shared.commit_pins(&self.pins, pins.iter());
             }
         }
         let mut changed = (*sets).clone();
@@ -7356,7 +7646,7 @@ impl Database {
         names: Option<&[String]>,
     ) -> Result<Value> {
         match self.page(
-            after, limit, name, active, created_by, open, names, false, false,
+            after, limit, name, active, created_by, open, None, names, false, false,
         )? {
             Reply::Value(page) => Ok(page),
             Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7374,10 +7664,11 @@ impl Database {
         active: bool,
         created_by: Option<i64>,
         open: bool,
+        turn_since: Option<i64>,
         names: Option<&[String]>,
     ) -> Result<Reply> {
         self.page(
-            after, limit, name, active, created_by, open, names, false, true,
+            after, limit, name, active, created_by, open, turn_since, names, false, true,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -7394,7 +7685,9 @@ impl Database {
         open: bool,
     ) -> Result<Value> {
         self.snapshot(|| {
-            match self.page(after, limit, name, active, None, open, None, true, false)? {
+            match self.page(
+                after, limit, name, active, None, open, None, None, true, false,
+            )? {
                 Reply::Value(page) => Ok(page),
                 Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
             }
@@ -7409,6 +7702,7 @@ impl Database {
         active: bool,
         created_by: Option<i64>,
         open: bool,
+        turn_since: Option<i64>,
         names: Option<&[String]>,
         records: bool,
         written: bool,
@@ -7426,6 +7720,9 @@ impl Database {
                 "invalid_bot_page",
                 "limit must be 1 to 256 and after a name of up to 128 bytes",
             );
+        }
+        if turn_since.is_some_and(|ms| ms < 0) {
+            return fail_with("invalid_bot_filter", "turn_since_ms is 0 or more");
         }
         if name.is_some_and(|pattern| pattern.is_empty() || pattern.len() > 256) {
             return fail_with(
@@ -7490,13 +7787,26 @@ impl Database {
         // Closed agents only when asked for: a filter on the rows the
         // name's range reads, which no index needs.
         let open = if open { " AND closed_ms IS NULL" } else { "" };
+        // Those with a turn since: running, or their last turn ended (or,
+        // ending, started) then or later. A filter on the rows the name's
+        // range reads, as `open` is: an index of turn times would have each
+        // page rebuild every recent name, which costs more than the walk.
+        let ran = if turn_since.is_some() {
+            while values.len() < 6 {
+                values.push(&rusqlite::types::Null);
+            }
+            values.push(&turn_since);
+            " AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)"
+        } else {
+            ""
+        };
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT name,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,tools,
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
                     tool_choice{record}
-             FROM bots WHERE {from}{maker}{running}{open} ORDER BY name LIMIT ?2",
+             FROM bots WHERE {from}{maker}{running}{open}{ran} ORDER BY name LIMIT ?2",
             record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;
@@ -7508,7 +7818,8 @@ impl Database {
         let (mut taken, mut last) = (0, Value::Null);
         let mut bytes = 0;
         let mut more = false;
-        // Each list's names, read once a page: agents made alike share one.
+        // Each list, and its names, read once a page: agents made alike share one.
+        let mut loaded: HashMap<String, ToolList> = HashMap::new();
         let mut lists: HashMap<String, Value> = HashMap::new();
         while let Some(r) = rows.next()? {
             let bot = json!({"name":r.get::<_, String>(0)?,"bot_id":r.get::<_, i64>(14)?,
@@ -7555,7 +7866,14 @@ impl Database {
                 Some(stored) => {
                     let choice = Choice::from_stored(Some(&stored))?;
                     let own = match own {
-                        Some(digest) => tool_list(&self.conn, &digest)?,
+                        Some(digest) => match loaded.get(&digest) {
+                            Some(list) => list.clone(),
+                            None => {
+                                let list = tool_list(&self.conn, &digest)?;
+                                loaded.insert(digest, list.clone());
+                                list
+                            }
+                        },
                         None => ToolList::default(),
                     };
                     let resolved = self.resolve(&sets, &choice, &own)?;
@@ -7604,7 +7922,10 @@ impl Database {
                         None => {
                             let list = match holds {
                                 Some(list) => list,
-                                None => self.tool_list(digest)?,
+                                None => match loaded.get(digest) {
+                                    Some(list) => list.clone(),
+                                    None => self.tool_list(digest)?,
+                                },
                             };
                             let names = json!(list.iter().map(|t| &t.name).collect::<Vec<_>>());
                             lists.insert(digest.to_owned(), names.clone());
@@ -8070,377 +8391,463 @@ impl Database {
         context_items: i64,
         floor: Option<i64>,
     ) -> Result<Option<Window>> {
-        // Heads only append and forks clear context_start, so the saved start
-        // remains in this bot's ancestry. Read its accounting without walking
-        // that ancestry or copying unrelated bot metadata such as instructions.
-        // Byte totals are as sent: less what the stubs through the bot's
-        // elision floor save (see `sent_total`).
-        struct State {
-            head: Option<i64>,
-            family: String,
-            total: i64,
-            depth: i64,
-            start: Option<i64>,
-            start_depth: i64,
-            before: i64,
-            unsummarized: super::ContextUsage,
-            history: bool,
-            compaction: Option<(i64, String, String, i64, i64)>,
-            elided: i64,
-            saved: i64,
-            /// A cut inside a turn: that turn's prompt, its size, ordinal and
-            /// depth, whether the window still starts at the cut, and its
-            /// pictures, unless it goes as its stub.
-            pinned: Option<(i64, i64, i64, i64, bool, Pictured)>,
-        }
-        // Under the bot's own floor (`e`), or an earlier one given by its
-        // `through` node (`f`), whose cumulative savings are its own.
-        let state = self
-            .conn
-            .prepare_cached(
-                "SELECT b.head,b.family,COALESCE(h.total_bytes-MIN(h.total_elided,COALESCE(e.saved,f.total_elided,0)),0),
-                    COALESCE(h.depth,0),s.id,COALESCE(s.depth,0),
-                    COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(e.saved,f.total_elided,0)),0),
-                    COALESCE(h.total_bytes-MIN(h.total_elided,COALESCE(e.saved,f.total_elided,0)),0)
-                        -COALESCE(cp.total_bytes-MIN(cp.total_elided,COALESCE(e.saved,f.total_elided,0)),0),
-                    COALESCE(h.depth,0)-COALESCE(cp.depth,0),
-                    c.node,c.summary,c.prompts,c.covered_from,c.covered_to,
-                    instr(','||b.tools||',',',history,')>0,COALESCE(e.through,f.id,0),COALESCE(e.saved,f.total_elided,0),
-                    c.pinned,pn.total_bytes-COALESCE(pp.total_bytes,0),pn.turn_seq,pn.depth,
-                    c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided
-             FROM bots b LEFT JOIN nodes h ON h.id=b.head
-             LEFT JOIN nodes s ON s.id=b.context_start LEFT JOIN nodes p ON p.id=s.parent
-             LEFT JOIN compactions c ON c.node=b.compaction LEFT JOIN nodes cut ON cut.id=c.cut
-             LEFT JOIN nodes cp ON cp.id=cut.parent
-             LEFT JOIN nodes pn ON pn.id=c.pinned LEFT JOIN nodes pp ON pp.id=pn.parent
-             LEFT JOIN elisions e ON e.node=b.elision AND ?2 IS NULL LEFT JOIN nodes f ON f.id=?2
-             WHERE b.name=?1",
-            )?
-            .query_row(params![name, floor], |r| {
-                Ok(State {
-                    head: r.get(0)?,
-                    family: r.get(1)?,
-                    total: r.get(2)?,
-                    depth: r.get(3)?,
-                    start: r.get(4)?,
-                    start_depth: r.get(5)?,
-                    before: r.get(6)?,
-                    unsummarized: super::ContextUsage {
-                        bytes: r.get::<_, i64>(7)? as usize,
-                        items: r.get::<_, i64>(8)? as usize,
-                    },
-                    history: r.get(14)?,
-                    compaction: r
-                        .get::<_, Option<i64>>(9)?
-                        .map(|id| -> rusqlite::Result<_> {
-                            Ok((id, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?))
-                        })
-                        .transpose()?,
-                    elided: r.get(15)?,
-                    saved: r.get(16)?,
-                    pinned: r
-                        .get::<_, Option<i64>>(17)?
-                        .map(|id| -> rusqlite::Result<_> {
-                            let (size, pictured) = (r.get::<_, i64>(18)?, Pictured {
-                                count: r.get(23)?,
-                                extra: r.get(22)?,
-                            });
-                            // Under the floor, a prompt with a stub goes as it.
-                            let (size, pictured) = match r.get::<_, i64>(24)? {
-                                elided if elided > 0 && id <= r.get::<_, i64>(15)? => {
-                                    (size - elided, Pictured::default())
-                                }
-                                _ => (size, pictured),
-                            };
-                            Ok((id, size, r.get(19)?, r.get(20)?, r.get(21)?, pictured))
-                        })
-                        .transpose()?,
-                })
-            })
-            .optional()?
-            .ok_or(Error::new("bot_not_found"))?;
-        let Some(head) = state.head else {
+        let Some((window, next_start)) =
+            self.window_read(name, context_bytes, context_items, floor)?
+        else {
             return Ok(None);
         };
-        // One walk from the head: back to the saved start, or, without one,
-        // over what could still fit. Sizes come from the cumulative columns;
-        // no item is read here.
-        struct Row {
-            id: i64,
-            parent: Option<i64>,
-            depth: i64,
-            /// Cumulative bytes as sent, through this node, with pictures
-            /// at their weight.
-            total: i64,
-            thinking: i64,
-            turn_seq: Option<i64>,
-            /// What its pictures add beyond their weight, and how many it
-            /// has, unless it goes as its stub.
-            pictured: i64,
-            pictures: i64,
+        if let Some(next_start) = next_start {
+            self.set_context_start(name, next_start)?;
         }
-        let row = |r: &rusqlite::Row<'_>| {
-            Ok(Row {
-                id: r.get(0)?,
-                parent: r.get(1)?,
-                depth: r.get(2)?,
-                total: r.get(3)?,
-                thinking: r.get(4)?,
-                turn_seq: r.get(5)?,
-                pictured: r.get(6)?,
-                pictures: r.get(7)?,
-            })
-        };
-        let rows: Vec<Row> = match state.start {
-            Some(_) => self
+        Ok(Some(window))
+    }
+    /// Persist a window start planned by [`Database::window_read`], guarded so
+    /// a concurrent move of the head, change of `context_start`, or deletion
+    /// of the bot is never overwritten.
+    pub fn set_context_start(&mut self, name: &str, next: WindowStart) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE bots SET context_start=?1
+                 WHERE name=?2 AND head=?3 AND context_start IS ?4 AND status!='deleting'",
+            )?
+            .execute(params![
+                next.start,
+                name,
+                next.expected_head,
+                next.expected_start
+            ])?;
+        Ok(())
+    }
+    /// Read-only counterpart of [`Database::window_under`], safe on a reader
+    /// connection. Returns `Some(WindowStart)` only when `bots.context_start`
+    /// was unset or the window slid and needs persisting on the writer.
+    pub fn window_read(
+        &self,
+        name: &str,
+        context_bytes: i64,
+        context_items: i64,
+        floor: Option<i64>,
+    ) -> Result<Option<(Window, Option<WindowStart>)>> {
+        self.snapshot(|| {
+            // Heads only append and forks clear context_start, so the saved start
+            // remains in this bot's ancestry. Read its accounting without walking
+            // that ancestry or copying unrelated bot metadata such as instructions.
+            // Byte totals are as sent: less what the stubs through the bot's
+            // elision floor save (see `sent_total`).
+            struct PinnedPrompt {
+                id: i64,
+                size: i64,
+                seq: i64,
+                depth: i64,
+                at_start: bool,
+                pictured: Pictured,
+                effort: Option<String>,
+            }
+            struct State {
+                head: Option<i64>,
+                family: String,
+                total: i64,
+                depth: i64,
+                start: Option<i64>,
+                start_depth: i64,
+                before: i64,
+                unsummarized: super::ContextUsage,
+                history: bool,
+                compaction: Option<(i64, String, String, i64, i64)>,
+                elided: i64,
+                saved: i64,
+                /// A cut inside a turn: that turn's prompt, its size, ordinal and
+                /// depth, whether the window still starts at the cut, its
+                /// pictures (unless it goes as its stub), and its turn effort.
+                pinned: Option<PinnedPrompt>,
+                /// The bot's own effort.
+                own: Option<String>,
+            }
+            // Under the bot's own floor (`e`), or an earlier one given by its
+            // `through` node (`f`), whose cumulative savings are its own.
+            let state = self
                 .conn
                 .prepare_cached(
-                    "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures) AS (
-                        SELECT id,parent,depth,total_bytes-MIN(total_elided,?3),thinking,turn_seq,
-                            CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictured END,
-                            CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictures END
-                        FROM nodes WHERE id=?1
-                        UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?3),
-                            n.thinking,n.turn_seq,CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictured END,
-                            CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictures END
-                        FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.depth>?2)
-                     SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures FROM chain ORDER BY depth DESC",
+                    "SELECT b.head,b.family,COALESCE(h.total_bytes-MIN(h.total_elided,COALESCE(e.saved,f.total_elided,0)),0),
+                        COALESCE(h.depth,0),s.id,COALESCE(s.depth,0),
+                        COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(e.saved,f.total_elided,0)),0),
+                        COALESCE(h.total_bytes-MIN(h.total_elided,COALESCE(e.saved,f.total_elided,0)),0)
+                            -COALESCE(cp.total_bytes-MIN(cp.total_elided,COALESCE(e.saved,f.total_elided,0)),0),
+                        COALESCE(h.depth,0)-COALESCE(cp.depth,0),
+                        c.node,c.summary,c.prompts,c.covered_from,c.covered_to,
+                        instr(','||b.tools||',',',history,')>0,COALESCE(e.through,f.id,0),COALESCE(e.saved,f.total_elided,0),
+                        c.pinned,pn.total_bytes-COALESCE(pp.total_bytes,0),pn.turn_seq,pn.depth,
+                        c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided,pn.effort,b.reasoning
+                 FROM bots b LEFT JOIN nodes h ON h.id=b.head
+                 LEFT JOIN nodes s ON s.id=b.context_start LEFT JOIN nodes p ON p.id=s.parent
+                 LEFT JOIN compactions c ON c.node=b.compaction LEFT JOIN nodes cut ON cut.id=c.cut
+                 LEFT JOIN nodes cp ON cp.id=cut.parent
+                 LEFT JOIN nodes pn ON pn.id=c.pinned LEFT JOIN nodes pp ON pp.id=pn.parent
+                 LEFT JOIN elisions e ON e.node=b.elision AND ?2 IS NULL LEFT JOIN nodes f ON f.id=?2
+                 WHERE b.name=?1",
                 )?
-                .query_map(
-                    params![head, state.start_depth, state.saved, state.elided],
-                    row,
-                )?
-                .collect::<rusqlite::Result<_>>()?,
-            None => self
-                .conn
-                .prepare_cached(
-                    "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures) AS (
-                        SELECT id,parent,depth,total_bytes-MIN(total_elided,?6),thinking,turn_seq,
-                            CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictured END,
-                            CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictures END
-                        FROM nodes WHERE id=?1
-                        UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?6),
-                            n.thinking,n.turn_seq,CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictured END,
-                            CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictures END
-                        FROM nodes n JOIN chain c ON n.id=c.parent
-                        WHERE ?2 - c.total_bytes <= ?3 AND ?4 - c.depth <= ?5)
-                     SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures FROM chain ORDER BY depth DESC",
-                )?
-                .query_map(
-                    params![
-                        head,
-                        state.total,
-                        context_bytes,
-                        state.depth,
-                        context_items,
-                        state.saved,
-                        state.elided
-                    ],
-                    row,
-                )?
-                .collect::<rusqlite::Result<_>>()?,
-        };
-        // Bytes before the oldest row: the saved start's parent, or else
-        // the parent of wherever the walk stopped.
-        let before = match (state.start, rows.last().and_then(|r| r.parent)) {
-            (Some(_), _) => state.before,
-            (None, Some(parent)) => self
-                .conn
-                .prepare_cached("SELECT total_bytes-MIN(total_elided,?2) FROM nodes WHERE id=?1")?
-                .query_row(params![parent, state.saved], |r| r.get(0))?,
-            (None, None) => 0,
-        };
-        // Newest first: what each row sends, and what a window starting at
-        // each row sends in all.
-        let mut sent = Vec::with_capacity(rows.len());
-        let mut through = Vec::with_capacity(rows.len());
-        for (index, row) in rows.iter().enumerate() {
-            sent.push(row.total - rows.get(index + 1).map_or(before, |r| r.total));
-            through.push(state.total - rows.get(index + 1).map_or(before, |r| r.total));
-        }
-        let saved_start = rows.len() - 1;
-        // A saved start inside a turn is a compaction's cut: that turn's
-        // prompt goes whole ahead of it, as one more item.
-        let pinned = state
-            .pinned
-            .filter(|&(.., at_start, _)| at_start && state.start.is_some())
-            .map(|(id, size, seq, depth, _, pictured)| (id, size, seq, depth, pictured));
-        // And the messages sent to the turn before the cut, each whole after
-        // the prompt, in order; under the floor, one with a stub goes as it.
-        let pins: Vec<(i64, i64, Pictured)> = match (pinned, &state.compaction) {
-            (Some(_), Some((version, ..))) => self
-                .conn
-                .prepare_cached(
-                    "SELECT n.id,n.total_bytes-COALESCE(p.total_bytes,0),n.pictured,n.pictures,n.elided
-                     FROM pins x JOIN nodes n ON n.id=x.node LEFT JOIN nodes p ON p.id=n.parent
-                     WHERE x.compaction=? ORDER BY n.id",
-                )?
-                .query_map([version], |r| {
-                    let (id, size, elided): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(4)?);
-                    Ok(match elided > 0 && id <= state.elided {
-                        true => (id, size - elided, Pictured::default()),
-                        false => (id, size, Pictured {
-                            count: r.get(3)?,
-                            extra: r.get(2)?,
-                        }),
+                .query_row(params![name, floor], |r| {
+                    Ok(State {
+                        head: r.get(0)?,
+                        family: r.get(1)?,
+                        total: r.get(2)?,
+                        depth: r.get(3)?,
+                        start: r.get(4)?,
+                        start_depth: r.get(5)?,
+                        before: r.get(6)?,
+                        unsummarized: super::ContextUsage {
+                            bytes: r.get::<_, i64>(7)? as usize,
+                            items: r.get::<_, i64>(8)? as usize,
+                        },
+                        history: r.get(14)?,
+                        compaction: r
+                            .get::<_, Option<i64>>(9)?
+                            .map(|id| -> rusqlite::Result<_> {
+                                Ok((id, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?))
+                            })
+                            .transpose()?,
+                        elided: r.get(15)?,
+                        saved: r.get(16)?,
+                        pinned: r
+                            .get::<_, Option<i64>>(17)?
+                            .map(|id| -> rusqlite::Result<_> {
+                                let (size, pictured) = (
+                                    r.get::<_, i64>(18)?,
+                                    Pictured {
+                                        count: r.get(23)?,
+                                        extra: r.get(22)?,
+                                    },
+                                );
+                                // Under the floor, a prompt with a stub goes as it.
+                                let (size, pictured) = match r.get::<_, i64>(24)? {
+                                    elided if elided > 0 && id <= r.get::<_, i64>(15)? => {
+                                        (size - elided, Pictured::default())
+                                    }
+                                    _ => (size, pictured),
+                                };
+                                Ok(PinnedPrompt {
+                                    id,
+                                    size,
+                                    seq: r.get(19)?,
+                                    depth: r.get(20)?,
+                                    at_start: r.get(21)?,
+                                    pictured,
+                                    effort: r.get(25)?,
+                                })
+                            })
+                            .transpose()?,
+                        own: r.get(26)?,
                     })
-                })?
-                .collect::<rusqlite::Result<_>>()?,
-            _ => Vec::new(),
-        };
-        let pins_bytes: i64 = pins.iter().map(|(_, size, _)| size + 1).sum();
-        let lead = |index: usize| match pinned {
-            Some((_, size, ..)) if index == saved_start => {
-                (size + 1 + pins_bytes, 1 + pins.len() as i64)
+                })
+                .optional()?
+                .ok_or(Error::new("bot_not_found"))?;
+            let Some(head) = state.head else {
+                return Ok(None);
+            };
+            // One walk from the head: back to the saved start, or, without one,
+            // over what could still fit. Sizes come from the cumulative columns;
+            // no item is read here.
+            struct Row {
+                id: i64,
+                parent: Option<i64>,
+                depth: i64,
+                /// Cumulative bytes as sent, through this node, with pictures
+                /// at their weight.
+                total: i64,
+                thinking: i64,
+                turn_seq: Option<i64>,
+                /// What its pictures add beyond their weight, and how many it
+                /// has, unless it goes as its stub.
+                pictured: i64,
+                pictures: i64,
+                effort: Option<String>,
             }
-            _ => (0, 0),
-        };
-        let fits = |index: usize, bytes_limit: i64, items_limit: i64| {
-            let (bytes, items) = lead(index);
-            through[index] + index as i64 + bytes <= bytes_limit
-                && index as i64 + items < items_limit
-        };
-        let chosen = match state.start {
-            Some(_) if fits(saved_start, context_bytes, context_items) => saved_start,
-            _ => {
-                // Over turn starts from the head, while the tail still fits,
-                // keeping the oldest boundary under the target.
-                let target_bytes = context_bytes / 4 * 3;
-                let target_items = context_items / 4 * 3;
-                let mut pick = None;
-                for (index, row) in rows.iter().enumerate() {
-                    if row.turn_seq.is_none() {
-                        continue;
-                    }
-                    if !fits(index, context_bytes, context_items) {
-                        break;
-                    }
-                    let within_target = fits(index, target_bytes, target_items);
-                    if within_target || pick.is_none() {
-                        pick = Some(index);
-                    }
-                    if !within_target {
-                        break;
-                    }
-                }
-                let Some(pick) = pick else {
-                    return fail_with(
-                        "context_limit",
-                        "the current turn alone exceeds the context budget",
-                    );
-                };
-                self.conn.execute(
-                    "UPDATE bots SET context_start=? WHERE name=?",
-                    params![rows[pick].id, name],
-                )?;
-                pick
-            }
-        };
-        let start = &rows[chosen];
-        let window = &rows[..=chosen];
-        let pinned = pinned.filter(|_| chosen == saved_start);
-        let pins = match pinned {
-            Some(_) => pins,
-            None => Vec::new(),
-        };
-        let compaction = match state.compaction {
-            Some((version, summary, prompts, from, to)) => Some(CompactionView {
-                version,
-                summary,
-                prompts: serde_json::from_str(&prompts)?,
-                covered: (from, to),
-                partial: state.pinned.is_some(),
-            }),
-            None => None,
-        };
-        let clamp = |bytes: i64| bytes.clamp(0, u32::MAX as i64) as u32;
-        let signed = |bytes: i64| bytes.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        let (mut ids, mut sizes, mut thinking, mut pictured) = match pinned {
-            // A prompt carries no thinking.
-            Some((id, size, .., pictures)) => (
-                vec![id],
-                vec![clamp(size)],
-                vec![0],
-                vec![signed(pictures.extra)],
-            ),
-            None => Default::default(),
-        };
-        for (id, size, pictures) in &pins {
-            ids.push(*id);
-            sizes.push(clamp(*size));
-            thinking.push(0);
-            pictured.push(signed(pictures.extra));
-        }
-        // Each turn's prompt in the window, with the effort its turn asked
-        // for: the pinned prompt first, then every turn start.
-        let ahead = ids.len();
-        let mut prompts: Vec<(usize, i64)> = pinned.map(|(id, ..)| (0, id)).into_iter().collect();
-        prompts.extend(
-            window
-                .iter()
-                .rev()
-                .enumerate()
-                .filter(|(_, r)| r.turn_seq.is_some())
-                .map(|(index, r)| (ahead + index, r.id)),
-        );
-        let mut asked = self
-            .conn
-            .prepare_cached("SELECT effort FROM nodes WHERE id=?")?;
-        let mut efforts = Vec::with_capacity(prompts.len());
-        for (index, id) in prompts {
-            let effort: Option<String> = asked.query_row([id], |r| r.get(0)).optional()?.flatten();
-            efforts.push((index, effort.map(Box::from)));
-        }
-        drop(asked);
-        ids.extend(window.iter().rev().map(|r| r.id));
-        sizes.extend(sent[..=chosen].iter().rev().map(|&b| clamp(b)));
-        thinking.extend(window.iter().rev().map(|r| clamp(r.thinking)));
-        pictured.extend(window.iter().rev().map(|r| signed(r.pictured)));
-        // The view since the summary includes the prompt it keeps in full,
-        // and the messages kept beside it.
-        let mut unsummarized = state.unsummarized;
-        if let Some((_, size, ..)) = state.pinned {
-            unsummarized.bytes += size as usize;
-            unsummarized.items += 1;
-            if let Some(version) = compaction.as_ref().map(|c| c.version) {
-                let (bytes, items): (i64, i64) = self
+            let row = |r: &rusqlite::Row<'_>| {
+                Ok(Row {
+                    id: r.get(0)?,
+                    parent: r.get(1)?,
+                    depth: r.get(2)?,
+                    total: r.get(3)?,
+                    thinking: r.get(4)?,
+                    turn_seq: r.get(5)?,
+                    pictured: r.get(6)?,
+                    pictures: r.get(7)?,
+                    effort: r.get(8)?,
+                })
+            };
+            let rows: Vec<Row> = match state.start {
+                Some(_) => self
                     .conn
                     .prepare_cached(
-                        "SELECT COALESCE(SUM(n.total_bytes-COALESCE(p.total_bytes,0)),0),COUNT(*)
-                         FROM pins x JOIN nodes n ON n.id=x.node LEFT JOIN nodes p ON p.id=n.parent
-                         WHERE x.compaction=?",
+                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort) AS (
+                            SELECT id,parent,depth,total_bytes-MIN(total_elided,?3),thinking,turn_seq,
+                                CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictured END,
+                                CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictures END,
+                                effort
+                            FROM nodes WHERE id=?1
+                            UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?3),
+                                n.thinking,n.turn_seq,CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictured END,
+                                CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictures END,
+                                n.effort
+                            FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.depth>?2)
+                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort FROM chain ORDER BY depth DESC",
                     )?
-                    .query_row([version], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                unsummarized.bytes += bytes as usize;
-                unsummarized.items += items as usize;
+                    .query_map(
+                        params![head, state.start_depth, state.saved, state.elided],
+                        row,
+                    )?
+                    .collect::<rusqlite::Result<_>>()?,
+                None => self
+                    .conn
+                    .prepare_cached(
+                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort) AS (
+                            SELECT id,parent,depth,total_bytes-MIN(total_elided,?6),thinking,turn_seq,
+                                CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictured END,
+                                CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictures END,
+                                effort
+                            FROM nodes WHERE id=?1
+                            UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?6),
+                                n.thinking,n.turn_seq,CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictured END,
+                                CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictures END,
+                                n.effort
+                            FROM nodes n JOIN chain c ON n.id=c.parent
+                            WHERE ?2 - c.total_bytes <= ?3 AND ?4 - c.depth <= ?5)
+                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort FROM chain ORDER BY depth DESC",
+                    )?
+                    .query_map(
+                        params![
+                            head,
+                            state.total,
+                            context_bytes,
+                            state.depth,
+                            context_items,
+                            state.saved,
+                            state.elided
+                        ],
+                        row,
+                    )?
+                    .collect::<rusqlite::Result<_>>()?,
+            };
+            // Bytes before the oldest row: the saved start's parent, or else
+            // the parent of wherever the walk stopped.
+            let before = match (state.start, rows.last().and_then(|r| r.parent)) {
+                (Some(_), _) => state.before,
+                (None, Some(parent)) => self
+                    .conn
+                    .prepare_cached("SELECT total_bytes-MIN(total_elided,?2) FROM nodes WHERE id=?1")?
+                    .query_row(params![parent, state.saved], |r| r.get(0))?,
+                (None, None) => 0,
+            };
+            // Newest first: what each row sends, and what a window starting at
+            // each row sends in all.
+            let mut sent = Vec::with_capacity(rows.len());
+            let mut through = Vec::with_capacity(rows.len());
+            for (index, row) in rows.iter().enumerate() {
+                sent.push(row.total - rows.get(index + 1).map_or(before, |r| r.total));
+                through.push(state.total - rows.get(index + 1).map_or(before, |r| r.total));
             }
-        }
-        Ok(Some(Window {
-            family: Family::parse(&state.family).ok_or(Error::new("store_family_unsupported"))?,
-            ids,
-            sizes,
-            thinking,
-            pictured,
-            efforts,
-            item_bytes: through[chosen]
-                + pinned.map_or(0, |(_, size, ..)| size)
-                + pins.iter().map(|(_, size, _)| size).sum::<i64>(),
-            unsummarized,
-            omitted_items: pinned.map_or(start.depth, |(.., depth, _)| depth) - 1,
-            omitted_turns: pinned.map_or(start.turn_seq.unwrap_or(1), |(_, _, seq, ..)| seq) - 1,
-            omitted_in_turn: pinned.map_or(0, |(.., depth, _)| {
-                start.depth - 1 - depth - pins.len() as i64
-            }),
-            history: state.history,
-            compaction,
-            elided: state.elided,
-            pictures: window.iter().map(|r| r.pictures).sum::<i64>()
-                + pinned.map_or(0, |(.., pictures)| pictures.count)
-                + pins
+            let saved_start = rows.len() - 1;
+            // A saved start inside a turn is a compaction's cut: that turn's
+            // prompt goes whole ahead of it, as one more item.
+            let pinned = state
+                .pinned
+                .as_ref()
+                .filter(|p| p.at_start && state.start.is_some());
+            // And the messages sent to the turn before the cut, each whole after
+            // the prompt, in order; under the floor, one with a stub goes as it.
+            let pins: Vec<(i64, i64, Pictured)> = match (pinned, &state.compaction) {
+                (Some(_), Some((version, ..))) => self
+                    .conn
+                    .prepare_cached(
+                        "SELECT n.id,n.total_bytes-COALESCE(p.total_bytes,0),n.pictured,n.pictures,n.elided
+                         FROM pins x JOIN nodes n ON n.id=x.node LEFT JOIN nodes p ON p.id=n.parent
+                         WHERE x.compaction=? ORDER BY n.id",
+                    )?
+                    .query_map([version], |r| {
+                        let (id, size, elided): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(4)?);
+                        Ok(match elided > 0 && id <= state.elided {
+                            true => (id, size - elided, Pictured::default()),
+                            false => (
+                                id,
+                                size,
+                                Pictured {
+                                    count: r.get(3)?,
+                                    extra: r.get(2)?,
+                                },
+                            ),
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?,
+                _ => Vec::new(),
+            };
+            let pins_bytes: i64 = pins.iter().map(|(_, size, _)| size + 1).sum();
+            let lead = |index: usize| match pinned {
+                Some(p) if index == saved_start => {
+                    (p.size + 1 + pins_bytes, 1 + pins.len() as i64)
+                }
+                _ => (0, 0),
+            };
+            let fits = |index: usize, bytes_limit: i64, items_limit: i64| {
+                let (bytes, items) = lead(index);
+                through[index] + index as i64 + bytes <= bytes_limit
+                    && index as i64 + items < items_limit
+            };
+            let (chosen, next_start) = match state.start {
+                Some(_) if fits(saved_start, context_bytes, context_items) => (saved_start, None),
+                _ => {
+                    // Over turn starts from the head, while the tail still fits,
+                    // keeping the oldest boundary under the target.
+                    let target_bytes = context_bytes / 4 * 3;
+                    let target_items = context_items / 4 * 3;
+                    let mut pick = None;
+                    for (index, row) in rows.iter().enumerate() {
+                        if row.turn_seq.is_none() {
+                            continue;
+                        }
+                        if !fits(index, context_bytes, context_items) {
+                            break;
+                        }
+                        let within_target = fits(index, target_bytes, target_items);
+                        if within_target || pick.is_none() {
+                            pick = Some(index);
+                        }
+                        if !within_target {
+                            break;
+                        }
+                    }
+                    let Some(pick) = pick else {
+                        return fail_with(
+                            "context_limit",
+                            "the current turn alone exceeds the context budget",
+                        );
+                    };
+                    (
+                        pick,
+                        Some(WindowStart {
+                            start: rows[pick].id,
+                            expected_head: head,
+                            expected_start: state.start,
+                        }),
+                    )
+                }
+            };
+            let start = &rows[chosen];
+            let window = &rows[..=chosen];
+            let pinned = pinned.filter(|_| chosen == saved_start);
+            let pins = match pinned {
+                Some(_) => pins,
+                None => Vec::new(),
+            };
+            let compaction = match state.compaction {
+                Some((version, summary, prompts, from, to)) => Some(CompactionView {
+                    version,
+                    summary,
+                    prompts: serde_json::from_str(&prompts)?,
+                    covered: (from, to),
+                    partial: state.pinned.is_some(),
+                }),
+                None => None,
+            };
+            let clamp = |bytes: i64| bytes.clamp(0, u32::MAX as i64) as u32;
+            let signed = |bytes: i64| bytes.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let (mut ids, mut sizes, mut thinking, mut pictured) = match pinned {
+                // A prompt carries no thinking.
+                Some(p) => (
+                    vec![p.id],
+                    vec![clamp(p.size)],
+                    vec![0],
+                    vec![signed(p.pictured.extra)],
+                ),
+                None => Default::default(),
+            };
+            for (id, size, pictures) in &pins {
+                ids.push(*id);
+                sizes.push(clamp(*size));
+                thinking.push(0);
+                pictured.push(signed(pictures.extra));
+            }
+            // Each turn's prompt in the window, with the effort its turn asked
+            // for: the pinned prompt first, then every turn start.
+            let ahead = ids.len();
+            let mut efforts: Vec<TurnStart> = pinned
+                .map(|p| (0, p.effort.as_deref().map(Box::from), None))
+                .into_iter()
+                .collect();
+            efforts.extend(
+                window
                     .iter()
-                    .map(|(.., pictures)| pictures.count)
-                    .sum::<i64>(),
-        }))
+                    .rev()
+                    .enumerate()
+                    .filter(|(_, r)| r.turn_seq.is_some())
+                    .map(|(index, r)| (ahead + index, r.effort.as_deref().map(Box::from), None)),
+            );
+            ids.extend(window.iter().rev().map(|r| r.id));
+            // When each prompt was written, for persistent mode's deadlines:
+            // read only where a turn in the window may run in it, so no other
+            // window read pays for it.
+            let persistent = crate::provider::PERSISTENT;
+            if state.own.as_deref() == Some(persistent)
+                || (efforts.iter()).any(|(_, effort, _)| effort.as_deref() == Some(persistent))
+            {
+                let mut written = self
+                    .conn
+                    .prepare_cached("SELECT written_ms FROM nodes WHERE id=?")?;
+                for (index, _, at) in &mut efforts {
+                    *at = written.query_row([ids[*index]], |r| r.get(0))?;
+                }
+            }
+            sizes.extend(sent[..=chosen].iter().rev().map(|&b| clamp(b)));
+            thinking.extend(window.iter().rev().map(|r| clamp(r.thinking)));
+            pictured.extend(window.iter().rev().map(|r| signed(r.pictured)));
+            // The view since the summary includes the prompt it keeps in full,
+            // and the messages kept beside it.
+            let mut unsummarized = state.unsummarized;
+            if let Some(p) = &state.pinned {
+                unsummarized.bytes += p.size as usize;
+                unsummarized.items += 1;
+                if let Some(version) = compaction.as_ref().map(|c| c.version) {
+                    let (bytes, items): (i64, i64) = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT COALESCE(SUM(n.total_bytes-COALESCE(p.total_bytes,0)),0),COUNT(*)
+                             FROM pins x JOIN nodes n ON n.id=x.node LEFT JOIN nodes p ON p.id=n.parent
+                             WHERE x.compaction=?",
+                        )?
+                        .query_row([version], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    unsummarized.bytes += bytes as usize;
+                    unsummarized.items += items as usize;
+                }
+            }
+            Ok(Some((
+                Window {
+                    family: Family::parse(&state.family)
+                        .ok_or(Error::new("store_family_unsupported"))?,
+                    ids,
+                    sizes,
+                    thinking,
+                    pictured,
+                    efforts,
+                    item_bytes: through[chosen]
+                        + pinned.map_or(0, |p| p.size)
+                        + pins.iter().map(|(_, size, _)| size).sum::<i64>(),
+                    unsummarized,
+                    omitted_items: pinned.map_or(start.depth, |p| p.depth) - 1,
+                    omitted_turns: pinned.map_or(start.turn_seq.unwrap_or(1), |p| p.seq) - 1,
+                    omitted_in_turn: pinned
+                        .map_or(0, |p| start.depth - 1 - p.depth - pins.len() as i64),
+                    history: state.history,
+                    compaction,
+                    elided: state.elided,
+                    pictures: window.iter().map(|r| r.pictures).sum::<i64>()
+                        + pinned.map_or(0, |p| p.pictured.count)
+                        + pins
+                            .iter()
+                            .map(|(.., pictures)| pictures.count)
+                            .sum::<i64>(),
+                },
+                next_start,
+            )))
+        })
     }
     /// Where to move the bot's elision floor so the newest `keep_bytes` of
     /// its window stay verbatim, and what that saves. Only results the model
@@ -8798,6 +9205,8 @@ impl Database {
             || head_depth - depth_before > max_items
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -8954,6 +9363,8 @@ impl Database {
                 > max_items as usize
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -9065,9 +9476,21 @@ impl Database {
     /// budget goes unread, up to the next prompt. Nothing when the step
     /// takes nothing off the view ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
-        let bot = self.inspect(name)?;
-        if walk.next.is_some() || bot.head != Some(walk.head) {
+        if !walk.done() {
             return fail("compaction_walk_incomplete");
+        }
+        let bot = self.inspect(name)?;
+        if bot.bot_id != walk.bot_id || bot.status == "deleting" || bot.compaction != walk.base {
+            return fail("compaction_stale");
+        }
+        if bot.head != Some(walk.head) {
+            // A post-turn walk yields between pieces. Only an extension
+            // of this same history can be overtaken by ordinary work.
+            return fail(if self.in_lineage(bot.head, walk.head)? {
+                "compaction_history_advanced"
+            } else {
+                "compaction_stale"
+            });
         }
         let CatchUp {
             totals: (head_total, before, depth_before, thinking_before),
@@ -9385,11 +9808,13 @@ impl Database {
             return fail_with("compaction_stale", "the bot is being deleted");
         }
         if let Some(ended) = ended
-            && (bot.compaction != ended.base || bot.summary_setup() != ended.setup)
+            && (bot.bot_id != ended.bot_id
+                || bot.compaction != ended.base
+                || bot.summary_setup() != ended.setup)
         {
             return fail_with(
                 "compaction_stale",
-                "another summary, model, or summarizer replaced the one this was planned for",
+                "another bot, summary, model, or summarizer replaced the one this was planned for",
             );
         }
         if let Some(head) = bot.head
@@ -10405,6 +10830,18 @@ impl Database {
         before: Option<i64>,
         own: bool,
     ) -> Result<Value> {
+        self.search(name, query, before, own, HISTORY_SEARCH_NODES)
+    }
+    /// [`Self::history_search`], looking at up to `looks` of the nodes the
+    /// history index names before it stops at a turn's start.
+    fn search(
+        &self,
+        name: &str,
+        query: &str,
+        before: Option<i64>,
+        own: bool,
+        looks: usize,
+    ) -> Result<Value> {
         if query.is_empty() || query.len() > HISTORY_QUERY_BYTES {
             return fail_with(
                 "invalid_history_search",
@@ -10429,16 +10866,7 @@ impl Database {
                 FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.walked<?2 ORDER BY 3 DESC)
              SELECT id,turn_seq,size,parent FROM chain",
         )?;
-        // SQLite's lower() folds ASCII only, as to_ascii_lowercase does. A
-        // multiline item reads with its whitespace compacted, so text the
-        // view has may not be in the item as stored: the view decides.
-        let mut contains = self.conn.prepare_cached(concat!(
-            "SELECT instr(item,x'0a')>0 OR instr(item,x'0d')>0
-                OR instr(lower(CAST(item AS TEXT)),?2)>0
-             FROM (SELECT COALESCE(d.item,",
-            unpacked!(n),
-            ") AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)"
-        ))?;
+        let mut contains = self.conn.prepare_cached(SEARCH_CONTAINS)?;
         // The raw item may match only in what the view leaves out, such as
         // a picture's bytes, so a match counts once the view has it too.
         let mut reading = self.conn.prepare_cached(&format!(
@@ -10446,6 +10874,11 @@ impl Database {
              FROM (SELECT {PICTURELESS} AS item FROM
                 (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
         ))?;
+        // Nodes the index reaches are searched in it.
+        let indexed = match super::history_index::query(query) {
+            Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
+            None => None,
+        };
         let mut skipping = own || before.is_some();
         let mut found: Vec<Value> = Vec::new(); // In the turn being walked.
         let mut matches: Vec<Value> = Vec::new();
@@ -10476,6 +10909,27 @@ impl Database {
                 }
             }
             let (id, turn, size, _) = piece.pop_front().expect("a piece has its nodes");
+            if let Some((fts, to)) = &indexed
+                && id <= *to
+                && let Some(head) = head
+            {
+                if let Some(snapshot) = snapshot.take() {
+                    search_piece(snapshot)?;
+                }
+                return self.search_indexed(
+                    name,
+                    query,
+                    fts,
+                    head,
+                    before,
+                    skipping,
+                    id,
+                    matches,
+                    found,
+                    looks,
+                    (&mut contains, &mut reading),
+                );
+            }
             if skipping {
                 if let Some(turn) = turn
                     && before.is_none_or(|before| before == turn)
@@ -10512,6 +10966,164 @@ impl Database {
         }
         Ok(json!({"bot":name,"query":query,"matches":matches,
             "done":next_before.is_none(),"next_before":next_before}))
+    }
+
+    /// `history_search` from node `at` down, through the history index.
+    /// The index names the nodes holding every three characters of the
+    /// query, of every bot, newest first; one counts when it is in this
+    /// bot's chain and its view holds the query, as the walk decides.
+    /// `matches` and `found` are what the walk found above `at`;
+    /// `skipping`, whether it was still passing over the caller's turn or
+    /// the turns from `before`; `contains` and `reading`, its statements.
+    /// Once `looks` nodes the index named are looked at, the search ends at
+    /// the start of a turn, as the walk ends once `HISTORY_SEARCH_BYTES`
+    /// are read, naming that turn to go on from.
+    #[allow(clippy::too_many_arguments)]
+    fn search_indexed(
+        &self,
+        name: &str,
+        query: &str,
+        fts: &str,
+        head: i64,
+        before: Option<i64>,
+        skipping: bool,
+        at: i64,
+        mut matches: Vec<Value>,
+        found: Vec<Value>,
+        looks: usize,
+        (contains, reading): (&mut rusqlite::Statement, &mut rusqlite::Statement),
+    ) -> Result<Value> {
+        let top = place(&self.conn, head)?.ok_or_else(|| Error::new("storage_error"))?;
+        let needle = query.to_ascii_lowercase();
+        let mut seq = self
+            .conn
+            .prepare_cached("SELECT turn_seq FROM nodes WHERE id=?")?;
+        let mut turn_of = |start: i64| -> Result<i64> {
+            seq.query_row([start], |r| r.get::<_, Option<i64>>(0))?
+                .ok_or_else(|| Error::new("storage_error"))
+        };
+        // The nodes below `limit` are searched, in turns up to `newest`.
+        let (limit, newest) = match (skipping, before) {
+            (false, _) => {
+                let start = place(&self.conn, at)?.and_then(|p| p.start);
+                (at + 1, start.map(&mut turn_of).transpose()?)
+            }
+            (true, Some(before)) => match self.turn_start(head, top.depth, before)? {
+                Some(start) => (start, Some(before - 1)),
+                None => return fail("turn_not_in_history"),
+            },
+            (true, None) => match top.start {
+                Some(start) => (start, Some(turn_of(start)? - 1)),
+                None => (0, None),
+            },
+        };
+        // What the walk found since the last turn start it passed is of the
+        // turn `at` is in.
+        let mut walking = None;
+        if !skipping && let Some(turn) = newest {
+            matches.extend(found.into_iter().map(|mut found| {
+                found["turn"] = json!(turn);
+                found
+            }));
+            walking = Some(turn);
+        }
+        // A chain's nodes are newer than its root, so older ones are not
+        // looked at.
+        let root = ancestor(&self.conn, head, top.depth, 1)?.unwrap_or(head);
+        let mut candidates = self.conn.prepare_cached(
+            "SELECT rowid FROM history_index.trigrams WHERE trigrams MATCH ?1
+                AND rowid<?2 AND rowid>=?3 ORDER BY rowid DESC",
+        )?;
+        let mut rows = candidates.query(params![fts, limit, root])?;
+        // The deepest node of the chain whose ID is at most the last one the
+        // index named: a node between it and the next deeper is another
+        // bot's, known without reading the store.
+        let mut chain = (head, top.depth);
+        let mut looked = 0;
+        let mut next_before = None;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if id < chain.0 {
+                chain = deepest_at_most(&self.conn, chain, id)?;
+            }
+            looked += 1;
+            if looked > looks {
+                looked = 0;
+                // Every turn after the one this node is in is searched.
+                let start = place(&self.conn, chain.0)?.and_then(|p| p.start);
+                if let Some(turn) = start.map(&mut turn_of).transpose()?
+                    && newest.is_some_and(|newest| turn < newest)
+                {
+                    while matches
+                        .last()
+                        .is_some_and(|m| m["turn"].as_i64() <= Some(turn))
+                    {
+                        matches.pop();
+                    }
+                    next_before = Some(turn + 1);
+                    break;
+                }
+            }
+            if chain.0 != id {
+                continue;
+            }
+            let Some(start) = place(&self.conn, id)?.and_then(|p| p.start) else {
+                continue;
+            };
+            let turn = turn_of(start)?;
+            if walking != Some(turn) {
+                if let Some(walked) = walking
+                    && matches.len() >= HISTORY_MATCHES
+                {
+                    next_before = (walked > 1).then_some(walked);
+                    break;
+                }
+                walking = Some(turn);
+            }
+            // The index names an item that holds the query's pieces in any
+            // order, so most are ruled out here, as the walk rules them out.
+            if matches.len() >= HISTORY_MATCHES
+                || !contains.query_row(params![id, needle], |r| r.get::<_, bool>(0))?
+            {
+                continue;
+            }
+            let (text, kind): (String, Option<String>) =
+                reading.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if let Some(at) = text.to_ascii_lowercase().find(&needle) {
+                matches
+                    .push(json!({"type":kind,"text":around(&text, at, needle.len()),"turn":turn}));
+            }
+        }
+        Ok(json!({"bot":name,"query":query,"matches":matches,
+            "done":next_before.is_none(),"next_before":next_before}))
+    }
+    /// The node starting turn `turn_seq` in the chain ending at `head`, at
+    /// `depth`.
+    fn turn_start(&self, head: i64, depth: i64, turn_seq: i64) -> Result<Option<i64>> {
+        let mut seq = self.conn.prepare_cached(
+            "SELECT s.turn_seq FROM lineage l JOIN nodes s ON s.id=l.start WHERE l.node=?",
+        )?;
+        let mut number = |d: i64| -> Result<(i64, Option<i64>)> {
+            let id =
+                ancestor(&self.conn, head, depth, d)?.ok_or_else(|| Error::new("storage_error"))?;
+            Ok((id, seq.query_row([id], |r| r.get(0)).optional()?.flatten()))
+        };
+        // The shallowest depth whose turn is `turn_seq` or later: turn
+        // numbers only grow down a chain.
+        let (mut at, mut past) = (1, depth + 1);
+        while at < past {
+            let mid = (at + past) / 2;
+            match number(mid)?.1.is_some_and(|s| s >= turn_seq) {
+                true => past = mid,
+                false => at = mid + 1,
+            }
+        }
+        if at > depth {
+            return Ok(None);
+        }
+        let (id, number) = number(at)?;
+        let starts = place(&self.conn, id)?.and_then(|p| p.start) == Some(id);
+        Ok((number == Some(turn_seq) && starts).then_some(id))
     }
 
     /// Search the histories of every bot whose name matches a GLOB
@@ -10607,13 +11219,7 @@ impl Database {
         let mut found: Vec<Found> = vec![Vec::new(); bots.len()];
         let needle = query.to_ascii_lowercase();
         // As `history_search` reads: the view decides what matches.
-        let mut contains = self.conn.prepare_cached(concat!(
-            "SELECT instr(item,x'0a')>0 OR instr(item,x'0d')>0
-                OR instr(lower(CAST(item AS TEXT)),?2)>0
-             FROM (SELECT COALESCE(d.item,",
-            unpacked!(n),
-            ") AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)"
-        ))?;
+        let mut contains = self.conn.prepare_cached(SEARCH_CONTAINS)?;
         let mut reading = self.conn.prepare_cached(&format!(
             "SELECT CAST({READING_ITEM} AS TEXT),json_extract(CAST(item AS TEXT),'$.type')
              FROM (SELECT {PICTURELESS} AS item FROM
@@ -11310,44 +11916,68 @@ impl Database {
         turn: i64,
         validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<(Value, bool)> {
-        // Bot, request, prompt, status, folder, model, strict, effort,
-        // waiting bytes, speed.
-        type Queued = (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            bool,
-            Option<String>,
-            i64,
-            Option<crate::provider::Speed>,
-        );
-        let (name, request_id, prompt, status, workspace, model, strict, reasoning, waiting, speed): Queued = self
+        let queued = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
                     length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
                  FROM messages WHERE id=?",
-                [turn],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        stored_speed(r.get(9)?),
-                    ))
-                },
-            )
+            )?
+            .query_row([turn], |r| QueuedStart::from_row(r, 0))
             .optional()?
             .ok_or(Error::new("turn_not_found"))?;
+        self.start_loaded(turn, queued, false, validate)?
+            .ok_or(Error::new("stale_turn"))
+    }
+    /// Find the oldest due ready message and start it in one writer job,
+    /// deferring to the service only when the bot has a pending `configure`
+    /// that must be taken before the turn begins.
+    pub fn start_next_ready(
+        &mut self,
+        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
+    ) -> Result<NextReady> {
+        let Some((turn, queued)) = self
+            .conn
+            .prepare_cached(
+                "SELECT id,bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
+                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
+                 FROM messages WHERE status='ready' AND (held IS NULL OR due_ms<=?)
+                 ORDER BY id LIMIT 1",
+            )?
+            .query_row([epoch_ms()], |r| {
+                Ok((r.get::<_, i64>(0)?, QueuedStart::from_row(r, 1)?))
+            })
+            .optional()?
+        else {
+            return Ok(NextReady::None);
+        };
+        let bot = queued.name.clone();
+        match self.start_loaded(turn, queued, true, validate) {
+            Ok(Some((_, steers))) => Ok(NextReady::Started { bot, turn, steers }),
+            Ok(None) => Ok(NextReady::Configure { bot, turn }),
+            Err(error) if error.code == "storage_error" => Err(error),
+            Err(error) => Ok(NextReady::Failed { bot, turn, error }),
+        }
+    }
+    fn start_loaded(
+        &mut self,
+        turn: i64,
+        queued: QueuedStart,
+        defer_configure: bool,
+        validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
+    ) -> Result<Option<(Value, bool)>> {
+        let QueuedStart {
+            name,
+            request_id,
+            prompt,
+            status,
+            workspace,
+            model,
+            strict,
+            reasoning,
+            waiting,
+            speed,
+        } = queued;
         if !matches!(status.as_str(), "queued" | "ready") {
             return fail("stale_turn");
         }
@@ -11368,6 +11998,9 @@ impl Database {
             self.conn
                 .execute("UPDATE messages SET status='queued' WHERE id=?", [turn])?;
             return fail_with("bot_busy", "its history is moving to another model family");
+        }
+        if defer_configure && bot.configure_pending.is_some() {
+            return Ok(None);
         }
         if let Some(budget) =
             (bot.budget_tokens).filter(|b| bot.spent().of(bot.budget_counts) >= *b)
@@ -11392,10 +12025,10 @@ impl Database {
         tx.commit()?;
         self.pending_left(waiting as usize);
         let steers = self.steers_waiting(&name)?;
-        Ok((
+        Ok(Some((
             message_entry(cursor, &name, Some(turn), turn, "accepted", data),
             steers,
-        ))
+        )))
     }
     /// An idle bot's line has exactly one ready head, including after recovery.
     /// Only inspect that head; running/parked bots are checked by the caller.
@@ -12387,15 +13020,28 @@ impl Database {
         event(&self.conn, &bot.name, Some(turn), "retry", data)?;
         Ok(())
     }
+    /// Turn ids outlive event pruning and are never reused. A deletion
+    /// removes the bot's turns before its name is free. A late outcome
+    /// belongs to neither a deleting bot nor a replacement of that name.
+    /// For a still-owned turn, return whether it is the current one.
+    fn summary_owner(&self, bot: &str, turn: i64) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT b.running_turn IS ?2 FROM turns t JOIN bots b ON b.name=t.bot
+                 WHERE t.id=?2 AND b.name=?1 AND b.status!='deleting'",
+            )?
+            .query_row(params![bot, turn], |r| r.get(0))
+            .optional()?)
+    }
     /// A summary that did not apply, as `turn`'s event: the turn it ran
     /// in, or the one it was started after, which may have ended since.
     /// Its turn's `turn_finished` says so when it was that turn's last
     /// summary.
     pub fn compaction_failed(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         // The bot keeps its newest failure if it was a refusal, apart from
         // events that retention prunes, so pruning never asks again for a
         // summary that would be refused again.
@@ -12404,7 +13050,7 @@ impl Database {
         event(&tx, bot, Some(turn), "compaction_failed", data)?;
         tx.prepare_cached("UPDATE bots SET refused_summary=? WHERE name=?")?
             .execute(params![refused, bot])?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;
@@ -12413,13 +13059,12 @@ impl Database {
     /// A summary started after `turn` that came to nothing without
     /// failing, as that turn's event, with its `reason`.
     pub fn compaction_skipped(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         let tx = self.conn.savepoint()?;
         event(&tx, bot, Some(turn), "compaction_skipped", data)?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;
@@ -13417,6 +14062,57 @@ impl Database {
             lifted: None,
             called: None,
         })
+    }
+    /// For a message that joins `turn` while `call_id`, a client's call,
+    /// waits on its answer, ask the client to yield it
+    /// ([`Database::yield_call`]) with what it wrote so far, as Codex's
+    /// `exec` yields a running script once a message comes. `yield_asked`
+    /// asks, once a call; a step of it waiting on a gate keeps its place
+    /// there. Whether its client is asked, now or before: false for a call
+    /// its client does not yield (a tool not declared `yields`, a
+    /// command's call).
+    pub fn ask_yield(&mut self, turn: i64, call_id: &str) -> Result<bool> {
+        let Some((bot, asked)) = self.yields_asked(turn, call_id)? else {
+            return Ok(false);
+        };
+        if !asked {
+            event(
+                &self.conn,
+                &bot,
+                Some(turn),
+                "yield_asked",
+                json!({"call_id": call_id}),
+            )?;
+        }
+        Ok(true)
+    }
+    /// For `call_id`, a client's call of `turn` still waiting on its
+    /// answer that its client may yield, its bot and whether its client
+    /// was asked to yield it ([`Database::ask_yield`]).
+    fn yields_asked(&self, turn: i64, call_id: &str) -> Result<Option<(String, bool)>> {
+        let name: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT name FROM answers WHERE turn=? AND call_id=? AND output IS NULL
+                 AND process IS NULL AND parent IS NULL",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))
+            .optional()?;
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let bot = self.active(turn)?;
+        if !bot.declared(&name).is_some_and(|tool| tool.yields) {
+            return Ok(None);
+        }
+        let asked: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE turn=? AND kind='yield_asked'
+                 AND json_extract(data,'$.call_id')=?)",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))?;
+        Ok(Some((bot.name, asked)))
     }
     fn record_answer(
         &mut self,
@@ -14444,6 +15140,77 @@ impl Database {
             lifted,
         }))
     }
+    /// How `name`'s daemon step `id` (`CALL/STEP`) of `turn` ended, as its
+    /// call, still waiting, keeps it: its reply, for a client that rejoins
+    /// it after its asker left. `step_not_started` when the daemon never
+    /// started it, as for one sent as the daemon stopped, so it may run now;
+    /// `tool_outcome_unknown` when it started and its end was lost, as with
+    /// a daemon that crashed while it ran.
+    pub fn step_end(&self, name: &str, turn: i64, id: &str) -> Result<Value> {
+        let call_id = step_parent(id).ok_or(Error::new("invalid_step"))?;
+        self.step_turn(name, turn, Some(call_id))?;
+        let waiting: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM answers WHERE turn=? AND call_id=? AND output IS NULL)",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))?;
+        if !waiting {
+            return fail("no_pending_call");
+        }
+        let kept = match self.held_steps.ended(turn, id) {
+            Some((name, output, failed)) => Some((name == "shell", output.to_owned(), failed)),
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT name='shell',output,failed FROM step_calls
+                     WHERE turn=? AND call_id=? AND output IS NOT NULL",
+                )?
+                .query_row(params![turn, id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, Option<bool>>(2)?.unwrap_or_default(),
+                    ))
+                })
+                .optional()?,
+        };
+        let Some((shell, output, failed)) = kept else {
+            let started = (self.conn)
+                .prepare_cached("SELECT 1 FROM steps WHERE turn=? AND call_id=?")?
+                .exists(params![turn, id])?;
+            return match started {
+                true => fail_with(
+                    "tool_outcome_unknown",
+                    format!("step {id} started, and how it ended was not kept"),
+                ),
+                false => fail_with("step_not_started", format!("step {id} never started")),
+            };
+        };
+        // A command's stream kept apart from its output is null in what its
+        // script read, with where it is kept, as its reply said.
+        let output = match serde_json::from_str::<Value>(&output) {
+            Ok(mut read @ Value::Object(_)) if shell => {
+                let kept: Vec<(String, Option<String>)> = (self.conn)
+                    .prepare_cached("SELECT stream,file FROM artifacts WHERE turn=? AND call_id=?")?
+                    .query_map(params![turn, id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (stream, file) in kept {
+                    read[&stream] = Value::Null;
+                    match file {
+                        Some(file) => read[format!("{stream}_file")] = json!(file),
+                        None => {
+                            read[format!("{stream}_artifact")] =
+                                json!(format!("{turn}/{id}/{stream}"))
+                        }
+                    }
+                }
+                read.to_string()
+            }
+            _ => output,
+        };
+        Ok(json!({"call_id":id,"output":output,"failed":failed}))
+    }
     /// Record how a step its gates allowed ended once its client ran it,
     /// so a judge of a later call sees it among the turn's calls as done.
     /// Told twice, it keeps the first.
@@ -15037,7 +15804,9 @@ impl Database {
         // one written since is in the rows.
         let held = self.held_view();
         let mut statement = self.conn.prepare_cached(
-            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent
+            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent,
+                    a.process IS NULL AND EXISTS(SELECT 1 FROM events e WHERE e.turn=a.turn
+                      AND e.kind='yield_asked' AND json_extract(e.data,'$.call_id')=a.call_id)
              FROM answers a
              JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
@@ -15068,6 +15837,11 @@ impl Database {
             // One a command made names the call or step that launched it.
             if let Some(parent) = r.get::<_, Option<String>>(9)? {
                 entry["parent"] = parent.into();
+            }
+            // One its client was asked to yield and has not yet, so a
+            // client that missed the ask still yields it.
+            if r.get::<_, bool>(10)? {
+                entry["yield_asked"] = true.into();
             }
             let size = crate::output::encoded_len(&entry)? + 1;
             if listed.len() == limit || (!listed.is_empty() && bytes + size > 256 * 1024) {
@@ -15726,7 +16500,7 @@ impl Database {
     /// `calls_more`, and `more` say older steers, calls, and earlier prompts
     /// were left out.
     pub fn prompts(&self, name: &str, turn: i64, bytes: usize) -> Result<Value> {
-        self.prompts_and_persons(name, turn, bytes, 0, 0)
+        self.prompts_and_persons(name, turn, bytes, 0, 0, true)
     }
     /// [`Self::prompts`], and with `persons` above 0 the person's own
     /// earlier words to the bot, as Codex's reviewer keeps every message
@@ -15739,7 +16513,10 @@ impl Database {
     /// words before the turn, such as notes a client sent, never crowd the
     /// person's out; those listed under `earlier` are listed again. At most
     /// `PROMPTS_SCANNED` of the person's messages are looked at, and one
-    /// whose length alone puts it past `each` is not read.
+    /// whose length alone puts it past `each` is not read. Without `calls`,
+    /// the turn's events are not read for its calls: `calls`, `written`
+    /// and each prompt's `refused` are left out, and what is read does not
+    /// grow with the turn.
     pub fn prompts_and_persons(
         &self,
         name: &str,
@@ -15747,6 +16524,7 @@ impl Database {
         bytes: usize,
         persons: usize,
         each: usize,
+        calls: bool,
     ) -> Result<Value> {
         if !(1..=Self::PROMPTS_BYTES).contains(&bytes)
             || persons > Self::PROMPTS_BYTES
@@ -15853,11 +16631,62 @@ impl Database {
         let mut prompts = Vec::with_capacity(kept.len() + 1);
         prompts.push(first);
         prompts.extend(kept.into_iter().rev());
+        if calls {
+            for (after, call) in self.refused(turn, &mut left)? {
+                attach(&mut prompts, after, call);
+            }
+        }
+        let mut earlier = Vec::new();
+        let mut more = false;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT m.id,m.turn<>m.id,{MESSAGE_TEXT},m.from_bot,m.from_turn,m.origin,m.person,m.quotes
+             FROM messages m {MESSAGE_NODE}
+             WHERE m.bot=? AND m.id<? AND m.status='taken'
+             ORDER BY m.id DESC"
+        ))?;
+        let mut rows = statement.query(params![name, turn])?;
+        while let Some(r) = rows.next()? {
+            if left < Self::PROMPTS_ENTRY {
+                more = true;
+                break;
+            }
+            left -= Self::PROMPTS_ENTRY;
+            let mut entry = self.prompt_entry(r.get(0)?, Words::read(r, 2)?, &mut left)?;
+            if r.get::<_, bool>(1)? {
+                entry["steer"] = json!(true);
+            }
+            let steer = entry["steer"] == true;
+            earlier.push(entry);
+            // Its steers, newer, are listed already.
+            if calls && !steer {
+                for (after, call) in self.refused(r.get(0)?, &mut left)? {
+                    attach(&mut earlier, after, call);
+                }
+            }
+        }
+        let mut read = json!({"bot":name,"turn":turn,"status":turn_status_name(&status),
+            "workspace":workspace,"prompts":prompts,"prompts_more":prompts_more,
+            "earlier":earlier,"more":more});
+        if calls {
+            let listed = self.prompted_calls(turn, bytes)?;
+            for (key, value) in listed.as_object().into_iter().flatten() {
+                read[key] = value.clone();
+            }
+        }
+        if persons > 0 {
+            let each = if each == 0 { persons } else { each };
+            let (said, more) = self.persons(name, turn, persons, each)?;
+            read["persons"] = json!(said);
+            read["persons_more"] = json!(more);
+        }
+        Ok(read)
+    }
+    /// The calls `turn` started, newest kept first within `bytes`, and the
+    /// files they wrote by name: what [`Self::prompts_and_persons`] lists
+    /// under `calls` and `written`.
+    fn prompted_calls(&self, turn: i64, bytes: usize) -> Result<Value> {
         let mut failed = std::collections::HashSet::new();
         let mut done = std::collections::HashSet::new();
-        for (after, call) in self.refused(turn, &mut left)? {
-            attach(&mut prompts, after, call);
-        }
         // A step its gates allowed is among the calls, done once its
         // client says it ran.
         let mut completed = self.conn.prepare_cached(
@@ -15991,45 +16820,10 @@ impl Database {
             calls.push(call);
         }
         calls.reverse();
-        let mut earlier = Vec::new();
-        let mut more = false;
-        let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT m.id,m.turn<>m.id,{MESSAGE_TEXT},m.from_bot,m.from_turn,m.origin,m.person,m.quotes
-             FROM messages m {MESSAGE_NODE}
-             WHERE m.bot=? AND m.id<? AND m.status='taken'
-             ORDER BY m.id DESC"
-        ))?;
-        let mut rows = statement.query(params![name, turn])?;
-        while let Some(r) = rows.next()? {
-            if left < Self::PROMPTS_ENTRY {
-                more = true;
-                break;
-            }
-            left -= Self::PROMPTS_ENTRY;
-            let mut entry = self.prompt_entry(r.get(0)?, Words::read(r, 2)?, &mut left)?;
-            if r.get::<_, bool>(1)? {
-                entry["steer"] = json!(true);
-            }
-            let steer = entry["steer"] == true;
-            earlier.push(entry);
-            // Its steers, newer, are listed already.
-            if !steer {
-                for (after, call) in self.refused(r.get(0)?, &mut left)? {
-                    attach(&mut earlier, after, call);
-                }
-            }
-        }
-        let mut read = json!({"bot":name,"turn":turn,"status":turn_status_name(&status),
-            "workspace":workspace,"prompts":prompts,"prompts_more":prompts_more,"calls":calls,
-            "calls_more":calls_more,"written":written,"written_more":written_more,
-            "earlier":earlier,"more":more});
-        if persons > 0 {
-            let each = if each == 0 { persons } else { each };
-            let (said, more) = self.persons(name, turn, persons, each)?;
-            read["persons"] = json!(said);
-            read["persons_more"] = json!(more);
-        }
-        Ok(read)
+        Ok(
+            json!({"calls":calls,"calls_more":calls_more,"written":written,
+            "written_more":written_more}),
+        )
     }
     /// The person's own words to `name` before `turn` that fit `left`,
     /// each within `each` bytes, newest first, and whether any were left
@@ -16250,15 +17044,17 @@ impl Database {
         let bot = self.active(turn)?;
         self.context_for(turn, &bot)
     }
-    /// The running bot and its turn's overrides, from one worker snapshot.
+    /// The running bot and its turn's overrides, from one snapshot.
     /// Reuse the bot read here rather than inspecting it again for context.
     pub fn running_context(&self, name: &str, turn: i64) -> Result<(Bot, TurnContext)> {
-        let bot = self.inspect(name)?;
-        if bot.running_turn != Some(turn) {
-            return fail("stale_turn");
-        }
-        let context = self.context_for(turn, &bot)?;
-        Ok((self.pinned(turn, bot)?, context))
+        self.snapshot(|| {
+            let bot = self.inspect(name)?;
+            if bot.running_turn != Some(turn) {
+                return fail("stale_turn");
+            }
+            let context = self.context_for(turn, &bot)?;
+            Ok((self.pinned(turn, bot)?, context))
+        })
     }
     fn context_for(&self, turn: i64, bot: &Bot) -> Result<TurnContext> {
         // Workspace, model, rounds, view sent, effort, cap, what it spent,
@@ -16390,9 +17186,13 @@ impl Database {
     /// `bot`, read for its running `turn`, with the tools that turn was
     /// shown if a set changed while it ran.
     fn pinned(&self, turn: i64, mut bot: Bot) -> Result<Bot> {
-        if let Some(sets) = self.pins.get(&turn) {
-            bot.declared = Holding(self.resolve(sets, &bot.choice, &bot.own)?);
-            bot.sets = sets.clone();
+        let sets = match self.reading {
+            true => self.shared.pin(turn),
+            false => self.pins.get(&turn).cloned(),
+        };
+        if let Some(sets) = sets {
+            bot.declared = Holding(self.resolve(&sets, &bot.choice, &bot.own)?);
+            bot.sets = sets;
         }
         Ok(bot)
     }
@@ -16738,7 +17538,13 @@ impl Database {
         }
         self.approvals -= unstarted;
         self.forget_live(turn);
-        self.pins.remove(&turn);
+        if let Some(prev) = self.pins.remove(&turn) {
+            if self.in_group() {
+                self.pins_undo.push((turn, Some(prev)));
+            } else {
+                self.shared.commit_pins(&self.pins, std::iter::once(&turn));
+            }
+        }
         entries.push(entry(cursor, &bot.name, Some(turn), "turn_finished", data));
         // What its background commands did while it ran, uncollected.
         self.tell_finished(&bot.name)?;
@@ -17551,17 +18357,19 @@ impl Database {
             let Some((answered, expires_ms, paused)) = answer else {
                 return Ok(Wake::Resume);
             };
-            // A message that joins the turn lifts the call it waits on, as
-            // it ends a `wait`, while a step of the call waits on a gate:
-            // the turn resumes to take it. A running call is answered or
-            // yielded first, never moved.
-            if status == "waiting"
-                && !answered
-                && paused
-                && self.step_gated(turn, &call_id)?
-                && self.joining_steer(name)?
-            {
-                return Ok(Wake::Resume);
+            // A message that joins the turn has the call's client asked to
+            // yield it, once, or lifts one its client does not yield while
+            // a step of it waits on a gate, as it ends a `wait`: the turn
+            // resumes to do it. Any other running call is answered first,
+            // never moved.
+            if status == "waiting" && !answered && self.joining_steer(name)? {
+                let moves = match self.yields_asked(turn, &call_id)? {
+                    Some((_, asked)) => !asked,
+                    None => paused && self.step_gated(turn, &call_id)?,
+                };
+                if moves {
+                    return Ok(Wake::Resume);
+                }
             }
             // A step waiting on a gate stops the call's time.
             let deadline = (!paused).then_some(expires_ms.max(0) as u64);
@@ -19562,19 +20370,7 @@ impl Database {
         let byte_limit = crate::output::MAX_EVENT / 2;
         // Takes one stored event onto the page, or says the page is full.
         let mut take = |row: &rusqlite::Row| -> Result<bool> {
-            let next: i64 = row.get(0)?;
-            let data: String = row.get(3)?;
-            let bot: String = row.get(4)?;
-            let kind: String = row.get(2)?;
-            let item = stored_entry(
-                next,
-                &bot,
-                row.get::<_, Option<i64>>(1)?,
-                row.get(6)?,
-                &kind,
-                spelled(&self.conn, &kind, serde_json::from_str::<Value>(&data)?)?,
-                row.get(5)?,
-            );
+            let (next, item) = stored_entry(&self.conn, row)?;
             let size = crate::output::encoded_len(&item)? + 1;
             if bytes + size > byte_limit {
                 if events.is_empty() {
@@ -19658,7 +20454,9 @@ impl Database {
                 |r| r.get(0),
             )?,
         };
-        let mut page = json!({"events":events,"next_cursor":cursor});
+        // Transfer the entire page without rebuilding every payload.
+        let mut page = json!({"next_cursor":cursor});
+        page["events"] = Value::Array(events);
         if after < pruned {
             // The caller asked for events that retention removed; say so
             // instead of replaying a silent gap.
@@ -19671,13 +20469,19 @@ impl Database {
     /// turn's end only moves a bot's time later, so a sweep at the earliest
     /// time is never late.
     pub fn next_expiry(&self, now: i64) -> Result<(Option<i64>, bool)> {
-        Ok(self.conn.query_row(
-            "SELECT MIN(CASE WHEN expires_at>?1 THEN expires_at END),
-                    COALESCE(MAX(expires_at<=?1),0)
-             FROM bots WHERE expires_at IS NOT NULL AND status!='deleting'",
-            [now],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
+        // Two O(log N) index probes on `bots_expiring` in one snapshot instead
+        // of scanning every expiring bot with combined MIN(CASE ...)/MAX(...).
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT
+                    (SELECT expires_at FROM bots
+                     WHERE expires_at IS NOT NULL AND expires_at>?1 AND status!='deleting'
+                     ORDER BY expires_at LIMIT 1),
+                    EXISTS(SELECT 1 FROM bots
+                     WHERE expires_at IS NOT NULL AND expires_at<=?1 AND status!='deleting')",
+            )?
+            .query_row([now], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
     /// When the first attached message that waits only so long is due, in
     /// milliseconds since the Unix epoch. A bot being deleted has none: its
@@ -19867,7 +20671,7 @@ impl Database {
     pub fn start_delete_bot(&mut self, name: &str, piece: usize) -> Result<(i64, Value)> {
         let bot = self.inspect(name)?;
         let id = bot.bot_id;
-        Ok((id, self.delete_bot_piece_for(name, bot, piece)?))
+        Ok((id, self.delete_bot_piece_for(name, bot, piece, false)?))
     }
     /// One bounded piece of a deletion. The first piece checks the bot is
     /// idle and marks it `deleting`, after which it refuses new work; each
@@ -19899,9 +20703,15 @@ impl Database {
         {
             return fail("not_expired");
         }
-        self.delete_bot_piece_for(name, bot, piece)
+        self.delete_bot_piece_for(name, bot, piece, due_by.is_some())
     }
-    fn delete_bot_piece_for(&mut self, name: &str, bot: Bot, piece: usize) -> Result<Value> {
+    fn delete_bot_piece_for(
+        &mut self,
+        name: &str,
+        bot: Bot,
+        piece: usize,
+        expired: bool,
+    ) -> Result<Value> {
         let piece = piece.max(1) as i64;
         let tx = self.conn.savepoint()?;
         let mut out = json!({"turns":0,"events":0,"nodes":0,"done":false});
@@ -19926,15 +20736,6 @@ impl Database {
                     "a command it started is running or messages are queued; `processes` lists its commands and `stop_process` ends one",
                 );
             }
-            // Preserve identity before freeing anything, in the same
-            // transaction: the newest node id yet, read off the rowid, covers
-            // every node this deletion frees, on whichever branch (a switch
-            // leaves branches newer than the head it went back to).
-            tx.execute(
-                "UPDATE node_sequence SET last_id=MAX(last_id,(SELECT COALESCE(MAX(id),0) FROM nodes))
-                 WHERE singleton=1",
-                [],
-            )?;
             // Reserve the deletion's event range for both replay scopes before
             // any piece commits. RETURNING shares the existing indexed lookup
             // with the global watermark, without another query per piece.
@@ -20117,7 +20918,14 @@ impl Database {
             "DELETE FROM bot_instructions WHERE id=(SELECT id FROM bots WHERE name=?)",
             [name],
         )?;
-        tx.execute("DELETE FROM bots WHERE name=?", [name])?;
+        // The assigned cursor includes events removed by this deletion.
+        // A follower past it has already replayed any replacement.
+        let through = tx.query_row(
+            "DELETE FROM bots WHERE name=? RETURNING
+             COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),0)",
+            [name],
+            |r| r.get(0),
+        )?;
         drop_list(&tx, declared.as_deref())?;
         if let Some((instructions, compaction_instructions)) = texts {
             drop_text(&tx, Some(instructions))?;
@@ -20135,6 +20943,16 @@ impl Database {
         )?;
         out["reclaim"] = json!(reclaim);
         tx.commit()?;
+        // Startup finishes interrupted deletions outside a group, before
+        // there are any live followers.
+        if self.in_group() {
+            self.deletions.push(Publication::Deleted {
+                bot: bot.name,
+                bot_id: bot.bot_id,
+                expired,
+                through,
+            });
+        }
         Ok(out)
     }
     /// Keep unfinished work and the preceding `keep_turns` turns' records.
@@ -21013,14 +21831,15 @@ impl Database {
             high = high.min(self.first_sent(until)?);
         }
         let order = if newest { "DESC" } else { "ASC" };
-        let bots = if one { "m.bot=?1" } else { "m.bot GLOB ?1" };
-        let line = match (waiting, one) {
-            (false, _) => "",
-            (true, true) => {
-                "AND m.id IN (SELECT id FROM messages WHERE bot=?1 AND status='queued'
-                    UNION ALL SELECT id FROM messages WHERE bot=?1 AND status='ready')"
-            }
-            (true, false) => "AND m.status IN ('queued','ready')",
+        let pick = if one { "bot=?1" } else { "bot GLOB ?1" };
+        // Those still in line come from the indexes of queued and ready
+        // messages, never from a walk of every message the bots ever had.
+        let line = match waiting {
+            true => format!(
+                "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued'
+                    UNION ALL SELECT id FROM messages WHERE {pick} AND status='ready')"
+            ),
+            false => String::new(),
         };
         let kinds = senders.clause();
         let (text, text_node) = match words {
@@ -21045,7 +21864,7 @@ impl Database {
                     rel.flag,rel.raised{text}
              FROM {MESSAGE_FROM} LEFT JOIN turns r ON r.id=m.turn {PREVIEW_NODE}
                 LEFT JOIN relations rel ON rel.message=m.id{text_node}
-             WHERE {bots} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
+             WHERE m.{pick} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
         ))?;
         let mut rows = statement.query(params![bot, low, high, (limit + 1) as i64])?;
         let mut messages = Vec::new();
@@ -21264,6 +22083,7 @@ impl Database {
             }
         }
         drop(rows);
+        drop(statement);
         let mut statement = snapshot.prepare_cached(&format!(
             "SELECT m.model,COUNT(*),SUM(m.input_tokens),SUM(m.cached_input_tokens),
                     SUM(m.output_tokens),SUM(m.cache_write_tokens),SUM(m.cache_write_1h_tokens),
@@ -21296,6 +22116,7 @@ impl Database {
             models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, key, times));
         }
         drop(rows);
+        drop(statement);
         // What the finished turns with timed calls took, by bot, from the
         // turns' own rows.
         let mut statement = snapshot.prepare_cached(&format!(
@@ -21319,6 +22140,15 @@ impl Database {
             clocks.insert(r.get(0)?, clock);
         }
         drop(rows);
+        drop(statement);
+        // All three groups are in memory. Let checkpoints advance while
+        // we rank the bots and build the reply.
+        snapshot.commit()?;
+        debug_assert_eq!(
+            self.conn.transaction_state(Some("main"))?,
+            rusqlite::TransactionState::None,
+            "usage must release its read snapshot before sorting and building the reply"
+        );
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
             .map(|(bot, (id, spent))| {
@@ -21725,6 +22555,19 @@ fn record_usage_for(
         read,
         bot.name
     ])?;
+    // The conversation's own round says how full its context is now, kept
+    // on the bot so a client reads it without its events.
+    if purpose.is_none() {
+        conn.prepare_cached(
+            "UPDATE bots SET context_tokens=?1,context_window=COALESCE(NULLIF(?2,0),context_window)
+             WHERE name=?3",
+        )?
+        .execute(params![
+            usage.context_after() as i64,
+            usage.context_window as i64,
+            bot.name
+        ])?;
+    }
     Ok(entry(cursor, &bot.name, Some(turn), "usage", data))
 }
 
@@ -23583,9 +24426,12 @@ fn start_locked(
     tx.prepare_cached("INSERT INTO retained_turns(turn,bot) VALUES (?,?)")?
         .execute(params![turn, bot.name])?;
     // `finish` answers every call, so a turn starts on a closed head.
+    // A bot's first prompt is its initial window start, so turn 1's window
+    // read needs no separate writer update when it fits the budget.
     tx.prepare_cached(
         "UPDATE bots SET head=?1,status='running',running_turn=?2,closed=?1,open_calls=0,ending=NULL,
-            started_ms=?4,waiting_on=NULL,closed_ms=NULL WHERE name=?3",
+            started_ms=?4,waiting_on=NULL,closed_ms=NULL,
+            context_start=CASE WHEN head IS NULL THEN ?1 ELSE context_start END WHERE name=?3",
     )?
     .execute(params![head, turn, bot.name, now])?;
     Ok(Some(head))
@@ -23918,7 +24764,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -25697,7 +26543,55 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     if from < 126 {
         migrate_flags(conn)?;
     }
+    // 126 -> 127: each bot keeps how full its context is, as its last
+    // round left it, read here from that round's `usage` event where the
+    // store still has it. release/store_down.py takes it back.
+    if from < 127 {
+        migrate_context(conn)?;
+    }
+    // 127 -> 128: nothing in the store changes. From here a freed node's
+    // ID is never another node's, and the history index is kept beside the
+    // store (see history_index.rs), built in the background. An older
+    // release does neither, so it opens the store only once
+    // release/store_down.py has taken it back and removed the index.
 
+    Ok(())
+}
+
+/// 126 -> 127: see [`migrate_since_73`]. Each bot's newest turns are read
+/// newest first, by the turn's index of its events, until one holds a
+/// round of its conversation's own.
+fn migrate_context(conn: &Connection) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='context_tokens')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE bots ADD COLUMN context_tokens INTEGER;
+             ALTER TABLE bots ADD COLUMN context_window INTEGER;",
+        )?;
+    }
+    // The window as the newest round that knew it said: a failed
+    // attempt's usage names none, and the window it was served in stands.
+    conn.execute_batch(
+        "UPDATE bots SET context_tokens=(
+             SELECT COALESCE(
+                     json_extract(e.data,'$.models[#-1].input_tokens')
+                         +json_extract(e.data,'$.models[#-1].output_tokens'),
+                     json_extract(e.data,'$.input_tokens')+json_extract(e.data,'$.output_tokens'))
+             FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
+             WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+             ORDER BY t.id DESC,e.id DESC LIMIT 1),
+           context_window=(
+             SELECT json_extract(e.data,'$.context_window')
+             FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
+             WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+               AND json_extract(e.data,'$.context_window')>0
+             ORDER BY t.id DESC,e.id DESC LIMIT 1)
+         WHERE context_tokens IS NULL;",
+    )?;
     Ok(())
 }
 
@@ -27492,13 +28386,16 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         "DELETE FROM checkpoints WHERE head=?",
         "DELETE FROM lineage WHERE node=?",
         "DELETE FROM nodes WHERE id=?",
+        // Its ID is never another node's: what was derived from the node,
+        // such as the history index, stays true of its ID.
+        "UPDATE node_sequence SET last_id=MAX(last_id,?1) WHERE singleton=1",
     ] {
         conn.prepare_cached(table)?.execute([id])?;
     }
     Ok(parent)
 }
 /// The id the next node insert takes, inside the caller's transaction.
-fn next_node(conn: &Connection) -> Result<i64> {
+pub(super) fn next_node(conn: &Connection) -> Result<i64> {
     Ok(conn
         .prepare_cached(
             "SELECT MAX(last_id,COALESCE((SELECT MAX(id) FROM nodes),0))+1
@@ -27706,6 +28603,62 @@ fn ancestor(conn: &Connection, node: i64, depth: i64, target: i64) -> Result<Opt
         depth,
         target,
     )
+}
+
+/// The views of the nodes after `after`, in ID order, as history reads
+/// show them, up to about `bytes` of them: what the history index indexes.
+pub(super) fn history_views(
+    conn: &Connection,
+    after: i64,
+    bytes: usize,
+) -> Result<Vec<(i64, String)>> {
+    let mut rows = conn.prepare_cached(&format!(
+        "SELECT id,CAST({READING_ITEM} AS TEXT) FROM (SELECT id,{PICTURELESS} AS item FROM
+            (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item FROM nodes n
+             LEFT JOIN declined d ON d.node=n.id WHERE n.id>?1)) ORDER BY id LIMIT 4096"
+    ))?;
+    let mut rows = rows.query([after])?;
+    let (mut views, mut size) = (Vec::new(), 0);
+    while size < bytes
+        && let Some(row) = rows.next()?
+    {
+        let view: String = row.get(1)?;
+        size += view.len();
+        views.push((row.get(0)?, view));
+    }
+    Ok(views)
+}
+/// The deepest ancestor of `node`, at `depth`, whose ID is at most `id`,
+/// and its depth: IDs only grow down a chain. It looks one depth up, then
+/// two, four and so on, then halves what is left, so a near one costs a
+/// lookup and a far one the log of the distance in skip-pointer steps.
+fn deepest_at_most(conn: &Connection, (node, depth): (i64, i64), id: i64) -> Result<(i64, i64)> {
+    let at = |d: i64| -> Result<i64> {
+        ancestor(conn, node, depth, d)?.ok_or_else(|| Error::new("storage_error"))
+    };
+    // The ancestor at depth `past` is newer than `id`; the one at `fits`,
+    // `fitting`, is not (depth 0 stands for none).
+    let (mut past, mut step) = (depth, 1);
+    let (mut fits, mut fitting) = loop {
+        let d = depth - step;
+        if d < 1 {
+            break (0, None);
+        }
+        let n = at(d)?;
+        if n <= id {
+            break (d, Some(n));
+        }
+        (past, step) = (d, step * 2);
+    };
+    while past - fits > 1 {
+        let mid = (past + fits) / 2;
+        let n = at(mid)?;
+        match n <= id {
+            true => (fits, fitting) = (mid, Some(n)),
+            false => past = mid,
+        }
+    }
+    Ok((fitting.ok_or_else(|| Error::new("storage_error"))?, fits))
 }
 
 // Last in the file: bench.query_plans audits the statements above the first
@@ -28041,6 +28994,37 @@ mod tests {
     }
 
     #[test]
+    fn published_and_replayed_events_keep_the_same_payload_and_optional_fields() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let data = json!({"nested":[null, true, {"text":"line one\n雪"}]});
+        db.conn
+            .execute(
+                "INSERT INTO events(bot,turn,kind,data,written_ms,message) VALUES
+                 ('one',NULL,'created','{}',NULL,NULL),('two',17,'accepted',?1,42,23)",
+                [data.to_string()],
+            )
+            .unwrap();
+        let expected = json!([
+            {"cursor":1,"bot":"one","turn":null,"event":"created","data":{}},
+            {"cursor":2,"bot":"two","turn":17,"event":"accepted","data":data,
+             "written_ms":42,"message":23}
+        ]);
+        let mut published = Vec::new();
+        let mut cursor = 0;
+        db.publish_since(&mut cursor, |publication| {
+            if let Publication::Event(event) = publication {
+                published.push(event);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(cursor, 2);
+        assert_eq!(Value::Array(published), expected);
+        assert_eq!(db.events_after(0, 256).unwrap()["events"], expected);
+    }
+
+    #[test]
     fn a_pattern_page_holds_only_its_bots_events_in_order() {
         let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
         db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
@@ -28341,6 +29325,124 @@ mod tests {
         );
         assert!(shared.identity(7).is_err());
         assert_eq!(db.inspect_id(7).unwrap_err().code, "bot_not_found");
+    }
+
+    /// A search through the history index that stops after looking at a
+    /// few of the nodes it names (most of them another bot's) goes on from
+    /// a turn's start, and its pages hold what the walk's pages hold, in
+    /// order, whatever the index's lag.
+    #[test]
+    fn an_indexed_search_that_stops_early_misses_and_repeats_nothing() {
+        let dir = std::env::temp_dir().join(format!("agent-index-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.sqlite");
+        let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        let tools = vec!["read".to_owned()];
+        let binding = || Binding {
+            provider: "openai",
+            family: Family::Responses,
+            model: "synthetic-model",
+            instructions: "test",
+            effort: None,
+            budget_tokens: None,
+            budget_counts: Default::default(),
+            tools: &tools,
+            created_by: None,
+            created_by_id: None,
+            compaction_instructions: None,
+            compaction_model: None,
+            fallback: None,
+            gate: None,
+            settings: Default::default(),
+            declared: None,
+            sets: None,
+            select: None,
+            request_id: None,
+            starts_line: false,
+            profile: None,
+        };
+        for bot in ["lead", "busy"] {
+            writer.create(bot, Some("/synthetic"), binding()).unwrap();
+        }
+        let reply = |text: &str| -> Bytes {
+            serde_json::to_vec(&json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":text}]}))
+            .unwrap()
+            .into()
+        };
+        for n in 1..=60 {
+            for (bot, text) in [
+                (
+                    "lead",
+                    if n % 3 == 0 {
+                        format!("needle {n}, needle again")
+                    } else {
+                        format!("plain {n}")
+                    },
+                ),
+                ("busy", format!("busy needle {n}")),
+                ("busy", format!("more needles {n}")),
+            ] {
+                let turn = (writer.begin(
+                    bot,
+                    &format!("{bot}{n}{text}"),
+                    &format!("prompt {n}"),
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                ))
+                .unwrap()
+                .turn;
+                writer.append(turn, vec![reply(&text)], &[], None).unwrap();
+                writer.finish(turn, None).unwrap();
+            }
+        }
+        let pages = |db: &Database, own: bool, looks: usize| -> (Vec<Value>, usize) {
+            let (mut all, mut pages, mut before) = (Vec::new(), 0, None);
+            loop {
+                let page = db.search("lead", "needle", before, own, looks).unwrap();
+                pages += 1;
+                all.extend(page["matches"].as_array().unwrap().iter().cloned());
+                match page["next_before"].as_i64() {
+                    Some(next) => before = Some(next),
+                    None => return (all, pages),
+                }
+            }
+        };
+        let walked = pages(&writer, false, usize::MAX);
+        assert_eq!(walked.0.len(), 20);
+        let indexer = super::super::history_index::Indexer::open(&path).unwrap();
+        while indexer.step().unwrap() {}
+        for lag in [0, 5, 50] {
+            indexer
+                .conn
+                .execute(
+                    "UPDATE history_index.progress SET indexed_to=indexed_to-?",
+                    [lag],
+                )
+                .unwrap();
+            let reader =
+                Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+            for own in [false, true] {
+                let walked = pages(&writer, own, usize::MAX);
+                for looks in [1, 4, 20] {
+                    let (indexed, count) = pages(&reader, own, looks);
+                    assert_eq!(indexed, walked.0, "lag {lag}, looks {looks}");
+                    assert!(count > walked.1, "lag {lag}, looks {looks}: {count} pages");
+                }
+            }
+            indexer
+                .conn
+                .execute(
+                    "UPDATE history_index.progress SET indexed_to=indexed_to+?",
+                    [lag],
+                )
+                .unwrap();
+        }
+        drop((indexer, writer));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -28697,5 +29799,162 @@ mod tests {
         assert_eq!(planned_calls(anthropic), ["t1", "t2"]);
         let text = br#"{"role":"user","content":"plain"}"#;
         assert!(planned_calls(text).is_empty());
+    }
+
+    #[test]
+    fn identities_lru_preserves_hot_entries_past_capacity() {
+        let shared = Shared::default();
+        let make = |id: i64| {
+            Arc::new(Identity {
+                name: format!("b{id}"),
+                bot_id: id,
+                workspace: None,
+                allowed: None,
+                declared: Holding::default(),
+                chosen: None,
+                settings: Settings::default(),
+            })
+        };
+        let generation = shared.identity(1).unwrap_err();
+        let hot1 = make(1);
+        let hot2 = make(2);
+        shared.know(generation, hot1.clone());
+        shared.know(generation, hot2.clone());
+
+        // Fill past IDENTITIES with cold bots, touching hot1 periodically and
+        // hot2 once halfway through so both remain ahead of cold victims.
+        let total = (IDENTITIES as i64) + 500;
+        for id in 3..=total {
+            shared.know(generation, make(id));
+            if id % 1000 == 0 {
+                assert!(Arc::ptr_eq(&shared.identity(1).unwrap(), &hot1));
+            }
+            if id == (IDENTITIES as i64) / 2 {
+                assert!(Arc::ptr_eq(&shared.identity(2).unwrap(), &hot2));
+            }
+        }
+
+        // Both hot entries survive past 8,192 inserts; cold early entries were evicted.
+        assert!(Arc::ptr_eq(&shared.identity(1).unwrap(), &hot1));
+        assert!(Arc::ptr_eq(&shared.identity(2).unwrap(), &hot2));
+        assert!(shared.identity(3).is_err());
+        assert!(shared.identity(total).is_ok());
+
+        // Bounded size: known and slots stay capped at IDENTITIES, and
+        // removing + reinserting reuses free slots without growing slots.
+        {
+            let guard = shared.identities();
+            assert_eq!(guard.known.len(), IDENTITIES);
+            assert_eq!(guard.slots.len(), IDENTITIES);
+        }
+        shared.identity_changed(1);
+        shared.forget_changed();
+        assert!(shared.identity(1).is_err());
+        let next_gen = shared.identity(1).unwrap_err();
+        shared.know(next_gen, hot1.clone());
+        assert!(Arc::ptr_eq(&shared.identity(1).unwrap(), &hot1));
+        {
+            let guard = shared.identities();
+            assert_eq!(guard.known.len(), IDENTITIES);
+            assert_eq!(guard.slots.len(), IDENTITIES);
+            assert!(guard.free.is_empty());
+        }
+    }
+
+    #[test]
+    fn page_without_records_reads_shared_own_tool_list_once_per_digest() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let make = |name: &str| crate::tools::Declared {
+            name: name.into(),
+            description: format!("{name} tool"),
+            parameters: json!({"type":"object"}),
+            result: "ok".into(),
+            inherit: crate::tools::Inherit::All,
+            answered_by: None,
+            expire_ms: None,
+            grammar: None,
+            steps: false,
+            gate_daemon_steps: false,
+            yields: false,
+            kind: None,
+            description_sandboxed: None,
+            ends_turn: false,
+        };
+        let set_tools = ToolList::new(vec![make("shared_set")]).unwrap();
+        db.declare_set("core", &set_tools, true).unwrap();
+        let own_a = ToolList::new(vec![make("unique_own_a_for_dedup")]).unwrap();
+        let own_b = ToolList::new(vec![make("unique_own_b_for_dedup")]).unwrap();
+        let sets = vec!["core".to_owned()];
+        let tools = vec!["read".to_owned()];
+
+        fn make_binding<'a>(
+            declared: &'a ToolList,
+            sets: &'a [String],
+            tools: &'a [String],
+        ) -> Binding<'a> {
+            Binding {
+                provider: "openai",
+                family: Family::Responses,
+                model: "synthetic",
+                instructions: "test",
+                effort: None,
+                budget_tokens: None,
+                budget_counts: Default::default(),
+                tools,
+                created_by: None,
+                created_by_id: None,
+                compaction_instructions: None,
+                compaction_model: None,
+                fallback: None,
+                gate: None,
+                settings: Default::default(),
+                declared: Some(declared),
+                sets: Some(sets),
+                select: None,
+                request_id: None,
+                starts_line: false,
+                profile: None,
+            }
+        }
+
+        // Two bots (one per unique digest) vs twenty bots (ten per unique digest).
+        for i in 0..2 {
+            let own = if i == 0 { &own_a } else { &own_b };
+            db.create(&format!("a{i:02}"), None, make_binding(own, &sets, &tools))
+                .unwrap();
+        }
+        for i in 0..20 {
+            let own = if i % 2 == 0 { &own_a } else { &own_b };
+            db.create(&format!("b{i:02}"), None, make_binding(own, &sets, &tools))
+                .unwrap();
+        }
+        drop(own_a);
+        drop(own_b);
+
+        let sql = "SELECT tools FROM tool_lists WHERE digest=?";
+        let measure = |prefix: &str| {
+            let before = db
+                .conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let page = db
+                .list(None, 64, Some(prefix), false, None, false, None)
+                .unwrap();
+            let after = db
+                .conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            (page["bots"].as_array().unwrap().len(), after - before)
+        };
+
+        let (count_two, steps_two) = measure("a*");
+        let (count_twenty, steps_twenty) = measure("b*");
+        assert_eq!(count_two, 2);
+        assert_eq!(count_twenty, 20);
+        assert!(steps_two > 0, "expected SQLite lookup for uninterned lists");
+        // 20 bots sharing 2 digests execute the exact same tool_lists query work as 2 bots.
+        assert_eq!(steps_twenty, steps_two);
     }
 }

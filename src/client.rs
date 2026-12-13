@@ -635,26 +635,10 @@ fn parse(args: &[String]) -> Result<Options> {
             _ => options.positional.push(arg.clone()),
         }
     }
-    let explicit_store = store.is_some();
-    let home_store = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".agent").join("state.sqlite"));
-    options.store = match store.or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from)) {
-        Some(store) => store,
-        None => home_store
-            .clone()
-            .ok_or(Error::with("usage", "set --store, AGENT_STORE, or HOME"))?,
-    };
-    options.socket = match socket.or_else(|| {
-        if explicit_store {
-            None
-        } else {
-            std::env::var_os("AGENT_SOCKET").map(PathBuf::from)
-        }
-    }) {
-        Some(socket) => socket,
-        None => crate::client_path::default_socket(&options.store)?,
-    };
-    options.target = target(&options.store, &options.socket, home_store.as_deref());
+    let paths = crate::client_path::resolve(store, socket)?;
+    options.store = paths.store;
+    options.socket = paths.socket;
+    options.target = target(&options.store, &options.socket, paths.home_store.as_deref());
     if options.providers.is_empty() {
         options.providers =
             environment_providers(&|name| std::env::var(name).ok(), &|| Ok(config()?.provider))?;
@@ -837,6 +821,15 @@ impl Connection {
                 self.pending.push_back(message);
             }
         }
+    }
+    fn history_item(&mut self, bot: &str, node: i64) -> Result<Value> {
+        let mut read = self.request("history_items", json!({"bot":bot,"nodes":[node]}))?;
+        if let Some(error) = Error::reported(&read["items"][0]) {
+            return Err(error);
+        }
+        read.pointer_mut("/items/0/item")
+            .map(Value::take)
+            .ok_or(Error::new("daemon_protocol_mismatch"))
     }
     fn next_event(&mut self) -> Result<Value> {
         if let Some(event) = self.pending.pop_front() {
@@ -3076,7 +3069,7 @@ fn audit_line(row: &Value) -> String {
     format!(
         "{:>8} {} {} t{} {}{} {} {}/{}/{} by {} {} {} {}",
         row["id"],
-        utc(at),
+        agent_runtime::utc(at),
         word("bot"),
         row["turn"],
         word("call_id"),
@@ -3089,28 +3082,6 @@ fn audit_line(row: &Value) -> String {
         word("outcome"),
         ms,
         word("preview").replace(['\n', '\r'], " "),
-    )
-}
-
-/// `ms` since the epoch as UTC `YYYY-MM-DDTHH:MM:SSZ`.
-fn utc(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
     )
 }
 
@@ -3576,6 +3547,8 @@ enum Mode {
 struct Renderer {
     pretty: bool,
     color: bool,
+    /// After follow_live, text comes from deltas instead of history.
+    live: bool,
     mode: Mode,
     /// The item the text printed last belongs to: the next one is another
     /// message, printed apart.
@@ -3594,6 +3567,7 @@ impl Renderer {
         Self {
             pretty,
             color: terminal,
+            live: false,
             mode: Mode::Idle,
             item: None,
             turn,
@@ -3699,6 +3673,23 @@ impl Renderer {
         }
         let data = &event["data"];
         match event["event"].as_str().unwrap_or("") {
+            "follow_live" => self.live = true,
+            "message" if !self.live => {
+                let bot = event["bot"].as_str().unwrap_or("");
+                if let Some(node) = data["node"].as_i64() {
+                    match connection.history_item(bot, node) {
+                        Ok(item) => {
+                            for text in reply_text(&item) {
+                                self.print(Mode::Text, text);
+                            }
+                            self.flush();
+                        }
+                        Err(error) => {
+                            eprintln!("agent: cannot replay {bot} node {node}: {}", error.code)
+                        }
+                    }
+                }
+            }
             "text_delta" => {
                 let item = event["item"].as_u64();
                 if self.mode == Mode::Text && item != self.item {
@@ -3740,10 +3731,8 @@ impl Renderer {
             "tool_completed" => {
                 let bot = event["bot"].as_str().unwrap_or("");
                 if let Some(node) = data["node"].as_i64()
-                    && let Ok(read) =
-                        connection.request("history_items", json!({"bot":bot,"nodes":[node]}))
+                    && let Ok(item) = connection.history_item(bot, node)
                 {
-                    let item = &read["items"][0]["item"];
                     let output = item["output"]
                         .as_str()
                         .or_else(|| item["content"][0]["content"].as_str())
@@ -3791,6 +3780,20 @@ impl Renderer {
         }
         Ok(None)
     }
+}
+
+/// A saved reply's text blocks in either provider family. Reasoning and
+/// calls have message events too.
+fn reply_text(item: &Value) -> impl Iterator<Item = &str> {
+    item["content"]
+        .as_array()
+        .filter(|_| item["role"] == "assistant")
+        .into_iter()
+        .flatten()
+        .filter_map(|part| match part["type"].as_str() {
+            Some("output_text" | "text") => part["text"].as_str(),
+            _ => None,
+        })
 }
 
 /// Program status (OSC 7501) for a terminal: what the followed turn, or
@@ -4760,6 +4763,20 @@ mod tests {
         assert_eq!(long.len(), 32);
         assert!(long.starts_with(&format!("{}.", "a".repeat(15))));
         assert_ne!(long, id(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn replay_keeps_only_assistant_text_in_both_provider_families() {
+        let responses = json!({"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"One "},{"type":"output_text","text":"answer."}]});
+        let messages = json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"private"},{"type":"text","text":"One "},
+            {"type":"tool_use","name":"echo"},{"type":"text","text":"answer."}]});
+        for item in [responses, messages] {
+            assert_eq!(reply_text(&item).collect::<String>(), "One answer.");
+        }
+        let prompt = json!({"role":"user","content":[{"type":"text","text":"hello"}]});
+        assert_eq!(reply_text(&prompt).next(), None);
     }
 
     #[test]

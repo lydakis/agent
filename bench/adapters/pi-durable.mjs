@@ -117,7 +117,7 @@ async function submit(bot, requestId, prompt) {
     submission.wait(context).then(settled => emit({ event: 'turn_finished', turn: submission.id, data: {
       status: settled.status === 'done' ? 'completed' : 'failed', checkpoint: settled.answer ?? null } }));
   }
-  return { turn: submission.id, duplicate: existing?.id === submission.id };
+  return { message: submission.id, duplicate: existing?.id === submission.id };
 }
 
 const operations = {
@@ -129,7 +129,7 @@ const operations = {
     // its duplicate, and waits for it rather than racing its lookup.
     const key = JSON.stringify([bot, request_id]);
     const first = submitting.get(key);
-    if (first) return { turn: (await first).turn, duplicate: true };
+    if (first) return { message: (await first).message, duplicate: true };
     const started = submit(bot, request_id, prompt);
     submitting.set(key, started);
     try {

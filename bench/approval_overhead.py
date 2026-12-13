@@ -62,6 +62,7 @@ from pathlib import Path
 
 import psutil
 
+from .events import percentiles
 from .runtime_client import Client, serve_args
 from .socket_client import Connection
 from .synthetic_model import Model
@@ -87,11 +88,6 @@ def start():
     server.lock, server.flaky_seen = threading.Lock(), set()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f'http://127.0.0.1:{server.server_port}/v1'
-
-
-def percentile(values, fraction):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, round(len(ordered) * fraction) - 1))]
 
 
 def live_bytes(path):
@@ -243,7 +239,7 @@ def run(binary, arm, *, bots, turns, fsync=False):
     return {
         'arm': arm, 'bots': bots, 'turns': turns,
         'turns_per_s': round(count / wall, 1),
-        'latency_ms': {q: round(percentile(latency, f), 2) for q, f in (('p50', .5), ('p95', .95), ('p99', .99))},
+        'latency_ms': {k: round(v, 2) for k, v in percentiles(latency).items()},
         'daemon_cpu_ms_per_turn': round((cpu1.user + cpu1.system - cpu0.user - cpu0.system) * 1000 / count, 3),
         'jobs_per_turn': {k: round(v, 3) for k, v in sorted(jobs.items()) if round(v, 3)},
         'store_ms_per_turn': round(sum(worker_ms.values()), 3),
@@ -251,7 +247,7 @@ def run(binary, arm, *, bots, turns, fsync=False):
         'event_bytes_per_turn': round(event_bytes / count),
         'store_bytes_per_turn': round(store_bytes / count),
         'approver_bytes_per_turn': round(approver_bytes / count),
-        'waited_ms': {q: percentile(waited, f) for q, f in (('p50', .5), ('p95', .95))} if waited else None,
+        'waited_ms': percentiles(waited, (50, 95)) if waited else None,
     }
 
 
@@ -364,10 +360,10 @@ def run_socket(binary, arm, *, bots, turns):
     return {
         'arm': arm, 'bots': bots, 'turns': turns,
         'turns_per_s': round(count / wall, 1),
-        'latency_ms': {q: round(percentile(latency, f), 2) for q, f in (('p50', .5), ('p95', .95), ('p99', .99))},
+        'latency_ms': {k: round(v, 2) for k, v in percentiles(latency).items()},
         'daemon_cpu_ms_per_turn': round(cpu['daemon'] * 1000 / count, 3),
         'approver_cpu_ms_per_turn': round(cpu['approver'] * 1000 / count, 3) if 'approver' in cpu else None,
-        'judge_ms': {q: percentile(judge_ms, f) for q, f in (('p50', .5), ('p95', .95))} if judge_ms else None,
+        'judge_ms': percentiles(judge_ms, (50, 95)) if judge_ms else None,
         'jobs_per_turn': {k: round(v, 3) for k, v in sorted(jobs.items()) if round(v, 3)},
         'store_ms_per_turn': round(sum(worker_ms.values()), 3),
     }

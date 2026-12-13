@@ -365,10 +365,11 @@ pub fn name_agents(
     let mut lengths: Vec<usize> = set.iter().map(|name| name.len()).collect();
     lengths.sort_unstable_by(|a, b| b.cmp(a));
     lengths.dedup();
-    let mut before = String::new();
+    // What was said before, on this row and those before it: a card of
+    // thousands of rows adds to it, not copies it again for each row.
+    let mut said = String::new();
     let mut out = Vec::new();
     for row in rows {
-        let mut said = before.clone();
         let mut spans = Vec::new();
         let (style, alignment) = (row.style, row.alignment);
         for span in row.spans {
@@ -414,7 +415,8 @@ pub fn name_agents(
             said.push_str(&text);
         }
         // A row's last words may lead to a name the next row starts with.
-        before = format!("{} ", said.trim_end());
+        said.truncate(said.trim_end().len());
+        said.push(' ');
         let mut line = Line::from(spans).style(style);
         line.alignment = alignment;
         out.push(line);
@@ -426,6 +428,10 @@ pub fn name_agents(
 /// on `rows`.
 pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
     let mut links = Agents::new();
+    // Each name's bot, the first listed of a name taking it.
+    let bots: std::collections::HashMap<&str, &str> = (names.iter().rev())
+        .map(|(name, bot)| (name.as_str(), bot.as_str()))
+        .collect();
     for (y, row) in rows.iter().enumerate() {
         let mut column = 0;
         for span in &row.spans {
@@ -436,9 +442,9 @@ pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
             if span.style.fg == Some(Color::Blue)
                 && (!span.style.add_modifier.contains(Modifier::BOLD)
                     || span.style.sub_modifier.contains(Modifier::DIM))
-                && let Some((_, bot)) = names.iter().find(|(name, _)| *name == span.content)
+                && let Some(bot) = bots.get(span.content.as_ref())
             {
-                links.push((y, column as u16, (column + wide) as u16, bot.clone()));
+                links.push((y, column as u16, (column + wide) as u16, (*bot).to_owned()));
             }
             column += wide;
         }
@@ -522,7 +528,7 @@ pub fn file(workspace: &Path, word: &str) -> Option<String> {
 /// escapes read back as the path's own characters (an escaped `#` or
 /// `:12` is part of the name, not a line), its `#L…` line kept. An
 /// address on another host opens nothing.
-fn file_address(url: &str) -> Option<String> {
+pub(crate) fn file_address(url: &str) -> Option<String> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if !rest.starts_with('/') {
@@ -553,21 +559,56 @@ pub fn file_url(full: &Path) -> Option<String> {
     Some(url)
 }
 
-/// [`file`], with the line `word` names after the path, if any, as
+/// The inclusive, one-based lines named by a local file citation. Keep
+/// only the endpoints, however far apart (or past the preview) they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Citation {
+    pub first: usize,
+    pub last: usize,
+}
+
+impl Citation {
+    /// What follows `#L`. A malformed range opens the file without
+    /// marking an unrelated line.
+    pub fn parse(text: &str) -> Option<Self> {
+        let number = |s: &str| match s.as_bytes().first()? {
+            b'0'..=b'9' => s.parse::<usize>().ok(),
+            _ => None,
+        };
+        let (first, last) = match text.split_once("-L") {
+            Some((a, b)) => (number(a)?, number(b)?),
+            None => {
+                let line = number(text)?;
+                (line, line)
+            }
+        };
+        (first > 0 && first <= last).then_some(Self { first, last })
+    }
+}
+
+impl std::fmt::Display for Citation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.first)?;
+        if self.last != self.first {
+            write!(f, "-L{}", self.last)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`file`], with the lines `word` names after the path, if any, as
 /// `#L…`: where the full screen's preview of it opens.
 pub fn file_line(workspace: &Path, word: &str) -> Option<String> {
     let url = file(workspace, word)?;
-    let line = match word.split_once("#L") {
-        Some((_, line)) => line.split(|c: char| !c.is_ascii_digit()).next(),
-        None => {
-            let numbers: Vec<&str> = (word.rsplit(':'))
-                .take(2)
-                .take_while(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-                .collect();
-            numbers.last().copied()
-        }
+    let line = match word.split_once('#') {
+        Some((_, fragment)) => fragment.strip_prefix('L').and_then(Citation::parse),
+        None => (word.rsplit(':'))
+            .take(2)
+            .take_while(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .last()
+            .and_then(Citation::parse),
     };
-    Some(match line.filter(|line| !line.is_empty()) {
+    Some(match line {
         Some(line) => format!("{url}#L{line}"),
         None => url,
     })
@@ -596,7 +637,7 @@ fn run(row: &[&str], start: usize) -> usize {
 
 /// The address without what ends its sentence: trailing punctuation, and
 /// a closing bracket it does not open.
-fn trim(url: &str) -> String {
+pub(crate) fn trim(url: &str) -> String {
     let mut url = url.to_owned();
     while let Some(last) = url.chars().last() {
         let opens = |open| url.matches(open).count() >= url.matches(last).count();
@@ -942,10 +983,36 @@ mod tests {
             Some(format!("{main}#L12"))
         );
         assert_eq!(file_line(&dir, "src/main.rs:7"), Some(format!("{main}#L7")));
-        assert_eq!(
-            file_line(&dir, "src/main.rs#L40-L44"),
-            Some(format!("{main}#L40"))
-        );
+        let range = format!("{main}#L40-L44");
+        assert_eq!(file_line(&dir, "src/main.rs#L40-L44"), Some(range.clone()));
+        // Each part of a citation split across rows opens the same range.
+        let (buf, cut) = markdown("See [here](src/main.rs#L40-L44).", 16);
+        let linked = cells(&buf, &cut, |word| file_line(&dir, word));
+        let urls: Vec<_> = linked
+            .iter()
+            .filter_map(|(_, _, cell)| cell.symbol().strip_prefix("\x1b]8;;")?.split('\x1b').next())
+            .collect();
+        assert!(urls.len() >= 3, "{urls:?}");
+        assert!(urls.iter().all(|url| *url == range));
+        for invalid in [
+            "L0",
+            "L1-L0",
+            "L3-L2",
+            "L+2",
+            "L2-L",
+            "L2-L3x",
+            "L1-L18446744073709551616",
+            "L18446744073709551616",
+        ] {
+            assert_eq!(
+                file_line(&dir, &format!("src/main.rs#{invalid}")),
+                Some(main.clone())
+            );
+            assert_eq!(
+                opens(&format!("{main}#{invalid}"), 200),
+                [(2, main.clone())]
+            );
+        }
         assert_eq!(file_line(&dir, "src/main.rs"), Some(main.clone()));
         // A `file://` address opens when its file is there: escapes read
         // back as the name's own characters, its line kept.
@@ -960,6 +1027,7 @@ mod tests {
         );
         let local = format!("file://localhost{}/src/main.rs", dir.display());
         assert_eq!(opens(&local, 200), [(2, main.clone())]);
+        assert_eq!(opens(&format!("{local}#L40-L44."), 200), [(2, range)]);
         let gone = format!("file://{}/src/gone.rs", dir.display());
         assert!(opens(&format!("see {gone}"), 200).is_empty());
         assert!(opens(&format!("x{main}"), 200).is_empty(), "inside a word");
@@ -970,6 +1038,10 @@ mod tests {
         std::fs::write(dir.join("report#draft.md"), "").unwrap();
         let hashed = format!("file://{}/report%23draft.md", dir.display());
         assert_eq!(opens(&hashed, 200), [(2, hashed.clone())]);
+        assert_eq!(
+            opens(&format!("{hashed}#L2-L7"), 200),
+            [(2, format!("{hashed}#L2-L7"))]
+        );
         let colon = format!("file://{}/src/main.rs%3A12", dir.display());
         assert!(opens(&colon, 200).is_empty(), "no file is named main.rs:12");
         // A file's `'s` is no part of it, unless its name ends so.

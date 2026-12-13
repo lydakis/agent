@@ -31,7 +31,15 @@ pub enum FromWindow {
     Start(Box<Start>),
     Inject {
         text: String,
+        /// A turn's reply: one still waiting to be told when the person
+        /// types is dropped, as typing supersedes it.
+        #[serde(default)]
+        reply: bool,
     },
+    /// The person typed to the agent: the voice stops talking at once and
+    /// says nothing more until it hears the person, as Codex's typing
+    /// silences its voice.
+    Typed,
     ToolResult {
         id: String,
         content: String,
@@ -52,6 +60,9 @@ pub enum FromWindow {
         context: String,
     },
     Stop,
+    /// The local reader lost the frame boundary; close the session and report it.
+    #[serde(skip)]
+    InputError(String),
     #[serde(other)]
     Unknown,
 }
@@ -202,8 +213,14 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Closed => f.write_str("the pipe closed"),
+            ReadError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                f.write_str("the window closed in the middle of a voice frame")
+            }
             ReadError::Io(e) => write!(f, "reading a frame: {e}"),
-            ReadError::TooLong(len) => write!(f, "a frame of {len} bytes, past {MAX_FRAME}"),
+            ReadError::TooLong(len) => write!(
+                f,
+                "the window sent a {len}-byte voice frame (limit {MAX_FRAME})"
+            ),
             ReadError::Json(e) => write!(f, "a frame that is not one we know: {e}"),
         }
     }
@@ -212,11 +229,14 @@ impl std::fmt::Display for ReadError {
 /// The next frame's JSON, unread as any type.
 pub async fn read_raw<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, ReadError> {
     let mut len = [0u8; 4];
-    match reader.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(ReadError::Closed),
-        Err(e) => return Err(ReadError::Io(e)),
+    let got = reader.read(&mut len).await.map_err(ReadError::Io)?;
+    if got == 0 {
+        return Err(ReadError::Closed);
     }
+    reader
+        .read_exact(&mut len[got..])
+        .await
+        .map_err(ReadError::Io)?;
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_FRAME {
         return Err(ReadError::TooLong(len));
@@ -332,10 +352,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_past_the_limit_is_refused_unread() {
-        let bytes = ((MAX_FRAME + 1) as u32).to_be_bytes();
+        let mut bytes = ((MAX_FRAME + 1) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"body");
+        let mut reader = bytes.as_slice();
         assert!(matches!(
-            read::<_, FromWindow>(&mut bytes.as_slice()).await,
+            read::<_, FromWindow>(&mut reader).await,
             Err(ReadError::TooLong(_))
         ));
+        assert_eq!(reader, b"body");
     }
 }

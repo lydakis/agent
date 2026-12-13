@@ -22,6 +22,17 @@ adapter dependencies are pinned in `bench/adapters/package.json` and its pnpm
 lockfile. These are benchmark dependencies, not a selection of the product runtime.
 No profiler is installed globally and no model credentials are needed.
 
+## Reading nearest-rank percentiles
+
+For a field labeled p50, p90, p95 or p99, sort the samples from smallest to
+largest and take rank `ceil(count × percent / 100)`, counting from one.
+For example, with 99 reads at 10 ms and one at 1,000 ms, p99 is 10 ms and
+the maximum is 1,000 ms. With two samples, p50 is the lower one. A median
+across runs still averages the two middle values for an even count.
+
+Earlier reports used different percentile rules. For comparisons, measure
+both builds with the same version of the benchmark driver.
+
 ## Run and compare
 
 Run from the repository root on macOS or Linux with Python 3.11 or later
@@ -459,7 +470,10 @@ environment and is never printed or stored.
   --out .local/bench/fleet-sonnet-32
 ```
 
-Results are `live_fleet_v1` records with the binary hash. See
+Results are `live_fleet_v1` records with the binary hash. The warmup and
+measured bots all receive `--reasoning` as their CLI effort. Started turns
+count toward overlap until they finish. Only finished turns contribute
+latency. See
 [LIVE_FLEET.md](LIVE_FLEET.md) for the recorded runs and their limits.
 
 ## The 10,000-bot shape
@@ -484,17 +498,35 @@ for completions. Positive values cap outstanding submissions at that value.
 Earlier screens using zero incorrectly serialized submissions; discard those
 zero-limit runs as concurrency evidence. This is a driver correction.
 
-Results use `fleet_screen_v4`: `completed` counts only successful turns,
+The burst waits for all bots by default. Set `--burst-timeout SECONDS` to
+limit the burst, including submissions and retries. The clock starts after
+bot creation. A submission already sent can take time to acknowledge, and
+shutdown takes additional time. Only finishes received before the deadline
+count toward results.
+
+With a timeout set, `phases.burst` in `result.json` includes `timeout_s`,
+`timed_out`, an `unfinished` map from bot to accepted message number, and
+an `unsubmitted` list of bots still waiting for admission. Neither group
+counts as failed. Latencies are null if nothing finished. On timeout the
+driver skips parking and restart, shuts down the daemon, writes the report
+and exits with status 1. Reopening the store can resume unfinished turns
+and incur provider charges.
+
+Results use `fleet_screen_v5`. The `completed` field counts only successful turns,
 `failed` counts all other terminal outcomes, and `finished` is their sum.
 `turns_per_second` measures successful work; `finished_per_second` includes
 failures. Latency runs from immediately before an accepted submission to the
 controller reader's receipt of its terminal event, including submission
 acknowledgment time and excluding later batch-processing delay. Percentiles
-include all finished outcomes. Earlier v1/v2 latency numbers used batch
-processing time and are not comparable to this boundary. The v4 restart phase
+include all finished outcomes. The controller counts `peak_in_flight` before
+draining each batch of replies. It measures accepted submissions awaiting
+processing, which can exceed simultaneous provider requests.
+Earlier v1/v2 latency numbers used batch
+processing time and are not comparable to this boundary. The v5 restart phase
 holds `min(bots, max-active)` turns open (all bots when the limit is zero),
 waits for process exit before reopening the store, and verifies that every
-submitted bot recovered as interrupted. It works with a single bot and is
+turn held open at the kill continues to completion. Version 4 expected
+interrupted turns. It works with a single bot and is
 independent of reply latency. Its controlled recovery workload differs from
 v1–v3, which tried to kill after half the fleet finished; do not compare their
 restart timings as matched work. Earlier v1 captures named all finished turns
@@ -556,10 +588,25 @@ the pacer, as Bedrock does.
 one daemon against a real provider, resubmitting each bot as soon as its turn
 finishes whatever the outcome. It records completed and failed turns by error
 code per 30 s window with latency percentiles, daemon RSS, threads, and open
-files every 10 s, store growth, and token totals from the turn records.
+files every 10 s, and store growth. The reader timestamps completions, so
+time spent processing earlier replies does not affect the window or latency.
+The last window uses its actual duration. A refused submission ends the run
+because it has no completion event. Fleet, sustained and soak runs use
+nearest-rank percentiles.
+
+At the end of `--minutes` the driver shuts down the daemon without waiting
+for outstanding turns to finish. Only finishes received before the cutoff
+count. The `unfinished` object maps each remaining bot to its message number.
+These turns do not count as failures. The store keeps their history, and
+reopening it can resume work and incur provider charges. After shutdown the
+driver reads `totals` from turns that finished within the window.
+`--keep-turns` prunes older events and tool records. The turn rows used for
+these totals stay in the store.
+
 `--context-items` (default 8) keeps requests the same size as histories grow.
-Paid and explicitly invoked; results are `sustained_v1` records with the
-binary hash. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
+This paid check runs only when invoked. Results use `sustained_v2` and
+include the binary hash. The older `sustained_v1` runs waited for outstanding
+turns and could include later finishes. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
 
 ```sh
 .local/venv/bin/python -m bench.sustained --bots 64 --minutes 5 \
@@ -580,6 +627,198 @@ match exact plan steps. One-time migrations are excluded. The summary reports
 the Python interpreter's SQLite version, which can differ from the daemon's
 bundled SQLite. This is a plan check, not a runtime timing benchmark. Open a
 copy of a store once with the current binary to migrate it before auditing.
+
+## The quiet window's socket
+
+In `bench.sonny_screen`, “quiet” means the fleet's turns belong to other
+agents. The screen still counts **all** requests and socket bytes from
+after the opening CPU lull, two seconds and the window check (O) through the
+check after the load and sampler (E). Neither check proves the window has
+finished opening. The existing Perf comparison still uses those full counts
+and the sampler's duration. Keep both rounds, including unmatched workloads,
+warnings and incomplete diagnostics.
+
+The additional `window.socket` record uses the same Tap. These are bytes of
+lines intercepted at the proxy, including LF, before forwarding, not disk I/O
+or evidence that the client consumed them. A line belongs to the interval
+in which the proxy counted it, not when its first byte arrived. Marks and
+lines are ordered by the proxy loop, even when timestamps tie. Each link
+matches its own request IDs. The record separates replies (including errors)
+to earlier and new requests from notifications. A follow response does not
+mean its stream is live. Categories use only fixed labels, never the names,
+IDs or message contents. Successful replies over 16 KiB are counted by the
+daemon's canonical envelope prefix and line ending, not by decoding their
+bodies; `prefix_only` counts these from launch. This assumes the daemon's
+own encoding (one field per key), not arbitrary input or body validation.
+Event labels describe explicit `following` or, absent that, the marker or
+source bot; a source alone does not identify a subscription.
+For decoded `related` notifications, the fixed `related.margin_ready` bucket
+counts `data.kind == "sonny.margin.ready"`; the mutually exclusive
+`related` bucket counts the rest. The host can write this marker even on
+histories with no margin calls. Count each delivery, not distinct relations.
+Neither a marker nor a `relate` or `relations` reply proves which process
+originated a change or whether the indirect work is over. Large events
+outside the decode limit remain unclassified and invalidate the split.
+
+`to_drain` ends **after** the final reply to requests outstanding at O (D).
+If there were none, D is O. `after_drain` is the remainder through E, not
+a new run or an idle guarantee. Later traffic, including events and further
+requests, counts wherever it falls. Missing or ambiguous matches, invalid
+framing, a tracking overflow (4,096 pending), failed count reconciliation
+or no remaining interval leave the split unavailable. Retain the original
+totals, reasons and pending counts at both ends; an outstanding opening
+request is censored at E, not assigned a zero wait.
+
+Compare totals alongside elapsed times. Later D selects a shorter, different
+mix of work. Each batch spans the existing submission through the paged poll
+that saw no running or queued tasks, or timed out. `past_idle_poll` counts
+accepted submissions that passed this observation, not individual successful
+turns. Compare offered, accepted and observed work; never assign batches
+crossing D to either side. Above 1,024 batches only totals are kept.
+Derive request and sent-byte rates from each interval's totals and elapsed
+nanoseconds. The socket and CPU sampler have different boundaries. Report
+Sonny CPU and RSS for the full sample only. Observer thread CPU and total
+and maximum hook wall time include launch through E, excluding ordinary
+Tap request parsing and forwarding. Inspect these and both mark queue
+delays: classification can delay forwarding
+and shift both the opening boundary and fleet throughput. These costs do not
+bound indirect scheduling effects. Do not infer a timing change from the
+diagnostic without a matched observer-on/off calibration.
+
+## Store growth
+
+A plan check cannot see a read that is indexed and still walks more rows as
+the store grows. `bench.store_growth` counts instead: a real Sonny window
+on a store at N and at 4 times N takes the same steps (open a lead,
+Projects, switch lead, `/status`, scroll back, type, sit idle), and for each
+step it records the requests the window made by op, the bytes it was sent,
+and the SQLite virtual machine steps of every statement the daemon ran
+(`src/counted.rs`, a test in the daemon's binary that serves with each
+statement's steps counted). It fails when a measure grows from N to 4N that
+`KNOWN` does not name, when a known one grows past its recorded ratio by a
+quarter or stops growing (so the list stays true), and when the window asks
+for an op `DECLARED` does not hold. There is no millisecond threshold.
+The Perf workflow runs it on every pull request that touches `src/` or
+`sonny/`.
+
+The counted run reports the **first window** separately, from opening it
+through its original display, CPU lull and close. It keeps elapsed seconds,
+window request counts and bytes, and daemon-wide SQLite steps. A second
+interval retains any work between that boundary and the measured window.
+Both intervals and the measured lead step report item and lineage statement
+counts as `[runs, VM steps, most steps in one run]`. The tap sees the
+window's connections, not the companions' direct connections. The SQL
+counter sees both; a statement shape does not identify its caller.
+The tap and SQL snapshots are not atomic. In particular, the lead's
+SQL interval starts at the end of Projects, including the down arrow and
+the next half second. Its window request and byte counts start at Enter.
+The lead's display time ends when the conversation shows, before settling.
+
+This separation matters: [a hosted run](https://github.com/lydakis/agent/actions/runs/49047954316/job/150869831015)
+counted 12,157,037 steps switching leads on the store axis, including
+4,465,369 item and 2,676,014 lineage steps. SQL consistent with initial
+tool-host work appeared in the same interval. This does not attribute all
+the growth, or explain the extra 403,025 window bytes compared with the
+[previous run](https://github.com/lydakis/agent/actions/runs/49033097466/job/150821501661).
+
+The next window is **warmed**, not another cold start. A fresh tool host
+must report a config pass over every fixture bot, none busy or failed.
+The transition records each such pass, including how many agents needed
+configuring (zero is valid).
+Independently the store must record its migrations: asks and flags,
+margin, tool sets, retired question files and, when the host has a home,
+reactions. Update the witness when these retire. Missing evidence after
+120 seconds, a failed pass or a detected host restart invalidates the
+sample. No completion of follow replay or later background work is
+inferred. The gate counts any such work that lands in a measured step.
+
+Which calls land in a step can move with scheduling. On the same startup
+code the small store made 6, 7 or 8 `bots` requests while the store four
+times its size made 14. At 6→14 the measured ratio exceeds the existing
+1.86 × 1.25 bound. The old totals cannot identify the varying call.
+The counted start now retains the op counts and bytes at the original
+boundary (conversation, composer and quiet CPU). The readiness flags
+are read separately just **after** that snapshot. The step waits for the
+idle status bar and store-wide startup reads before advancing to Projects.
+On this fixture one connection must finish the fleet, active and flagged
+walks, in any order, each through its terminal page. The tap correlates
+replies by connection and request id. It emits counts by request shape,
+not rows or cursors. Missing or broken evidence fails the run. The gate
+still counts every request through the end of the step; the diagnostic
+never subtracts a call or raises a bound. This is not proof of quiescence
+of every background task. The separate timed run retains its original
+display boundary.
+
+[One counted run](https://github.com/lydakis/agent/actions/runs/49073642163/job/150952628649)
+still failed at 6→15. All five warmups and seed walks completed. Six extra
+fleet pages were expected; the rest were two project requests and one
+named read. The original cut saw 6→13, before the large window's idle
+bar was observed. These totals cannot distinguish a full project listing
+from checking which agents still run, or tell when the submitted turn ended.
+
+The optional `startup.trace` splits only project and named reads. Each
+`reads` row counts **[through original, later, before idle, at/after idle]**:
+two views of the same calls, not four disjoint buckets. A link is labelled
+by an observed project follow or seed walk, not a caller identity. The
+idle observation is the terminal's monotonic chunk timestamp, or the
+initial screen check's time if it already shows idle. The tap on another
+thread uses the same monotonic clock at the trace hook: after decoding a
+request and before decoding a reply, before forwarding either. `submit`
+groups wire origins into fixed labels, never inferred from prompt text.
+`arrival` compares the observed submit request with idle. `finish` compares
+the first matching terminal event on that link with idle, requiring a
+fresh submit reply opening that turn for the fixture lead. Either can be
+unknown. `idle` distinguishes `pre_submit`, `between`, `post_terminal` and
+`unknown` (including timestamp ties). This is observation order, not daemon
+time, successful completion or proof the frame reflected the event.
+`answers` counts observed active and named page results.
+`active_after_idle_lead` counts the next project
+active request after a named reply containing only the lead with no
+running turn, by response, on that link. Even an empty result does not
+prove a request was redundant.
+
+`unknown` lists diagnostic gaps, **not product failures**. For example,
+an unobserved finish may be outside the interval or a queued submission
+may have opened no turn. The trace records at most 128 requests and 128
+distinct terminal turns; it skips decoding replies over 16 KiB, using
+only a standard success header to recognize an oversized reply. These
+limits never cap the tap or the required walk checks. `hooks` reports
+calls, total and maximum elapsed ns and total thread CPU ns inside the
+added request/reply callbacks. This includes some clock work, excludes
+the outer dispatch, original snapshot marker and final report, and is
+not the difference from an uninstrumented run. The trace may itself move
+work across a cut; subtract nothing. No new wait, probe, store or
+measurement step is added. All original readiness checks and gates
+remain in force even if the trace is incomplete.
+
+The stores come from `bench.store_gen`: a seed grown by the daemon itself
+(projects with a lead and tasks, the synthetic model's replies, asks
+answered and closed), then copied in SQL with every id moved, along one
+axis at a time: each lead's history stacked onto its own end (depths,
+running totals and skip pointers carried on), each project's agents
+copied, or the whole store copied as more projects. The same check grows
+N with the daemon alone and fails where its counts differ from the
+generated N's, so the generator stays honest as the schema moves.
+`bench/load_profile.json` holds the shape of a heavy box (counts and
+distributions only).
+
+For a standalone `bench.store_gen` invocation, name a **new** `--root`:
+the project folders stay there, not in the seed daemon's temporary home.
+Give it an unused output path. It refuses the store, its history index,
+either set of SQLite sidecars, the store lock, exit files and index move
+record if already there. Use a private folder, not one being written
+concurrently. An explicit `--seeds` reuses a regular seed file, copying
+it to the new output and rebinding the copy's workspaces to this root.
+
+`bench.large_store` runs the same steps timed, on a store the profile's
+size and on one 3 times it (`--deep` makes each lead's history 3 times as
+long too; `--scale` shrinks everything to try it). It warns and never
+fails, and runs only by hand: the full size needs tens of gigabytes.
+
+The window's key-to-paint under the profile's busiest event rate is
+`cargo test --release -p sonny --bin sonny key_to_paint -- --ignored --nocapture`:
+per key, the milliseconds to its paint, the events told between, the
+frames drawn and the cells they changed.
 
 ## Long history probe
 
@@ -906,6 +1145,52 @@ groups include the admitted turns' own start-up jobs. One warmup and three
 measured runs are the default. Alternate builds, and compare them under the
 same durability settings; a burst on one connection is not the same arrival
 pattern as many clients, and this is not a capacity measurement.
+
+## Mixed Sonny session
+
+From the repository root with Python 3.11+ and `bench/requirements.txt` installed:
+
+```sh
+cargo build --locked --release -p agent-runtime -p sonny --bin agent --bin sonny
+python3 -m bench.mixed_session --build .local/target/release --smoke
+python3 -m bench.mixed_session --build .local/target/release > .local/mixed.json
+```
+
+This creates a fresh temporary UI fleet with one turn per stored bot,
+including closed tasks. Two leads get 24 additional synthetic turns each.
+One Sonny PTY alternates between them 100 times through Projects while
+another shows /sky. The default is 5,000 bots (`--size 10000` for more).
+Smoke uses 50 bots, four extra turns per lead, eight workers and six switches.
+
+Workers run outside the two foreground projects so task notifications
+do not scroll the expected reply out of view. All 64 workers must reach the loopback provider before the first batch
+is released. Each bot then gets another delayed reply (200–360 ms) after
+its previous result is observed. Initial concurrency is verified, ongoing
+concurrency varies. Halfway through, a socket follower of one worker
+disconnects across a submission and resumes from its last durable cursor.
+The report compares that bot's observed events with replay and checks
+accepted and finished events against submitted turn IDs. This covers
+one follower, not Sonny connection recovery or the whole fleet.
+Counts include the initial batch and the final drain. Unfinished handles
+are those still pending after a ten-second drain budget. Failures,
+unfinished work or a failed audit give a nonzero exit.
+
+The PTY reader timestamps the chunk that first shows each expected
+change on the emulated screen. Each switch contributes one sample to
+each of three independent timings.
+
+- `projects_ms` runs from Left to Projects showing the current lead highlighted.
+- `selected_ms` runs from Down or Up to the destination being highlighted.
+- `switch_ms` runs from Enter to the destination's newest reply with Projects closed.
+
+`key_ms` runs from each typed key to the exact composer prefix. Clearing
+text and the reconnect barrier are outside these latency samples.
+CPU seconds and maximum RSS sampled once per
+switch are per process over the interactive interval, excluding setup
+and drain. The Python provider and screen readers share the machine.
+These are synthetic end-to-end observations, without physical display
+timing or internal event-loop probes. Compare identical driver versions,
+profiles and machines. Smoke tails are usually the maximum.
 
 ## Mixed-workload soak
 

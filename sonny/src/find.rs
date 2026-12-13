@@ -332,8 +332,13 @@ mod tests {
         assert_eq!(cursor, (9, 0));
         // All of it on the band, edge to edge.
         assert!(styles.iter().all(|s| s.bg == Some(crate::look::BAND)));
-        // `find` and the count muted; the words in ink.
-        assert!(styles[0].add_modifier.contains(Modifier::DIM));
+        // The label is bold in a plain terminal and muted in color.
+        let label = if crate::look::no_color() {
+            Modifier::BOLD
+        } else {
+            Modifier::DIM
+        };
+        assert!(styles[0].add_modifier.contains(label));
         assert!(!styles[5].add_modifier.contains(Modifier::DIM));
         assert!(styles[25].add_modifier.contains(Modifier::DIM));
     }

@@ -35,6 +35,9 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from bench.events import nearest_rank  # noqa: E402
+
 
 class Conn:
     def __init__(self, path):
@@ -378,7 +381,7 @@ def report(out):
         echo = sorted(phase.get('echo_ms') or [])
         result.append({'phase': phase['phase'], 'minutes': round(minutes, 2), 'rows': rows,
                        'launches': spawned.most_common(20),
-                       'echo_ms': {'n': len(echo), 'p50': echo[len(echo) // 2] if echo else None,
+                       'echo_ms': {'n': len(echo), 'p50': nearest_rank(echo, 50),
                                    'max': echo[-1] if echo else None}})
     (out / 'report.json').write_text(json.dumps(result, indent=1))
     for phase in result:

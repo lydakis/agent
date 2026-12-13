@@ -148,6 +148,12 @@ pub fn beat(since: Duration) -> bool {
     since < BEAT * BEATS && since.as_millis() % BEAT.as_millis() < BEAT_ON.as_millis()
 }
 
+/// Whether a pulse that began `since` ago is still beating, on a beat
+/// or between two.
+pub fn beating(since: Duration) -> bool {
+    since < BEAT * BEATS
+}
+
 /// A count that pulses once each time it rises, as what needs the person
 /// does when something new comes to need them; steady as it falls or holds.
 #[derive(Clone, Copy, Default)]

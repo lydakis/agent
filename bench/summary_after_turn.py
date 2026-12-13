@@ -23,13 +23,13 @@ either build.
 """
 import argparse
 import json
-import statistics
 import tempfile
 import time
 from pathlib import Path
 
 import psutil
 
+from .events import nearest_rank
 from .runtime_client import Client
 from .synthetic_model import start
 
@@ -77,8 +77,8 @@ def lead(binary, turns, summary_ms, context_bytes, reply_bytes, gap_ms):
     return {'turns': turns, 'summaries': summaries, 'summary_ms': summary_ms, 'gap_ms': gap_ms,
             'context_bytes': context_bytes,
             'turns_held': len(held), 'held_ms_total': round(sum(held)),
-            'wait_ms_p50': round(statistics.median(waits), 1), 'wait_ms_max': round(max(waits), 1),
-            'turn_ms_p50': round(statistics.median(ends), 1), 'turn_ms_max': round(max(ends), 1)}
+            'wait_ms_p50': round(nearest_rank(sorted(waits), 50), 1), 'wait_ms_max': round(max(waits), 1),
+            'turn_ms_p50': round(nearest_rank(sorted(ends), 50), 1), 'turn_ms_max': round(max(ends), 1)}
 
 
 def fleet(binary, bots, summary_ms):

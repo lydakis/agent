@@ -26,8 +26,6 @@ each, the turns the busy bots finished, and the store's own counts.
 import argparse
 import json
 import shutil
-import socket
-import statistics
 import sys
 import tempfile
 import threading
@@ -35,6 +33,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.events import nearest_rank  # noqa: E402
 from bench.runtime_client import serve_args  # noqa: E402
 from bench.socket_client import Connection  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
@@ -66,8 +65,8 @@ def summary(waits):
     if not waits:
         return {'count': 0}
     waits = sorted(waits)
-    return {'count': len(waits), 'p50_ms': round(statistics.median(waits) * 1000, 1),
-            'p99_ms': round(waits[min(len(waits) - 1, int(len(waits) * .99))] * 1000, 1),
+    return {'count': len(waits), 'p50_ms': round(nearest_rank(waits, 50) * 1000, 1),
+            'p99_ms': round(nearest_rank(waits, 99) * 1000, 1),
             'max_ms': round(waits[-1] * 1000, 1)}
 
 

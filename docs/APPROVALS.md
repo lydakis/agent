@@ -534,10 +534,10 @@ measurements 2, 4 and 5 below and its part of what was built.
   about 11 ms on an idle Mac; the call's start after resuming is a commit it
   makes anyway. A parked turn then costs a store row and a registry entry
   ([parked turns](DAEMON_MEASUREMENTS.md#parked-turns)). A wait longer
-  than the prompt-cache TTL (5 minutes by default, `--cache-ttl 1h`) means
-  the next model call writes the cache again. Keeping it warm through a
-  parked wait is the same open question as parked `wait` turns (NEXT.md
-  item 42).
+  than the prompt-cache lifetime means the next model call writes the
+  cache again. The daemon sends no requests to keep the cache warm during
+  a wait. For Claude, Sonny and the CLI request an hour where supported.
+  See [the Anthropic cache lifetime](RUST_PROTOTYPE.md#the-anthropic-cache-lifetime).
 
 **Tool mix in the Harbor trials (measured).** This measured the earlier
 draft, with rules in front of Jev; it shows what rules would have saved.

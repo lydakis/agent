@@ -619,7 +619,7 @@ class AcpTests(ModelFixture):
         self.assertEqual((effort['configId'], effort['category'], effort['currentValue']),
                          ('effort', 'thought_level', 'default'))
         self.assertEqual([c['value'] for c in effort['options']],
-                         ['default', 'low', 'medium', 'high', 'xhigh'])
+                         ['default', 'low', 'medium', 'high', 'xhigh', 'max'])
         # A speed as an effort: before there is a lead, every tier.
         self.assertEqual((speed['configId'], speed['category'], speed['currentValue']),
                          ('speed', 'speed', 'default'))
@@ -652,13 +652,13 @@ class AcpTests(ModelFixture):
         self.assertEqual(self.daemon.request('inspect', bot='calc.lead')['result']['model'], 'synthetic-model')
         # An effort the family takes, at once too; one it does not is refused.
         refused, _ = thread.answer_of(thread.ask('session/set_config_option', {
-            'sessionId': session, 'configId': 'effort', 'type': 'id', 'value': 'max'}))
+            'sessionId': session, 'configId': 'effort', 'type': 'id', 'value': 'ultra'}))
         self.assertEqual(refused['error']['code'], -32602)
         raised, _ = thread.answer_of(thread.ask('session/set_config_option', {
-            'sessionId': session, 'configId': 'effort', 'type': 'id', 'value': 'high'}))
-        self.assertEqual(raised['result']['configOptions'][1]['currentValue'], 'high')
+            'sessionId': session, 'configId': 'effort', 'type': 'id', 'value': 'max'}))
+        self.assertEqual(raised['result']['configOptions'][1]['currentValue'], 'max')
         lead = self.daemon.request('inspect', bot='calc.lead')['result']
-        self.assertEqual((lead['model'], lead['effort']), ('synthetic-model', 'high'))
+        self.assertEqual((lead['model'], lead['effort']), ('synthetic-model', 'max'))
         # A tier its model does not serve is refused; standard is taken.
         refused, _ = thread.answer_of(thread.ask('session/set_config_option', {
             'sessionId': session, 'configId': 'speed', 'type': 'id', 'value': 'fast'}))
@@ -677,7 +677,7 @@ class AcpTests(ModelFixture):
                                                                     'prompt': self.wrapped('again')}), again)
         self.assertEqual(end['stopReason'], 'end_turn', answered)
         lead = self.daemon.request('inspect', bot='calc.lead')['result']
-        self.assertEqual((lead['model'], lead['effort']), ('synthetic-model', 'high'))
+        self.assertEqual((lead['model'], lead['effort']), ('synthetic-model', 'max'))
         made = self.daemon.request('inspect', bot='calc.lead.again')['result']
         self.assertEqual((made['model'], made['effort'], made['settings']['speed']), ('other-model', 'low', 'fast'))
         # A thread whose first words are `/switch NAME` is that lead, and one

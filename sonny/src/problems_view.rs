@@ -10,6 +10,7 @@
 //! moves while the page is open. The file is read off the screen thread
 //! as the page opens, and again only when a report comes
 //! ([`View::again`]), never on a timer.
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -93,6 +94,11 @@ pub struct View {
     reading: bool,
     wanted: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Bumped whenever the view's state changes, so [`View::fresh`] skips
+    /// rebuilding the card on frames where nothing moved.
+    changed: u64,
+    /// `(width, changed, tick, reading_phase)` last drawn.
+    drawn: Option<(usize, u64, i64, Option<u64>)>,
 }
 
 impl View {
@@ -133,7 +139,26 @@ impl View {
             reading: false,
             wanted: false,
             wake,
+            changed: 0,
+            drawn: None,
         }
+    }
+
+    /// Whether the card at `width` and `now_ms` differs from the one last drawn.
+    pub fn fresh(&mut self, width: usize, now_ms: i64) -> bool {
+        let waiting = self.read.is_none().then(|| reading::phase(self.asked));
+        let sub_minute = self.reports.iter().any(|report| {
+            now_ms - report.last_ms < 60_000
+                || (report.count > 1 && now_ms - report.first_ms < 60_000)
+        });
+        let tick = match sub_minute {
+            true => now_ms / 1_000,
+            false => now_ms / 60_000,
+        };
+        let now = (width, self.changed, tick, waiting);
+        let fresh = self.drawn != Some(now);
+        self.drawn = Some(now);
+        fresh
     }
 
     /// Read the reports again, as one came: off the screen thread.
@@ -169,6 +194,7 @@ impl View {
     /// report; a later one changes each report in its place, and puts one
     /// not read before at the top of New, so no row moves.
     fn landed(&mut self, read: Read) {
+        self.changed = self.changed.wrapping_add(1);
         let (reports, seen) = match read {
             Ok(read) => read,
             Err(why) => {
@@ -195,15 +221,28 @@ impl View {
             return;
         }
         let mut came = Vec::new();
-        for report in reports {
-            let known = (self.reports.iter_mut())
-                .find(|kept| kept.agent == report.agent && kept.problem == report.problem);
-            match known {
-                Some(kept) => *kept = report,
-                None => {
-                    self.reports.push(report);
-                    came.push(self.reports.len() - 1);
-                }
+        // Keep each report in its original slot, which the pick and page
+        // refer to. Borrow the keys for this read before replacing the rows.
+        let mut slots = HashMap::with_capacity(reports.len());
+        for (at, report) in self.reports.iter().enumerate() {
+            slots.entry((&report.agent, &report.problem)).or_insert(at);
+        }
+        let mut updates = Vec::with_capacity(reports.len());
+        for report in &reports {
+            let at = slots
+                .entry((&report.agent, &report.problem))
+                .or_insert_with(|| {
+                    let at = self.reports.len() + came.len();
+                    came.push(at);
+                    at
+                });
+            updates.push(*at);
+        }
+        for (at, report) in updates.into_iter().zip(reports) {
+            if at == self.reports.len() {
+                self.reports.push(report);
+            } else {
+                self.reports[at] = report;
             }
         }
         came.sort_by_key(|at| std::cmp::Reverse(self.reports[*at].last_ms));
@@ -329,6 +368,7 @@ impl View {
         };
         find.paste(text);
         self.first();
+        self.changed = self.changed.wrapping_add(1);
         true
     }
 
@@ -340,10 +380,15 @@ impl View {
     /// Back from a report's page to the list, as `←` there and the title's
     /// `‹` go. Whether there was one to leave.
     pub fn back(&mut self) -> bool {
-        self.page.take().is_some()
+        let left = self.page.take().is_some();
+        if left {
+            self.changed = self.changed.wrapping_add(1);
+        }
+        left
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Key {
+        self.changed = self.changed.wrapping_add(1);
         self.notice = None;
         if self.page.is_none() {
             if let Some(find) = &mut self.finding {
@@ -494,6 +539,7 @@ impl View {
     /// heading and report shown, in order): a heading opens or folds, a
     /// report opens as a page, as `/memory`'s rows do.
     pub fn click(&mut self, at: usize) {
+        self.changed = self.changed.wrapping_add(1);
         self.notice = None;
         let Some(item) = self.items().get(at).copied() else {
             return;

@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from .runtime_client import Client, number, serve_args
+from .runtime_client import Client, serve_args
 from .targets import clean_env
 
 
@@ -83,10 +83,12 @@ class Connection:
 
 
 class SocketClient:
-    def __init__(self, binary, path, url, tools, extra=(), settings=None, env=None):
+    def __init__(self, binary, path, url, tools, extra=(), settings=None, env=None, socket_path=None):
         # Keep AF_UNIX paths short even in deep remote snapshot directories.
         self.directory = tempfile.TemporaryDirectory(prefix='agent-bench-', dir='/tmp')
-        self.socket_path = Path(self.directory.name) / 'daemon.sock'
+        # A daemon started again where the one before it listened, so the
+        # clients that follow it connect again.
+        self.socket_path = socket_path or Path(self.directory.name) / 'daemon.sock'
         self.followers, self.turns = {}, {}
         self.control = None
         self.process = subprocess.Popen(
@@ -123,7 +125,7 @@ class SocketClient:
             assert 'result' in follower.request('follow', bot=bot, after=0)
             follower.receive(lambda e: e.get('event') == 'follow_live')
         if op == 'submit':
-            self.turns[number(response['result'])] = params['bot']
+            self.turns[response['result']['message']] = params['bot']
         return response
 
     def finished(self, turn, timeout=5):

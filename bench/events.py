@@ -1,15 +1,17 @@
 """Bounded validation of synthetic workload events and observer-side timings."""
 
-import math
 import re
 
 
-def percentiles(values):
-    if not values:
-        return {"p50": None, "p95": None, "p99": None}
+def nearest_rank(ordered, p):
+    """Percentile p (1 through 100) of ascending samples, or None if empty."""
+    # ceil(n * p / 100) - 1 in zero-based indexing.
+    return ordered[(len(ordered) * p - 1) // 100] if ordered else None
+
+
+def percentiles(values, ranks=(50, 95, 99)):
     ordered = sorted(values)
-    return {f"p{p}": ordered[max(0, math.ceil(len(ordered) * p / 100) - 1)]
-            for p in (50, 95, 99)}
+    return {f"p{p}": nearest_rank(ordered, p) for p in ranks}
 
 
 class Events:

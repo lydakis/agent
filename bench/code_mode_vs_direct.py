@@ -28,8 +28,9 @@ import time
 import unittest
 from pathlib import Path
 
+from bench.events import nearest_rank
 from bench.socket_client import SocketClient
-from bench.steps_fleet import SIDE, Pipe, percentile, rss_kib, side_process, threads_cpu_s
+from bench.steps_fleet import SIDE, Pipe, rss_kib, side_process, threads_cpu_s
 from tests.test_runtime import ModelFixture, PROTECTING
 
 MODE = os.environ.get('MODE', 'direct')
@@ -197,24 +198,26 @@ class CodeModeVsDirect(ModelFixture):
             kind, busy = out.get(timeout=300)
             assert kind == 'busy'
             sider.join(timeout=60)
-            times = [(ends[t] - submitted[t]) * 1000 for t in ends]
+            times = sorted((ends[t] - submitted[t]) * 1000 for t in ends)
+            idle.sort()
+            busy.sort()
             # Each other bot's turn is one model request and its processor
             # time measured idle.
             cpu -= side_cpu * len(busy)
             requests['n'] -= len(busy)
             return {
                 'mode': MODE + ('+steps_only' if steps and STEPS_ONLY else ''), 'agents': agents, 'calls_each': CALLS,
-                'turn_ms_p50': round(percentile(times, 50), 1), 'turn_ms_p99': round(percentile(times, 99), 1),
-                'turn_ms_max': round(max(times), 1), 'wall_s': round(wall, 2),
+                'turn_ms_p50': round(nearest_rank(times, 50), 1), 'turn_ms_p99': round(nearest_rank(times, 99), 1),
+                'turn_ms_max': round(times[-1], 1), 'wall_s': round(wall, 2),
                 'daemon_cpu_ms_a_turn': round(cpu * 1000 / agents, 3),
                 'client_cpu_ms_a_turn': round(client * 1000 / agents, 3),
                 'model_requests_a_turn': round(requests['n'] / agents, 2),
                 'model_request_kib_a_turn': round(requests['bytes'] / 1024 / agents, 1),
                 'rss_kib_idle': idle_kib, 'rss_kib_peak': peak_kib,
                 'peak_bytes_a_bot': round((peak_kib - idle_kib) * 1024 / agents),
-                'side_idle_ms_p50': round(percentile(idle, 50), 1), 'side_idle_ms_p99': round(percentile(idle, 99), 1),
-                'side_busy_ms_p50': round(percentile(busy, 50), 1) if busy else None,
-                'side_busy_ms_p99': round(percentile(busy, 99), 1) if busy else None,
+                'side_idle_ms_p50': round(nearest_rank(idle, 50), 1), 'side_idle_ms_p99': round(nearest_rank(idle, 99), 1),
+                'side_busy_ms_p50': round(nearest_rank(busy, 50), 1) if busy else None,
+                'side_busy_ms_p99': round(nearest_rank(busy, 99), 1) if busy else None,
                 'side_busy_turns': len(busy),
                 'cpu_share_by_thread': by_thread,
             }
