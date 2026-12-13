@@ -475,7 +475,7 @@ fn frame(
     };
     let (title, filter) = asked_line.split_at(at);
     let mut head = format!("{BOLD}{title}{RESET}{filter}");
-    let left = room.saturating_sub(asked_line.chars().count() + 2);
+    let left = room.saturating_sub(asked_line.width() + 2);
     if let Some(aside) = &asked.aside
         && left > 1
     {
@@ -491,7 +491,7 @@ fn frame(
     }));
     let width = shown
         .iter()
-        .map(|&index| rows[index].label.chars().count())
+        .map(|&index| rows[index].label.width())
         .max()
         .unwrap_or(0)
         .min(columns.saturating_sub(crate::list::INDENT + 1));
@@ -548,7 +548,7 @@ fn frame(
 fn row_line(row: &Row, width: usize, columns: usize, picked: bool) -> String {
     let indent = " ".repeat(crate::list::INDENT);
     let label = clip(&row.label, width);
-    let pad = " ".repeat(width - label.chars().count());
+    let pad = " ".repeat(width.saturating_sub(label.width()));
     // What fits after the indent and the label, the last column left
     // free: the detail and the badge, or the detail alone, cut at a word.
     let mut room = columns.saturating_sub(crate::list::INDENT + 1 + width);
@@ -573,16 +573,26 @@ fn row_line(row: &Row, width: usize, columns: usize, picked: bool) -> String {
     }
 }
 
-/// `text` in at most `room` characters, cut with an ellipsis.
+/// `text` in at most `room` columns, cut with an ellipsis: a wide
+/// character takes two, so a line never wraps past the row it is counted as.
 fn clip(text: &str, room: usize) -> String {
-    match text.chars().count() <= room {
-        true => text.to_owned(),
-        false if room == 0 => String::new(),
-        false => {
-            let kept: String = text.chars().take(room.saturating_sub(1)).collect();
-            format!("{kept}…")
-        }
+    if text.width() <= room {
+        return text.to_owned();
     }
+    if room == 0 {
+        return String::new();
+    }
+    let mut kept = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let wide = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + wide + 1 > room {
+            break;
+        }
+        used += wide;
+        kept.push(c);
+    }
+    format!("{kept}…")
 }
 
 #[cfg(test)]
@@ -769,7 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_title_is_cut_by_its_columns() {
+        let title = "Start in ~/项目项目项目项目项目项目项目项目项目项目?";
+        let rows = [
+            Row::new("Create the lead", ""),
+            Row::new("Go back", "").back(),
+        ];
+        let lines = plain(&frame(
+            &Ask::new(title).back(),
+            &rows,
+            &mut List::new(0, false, true),
+            Hint::Pick,
+            44,
+            24,
+            false,
+        ));
+        assert!(lines.iter().all(|line| line.width() <= 43), "{lines:?}");
+        assert_eq!(lines[0], "Start in ~/项目项目项目项目项目项目项目项…");
+        let line = plain(&[folded(title, "Create the lead", 44)]).remove(0);
+        assert!(line.width() <= 43, "{line}");
+    }
+
+    #[test]
     fn clipped_text_fits_its_room() {
+        assert_eq!(clip("项目项目", 5), "项目…");
         assert_eq!(clip("bedrock/global.anthropic.claude", 10), "bedrock/g…");
         assert_eq!(clip("short", 10), "short");
         assert_eq!(clip("anything", 0), "");
