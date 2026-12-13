@@ -333,15 +333,15 @@ def run(args, store, root, name):
                             quiet([window.pid, daemon.pid])
                 finally:
                     row = delta(tap.observe(None))
+                    sql = counted()
                     print(f'{name} original start: {json.dumps(original, sort_keys=True)}', flush=True)
                 report = startup.report(row['requests'].get('bots', 0))
                 row['startup'] = dict(original=original, idle_bar=True, **report)
+                print(f'{name} startup: {json.dumps(row, sort_keys=True)}', flush=True)
             else:
                 row = delta(tap.counts())
-            steps[step] = dict(row, statements=counted(), seconds=shown)
-            if startup:
-                print(f'{name} startup: {json.dumps(dict(report, total=row["requests"].get("bots", 0)), sort_keys=True)}',
-                      flush=True)
+                sql = counted()
+            steps[step] = dict(row, statements=sql, seconds=shown)
 
         def open_window():
             nonlocal window
