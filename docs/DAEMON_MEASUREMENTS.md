@@ -18155,6 +18155,43 @@ turns. Its RSS after a turn each moves more between runs than between
 builds here: six more single runs gave 48.0 to 50.3 MiB on main and 50.8
 to 51.6 MiB on the branch.
 
+## A turn overtakes an after-turn summary (2026-12-13 UTC)
+
+[Hosted Perf screen](https://github.com/lydakis/agent/actions/runs/49036857243/job/150833664233)
+for #1841: Ubuntu 24.04 release builds, base `8f0cbe08` and checkout
+`44e20317` (head `139b2efb` merged into that base). Two rounds, base then
+head each time. Medians across measured trials, excluding warmups:
+
+| Screen | Trials per side | Base | Change |
+| --- | ---: | ---: | ---: |
+| Admission burst submit p99, ms | 10 | 3.196 | 3.243 |
+| Completion release to terminal p99, ms | 10 | 7.061 | 7.396 |
+| Socket echo, 32 bots, lifecycle p95 turn, ms | 2 | 574.731 | 574.697 |
+| Lifecycle CPU, s | 2 | 0.43 | 0.42 |
+| Lifecycle peak RSS, MiB | 2 | 33.203 | 32.383 |
+| Footprint, empty daemon RSS, MiB | 4 | 21.312 | 21.145 |
+| Added RSS per idle bot at 1,000, KiB | 4 | 2.270 | 2.522 |
+| RSS after one turn each, MiB | 4 | 45.809 | 41.541 |
+| Daemon CPU per turn, ms | 4 | 0.671 | 0.648 |
+| Written per turn, KiB | 4 | 47.052 | 42.164 |
+| Non-commit store jobs per turn | 4 | 6.0105 | 6.0100 |
+
+The screen passed. Per-idle-bot RSS rose 11.1%, with overlapping ranges
+(2.100–2.492 and 2.360–2.600 KiB). That is one cohort's delta from an
+empty process, not a slope. Sonny quiet-window CPU rose 34.2% (0.39 and
+0.78 to 0.39 and 1.18 ms/s), also overlapping; quiet requests and reads
+were zero on both sides. Neither movement identifies a cause.
+
+These screens do not time an overtaken summary. The extra lineage check
+runs in the current store job only on a head mismatch. A failed transferred
+install records the failure in the install job rather than a second job.
+The [runtime tests](https://github.com/lydakis/agent/actions/runs/49036857227/job/150833663928)
+checked compaction and after-turn behavior separately. The
+[growth job](https://github.com/lydakis/agent/actions/runs/49036857243/job/150833663974)
+failed on store startup: 6 to 14 `bots` requests, past 1.86 × 1.25.
+The aggregate cannot identify which calls varied. #1851 adds evidence
+for that boundary without changing the threshold.
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch

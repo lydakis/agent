@@ -17371,6 +17371,157 @@ fn wide_turn(db: &mut Database, later: usize) {
     }
 }
 
+fn wide_walk(db: &Database) -> agent_runtime::store::CatchUp {
+    let Some(Planning::CatchUp(walk)) = db
+        .compaction_plan("Bob", 1, 1, 1 << 20, 24, false, false)
+        .unwrap()
+    else {
+        panic!("a wide backlog needs more than one step");
+    };
+    walk
+}
+
+#[test]
+fn a_complete_walk_overtaken_by_a_prompt_is_not_an_unfinished_walk() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let mut incomplete = wide_walk(&db);
+    db.catch_up_piece(&mut incomplete, 2).unwrap();
+    assert!(!incomplete.done());
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    // Same order as a summary the previous turn started: the prompt
+    // commits between the last piece and choosing the step.
+    let next = db
+        .begin(
+            "Bob",
+            "next",
+            "more",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    assert_eq!(
+        db.catch_up_plan("Bob", incomplete).unwrap_err().code,
+        "compaction_walk_incomplete"
+    );
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_history_advanced"
+    );
+    assert!(db.inspect("Bob").unwrap().compaction.is_none());
+    let refusal = json!({"error":"provider_refusal","detail":"newer"});
+    db.compaction_failed("Bob", next, refusal.clone()).unwrap();
+    let before = db.last_event_id().unwrap();
+    db.compaction_skipped("Bob", next - 1, json!({"reason":"history_advanced"}))
+        .unwrap();
+    assert_eq!(db.refused_summary("Bob").unwrap(), Some(refusal));
+    let events = db.events("Bob", before, 8).unwrap();
+    let skipped: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "compaction_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["turn"], next - 1);
+    assert_eq!(skipped[0]["data"]["reason"], "history_advanced");
+    // The next boundary can still make progress on the new view.
+    let next_plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    assert!(next_plan.catch_up);
+    assert_eq!(next_plan.covered.0, 1);
+}
+
+#[test]
+fn a_walk_whose_base_was_replaced_is_not_only_overtaken_by_a_prompt() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    db.compact(
+        "Bob",
+        &plan,
+        "brief",
+        None,
+        0,
+        ContextUsage {
+            bytes: 1 << 20,
+            items: 256,
+        },
+        Value::Null,
+    )
+    .unwrap();
+    converse(&mut db, "Bob", 22);
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_stale"
+    );
+}
+
+#[test]
+fn a_replacement_is_not_a_history_advance_or_the_owner_of_a_late_summary() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let bot = db.inspect("Bob").unwrap();
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    let after = agent_runtime::store::AfterTurn {
+        bot_id: bot.bot_id,
+        turn: 21,
+        base: bot.compaction,
+        setup: bot.summary_setup(),
+    };
+    db.delete_bot("Bob").unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    converse(&mut db, "Bob", 22);
+    let replacement = db.inspect("Bob").unwrap();
+    assert_ne!(replacement.bot_id, bot.bot_id);
+    let refusal = json!({"error":"provider_refusal","detail":"replacement"});
+    db.compaction_failed("Bob", 22, refusal.clone()).unwrap();
+    let before = db.last_event_id().unwrap();
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_stale"
+    );
+    let installed = db.compact_after(
+        "Bob",
+        &plan,
+        "summary",
+        None,
+        0,
+        ContextUsage {
+            bytes: 1 << 20,
+            items: 24,
+        },
+        Value::Null,
+        after,
+    );
+    assert_eq!(installed.unwrap_err().code, "compaction_stale");
+    db.compaction_skipped("Bob", after.turn, json!({"reason":"history_advanced"}))
+        .unwrap();
+    db.compaction_failed("Bob", after.turn, json!({"error":"compaction_stale"}))
+        .unwrap();
+    assert_eq!(db.last_event_id().unwrap(), before);
+    assert_eq!(db.refused_summary("Bob").unwrap(), Some(refusal));
+    assert!(db.inspect("Bob").unwrap().compaction.is_none());
+}
+
 #[test]
 fn a_round_larger_than_a_catch_up_step_goes_to_the_summarizer_as_stubs() {
     let mut db = db();
@@ -29561,6 +29712,7 @@ fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
         .unwrap();
     let bot = db.inspect("Bob").unwrap();
     let after = agent_runtime::store::AfterTurn {
+        bot_id: bot.bot_id,
         turn: 5,
         base: bot.compaction,
         setup: bot.summary_setup(),
