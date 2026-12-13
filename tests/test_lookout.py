@@ -414,6 +414,33 @@ class LookoutTests(ModelFixture):
         self.daemon.request('submit', bot='ops.deploy', request_id='d', prompt='new work')
         self.assertIsNotNone(self.note_for('reviewer', having='reply:new work'))
 
+    def test_a_missed_close_never_backfills_on_start_or_replays_a_stale_follow(self):
+        self.make('reviewer', 'ops.deploy')
+        folder = self.path / 'state.sqlite.lookout'
+        folder.mkdir(exist_ok=True)
+        file = folder / 'reviewer.json'
+        original = json.dumps({'subscriptions': [
+            {'name': 'deploys', 'agents': ['ops.*']},
+            {'name': 'commons.t1', 'sources': ['commons:t1'], 'outlives_close': True}]})
+        file.write_text(original)
+        self.daemon.request('close', bot='reviewer')
+        bot = self.daemon.request('bots', name='reviewer')['result']['bots'][0]
+        cursor = bot['last_close_cursor']
+        reopened = self.daemon.request('submit', bot='reviewer', request_id='wake',
+                                       prompt='open again')['result']['message']
+        self.daemon.finished(reopened)
+        mark = self.path / 'state.sqlite.lookout.cursor'
+        mark.write_text(f"{cursor - 1}\n")
+        self.start()
+        deadline = time.monotonic() + 20
+        while int(mark.read_text().split()[0]) <= cursor:
+            self.assertLess(time.monotonic(), deadline, mark.read_text()[:80])
+            time.sleep(.05)
+        self.assertEqual(file.read_text(), original)
+        self.daemon.request('submit', bot='ops.deploy', request_id='d', prompt='new work')
+        self.assertIsNone(self.note_for('reviewer', timeout=5))
+        self.assertEqual(file.read_text(), original)
+
     def test_a_closed_bot_s_follows_end_but_its_commons_ones(self):
         self.make('reviewer', 'ops.deploy')
         folder = self.path / 'state.sqlite.lookout'

@@ -44816,6 +44816,38 @@ mod tests {
         assert!(followed_leads("calc.lead", read).is_empty());
     }
 
+    #[test]
+    fn a_transitive_route_needs_the_current_identity_and_close_of_each_follower() {
+        use routes::Graph;
+        let dir = std::env::temp_dir().join(format!("route-after-close-{}", std::process::id()));
+        let store = dir.join("store");
+        let file = |agent: &str, id: i64, target: &str| {
+            let mut sub = lookout::subs::Sub::commons("work", Some(id));
+            sub.outlives_close = false;
+            sub.agents = vec![target.into()];
+            lookout::subs::ensure(&store, agent, sub).unwrap();
+        };
+        file("home.lead", 7, "shop.lead");
+        file("shop.lead", 9, "pay.lead");
+        let graph = Graph::read(&store, Some("first"), "home.lead");
+        let row = |name: &str, id, last| standing::Agent {
+            name: name.into(),
+            bot_id: Some(id),
+            last_close_cursor: last,
+            ..Default::default()
+        };
+        let home = row("home.lead", 7, None);
+        let shop = row("shop.lead", 9, None);
+        let via = |rows: &[standing::Agent]| graph.verified(rows);
+        assert_eq!(via(&[home.clone(), shop.clone()]), ["pay.lead", "shop.lead"]);
+        assert_eq!(via(std::slice::from_ref(&home)), ["shop.lead"]);
+        assert_eq!(via(&[home.clone(), row("shop.lead", 9, Some(83))]), ["shop.lead"]);
+        assert_eq!(via(&[home, row("shop.lead", 10, None)]), ["shop.lead"]);
+        assert!(via(&[row("home.lead", 7, Some(91)), shop]).is_empty());
+        assert!(via(&[]).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A followed lead's bots are the lead and its lineage: never a
     /// project's inside it, which has a lead of its own.
     #[test]

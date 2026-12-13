@@ -366,6 +366,34 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_definition_cannot_route_or_be_removed_across_a_close() {
+        let store = place("selected");
+        let prior = add(&store, "mine", None);
+        let listing = |id: i64, cursor: Option<i64>| {
+            Fence::listed(Some("store"), &json!({"bot_id":id,"last_close_cursor":cursor})).unwrap()
+        };
+        let before = listing(7, None);
+        let reopened = listing(7, Some(21));
+        let selected = subs::selection(&store, BOT, &prior).unwrap();
+        assert_eq!(subs::current(&store, BOT, &before), [prior.clone()]);
+        assert!(subs::current(&store, BOT, &reopened).is_empty());
+        assert!(subs::current(&store, BOT, &listing(8, None)).is_empty());
+        assert!(selected.remove(&store, BOT, &reopened).is_err());
+        assert!(selected.remove(&store, BOT, &listing(8, None)).is_err());
+        advance(&store, BOT, &before.owner, close(21, None), None).unwrap();
+        let again = add(&store, "mine", None);
+        assert_eq!(again, prior);
+        assert!(selected.remove(&store, BOT, &reopened).is_err());
+        assert_eq!(subs::current(&store, BOT, &reopened), [again.clone()]);
+        subs::selection(&store, BOT, &again).unwrap().remove(&store, BOT, &reopened).unwrap();
+        assert!(subs::current(&store, BOT, &reopened).is_empty());
+        let got = lost(&store, BOT, &before.owner, Some(21), 0).unwrap();
+        assert_eq!(got["lost"][0]["definition"], prior.to_json());
+        assert_eq!(got["lost"][0]["active"], false);
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn missed_cycles_and_recycled_ids_do_not_invent_a_loss() {
         let store = place("identity");
         let owner = Owner::new("store", 7);

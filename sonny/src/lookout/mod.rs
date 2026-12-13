@@ -8378,6 +8378,33 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_close_filters_delivery_without_rewriting_the_subscribers_file() {
+        let dir = std::env::temp_dir().join(format!("sonny-lagging-{}", std::process::id()));
+        let store = dir.join("store");
+        let name = "calc.lead";
+        let listed = json!({"name":name,"bot_id":7,"last_close_cursor":83});
+        let mut service = service(store.clone(), std::slice::from_ref(&listed));
+        service.files.1 = Some("first".into());
+        let mut chat = hears("chat");
+        chat.owner = Some(7);
+        let keep = subs::Sub::commons("thread", Some(7));
+        subs::ensure(&store, name, chat.clone()).unwrap();
+        subs::ensure(&store, name, keep.clone()).unwrap();
+        let before = subs::revisions(&store);
+        service.snapshot(&before);
+        service.setup_seat(&listed);
+        assert_eq!(service.lookouts[name].subs, [keep.clone()]);
+        let replay = json!({"event":"closed","bot":name,"cursor":83,
+            "data":{"bot_id":7,"closed_ms":110,"previous_close_cursor":null}});
+        assert!(!service.close_event("first", &replay));
+        service.reread_files([name.to_owned()].into());
+        assert_eq!(service.lookouts[name].subs, [keep.clone()]);
+        assert_eq!(subs::revisions(&store), before);
+        assert_eq!(subs::read(&store, name), [keep, chat]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_first_close_between_listing_and_seating_fences_the_old_held_file() {
         let dir = std::env::temp_dir().join(format!("sonny-first-close-{}", std::process::id()));
         let store = dir.join("store");
