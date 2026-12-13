@@ -8381,12 +8381,12 @@ mod tests {
         let before = subs::revisions(&store);
         service.snapshot(&before);
         service.setup_seat(&listed);
-        assert_eq!(service.lookouts[name].subs, [keep.clone()]);
+        assert_eq!(service.lookouts[name].subs, std::slice::from_ref(&keep));
         let replay = json!({"event":"closed","bot":name,"cursor":83,
             "data":{"bot_id":7,"closed_ms":110,"previous_close_cursor":null}});
         assert!(!service.close_event("first", &replay));
         service.reread_files([name.to_owned()].into());
-        assert_eq!(service.lookouts[name].subs, [keep.clone()]);
+        assert_eq!(service.lookouts[name].subs, std::slice::from_ref(&keep));
         assert_eq!(subs::revisions(&store), before);
         assert_eq!(subs::read(&store, name), [keep, chat]);
     }

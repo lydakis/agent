@@ -379,7 +379,10 @@ mod tests {
             subs::Selection::new("store", book.stamp.unwrap(), sub.clone())
         };
         let selected = select(&prior);
-        assert_eq!(subs::current(&store, BOT, &before), [prior.clone()]);
+        assert_eq!(
+            subs::current(&store, BOT, &before),
+            std::slice::from_ref(&prior)
+        );
         assert!(subs::current(&store, BOT, &reopened).is_empty());
         assert!(subs::current(&store, BOT, &listing(8, None)).is_empty());
         assert!(selected.remove(&store, BOT, &reopened).is_err());
@@ -388,7 +391,10 @@ mod tests {
         let again = add(&store, "mine", None);
         assert_eq!(again, prior);
         assert!(selected.remove(&store, BOT, &reopened).is_err());
-        assert_eq!(subs::current(&store, BOT, &reopened), [again.clone()]);
+        assert_eq!(
+            subs::current(&store, BOT, &reopened),
+            std::slice::from_ref(&again)
+        );
         select(&again).remove(&store, BOT, &reopened).unwrap();
         assert!(subs::current(&store, BOT, &reopened).is_empty());
         let got = lost(&store, BOT, &before.owner, Some(21), 0).unwrap();
@@ -420,7 +426,7 @@ mod tests {
             Sub::commons("thread", Some(7)),
         );
         selected.remove(&store, BOT, &closed("store", 7)).unwrap();
-        assert_eq!(subs::read(&store, BOT), [prior.clone()]);
+        assert_eq!(subs::read(&store, BOT), std::slice::from_ref(&prior));
         let owner = Owner::new("store", 7);
         advance(&store, BOT, &owner, close(21, None), None).unwrap();
         assert_eq!(
