@@ -1791,10 +1791,20 @@ index names (they are every bot's), as a walk's ends after 64 MiB read. A
 freed node's ID is never another's, so an indexed row stays true. A store
 brought forward is indexed in the background while its searches walk;
 release/store_down.py removes the index on the way back and when it puts a
-copy back, and the daemon builds it again. If SQLite rejects a malformed
-index at attach time, the reader leaves it alone and walks the primary
-store instead. Errors reading the primary still fail the open. A pattern's
-search still walks.
+copy back, and the daemon builds it again. An index whose header SQLite
+rejects, or a WAL or shared memory left without its index, is moved as the
+store opens into a folder made for it alone, `STORE-index.damaged-N`, kept
+as it was, and a fresh index is built in the background while searches
+walk. While the parts move, `STORE-index.aside` records the store (device
+and inode) and the folder, written whole in that new folder and then
+linked to its free name, so a stop leaves a whole record or none; each step reaches the disk, folders
+included, before the next; one found as the store opens is finished first,
+so a set is never split. A record that isn't plainly this store's, a part
+that is not a regular file of the store's owner (a healthy index's too), a
+destination taken, a look or a move that fails leaves everything in place,
+modes included, and the index unopened: readers walk, and nothing new is made beside what is left. If SQLite rejects one only at attach time, the reader leaves
+it alone and walks the primary store instead. Errors reading the primary
+still fail the open. A pattern's search still walks.
 
 `history_nodes` lists immutable node references in a bot's lineage, newest first,
 including inherited fork history. `from` is an inclusive node ID and defaults to
@@ -2101,9 +2111,10 @@ set of recent names, quadratic across a listing). It is
 agents and those with a turn in the last seven days, so a project whose
 recent work was done by an agent since closed is not counted idle.
 
-Protocol 23 adds `usage`, what bots' turns spent, also a read on the reader
-connection: one grouped statement over `turns`, so one snapshot. `name` keeps
-the bots a `bots` GLOB would (absent is every bot), and `since_ms` the turns
+Protocol 23 adds `usage`, what bots' turns spent. The reader takes spend,
+model and timing totals from one snapshot and releases it before ranking
+bots and building the reply. `name` keeps the bots a `bots` GLOB would
+(absent is every bot), and `since_ms` the turns
 started at or after it (absent or 0 is all of them); a turn counts wholly where
 it started, compaction calls included, since they are recorded on
 it. The answer has the totals (`turns`, `input_tokens`, `cached_input_tokens`,
@@ -4529,6 +4540,10 @@ asks over the event stream its client already reads (`call_lifted`,
 `lifted_ended`) rather than through a step's own `approve_step` reply,
 which must stay open for the verdict; a client that never yields leaves
 the call to yield on its own time, as Codex's older code-mode hosts do.
+Protocol version 134 has `tool_calls` list such a call with
+`"yield_asked":true` until it yields, so a client that read the ask and
+lost its connection before yielding, and so follows on from past it,
+still yields the call it takes again, and the daemon asks no second time.
 
 Protocol version 85 also gives `wait` `terminate: true`: each handle,
 every one a `proc:N` (a `BOT/N` is `invalid_handle`), is stopped first as
