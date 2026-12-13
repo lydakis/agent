@@ -820,6 +820,10 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
             cache = getattr(self.server, 'cache_control', {'type': 'ephemeral'})
+            # A test can hold this request across a settings change.
+            # Its expected lifetime still belongs to the original turn.
+            if callable(cache):
+                cache = cache(request)
             for block in request.get('system', []):
                 assert block['text'] and block['cache_control'] == cache
             assert request['cache_control'] == cache

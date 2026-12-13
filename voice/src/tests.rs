@@ -84,6 +84,7 @@ struct Mock {
     port: u16,
     taken: mpsc::UnboundedReceiver<Taken>,
     bad_signatures: Arc<AtomicUsize>,
+    accepts: Arc<AtomicUsize>,
 }
 
 impl Mock {
@@ -103,9 +104,13 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
     let (taken_tx, taken) = mpsc::unbounded_channel();
     let bad = Arc::new(AtomicUsize::new(0));
     let bad_signatures = Arc::clone(&bad);
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
+            let _ = socket.set_nodelay(true);
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
             let taken_tx = taken_tx.clone();
             let bad = Arc::clone(&bad);
             tokio::spawn(async move {
@@ -261,6 +266,7 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
         port,
         taken,
         bad_signatures,
+        accepts,
     }
 }
 
@@ -1117,6 +1123,24 @@ async fn a_device_failure_ends_the_session_with_its_code() {
     );
 }
 
+#[tokio::test]
+async fn successful_prefetch_does_not_authorize_expired_keys_after_the_mic_prompt() {
+    let mut expired = keys();
+    expired.expires = Some(UNIX_EPOCH);
+    let endpoint = Endpoint {
+        base: url::Url::parse("http://127.0.0.1:0").unwrap(),
+        http: sonic::client().unwrap(),
+        aws: Arc::new(Aws::fixed("us-east-1", "bedrock", expired)),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(Ok(())).unwrap();
+    let Err(error) = endpoint.open("test", &[], Some(rx)).await else {
+        panic!("expired keys should stop the connection")
+    };
+    assert_eq!(error.code, "no_credentials");
+    assert_eq!(error.detail, "provider_aws_credentials_expired");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_voice_waits_on_the_person_asked_for_the_mic_however_long_they_take() {
     let mut mock = mock(None).await;
@@ -1684,4 +1708,234 @@ async fn text_waits_until_the_speech_received_has_played() {
     taken.next_not_audio().await;
     taken.next_not_audio().await;
     assert!(since.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn sonic_reuses_http2_connection_across_switches() {
+    let mut mock = mock(None).await;
+    let timing = Timing {
+        switch_after: Duration::from_secs(60),
+        switch_by: Duration::from_secs(120),
+        quiet: Duration::from_millis(50),
+    };
+    let (run, mut first) = listening(&mut mock, timing).await;
+    // Wait until the first connection has consumed a mic frame.
+    run.mic(0).await;
+    first.next_audio().await;
+    // Trigger an agent switch: the second stream reuses the warm HTTP/2 TCP
+    // connection instead of opening a fresh socket.
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: "<startup_context>Reviewing.</startup_context>".into(),
+        })
+        .unwrap();
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    // Send a distinctive live marker frame and confirm it reaches the second stream.
+    run.mic(77).await;
+    loop {
+        let samples = crate::audio::from_bytes(&second.next_audio().await);
+        if samples[0] == 77 {
+            break;
+        }
+    }
+    assert_eq!(
+        mock.accepts.load(Ordering::SeqCst),
+        1,
+        "expected HTTP/2 connection reuse across switches"
+    );
+    assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
+}
+
+/// End-to-end synthetic Sonic latency from 48 kHz mic capture through the real
+/// `devices.rs` processing thread, `Session`, and loopback HTTP/2 mock Sonic
+/// back to resampled 48 kHz speaker output (or playback clear on barge-in).
+/// `cargo test --release -p sonny-voice -- --ignored --nocapture synthetic_voice_latency`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn synthetic_voice_latency() {
+    use crate::devices::SyntheticDevices;
+
+    async fn wait_nonempty(dev: &SyntheticDevices) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while dev.playing_len() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for speaker audio"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn wait_empty(dev: &SyntheticDevices) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while dev.playing_len() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for playback flush"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn report(label: &str, mut samples: Vec<Duration>) {
+        samples.sort();
+        let n = samples.len();
+        let p50 = samples[n / 2].as_secs_f64() * 1000.0;
+        let p95 = samples[(n * 95 / 100).min(n - 1)].as_secs_f64() * 1000.0;
+        let max = samples[n - 1].as_secs_f64() * 1000.0;
+        println!("{label}: n={n} p50={p50:.2} ms p95={p95:.2} ms max={max:.2} ms");
+    }
+
+    // 40 ms @ 48 kHz (1,920 samples) guarantees >= 1 full 32 ms (512-sample)
+    // 16 kHz mic frame through Rubato + Sonora APM.
+    let mic_chunk: Vec<f32> = (0..1920)
+        .map(|n| 0.25 * (2.0 * std::f32::consts::PI * 300.0 * n as f32 / 48_000.0).sin())
+        .collect();
+    let reply_pcm: Vec<i16> = vec![4000i16; 960];
+    let reply_b64 = B64.encode(crate::audio::to_bytes(&reply_pcm));
+
+    // 1. Cold start: mic capture -> first speaker audio out.
+    let mut cold = Vec::new();
+    for i in 0..20usize {
+        let mut mock = mock(None).await;
+        let (link, dev) = SyntheticDevices::open(48_000, 48_000);
+        let endpoint = Endpoint {
+            base: url::Url::parse(&format!("http://127.0.0.1:{}", mock.port)).unwrap(),
+            http: sonic::client().unwrap(),
+            aws: Arc::new(Aws::fixed("us-east-1", "bedrock", keys())),
+        };
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let (window, window_rx) = mpsc::unbounded_channel();
+        let session = Session::new(
+            start(),
+            Arc::new(endpoint),
+            Timing::default(),
+            seen_tx,
+            link,
+        );
+        let done = tokio::spawn(session.run(window_rx));
+        assert_eq!(
+            seen.recv().await,
+            Some(ToWindow::State {
+                state: State::Connecting
+            })
+        );
+        // Stagger uniformly across a 10 ms phase window.
+        tokio::time::sleep(Duration::from_millis((i % 10) as u64 + 1)).await;
+        dev.stamp_pulled();
+        let t0 = std::time::Instant::now();
+        dev.push_mic(&mic_chunk);
+        let mut taken = mock.take().await;
+        setup(&mut taken).await;
+        taken.next_audio().await;
+        taken
+            .say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+        taken.say(json!({"audioOutput": {"contentId": "a", "content": &reply_b64}}));
+        wait_nonempty(&dev).await;
+        cold.push(t0.elapsed());
+        let _ = window.send(FromWindow::Stop);
+        let _ = done.await;
+    }
+    report("sonic_cold_start_mic_to_speaker", cold);
+
+    // 2. Steady-state turn + 3. Barge-in on an open Sonic session.
+    let mut mock = mock(None).await;
+    let (link, dev) = SyntheticDevices::open(48_000, 48_000);
+    let endpoint = Endpoint {
+        base: url::Url::parse(&format!("http://127.0.0.1:{}", mock.port)).unwrap(),
+        http: sonic::client().unwrap(),
+        aws: Arc::new(Aws::fixed("us-east-1", "bedrock", keys())),
+    };
+    let (seen_tx, mut seen) = mpsc::unbounded_channel();
+    let (window, window_rx) = mpsc::unbounded_channel();
+    let timing = Timing {
+        switch_after: Duration::from_secs(600),
+        switch_by: Duration::from_secs(900),
+        quiet: Duration::from_millis(1),
+    };
+    let session = Session::new(start(), Arc::new(endpoint), timing, seen_tx, link);
+    let done = tokio::spawn(session.run(window_rx));
+    let _ = seen.recv().await;
+    dev.stamp_pulled();
+    dev.push_mic(&mic_chunk);
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    taken.next_audio().await;
+    taken.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+
+    let mut turns = Vec::new();
+    for i in 0..30usize {
+        dev.clear_playing();
+        while taken.events.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis((i % 10) as u64 + 1)).await;
+        dev.stamp_pulled();
+        let t0 = std::time::Instant::now();
+        dev.push_mic(&mic_chunk);
+        taken.next_audio().await;
+        taken.say(json!({"audioOutput": {"contentId": "a", "content": &reply_b64}}));
+        wait_nonempty(&dev).await;
+        turns.push(t0.elapsed());
+    }
+    report("sonic_steady_mic_to_speaker", turns);
+
+    let mut barge = Vec::new();
+    for i in 0..30usize {
+        dev.stamp_pulled();
+        taken.say(json!({"audioOutput": {"contentId": "a", "content": &reply_b64}}));
+        wait_nonempty(&dev).await;
+        while taken.events.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis((i % 10) as u64 + 1)).await;
+        let t0 = std::time::Instant::now();
+        dev.push_mic(&mic_chunk);
+        taken.next_audio().await;
+        taken.say(json!({"textOutput": {"contentId": "x", "role": "ASSISTANT", "content": "{ \"interrupted\" : true }"}}));
+        wait_empty(&dev).await;
+        barge.push(t0.elapsed());
+    }
+    report("sonic_barge_in_mic_to_clear", barge);
+
+    // 4. Agent switch over pooled HTTP/2: stream open + post-switch mic -> speaker.
+    let mut switch_open = Vec::new();
+    let mut switches = Vec::new();
+    for i in 0..10usize {
+        dev.clear_playing();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let t_open = std::time::Instant::now();
+        window
+            .send(FromWindow::Name {
+                name: format!("reviewer-{i}"),
+                context: "<startup_context>Reviewing.</startup_context>".into(),
+            })
+            .unwrap();
+        let mut next_taken = mock.take().await;
+        switch_open.push(t_open.elapsed());
+        setup(&mut next_taken).await;
+        while next_taken.events.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis((i % 10) as u64 + 1)).await;
+        dev.stamp_pulled();
+        let t0 = std::time::Instant::now();
+        dev.push_mic(&mic_chunk);
+        next_taken.next_audio().await;
+        next_taken
+            .say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+        next_taken.say(json!({"audioOutput": {"contentId": "a", "content": &reply_b64}}));
+        wait_nonempty(&dev).await;
+        switches.push(t0.elapsed());
+        next_taken.say(
+            json!({"contentEnd": {"contentId": "a", "type": "AUDIO", "stopReason": "END_TURN"}}),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        taken = next_taken;
+    }
+    let _ = taken;
+    report("sonic_switch_stream_open", switch_open);
+    report("sonic_switch_mic_to_speaker", switches);
+    println!(
+        "sonic_switch_tcp_accepts: {} (across 11 streams)",
+        mock.accepts.load(Ordering::SeqCst)
+    );
+    let _ = window.send(FromWindow::Stop);
+    let _ = done.await;
 }

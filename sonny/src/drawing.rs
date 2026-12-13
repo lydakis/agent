@@ -6,12 +6,12 @@
 //! as is one pushed later from rows held meanwhile.
 //! The same picture asked for again while it is drawn is drawn once.
 //!
-//! A row standing for a picture carries the picture's key, and how to
+//! A row standing for a picture carries its own redraw key, and how to
 //! draw its rows again is kept beside the picture in the cache's folder:
-//! the window keeps nothing for a picture once it is drawn, however long
-//! the conversation.
+//! once both are kept, the worker holds nothing for this picture.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    hash::{Hash, Hasher},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -31,7 +31,7 @@ type Draw = Box<dyn FnOnce() -> Result<Drawn, String> + Send>;
 
 /// How the rows of a picture are drawn again once it is ready: from the
 /// cache, by what it was drawn from.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Hash, Serialize, Deserialize)]
 pub enum Redraw {
     /// A fence of `lang`.
     Fence {
@@ -56,6 +56,19 @@ pub enum Redraw {
 }
 
 impl Redraw {
+    /// Share the pixels, not the path a page opens or the words shown
+    /// if a file fails to draw. The picture key already hashes a fence's
+    /// language and source; don't hash a whole diagram again on the UI.
+    fn key(&self, picture: u64) -> u64 {
+        let mut hash = std::hash::DefaultHasher::new();
+        picture.hash(&mut hash);
+        match self {
+            Redraw::Fence { width, .. } => width.hash(&mut hash),
+            _ => self.hash(&mut hash),
+        }
+        hash.finish()
+    }
+
     fn rows(&self) -> Vec<Line<'static>> {
         match self {
             Redraw::Fence {
@@ -82,16 +95,16 @@ impl Redraw {
 
 #[derive(Default)]
 struct State {
-    /// The pictures asked for and not drawn yet, by key: queued or drawing.
-    running: HashSet<u64>,
+    /// Each picture in flight, with the row recipes its worker hasn't
+    /// picked up yet. An empty batch still owns the picture.
+    running: HashMap<u64, Vec<(u64, Redraw)>>,
     jobs: VecDeque<(u64, Option<PathBuf>, Draw)>,
     worker: bool,
-    /// How to draw again the rows standing for a picture still drawing;
-    /// kept beside it in the folder once it is drawn.
-    asked: HashMap<u64, Redraw>,
+    /// Row keys stay pending across all batches until publication.
+    pending: HashSet<u64>,
     /// Where there is no folder for pictures, or it could not be written:
     /// what was drawn, or why it could not be, so it is not tried again at
-    /// each look; and how to draw its rows again.
+    /// each look (by picture); and how to draw its rows again (by row).
     done: HashMap<u64, Result<Drawn, String>>,
     unkept: HashMap<u64, Redraw>,
     /// The windows woken as a picture is ready.
@@ -147,9 +160,10 @@ pub fn take(key: u64) -> Option<Result<Drawn, String>> {
 pub fn start(key: u64, path: Option<PathBuf>, draw: Draw) {
     let mut state = state();
     let state = state.get_or_insert_with(State::default);
-    if !state.running.insert(key) {
+    let std::collections::hash_map::Entry::Vacant(slot) = state.running.entry(key) else {
         return;
-    }
+    };
+    slot.insert(Vec::new());
     state.jobs.push_back((key, path, draw));
     if !std::mem::replace(&mut state.worker, true) {
         std::thread::Builder::new()
@@ -160,9 +174,8 @@ pub fn start(key: u64, path: Option<PathBuf>, draw: Draw) {
     JOBS.notify_one();
 }
 
-/// Where how to draw again the rows of picture `key` is kept.
-fn redraw_path(drawn: &std::path::Path) -> PathBuf {
-    drawn.with_extension("redraw")
+fn redraw_path(drawn: &std::path::Path, row: u64) -> PathBuf {
+    drawn.with_file_name(format!("{row:016x}.redraw"))
 }
 
 /// The worker: each picture in turn, kept, and the windows woken.
@@ -185,41 +198,55 @@ fn work() {
             (Ok(drawn), Some(path)) => crate::cache::write(path, drawn).is_ok(),
             _ => false,
         };
-        let wake = {
-            let mut state = state();
-            let state = state.get_or_insert_with(State::default);
-            // How to draw its rows again kept beside it, under the lock,
-            // so no row asked for meanwhile is missed: small, and once
-            // for each picture.
-            if let Some(redraw) = state.asked.remove(&key) {
-                let written = path.as_ref().is_some_and(|path| {
-                    serde_json::to_vec(&redraw).is_ok_and(|bytes| {
-                        crate::cache::write_whole(&redraw_path(path), &bytes).is_ok()
-                    })
-                });
-                if !written {
-                    state.unkept.insert(key, redraw);
-                }
-            }
-            state.running.remove(&key);
-            if !kept {
-                state.done.insert(key, drawn);
-            }
-            LANDED.fetch_add(1, Ordering::AcqRel);
-            state.wake.retain(|w| w.strong_count() > 0);
-            state
-                .wake
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>()
-        };
-        for woken in wake {
-            woken.notify_one();
-        }
+        publish(key, (!kept).then_some(drawn), |row, redraw| {
+            path.as_ref().is_some_and(|path| {
+                serde_json::to_vec(redraw).is_ok_and(|bytes| {
+                    crate::cache::write_whole(&redraw_path(path, row), &bytes).is_ok()
+                })
+            })
+        });
     }
 }
 
-/// The marks a row standing for picture `key` wears: three empty spans,
+/// Keep accepting placeholders while writing. The last empty check,
+/// publishing all fallbacks and retiring the picture are one transition:
+/// a later caller either joined a batch or sees the finished drawing.
+fn publish(
+    key: u64,
+    fallback: Option<Result<Drawn, String>>,
+    mut save: impl FnMut(u64, &Redraw) -> bool,
+) {
+    let mut finished = Vec::new();
+    loop {
+        let mut guard = state();
+        let state = guard.as_mut().expect("drawing worker");
+        let batch = state.running.get_mut(&key).expect("picture in flight");
+        if batch.is_empty() {
+            for (row, unkept) in finished {
+                state.pending.remove(&row);
+                if let Some(redraw) = unkept {
+                    state.unkept.insert(row, redraw);
+                } else {
+                    state.unkept.remove(&row);
+                }
+            }
+            state.running.remove(&key);
+            if let Some(drawn) = fallback {
+                state.done.insert(key, drawn);
+            }
+            LANDED.fetch_add(1, Ordering::AcqRel);
+            break;
+        }
+        let batch = std::mem::take(batch);
+        drop(guard);
+        for (row, redraw) in batch {
+            finished.push((row, (!save(row, &redraw)).then_some(redraw)));
+        }
+    }
+    ring();
+}
+
+/// The marks a row with redraw `key` wears: three empty spans,
 /// never drawn, their underline colours the key, 24 bits at a time with
 /// a check in the last, as a wrapped row's lead is marked
 /// ([`crate::transcript::lead`]) in an indexed one.
@@ -267,34 +294,31 @@ fn key_of(line: &Line) -> Option<(usize, u64)> {
 /// The row that stands where picture `key` goes while it is drawn, saying
 /// so; `redraw` draws its rows once it is. Drawn already, its rows.
 pub fn placeholder(key: u64, what: &str, redraw: Redraw) -> Vec<Line<'static>> {
+    let row = redraw.key(key);
     {
-        let mut state = state();
-        let state = state.get_or_insert_with(State::default);
+        let mut guard = state();
+        let state = guard.get_or_insert_with(State::default);
         // Drawn already, as it was asked for: its rows, unless whoever
         // shows it draws it again from its file, which a row standing
         // for it tells them to.
-        let drawn = !state.running.contains(&key);
-        if !drawn || matches!(redraw, Redraw::Nothing) {
-            match drawn {
-                // Its window looks again at its next pass.
-                true => {
-                    state.unkept.insert(key, redraw);
-                    LANDED.fetch_add(1, Ordering::AcqRel);
-                }
-                false => {
-                    state.asked.insert(key, redraw);
-                }
+        if let Some(batch) = state.running.get_mut(&key) {
+            if state.pending.insert(row) {
+                batch.push((row, redraw));
             }
-            // The marks first: a row's lead swapped
-            // ([`crate::transcript::relead`]) keeps the empty spans it
-            // starts with.
-            let mut spans = marks(key).to_vec();
-            spans.push(Span::raw("  "));
-            spans.push(Span::raw(format!("drawing {what}…")).dim());
-            return vec![Line::from(spans)];
+        } else if matches!(redraw, Redraw::Nothing) {
+            // Its window looks again at its next pass.
+            state.unkept.insert(row, redraw);
+            LANDED.fetch_add(1, Ordering::AcqRel);
+        } else {
+            drop(guard);
+            return redraw.rows();
         }
     }
-    redraw.rows()
+    // Swapping the lead keeps the empty spans it starts with.
+    let mut spans = marks(row).to_vec();
+    spans.push(Span::raw("  "));
+    spans.push(Span::raw(format!("drawing {what}…")).dim());
+    vec![Line::from(spans)]
 }
 
 /// Whether `line` stands for a picture still to come.
@@ -309,13 +333,13 @@ pub fn ready(line: &Line<'static>) -> Option<Vec<Line<'static>>> {
     let kept = {
         let state = state();
         let state = state.as_ref()?;
-        if state.running.contains(&key) {
+        if state.pending.contains(&key) {
             return None;
         }
         state.unkept.get(&key).cloned()
     };
     let redraw = kept.or_else(|| {
-        let path = redraw_path(&crate::cache::path(key)?);
+        let path = redraw_path(&crate::cache::path(key)?, key);
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     })?;
     // The lead: every span but the marks and the words, which end it.
@@ -378,6 +402,13 @@ mod tests {
         }
     }
 
+    fn until_done(key: u64) {
+        until(|| {
+            let guard = state();
+            !guard.as_ref().unwrap().running.contains_key(&key)
+        });
+    }
+
     /// Picture `key` asked for, drawn once the sender sends.
     fn gated(key: u64, path: Option<PathBuf>) -> std::sync::mpsc::Sender<()> {
         let (go, gate) = std::sync::mpsc::channel::<()>();
@@ -394,6 +425,91 @@ mod tests {
     }
 
     #[test]
+    fn one_drawing_keeps_each_description_on_its_own_row() {
+        let key = 0xD1A6_0011;
+        let go = gated(key, None);
+        let named = |name: &str| {
+            placeholder(
+                key,
+                "the picture",
+                Redraw::File {
+                    path: PathBuf::new(),
+                    width: 60,
+                    alt: name.into(),
+                    src: "missing.png".into(),
+                },
+            )
+        };
+        let mut rows = named("front");
+        rows.extend(named("back"));
+        go.send(()).unwrap();
+        until(|| ready(&rows[0]).is_some());
+        assert!(fill(&mut rows));
+        assert!(rows[0].to_string().contains("front"));
+        assert!(rows[1].to_string().contains("back"));
+    }
+
+    #[tokio::test]
+    async fn sidecar_io_leaves_the_lock_free_and_publishes_late_rows_together() {
+        // Drive the worker's publication step with a stalled, failing
+        // writer. No other job should have to wait for its filesystem.
+        let key = 0xD1A6_0012;
+        state()
+            .get_or_insert_with(State::default)
+            .running
+            .entry(key)
+            .or_default();
+        let ask = |name: &str| placeholder(key, "a page", Redraw::Rows(vec![name.into()]));
+        let first = ask("  first");
+        let (started, writing) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut writes = 0;
+            publish(key, Some(Ok(drawn(2))), |_, _| {
+                writes += 1;
+                if writes == 1 {
+                    started.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                false
+            });
+            writes
+        });
+        writing.recv_timeout(Duration::from_secs(10)).unwrap();
+        ring();
+        assert!(take(key).is_none());
+        let late = ask("  second");
+        let again = ask("  first");
+        assert!(ready(&first[0]).is_none());
+        assert!(ready(&late[0]).is_none());
+        let woken = Arc::new(tokio::sync::Notify::new());
+        wake(&woken);
+        let before = landed();
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                woken.notified().await;
+                if ready(&first[0]).is_some() {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(landed() > before);
+        assert!(take(key).unwrap().is_ok());
+        for (row, text) in [
+            (&first, "  first"),
+            (&late, "  second"),
+            (&again, "  first"),
+        ] {
+            assert_eq!(ready(&row[0]).unwrap()[0].to_string(), text);
+        }
+        assert_eq!(ask("  after")[0].to_string(), "  after");
+        assert_eq!(worker.join().unwrap(), 2);
+    }
+
+    #[test]
     fn a_drawn_picture_leaves_nothing_in_memory_and_its_rows_still_take_it() {
         let key = 0xD1A6_0000_0000_0006 ^ u64::from(std::process::id());
         let Some(path) = crate::cache::path(key) else {
@@ -401,20 +517,41 @@ mod tests {
         };
         let go = gated(key, Some(path.clone()));
         let held = placeholder(key, "the diagram", Redraw::Rows(vec!["  drawn".into()]));
+        let (_, row) = key_of(&held[0]).unwrap();
+        // Two identical HTML fences can share the pixels but their links
+        // must still open the page each was saved to.
+        let page = |name: &str| {
+            let redraw = Redraw::Page {
+                path: name.into(),
+                width: 60,
+            };
+            key_of(&placeholder(key, "the page", redraw)[0]).unwrap().1
+        };
+        let pages = ["one.html", "two.html"].map(|name| (page(name), name));
         go.send(()).unwrap();
-        until(|| state().as_ref().is_some_and(|s| !s.running.contains(&key)));
+        until_done(key);
         {
             let state = state();
             let state = state.as_ref().unwrap();
-            assert!(!state.asked.contains_key(&key));
-            assert!(!state.unkept.contains_key(&key));
+            assert!(!state.pending.contains(&row));
+            assert!(!state.unkept.contains_key(&row));
             assert!(!state.done.contains_key(&key));
         }
         // Long after, its row takes it from what the folder kept.
         let rows = ready(&held[0]).expect("ready");
         let text: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
         assert_eq!(text, ["  drawn"]);
-        let _ = std::fs::remove_file(redraw_path(&path));
+        for (id, name) in pages {
+            let saved = redraw_path(&path, id);
+            let bytes = std::fs::read(&saved).unwrap();
+            let redraw: Redraw = serde_json::from_slice(&bytes).unwrap();
+            let Redraw::Page { path, .. } = redraw else {
+                panic!("expected the page that owns this link");
+            };
+            assert_eq!(path, std::path::Path::new(name));
+            let _ = std::fs::remove_file(saved);
+        }
+        let _ = std::fs::remove_file(redraw_path(&path, row));
         let _ = std::fs::remove_file(path);
     }
 
@@ -455,7 +592,7 @@ mod tests {
             }),
         );
         go.send(()).unwrap();
-        until(|| state().as_ref().is_some_and(|s| !s.running.contains(&key)));
+        until_done(key);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         // Kept for every look, as a file would keep it.
         for _ in 0..2 {
@@ -544,7 +681,7 @@ mod tests {
         screen.push_marked(lines, marks);
         screen.push_marked(vec![Line::from("end")], vec![(0, Mark::Tag(Tag::End(7)))]);
         go.send(()).unwrap();
-        until(|| state().as_ref().is_some_and(|s| !s.running.contains(&key)));
+        until_done(key);
         assert!(screen.fill_drawn());
         assert_eq!(
             screen.texts(),
@@ -573,7 +710,7 @@ mod tests {
         // Held elsewhere (a call's rows) while the picture is drawn.
         let held = placeholder(key, "the picture", Redraw::Rows(vec!["  drawn".into()]));
         go.send(()).unwrap();
-        until(|| state().as_ref().is_some_and(|s| !s.running.contains(&key)));
+        until_done(key);
         let mut screen = Screen::default();
         screen.push(held);
         assert!(screen.pushed_waiting());

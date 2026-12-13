@@ -1,0 +1,73 @@
+name: Historical PTY replay
+
+# One reviewed experiment. A push, a PR update, and a release do not start it.
+on:
+  pull_request:
+    types: [opened]
+    paths: [".github/workflows/pty-replay.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'agent/pty-replay' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      HARNESS_COMMIT: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the harness and its negative controls
+        run: |
+          test "$(git rev-parse HEAD)" = "$HARNESS_COMMIT"
+          python3 -m venv .local/venv
+          .local/venv/bin/pip install --quiet -r bench/requirements.txt
+          .local/venv/bin/python -m unittest -v tests.test_pty_replay
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: bdf6c19a88b4f8fa3dbd78e49f21156ab683bd63
+          path: .local/good
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2ef6c5b90ebef10e55a0296f29a1fb2c17fbd771
+          path: .local/bad
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 6850d93b7d9ae683e580341fec982329fc46da55
+          path: .local/fixed
+          persist-credentials: false
+      - name: Build matched daemon and Sonny pairs in independent targets
+        run: |
+          for arm in good bad fixed; do
+            bin="$RUNNER_TEMP/bins/$arm"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$arm"
+            mkdir -p "$bin"
+            (
+              cd ".local/$arm"
+              git rev-parse HEAD | tee "$bin/sha"
+              rustc --version --verbose
+              sha256sum Cargo.lock
+              cargo build --locked --release --bin agent
+              cargo build --locked --release -p sonny --bin sonny
+              cp "$CARGO_TARGET_DIR/release/"{agent,sonny} "$bin/"
+              sha256sum "$bin/"{agent,sonny}
+            )
+          done
+      - name: Replay the nominal 50-agent fixture
+        timeout-minutes: 15
+        run: |
+          .local/venv/bin/python -u -m bench.pty_replay "$RUNNER_TEMP/bins" "$RUNNER_TEMP/evidence"
+      - name: Keep complete or partial evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: historical-pty-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/*.json*
+          if-no-files-found: error
+          retention-days: 14

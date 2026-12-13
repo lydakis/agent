@@ -1865,6 +1865,10 @@ async fn run_keeping(
                     _ = tokio::time::sleep(wait.saturating_sub(started.elapsed())) => {}
                     _ = now.notified() => {}
                 }
+                // One run again yields what it said once it has said it.
+                if let Some(journal) = &journal {
+                    journal.replayed().await;
+                }
                 let text = running(started) + &said.lock().unwrap().so_far();
                 let pictures = pictures.lock().unwrap().clone();
                 if steps.yield_call(parts(text, pictures)).await {
@@ -2017,13 +2021,11 @@ pub fn yield_now(call: &(i64, String)) {
     }
 }
 
-/// Let go of an ask for `call` that no script of it took, once the call
-/// is let go: answered, stopped, or its turn ended.
+/// Let go of `call`'s ask once its host lets the call go: answered,
+/// stopped, its turn ended, or dropped to be taken again. A script of it
+/// still on its way out no longer hears an ask meant for the next one.
 pub fn unask(call: &(i64, String)) {
-    let mut asked = ASKED.lock().unwrap();
-    if asked.get(call).is_some_and(Option::is_none) {
-        asked.remove(call);
-    }
+    ASKED.lock().unwrap().remove(call);
 }
 
 /// Whether `call` was asked to yield before a script of it listened.
@@ -3530,6 +3532,9 @@ impl Run {
                             counted: None,
                         },
                         None => {
+                            if let Some(journal) = &self.journal {
+                                journal.caught_up();
+                            }
                             let (halt, clock) = (&self.halt, &self.clock);
                             let (call, raw, counted, place) = tokio::select! {
                                 Some(result) = results.recv(), if !flying.is_empty() => result,

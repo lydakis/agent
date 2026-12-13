@@ -493,7 +493,7 @@ step of that call is decided and run against them. A pause, an interrupt
 or the call's end takes permission away; nothing adds any while a script
 runs.
 
-**One call, many children (protocol 133).** Agent can decide and run
+**One call, many children (protocol 135).** Agent can decide and run
 concurrent siblings for any client using `run_step`. Send distinct IDs,
 and await dependencies, especially between shell commands that may
 affect one another. The daemon, not the script or a client, applies the
@@ -721,11 +721,15 @@ call as Temporal binds an activity to its workflow: the journal records
 each step's id with the call that made it, and a script run again after
 its host restarted rejoins each step it was running (`rejoin_step`),
 reading its real result, or how it ended, kept with its call. Protocol
-133 uses one JS driver: local submissions follow invocation order, not
+135 uses one JS driver: local submissions follow invocation order, not
 the order host tasks first run. Completion order is journaled before
 JS observes it, and replay follows that order, not step numbers. A
-missing step is reported as interrupted before execution, never inserted
-after later effects; an unknown one may have run and is never repeated.
+missing predecessor is reported as interrupted before execution, never
+inserted after later effects. Only a serial tail the daemon says never
+started can run under its original ID: every earlier result preceded
+the call in the journal, the step ID immediately followed the call,
+nothing followed the ID and no later call issued on replay. An unknown
+outcome may have run and is never repeated.
 The caller can inspect what was kept and proceed in a new turn. A script
 that ends early can leave effects already made; the parent answer stops
 its other live children. Disconnect alone does not. A host that loses the daemon runs its

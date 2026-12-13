@@ -1133,6 +1133,78 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(ran, ['a', 'b', 'c'])
         self.assertEqual(list((self.path / 'state.sqlite.exec').glob('*.jsonl')), [])
 
+    def test_a_message_its_host_lost_on_a_dropped_connection_still_yields_the_script_once(self):
+        # The host read the ask to yield, then lost its connection before
+        # the script yielded: the next host, its cursor past the ask, learns
+        # it from the waiting call, and the script yields at once, its
+        # steps run once and its step still at the same gate.
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        code = ('// @exec: {"yield_time_ms": 60000}\n'
+                'await tools.shell({command: "echo a >> ran"});\n'
+                'text("a ran");\n'
+                'await tools.shell({command: "echo b >> ran"});\n'
+                'text("b ran");')
+
+        def respond(request, user):
+            if user != 'go':
+                return None
+            outputs = [i['output'] for i in request['input']
+                       if i.get('type') in ('function_call_output', 'custom_tool_call_output')]
+            if not outputs:
+                return [['exec', code]]
+            if len(outputs) == 1 and (handle := json.loads(outputs[0]).get('handle')):
+                return [['wait', {'handles': [handle], 'timeout_ms': 30000}]]
+            return 'done'
+        self.model.respond = respond
+        made = dict(tools=['echo', 'shell', 'wait'], declare=[script], settings={'steps_only': ['*']},
+                    approve=['shell'], approver='manual')
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', **made)
+        old = self.host()
+        self.keeps_its_tools(old, 'calc.lead', **made)
+        turn = self.daemon.request('submit', bot='calc.lead', request_id='go', prompt='go')['result']['message']
+        self.gate(turn)
+        deadline = time.monotonic() + 10
+        while not (gate := [a for a in self.daemon.request('approvals', bot='calc.lead')['result']['approvals']
+                            if (self.path / 'ran').exists()]):
+            self.assertLess(time.monotonic(), deadline, 'the second step never asked')
+            time.sleep(.05)
+        old.kill()
+        old.wait(timeout=10)
+        self.daemon.request('submit', bot='calc.lead', request_id='steer', prompt='steer:look', delivery='steer')
+        deadline = time.monotonic() + 10
+        while not (asked := [e for e in self.daemon.request('events', bot='calc.lead', after=0, limit=256)
+                             ['result']['events'] if e['event'] == 'yield_asked']):
+            self.assertLess(time.monotonic(), deadline, 'the script was never asked to yield')
+            time.sleep(.05)
+        # The host had read the ask when its connection dropped.
+        (self.path / 'state.sqlite.tool-host.cursor').write_text(str(asked[0]['cursor']))
+        started = time.monotonic()
+        self.host()
+        while not (lifted := [e['data'] for e in
+                              self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
+                              if e['event'] == 'call_lifted']):
+            self.assertLess(time.monotonic() - started, 20, 'the script never yielded')
+            time.sleep(.05)
+        self.assertEqual([d.get('yielded') for d in lifted], [True])
+        # The same gate, now under the handle the call was yielded as.
+        [now] = self.daemon.request('approvals', bot='calc.lead')['result']['approvals']
+        self.assertEqual(now.pop('handle'), lifted[0]['handle'])
+        self.assertEqual([now], gate)
+        self.gate(turn)
+        self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
+        results = [node_item(self.daemon, 'calc.lead', e['data']['node'])['result']['output']
+                   for e in self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
+                   if e['turn'] == turn and e['event'] == 'tool_completed']
+        yielded = json.loads(results[0])
+        self.assertTrue(yielded['yielded'] and yielded['output'].endswith('Output:\na ran'), yielded)
+        whole = json.loads(results[1])['results'][yielded['handle']]['answer']
+        self.assertTrue(whole.endswith('Output:\na ran\nb ran'), whole)
+        self.assertEqual((self.path / 'ran').read_text().split(), ['a', 'b'])
+        events = self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
+        self.assertEqual(len([e for e in events if e['event'] == 'yield_asked']), 1)
+
     def test_a_step_a_daemon_restart_cut_off_comes_back_with_what_it_wrote(self):
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                            check=True, capture_output=True, text=True).stdout)

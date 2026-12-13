@@ -17873,6 +17873,51 @@ operations. A steer rechecks the queued messages inside the existing
 resume job. Multiple steers in line for the same turn share a wake;
 a stale handle wake is dropped before submitting a job.
 
+## Daemon regression screens for steps, Projects and store reads (2026-12-12 UTC)
+
+Each linked Perf job alternated its main base and GitHub's test merge
+twice on one Ubuntu 24.04 runner, using release builds. In each round
+each build ran five admission bursts, five completion bursts, two
+footprint runs and one 32-bot socket echo lifecycle. Compare the medians
+**within** a column, not between jobs on different runners. These are the
+revisions tested, not reruns of the commits that eventually landed.
+
+| Screen | Change | Main base | PR head | Tested merge |
+| --- | --- | --- | --- | --- |
+| [#1811](https://github.com/lydakis/agent/actions/runs/49024289848/job/150793033686) | Step rejoin for a lagging caller | `63336d66` | `b9fa3b0e` | `338ad1bf` |
+| [#1801](https://github.com/lydakis/agent/actions/runs/49024338563/job/150793194587) | Projects bot filters | `5c77e904` | `41677c8a` | `5d013831` |
+| [#1815](https://github.com/lydakis/agent/actions/runs/49025732670/job/150797661084) | History index open | `bff8c104` | `f51fe81c` | `24a79807` |
+| [#1824](https://github.com/lydakis/agent/actions/runs/49032272763/job/150818822720) | Usage snapshot release | `b96e3809` | `9cdd80d0` | `8be4751a` |
+
+For #1801 the merge's first parent was `63336d66`, not the base the job
+built. Only `AGENTS.md` changed between those two revisions. For the
+other three, the first parent was the measured base. The merges for
+#1811 and #1824 had the same trees as their PR heads.
+
+| Base → tested merge | #1811 | #1801 | #1815 | #1824 |
+| --- | ---: | ---: | ---: | ---: |
+| Admission lone submit CPU, ms | 35.868 → 35.868 | 44.067 → 43.524 | 41.988 → 41.513 | 43.592 → 44.181 |
+| Admission burst submit p99, ms | 3.769 → 3.791 | 5.239 → 5.281 | 4.775 → 4.869 | 5.027 → 5.293 |
+| Completion release to terminal p99, ms | 9.074 → 9.323 | 12.370 → 12.796 | 10.371 → 11.116 | 12.255 → 12.204 |
+| Footprint idle RSS, MiB | 21.492 → 21.600 | 21.352 → 21.346 | 21.420 → 21.424 | 21.242 → 20.166 |
+| Footprint per idle bot, KiB | 2.114 → 2.178 | 2.272 → 2.262 | 2.190 → 2.064 | 2.314 → 2.464 |
+| Footprint RSS after a turn each, MiB | 46.295 → 38.469 | 37.719 → 41.564 | 40.771 → 40.154 | 39.096 → 38.027 |
+| Footprint CPU per turn, ms | 0.820 → 0.767 | 1.102 → 1.121 | 0.979 → 0.949 | 1.072 → 1.061 |
+| Footprint written per turn, KiB | 43.298 → 38.588 | 41.374 → 44.292 | 43.152 → 39.932 | 41.922 → 42.124 |
+| Lifecycle CPU, s | 0.500 → 0.515 | 0.700 → 0.705 | 0.625 → 0.610 | 0.670 → 0.685 |
+| Lifecycle turn p95, ms | 739.996 → 572.870 | 576.832 → 583.318 | 575.175 → 573.851 | 577.879 → 577.149 |
+| Lifecycle peak RSS, MiB | 32.824 → 32.695 | 32.658 → 32.377 | 32.355 → 32.021 | 32.494 → 32.525 |
+
+All four passed the store-work gate: none of the peak counts checked by
+`bench/perf_gate.py` rose. The only warning was in the separate Sonny
+screen for #1815: quiet-window CPU rose from 0.39 to 0.59 ms/s. The
+screen does not establish why.
+
+The four daemon workloads above do not measure step rejoin with a full
+output queue, Projects pagination, opening a damaged history index, or
+how long a usage read pins the WAL and holds up a checkpoint. They do
+not establish a speedup on any of those paths.
+
 ## Bots' reads get their own seats (2026-12-12)
 
 December 12, 2026 (New York). Compared main `d0d023f` with the change.
@@ -17966,6 +18011,34 @@ The base's first round read 17.4 MiB on both runs and its second 22.6 and
 second round matches the change; its first, the screen's first runs,
 reads low, as which binary file was written last has moved RSS here
 before.
+
+### Follow-up: the extra reader counts a person's read already running
+
+A person's read could open one reader past bots' most only when it was
+the read being queued. With a window's read and a bot's read already
+running on two readers, a turn's read waited for one of them although
+bots held one reader of two. The pool now opens that reader when a
+person's read is queued or running, so the order reads arrive in no
+longer matters (`store::tests::bots_and_a_person_all_start_in_either_order`).
+
+A reader also counts itself free before handing back its answer, not
+after. A read that answered let its lane seat go, so the next bot's read
+could reach the pool while the reader that answered still counted as
+busy, and open a reader past bots' most when a person's read was running.
+That reader stayed open for its 30 s idle, with the 2 MiB cache split
+five ways instead of four.
+
+The same `long_search` run as above, release builds of main 63336d6,
+the extra reader rule alone, and both changes, 20 rounds each,
+alternating which went first, on a 4-CPU cloud container:
+
+| Measure | Main | Rule alone | Both |
+| --- | ---: | ---: | ---: |
+| Window's history read p50, ms (mean of rounds) | 0.46 | 0.50 | 0.42 |
+| Window's history read p95, ms (mean of rounds) | 1.17 | 1.59 | 1.00 |
+| Window's history read p95, ms (worst round) | 2.5 | 3.5 | 1.5 |
+| Window's history read max, ms (median of rounds) | 7.2 | 8.0 | 6.9 |
+| Four bots' sessions' searches, s (mean of rounds) | 3.13 | 3.19 | 3.19 |
 
 ## History search through a trigram index (schema 128), 2026-12-12
 
@@ -18120,6 +18193,39 @@ A park adds one suspension job before tool start and the existing
 resume job when woken, not a job per waiting sibling. The corrected
 tree needs its own matched screen before acceptance.
 
+### Shared admission: durable parking guardrail (still protocol 133)
+
+[Perf job 150800680114](https://github.com/lydakis/agent/actions/runs/49026661292/job/150800680114)
+on 2026-12-12 used the same screen and round counts as above. The
+comparison binary came from the event base
+`63336d668687d53369f7270ddf7b146c9b959506`; the checkout
+`c0fc00fdf7e3cf238c22e6bbf0c3e5ab6d2fc558` merged topic
+`627dfcb8ac9bcc18146234d34954d47932fa3270` into
+`bff8c10416ef93e56620fcd1e113b73f8d9d7e64`. Those two base revisions
+differ in voice sources and Sonny feature history, not the daemon or
+Sonny sources built by the screen.
+
+| Bench | Measure | Base | Merge | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 42.886 | 43.608 | +1.7% |
+| admission | burst submit p99, ms | 5.157 | 5.366 | +4.0% |
+| completion | release to terminal p99, ms | 12.243 | 12.557 | +2.6% |
+| footprint | idle RSS, MiB | 21.354 | 21.584 | +1.1% |
+| footprint | per idle bot, KiB | 2.150 | 2.196 | +2.1% |
+| footprint | RSS after a turn each, MiB | 39.492 | 41.119 | +4.1% |
+| footprint | CPU per turn, ms | 1.089 | 1.075 | -1.3% |
+| footprint | written to disk per turn, KiB | 44.118 | 41.972 | -4.9% |
+| lifecycle | CPU, s | 0.670 | 0.675 | +0.7% |
+| lifecycle | p95 turn, ms | 664.317 | 582.717 | -12.3% |
+| lifecycle | peak RSS, MiB | 31.904 | 33.400 | +4.7% |
+
+The counted-operation gate passed. Footprint recorded 6.009–6.011
+store jobs per turn on the base and 6.010–6.011 on the merge. Sonny's
+quiet-window CPU moved the other way (0.775 to 0.400 ms/s); reads
+were zero on both. Compare within this job, not across runners.
+This screen includes the parking change but does not force a park,
+establish a speedup or measure the later handoff and protocol revisions.
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
@@ -18167,3 +18273,41 @@ reply 5.4 and 5.0, 5.8 and 5.2.
   side bots alike, on both builds (up to 20 s here, 6.7 s on main). With
   `sync` and 5 s between runs, none showed on either; the 400-agent rows
   above are those settled runs.
+
+## The call listing says which calls were asked to yield (protocol 134), 2026-12-12
+
+`tool_calls` now reads, for each waiting call without a handle, whether a
+`yield_asked` event names it. That is one `EXISTS` through the
+`events(turn,kind,id)` index, per listed call. Release builds of main
+(63336d6) and this change, both `cargo build --release --locked --bin agent`
+in one target dir, on a 4-CPU cloud container with nothing else running.
+The four screens of the Perf workflow, two rounds alternating main and this
+change, compared by `bench.perf_gate` (medians):
+
+| Bench | Measure | Main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 41.3 | 39.8 | -3.7% |
+| admission | burst submit p99, ms | 5.62 | 5.92 | +5.3% |
+| completion | release to terminal p99, ms | 12.08 | 11.56 | -4.3% |
+| footprint | idle RSS, MiB | 25.1 | 25.1 | 0.0% |
+| footprint | per idle bot, KiB | 1.35 | 1.39 | +2.7% |
+| footprint | RSS after a turn each, MiB | 41.0 | 39.8 | -3.0% |
+| footprint | CPU per turn, ms | 0.93 | 0.93 | 0.0% |
+| footprint | written to disk per turn, KiB | 46.0 | 46.2 | +0.5% |
+| lifecycle | CPU, s | 0.670 | 0.675 | +0.7% |
+| lifecycle | p95 turn, ms | 577 | 582 | +0.9% |
+| lifecycle | peak RSS, MiB | 34.3 | 34.5 | +0.4% |
+
+Store work per turn is counted the same on both sides, and no measure
+warns.
+
+The listing itself, under load: `bench.held_reads --agents 5000 --busy 30
+--scripts 4 --sync-ms 0 --seconds 20`, three rounds alternating (medians):
+
+| Measure | Main | This change |
+| --- | ---: | ---: |
+| turns finished | 8071 | 8117 |
+| scripts finished | 943 | 941 |
+| `tool_calls` p50 / p99, ms | 1.7 / 20.0 | 1.8 / 18.9 |
+| `take_call` p50 / p99, ms | 3.8 / 21.2 | 4.0 / 19.9 |
+| `tool_result` p50 / p99, ms | 3.3 / 21.2 | 3.4 / 18.4 |

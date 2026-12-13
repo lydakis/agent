@@ -92,6 +92,10 @@ pub struct Journal {
     /// What an earlier run of the script recorded, taken as it is given
     /// to the script again; empty for a script that starts afresh.
     pub replay: Mutex<Replay>,
+    /// Whether the script waits on a call of its own: one that starts
+    /// afresh does, and one run again once it was given every result its
+    /// journal recorded.
+    caught_up: tokio::sync::watch::Sender<bool>,
 }
 
 /// The lock goes with the journal, not only with its descriptor: a
@@ -187,6 +191,7 @@ impl Journal {
             path,
             file: Mutex::new(Some(file)),
             replay: Mutex::default(),
+            caught_up: tokio::sync::watch::Sender::new(true),
         })
     }
 
@@ -216,6 +221,7 @@ impl Journal {
             path: path.to_owned(),
             file: Mutex::new(Some(file)),
             replay: Mutex::new(replay),
+            caught_up: tokio::sync::watch::Sender::new(false),
         }))
     }
 
@@ -287,6 +293,18 @@ impl Journal {
 
     pub fn load(&self, value: &Option<String>) {
         self.write(&[json!({"t": "load", "value": value})]);
+    }
+
+    /// The script waits on a call of its own.
+    pub fn caught_up(&self) {
+        self.caught_up
+            .send_if_modified(|caught| !std::mem::replace(caught, true));
+    }
+
+    /// Once the script waits on a call of its own, having said again what
+    /// it said before.
+    pub async fn replayed(&self) {
+        let _ = self.caught_up.subscribe().wait_for(|caught| *caught).await;
     }
 
     pub fn yielded(&self) {

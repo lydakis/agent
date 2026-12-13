@@ -1083,8 +1083,18 @@ mod tests {
             let share = handles.take_admission(5).unwrap();
             handles.park_admission("Bob".into(), 5, next());
             assert!(!handles.admission_current(5, generation));
+            handles.park_admission("Bob".into(), 6, next());
             handles.forget(Waiter::Turn(5));
+            // Cancelling the front ticket must not wake it by closing
+            // its channel, even before the busy owner gives up the share.
+            assert!(rx.try_recv().is_err());
             drop(share);
+            let Ok((bot, 6, WakeFor::Admission(current))) = rx.try_recv() else {
+                panic!("only the next live ticket should wake")
+            };
+            assert_eq!(bot, "Bob");
+            assert!(handles.admission_current(6, current));
+            drop(handles.take_admission(6).unwrap());
             assert!(rx.try_recv().is_err());
             assert_eq!(handles.admission.counts(), [[0, 0]; 3]);
         }
@@ -1093,7 +1103,7 @@ mod tests {
     #[tokio::test]
     async fn any_mode_completes_on_the_first_result_and_pends_the_rest() {
         let dir = std::env::temp_dir().join(format!("agent-any-wait-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = Handles::new(mpsc::unbounded_channel().0);
         let (output, _worker) = Output::stdout();
         {
@@ -1124,7 +1134,7 @@ mod tests {
             assert!(inner.waiters.is_empty());
             assert!(inner.by_process.is_empty());
         }
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1132,7 +1142,7 @@ mod tests {
     async fn shutdown_ends_an_answer_still_reading() {
         use tokio::io::AsyncReadExt;
         let dir = std::env::temp_dir().join(format!("agent-wait-read-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = Handles::new(mpsc::unbounded_channel().0);
         let (writer, mut written) = tokio::io::duplex(65536);
         {
@@ -1190,7 +1200,7 @@ mod tests {
         assert!(bytes.is_empty());
         release.send(()).unwrap();
         holder.await.unwrap().unwrap();
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1345,7 +1355,7 @@ mod tests {
     async fn a_closing_session_takes_its_own_waits_and_no_one_elses() {
         let dir =
             std::env::temp_dir().join(format!("agent-close-wait-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = parked(8_000);
         let (output, _worker) = Output::stdout();
         let request = |session| Completion::Respond {
@@ -1404,7 +1414,7 @@ mod tests {
         };
         let grew = crate::doubling::outgrows(|twice| close_all(if twice { 16_000 } else { 8_000 }));
         assert_eq!(grew, None);
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1412,7 +1422,7 @@ mod tests {
     async fn many_waits_on_one_handle_each_leave_at_the_same_cost() {
         let dir =
             std::env::temp_dir().join(format!("agent-one-handle-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         // One session sends `n` waits on one command, as a controller
         // pipelining them might, and as many parked turns wait on it too.
         let finish = |n: u64| {
@@ -1477,14 +1487,14 @@ mod tests {
         let n = 8_000;
         let grew = crate::doubling::outgrows(|twice| finish(if twice { 2 * n } else { n }));
         assert_eq!(grew, None, "{n} waits on one handle, then twice as many");
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_waiter_attached_again_lets_go_of_what_it_held() {
         let dir = std::env::temp_dir().join(format!("agent-reattach-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = Handles::new(mpsc::unbounded_channel().0);
         {
             let mut inner = handles.inner.lock().unwrap();
@@ -1534,7 +1544,7 @@ mod tests {
             let inner = handles.inner.lock().unwrap();
             assert!(inner.waiters.is_empty() && inner.by_turn.is_empty());
         }
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

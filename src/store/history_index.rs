@@ -39,10 +39,237 @@ pub fn path(store: &Path) -> PathBuf {
     path.into()
 }
 
+/// `base` with `end` after it, byte for byte.
+fn named(base: &Path, end: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(end);
+    name.into()
+}
+
+/// Whether `place` is absent: only `NotFound` says so. Anything else
+/// found, or a look that fails otherwise, is `None` (unknown).
+fn absent(place: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(place) {
+        Ok(_) => Some(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Whether the store at `store` may open its index as it opens, after
+/// moving aside one SQLite can't read (its header damaged), or the WAL or
+/// shared memory left of one without its file. They go together into a
+/// folder made for them alone, `STORE-index.damaged-N`, kept as they were,
+/// and a fresh index is built in their place.
+///
+/// While they move, `STORE-index.aside` records the store (its device and
+/// inode) and the folder; one found as the store opens is finished first,
+/// so a set is never split. A record that isn't this store's own regular
+/// file naming a folder of the store's owner, a part that isn't a regular
+/// file of the store's owner (a healthy index's too), a destination
+/// already taken, a look that fails, or a move that fails leaves
+/// everything where it is, modes included, and the index unopened: no
+/// fresh index beside what is left, and searches walk.
+pub(super) fn set_aside_if_damaged(store: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let index = path(store);
+    let parts = ["-wal", "-shm", ""].map(|end| named(&index, end));
+    let record = named(&index, ".aside");
+    let Ok(found) = std::fs::metadata(store) else {
+        return false;
+    };
+    let (owner, this) = (found.uid(), format!("{} {}", found.dev(), found.ino()));
+    let private = |place: &Path, mode| {
+        std::fs::set_permissions(place, std::fs::Permissions::from_mode(mode)).is_ok()
+    };
+    // Each step is on disk before the next: a record never outlives a
+    // crash without its folder, nor its removal come back after one.
+    let beside = match index.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let synced = |dir: &Path| {
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .is_ok()
+    };
+    let aside = match absent(&record) {
+        None => return false,
+        // A move a stop cut short: finish it, if it is plainly this one's.
+        Some(false) => {
+            // Never a link, and never a wait on a pipe: what is opened is
+            // what is checked.
+            let Ok(mut file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&record)
+            else {
+                return false;
+            };
+            let Ok(found) = file.metadata() else {
+                return false;
+            };
+            if !found.is_file() || found.uid() != owner {
+                return false;
+            }
+            // A record is one short line; anything longer isn't one.
+            let mut text = String::new();
+            if std::io::Read::read_to_string(&mut std::io::Read::take(&mut file, 64), &mut text)
+                .is_err()
+            {
+                return false;
+            }
+            let Some((store_was, n)) = text.strip_suffix('\n').and_then(|t| t.rsplit_once(' '))
+            else {
+                return false;
+            };
+            let Ok(n) = n.parse::<u64>() else {
+                return false;
+            };
+            if store_was != this {
+                return false;
+            }
+            let aside = named(&index, &format!(".damaged-{n}"));
+            let folder = std::fs::symlink_metadata(&aside);
+            if !folder.is_ok_and(|folder| folder.is_dir() && folder.uid() == owner) {
+                return false;
+            }
+            aside
+        }
+        Some(true) => {
+            // Each part is absent or a regular file of the store's owner
+            // before the index opens and is made the owner's alone.
+            let ours = |place: &Path| match std::fs::symlink_metadata(place) {
+                Ok(found) => found.is_file() && found.uid() == owner,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            };
+            match std::fs::symlink_metadata(&index) {
+                // A link or anything else not plainly the owner's file is
+                // never opened (see `attach`), nor its mode changed.
+                Ok(found) if !found.is_file() || found.uid() != owner => return false,
+                Ok(_) => {
+                    // Immutable: the look makes no WAL or shared memory. A
+                    // path SQLite can't be given as a URI is left as it is.
+                    let Some(uri) = index.to_str() else {
+                        return parts.iter().all(|part| ours(part));
+                    };
+                    let uri = uri
+                        .replace('%', "%25")
+                        .replace('?', "%3f")
+                        .replace('#', "%23");
+                    let read = Connection::open_with_flags(
+                        format!("file:{uri}?immutable=1"),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                    )
+                    .and_then(|conn| {
+                        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+                    });
+                    if !read.is_err_and(|error| {
+                        matches!(
+                            error.sqlite_error_code(),
+                            Some(
+                                rusqlite::ErrorCode::NotADatabase
+                                    | rusqlite::ErrorCode::DatabaseCorrupt
+                            )
+                        )
+                    }) {
+                        return parts.iter().all(|part| ours(part));
+                    }
+                }
+                // No index: made fresh, unless a WAL or shared memory is left.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match (absent(&parts[0]), absent(&parts[1])) {
+                        (Some(true), Some(true)) => return true,
+                        (Some(_), Some(_)) => {}
+                        _ => return false,
+                    }
+                }
+                Err(_) => return false,
+            }
+            let mut n = 1u64;
+            let aside = loop {
+                let aside = named(&index, &format!(".damaged-{n}"));
+                match std::fs::DirBuilder::new().mode(0o700).create(&aside) {
+                    Ok(()) if synced(&beside) => break aside,
+                    Ok(()) => return false,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                    Err(_) => return false,
+                }
+            };
+            // Written whole in the new folder, a file made there alone, then
+            // linked to its name, which must still be free: a stop midway
+            // leaves no record, never part of one, and nothing else is
+            // opened or replaced.
+            let draft = aside.join(record.file_name().unwrap_or_default());
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&draft)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, format!("{this} {n}\n").as_bytes())?;
+                    file.sync_all()
+                })
+                .and_then(|()| std::fs::hard_link(&draft, &record))
+                .and_then(|()| std::fs::remove_file(&draft));
+            if written.is_err() || !synced(&beside) {
+                return false;
+            }
+            aside
+        }
+    };
+    // The store's user's alone, as the index was meant to be, before
+    // anything moves in: what it holds is conversation text.
+    if !private(&aside, 0o700) {
+        return false;
+    }
+    // The file last: until it moves, the set stays readable as #1815 reads it.
+    for part in &parts {
+        let found = match std::fs::symlink_metadata(part) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+            Ok(found) => found,
+        };
+        let Some(name) = part.file_name() else {
+            return false;
+        };
+        let to = aside.join(name);
+        if !found.is_file()
+            || found.uid() != owner
+            || absent(&to) != Some(true)
+            || !private(part, 0o600)
+            || std::fs::rename(part, &to).is_err()
+        {
+            return false;
+        }
+    }
+    synced(&aside) && synced(&beside) && std::fs::remove_file(&record).is_ok() && synced(&beside)
+}
+
+/// A failed ATTACH leaves the index unattached. A reader can walk the
+/// primary instead, but only after confirming its own schema still reads.
+/// The indexer uses strict `attach`: never initialize over unreadable data.
+pub(super) fn attach_reader(conn: &Connection) -> Result<()> {
+    if let Err(error) = attach(conn) {
+        match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt) => {
+                conn.query_row(
+                    "SELECT identity FROM main.store WHERE singleton=1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+            }
+            _ => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Make the index of the store `conn` has open readable from `conn`, as
 /// schema `history_index`. A store in memory has none, and an index that
 /// is a link is not attached: the store's searches walk instead.
-pub(super) fn attach(conn: &Connection) -> Result<()> {
+fn attach(conn: &Connection) -> rusqlite::Result<()> {
     if let Some(store) = conn.path().filter(|p| !p.is_empty()) {
         let index = path(Path::new(store));
         if std::fs::symlink_metadata(&index).is_ok_and(|found| found.file_type().is_symlink()) {
@@ -183,6 +410,11 @@ impl Indexer {
 pub(super) struct Running(Option<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>);
 
 impl Running {
+    /// No index kept: the store left it unopened.
+    pub fn none() -> Self {
+        Self(None)
+    }
+
     /// Start keeping the index of the store at `store`, whose index file
     /// exists already with the store's own permissions. It indexes what the
     /// store holds now, then what each [`Running::wake`] brings.

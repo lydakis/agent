@@ -145,7 +145,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 133;
+pub const PROTOCOL: u64 = 135;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -985,25 +985,37 @@ mod tests {
 
     #[tokio::test]
     async fn a_different_step_contract_is_refused_before_a_request() {
-        let path = std::env::temp_dir().join(format!("agent-mismatch-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let daemon = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let ready = json!({"event":"ready","protocol":PROTOCOL - 1});
-            socket
-                .write_all(format!("{ready}\n").as_bytes())
-                .await
-                .unwrap();
-            let mut lines = BufReader::new(socket).lines();
-            assert!(lines.next_line().await.unwrap().is_none());
-        });
-        let Err(error) = Client::connect(&path).await else {
-            panic!("connected across protocols")
-        };
-        assert_eq!(error.code, "daemon_protocol_mismatch");
-        daemon.await.unwrap();
-        let _ = std::fs::remove_file(path);
+        // 133 added turn_since_ms, 134 the yield_asked listing.
+        // Neither daemon can schedule siblings. Test the actual greetings
+        // even after the current protocol moves on.
+        for protocol in [133, 134, PROTOCOL + 1] {
+            let path = std::env::temp_dir().join(format!(
+                "agent-mismatch-{}-{protocol}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let ready = json!({"event":"ready","protocol":protocol,"pid":37});
+                socket
+                    .write_all(format!("{ready}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut lines = BufReader::new(socket).lines();
+                assert!(lines.next_line().await.unwrap().is_none());
+            });
+            let Err(error) = Client::connect(&path).await else {
+                panic!("connected across protocols")
+            };
+            assert_eq!(error.code, "daemon_protocol_mismatch");
+            assert_eq!(
+                error.facts.map(|facts| Value::Object(*facts)),
+                Some(json!({"protocol":protocol,"pid":37}))
+            );
+            daemon.await.unwrap();
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// A daemon that greets, and answers a client's `stats` only after

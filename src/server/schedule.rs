@@ -108,8 +108,10 @@ pub(super) struct Credit {
 }
 
 pub(super) struct Request {
-    credit: Option<Credit>,
+    // Drop in this order: on cancellation silence the listener before
+    // returning the ticket, which drops its sender under the line lock.
     waiting: Option<oneshot::Receiver<()>>,
+    credit: Option<Credit>,
 }
 
 impl Future for Request {
