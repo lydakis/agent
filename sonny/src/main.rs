@@ -45013,7 +45013,7 @@ mod tests {
             "pay.lead.cards" => vec![sub(&["shop.lead", "web.*"])],
             _ => Vec::new(),
         };
-        let dir = std::env::temp_dir().join(format!("lead-links-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         for bot in ["home.lead", "shop.lead", "pay.lead.cards"] {
             for edge in read(bot) {
@@ -45023,13 +45023,12 @@ mod tests {
         let graph = |root| routes::Graph::read(&store, None, root).verified(&[]);
         assert_eq!(graph("home.lead"), ["pay.lead.cards", "shop.lead"]);
         assert!(graph("calc.lead").is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_graph_with_unchanged_files_is_not_reused_across_store_replacement() {
         use lookout::subs;
-        let dir = std::env::temp_dir().join(format!("route-store-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let mut sub = subs::Sub::commons("work", Some(7));
         sub.outlives_close = false;
@@ -45055,13 +45054,12 @@ mod tests {
         assert!(back.current().await);
         subs::remove(&store, "home.lead", "commons.work").unwrap();
         assert!(!back.current().await);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_transitive_route_needs_the_current_identity_and_close_of_each_follower() {
         use routes::Graph;
-        let dir = std::env::temp_dir().join(format!("route-after-close-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let file = |agent: &str, id: i64, target: &str| {
             let mut sub = lookout::subs::Sub::commons("work", Some(id));
@@ -45093,7 +45091,6 @@ mod tests {
         assert_eq!(via(&[home, row("shop.lead", 10, None)]), ["shop.lead"]);
         assert!(via(&[row("home.lead", 7, Some(91)), shop]).is_empty());
         assert!(via(&[]).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A followed lead's bots are the lead and its lineage: never a
@@ -45136,7 +45133,7 @@ mod tests {
     /// followed first lead's project; idle ones are read afresh.
     #[tokio::test]
     async fn a_followed_leads_bots_are_listed_and_a_loose_one_joins_them() {
-        let dir = std::env::temp_dir().join(format!("followed-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let mut sub = lookout::subs::Sub::lead("home.lead", "home");
         sub.tasks_of = vec!["shop.lead".into()];
@@ -45202,7 +45199,6 @@ mod tests {
             "data":{"bot_id":7,"closed_ms":400}}));
         assert!(fleet.followed_read(read).is_empty());
         assert!(fleet.raised.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A followed lead's bots that a reconnect could not list are listed on
@@ -46189,10 +46185,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_question_below_pins_from_the_store_with_nothing_tracked() {
-        let store = std::env::temp_dir()
-            .join(format!("sonny-hoist-below-{}", std::process::id()))
-            .join("store.sqlite");
-        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let listed = calls.clone();
         let (client, _events) = daemon_with_events(json!({}), move |asked| {
@@ -46319,7 +46312,6 @@ mod tests {
         app.pin_task_asks();
         routes_read(&mut app).await;
         assert_eq!(pinned(&app), []);
-        let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 
     /// A row of `/status`: `bot`, titled `title`, in `group`, saying
@@ -47330,9 +47322,7 @@ mod tests {
     /// elsewhere goes alone. The footer counts them as this window's.
     #[tokio::test]
     async fn every_open_question_of_a_followed_lead_pins_each_drawn_once() {
-        let store = std::env::temp_dir()
-            .join(format!("sonny-hoist-every-{}", std::process::id()))
-            .join("store.sqlite");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let subs = crate::lookout::subs::dir(&store);
         std::fs::create_dir_all(&subs).unwrap();
         std::fs::write(
@@ -47412,7 +47402,6 @@ mod tests {
         app.pin_task_asks();
         assert_eq!(pinned(&app), ["Tag it?", "Pin it?"]);
         assert_eq!(app.card_count, 3);
-        let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 
     /// With no multiplexer and nothing tracked, a call a task's helper

@@ -4,8 +4,6 @@ use super::{Sub, held, read_whole, write};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Owner {
@@ -308,11 +306,6 @@ mod tests {
             at_ms: 1_900_000_000_000,
         }
     }
-    fn place(case: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sonny-loss-{case}-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        dir.join("store.sqlite")
-    }
     fn add(store: &Path, name: &str, runs: Option<u64>) -> Sub {
         let mut sub = subs::parse(&json!({"name":name,"sources":["builds:main"],"quiet":"30m",
             "digest":"15m","filter":{"state":["failed"]},"steer":{"urgent":[true]}}))
@@ -332,7 +325,7 @@ mod tests {
 
     #[test]
     fn first_read_retires_only_mortal_follows_and_a_late_close_leaves_new_ones() {
-        let store = place("first");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let owner = Owner::new("store", 7);
         let prior = add(&store, "mine", None);
         let keep = Sub::commons("here", Some(7));
@@ -365,12 +358,11 @@ mod tests {
             58
         );
         assert!(lost(&store, BOT, &owner, Some(21), 0).is_err());
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_saved_definition_cannot_route_or_be_removed_across_a_close() {
-        let store = place("selected");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let prior = add(&store, "mine", None);
         let listing = |id: i64, cursor: Option<i64>| {
             Fence::listed(
@@ -402,12 +394,11 @@ mod tests {
         let got = lost(&store, BOT, &before.owner, Some(21), 0).unwrap();
         assert_eq!(got["lost"][0]["definition"], prior.to_json());
         assert_eq!(got["lost"][0]["active"], false);
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_survivor_can_be_removed_while_the_missed_close_remains_unread() {
-        let store = place("stop-survivor");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let keep = Sub::commons("thread", Some(7));
         subs::ensure(&store, BOT, keep.clone()).unwrap();
         let book = subs::all_for(&store, Some("store")).pop().unwrap();
@@ -436,12 +427,11 @@ mod tests {
             lost(&store, BOT, &owner, Some(21), 0).unwrap()["lost"][0]["definition"],
             prior.to_json()
         );
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn missed_cycles_and_recycled_ids_do_not_invent_a_loss() {
-        let store = place("identity");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let owner = Owner::new("store", 7);
         add(&store, "before", None);
         advance(&store, BOT, &owner, close(29, Some(12)), None).unwrap();
@@ -459,12 +449,11 @@ mod tests {
         );
         subs::forget(&store, BOT, Some(7)).unwrap();
         assert!(!subs::file(&store, BOT).exists());
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_new_follow_does_not_vouch_for_older_definitions_or_a_replaced_store() {
-        let store = place("unmarked");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let owner = Owner::new("store", 7);
         let unmarked = crate::board::follow("shop/a", Some(7));
         subs::ensure(&store, BOT, unmarked.clone()).unwrap();
@@ -491,12 +480,11 @@ mod tests {
         let empty = lost(&store, BOT, &owner, Some(24), 0).unwrap();
         assert_eq!(empty["history"], "recorded");
         assert_eq!(empty["lost"], json!([]));
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_stale_tool_cannot_plant_an_edit_after_a_close_or_strand_a_new_owner() {
-        let store = place("fence");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let original = Owner::new("store", 7);
         add(&store, "prior", None);
         advance(&store, BOT, &original, close(23, None), None).unwrap();
@@ -525,12 +513,11 @@ mod tests {
         assert!(write(7).is_err());
         assert_eq!(subs::read(&store, BOT)[0].owner, Some(9));
         assert!(lost(&store, BOT, &original, Some(23), 0).is_err());
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn charges_are_per_incarnation_and_uncertain_is_not_a_fresh_budget() {
-        let store = place("runs");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let owner = Owner::new("store", 7);
         let known = add(&store, "remaining", Some(3));
         let done = add(&store, "spent", Some(1));
@@ -556,6 +543,5 @@ mod tests {
         assert_eq!(one("remaining")["definition"]["runs"], 3);
         assert_eq!(one("uncertain")["runs_left"], "unknown");
         assert!(one("uncertain").get("add").is_none());
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 }

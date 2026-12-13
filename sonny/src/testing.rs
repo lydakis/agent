@@ -5,6 +5,17 @@ use std::{io::Write, path::Path, process::Command};
 // so none reads the person's settings or writes among their things.
 agent_client::test_home!();
 
+/// A fresh store folder owned and removed by the test home. Never use
+/// or clean up a path already occupied when the test starts.
+pub fn follow_dir() -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = agent_client::test_home::made()
+        .unwrap()
+        .join(crate::unique("follow"));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    dir
+}
+
 /// Write `text` to `path` as an executable script, from a child process.
 /// A file this process held open for writing would pass to any child
 /// another test forks meanwhile, until that child execs, and running the

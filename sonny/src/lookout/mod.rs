@@ -8367,7 +8367,7 @@ mod tests {
 
     #[test]
     fn a_missed_close_filters_delivery_without_rewriting_the_subscribers_file() {
-        let dir = std::env::temp_dir().join(format!("sonny-lagging-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let name = "calc.lead";
         let listed = json!({"name":name,"bot_id":7,"last_close_cursor":83});
@@ -8389,12 +8389,11 @@ mod tests {
         assert_eq!(service.lookouts[name].subs, [keep.clone()]);
         assert_eq!(subs::revisions(&store), before);
         assert_eq!(subs::read(&store, name), [keep, chat]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_close_the_caller_won_retires_the_old_seat_before_a_file_notice() {
-        let dir = std::env::temp_dir().join(format!("sonny-won-close-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let name = "calc.lead";
         let listed = json!({"name":name,"bot_id":7});
@@ -8415,12 +8414,11 @@ mod tests {
         assert!(subs::loss::advance(&store, name, &owner, close, None).unwrap());
         assert!(!service.close_event("first", &event));
         assert_eq!(service.lookouts[name].subs, [keep]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_first_close_between_listing_and_seating_fences_the_old_held_file() {
-        let dir = std::env::temp_dir().join(format!("sonny-first-close-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let name = "calc.lead";
         let mut chat = hears("chat");
@@ -8452,7 +8450,6 @@ mod tests {
         assert_eq!(seated.record["last_close_cursor"], 83);
         assert!(seated.heard.is_empty());
         assert_eq!(seated.subs[0].name, "chat");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8488,7 +8485,7 @@ mod tests {
 
     #[test]
     fn the_same_follow_added_after_close_does_not_replay_its_old_digest() {
-        let dir = std::env::temp_dir().join(format!("sonny-reopened-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let path = dir.join("calc.lead.json");
         let make = || {
             let mut l = lookout();
@@ -8530,7 +8527,6 @@ mod tests {
         assert!(!live.crossed(4, 88));
         assert_eq!(live.heard.len(), 1);
         assert_eq!(live.heard[0].event.text, "after");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

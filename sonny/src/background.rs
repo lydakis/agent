@@ -3724,7 +3724,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_command_read_in_flight_cannot_take_a_follow_removals_result() {
-        let dir = std::env::temp_dir().join(format!("background-removal-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let bot = "calc.lead";
         let sub = crate::board::follow("calc/work", Some(7));
@@ -3753,13 +3753,12 @@ pub(crate) mod tests {
         assert!(!view.removal_ready());
         assert!(!listed(&view));
         assert_eq!(view.notice.as_deref(), Some("removed the follow"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_stale_background_selection_cannot_remove_a_readded_follow() {
         use crate::lookout::subs;
-        let dir = std::env::temp_dir().join(format!("background-closed-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let bot = "calc.lead";
         let sub = crate::board::follow("calc/work", Some(7));
@@ -3788,7 +3787,6 @@ pub(crate) mod tests {
         let fence = subs::loss::Fence::listed(Some("first"), &json!({"bot_id":7})).unwrap();
         assert!(selected.remove(&store, bot, &fence).is_err());
         assert_eq!(subs::read(&store, bot), [sub]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
