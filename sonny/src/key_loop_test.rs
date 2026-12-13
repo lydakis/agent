@@ -13,7 +13,7 @@ const HELD: Duration = Duration::from_secs(5);
 /// what the row under the cursor said left of the cursor, which is what
 /// the composer shows typed.
 struct Probe {
-    fail_once: bool,
+    first_draw: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
     screen: ratatui::backend::TestBackend,
     frames: Arc<Mutex<Vec<(Instant, String, String)>>>,
 }
@@ -52,8 +52,8 @@ impl Backend for Probe {
     where
         I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
     {
-        if std::mem::take(&mut self.fail_once) {
-            return Err(std::io::Error::other("first draw failed"));
+        if let Some(before) = self.first_draw.take() {
+            before()?;
         }
         let Ok(()) = self.screen.draw(content);
         Ok(())
@@ -331,7 +331,7 @@ async fn typing_and_scrolling_never_wait_on_a_daemon_that_holds_every_answer() {
     app.older = Some(1);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -486,7 +486,7 @@ async fn stream_behind_a_held_read(
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -692,7 +692,7 @@ async fn typing_never_waits_on_a_page_the_browser_is_slow_to_draw() {
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -804,7 +804,7 @@ async fn letters_already_waiting_are_one_frame_and_land_in_order() {
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(400, 30),
         frames: frames.clone(),
     };
@@ -998,7 +998,7 @@ async fn the_switch_list_reads_from_the_key_and_a_failure_shows_in_its_place() {
     assert_eq!(agents.chosen().as_deref(), Some("calc.fix"));
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -1143,7 +1143,7 @@ async fn an_edit_and_mute_land_before_the_second_chunk_even_on_failure_or_escape
         }));
         let frames = Arc::new(Mutex::new(Vec::new()));
         let mut terminal = Terminal::new(Probe {
-            fail_once: false,
+            first_draw: None,
             screen: ratatui::backend::TestBackend::new(100, 30),
             frames: frames.clone(),
         })
@@ -1224,7 +1224,7 @@ async fn a_failed_switch_in_the_first_batch_cannot_send_the_suffix_to_the_source
     app.recipient = switch_draft::Identity::new(app.client.identity(), Some(11));
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     })
@@ -1387,6 +1387,185 @@ async fn a_new_leads_first_message_can_only_act_on_the_confirmed_creation_receip
     }
 }
 
+/// Send inside the backend, not before run(): the normal pre-draw drain
+/// has already happened. Neither a successful flush nor a failed first
+/// attempt can promote the buffered Enter to a submit.
+#[tokio::test]
+async fn a_switch_keeps_the_editor_through_the_first_successful_frame() {
+    let _switch = SWITCH_VOICE.lock().await;
+    for fail in [false, true] {
+        let (client, mut events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        source.next_id = Some(22);
+        let mut drafts = switch_draft::Drafts::leaving(&mut source, "other");
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        send.send(Event::Paste("pending".into())).unwrap();
+        let ((), mut arriving) = drafts
+            .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = arriving.keys.take().unwrap();
+        let mut target = window(client.clone(), socket);
+        target.bot = "other".into();
+        target.options.embedded = true;
+        target.recipient = switch_draft::Identity::new(client.identity(), Some(22));
+        target.drafts = drafts;
+        target.arriving = Some(arriving);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let during = send.clone();
+        let mut terminal = Terminal::new(Probe {
+            first_draw: Some(Box::new(move || {
+                during.send(key(KeyCode::Enter)).unwrap();
+                during.send(Event::Paste("xy".into())).unwrap();
+                during.send(key(KeyCode::Left)).unwrap();
+                during.send(key(KeyCode::Char('!'))).unwrap();
+                during.send(key(KeyCode::Enter)).unwrap();
+                if fail {
+                    return Err(std::io::Error::other("first draw failed"));
+                }
+                Ok(())
+            })),
+            screen: ratatui::backend::TestBackend::new(80, 24),
+            frames: frames.clone(),
+        })
+        .unwrap();
+        let shown = async {
+            while !screen_now(&frames).contains("pendingx!y") {
+                assert!(
+                    asked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|(_, q)| q["op"] != "submit"),
+                    "pre-frame Enter acted (failed draw: {fail})"
+                );
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = target.run(&mut terminal, &mut events, keys) => panic!("{result:?}"),
+                () = shown => {}
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(&*target.input, "pendingx!y");
+        assert!(target.typed_ahead.is_empty() && target.staged.is_empty());
+        assert_eq!(target.sending, 0);
+        target.key(key(KeyCode::Enter)).await;
+        target.beside_done().await;
+        let sends: Vec<_> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, q)| q["op"] == "submit")
+            .map(|(_, q)| (q["bot_id"].clone(), q["prompt"].clone()))
+            .collect();
+        assert_eq!(sends, [(json!(22), json!("pendingx!y"))]);
+    }
+}
+
+#[tokio::test]
+async fn escape_in_the_first_draw_cancels_the_carry_and_first_message_authority() {
+    let _switch = SWITCH_VOICE.lock().await;
+    for first in [false, true] {
+        let (client, mut events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        source.next_id = Some(22);
+        source.input.set("source");
+        source.input.select(2, 4);
+        source.quotes.push(Quote {
+            said: "quoted".into(),
+        });
+        let mut target = window(client.clone(), socket);
+        target.bot = "other".into();
+        target.options.embedded = true;
+        target.recipient = switch_draft::Identity::new(client.identity(), Some(22));
+        target.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "working".into(),
+            note: false,
+            effort: None,
+            acted: true,
+            paced: None,
+        });
+        assert!(target.tab_status().is_some() && target.told.is_none());
+        if first {
+            source.first_to = Some(switch_draft::First {
+                who: target.recipient.clone().unwrap(),
+                text: "brief".into(),
+            });
+        } else {
+            source.carry_draft = true;
+        }
+        let mut drafts = switch_draft::Drafts::leaving(&mut source, "other");
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        send.send(Event::Paste("draft".into())).unwrap();
+        let ((), mut arriving) = drafts
+            .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = arriving.keys.take().unwrap();
+        target.drafts = drafts;
+        target.arriving = Some(arriving);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::new(Probe {
+            first_draw: Some(Box::new(move || {
+                for code in [
+                    KeyCode::Backspace,
+                    KeyCode::Enter,
+                    KeyCode::Esc,
+                    KeyCode::Enter,
+                ] {
+                    send.send(key(code)).unwrap();
+                }
+                Ok(())
+            })),
+            screen: ratatui::backend::TestBackend::new(80, 24),
+            frames: frames.clone(),
+        })
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            target.run(&mut terminal, &mut events, keys),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(target.input.is_empty() && target.quotes.is_empty() && target.first_to.is_none());
+        assert!(target.told.is_none(), "the preview published a tab status");
+        assert!(target.lane.is_none() && target.start_job.is_none());
+        assert!(asked.lock().unwrap().is_empty());
+        if !first {
+            assert!(screen_now(&frames).contains("sourdraftce"));
+        }
+        let mut drafts = target.drafts;
+        let (_keep, receive) = tokio::sync::mpsc::unbounded_channel();
+        let ((), mut arriving) = drafts
+            .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+            .await
+            .unwrap()
+            .unwrap();
+        let mut keys = arriving.keys.take().unwrap();
+        source.drafts = drafts;
+        assert!(arriving.land(&mut source, &mut keys));
+        assert_eq!(&*source.input, "source");
+        assert_eq!(source.input.position(), (4, Some(2)));
+        assert_eq!(source.quotes[0].said, "quoted");
+        source.next_id = Some(22);
+        let saved = switch_draft::Drafts::leaving(&mut source, "other").queued_text();
+        assert_eq!(saved, if first { "briefdraf" } else { "draf" });
+    }
+}
+
 #[tokio::test]
 async fn an_upgrade_keeps_buffered_enter_closed_across_a_failed_first_frame() {
     let (client, mut events, _tell, asked, socket) =
@@ -1409,7 +1588,7 @@ async fn an_upgrade_keeps_buffered_enter_closed_across_a_failed_first_frame() {
     target.recipient = source.recipient.clone();
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
-        fail_once: true,
+        first_draw: Some(Box::new(|| Err(std::io::Error::other("first draw failed")))),
         screen: ratatui::backend::TestBackend::new(80, 24),
         frames: frames.clone(),
     })
@@ -1484,7 +1663,7 @@ async fn recovery_has_priority_over_busy_or_reopen_status_and_names_the_whole_fi
     });
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(80, 24),
         frames: frames.clone(),
     })
@@ -1551,7 +1730,7 @@ async fn a_retry_needs_a_new_refresh_after_each_failed_save_and_never_sends() {
     app.quit = true;
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(80, 24),
         frames: frames.clone(),
     })
@@ -1707,7 +1886,7 @@ async fn first_edit_during_a_switch_is_unsent_until_a_fresh_key_in_the_new_windo
         held_daemon(Duration::ZERO, kept("A reply"), json!([])).await;
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     })
@@ -1783,7 +1962,7 @@ async fn a_failed_named_switch_keeps_input_out_of_the_source_and_its_actions() {
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     })
@@ -1880,7 +2059,7 @@ async fn asked_again_while_read_again_the_first_read_draws_it() {
         held_daemon(HELD, kept("A reply"), json!([])).await;
     let mut app = window(client, socket);
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(80, 24),
         frames: Arc::new(Mutex::new(Vec::new())),
     };
@@ -1898,7 +2077,7 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
         held_daemon(Duration::from_secs(1), kept("A reply"), json!([])).await;
     let mut app = window(client, socket);
     let mut terminal = Terminal::new(Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: Arc::new(Mutex::new(Vec::new())),
     })
@@ -2063,7 +2242,7 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
         }
         let frames = Arc::new(Mutex::new(Vec::new()));
         let probe = Probe {
-            fail_once: false,
+            first_draw: None,
             screen: ratatui::backend::TestBackend::new(120, 36),
             frames: frames.clone(),
         };
@@ -2209,7 +2388,7 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
         .push_marked(lines, vec![(4, screen::Mark::Tag(screen::Tag::End(NODE)))]);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -2311,7 +2490,7 @@ async fn a_window_draws_its_conversation_before_what_it_reads_beside_and_an_even
     app.page = Some(read_conversation(&client, "b", 0, false).await);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -2418,7 +2597,7 @@ async fn key_to_paint() {
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
-        fail_once: false,
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(150, 40),
         frames: frames.clone(),
     })

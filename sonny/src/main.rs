@@ -57,6 +57,10 @@ mod html;
 mod image;
 mod js;
 mod kept;
+// Tests transferring a microphone between windows share Voice::left().
+#[cfg(test)]
+static SWITCH_VOICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod key_loop_test;
 mod link;
@@ -10735,6 +10739,24 @@ impl App {
         self.run(terminal, events, keys).await
     }
 
+    /// Claim the window and its first message only after it is visible.
+    fn start_destination(&mut self) {
+        if self.options.side.is_none() && !self.options.embedded {
+            announce_window(&self.bot);
+        }
+        if let Some(marker) = &mut self.marker {
+            marker.mark();
+        }
+        tokio::spawn(away::back(Some(self.bot.clone())));
+        self.projects_kept = PROJECTS_LEFT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.publish_status();
+        self.voice_comes();
+        self.start_window();
+    }
+
     fn start_window(&mut self) {
         // What the first frame does not wait on, read beside the window
         // and each applied where it shows once in (the Rulebook's
@@ -10905,24 +10927,8 @@ impl App {
         // what the person will see. No command, approval or key survives.
         let mut installed = None;
         let mut restoring = self.options.draft.is_some();
-        if let Some(arriving) = self.arriving.take() {
-            if !arriving.land(self, &mut keys) {
-                return Ok(());
-            }
-            if self.options.side.is_none() && !self.options.embedded {
-                announce_window(&self.bot);
-            }
-            if let Some(marker) = &mut self.marker {
-                marker.mark();
-            }
-            tokio::spawn(away::back(Some(self.bot.clone())));
-            self.projects_kept = PROJECTS_LEFT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            self.voice_comes();
-            self.start_window();
-        } else {
+        let mut arriving = self.arriving.take();
+        if arriving.is_none() {
             self.typed_before_drawn(&mut keys);
             if let Some(path) = self.options.draft.take() {
                 match self.restore_upgrade(&path) {
@@ -10943,9 +10949,27 @@ impl App {
             if wanted && !skipped {
                 (keyed, changed) = (false, false);
                 drawn = Some(Instant::now());
-                match self.draw(terminal) {
+                let result = if let Some(landing) = arriving.take() {
+                    let Some(mut ready) = landing.drain(self, &mut keys) else {
+                        return Ok(());
+                    };
+                    let result = ready.preview(self, terminal);
+                    arriving = Some(ready);
+                    result
+                } else {
+                    self.draw(terminal)
+                };
+                match result {
                     Ok(()) => {
                         failed_draws = 0;
+                        if let Some(landing) = arriving.take() {
+                            if !landing.land(self, &mut keys) {
+                                return Ok(());
+                            }
+                            self.start_destination();
+                            // Include edits received inside the draw.
+                            changed = true;
+                        }
                         if std::mem::take(&mut restoring) {
                             // The restore and the first frame can take time.
                             // No Enter, shortcut or approval predating that
@@ -10969,9 +10993,9 @@ impl App {
                         failed_draws += 1;
                         self.stale = true;
                         changed = true;
-                        if restoring {
+                        if restoring || arriving.is_some() {
                             // No key can enter the ordinary loop between
-                            // attempts at the first restored frame.
+                            // attempts at the first restored or switched frame.
                             tokio::time::sleep(DRAW_EVERY).await;
                             keyed = true;
                             continue;
@@ -27727,21 +27751,37 @@ impl App {
                 Ok(())
             });
         }
+        self.draw_conversation(terminal, true)
+    }
+
+    /// A switch preview paints the same conversation, but owns no tab
+    /// or held-window marker until the draw and the final drain succeed.
+    fn draw_conversation(
+        &mut self,
+        terminal: &mut Terminal<impl Drawn>,
+        active: bool,
+    ) -> std::io::Result<()> {
         let stale = std::mem::take(&mut self.stale);
         frames::frame(|| {
             if stale {
                 self.links_written.forget();
                 wipe(terminal)?;
             }
+            if active {
+                self.publish_status();
+            }
             self.frame(terminal)
         })
     }
 
-    fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
+    fn publish_status(&mut self) {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         used::asking(&self.bot, !self.asks.is_empty());
         self.tell_status();
+    }
+
+    fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
         self.fold_written();
         self.show_asked();
         self.margin_back();
@@ -55533,6 +55573,7 @@ mod tests {
             ],
         )
         .await;
+        let _switch = SWITCH_VOICE.lock().await;
         app.voice_leaves();
         assert_eq!(
             told(&mut hears).await,
@@ -56393,6 +56434,7 @@ mod tests {
                 .iter()
                 .all(|asked| asked["op"] != "submit")
         );
+        let _switch = SWITCH_VOICE.lock().await;
         left.voice_leaves();
         assert!(left.voice.is_none());
         drop(left);

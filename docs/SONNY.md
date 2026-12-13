@@ -1368,9 +1368,12 @@ that Sonny cannot remove is named instead of creating a second copy.
 If the store or agent changed, a draft has no verified owner, or reopening
 fails, recover the words from the private file named in the notice instead:
 each line is JSON with the words under `text`, the pictures and the quotes.
-Copy the words you need, then remove that file. In the new window, Esc
-leaves the recovery screen. An interrupted reopen can leave
-that file beside the store too. The reopened window says
+Copy the words you need, then remove that file. **Before upgrading from
+0.12.12, copy any unsent draft.** Its file has no verified owner, so
+Sonny leaves it for this manual recovery instead of restoring it to a
+possibly different agent. In the new window, Esc leaves the recovery
+screen. An interrupted reopen can leave that file beside the store too.
+The reopened window says
 `Sonny was upgraded; this window reopened on VERSION`. A window that meets
 a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
@@ -2170,8 +2173,9 @@ the failure (`✗ could not read usage: why`) that can take its place.
   whole, unless the person starts editing. Then show the destination
   and the unsent draft at once, even if the conversation is still being
   read. Text and paste edit that draft. No key approves, answers or
-  sends while it opens; Enter is not saved. To send, press Enter anew
-  after the destination opens.
+  sends while it opens, including while the first frame is drawn or
+  retried. Enter is not saved. To send, press Enter anew after the
+  destination appears.
 - Esc backs out. A read that fails says why with the draft still there;
   go back and choose the same agent to try again. A failed named lookup
   never types into the agent left behind: try the same name from there.

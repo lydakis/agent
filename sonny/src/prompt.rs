@@ -208,14 +208,26 @@ impl Prompt {
         }
     }
 
+    /// Only a carry combined with pending edits needs a second copy of
+    /// the text to paint. Its original stays untouched until commit.
+    pub fn with_pending(&self, pending: &Self) -> Self {
+        let mut shown = Self {
+            text: self.text.clone(),
+            at: self.at,
+            ..Self::default()
+        };
+        shown.insert_pending(pending);
+        shown
+    }
+
     /// The words edited in an empty composer while looking up a name:
     /// insert that segment once at this cursor. An unseen selection is
     /// not consent to overwrite anything. Keep the segment's cursor.
-    pub fn insert_pending(&mut self, pending: Self) {
+    pub fn insert_pending(&mut self, pending: &Self) {
         if !pending.is_empty() {
             self.unselect();
             let start = self.at;
-            self.insert(&pending);
+            self.insert(pending);
             self.at = start + pending.at;
             self.settle();
         }

@@ -116,7 +116,7 @@ impl Drafts {
             // Self-switches never run through this path. In particular,
             // don't overwrite a prior draft by a reused name.
             if let Some(mut prior) = prior {
-                prior.input.insert_pending(draft.input);
+                prior.input.insert_pending(&draft.input);
                 prior.quotes.extend(draft.quotes);
                 prior.pictures.extend(draft.pictures);
                 draft = prior;
@@ -242,7 +242,7 @@ impl Opening {
     }
 
     pub(super) fn insert_into(self, input: &mut prompt::Prompt) {
-        input.insert_pending(self.draft.input);
+        input.insert_pending(&self.draft.input);
     }
 
     pub(super) fn has_input(&self) -> bool {
@@ -253,7 +253,7 @@ impl Opening {
     /// text can follow it, never Backspace, Delete or a queued Enter.
     fn resolve(mut self, mut draft: Draft) -> Self {
         if !draft.empty() {
-            draft.input.insert_pending(self.draft.input);
+            draft.input.insert_pending(&self.draft.input);
             if draft.input.len() > agent_client::PROMPT_BYTES {
                 self.warning = Some("combined draft too long to send; shorten it first");
             }
@@ -413,15 +413,19 @@ pub(super) fn escape(event: &Event) -> bool {
 }
 
 impl Arriving {
-    /// A last drain before the first frame. This still has all the same
-    /// authority as the held editor, including Esc and the microphone.
-    pub(super) fn land(mut self, app: &mut App, keys: &mut UnboundedReceiver<Event>) -> bool {
+    /// Both sides of the first frame, including retries: keys belong
+    /// only to the held editor, Esc and the microphone.
+    pub(super) fn drain(
+        mut self,
+        app: &mut App,
+        keys: &mut UnboundedReceiver<Event>,
+    ) -> Option<Self> {
         while let Ok(event) = keys.try_recv() {
             if mute_key(&event) {
                 mute_left();
             } else if escape(&event) {
                 app.drafts.cancel(*self.pending, keys, mute_left);
-                return false;
+                return None;
             } else {
                 self.pending.opening.edit(event);
             }
@@ -439,8 +443,55 @@ impl Arriving {
             || self.pending.opening.name != app.bot
         {
             app.drafts.cancel(*self.pending, keys, mute_left);
-            return false;
+            return None;
         }
+        Some(self)
+    }
+
+    /// Paint the destination without committing the handoff. Borrow the
+    /// actual composer for the duration of draw, even when it fails. In
+    /// particular, Esc arriving during a draw must still be able to give
+    /// the source its original selection, quotes and pictures back.
+    pub(super) fn preview(
+        &mut self,
+        app: &mut App,
+        terminal: &mut Terminal<impl super::Drawn>,
+    ) -> std::io::Result<()> {
+        use std::mem::swap;
+
+        let pending = &mut self.pending;
+        let mut saved = std::mem::take(&mut app.drafts.saved);
+        let draft = &mut pending.opening.draft;
+        let mut combined = None;
+        let shown = match pending.source.as_ref().and_then(|who| saved.get_mut(who)) {
+            Some(source) if pending.carry => {
+                if !draft.input.is_empty() {
+                    combined = Some(source.input.with_pending(&draft.input));
+                }
+                source
+            }
+            _ => draft,
+        };
+        let chatting = app.chatting;
+        app.chatting |= !shown.empty() || combined.is_some();
+        let input = combined.as_mut().unwrap_or(&mut shown.input);
+        swap(input, &mut app.input);
+        swap(&mut shown.pictures, &mut app.pictures);
+        swap(&mut shown.quotes, &mut app.quotes);
+        let result = app.draw_conversation(terminal, false);
+        swap(input, &mut app.input);
+        swap(&mut shown.pictures, &mut app.pictures);
+        swap(&mut shown.quotes, &mut app.quotes);
+        app.chatting = chatting;
+        app.drafts.saved = saved;
+        result
+    }
+
+    /// Only a successful frame followed by the final drain commits.
+    pub(super) fn land(self, app: &mut App, keys: &mut UnboundedReceiver<Event>) -> bool {
+        let Some(ready) = self.drain(app, keys) else {
+            return false;
+        };
         let Pending {
             first,
             mut opening,
@@ -448,7 +499,7 @@ impl Arriving {
             carry,
             source,
             ..
-        } = *self.pending;
+        } = *ready.pending;
         // Carry is a transfer only at commit. Until now the original,
         // including its quotes and pictures, belongs to the source.
         if carry && let Some(draft) = source.as_ref().and_then(|who| app.drafts.take(who)) {
