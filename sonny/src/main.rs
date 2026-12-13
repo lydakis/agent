@@ -8671,7 +8671,7 @@ struct Followed {
 impl Following {
     /// Which bots are the followed leads': the asked back when a listing
     /// fails.
-    async fn read(self, client: &Client) -> Result<Followed, Box<Following>> {
+    async fn read(mut self, client: &Client) -> Result<Followed, Box<Following>> {
         let mut raised = std::collections::HashSet::new();
         let (mut sure, mut heads) = (Vec::new(), Vec::new());
         let mut closed = std::collections::HashSet::new();
@@ -8701,13 +8701,16 @@ impl Following {
             raised.extend(theirs);
         }
         raised.retain(|bot| !self.lineage.contains(bot));
-        let mut new = self.unheld;
+        let mut new = std::mem::take(&mut self.unheld);
         new.extend(raised.difference(&self.was).cloned());
         new.retain(|bot| raised.contains(bot));
         let held = match !self.now && !new.is_empty() {
             true => Some(needs::listing(client, None).await),
             false => None,
         };
+        if !self.graph.current().await {
+            return Err(Box::new(self));
+        }
         Ok(Followed {
             followed,
             epoch: self.epoch,
@@ -9620,12 +9623,13 @@ impl Fleet {
 
     fn follow_due(&mut self, now: bool, graph: Arc<routes::Graph>) -> Option<Following> {
         let changed = !graph.same(&self.graph);
+        let revoked = changed && !graph.keeps(&self.graph);
         self.graph = graph;
         self.followed_at = Some(Instant::now());
         if self.down || !now && !self.refollow && !changed {
             return None;
         }
-        if changed {
+        if revoked {
             self.invalidate_routes();
             self.followed_at = Some(Instant::now());
         }
@@ -9788,10 +9792,6 @@ impl Fleet {
         }
         let (client, woken) = (self.client.clone(), woken.clone());
         self.rescanning = Some(tokio::spawn(async move {
-            let followed = match following {
-                Some(asked) => Some(asked.read(&client).await),
-                None => None,
-            };
             let mut scanned = Vec::new();
             for (bot, turn, stirred) in due {
                 if let Some(seen) = needs::scan(&client, &bot).await {
@@ -9803,6 +9803,12 @@ impl Fleet {
                 Some((bot, head, stirred)) => {
                     (needs::scan(&client, &bot).await).map(|seen| (bot, head, seen, stirred))
                 }
+                None => None,
+            };
+            // Finish with the route check: a file may have changed
+            // while any of the history or roster reads were out.
+            let followed = match following {
+                Some(asked) => Some(asked.read(&client).await),
                 None => None,
             };
             woken.notify_one();
@@ -25137,12 +25143,13 @@ impl App {
                 }
             };
             self.follows.scanning = None;
-            let same = graph.same(&self.follows.graph);
-            self.follows.graph = graph.clone();
-            if same {
+            let prior = std::mem::replace(&mut self.follows.graph, graph.clone());
+            if graph.same(&prior) {
                 return;
             }
-            self.install_routes(Vec::new());
+            if !graph.keeps(&prior) {
+                self.install_routes(Vec::new());
+            }
             if graph.empty() {
                 return;
             }
@@ -25152,7 +25159,10 @@ impl App {
             tokio::spawn(async move {
                 let found = tokio::select! {
                     () = send.closed() => return,
-                    found = graph.resolve(&client) => found,
+                    found = async {
+                        let leads = graph.resolve(&client).await?;
+                        graph.current().await.then_some(leads)
+                    } => found,
                 };
                 let _ = send.send(found);
                 woken.notify_one();
@@ -45040,6 +45050,11 @@ mod tests {
             .await
             .unwrap();
         assert!(back.same(&first));
+        let store = dir.join("store");
+        subs::ensure(&store, "home.lead", subs::Sub::commons("ci", Some(7))).unwrap();
+        assert!(back.current().await);
+        subs::remove(&store, "home.lead", "commons.work").unwrap();
+        assert!(!back.current().await);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -47353,6 +47368,31 @@ mod tests {
         tell_asks(vec![ask(2, "Ship it?"), ask(3, "Tag it?")]);
         app.pin_task_asks();
         routes_read(&mut app).await;
+        assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
+        assert_eq!(app.card_count, 2);
+        // Adding pay can't revoke either already visible shop question,
+        // not even while the daemon answers. Neither gets a new number.
+        std::fs::write(
+            subs.join("top.lead.json"),
+            json!({"subscriptions":[
+                {"name":"shop","agents":["shop.lead"]},
+                {"name":"pay","agents":["pay.lead"]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        app.follows.at = None;
+        app.pin_task_asks();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.follows.scanning.is_some() || app.follows.checking.is_some() {
+                assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
+                tokio::task::yield_now().await;
+                app.pin_task_asks();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.follows.leads, ["pay.lead", "shop.lead"]);
         assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
         assert_eq!(app.card_count, 2);
         // No count until the window's own lands, then every question.

@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Edge {
     owner: Option<i64>,
     close: subs::Generation,
     survives: bool,
-    targets: Vec<String>,
+    target: String,
 }
 
 /// The last few lead lifecycle notices in the shared question feed.
@@ -77,15 +77,17 @@ impl Scan {
 #[derive(Default, Debug)]
 pub(super) struct Graph {
     root: String,
+    store: PathBuf,
     lineage: Option<String>,
     stamps: Vec<(PathBuf, Option<crate::kept::Stamp>)>,
-    edges: BTreeMap<String, Vec<Edge>>,
+    edges: BTreeMap<String, BTreeSet<Edge>>,
 }
 
 impl Graph {
     pub fn read(store: &Path, lineage: Option<&str>, lead: &str) -> Self {
         let mut graph = Graph {
             root: lead.into(),
+            store: store.into(),
             lineage: lineage.map(str::to_owned),
             ..Self::default()
         };
@@ -99,22 +101,19 @@ impl Graph {
             graph.stamps.push((path.clone(), crate::kept::stamp(&path)));
             let (saved, close) = subs::active(store, &bot, lineage);
             for sub in saved {
-                let targets: Vec<_> = sub
-                    .tasks_of
-                    .into_iter()
-                    .chain(sub.agents)
-                    .filter(|name| name != &bot && !name.contains('*') && project::is_lead(name))
-                    .collect();
-                if targets.is_empty() {
-                    continue;
+                for target in
+                    sub.tasks_of.into_iter().chain(sub.agents).filter(|name| {
+                        name != &bot && !name.contains('*') && project::is_lead(name)
+                    })
+                {
+                    todo.push(target.clone());
+                    graph.edges.entry(bot.clone()).or_default().insert(Edge {
+                        owner: sub.owner,
+                        close,
+                        survives: sub.outlives_close,
+                        target,
+                    });
                 }
-                todo.extend(targets.iter().cloned());
-                graph.edges.entry(bot.clone()).or_default().push(Edge {
-                    owner: sub.owner,
-                    close,
-                    survives: sub.outlives_close,
-                    targets,
-                });
             }
         }
         graph
@@ -152,6 +151,17 @@ impl Graph {
             || self.root == other.root && self.lineage == other.lineage && self.edges == other.edges
     }
 
+    /// Adding a new route does not revoke the proof for any existing
+    /// route. Keep those visible until the additional edges are checked.
+    pub fn keeps(&self, prior: &Self) -> bool {
+        self.root == prior.root
+            && self.lineage == prior.lineage
+            && prior
+                .edges
+                .iter()
+                .all(|(bot, was)| self.edges.get(bot).is_some_and(|now| was.is_subset(now)))
+    }
+
     fn unchanged(&self) -> bool {
         !self.stamps.is_empty()
             && self
@@ -164,7 +174,7 @@ impl Graph {
         self.edges
             .values()
             .flatten()
-            .flat_map(|edge| &edge.targets)
+            .map(|edge| &edge.target)
             .any(|lead| {
                 project::lead_project(lead).is_some_and(|project| {
                     bot.strip_prefix(project)
@@ -181,7 +191,26 @@ impl Graph {
         self.edges.is_empty()
     }
 
-    pub async fn resolve(self: &Arc<Self>, client: &Client) -> Option<Vec<String>> {
+    /// Last step of the batch, after all project and call listings.
+    /// A file edit that didn't change a single edge can be ignored.
+    pub async fn current(self: &Arc<Self>) -> bool {
+        if self.empty() {
+            return true;
+        }
+        let graph = self.clone();
+        tokio::task::spawn_blocking(move || {
+            graph.unchanged()
+                || graph.same(&Self::read(
+                    &graph.store,
+                    graph.lineage.as_deref(),
+                    &graph.root,
+                ))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub async fn resolve(&self, client: &Client) -> Option<Vec<String>> {
         if self.lineage.as_deref() != client.store() {
             return None;
         }
@@ -196,10 +225,7 @@ impl Graph {
             .map(|(name, _)| name.clone())
             .collect();
         let rows = standing::rows(client, &names).await.ok()?;
-        let graph = self.clone();
-        tokio::task::spawn_blocking(move || graph.unchanged().then(|| graph.verified(&rows)))
-            .await
-            .ok()?
+        Some(self.verified(&rows))
     }
 
     pub fn verified(&self, rows: &[standing::Agent]) -> Vec<String> {
@@ -226,7 +252,7 @@ impl Graph {
                         continue;
                     }
                 }
-                todo.extend(&edge.targets);
+                todo.push(&edge.target);
             }
         }
         seen.remove(&self.root);
