@@ -114,6 +114,7 @@ impl Project {
                 .map_or_else(|| status::IDLE.to_owned(), |agent| agent.state.clone());
         }
     }
+
     /// The words its row leads with: its title, else its name.
     pub fn called(&self) -> &str {
         match self.title.is_empty() {
@@ -371,35 +372,34 @@ impl View {
         }
     }
 
-    /// The pinned agents a read looked for and did not find.
-    /// What waits on the person, as the store's one follow says it now
+    /// The rows as `base` counted them (a read's, or kept from one), told
+    /// what waits on the person as the store's one follow says it now
     /// ([`crate::elsewhere`]): each agent waiting, the questions it has
-    /// open, and the agents above it, the first of them a row's lead the
-    /// row that counts it. Rows counted before it changed (kept from an
-    /// earlier opening, or by another window) count no question answered
-    /// since, and their agents that wait show so, until a read counts
-    /// them again.
-    pub fn told(&mut self, waiting: &[(String, usize, Vec<String>)]) {
+    /// open, and the lead whose row counts it, found as a read finds it
+    /// (`lead_of`). Each time from `base`, never from rows told before, so
+    /// a question answered since `base` was counted is counted nowhere,
+    /// however often the follow changed, and one asked since is counted
+    /// in its row, until a read counts them again.
+    pub fn told(&mut self, base: &[Project], waiting: &[(String, usize, String)], now: u64) {
         let mut each: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
-        for (bot, open, above) in waiting {
-            let row = (std::iter::once(bot).chain(above))
-                .find(|lead| self.projects.iter().any(|project| project.lead == **lead));
-            if let Some(row) = row {
-                each.entry(row).or_default().insert(bot, *open);
-            }
+        for (bot, open, lead) in waiting {
+            each.entry(lead).or_default().insert(bot, *open);
         }
         let every: HashMap<&str, usize> = (waiting.iter())
             .map(|(bot, open, _)| (bot.as_str(), *open))
             .collect();
-        for project in &mut self.projects {
+        let mut projects = base.to_vec();
+        for project in &mut projects {
             let row = each.remove(project.lead.as_str()).unwrap_or_default();
             project.told(&row);
             for pin in &mut project.pinned {
                 told(&mut pin.state, every.get(pin.bot.as_str()).copied());
             }
         }
+        self.set(projects, now);
     }
 
+    /// The pinned agents a read looked for and did not find.
     pub fn set_gone(&mut self, gone: Vec<String>) {
         self.gone = gone;
     }
@@ -465,11 +465,6 @@ impl View {
         let mut rows: Vec<Row> = self.pins_shown().into_iter().map(Row::Pin).collect();
         rows.extend(self.shown(now).into_iter().map(Row::Shown));
         rows
-    }
-
-    /// The projects as last read, taken as the page closes, to be kept.
-    pub fn take_projects(&mut self) -> Vec<Project> {
-        std::mem::take(&mut self.projects)
     }
 
     #[cfg(test)]
@@ -1441,20 +1436,17 @@ mod tests {
                 " ? Calculator  ? 4  ● 1"
             ]
         );
-        let above = || vec!["calc.lead".to_owned()];
+        let base = view.projects.clone();
+        let calc = |bot: &str, open| (bot.to_owned(), open, "calc.lead".to_owned());
         // a1 asked again, two open; the others answered; calc.b's call is
         // held for the person; calc.k is still held on its key, which the
         // follow does not tell.
-        view.told(&[
-            ("calc.a1".into(), 2, above()),
-            ("calc.b".into(), 0, above()),
-        ]);
+        view.told(&base, &[calc("calc.a1", 2), calc("calc.b", 0)], NOW);
         assert_eq!(
             row(&mut view),
             [" every project · 4 need you", " ? Calculator  ? 4"]
         );
-        let calc = &view.projects[0];
-        let shown: Vec<_> = (calc.agents.listed.iter())
+        let shown: Vec<_> = (view.projects[0].agents.listed.iter())
             .map(|agent| (agent.bot.as_str(), agent.group))
             .collect();
         assert_eq!(
@@ -1466,29 +1458,45 @@ mod tests {
                 ("calc.k", Group::NeedsYou)
             ]
         );
-        assert_eq!(calc.agents.counts.needs_you, 4);
-        assert_eq!(calc.agents.listed[3].state, "held: API key refused");
-        assert_eq!(calc.pinned[0].state, "idle");
+        assert_eq!(view.projects[0].agents.counts.needs_you, 4);
+        assert_eq!(
+            view.projects[0].agents.listed[3].state,
+            "held: API key refused"
+        );
+        assert_eq!(view.projects[0].pinned[0].state, "idle");
         // Every question answered, the call let go: only the held agent
         // needs the person, and the agents that waited are at rest until
         // a read says what they do.
-        view.told(&[]);
+        view.told(&base, &[], NOW);
         assert_eq!(
             row(&mut view),
-            [" every project · 1 needs you", " ? Calculator  ? 1"]
+            [
+                " every project · 1 needs you · 1 working",
+                " ? Calculator  ? 1  ● 1"
+            ]
         );
-        let calc = &view.projects[0];
-        let shown: Vec<_> = (calc.agents.listed.iter())
+        let shown: Vec<_> = (view.projects[0].agents.listed.iter())
             .map(|agent| agent.bot.as_str())
             .collect();
-        assert_eq!(shown, ["calc.lead", "calc.k"]);
-        // Once it goes on too, nothing does.
-        view.projects[0].agents.listed.pop();
-        view.told(&[]);
-        assert_eq!(row(&mut view), [" every project", " ○ Calculator"]);
-        let calc = &view.projects[0];
-        assert_eq!(calc.state, "idle");
-        assert_eq!(calc.agents.listed.len(), 1);
+        assert_eq!(shown, ["calc.lead", "calc.b", "calc.k"]);
+        // Told from what was counted each time, not from what was told
+        // before: as the follow had it when counted, the rows are as
+        // counted.
+        let counted: Vec<_> = ["calc.a0", "calc.a1", "calc.a2"]
+            .map(|bot| calc(bot, 1))
+            .into();
+        view.told(&base, &counted, NOW);
+        assert_eq!(view.projects, base);
+        // Counted once the held agent went on too: nothing waits.
+        let mut gone = base.clone();
+        gone[0].agents.listed.pop();
+        view.told(&gone, &[], NOW);
+        assert_eq!(
+            row(&mut view),
+            [" every project · 1 working", " ● Calculator  ● 1"]
+        );
+        assert_eq!(view.projects[0].state, "working");
+        assert_eq!(view.projects[0].agents.listed.len(), 2);
     }
 
     #[test]

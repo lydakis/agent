@@ -833,9 +833,13 @@ struct ProjectsOpen {
     waiting: elsewhere::Questions,
     /// The rows' version the last read counted ([`elsewhere::Rows`]).
     version: Option<u64>,
+    /// The rows as last counted (by a read, or kept from one), never told
+    /// since: what the page shows is these, told what the store's one
+    /// follow says waits on the person now ([`projects::View::told`]).
+    base: Vec<projects::Project>,
     /// What waits on the person as the rows shown say it: the last read's
-    /// `waiting`, or the follow's since ([`projects::View::told`]). None
-    /// for rows another window counted.
+    /// `waiting`, or the follow's since. None for rows another window
+    /// counted.
     told: Option<elsewhere::Questions>,
     /// The pins the last read counted with: once they are not this
     /// window's, each project that holds a pin found or let go is counted
@@ -966,6 +970,7 @@ impl App {
         self.pins.read_again(&self.woken);
         // What it read when last open shows at once, and is read again
         // from a new snapshot: only what moved since is.
+        let mut base = Vec::new();
         let kept = match self.projects_kept.take() {
             Some(mut kept) => {
                 kept.landed();
@@ -974,7 +979,8 @@ impl App {
                     for project in &mut kept.projects {
                         project.role = Default::default();
                     }
-                    view.set(std::mem::take(&mut kept.projects), now_ms());
+                    base = std::mem::take(&mut kept.projects);
+                    view.set(base.clone(), now_ms());
                 }
                 view.set_gone(std::mem::take(&mut kept.gone));
                 *kept
@@ -990,8 +996,9 @@ impl App {
                     shown = (each.values()).map(|read| read.project.clone()).collect();
                 }
                 if !shown.is_empty() {
-                    view.set(shown, now_ms());
+                    view.set(shown.clone(), now_ms());
                 }
+                base = shown;
                 if !this_build {
                     each.clear();
                 }
@@ -1008,6 +1015,7 @@ impl App {
         };
         self.projects = Some(Box::new(ProjectsOpen {
             view,
+            base,
             job: kept.job,
             read_at: None,
             state: kept.state,
@@ -1036,7 +1044,7 @@ impl App {
             shared.want_rows(false);
         }
         let mut kept = ProjectsKept {
-            projects: open.view.take_projects(),
+            projects: std::mem::take(&mut open.base),
             state: std::mem::take(&mut open.state),
             whole: open.whole,
             waiting: std::mem::take(&mut open.waiting),
@@ -1050,17 +1058,6 @@ impl App {
         self.projects_kept = Some(Box::new(kept));
     }
 
-    /// What **Projects** read in the window before, which went to this
-    /// agent ([`PROJECTS_LEFT`]): the page opens on it, and the lead picked
-    /// there shows what the page did.
-    fn projects_left(&mut self) {
-        self.projects_kept = PROJECTS_LEFT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        self.open_on_picked();
-    }
-
     /// A window opened from **Projects** on the project picked there: its
     /// footer counts and the pane's agents as the page showed them, read
     /// from the store's one follow, until the window's own count lands.
@@ -1069,11 +1066,8 @@ impl App {
         let Some(picked) = picked.filter(|picked| picked.lead == self.bot) else {
             return;
         };
-        // Its own count, once landed, says more.
-        if self.counts.is_none() {
-            self.counts = Some(picked.counts);
-            self.margin.set_agents(picked.agents, &self.bot);
-        }
+        self.counts.get_or_insert(picked.counts);
+        self.margin.set_agents(picked.agents, &self.bot);
     }
 
     /// What needs the person in every project, followed for as long as
@@ -1334,6 +1328,7 @@ impl App {
                             project.role = Default::default();
                         }
                     }
+                    open.base = read.projects.clone();
                     open.view.set(read.projects, now_ms());
                     open.view.set_gone(read.gone);
                     open.state = read.state;
@@ -1350,16 +1345,27 @@ impl App {
         // those kept from the page's last opening, show what the follow
         // says now, until a read counts them again: no question answered
         // since is counted.
+        // Not while it has yet to read some agent's questions: an agent
+        // not read is not one with none open.
         if let Some((shared, _)) = &self.other_projects {
             let shared = shared.waiting.borrow();
-            if shared.told() && open.told.as_ref() != Some(&waiting) {
+            if shared.told() && shared.unread.is_empty() && open.told.as_ref() != Some(&waiting) {
+                // Each under the lead a read counts it under: its line of
+                // makers is the agents above it.
+                let is = |lead: &str| open.base.iter().any(|project| project.lead == lead);
                 let told: Vec<_> = (waiting.iter())
                     .map(|(bot, asks)| {
-                        let above = shared.above.get(bot).cloned().unwrap_or_default();
-                        (bot.clone(), asks.len(), above)
+                        let above = shared.above.get(bot).map_or(&[][..], Vec::as_slice);
+                        let maker = |at: &str| {
+                            let line = std::iter::once(bot.as_str())
+                                .chain(above.iter().map(String::as_str));
+                            line.skip_while(|one| *one != at).nth(1)
+                        };
+                        let lead = lead_through(bot, maker, is, above.len());
+                        (bot.clone(), asks.len(), lead)
                     })
                     .collect();
-                open.view.told(&told);
+                open.view.told(&open.base, &told, now_ms());
                 open.told = Some(waiting.clone());
                 set = true;
             }
@@ -10831,7 +10837,10 @@ impl App {
             marker.mark();
         }
         tokio::spawn(away::back(Some(self.bot.clone())));
-        self.projects_left();
+        self.projects_kept = PROJECTS_LEFT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.publish_status();
         self.voice_comes();
         self.start_window();
@@ -31972,6 +31981,24 @@ fn task_lead(bot: &str, listed: Option<&[standing::Agent]>) -> String {
 /// start of its name with a first lead, as [`project_of`] finds it, so
 /// `shop.web.page` is `shop.web`'s where both projects are.
 fn lead_of(bot: &str, makers: &HashMap<&str, &str>) -> String {
+    lead_through(
+        bot,
+        |at| makers.get(at).copied(),
+        |lead| makers.contains_key(lead),
+        makers.len(),
+    )
+}
+
+/// [`lead_of`], each agent's maker from `maker`, whether an agent is
+/// there from `is`, and no line of makers longer than `most`: the one rule for which project's row counts an agent,
+/// whether a read counts it or the store's one follow tells it waits
+/// ([`App::projects_tick`]).
+fn lead_through<'a>(
+    bot: &'a str,
+    maker: impl Fn(&str) -> Option<&'a str>,
+    is: impl Fn(&str) -> bool,
+    most: usize,
+) -> String {
     let Some((first_dot, _)) = bot.split_once('.') else {
         return bot.to_owned();
     };
@@ -31979,15 +32006,15 @@ fn lead_of(bot: &str, makers: &HashMap<&str, &str>) -> String {
         return bot.to_owned();
     }
     let project = (bot.match_indices('.').map(|(at, _)| &bot[..at]).rev())
-        .find(|start| makers.contains_key(format!("{start}.lead").as_str()))
+        .find(|start| is(&format!("{start}.lead")))
         .unwrap_or(first_dot);
     let first = format!("{project}.lead");
     let mut at = bot;
     // A ring of makers leads to no lead.
-    for _ in 0..=makers.len() {
-        match makers.get(at) {
+    for _ in 0..=most {
+        match maker(at) {
             Some(maker) if project::lead_project(maker) == Some(project) => {
-                return (*maker).to_owned();
+                return maker.to_owned();
             }
             // Another project's lead: listed from its own project.
             Some(maker) if project::is_lead(maker) => break,
@@ -38136,6 +38163,7 @@ mod tests {
             whole: true,
             waiting: Default::default(),
             version: None,
+            base: Vec::new(),
             told: None,
             pins: Vec::new(),
             page: Rect::default(),
@@ -38153,8 +38181,8 @@ mod tests {
             opened.tab_change(),
             Some((None, "\x1b]2;shop.lead\x07".into()))
         );
-        *PROJECTS_LEFT.lock().unwrap() = left.projects_kept.take();
-        opened.projects_left();
+        opened.projects_kept = left.projects_kept.take();
+        opened.open_on_picked();
         assert_eq!(opened.counts, Some(shop.counts));
         assert_eq!(opened.margin.agents().project, "shop");
         // Taken once: the page it opens again picks nothing.
@@ -38168,6 +38196,87 @@ mod tests {
         other.open_on_picked();
         assert_eq!(other.counts, None);
         assert!(other.projects_kept.as_ref().unwrap().picked.is_none());
+    }
+
+    /// Rows kept from a read show what the store's one follow says waits
+    /// on the person now, each time from the rows as counted: a question
+    /// asked and answered while the page was closed is not counted when it
+    /// opens again, one asked below another project's lead counts in the
+    /// row a read counts it in, and an agent the follow has yet to read
+    /// is not taken for one with none open.
+    #[tokio::test]
+    async fn projects_opened_again_count_only_the_questions_open_now() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "shop.lead".into();
+        app.project = Some("shop".into());
+        let row = |lead: &str, name: &str| projects::Project {
+            lead: lead.into(),
+            name: name.into(),
+            state: status::IDLE.into(),
+            counts: status::Counts {
+                idle: 3,
+                ..Default::default()
+            },
+            agents: status::Agents {
+                project: name.into(),
+                ..Default::default()
+            },
+            last: now_ms(),
+            ..Default::default()
+        };
+        // Read with nothing waiting.
+        app.projects_kept = Some(Box::new(ProjectsKept {
+            projects: vec![row("home.lead", "home"), row("shop.lead", "shop")],
+            version: Some(1),
+            ..Default::default()
+        }));
+        let (open, tell) = elsewhere::Elsewhere::told("shop");
+        app.other_projects = Some((open, Instant::now()));
+        let ask = asks::call("q1", &json!({"question": "Ship?"})).unwrap();
+        let chain = |bots: &[&str]| bots.iter().map(|bot| (*bot).to_owned()).collect::<Vec<_>>();
+        tell.send_modify(|shared| {
+            shared.order = [("home".to_owned(), 0), ("shop".to_owned(), 1)].into();
+            // Made by a manager home's lead made in shop: a read counts it
+            // under shop's lead, as the manager is not home's.
+            shared.agents = vec![(1, "shop".into(), "shop.worker".into())];
+            shared.above = [(
+                "shop.worker".to_owned(),
+                chain(&["shop.manager", "home.lead"]),
+            )]
+            .into();
+            shared.asks = [("shop.worker".to_owned(), vec![ask])].into();
+        });
+        let needs = |app: &App| -> Vec<usize> {
+            let open = app.projects.as_ref().unwrap();
+            (open.view.projects().iter())
+                .map(|project| project.counts.needs_you)
+                .collect()
+        };
+        app.open_projects().await;
+        app.projects_tick().await;
+        assert_eq!(needs(&app), [0, 1]);
+        // Closed before a read counts it, and answered meanwhile: the
+        // follow is as it was when the rows were counted.
+        app.close_projects();
+        tell.send_modify(|shared| {
+            shared.agents.clear();
+            shared.above.clear();
+            shared.asks.clear();
+        });
+        app.open_projects().await;
+        app.projects_tick().await;
+        assert_eq!(needs(&app), [0, 0]);
+        // Asked again, while the follow has one agent left to read: what
+        // the rows counted stands.
+        tell.send_modify(|shared| {
+            shared.agents = vec![(1, "shop".into(), "shop.worker".into())];
+            shared.unread = ["shop.other".to_owned()].into();
+        });
+        app.projects_tick().await;
+        assert_eq!(needs(&app), [0, 0]);
+        tell.send_modify(|shared| shared.unread.clear());
+        app.projects_tick().await;
+        assert_eq!(needs(&app), [0, 1]);
     }
 
     #[tokio::test]
@@ -38198,6 +38307,7 @@ mod tests {
             whole: true,
             waiting: Default::default(),
             version: None,
+            base: Vec::new(),
             told: None,
             pins: Vec::new(),
             page: Rect::default(),
@@ -38339,6 +38449,7 @@ mod tests {
             ..Default::default()
         };
         let open = app.projects.as_mut().unwrap();
+        open.base = vec![tally.clone()];
         open.view.set(vec![tally], now_ms());
         app.key(pressed(KeyCode::Char('p'))).await;
         assert_eq!(app.pins.names(), ["tally.lead"]);
@@ -53549,6 +53660,7 @@ mod tests {
                 whole: true,
                 waiting: Default::default(),
                 version: None,
+                base: Vec::new(),
                 told: None,
                 pins: Vec::new(),
                 page: Rect::default(),
