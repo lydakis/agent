@@ -1994,9 +1994,17 @@ mod tests {
                         let (send, mut events) = tokio::sync::mpsc::unbounded_channel::<Value>();
                         let mut rows = false;
                         let row = |name: &str, heads: &HashMap<String, i64>| {
-                            heads
-                                .get(name)
-                                .map(|head| json!({"name": name, "head": head}))
+                            heads.get(name).map(|head| {
+                                let mut row = json!({"name": name, "head": head});
+                                if name == "site.lead" {
+                                    if *head == 1 {
+                                        row["running_turn"] = json!(8);
+                                    } else {
+                                        row["last"] = json!({"turn": 8, "status": "completed"});
+                                    }
+                                }
+                                row
+                            })
                         };
                         loop {
                             tokio::select! {
@@ -2087,7 +2095,11 @@ mod tests {
         // A window that hears asks: every row, followed once.
         second.want_rows(true);
         until("every row", || head(&second, "site.lead") == Some(1)).await;
-        second.rows(|rows| assert!(!rows.unwrap().agents["site.lead"].closed));
+        second.rows(|rows| {
+            let site = &rows.unwrap().agents["site.lead"];
+            assert!(!site.closed);
+            assert_eq!(site.running_turn, Some(8));
+        });
         assert_eq!(head(&second, "tally.lead"), Some(1));
         assert_eq!(*follows.lock().unwrap(), 1);
         // One moves: its row alone is read and told.
@@ -2106,7 +2118,12 @@ mod tests {
             "following": "*.*"}),
         );
         until("the moved row", || head(&second, "site.lead") == Some(9)).await;
-        second.rows(|rows| assert!(!rows.unwrap().agents["site.lead"].closed));
+        second.rows(|rows| {
+            let site = &rows.unwrap().agents["site.lead"];
+            assert!(!site.closed);
+            assert_eq!(site.running_turn, None);
+            assert_eq!(site.last.as_ref().unwrap().status, "completed");
+        });
         // One goes: it is let go.
         heads.lock().unwrap().remove("tally.lead");
         tell(json!({"cursor": 6, "bot": "tally.lead", "event": "deleted",
