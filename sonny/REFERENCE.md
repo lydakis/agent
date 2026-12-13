@@ -1303,7 +1303,8 @@ Press `Ctrl+V` to paste a clipboard image, or drag/paste an image file path; att
 **Web links on another computer.** For an ordinary click on an HTTP or
 HTTPS link, Sonny runs the program named by `BROWSER` with the URL as
 its only argument. Use one executable name or path, not a shell command.
-If it fails, Sonny shows the error instead of opening the link on the host.
+If it fails, the status row says so, as `✗ could not open the link:
+BROWSER exited 7`, instead of opening the link on the host.
 With `BROWSER` unset or empty, the usual system or headless route applies.
 File previews and the terminal's own link gesture are separate.
 
@@ -2572,7 +2573,10 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   ![With NO_COLOR, each bar is the quote's muted mark](../docs/sonny/project-colors-no-color.png)
 - Over SSH with no display and no `BROWSER`, what Sonny would open (a
   link, a file, the page) is copied instead, so it doesn't start on the
-  remote machine's screen.
+  remote machine's screen. With a linked machine that opens, it goes
+  there; when that machine is not connected, the status row says only
+  that, as `mac is not connected; copied https://…`, and `sonny link`
+  says why.
 
 </details>
 
@@ -2752,6 +2756,7 @@ agents' new tools are answered. `/background` says when no tool host runs, as
   - `words` *(default)*: Only your messages, agent replies, questions, and failures.
   - `steps`: Adds concise clickable rows for coordination, plans, memory, automations, and folded lookout gaps (`Ctrl+O` expands/collapses all folds).
   - `verbose` (or `/verbose`): Shows every tool call and diff.
+- **Status row or conversation:** the status row above the composer says what just happened, because of you or around you, and leaves on its own. The conversation holds only the chat's record, what was said and what a turn set going: a line belongs there if it would make sense tomorrow at that place in the chat. Something still true after the next notice is a state, drawn where that thing lives; a notice says only that it began.
 - **Reply hints:** `↳` above a reply shows what woke the turn (agent, lookout, `↻` automation, workflow); `└` below shows tasks started/messaged or active workflows. Waiting messages show `›↪` (steer) or `›⋯` (queued); attached notes appear as `📎 From AGENT ▸` once read.
 
 <details>
