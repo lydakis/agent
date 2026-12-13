@@ -1476,8 +1476,8 @@ fn pick_model(
     }
     if models.is_empty() {
         asked.above = vec![
-            "No agent models are listed.".into(),
-            format!("{DIM}type PROVIDER/MODEL, or read the list again{RESET}"),
+            ("No agent models are listed.".into(), false),
+            ("type PROVIDER/MODEL, or read the list again".into(), true),
         ];
     }
     loop {
@@ -1655,7 +1655,7 @@ mod tests {
         for saved in [None, saved] {
             let typed = pick_model(models(&["lab/tts"]), saved, |asked, rows| {
                 assert_eq!(rows.len(), 1);
-                assert_eq!(asked.above[0], "No agent models are listed.");
+                assert_eq!(asked.above[0].0, "No agent models are listed.");
                 Ok(Picked::Typed("lab/manual".into()))
             })
             .unwrap();

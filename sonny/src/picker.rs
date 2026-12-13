@@ -86,8 +86,9 @@ pub struct Ask<'a> {
     pub typed: bool,
     /// Muted, two columns after the title: `lab/alpine is not listed`.
     pub aside: Option<String>,
-    /// Lines between the title and the rows, styled as they come.
-    pub above: Vec<String>,
+    /// Lines between the title and the rows, each with whether it is
+    /// muted.
+    pub above: Vec<(String, bool)>,
     /// One muted line under the rows.
     pub below: Option<String>,
     /// Typing goes on a composer row under the rows, `›` in the first
@@ -264,6 +265,8 @@ enum Hint {
 
 struct List {
     filter: String,
+    /// The row marked first, marked again once nothing is typed.
+    start: usize,
     /// The marked row's place among those shown.
     marked: usize,
     /// The first of those shown that is drawn.
@@ -282,6 +285,7 @@ impl List {
     fn new(marked: usize, typed: bool, back: bool) -> Self {
         Self {
             filter: String::new(),
+            start: marked,
             marked,
             top: 0,
             typed,
@@ -367,8 +371,11 @@ impl List {
     }
 
     fn type_over(&mut self, filter: String) {
+        self.marked = match filter.is_empty() {
+            true => self.start,
+            false => 0,
+        };
         self.filter = filter;
-        self.marked = 0;
         self.top = 0;
         self.error = None;
     }
@@ -460,7 +467,13 @@ fn frame(
         head.push_str(&format!("  {DIM}{}{RESET}", crate::title::cut(aside, left)));
     }
     let mut lines = vec![head];
-    lines.extend(asked.above.iter().cloned());
+    lines.extend(asked.above.iter().map(|(line, muted)| {
+        let line = crate::title::cut(line, room);
+        match muted {
+            true => format!("{DIM}{line}{RESET}"),
+            false => line,
+        }
+    }));
     let width = shown
         .iter()
         .map(|&index| rows[index].label.chars().count())
@@ -696,10 +709,36 @@ mod tests {
                 "enter choose what you typed · esc keep lab/alpine"
             ]
         );
-        // Narrow, the phrase is cut at a word, then goes.
+        // Cleared, the row marked first is marked again.
         list.type_over(String::new());
+        assert_eq!(list.marked, 2);
+        // Narrow, the phrase is cut at a word, then goes.
         assert_eq!(draw(&mut list, 32)[0], "Default model  lab/alpine is…");
         assert_eq!(draw(&mut list, 17)[0], "Default model");
+        // Each line said above the rows is one row, cut to the width.
+        let asked = Ask {
+            above: vec![
+                ("No agent models are listed.".into(), false),
+                ("type PROVIDER/MODEL, or read the list again".into(), true),
+            ],
+            ..Ask::new("Default model")
+        };
+        let lines = plain(&frame(
+            &asked,
+            &[],
+            &mut List::new(0, true, false),
+            Hint::Pick,
+            30,
+            24,
+            false,
+        ));
+        assert_eq!(
+            lines[1..3],
+            [
+                "No agent models are listed.",
+                "type PROVIDER/MODEL, or read…"
+            ]
+        );
     }
 
     #[test]
