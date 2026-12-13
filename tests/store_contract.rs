@@ -11699,6 +11699,108 @@ async fn a_file_that_is_not_only_the_index_is_left_as_it_is() {
     }
 }
 
+/// Another store's index linked in at this store's index place (a file
+/// with two names) is never attached, written, emptied, made private or
+/// trusted, whether it reaches past this store (which would have it built
+/// again) or not (which would have searches trust it, and the indexer
+/// add to it): it stays as it was, byte for byte and mode, searches read
+/// this store and find what they found, and `stats` says why.
+#[tokio::test]
+async fn another_stores_index_linked_in_is_left_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let ours = Searches::every().nth(1).unwrap();
+    let mut db = ours.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "a turn", "needle 1", true);
+    searched_turn(&mut db, "Bob", "k2", "a turn", "needle 2", true);
+    for n in 3..=12 {
+        searched_turn(&mut db, "Bob", &format!("k{n}"), "a turn", "nothing", true);
+    }
+    let expected = db.history_search("Bob", "needle", None, false).unwrap();
+    assert_eq!(expected["matches"].as_array().unwrap().len(), 2);
+    drop(db);
+    let newest: i64 = Connection::open(&ours.path)
+        .unwrap()
+        .query_row("SELECT max(id) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let index = history_index::path(&ours.path);
+    // Their index reaches past this store, or stops inside it.
+    for turns in [40, 4] {
+        let theirs = Searches::every().nth(1).unwrap();
+        let mut other = theirs.db();
+        other.create("Bob", Some("/synthetic"), binding()).unwrap();
+        for n in 1..=turns {
+            searched_turn(
+                &mut other,
+                "Bob",
+                &format!("k{n}"),
+                "a turn",
+                "nothing",
+                true,
+            );
+        }
+        drop(other);
+        let indexer = history_index::Indexer::open(&theirs.path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+        let their_index = history_index::path(&theirs.path);
+        let reach: i64 = Connection::open(&their_index)
+            .unwrap()
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reach > newest, turns == 40, "{reach} {newest}");
+        std::fs::set_permissions(&their_index, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let was = std::fs::read(&their_index).unwrap();
+        std::fs::hard_link(&their_index, &index).unwrap();
+        let refused = history_index::Indexer::open(&ours.path).err().unwrap();
+        assert_eq!(refused.code, "history_index_not_ours");
+        let (store, publications) = Store::open(&ours.path).await.unwrap();
+        let started = std::time::Instant::now();
+        while store.stats()["history_index"]["failed_opens"] == 0 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let told = store.stats()["history_index"].clone();
+        assert_eq!(
+            told["last_error"]["code"], "history_index_not_ours",
+            "{told}"
+        );
+        // A commit wakes no indexer to write it.
+        store
+            .op("test", move |db| {
+                searched_turn(
+                    db,
+                    "Bob",
+                    &format!("more{turns}"),
+                    "a turn",
+                    "nothing",
+                    true,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(store.stats()["history_index"]["writes"], 0);
+        let found = store
+            .read("history_search", |db| {
+                db.history_search("Bob", "needle", None, false)
+            })
+            .await
+            .unwrap();
+        assert_eq!(found["matches"], expected["matches"], "{turns}");
+        close_store(store, publications).await;
+        assert!(std::fs::read(&their_index).unwrap() == was, "{turns}");
+        let mode = std::fs::metadata(&their_index)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "{turns}");
+        std::fs::remove_file(&index).unwrap();
+    }
+}
+
 /// An index its thread cannot open (another holds its write lock as it
 /// is to be built again) is told in `stats`, and opened at a later round
 /// once it can be.

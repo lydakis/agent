@@ -29343,14 +29343,17 @@ mod tests {
         assert_eq!(db.inspect_id(7).unwrap_err().code, "bot_not_found");
     }
 
-    /// A store at `DIR/state.sqlite`, in a new temporary folder named
-    /// from `name`: a lead whose every third turn holds "needle" twice, and
-    /// a busy bot whose every turn holds it.
-    fn needles(name: &str) -> (std::path::PathBuf, std::path::PathBuf, Database) {
-        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.sqlite");
+    /// A store at `state.sqlite` in a private folder of its own, kept
+    /// while the [`Scratch`](agent_client::test_home::Scratch) is: a lead
+    /// whose every third turn holds "needle" twice, and a busy bot whose
+    /// every turn holds it.
+    fn needles() -> (
+        agent_client::test_home::Scratch,
+        std::path::PathBuf,
+        Database,
+    ) {
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let path = root.path().join("state.sqlite");
         let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
         let tools = vec!["read".to_owned()];
@@ -29413,7 +29416,7 @@ mod tests {
                 writer.finish(turn, None).unwrap();
             }
         }
-        (dir, path, writer)
+        (root, path, writer)
     }
 
     /// Every page of the lead's search for "needle", and how many pages.
@@ -29436,7 +29439,7 @@ mod tests {
     /// order, whatever the index's lag.
     #[test]
     fn an_indexed_search_that_stops_early_misses_and_repeats_nothing() {
-        let (dir, path, writer) = needles("agent-index-pages");
+        let (_root, path, writer) = needles();
         let walked = search_pages(&writer, false, usize::MAX);
         assert_eq!(walked.0.len(), 20);
         let indexer = super::super::history_index::Indexer::open(&path).unwrap();
@@ -29468,7 +29471,6 @@ mod tests {
                 .unwrap();
         }
         drop((indexer, writer));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A search finds what the walk finds while the history index is built
@@ -29480,7 +29482,7 @@ mod tests {
     #[test]
     fn a_search_across_an_index_built_again_finds_what_the_walk_finds() {
         use super::super::history_index::{Indexer, RACE, path as index_path};
-        let (dir, path, writer) = needles("agent-index-again");
+        let (_root, path, writer) = needles();
         let walked: Vec<_> = [false, true]
             .map(|own| search_pages(&writer, own, usize::MAX).0)
             .into();
@@ -29594,7 +29596,6 @@ mod tests {
             }
         }
         drop((reader, writer));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

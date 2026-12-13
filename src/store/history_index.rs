@@ -278,13 +278,38 @@ pub(super) fn attach_reader(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Why the index of the store at `store` is not the store's alone: its
+/// file, WAL or shared memory is a link, or a file with another name too
+/// (a hard link, maybe to another store's index, which building this one
+/// would empty). None when each is absent or a file of one name. A look
+/// that fails counts as shared.
+pub(super) fn shared(store: &Path) -> Option<crate::Error> {
+    use std::os::unix::fs::MetadataExt;
+    let index = path(store);
+    ["", "-wal", "-shm"].into_iter().find_map(|end| {
+        let part = named(&index, end);
+        let why = match std::fs::symlink_metadata(&part) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => format!("could not be looked at: {error}"),
+            Ok(found) if found.file_type().is_symlink() => "is a link".to_owned(),
+            Ok(found) if found.nlink() > 1 => format!("has {} names", found.nlink()),
+            Ok(_) => return None,
+        };
+        Some(crate::Error::with(
+            "history_index_not_ours",
+            format!("{} {why}", part.display()),
+        ))
+    })
+}
+
 /// Make the index of the store `conn` has open readable from `conn`, as
 /// schema `history_index`. A store in memory has none, and an index that
-/// is a link is not attached: the store's searches walk instead.
+/// is not the store's alone ([`shared`]) is not attached: the store's
+/// searches walk instead.
 fn attach(conn: &Connection) -> rusqlite::Result<()> {
     if let Some(store) = conn.path().filter(|p| !p.is_empty()) {
         let index = path(Path::new(store));
-        if std::fs::symlink_metadata(&index).is_ok_and(|found| found.file_type().is_symlink()) {
+        if shared(Path::new(store)).is_some() {
             return Ok(());
         }
         conn.execute(
@@ -313,6 +338,15 @@ pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
     // daemon has yet to build again), reaches nothing, whatever its
     // `progress` says.
     if !attached {
+        return Ok(None);
+    }
+    // Nor does one that has become another file's too since it was
+    // attached.
+    if conn
+        .path()
+        .filter(|p| !p.is_empty())
+        .is_some_and(|store| shared(Path::new(store)).is_some())
+    {
         return Ok(None);
     }
     match layout(conn) {
@@ -481,6 +515,10 @@ pub struct Health {
 }
 
 impl Health {
+    pub(super) fn failed_open(&self, error: crate::Error) {
+        self.failed(&self.failed_opens, error);
+    }
+
     fn failed(&self, count: &AtomicU64, error: crate::Error) {
         count.fetch_add(1, Relaxed);
         *self.last_error.lock().unwrap() = Some(error);
@@ -582,9 +620,13 @@ fn layout(conn: &Connection) -> Result<Option<i32>> {
 }
 
 /// [`layout`] for the index of the store at `store`, and an error too if
-/// the index's file is the store itself under a second name.
+/// the index's file, WAL or shared memory is not the store's alone
+/// ([`shared`]), or the file is the store itself under a second name.
 fn ours(store: &Path, conn: &Connection) -> Result<Option<i32>> {
     use std::os::unix::fs::MetadataExt;
+    if let Some(error) = shared(store) {
+        return Err(error);
+    }
     let (kept, index) = (std::fs::metadata(store)?, std::fs::metadata(path(store))?);
     if (kept.dev(), kept.ino()) == (index.dev(), index.ino()) {
         return Err(crate::Error::with(
