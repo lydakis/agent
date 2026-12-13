@@ -1,0 +1,113 @@
+name: Sonny held-switch evidence
+
+# One non-merge evidence PR; no synchronize, fork or repeat collection.
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: [".github/workflows/sonny-evidence.yml"]
+
+permissions:
+  contents: read
+
+env:
+  EVIDENCE_COMMIT: ${{ github.event.pull_request.head.sha }}
+
+jobs:
+  held:
+    if: >-
+      github.repository == 'lydakis/agent' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/sonny-held-once' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Start setup clock and reserve private scratch space
+        id: scratch
+        shell: bash
+        run: |
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+          echo "root=$(mktemp -d /tmp/sonny.XXXXXXXX)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: repo
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b9cbb09d035db8b7c8ebe0e8ef6c21456c3c0523
+          path: product
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: c93875d815755477b9beff36a933bc1b2fb826d8
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 33be18f514da2857d372f4fd3148b44c2d5ef739
+          path: adapter
+          persist-credentials: false
+      - name: Install Ubuntu's renderer, fonts and Python venv
+        shell: bash
+        env:
+          STARTED: ${{ steps.scratch.outputs.started }}
+        run: |
+          left=$((180 + STARTED - $(date +%s)))
+          test "$left" -gt 0
+          timeout "$left" sudo apt-get update
+          left=$((180 + STARTED - $(date +%s)))
+          test "$left" -gt 0
+          timeout "$left" sudo apt-get install -y --no-install-recommends python3-pil fonts-dejavu-core fonts-dejavu-extra python3-venv libasound2-dev
+      - name: Check the fixture and four exact overlay tests before collecting test buffers
+        shell: bash
+        env:
+          ROOT: ${{ steps.scratch.outputs.root }}
+          STARTED: ${{ steps.scratch.outputs.started }}
+        run: |
+          test "$(git -C repo rev-parse HEAD)" = "$EVIDENCE_COMMIT"
+          mkdir "$ROOT/overlay" "$ROOT/overlay/tmp"
+          env -i HOME="$ROOT/overlay" TMPDIR="$ROOT/overlay/tmp" LANG=C.UTF-8 TZ=UTC \
+            PATH="$HOME/.cargo/bin:/usr/bin:/bin" RUSTUP_HOME="$HOME/.rustup" \
+            CARGO_HOME="$ROOT/cargo" CARGO_TARGET_DIR="$ROOT/overlay-target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 \
+            EVIDENCE_COMMIT="$EVIDENCE_COMMIT" GITHUB_JOB="$GITHUB_JOB" STARTED="$STARTED" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -B repo/.github/scripts/sonny-evidence/run.py overlay
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 1
+        with:
+          name: synthetic-held-visual
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            evidence/draft.png
+            evidence/draft.gif
+            evidence/second.png
+            evidence/second.gif
+            evidence/failure.png
+            evidence/failure.gif
+            evidence/manifest.json
+      - name: Build the untouched release pair in a fresh target and check the live PTY
+        shell: bash
+        env:
+          ROOT: ${{ steps.scratch.outputs.root }}
+          STARTED: ${{ steps.scratch.outputs.started }}
+        run: |
+          test "$(git -C repo rev-parse HEAD)" = "$EVIDENCE_COMMIT"
+          mkdir "$ROOT/pty" "$ROOT/pty/tmp"
+          env -i HOME="$ROOT/pty" TMPDIR="$ROOT/pty/tmp" LANG=C.UTF-8 TZ=UTC \
+            PATH="$HOME/.cargo/bin:/usr/bin:/bin" RUSTUP_HOME="$HOME/.rustup" \
+            CARGO_HOME="$ROOT/cargo" CARGO_TARGET_DIR="$ROOT/pty-target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 \
+            EVIDENCE_COMMIT="$EVIDENCE_COMMIT" GITHUB_JOB="$GITHUB_JOB" STARTED="$STARTED" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -B repo/.github/scripts/sonny-evidence/run.py pty
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 1
+        with:
+          name: synthetic-held-pty
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            evidence/ordered.jsonl
