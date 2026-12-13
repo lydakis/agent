@@ -237,9 +237,9 @@ pub(super) struct Opening {
     since: Instant,
     /// Where the window left on the screen drew its composer.
     pub(super) bottom: Option<Bottom>,
-    /// The highest row the composer has reached, so rows it took for
-    /// words since deleted are not left showing them.
-    reach: std::cell::Cell<u16>,
+    /// The highest row the composer has reached on a screen this size,
+    /// so rows it took for words since deleted are not left showing them.
+    reach: std::cell::Cell<(Rect, u16)>,
 }
 
 /// Where a window's line above the composer and its composer were last
@@ -247,6 +247,8 @@ pub(super) struct Opening {
 /// old screen as it was until the destination draws whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Bottom {
+    /// The screen they were laid out on: another size lays them anew.
+    pub(super) screen: Rect,
     pub(super) status: u16,
     pub(super) composer: Rect,
     pub(super) pad: u16,
@@ -259,6 +261,7 @@ impl Bottom {
         let pad = area.bottom().saturating_sub(2);
         let column = area.width.saturating_sub(2 * super::GUTTER);
         Self {
+            screen: area,
             status: pad.saturating_sub(4),
             composer: Rect::new(super::GUTTER, pad.saturating_sub(1), column, 1),
             pad,
@@ -278,7 +281,7 @@ impl Opening {
             limit: agent_client::PROMPT_BYTES,
             since: Instant::now(),
             bottom: None,
-            reach: std::cell::Cell::new(u16::MAX),
+            reach: std::cell::Cell::new((Rect::default(), u16::MAX)),
         }
     }
 
@@ -420,7 +423,9 @@ impl Opening {
         if whole.height < 6 || whole.width < 10 {
             return Ok(());
         }
-        let bottom = self.bottom.unwrap_or_else(|| Bottom::under(whole));
+        let bottom = (self.bottom)
+            .filter(|bottom| bottom.screen == whole)
+            .unwrap_or_else(|| Bottom::under(whole));
         let said = self.said();
         let column = bottom.composer.width.min(super::measure() as u16);
         let mut buf = Buffer::empty(whole);
@@ -433,10 +438,11 @@ impl Opening {
             let room = usize::from(bottom.pad.saturating_sub(4)).min(super::COMPOSER_ROWS);
             let start = (at + 1).saturating_sub(room);
             let shown = &rows[start..rows.len().min(start + room)];
+            let (on, reach) = self.reach.get();
             let top = (bottom.composer.y)
                 .min(bottom.pad - shown.len() as u16)
-                .min(self.reach.get());
-            self.reach.set(top);
+                .min(if on == whole { reach } else { u16::MAX });
+            self.reach.set((whole, top));
             let composer = Rect {
                 y: top,
                 height: bottom.pad - top,
@@ -958,6 +964,21 @@ mod tests {
         assert!(rows[first + 1].trim().starts_with("ten") || rows[first + 1].contains("ten"));
         assert_eq!(rows[first - 3].trim(), "reading beta.lead…");
         assert!(rows[0].starts_with("top row"));
+    }
+
+    #[test]
+    fn a_terminal_that_shrinks_during_the_switch_lays_the_composer_anew() {
+        let mut opening = Opening::new("beta.lead".into(), Draft::default());
+        opening.bottom = Some(Bottom::under(Rect::new(0, 0, 60, 30)));
+        opening.edit(Event::Paste("one two three four five six".into()));
+        let mut big = Terminal::new(TestBackend::new(60, 30)).unwrap();
+        opening.paint(big.backend_mut()).unwrap();
+        let mut term = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        opening.paint(term.backend_mut()).unwrap();
+        let rows: Vec<String> = (0..20).map(|y| row(&term, y)).collect();
+        let at = rows.iter().position(|r| r.contains("› one")).unwrap();
+        assert_eq!(at, 17, "{rows:#?}");
+        assert_eq!(rows[at - 3].trim(), "reading beta.lead…");
     }
 
     #[test]

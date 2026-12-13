@@ -28580,6 +28580,7 @@ impl App {
             }
             let [live, status, gap, composer, pad, footer] = areas(view, live_rows);
             bottom_at = Some(switch_draft::Bottom {
+                screen: frame.area(),
                 status: status.y,
                 composer,
                 pad: pad.y,
