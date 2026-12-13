@@ -1356,7 +1356,24 @@ daemon and the Sonny installed where it runs from is another program
 (`sonny upgrade`, or `brew upgrade` and install.sh run by hand), it reopens
 on that one in place, in the same terminal, with its own arguments, on the
 same agent, and with what was typed in its composer back in it unsent,
-pasted pictures and all, as `/new` hands its first message on in a file; the reopened window says
+pasted pictures and all. The other unsent drafts in this terminal come
+back too. Only for this replacement, Sonny writes an owner-only file
+beside its store (`STORE.draft-PID-TIME`), checks it before leaving, and
+removes it after the replacement draws the restored window. No pending
+send, approval, or switch comes with it. If Sonny cannot save all the
+drafts, the old window stays open and says why. Copy or edit the words
+there. Once the cause is fixed, use `ctrl+l` when the status row offers
+`retry upgrade`. Enter and Tab do not send in recovery. A partial file
+that Sonny cannot remove is named instead of creating a second copy.
+If the store or agent changed, a draft has no verified owner, or reopening
+fails, recover the words from the private file named in the notice instead:
+each line is JSON with the words under `text`, the pictures and the quotes.
+Copy the words you need, then remove that file. **Before upgrading from
+0.12.12, copy any unsent draft.** Its file has no verified owner, so
+Sonny leaves it for this manual recovery instead of restoring it to a
+possibly different agent. In the new window, Esc leaves the recovery
+screen. An interrupted reopen can leave that file beside the store too.
+The reopened window says
 `Sonny was upgraded; this window reopened on VERSION`. A window that meets
 a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
@@ -2152,16 +2169,29 @@ nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One f
 the failure (`✗ could not read usage: why`) that can take its place.
 
 - Going to another agent (`/switch NAME`, Projects, alt+arrows, alt+n,
-  ctrl+g, ctrl+6) leaves the screen as it is, cell for cell, until
-  the new one draws whole over it in one update (the Rulebook's Reading, A
-  chat that loads). While `/switch NAME` asks which agent it names, the
-  window stays on and live, drawing what comes as it would, and Esc there
-  stays on this one. What is typed meanwhile is typed in the
-  new window, in order; after Esc it is dropped, and where `/switch NAME`
-  finds no such agent it is typed here. In a pane the agent opens in the
-  window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
-  second says nothing yet: the new window drawn early, with a sign above
-  its composer, is still to be built.
+  ctrl+g, ctrl+6) leaves the screen as it is until the new one draws
+  whole, typed in or not. Past half a second the line above the
+  composer says `reading…`. From the first key it names where the
+  words will go, `reading shop.lead…`, then its time, and the words are
+  in the composer and nowhere else: being there is the sign they are not
+  sent. Only those two places are written; every other row stays. Text
+  and paste edit that draft. No key approves, answers or sends while it
+  opens, including while the first frame is drawn or retried. Enter on
+  the words sends nothing and says so on that line, `not sent yet:
+  shop.lead is still being read`. Once the destination draws, the words
+  are in its composer and Enter sends them there.
+- Esc backs out. A read that fails says why with the draft still there;
+  go back and choose the same agent to try again. A failed named lookup
+  never types into the agent left behind: try the same name from there.
+  Unsent drafts stay in this terminal. Only an upgrade replacing the
+  program hands them on in a private file as above. A store or agent
+  replaced under the same name does not get its predecessor's draft.
+  Ctrl+6 and alt+n still carry a message, except when both agents have
+  drafts: each keeps its own. If the saved drafts fill the allowance,
+  finish or clear one before putting another aside. Esc while opening a
+  newly made lead keeps its first message unsent on that lead, never as
+  a send for another window. In a pane the other agent opens in its
+  parent window as before; keys typed meanwhile reach neither agent.
 - The new window reads only what its first frame draws before drawing it:
   it follows the agent, then reads the agent and its newest page of
   conversation together (the page's items and the prompts of its turns

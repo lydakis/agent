@@ -26,6 +26,7 @@ mod browser;
 mod budget;
 mod cache;
 mod calls;
+mod catchup;
 mod cleanup;
 mod cmux;
 mod colors;
@@ -58,6 +59,10 @@ mod html;
 mod image;
 mod js;
 mod kept;
+// Tests transferring a microphone between windows share Voice::left().
+#[cfg(test)]
+static SWITCH_VOICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod key_loop_test;
 mod link;
@@ -122,6 +127,7 @@ mod state;
 mod status;
 mod suggest;
 mod switch;
+mod switch_draft;
 mod t3;
 mod tab;
 mod table;
@@ -152,6 +158,7 @@ use markdown::parts;
 use ratatui::{
     Terminal,
     backend::Backend,
+    buffer::Buffer,
     crossterm::{
         event::{
             self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
@@ -165,7 +172,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Widget},
 };
 use serde_json::{Value, json};
 use std::{
@@ -352,10 +359,6 @@ static ARGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// What **Projects** read in the window `/switch` left, for the window it
 /// opened in its place: its page opens on them.
 static PROJECTS_LEFT: std::sync::Mutex<Option<Box<ProjectsKept>>> = std::sync::Mutex::new(None);
-/// The keys typed while the window went to another agent, for the window
-/// opened in its place: they are its first keys, as if typed there.
-static KEYS_LEFT: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
-
 /// [`ARGS`]: the process's own until a window opened in another's place.
 fn args() -> Vec<String> {
     let args = ARGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -587,10 +590,6 @@ struct Options {
     window_place: Option<String>,
     /// Which of the folder's leads to open, with no `--agent`.
     lead: project::Pick,
-    /// The file holding the person's first message to the agent `/new`
-    /// made, sent once this window is set up: a file, as a message can
-    /// be longer than one argument may.
-    send: Option<PathBuf>,
     /// The file holding what was typed in the composer of the window this
     /// one reopened after an update, put back in its composer unsent.
     draft: Option<PathBuf>,
@@ -1279,11 +1278,12 @@ impl App {
             self.notice = Some("no agent before this one".into());
             return;
         };
+        let name = before.clone();
         let (client, woken) = (self.client.clone(), self.woken.clone());
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let read = match client.request("inspect", json!({"bot": before})).await {
-                Ok(_) => Switching::Back(before),
+                Ok(record) => Switching::Back(before, record["bot_id"].as_i64()),
                 Err(error) if error.code == "bot_not_found" => {
                     Switching::Failed(format!("{before} is not there"))
                 }
@@ -1293,6 +1293,7 @@ impl App {
             woken.notify_one();
         });
         self.switch_reading = Some((self.acted, false, receive));
+        self.begin_lookup(name);
     }
 
     /// While **Projects** is open, every project read again once its
@@ -1504,6 +1505,7 @@ impl App {
                     .and_then(|open| open.view.picked())
                     .filter(|picked| picked.lead == lead)
                     .cloned();
+                self.next_id = picked.as_ref().and_then(|row| row.bot_id);
                 self.close_projects();
                 if let Some(kept) = &mut self.projects_kept {
                     kept.picked = picked;
@@ -1717,6 +1719,7 @@ async fn read_projects(
             if keeps && read.mark == mark {
                 // The counts can be reused, never the profile hint.
                 read.project.role = role;
+                read.project.bot_id = lead.bot_id;
                 found.push(read.project.clone());
                 state.each.insert(lead.name.clone(), read);
                 continue;
@@ -1792,6 +1795,7 @@ async fn read_projects(
             .collect();
         let project = projects::Project {
             lead: lead.name.clone(),
+            bot_id: lead.bot_id,
             name: called,
             title,
             folder,
@@ -3961,7 +3965,7 @@ fn parse() -> Result<Options, String> {
         (None, None, None, false, None, None);
     let (mut layout, mut rex_host, mut sound) = (true, None, true);
     let (mut side, mut embedded) = (None, false);
-    let (mut window_place, mut send, mut draft, mut reopened) = (None, None, None, false);
+    let (mut window_place, mut draft, mut reopened) = (None, None, false);
     let mut updated_from = None;
     let (mut land, mut before) = (false, None);
     let (mut turn, mut land_ask) = (None, None);
@@ -3992,8 +3996,6 @@ fn parse() -> Result<Options, String> {
             "--embedded" => embedded = true,
             // Unlisted: how `/switch` hands the window's place on.
             "--window-place" => window_place = Some(value()?),
-            // Unlisted: how `/new` hands the agent it made its first message.
-            "--send-file" => send = Some(PathBuf::from(value()?)),
             // Unlisted: how a window reopens on a Sonny installed while it
             // was open, with what was typed in its composer.
             "--draft-file" => draft = Some(PathBuf::from(value()?)),
@@ -4053,7 +4055,6 @@ fn parse() -> Result<Options, String> {
         embedded,
         window_place,
         lead,
-        send,
         draft,
         reopened,
         updated_from,
@@ -4110,8 +4111,8 @@ fn reopen_from(given: &[String], bot: &str) -> Vec<String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--new" | "--reopened" | "--land" => {}
-            "--folder" | "--lead" | "--agent" | "--window-place" | "--send-file"
-            | "--draft-file" | "--before" | "--updated-from" | "--turn" | "--land-ask" => {
+            "--folder" | "--lead" | "--agent" | "--window-place" | "--draft-file" | "--before"
+            | "--updated-from" | "--turn" | "--land-ask" => {
                 args.next();
             }
             "--new-lead" => {
@@ -4305,6 +4306,7 @@ fn main() -> std::process::ExitCode {
         _ => {
             agent_client::name_program("window");
             let _drain = fuzzy::DrainPicks;
+            let mut drafts = switch_draft::Drafts::default();
             // Each window on a runtime of its own: what it left running
             // ends with it, as when the next one replaced the process; the
             // screen, the keys and the terminal's answers stay.
@@ -4315,7 +4317,7 @@ fn main() -> std::process::ExitCode {
                     .build()
                     .map_err(|e| e.to_string())
                     .and_then(|runtime| {
-                        let opened = runtime.block_on(run());
+                        let opened = runtime.block_on(run(&mut drafts));
                         runtime.shutdown_background();
                         opened
                     });
@@ -4558,7 +4560,7 @@ fn status_said(project: &str, title: Option<&str>, rows: &[status::Row], as_json
 
 /// A window, on the agent its arguments name ([`ARGS`]): whether another
 /// opens in its place, by `/switch`, once it ends.
-async fn run() -> Result<bool, String> {
+async fn run(drafts: &mut switch_draft::Drafts) -> Result<bool, String> {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         match option_env!("SONNY_COMMIT") {
             Some(commit) => println!("sonny {} ({commit})", env!("CARGO_PKG_VERSION")),
@@ -4568,6 +4570,144 @@ async fn run() -> Result<bool, String> {
     }
     // Opened by `/switch` in the place of a window still on the screen.
     let held = SCREEN_HELD.load(std::sync::atomic::Ordering::Relaxed);
+    let load = attach_window(held, drafts.expected(), drafts.store().map(str::to_owned));
+    let ((mut app, mut terminal, mut events), arriving) = if held {
+        let Some((window, arriving)) = drafts.open(load).await? else {
+            return Ok(true);
+        };
+        (window, Some(arriving))
+    } else {
+        let window = load.await.map_err(|error| {
+            let given = args();
+            let path = given
+                .windows(2)
+                .find(|pair| pair[0] == "--draft-file")
+                .map(|pair| std::path::Path::new(&pair[1]));
+            format!("{error}{}", recovery(path))
+        })?;
+        (window, None)
+    };
+    app.drafts = std::mem::take(drafts);
+    app.arriving = arriving;
+    let result = app.main(&mut terminal, &mut events).await;
+    if app.drafts.returning() {
+        *drafts = std::mem::take(&mut app.drafts);
+        drafts.go_back();
+        return Ok(true);
+    }
+    // `/switch NAME` or `/new`: the next window opens on the screen this
+    // one leaves as it is.
+    if result.is_err() || app.switch_to.is_none() {
+        let _ = wipe(&mut terminal);
+        let_screen_go();
+    }
+    let switching = result.is_ok() && app.switch_to.is_some();
+    report_status(Some("clear"), &app.bot, app.tab.clear(switching));
+    // The person quit: nothing comes back in this terminal. A `/switch`
+    // or an upgrade goes on in it and says its own command.
+    if result.is_ok() && app.switch_to.is_none() && app.reopen_on.is_none() {
+        resume::clear();
+    }
+    // `/switch NAME` or `/new`: that agent's window opens in this one's
+    // place, in this same process, as if Sonny were opened on it.
+    if let (Ok(()), Some(other)) = (&result, app.switch_to.take()) {
+        // This window, as its project knows it, is closed, and where it is
+        // goes on to the next.
+        let mut place = None;
+        if let Some(marker) = &app.marker {
+            marker.retire();
+            place = marker.known();
+        }
+        // Named by --agent, whatever folder this window is in.
+        let mut args = reopen(&other).split_off(1);
+        if let Some(at) = args.iter().position(|arg| arg == "--lead") {
+            args.drain(at..at + 2);
+        }
+        if !args.iter().any(|arg| arg == "--agent") {
+            args.extend(["--agent".into(), other.clone()]);
+        }
+        if let Some(place) = place {
+            args.extend(["--window-place".into(), mux::Place::encode(&place)]);
+        }
+        // The next window uses this runtime's terminal, not a new
+        // process. Keep what it will need in memory, not a draft file.
+        *drafts = switch_draft::Drafts::leaving(&mut app, &other);
+        match app.land_ask.take() {
+            Some(key) => args.extend(["--land-ask".into(), key]),
+            None if app.land_after => args.push("--land".into()),
+            None => {}
+        }
+        // The agent this window showed, for `ctrl+6` there to come back to.
+        args.extend(["--before".into(), app.bot.clone()]);
+        // The next window's own arguments, as a Sonny started on it has.
+        let mut given = vec![std::env::args().next().unwrap_or_else(|| "sonny".into())];
+        given.extend(args);
+        *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = given;
+        // What **Projects** read goes on to it; a read under way ends here.
+        if let Some(mut kept) = app.projects_kept.take() {
+            kept.job = None;
+            kept.state.writing = None;
+            *PROJECTS_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
+        }
+        return Ok(true);
+    }
+    // Sonny was upgraded while this window was open: it goes on as the new
+    // Sonny, in this same terminal, on the same agent, with what was typed.
+    if let (Ok(()), Some(program)) = (&result, app.reopen_on.take()) {
+        use std::os::unix::process::CommandExt;
+        let mut place = None;
+        if let Some(marker) = &app.marker {
+            marker.retire();
+            place = marker.known();
+        }
+        let mut args = reopen(&app.bot).split_off(1);
+        args.push("--reopened".into());
+        // The same window: `ctrl+6` goes where it went before.
+        if let Some(before) = &app.options.before {
+            args.extend(["--before".into(), before.clone()]);
+        }
+        if let Some(place) = place {
+            args.extend(["--window-place".into(), mux::Place::encode(&place)]);
+        }
+        let draft = app.options.draft.take();
+        if let Some(draft) = &draft {
+            args.extend(["--draft-file".into(), draft.display().to_string()]);
+        }
+        let mut command = std::process::Command::new(&program);
+        command.args(&args);
+        // The same window going on as the new Sonny keeps the terminal's
+        // resume token, which no other program Sonny starts gets.
+        if let Some((var, token)) = resume::token() {
+            command.env(var, token);
+        }
+        let error = command.exec();
+        // Keep the verified handoff on failure: neither a replacement
+        // process nor this window can take the keys now.
+        return Err(format!(
+            "could not reopen on the updated Sonny at {}: {error}{}",
+            program.display(),
+            recovery(draft.as_deref())
+        ));
+    }
+    result.map(|()| false)
+}
+
+fn announce_window(name: &str) {
+    herdr::announce(name, reopen(name));
+    cmux::announce(name, reopen(name));
+    if let Ok(dir) = std::env::current_dir() {
+        resume::report(&reopen(name), &dir);
+    }
+}
+
+/// A switch is not confirmed until the whole visible page is drawn
+/// into the App, including chunks read beside the first. No history
+/// wait remains between this and opening the input lane.
+async fn attach_window(
+    held: bool,
+    expected: Option<switch_draft::Identity>,
+    store: Option<String>,
+) -> Result<(App, Terminal<frames::Backend<frames::Screen>>, Events), String> {
     // A newer release auto update unpacked: a window the person opens
     // opens as it, before anything else, as Claude Code's next launch
     // does. Not a side chat or a task in the pane: their window's own.
@@ -4595,8 +4735,8 @@ async fn run() -> Result<bool, String> {
     SIDE.store(options.side.is_some(), std::sync::atomic::Ordering::Relaxed);
     let since = Instant::now();
     // A window's start says it is reading (the Rulebook's Reading); one
-    // opened in another's place leaves that one whole until its own first
-    // frame (A chat that loads). A side chat opens on its window's
+    // opened in another's place leaves that one whole until first edit
+    // or its own first frame (A chat that loads). A side chat opens on its window's
     // alternate screen and an agent in another's pane draws there.
     let ours = options.side.is_none() && !options.embedded;
     // What Sonny does as it starts, done once.
@@ -4634,6 +4774,7 @@ async fn run() -> Result<bool, String> {
     let (client, mut events, companions) = match Client::connect(&options.socket).await {
         Ok((client, events)) if replaced => (client, events, Companions::Replace),
         Ok((client, events)) => (client, events, Companions::Add),
+        Err(error) if held => return Err(error.to_string()),
         Err(error) => {
             // What starting the daemon says, and asks, is said on the
             // terminal's own screen, as before the first window.
@@ -4695,12 +4836,8 @@ async fn run() -> Result<bool, String> {
     };
     // A side chat borrows its agent's pane, and Herdr keeps the agent; a
     // task in the pane is in its lead's.
-    if options.side.is_none() && !options.embedded {
-        herdr::announce(&name, reopen(&name));
-        cmux::announce(&name, reopen(&name));
-        if let Ok(dir) = std::env::current_dir() {
-            resume::report(&reopen(&name), &dir);
-        }
+    if !held && options.side.is_none() && !options.embedded {
+        announce_window(&name);
     }
     // The screen, the terminal asked what it draws, once: a window opened
     // in another's place keeps them. Up as soon as the agent is known, so
@@ -4717,12 +4854,6 @@ async fn run() -> Result<bool, String> {
     let opening = (ours && !held).then(|| Opening::start(&name, since));
     // The daemon's `stats` names this window's connections by its agent.
     let _ = client.label(&name).await;
-    // The person looks at it now: back, for it, if it was told they were
-    // away. Beside the window: only a lead that waits for its back note
-    // waits on the daemon, and the window never waits on it.
-    if held {
-        tokio::spawn(away::back(Some(name.clone())));
-    }
     // Everything after now arrives live; history is read from the bot's
     // items instead of replayed events, so the replay is skipped. The bot
     // and its newest page are read after that, together, so a turn that
@@ -4738,6 +4869,23 @@ async fn run() -> Result<bool, String> {
         read_conversation(&client, &name, after, after > 0),
     );
     let bot = bot.map_err(|e| e.to_string())?;
+    if held {
+        let who = switch_draft::Identity::new(client.identity(), bot["bot_id"].as_i64());
+        if who.is_none()
+            || expected.is_some() && who != expected
+            || client.identity() != store.as_deref()
+            || client.is_closed()
+        {
+            return Err(format!("could not confirm {name}"));
+        }
+    }
+    if held
+        && page
+            .as_ref()
+            .is_none_or(|history| history.page.as_ref().is_none_or(|page| page.short))
+    {
+        return Err("could not read the conversation".to_owned());
+    }
     if options.side.is_none() && !options.embedded {
         cleanup::by_default(&bot, &options.store, &options.socket);
     }
@@ -4748,6 +4896,14 @@ async fn run() -> Result<bool, String> {
         let _ = wipe(&mut terminal);
     }
     let mut app = App::new(client, &name, &bot, options.clone());
+    if options.side.is_none() && !options.embedded {
+        app.catchup = catchup::Tracker::open(
+            &options.store,
+            app.client.identity(),
+            bot["bot_id"].as_i64(),
+            &app.woken,
+        );
+    }
     if ours {
         app.auto_update = auto_update::Watch::new();
     }
@@ -4763,12 +4919,6 @@ async fn run() -> Result<bool, String> {
     // one update; **Projects** open on what the window before read.
     app.stale = true;
     app.opening = opening;
-    if held {
-        app.projects_kept = PROJECTS_LEFT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-    }
     app.context = bot["context_tokens"].as_u64();
     app.window = bot["context_window"].as_u64();
     app.compacted = caught.compacted.clone();
@@ -4842,7 +4992,7 @@ async fn run() -> Result<bool, String> {
             // Its project is read beside the window ([`App::started`]).
             None => None,
         };
-        if let Some(marker) = &mut app.marker {
+        if !held && let Some(marker) = &mut app.marker {
             marker.mark();
         }
     }
@@ -4930,15 +5080,6 @@ async fn run() -> Result<bool, String> {
     app.project = project;
     // Sonny's welcome heads a lead's conversation, though not a side chat.
     app.welcome = options.side.is_none();
-    // The first lead opened since an upgrade tells the person what changed
-    // and does what the upgrade asks; a task works in its own worktree and
-    // sandbox, and a side chat leaves it to its agent.
-    if options.side.is_none() && project::is_lead(&name) {
-        app.upgrades = skills::upgraded();
-        // So is the first of a folder's leads opened since a restore,
-        // which sets up again the folder's triggers the person asked for.
-        app.restored = project::lead_project(&name).and_then(trigger::restored);
-    }
     if let Some(set) = setup::just_set() {
         app.notice = Some(set);
     }
@@ -4959,118 +5100,11 @@ async fn run() -> Result<bool, String> {
     {
         app.notice = Some(said);
     }
-    let result = app.main(&mut terminal, &mut events).await;
-    // A draft carried on to the next Sonny takes the pictures still being
-    // made ready, as it takes those that are.
-    if app.switch_to.is_some() || app.reopen_on.is_some() {
-        app.all_ready().await;
+    if held {
+        app.prepare_window(&mut terminal).await;
+        app.confirm_history()?;
     }
-    // `/switch NAME` or `/new`: the next window opens on the screen this
-    // one leaves as it is.
-    if result.is_err() || app.switch_to.is_none() {
-        let _ = wipe(&mut terminal);
-        let_screen_go();
-    }
-    let switching = result.is_ok() && app.switch_to.is_some();
-    report_status(Some("clear"), &name, app.tab.clear(switching));
-    // The person quit: nothing comes back in this terminal. A `/switch`
-    // or an upgrade goes on in it and says its own command.
-    if result.is_ok() && app.switch_to.is_none() && app.reopen_on.is_none() {
-        resume::clear();
-    }
-    // `/switch NAME` or `/new`: that agent's window opens in this one's
-    // place, in this same process, as if Sonny were opened on it.
-    if let (Ok(()), Some(other)) = (&result, app.switch_to.take()) {
-        // This window, as its project knows it, is closed, and where it is
-        // goes on to the next.
-        let mut place = None;
-        if let Some(marker) = &app.marker {
-            marker.retire();
-            place = marker.known();
-        }
-        // Named by --agent, whatever folder this window is in.
-        let mut args = reopen(&other).split_off(1);
-        if let Some(at) = args.iter().position(|arg| arg == "--lead") {
-            args.drain(at..at + 2);
-        }
-        if !args.iter().any(|arg| arg == "--agent") {
-            args.extend(["--agent".into(), other.clone()]);
-        }
-        if let Some(place) = place {
-            args.extend(["--window-place".into(), mux::Place::encode(&place)]);
-        }
-        let first = app.send_after.take();
-        if let Some(first) = &first {
-            args.extend(["--send-file".into(), first.display().to_string()]);
-        }
-        let draft = (app.carry_draft && (!app.input.trim().is_empty() || !app.quotes.is_empty()))
-            .then(|| drafted(&app.input, &app.pictures, &app.quotes))
-            .and_then(|draft| kept_text(&app.options.store, "draft", &draft).ok());
-        if let Some(draft) = &draft {
-            args.extend(["--draft-file".into(), draft.display().to_string()]);
-        }
-        match app.land_ask.take() {
-            Some(key) => args.extend(["--land-ask".into(), key]),
-            None if app.land_after => args.push("--land".into()),
-            None => {}
-        }
-        // The agent this window showed, for `ctrl+6` there to come back to.
-        args.extend(["--before".into(), app.bot.clone()]);
-        // The next window's own arguments, as a Sonny started on it has.
-        let mut given = vec![std::env::args().next().unwrap_or_else(|| "sonny".into())];
-        given.extend(args);
-        *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = given;
-        // What **Projects** read goes on to it; a read under way ends here.
-        if let Some(mut kept) = app.projects_kept.take() {
-            kept.job = None;
-            kept.state.writing = None;
-            *PROJECTS_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
-        }
-        return Ok(true);
-    }
-    // Sonny was upgraded while this window was open: it goes on as the new
-    // Sonny, in this same terminal, on the same agent, with what was typed.
-    if let (Ok(()), Some(program)) = (&result, app.reopen_on.take()) {
-        use std::os::unix::process::CommandExt;
-        let mut place = None;
-        if let Some(marker) = &app.marker {
-            marker.retire();
-            place = marker.known();
-        }
-        let mut args = reopen(&app.bot).split_off(1);
-        args.push("--reopened".into());
-        // The same window: `ctrl+6` goes where it went before.
-        if let Some(before) = &app.options.before {
-            args.extend(["--before".into(), before.clone()]);
-        }
-        if let Some(place) = place {
-            args.extend(["--window-place".into(), mux::Place::encode(&place)]);
-        }
-        // The words, and the pictures behind their placeholders: a picture
-        // pasted from the clipboard has no file to come back from.
-        let draft = (!app.input.trim().is_empty() || !app.quotes.is_empty())
-            .then(|| drafted(&app.input, &app.pictures, &app.quotes))
-            .and_then(|draft| kept_text(&app.options.store, "draft", &draft).ok());
-        if let Some(draft) = &draft {
-            args.extend(["--draft-file".into(), draft.display().to_string()]);
-        }
-        let mut command = std::process::Command::new(&program);
-        command.args(&args);
-        // The same window going on as the new Sonny keeps the terminal's
-        // resume token, which no other program Sonny starts gets.
-        if let Some((var, token)) = resume::token() {
-            command.env(var, token);
-        }
-        let error = command.exec();
-        if let Some(draft) = &draft {
-            let _ = std::fs::remove_file(draft);
-        }
-        return Err(format!(
-            "could not reopen on the updated Sonny at {}: {error}",
-            program.display()
-        ));
-    }
-    result.map(|()| false)
+    Ok((app, terminal, events))
 }
 
 /// This window opened as `program`, the Sonny auto update just linked,
@@ -5079,14 +5113,7 @@ async fn run() -> Result<bool, String> {
 /// returns only when that could not run, saying why.
 fn open_as_updated(program: &std::path::Path, started_in: Option<&std::path::Path>) -> String {
     use std::os::unix::process::CommandExt;
-    let mut args = std::env::args_os().skip(1).peekable();
-    let mut given = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg == "--updated-from" {
-            true => drop(args.next()),
-            false => given.push(arg),
-        }
-    }
+    let given = update_args(std::env::args_os().skip(1));
     let mut command = std::process::Command::new(program);
     command
         .args(given)
@@ -5105,36 +5132,22 @@ fn open_as_updated(program: &std::path::Path, started_in: Option<&std::path::Pat
     )
 }
 
-/// Keeps `brief`, a new lead's first message, in a file of the person's
-/// own beside `store` for its window to send: its path.
-fn first_message(store: &std::path::Path, brief: &str) -> Result<PathBuf, String> {
-    kept_text(store, "first", brief)
-}
-
-/// Keeps `text` in a file of the person's own beside `store`, named for
-/// `what`, for the window this one becomes to read: its path.
-fn kept_text(store: &std::path::Path, what: &str, text: &str) -> Result<PathBuf, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let brief = text;
-    let nanos = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
-        .map_or(0, |since| since.as_nanos());
-    let mut path = store.as_os_str().to_owned();
-    path.push(format!(".{what}-{}-{nanos}", std::process::id()));
-    let path = PathBuf::from(path);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut file| file.write_all(brief.as_bytes()));
-    match written {
-        Ok(()) => Ok(path),
-        Err(error) => {
-            let _ = std::fs::remove_file(&path);
-            Err(format!("{}: {error}", path.display()))
+/// A second exec at startup must forward the still unconsumed handoff.
+fn update_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut given = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg == "--updated-from" {
+            true => drop(args.next()),
+            false => given.push(arg),
         }
     }
+    given
+}
+
+fn recovery(draft: Option<&std::path::Path>) -> String {
+    draft.map_or_else(String::new, |path| {
+        format!("; recover unsent words from {}", path.display())
+    })
 }
 
 /// A task window once its task is done. Its lead closes it, unless the
@@ -5443,21 +5456,19 @@ fn nowhere_to_open(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, mac: bool) 
 /// and never sit on its edge; the cursor at a full row's end takes the
 /// last. Without color (`NO_COLOR`) a muted rule above it, from the lead
 /// to the column's edge.
-fn edge(frame: &mut ratatui::Frame, gap: Rect, composer: Rect, pad: Rect) {
+fn edge(buffer: &mut Buffer, whole: Rect, gap: Rect, composer: Rect, pad: Rect) {
     let width = composer.width.min(measure() as u16);
     if look::no_color() {
         let rule = Line::from("─".repeat(width as usize)).dim();
-        frame.render_widget(Paragraph::new(rule), Rect { width, ..gap });
+        Paragraph::new(rule).render(Rect { width, ..gap }, buffer);
         return;
     }
     let band = Rect {
         y: gap.y,
         height: pad.bottom().saturating_sub(gap.y),
-        ..banded(frame.area(), composer)
+        ..banded(whole, composer)
     };
-    frame
-        .buffer_mut()
-        .set_style(band, Style::default().bg(look::BAND));
+    buffer.set_style(band, Style::default().bg(look::BAND));
 }
 
 /// The columns the band takes beside rows laid in `area`, in a window
@@ -5976,6 +5987,8 @@ struct Live {
     gap: bool,
     /// Rows were written already, too many to hold.
     spilled: bool,
+    /// An opening spilled before its durable node was known.
+    opening: i64,
     /// Every row has ended: the words wait only for what follows them.
     closed: bool,
     /// The node the words were kept at, once their message came.
@@ -5991,6 +6004,7 @@ impl Live {
             rows: Vec::new(),
             gap,
             spilled: false,
+            opening: 0,
             closed: false,
             node: None,
         }
@@ -7048,10 +7062,10 @@ type Again = (u64, (Vec<(i64, Value)>, bool), PageRead);
 /// What `/switch` read beside the window ([`App::switching`]).
 enum Switching {
     /// The agent named, found.
-    To(String),
+    To(String, Option<i64>),
     /// The agent this window showed before, there still: gone back to
     /// with what is typed, as `alt+n` goes ([`App::go_back`]).
-    Back(String),
+    Back(String, Option<i64>),
     /// Agents to list, narrowed by what was typed: ordered and titled
     /// beside the window, the agents listed closed, and the picks kept
     /// with the first part. The window's project's come first, then
@@ -7733,6 +7747,7 @@ struct App {
     /// When the person last used this window, for a lead that keeps only
     /// so many task windows open.
     window_used: used::Marks,
+    catchup: catchup::Tracker,
     place_read: Option<(String, Instant)>,
     model: String,
     effort: Option<String>,
@@ -7949,6 +7964,12 @@ struct App {
     /// The Sonny installed while this window was open, which it reopens on
     /// once it quits ([`update::installed_since`]).
     reopen_on: Option<PathBuf>,
+    /// Survives transient notices and a busy window's status row. The
+    /// complete recovery location must be readable even on a narrow screen.
+    upgrade_problem: Option<String>,
+    retry_upgrade: Option<PathBuf>,
+    upgrade_visible: bool,
+    key_reader: Option<tokio::task::JoinHandle<()>>,
     /// Auto update's check and what it found, for the footer; none while
     /// it is off or does not update this Sonny.
     auto_update: Option<auto_update::Watch>,
@@ -8143,9 +8164,13 @@ struct App {
     /// window stays as it is meanwhile (the Rulebook's Reading, A chat
     /// that loads), and a list it opens instead reads from the key.
     switching_to: Option<(String, Instant)>,
-    /// Keys typed while `/switch NAME` reads: the next window's first keys
-    /// once it goes, this one's once it stays, none after Esc. With them,
-    /// what came before this window first drew.
+    /// Unconfirmed edits during a named lookup, never dispatched on this window.
+    lookup: Option<switch_draft::Opening>,
+    drafts: switch_draft::Drafts,
+    recipient: Option<switch_draft::Identity>,
+    next_id: Option<i64>,
+    arriving: Option<switch_draft::Arriving>,
+    /// Keys buffered before the first frame, never an edit history.
     typed_ahead: Vec<Event>,
     /// Taking a key of [`App::typed_ahead`]: typed before the person saw
     /// what it meets, it answers no call waiting on them.
@@ -8201,6 +8226,9 @@ struct App {
     /// area, the first of its rows shown there, and the width it was laid
     /// out at; none while something else is drawn over it.
     composer_at: Option<(Rect, usize, usize)>,
+    /// Where the line above the composer and the composer were last drawn,
+    /// for a switch to write there and nowhere else.
+    bottom_at: Option<switch_draft::Bottom>,
     /// What a click opens around the composer, by row and columns: the
     /// footer's counts, and the agent the composer's guess came from.
     opens_at: Vec<(u16, std::ops::Range<u16>, String)>,
@@ -8450,9 +8478,8 @@ struct App {
     menu_moved: bool,
     /// `/new`, its lists over the composer, then its first message in it.
     making: Option<new::Making>,
-    /// The file with the first message for the agent this window becomes,
-    /// which its window sends once set up.
-    send_after: Option<PathBuf>,
+    /// Only the new lead on this creation receipt may take this message.
+    first_to: Option<switch_draft::First>,
     /// Ctrl+R: the prompts sent before, narrowed by what is typed.
     searching: Option<Search>,
     /// `/config`, open over the composer.
@@ -10281,6 +10308,7 @@ impl App {
             record["model"].as_str().unwrap_or("?")
         );
         let pins = pinned::Pins::new(&options.store);
+        let recipient = switch_draft::Identity::new(client.identity(), record["bot_id"].as_i64());
         Self {
             pins,
             client,
@@ -10291,6 +10319,7 @@ impl App {
             place_job: None,
             tab_job: None,
             window_used: Default::default(),
+            catchup: Default::default(),
             place_read: None,
             model,
             effort: record["effort"].as_str().map(str::to_owned),
@@ -10385,6 +10414,10 @@ impl App {
             told_keeps: false,
             heard: false,
             reopen_on: None,
+            upgrade_problem: None,
+            retry_upgrade: None,
+            upgrade_visible: false,
+            key_reader: None,
             auto_update: None,
             started: Instant::now(),
             fleet: None,
@@ -10469,6 +10502,11 @@ impl App {
             stale: false,
             opening: None,
             switching_to: None,
+            lookup: None,
+            drafts: Default::default(),
+            recipient,
+            next_id: None,
+            arriving: None,
             typed_ahead: Vec::new(),
             keyed_ahead: false,
             repainting: None,
@@ -10491,6 +10529,7 @@ impl App {
             pane_mouse: false,
             closed: None,
             composer_at: None,
+            bottom_at: None,
             opens_at: Vec::new(),
             model_at: Vec::new(),
             composing: None,
@@ -10591,7 +10630,7 @@ impl App {
             reaching: None,
             agents: None,
             making: None,
-            send_after: None,
+            first_to: None,
             switch: None,
             switch_sent: None,
             pace_sent: None,
@@ -10654,19 +10693,7 @@ impl App {
         }
     }
 
-    async fn main(
-        &mut self,
-        terminal: &mut Terminal<impl Drawn>,
-        events: &mut Events,
-    ) -> Result<(), String> {
-        // Keys are read from the start: what is typed before the first
-        // frame is typed ahead ([`App::typed_ahead`]), as is what was
-        // typed while the window before went to this agent, first.
-        let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
-        self.typed_ahead =
-            std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
-        self.voice_comes();
-        tokio::spawn(read_keys(keys_tx));
+    async fn prepare_window(&mut self, terminal: &mut Terminal<impl Drawn>) {
         term::laid_out().await;
         let _ = terminal.autoresize();
         self.width = terminal.size().map(|s| s.width as usize).unwrap_or(80);
@@ -10690,6 +10717,17 @@ impl App {
             });
         }
         self.open_on_picked();
+        self.draw_newest().await;
+    }
+
+    fn confirm_history(&self) -> Result<(), String> {
+        if self.short_read.get() || self.client.is_closed() {
+            return Err("could not read the conversation".into());
+        }
+        Ok(())
+    }
+
+    async fn draw_newest(&mut self) {
         // The newest page, read with the agent before the window: drawn
         // now, so the first frame holds the conversation.
         match self.page.take() {
@@ -10697,46 +10735,69 @@ impl App {
             Some(None) => {}
             None => self.history().await,
         }
+    }
+
+    async fn main(
+        &mut self,
+        terminal: &mut Terminal<impl Drawn>,
+        events: &mut Events,
+    ) -> Result<(), String> {
+        // Keys are read from the start: what is typed before the first
+        // frame is typed ahead ([`App::typed_ahead`]), as is what was
+        // typed while the window before went to this agent, first.
+        let keys = match self.arriving.as_mut() {
+            Some(arriving) => {
+                self.key_reader = arriving.reader.take();
+                arriving.keys.take().expect("one key reader")
+            }
+            None => {
+                let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
+                self.key_reader = Some(tokio::spawn(read_keys(keys_tx)));
+                keys
+            }
+        };
+        if self.arriving.is_none() {
+            self.voice_comes();
+            self.prepare_window(terminal).await;
+            self.start_window();
+        }
+        self.run(terminal, events, keys).await
+    }
+
+    /// Claim the window and its first message only after it is visible.
+    fn start_destination(&mut self) {
+        if self.options.side.is_none() && !self.options.embedded {
+            announce_window(&self.bot);
+        }
+        if let Some(marker) = &mut self.marker {
+            marker.mark();
+        }
+        tokio::spawn(away::back(Some(self.bot.clone())));
+        self.projects_kept = PROJECTS_LEFT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.publish_status();
+        self.voice_comes();
+        self.start_window();
+    }
+
+    fn start_window(&mut self) {
         // What the first frame does not wait on, read beside the window
         // and each applied where it shows once in (the Rulebook's
         // Reading): what was sent and still waits, the calls that wait on
         // the person, the last turn's end; and Sonny's companions started.
         self.open_beside();
-        self.start_beside();
-        self.configure();
-        // What was typed in the window this one reopened from, after an
-        // update: back in the composer, unsent.
-        if let Some(file) = self.options.draft.take() {
-            if let Ok(draft) = std::fs::read_to_string(&file) {
-                let (text, pictures) = attach::undraft(&draft);
-                self.input.set(&text);
-                self.pictures = pictures;
-                self.quotes = undrafted_quotes(&draft);
-            }
-            let _ = std::fs::remove_file(&file);
+        // Only a confirmed window can claim an upgrade or a restore.
+        // The job started immediately below gives the claim back on drop.
+        if self.options.side.is_none() && project::is_lead(&self.bot) {
+            self.upgrades = skills::upgraded();
+            self.restored = project::lead_project(&self.bot).and_then(trigger::restored);
         }
+        self.start_beside();
+        self.configure_window();
         if let Some(said) = updated_notice(&self.options) {
             self.notice = Some(said);
-        }
-        // The first message `/new` was given, sent as the person wrote it:
-        // a message as it is, never a command or a shell line typed anew.
-        if let Some(file) = self.options.send.take() {
-            let first = std::fs::read_to_string(&file);
-            let _ = std::fs::remove_file(&file);
-            match first {
-                Ok(first) => {
-                    let then = Then::Composed {
-                        typed: first.clone(),
-                        pictures: Vec::new(),
-                        answering: None,
-                        quotes: Vec::new(),
-                    };
-                    self.send(first, None, (false, false), &[], then);
-                }
-                Err(error) => {
-                    self.notice = Some(format!("the first message, {}: {error}", file.display()))
-                }
-            }
         }
         // Gone to as an agent that needs the person: what it needs comes
         // into view once known.
@@ -10750,7 +10811,112 @@ impl App {
         if let Some(turn) = self.options.turn {
             self.landing = Some(Landing::Turn(turn, Vec::new()));
         }
-        self.run(terminal, events, keys).await
+    }
+
+    /// The new lead gets the instructions of the window that opens it
+    /// before its first message. Both writes go down this window's lane.
+    fn configure_window(&mut self) {
+        self.configure();
+        if let Some(first) = self.first_to.take() {
+            // Plain text, even when it starts with a command.
+            let then = Then::Composed {
+                typed: first.text.clone(),
+                pictures: Vec::new(),
+                answering: None,
+                quotes: Vec::new(),
+            };
+            self.send(first.text, None, (false, false), &[], then);
+        }
+    }
+
+    async fn finish_writes(&mut self) {
+        if let Some(lane) = self.lane.take() {
+            let _ = lane.await;
+        }
+        // A refusal can land as the lane closes. Restore its words,
+        // quotes and pictures before checking capacity or saving them.
+        self.wrote();
+        for siding in std::mem::take(&mut self.siding) {
+            let _ = siding.await;
+        }
+        self.pins.flush().await;
+    }
+
+    /// Writes the source already started must finish. They must not turn
+    /// typing or the microphone off while the destination is opening.
+    async fn settle_switch(
+        &mut self,
+        target: String,
+        terminal: &mut Terminal<impl Drawn>,
+        keys: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    ) -> Result<bool, String> {
+        let mut editing = self
+            .lookup
+            .take()
+            .unwrap_or_else(|| self.drafts.named(self.recipient.as_ref(), &target));
+        editing.bottom = self.bottom_at;
+        let mut voice = self.voice.take();
+        let mut cancelled = None;
+        let source = self.bot.clone();
+        let mut ahead = std::mem::take(&mut self.typed_ahead).into_iter();
+        // Rows written past the frame the next draw compares with.
+        let mut painted = false;
+        {
+            let settled = async {
+                self.finish_writes().await;
+                self.all_ready().await;
+            };
+            tokio::pin!(settled);
+            loop {
+                let sign = editing.changes_at();
+                let event = match ahead.next() {
+                    Some(event) => event,
+                    None => tokio::select! {
+                        biased;
+                        () = &mut settled => break,
+                        event = keys.recv() => event.ok_or("the terminal closed")?,
+                        () = tokio::time::sleep_until(sign.unwrap_or_else(Instant::now).into()), if sign.is_some() => {
+                            frames::frame(|| editing.paint(terminal.backend_mut()))
+                                .map_err(|e| e.to_string())?;
+                            painted = true;
+                            continue;
+                        }
+                    },
+                };
+                if switch_draft::mute_key(&event) {
+                    if let Some(voice) = &mut voice {
+                        voice.mute(!voice.muted);
+                    }
+                    continue;
+                }
+                if switch_draft::escape(&event) && cancelled.is_none() {
+                    cancelled = Some(editing);
+                    editing = switch_draft::Opening::new(source.clone(), Default::default());
+                    continue;
+                }
+                editing.edit(event);
+                if editing.visible() {
+                    frames::frame(|| editing.paint(terminal.backend_mut()))
+                        .map_err(|e| e.to_string())?;
+                    painted = true;
+                }
+            }
+        }
+        self.voice = voice;
+        self.stale |= painted;
+        if let Some(was) = cancelled {
+            self.lookup = Some(was);
+            editing.insert_into(&mut self.input);
+        } else {
+            self.lookup = Some(editing);
+            if self.drafts.may_leave(self) {
+                return Ok(true);
+            }
+            self.refuse_switch(target);
+            return Ok(false);
+        }
+        self.stay_here();
+        Ok(false)
     }
 
     /// The window's loop: the person's keys, the daemon's events and what
@@ -10791,7 +10957,25 @@ impl App {
         // tick later: what is read beside the loop (the footer's count,
         // the pane's agents) starts as the window opens.
         self.woken.notify_one();
-        self.typed_before_drawn(&mut keys);
+        // The claimed file stays recoverable until we actually draw
+        // what the person will see. No command, approval or key survives.
+        let mut installed = None;
+        let mut restoring = self.options.draft.is_some();
+        let mut arriving = self.arriving.take();
+        if arriving.is_none() {
+            self.typed_before_drawn(&mut keys);
+            if let Some(path) = self.options.draft.take() {
+                match self.restore_upgrade(&path) {
+                    Ok(ready) => installed = Some(ready),
+                    Err(why) => {
+                        self.upgrade_problem = Some(format!(
+                            "draft not restored: {why}{}",
+                            recovery(Some(&path))
+                        ))
+                    }
+                }
+            }
+        }
         loop {
             let due = drawn.is_none_or(|at| at.elapsed() >= DRAW_EVERY);
             let wanted = keyed || changed || self.quit;
@@ -10799,16 +10983,62 @@ impl App {
             if wanted && !skipped {
                 (keyed, changed) = (false, false);
                 drawn = Some(Instant::now());
-                match self.draw(terminal) {
-                    Ok(()) => failed_draws = 0,
+                let result = if let Some(landing) = arriving.take() {
+                    let Some(mut ready) = landing.drain(self, &mut keys) else {
+                        return Ok(());
+                    };
+                    let result = ready.preview(self, terminal);
+                    arriving = Some(ready);
+                    result
+                } else {
+                    self.draw(terminal)
+                };
+                match result {
+                    Ok(()) => {
+                        failed_draws = 0;
+                        if let Some(landing) = arriving.take() {
+                            if !landing.land(self, &mut keys) {
+                                return Ok(());
+                            }
+                            self.start_destination();
+                            // Include edits received inside the draw.
+                            changed = true;
+                        }
+                        if std::mem::take(&mut restoring) {
+                            // The restore and the first frame can take time.
+                            // No Enter, shortcut or approval predating that
+                            // frame can act on the recovered words.
+                            self.typed_before_drawn(&mut keys);
+                            self.typed_ahead.retain(|event| {
+                                is_letter(event) || matches!(event, Event::Paste(_))
+                            });
+                            self.upgrade_visible = self.retry_upgrade.is_some();
+                        }
+                        if let Some(ready) = installed.take()
+                            && let Err(why) = ready.finish()
+                        {
+                            self.upgrade_problem = Some(why);
+                            changed = true;
+                        }
+                    }
                     // What it wrote before failing is on the screen, not in
                     // what the next draw compares with.
                     Err(_) if failed_draws < DRAW_ATTEMPTS => {
                         failed_draws += 1;
                         self.stale = true;
                         changed = true;
+                        if restoring || arriving.is_some() {
+                            // No key can enter the ordinary loop between
+                            // attempts at the first restored or switched frame.
+                            tokio::time::sleep(DRAW_EVERY).await;
+                            keyed = true;
+                            continue;
+                        }
                     }
-                    Err(error) => return Err(error.to_string()),
+                    Err(error) => {
+                        let path = installed.as_ref().map(|ready| ready.path());
+                        return Err(format!("{error}{}", recovery(path)));
+                    }
                 }
             }
             // Older items are read beside the loop and drawn above the view
@@ -10825,26 +11055,56 @@ impl App {
             // once the cap allows.
             let undrawn = drawn.filter(|_| wanted && skipped);
             if self.quit {
-                // What the person sent goes before the window does, as it
-                // did when each write was awaited where it was made.
-                if let Some(lane) = self.lane.take() {
-                    let _ = lane.await;
-                }
-                // So does a side chat asked for and still being made: its
-                // question is sent before the window goes.
-                for siding in std::mem::take(&mut self.siding) {
-                    let _ = siding.await;
-                }
-                // And the pins it answered: the next window reads them.
-                self.pins.flush().await;
-                // Going to another agent, what was typed since the key and
-                // not taken yet is the next window's.
-                if self.switch_to.is_some() {
+                if let Some(target) = self.switch_to.clone() {
+                    if !self.settle_switch(target, terminal, &mut keys).await? {
+                        keyed = true;
+                        continue;
+                    }
                     self.voice_leaves();
-                    let mut left = KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+                    keys.close();
                     while let Ok(event) = keys.try_recv() {
                         if matches!(event, Event::Key(_) | Event::Paste(_)) {
-                            left.push(event);
+                            self.typed_ahead.push(event);
+                        }
+                    }
+                } else {
+                    self.finish_writes().await;
+                    if self.reopen_on.is_some() {
+                        self.all_ready().await;
+                        // The upgrade owns the terminal now. Stop and join
+                        // the only reader *before* draining, so a slow save
+                        // cannot swallow input into a discarded receiver.
+                        // The terminal buffers further input for the next
+                        // reader (or this window again if saving fails).
+                        let reader = self.key_reader.take();
+                        let restart = reader.is_some();
+                        if let Some(reader) = reader {
+                            reader.abort();
+                            let _ = reader.await;
+                        }
+                        if let Some(event) = held.take() {
+                            self.typed_ahead.push(event);
+                        }
+                        self.typed_before_drawn(&mut keys);
+                        self.prepare_upgrade_input();
+                        match self.save_upgrade() {
+                            Ok(path) => self.options.draft = path,
+                            Err(why) => {
+                                self.retry_upgrade = self.reopen_on.take();
+                                self.upgrade_visible = false;
+                                self.quit = false;
+                                self.upgraded = true;
+                                self.retry = None;
+                                self.upgrade_problem = Some(format!("upgrade paused: {why}"));
+                                if restart {
+                                    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+                                    keys = receive;
+                                    self.key_reader = Some(tokio::spawn(read_keys(send)));
+                                }
+                                restoring = true;
+                                keyed = true;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -12138,6 +12398,7 @@ impl App {
             .and_then(|(id, _)| self.pages.get(id))
             .and_then(|paged| paged.nodes.last().copied());
         self.screen.clear();
+        self.catchup.reset();
         if newest.is_none() {
             self.pages.clear();
         }
@@ -12386,6 +12647,9 @@ impl App {
             }
             // Only read: what its calls returned is all drawing it gives,
             // and where the asks before it stand, as drawing it would say.
+            // Jumping straight to Home can leave undrawn pages between
+            // the cursor and the viewport. They might contain replies.
+            self.catchup = Default::default();
             self.read_asks(&ours, &paged.turns);
             self.unpaired = unpaired(ours.into_iter().chain(after));
             let (rows, items) = self.page_rows;
@@ -12548,6 +12812,7 @@ impl App {
         // its own older build. It reopens on the new one, in place.
         if let Some(program) = update::installed_since() {
             self.reopen_on = Some(program);
+            self.send_waiting = None;
             self.quit = true;
             self.retry = None;
             return;
@@ -12560,6 +12825,7 @@ impl App {
             let Some(job) = self.reattaching.take_if(|job| job.is_finished()) else {
                 if self.reattaching.is_none() {
                     let asked = Reattaching {
+                        recipient: self.recipient.clone(),
                         options: self.options.clone(),
                         bot: self.bot.clone(),
                         after: self.seen_node.max(self.options.side.unwrap_or(0)),
@@ -12639,6 +12905,12 @@ impl App {
             notices,
         } = back;
         self.paused = caught.paused(&client);
+        self.catchup.reconnect(
+            &self.options.store,
+            client.identity(),
+            record["bot_id"].as_i64(),
+            &self.woken,
+        );
         self.client = client;
         // The new `ready` is the daemon's word now, until the next listing.
         self.listed_speeds = Value::Null;
@@ -14813,6 +15085,13 @@ impl App {
             None => self.commit(lines),
         }
         self.mark_first(count);
+        if reply {
+            self.catchup.reply(node, node);
+            self.marks.push((
+                self.pending.len() - count,
+                screen::Mark::Tag(screen::Tag::Begin(node)),
+            ));
+        }
         self.mark_last(screen::Mark::Tag(screen::Tag::End(node)));
         if let Some(row) = self.reacted_row(node) {
             self.commit_after(vec![row], false);
@@ -16091,8 +16370,19 @@ impl App {
                 }
             }
         }
+        let turn_of = |node: Option<&i64>| node.and_then(|node| turns.get(node)).copied();
+        let continues = turn_of(nodes.last()).is_some_and(|turn| Some(turn) == self.top_turn);
         if let Some((at, lines)) = said {
             self.commit_said(at, lines);
+            if (older && continues)
+                || self
+                    .running
+                    .as_ref()
+                    .is_some_and(|run| turns.get(&at) == Some(&run.turn))
+            {
+                // The following item could still make this a step.
+                self.catchup.uncertain(at);
+            }
         }
         for entry in kept {
             self.draw_kept_answer(entry);
@@ -16100,8 +16390,6 @@ impl App {
         // The newest page's turn, still running, ends its hints when it
         // ends: the page's end is not the turn's. An older page ending in
         // the turn the newer one starts in leaves its hints to that page.
-        let turn_of = |node: Option<&i64>| node.and_then(|node| turns.get(node)).copied();
-        let continues = turn_of(nodes.last()).is_some_and(|turn| Some(turn) == self.top_turn);
         if older || self.top_turn.is_none() {
             self.top_turn = turn_of(nodes.first());
         }
@@ -16494,6 +16782,15 @@ impl App {
     }
 
     fn write_words(&mut self, live: Live, words: Words) {
+        if words == Words::Reply
+            && let Some(node) = live.node
+        {
+            if live.spilled {
+                self.catchup.reply(node, live.opening);
+            } else if !live.rows.is_empty() {
+                self.catchup.reply(node, node);
+            }
+        }
         // Only the turn's reply wears its hints, never a step's words; a
         // reply written as it came (all its rows already out) is under its
         // `└` but has no `↳`.
@@ -16511,6 +16808,14 @@ impl App {
         }
         if !live.spilled {
             self.marks.push((self.pending.len(), screen::Mark::Opens));
+            if words == Words::Reply
+                && let Some(node) = live.node
+            {
+                self.marks.push((
+                    self.pending.len(),
+                    screen::Mark::Tag(screen::Tag::Begin(node)),
+                ));
+            }
         }
         self.rows_drawn += live.rows.len();
         self.pending.extend(match words {
@@ -16571,6 +16876,11 @@ impl App {
             // still make them a step's.
             if !live.spilled {
                 self.marks.push((self.pending.len(), screen::Mark::Opens));
+                live.opening = -1 - self.rows_drawn as i64;
+                self.marks.push((
+                    self.pending.len(),
+                    screen::Mark::Tag(screen::Tag::Begin(live.opening)),
+                ));
             }
             live.spilled = true;
             self.rows_drawn += live.rows.len();
@@ -17179,9 +17489,9 @@ impl App {
                 if let Some(node) = data["node"].as_i64()
                     && let Some(live) = &mut self.live
                 {
-                    match live.spilled {
-                        true => self.mark_last(screen::Mark::Tag(screen::Tag::End(node))),
-                        false => live.node = Some(node),
+                    live.node = Some(node);
+                    if live.spilled {
+                        self.mark_last(screen::Mark::Tag(screen::Tag::End(node)));
                     }
                 }
             }
@@ -17943,9 +18253,12 @@ impl App {
             .is_some_and(|watch| watch.asked.version != version)
     }
 
-    /// An answer from `/status` to the question at `key` that did not go:
-    /// it is listed open again, to answer once more.
-    fn unanswered_in_status(&mut self, key: &str) {
+    /// An answer from `/status` or Projects to the question at `key` that
+    /// did not go: it is listed open again in both, to answer once more.
+    fn unanswered(&mut self, key: &str) {
+        if let Some(open) = &mut self.projects {
+            open.taken.retain(|taken| taken != key);
+        }
         let Some(watch) = &mut self.watch else {
             return;
         };
@@ -21608,11 +21921,22 @@ impl App {
             }
             return;
         }
+        // Offline draft recovery, not an ordinary command surface.
+        // A fresh redraw retries only while that choice is visible.
+        if self.upgrade_problem.is_some() {
+            if !self.upgraded && switch_draft::escape(&event) {
+                self.upgrade_problem = None;
+                self.stale = true;
+            } else {
+                self.recovery_key(event);
+            }
+            return;
+        }
         // Going to another agent: Esc stays here, and no other key reaches
         // the window left behind, nor counts as acted on it (a list it
         // reads for still shows). What is typed is kept for where the
         // window goes; a click is dropped.
-        if self.switching_to.is_some()
+        if let Some((name, _)) = &self.switching_to
             && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
         {
             match &event {
@@ -21620,14 +21944,14 @@ impl App {
                     if pressed.code == KeyCode::Esc
                         && pressed.kind == event::KeyEventKind::Press =>
                 {
-                    self.switching_to = None;
-                    self.switch_reading = None;
-                    self.typed_ahead.clear();
-                    if let Some(voice) = &mut self.voice {
-                        voice.drop_held("going to another agent was stopped");
-                    }
+                    self.stay_here();
                 }
-                Event::Key(_) | Event::Paste(_) => self.typed_ahead.push(event),
+                Event::Key(_) | Event::Paste(_) if !self.options.embedded => {
+                    let lookup = self
+                        .lookup
+                        .get_or_insert_with(|| self.drafts.named(self.recipient.as_ref(), name));
+                    lookup.edit(event);
+                }
                 _ => {}
             }
             return;
@@ -21698,7 +22022,12 @@ impl App {
             self.kept.used = Some(Instant::now());
         }
         match &event {
-            Event::FocusGained => self.kept.focused = Some(true),
+            Event::FocusGained => {
+                if self.kept.focused == Some(false) {
+                    self.catchup.refresh(&self.woken);
+                }
+                self.kept.focused = Some(true);
+            }
             Event::FocusLost => {
                 self.kept.focused = Some(false);
                 match self.kept.showing {
@@ -21945,6 +22274,7 @@ impl App {
                 list::Act::Close => self.agents = None,
                 list::Act::Take(_) => {
                     let chosen = agents.chosen();
+                    self.next_id = agents.chosen_id();
                     self.agents = None;
                     if let Some(bot) = chosen {
                         self.switch_picked(bot);
@@ -22487,6 +22817,12 @@ impl App {
     /// Send what is written: a message to a busy bot joins its running
     /// turn, or with `queue` runs after it.
     async fn submit_as(&mut self, queue: bool) {
+        // Includes Tab, a deferred send when an attachment finishes
+        // and local commands, none of which requires a new Enter.
+        if self.reopen_on.is_some() || self.upgrade_problem.is_some() {
+            self.send_waiting = None;
+            return;
+        }
         // The pictures and files still on their way go with it: what is
         // sent is what the composer shows. It goes once they are here,
         // the keys going on meanwhile, as a file over a link may take a
@@ -23039,6 +23375,9 @@ impl App {
         let mut submitted = json!({"bot": self.bot, "prompt": prompt, "delivery": delivery,
             "model": model, "workspace": workspace, "effort": effort, "origin": origin,
             "images": attach::submitted(pictures)});
+        if let Some(who) = &self.recipient {
+            submitted["bot_id"] = json!(who.id());
+        }
         // Kept with the message: the agent reads the words as a transcript.
         if matches!(then, Then::Spoken { .. }) {
             submitted["spoken"] = json!(true);
@@ -23315,7 +23654,7 @@ impl App {
             }
             Then::Retried(kept) => self.denials = kept,
             Then::Held => hold(&mut self.unsent, prompt),
-            Then::Closes(ask) => self.unanswered_in_status(&ask.key()),
+            Then::Closes(ask) => self.unanswered(&ask.key()),
             Then::Spoken { said, answering } => {
                 self.give_back(&said, Vec::new());
                 if answering.is_some() {
@@ -23451,7 +23790,7 @@ impl App {
             Ok(reply) => reply,
             Err(error) => {
                 self.notice = Some(error);
-                self.unanswered_in_status(&ask.key());
+                self.unanswered(&ask.key());
                 // Answered already in its task: its card says so.
                 if let Some(state) = answered {
                     self.settle(&ask.key(), state);
@@ -26351,12 +26690,9 @@ impl App {
         };
         let made = match place {
             None => 'lead: {
-                // Its own window sends the first message, as the person
-                // wrote it, from a file kept before anything is made.
-                let file = match first_message(&self.store(), &brief) {
-                    Ok(file) => file,
-                    Err(error) => break 'lead Err(error),
-                };
+                if !self.drafts.room_for_first(&brief) {
+                    break 'lead Err("finish another draft first".into());
+                }
                 // The project's own role is kept on no lead, so the lead
                 // follows the project when it changes; one picked by name
                 // is kept on the lead it makes.
@@ -26367,13 +26703,19 @@ impl App {
                 };
                 match project::open(&self.client, &dir, None, &pick).await {
                     Ok(lead) => {
-                        self.send_after = Some(file);
+                        let Some(who) =
+                            switch_draft::Identity::new(self.client.identity(), lead.created_id)
+                        else {
+                            break 'lead Err(format!(
+                                "could not confirm {}; the message was not sent",
+                                lead.bot
+                            ));
+                        };
+                        self.next_id = Some(who.id());
+                        self.first_to = Some(switch_draft::First { who, text: brief });
                         Ok(lead.bot)
                     }
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&file);
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 }
             }
             Some(place) => {
@@ -26551,8 +26893,8 @@ impl App {
                     return;
                 }
                 match client.request("inspect", json!({"bot": bot})).await {
-                    Ok(_) => {
-                        say(Switching::To(bot));
+                    Ok(record) => {
+                        say(Switching::To(bot, record["bot_id"].as_i64()));
                         return;
                     }
                     Err(error) if error.code == "bot_not_found" => continue,
@@ -26658,9 +27000,31 @@ impl App {
         match shown_name {
             // An agent named: the window stays as it is while it reads
             // which one, then goes in one update.
-            Some(name) => self.switching_to = Some((name, Instant::now())),
+            Some(name) => self.begin_lookup(name),
             None => self.agents = Some(switch::Picker::reading(&self.bot, Instant::now())),
         }
+    }
+
+    fn begin_lookup(&mut self, name: String) {
+        let mut lookup = self
+            .lookup
+            .take()
+            .unwrap_or_else(|| self.drafts.named(self.recipient.as_ref(), &name));
+        // An entire paste or key burst may predate even the first
+        // frame. No suffix of it may be dispatched back on the source.
+        for event in std::mem::take(&mut self.typed_ahead) {
+            if switch_draft::mute_key(&event) {
+                self.voice_mute();
+            } else if switch_draft::escape(&event) {
+                self.lookup = Some(lookup);
+                self.stay_here();
+                return;
+            } else if !self.options.embedded {
+                lookup.edit(event);
+            }
+        }
+        self.lookup = Some(lookup);
+        self.switching_to = Some((name, Instant::now()));
     }
 
     /// What `/switch` read, as it comes: the window goes to the agent
@@ -26676,15 +27040,36 @@ impl App {
                     Switching::Failed("the read stopped".into())
                 }
             };
+            // A failed lookup or a narrowed picker has confirmed no
+            // destination. Its edits cannot double as keys on either one.
+            if !matches!(read, Switching::To(..) | Switching::Back(..))
+                && self.switching_to.is_some()
+                && let Some(lookup) = &mut self.lookup
+                && (lookup.has_input() || matches!(read, Switching::Failed(_)))
+            {
+                lookup.failed = Some(match read {
+                    Switching::Failed(said) => said,
+                    _ => "agent not found".into(),
+                });
+                self.notice = lookup.failed.clone();
+                self.switch_reading = None;
+                self.typed_ahead.clear();
+                return;
+            }
             let named = self.switching_to.take().map(|(_, since)| since);
+            if !matches!(read, Switching::To(..) | Switching::Back(..)) {
+                self.lookup = None;
+            }
             let (typed, agents, pick, closed, picks, whole) = match read {
-                Switching::To(bot) => {
+                Switching::To(bot, id) => {
                     self.switch_reading = None;
+                    self.next_id = id;
                     self.switch_window(bot);
                     return;
                 }
-                Switching::Back(bot) => {
+                Switching::Back(bot, id) => {
                     self.switch_reading = None;
+                    self.next_id = id;
                     self.carry_draft = true;
                     self.switch_window(bot);
                     return;
@@ -26857,10 +27242,49 @@ impl App {
     /// Takes the agent picked in `/switch`'s list: it opens in this window.
     fn switch_picked(&mut self, bot: String) {
         if bot == self.bot {
+            self.next_id = None;
             self.notice = Some(format!("this window is {bot}'s already"));
             return;
         }
         self.switch_window(bot);
+    }
+
+    /// A refusal is still a closed input lane. Even if the window is
+    /// full, no key already read may act on the agent behind it.
+    fn refuse_switch(&mut self, bot: String) {
+        self.quit = false;
+        self.switch_to = None;
+        self.switch_reading = None;
+        self.begin_lookup(bot);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.failed = Some("finish or clear your previous draft first".into());
+        }
+    }
+
+    fn stay_here(&mut self) {
+        if let Some(voice) = &mut self.voice {
+            voice.drop_held("going to another agent was stopped");
+        }
+        if let Some(lookup) = self.lookup.take() {
+            let target = switch_draft::Identity::new(self.client.identity(), self.next_id);
+            self.drafts.abandon(
+                self.recipient.as_ref(),
+                target,
+                lookup,
+                self.first_to.take(),
+            );
+        }
+        self.first_to = None;
+        self.quit = false;
+        self.switch_to = None;
+        self.switching_to = None;
+        self.switch_reading = None;
+        self.typed_ahead.clear();
+        self.next_id = None;
+        self.land_ask = None;
+        self.land_after = false;
+        self.carry_draft = false;
+        self.stale = true;
     }
 
     /// This window made `bot`'s Sonny: the main window goes on as it, as
@@ -26868,12 +27292,14 @@ impl App {
     /// in to show `bot` there instead, leaving the main window as it is.
     fn switch_window(&mut self, bot: String) {
         if self.voice_return_landed() {
-            self.carry_draft = false;
+            self.stay_here();
             return;
         }
         // The person looks at it now: back, for it, if it was told they
         // were away. A main window tells it as it goes, waiting for it.
         if self.options.embedded {
+            self.lookup = None;
+            self.next_id = None;
             crate::away::here(Some(&bot));
             self.land_ask = None;
             embed::open_here(&bot, std::mem::take(&mut self.land_after), None);
@@ -26885,11 +27311,11 @@ impl App {
             }
             return;
         }
-        // What was typed while it went is the next window's first keys.
-        KEYS_LEFT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .append(&mut self.typed_ahead);
+        if !self.drafts.may_leave(self) {
+            self.refuse_switch(bot);
+            return;
+        }
+        // Only the destination editor consumes the queued events.
         self.switch_to = Some(bot);
         self.quit = true;
     }
@@ -26976,7 +27402,7 @@ impl App {
             || !self.fetching.is_empty()
             || !self.unsent.is_empty()
             || !self.shown.is_empty()
-            || self.send_after.is_some()
+            || self.first_to.is_some()
             || self.move_to.is_some()
             || self.boost.is_some()
             || self.switch.is_some()
@@ -27529,27 +27955,65 @@ impl App {
         if let Some(opening) = self.opening.take() {
             opening.end();
         }
+        // A list, picker, slash menu or question must never cover the
+        // recovery location, the offline composer or its retry action.
+        if self.upgrade_problem.is_some() {
+            return frames::frame(|| {
+                if std::mem::take(&mut self.stale) {
+                    self.links_written.forget();
+                    wipe(terminal)?;
+                }
+                terminal.draw(|frame| self.draw_recovery(frame))?;
+                Ok(())
+            });
+        }
         // Gone to another agent: the screen stays as the key found it
         // until that agent's window replaces it in one update (the
         // Rulebook's Reading, A chat that loads).
         if self.switch_to.is_some() {
             return Ok(());
         }
+        if let Some(lookup) = &self.lookup
+            && lookup.visible()
+        {
+            let painted = frames::frame(|| lookup.paint(terminal.backend_mut()));
+            // Written past the frame the next draw compares with.
+            self.stale = true;
+            return painted;
+        }
+        self.draw_conversation(terminal, true)
+    }
+
+    /// A switch preview paints the same conversation, but owns no tab
+    /// or held-window marker until the draw and the final drain succeed.
+    fn draw_conversation(
+        &mut self,
+        terminal: &mut Terminal<impl Drawn>,
+        active: bool,
+    ) -> std::io::Result<()> {
         let stale = std::mem::take(&mut self.stale);
-        frames::frame(|| {
+        let result = frames::frame(|| {
             if stale {
                 self.links_written.forget();
                 wipe(terminal)?;
             }
+            if active {
+                self.publish_status();
+            }
             self.frame(terminal)
-        })
+        });
+        self.catchup.finish(result.is_ok());
+        result
     }
 
-    fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
+    fn publish_status(&mut self) {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         used::asking(&self.bot, !self.asks.is_empty());
         self.tell_status();
+    }
+
+    fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
         self.fold_written();
         self.show_asked();
         self.margin_back();
@@ -27618,6 +28082,7 @@ impl App {
         cursor_row += headings.len();
         composer_rows.splice(0..0, headings.iter().cloned());
         let mut composer_at = None;
+        let mut bottom_at = None;
         let mut opens_at = Vec::new();
         let mut model_at = Vec::new();
         // Then what was sent and has not landed, kept in view below it.
@@ -28286,6 +28751,12 @@ impl App {
                 linked.extend(self.screen.link_cells(frame.buffer_mut()));
             }
             let [live, status, gap, composer, pad, footer] = areas(view, live_rows);
+            bottom_at = Some(switch_draft::Bottom {
+                screen: frame.area(),
+                status: status.y,
+                composer,
+                pad: pad.y,
+            });
             frame.render_widget(Paragraph::new(open_rows.clone()), live);
             // The conversation's column and no wider, as the composer and
             // the footer are.
@@ -28534,7 +29005,8 @@ impl App {
                     );
                 }
                 over(frame, rows, gap);
-                edge(frame, gap, composer, pad);
+                let whole = frame.area();
+                edge(frame.buffer_mut(), whole, gap, composer, pad);
                 frame.render_widget(Paragraph::new(composer_rows), composer);
                 let (keys, cursor) = search.keys();
                 frame.render_widget(Paragraph::new(keys), footer);
@@ -28695,7 +29167,26 @@ impl App {
                 frame.render_widget(Paragraph::new(keys), footer);
                 return;
             }
-            edge(frame, gap, composer, pad);
+            // The normal conversation only. Pickers painting over it have
+            // returned above; a pane, preview or launch is not attention.
+            if menu.is_empty()
+                && self.projects.is_none()
+                && !self.pane_keys
+                && self.zen.is_none()
+                && self.down.is_none()
+                && self.repainting.is_none()
+                && !self.short_read.get()
+                && !self.to_first
+            {
+                let attended = self
+                    .kept
+                    .focused
+                    .unwrap_or_else(|| self.kept.used.is_some_and(|at| at.elapsed() < used::EVERY));
+                self.catchup
+                    .paint(&self.screen, frame.buffer_mut(), history, attended);
+            }
+            let whole = frame.area();
+            edge(frame.buffer_mut(), whole, gap, composer, pad);
             // The agent the guess came from opens it, as its name does
             // wherever it is drawn: its last word, once it is an agent's.
             let cue = (self.suggested())
@@ -28819,6 +29310,7 @@ impl App {
         // Only the links that changed, or that the frame drew over.
         let linked = self.links_written.changed(linked, drawn.buffer);
         self.composer_at = composer_at;
+        self.bottom_at = bottom_at;
         self.opens_at = opens_at;
         self.model_at = model_at;
         // Over themselves, the cursor kept where the frame left it.
@@ -30745,6 +31237,7 @@ async fn read_turn(client: &Client, bot: &str, turn: i64) -> Option<Value> {
 /// What a window that lost the daemon knows as it connects again
 /// ([`read_reattached`]).
 struct Reattaching {
+    recipient: Option<switch_draft::Identity>,
     options: Options,
     bot: String,
     /// The last node it drew.
@@ -30801,6 +31294,9 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         .request("inspect", json!({"bot": asked.bot}))
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(recipient) = &asked.recipient {
+        recipient.check(client.identity(), record["bot_id"].as_i64())?;
+    }
     let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0).await;
     let waiting = read_waiting(&client, &asked.bot, &asked.staged).await;
     // Each answer held in line that is gone from it says, by its own row,
@@ -30908,25 +31404,6 @@ fn unread(path: &str, why: &str) -> String {
         ),
         false => format!("{name}: {why}"),
     }
-}
-
-/// What is being written, as a window keeps it for the one it becomes
-/// ([`attach::draft`]), with the messages it quotes under `quotes`.
-fn drafted(text: &str, pictures: &[Option<attach::Picture>], quotes: &[Quote]) -> String {
-    let draft = attach::draft(text, pictures);
-    if quotes.is_empty() {
-        return draft;
-    }
-    let mut draft: Value = serde_json::from_str(&draft).unwrap_or_default();
-    draft["quotes"] = json!(quotes);
-    draft.to_string()
-}
-
-/// The quotes [`drafted`] kept, none from a draft without them.
-fn undrafted_quotes(draft: &str) -> Vec<Quote> {
-    (serde_json::from_str::<Value>(draft).ok())
-        .and_then(|draft| serde_json::from_value(draft["quotes"].clone()).ok())
-        .unwrap_or_default()
 }
 
 /// What a prompt sent before went with: its pictures and its quotes.
@@ -32415,7 +32892,6 @@ mod tests {
             embedded: false,
             window_place: None,
             lead: project::Pick::Last,
-            send: None,
             draft: None,
             reopened: false,
             updated_from: None,
@@ -32865,24 +33341,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_new_leads_first_message_is_kept_in_a_file_of_the_persons_own() {
-        use std::os::unix::fs::PermissionsExt;
-        let store = std::env::temp_dir().join(format!("sonny-first-{}", std::process::id()));
-        // Longer than one argument may be.
-        let brief = "x".repeat(200_000);
-        let file = first_message(&store, &brief).unwrap();
-        assert!(
-            file.display()
-                .to_string()
-                .starts_with(&store.display().to_string())
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), brief);
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        std::fs::remove_file(&file).unwrap();
-    }
-
     #[tokio::test]
     async fn new_asks_the_profile_then_where_a_worker_works_then_its_first_message() {
         let client = daemon_answering(|_| json!({})).await;
@@ -33246,6 +33704,7 @@ mod tests {
         app.submit().await;
         app.beside_done().await;
         assert_eq!(app.notice.as_deref(), Some("this window is b's already"));
+        app.key(Event::Key(KeyCode::Esc.into())).await;
         // A name found in none lists what it narrows to: here, nothing.
         app.notice = None;
         app.input.set("/switch nobody");
@@ -36199,6 +36658,135 @@ mod tests {
         assert_eq!(app.screen.numbered(2), None);
     }
 
+    #[tokio::test]
+    async fn catch_up_waits_for_live_words_to_become_a_reply_even_after_spilling() {
+        let text = (1..=7)
+            .map(|n| format!("Line {n}.\n\n"))
+            .collect::<String>();
+        let mut app = app(daemon_with(json!({
+            "22":{"role":"assistant","content":[{"type":"output_text","text":text}]}
+        }))
+        .await);
+        app.catchup = catchup::Tracker::at(12);
+        app.commit_said(12, vec![Line::from("• Earlier.")]);
+        app.kept.focused = Some(true);
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        app.height = 8;
+        app.daemon(json!({"event":"text_delta","bot":"b","turn":1,"text":text}))
+            .await;
+        app.daemon(turn_event("message", 1, json!({"node":22})))
+            .await;
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(54, 30))).unwrap();
+        assert!(app.live.as_ref().unwrap().spilled);
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 12);
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status":"completed"}),
+        ))
+        .await;
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 22);
+    }
+
+    #[tokio::test]
+    async fn catch_up_marks_the_first_reply_not_a_step_a_prompt_or_an_empty_turn() {
+        let message = |role: &str, text: &str| {
+            json!({"type":"message","role":role,
+            "content":[{"type":if role=="user" { "input_text" } else { "output_text" },"text":text}]})
+        };
+        let history = vec![
+            (38, 7, message("assistant", "The last two checks passed.")),
+            (37, 7, message("user", "And the others?")),
+            (34, 4, message("assistant", "The build is green.")),
+            (
+                30,
+                4,
+                json!({"type":"function_call_output","call_id":"c","output":"ok"}),
+            ),
+            (
+                29,
+                4,
+                json!({"type":"function_call","name":"read","call_id":"c","arguments":"{}"}),
+            ),
+            (25, 4, message("assistant", "Checking now.")),
+            (23, 4, message("user", "How did it go?")),
+            (20, 3, message("assistant", "<!-- quiet -->")),
+            (19, 3, message("user", "Check for updates.")),
+            (12, 1, message("assistant", "The build started.")),
+        ];
+        let mut app = app(daemon_answering(move |asked| {
+            history_read(&history, asked).unwrap_or_else(|| json!({}))
+        })
+        .await);
+        app.catchup = catchup::Tracker::at(12);
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(68, 28))).unwrap();
+        app.history().await;
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 12, "merely launching");
+        app.kept.focused = Some(true);
+        app.finding = Some("green".into());
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.catchup.through(), 12, "covered");
+        app.finding = None;
+        app.draw(&mut term).unwrap();
+        let lines = (0..28)
+            .map(|y| {
+                (0..68)
+                    .map(|x| term.backend().0.buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let reply = lines
+            .iter()
+            .position(|s| s.contains("The build is green."))
+            .unwrap();
+        // A muted rule with one lower-case word, in line with the reply,
+        // not indented past it, on the blank row that was there.
+        let rule = lines[reply - 1].trim_end();
+        let indent = |s: &str| s.chars().take_while(|c| *c == ' ').count();
+        assert!(rule.trim_start().starts_with("── new ───"), "{lines:?}");
+        assert_eq!(indent(rule), indent(&lines[reply]), "{lines:?}");
+        assert!(rule.chars().count() > lines[reply].trim_end().chars().count());
+        let y = reply as u16 - 1;
+        let x = indent(rule) as u16;
+        let cell = &term.backend().0.buffer()[(x, y)];
+        assert!(cell.modifier.contains(Modifier::DIM) || cell.fg != Color::Reset);
+        assert_eq!(lines.iter().filter(|s| s.contains("── new")).count(), 1);
+        assert_eq!(app.catchup.through(), 38);
+        assert!(!app.screen.texts().iter().any(|row| row.contains("new ─")));
+        app.draw(&mut term).unwrap();
+        assert_eq!(
+            drawn_row(&mut term, Rect::new(0, 0, 68, 28), reply as u16 - 1).0,
+            lines[reply - 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn catch_up_never_skips_an_offscreen_reply_or_moves_the_window() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.catchup = catchup::Tracker::at(4);
+        app.kept.focused = Some(true);
+        for n in 4..25 {
+            app.commit_said(n, vec![Line::from(format!("• Reply {n}"))]);
+        }
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(44, 14))).unwrap();
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.screen.back(), 0);
+        assert_eq!(app.catchup.through(), 4);
+        app.screen.scroll(100);
+        app.kept.focused = Some(false);
+        app.draw(&mut term).unwrap();
+        let back = app.screen.back();
+        assert!(back > 0);
+        assert_eq!(app.catchup.through(), 4);
+        app.kept.focused = Some(true);
+        app.draw(&mut term).unwrap();
+        assert_eq!(app.screen.back(), back);
+        assert!((5..24).contains(&app.catchup.through()));
+    }
+
     /// Words only, turns another agent started, kept as the daemon keeps
     /// them: replies that draw nothing (an HTML comment, a word joiner)
     /// and one that says something, each turn a message from shop.fix.
@@ -36792,7 +37380,7 @@ mod tests {
         next.pane = None;
         assert_eq!(
             next.tab_change(),
-            Some((None, "\x1b]2;calc.halves · idle\x07".into()))
+            Some((None, "\x1b]2;○ calc.halves\x07".into()))
         );
         assert!(next.tab_change().is_none());
     }
@@ -41546,25 +42134,6 @@ mod tests {
             noted("You asked (a1): Merge?\n\n".into(), &quotes[1..]),
             "You asked (a1): Merge?\n\n> ✎ Plan\n> Ship it"
         );
-    }
-
-    #[test]
-    fn a_draft_carried_to_another_window_keeps_its_quotes() {
-        let quotes = vec![
-            Quote {
-                said: "Fixed.".into(),
-            },
-            Quote {
-                said: "✎ Plan".into(),
-            },
-        ];
-        let kept = drafted("ship it", &[], &quotes);
-        assert_eq!(attach::undraft(&kept).0, "ship it");
-        assert_eq!(undrafted_quotes(&kept), quotes);
-        // One without quotes keeps the shape it had.
-        let plain = drafted("ship it", &[], &[]);
-        assert_eq!(plain, attach::draft("ship it", &[]));
-        assert!(undrafted_quotes(&plain).is_empty());
     }
 
     #[tokio::test]
@@ -52418,6 +52987,27 @@ mod tests {
     /// Opened from the footer's `← ? N`, the pick starts on the first
     /// project outside the window's that needs the person.
     #[tokio::test]
+    async fn an_answer_from_projects_that_did_not_go_lists_its_question_again() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.projects = Some(Box::new(ProjectsOpen {
+            view: projects::View::new("calc.lead"),
+            job: None,
+            read_at: None,
+            state: ProjectsState::default(),
+            whole: true,
+            waiting: Default::default(),
+            version: None,
+            pins: Vec::new(),
+            page: Rect::default(),
+            side: Rect::default(),
+            answers: Vec::new(),
+            taken: vec!["ask:4/q3".into(), "ask:5/q1".into()],
+        }));
+        app.unanswered("ask:4/q3");
+        assert_eq!(app.projects.as_ref().unwrap().taken, ["ask:5/q1"]);
+    }
+
+    #[tokio::test]
     async fn projects_shows_the_picked_project_s_questions_and_a_click_answers_one() {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
@@ -55677,6 +56267,7 @@ mod tests {
             ],
         )
         .await;
+        let _switch = SWITCH_VOICE.lock().await;
         app.voice_leaves();
         assert_eq!(
             told(&mut hears).await,
@@ -56801,6 +57392,7 @@ mod tests {
                 .iter()
                 .all(|asked| asked["op"] != "submit")
         );
+        let _switch = SWITCH_VOICE.lock().await;
         left.voice_leaves();
         assert!(left.voice.is_none());
         drop(left);

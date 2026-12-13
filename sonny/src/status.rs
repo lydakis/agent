@@ -1042,7 +1042,8 @@ const INSET: &str = "   ";
 /// a question answered in typed words. `whole`, its card under it as the
 /// conversation draws it (why, the options, what happens meanwhile),
 /// three columns in, and picked, the question whole, wrapped if it must
-/// be. Picked, it is reversed from its `?` to one column past it.
+/// be. A question whose yes approves an action (`covers`) is always
+/// whole. Picked, it is reversed from its `?` to one column past it.
 /// `answered` here with a label, it folds to two rows: `✓`, the question
 /// and the asker, then `└ Answered · LABEL`.
 fn question_lines(
@@ -1076,6 +1077,9 @@ fn question_lines(
         stands.extend(crate::asks::stands(ask, &state).unwrap_or_default());
         return (vec![at_right(first, by), Line::from(stands)], Vec::new());
     }
+    // A yes that approves an action is never taken in short: what it
+    // covers, and the card's why and options, are always shown.
+    let whole = whole || ask.covers.is_some();
     let mark = || Span::raw("?").bold().fg(Color::Yellow);
     let mut out = match picked && whole {
         // In short the pick moves no row: one row, picked or not.
@@ -2279,6 +2283,48 @@ mod tests {
             rows,
             ["1 Half to even · recommended   2 Half up".to_owned(), when]
         );
+    }
+
+    #[test]
+    fn a_question_whose_yes_approves_an_action_is_always_whole() {
+        let asking = |covers: serde_json::Value| {
+            crate::asks::call(
+                &crate::asks::id(2, "q1"),
+                &serde_json::json!({"question": "Publish the site?", "why": "The build passed.",
+                    "options": [{"label": "Publish", "explanation": "It goes live."},
+                                {"label": "Hold", "explanation": "It waits."}],
+                    "covers": covers}),
+            )
+            .unwrap()
+        };
+        let text = |ask: &crate::asks::Ask| {
+            let (rows, at) = question_lines(ask, "site", 70, false, false, None);
+            let rows: Vec<String> = rows.iter().map(|row| row.to_string()).collect();
+            (rows, at.len())
+        };
+        // In short: its row and its options, nothing of why or what a yes does.
+        let (plain, options) = text(&asking(serde_json::Value::Null));
+        assert_eq!(plain.len(), 2, "{plain:#?}");
+        assert_eq!(options, 2);
+        // Approving an action, its card is drawn whole, what a yes covers
+        // and why with it, and its options still answer.
+        let (rows, options) = text(&asking(
+            serde_json::json!({"action": "publish", "target": "the site"}),
+        ));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Covers: publish · the site")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("The build passed.")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("It goes live.")),
+            "{rows:#?}"
+        );
+        assert_eq!(options, 2);
     }
 
     #[test]

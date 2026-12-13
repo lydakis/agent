@@ -30,9 +30,13 @@ impl Tab {
         }
     }
 
-    /// Only changes produce bytes. A status change behind the sky is
-    /// reported without replacing the sky's title. Before the agent's
-    /// state arrives, name it without inventing one.
+    /// Only changes produce bytes. In Rex the title is the state's mark,
+    /// then the agent's whole name (`? calc.halves`), the mark first so a
+    /// tab cut short still shows it; the sky keeps its own, and a title is
+    /// written only when it changes. Before the agent's state arrives,
+    /// name it without inventing one. A status change behind the sky is
+    /// reported without replacing the sky's title. Elsewhere each status
+    /// report names the short name and the state word.
     pub fn update(
         &mut self,
         bot: &str,
@@ -40,15 +44,23 @@ impl Tab {
         state: Option<&str>,
         word: &str,
     ) -> Option<String> {
-        let sky = self.rex && sky;
-        let name = if sky {
-            SKY
-        } else if self.rex {
-            bot
+        let title = if !self.rex {
+            let name = bot.split_once('.').map_or(bot, |(_, name)| name);
+            match word.is_empty() {
+                true => name.to_owned(),
+                false => format!("{name} · {word}"),
+            }
+        } else if sky {
+            SKY.to_owned()
+        } else if word.is_empty() {
+            bot.to_owned()
         } else {
-            bot.split_once('.').map_or(bot, |(_, name)| name)
+            format!("{} {bot}", crate::status::State::of(word).mark)
         };
-        let changed = self.rex && self.named != name;
+        let changed = match self.rex {
+            true => self.named != title,
+            false => state.is_some(),
+        };
         if !changed && state.is_none() {
             return None;
         }
@@ -62,22 +74,14 @@ impl Tab {
                 _ => state,
             };
             let app = if self.rex { "sonny" } else { "agent" };
-            let label = clean(bot);
-            let title = base64::engine::general_purpose::STANDARD.encode(label);
+            let label = base64::engine::general_purpose::STANDARD.encode(clean(bot));
             bytes.push_str(&format!(
-                "\x1b]7501;state={status}:app={app}:title={title}\x1b\\"
+                "\x1b]7501;state={status}:app={app}:title={label}\x1b\\"
             ));
         }
-        if changed || !sky {
-            if changed {
-                name.clone_into(&mut self.named);
-            }
-            let title = if sky || word.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{name} · {word}")
-            };
+        if changed {
             bytes.push_str(&osc_title(&title));
+            self.named = title;
         }
         Some(bytes)
     }
@@ -141,26 +145,72 @@ mod tests {
     #[test]
     fn every_real_record_identifies_sonny_but_a_view_change_is_not_a_status() {
         let mut tab = Tab::in_rex();
-        for (state, wire) in [
-            ("working", "working"),
-            ("asking", "blocked:kind=question"),
-            ("blocked", "blocked:kind=permission"),
-            ("idle", "idle"),
+        for (state, wire, word, title) in [
+            ("working", "working", "working", "● a.lead"),
+            ("asking", "blocked:kind=question", "needs you", "? a.lead"),
+            (
+                "blocked",
+                "blocked:kind=permission",
+                "needs you",
+                "? a.lead",
+            ),
+            ("error", "error", "failed", "✗ a.lead"),
+            ("idle", "idle", "idle", "○ a.lead"),
         ] {
-            let bytes = tab.update("a.lead", false, Some(state), "busy").unwrap();
-            assert_eq!(
-                bytes,
-                format!(
-                    "\x1b]7501;state={wire}:app=sonny:title=YS5sZWFk\x1b\\\x1b]2;a.lead · busy\x07"
-                )
-            );
+            let bytes = tab.update("a.lead", false, Some(state), word).unwrap();
+            let record = format!("\x1b]7501;state={wire}:app=sonny:title=YS5sZWFk\x1b\\");
+            match state {
+                // The same mark as the one before: the title is not
+                // written again.
+                "blocked" => assert_eq!(bytes, record),
+                _ => assert_eq!(bytes, format!("{record}\x1b]2;{title}\x07")),
+            }
         }
         assert_eq!(
-            tab.update("b.lead", false, None, "busy").unwrap(),
-            "\x1b]2;b.lead · busy\x07"
+            tab.update("b.lead", false, None, "idle").unwrap(),
+            "\x1b]2;○ b.lead\x07"
         );
+        assert!(tab.update("b.lead", false, None, "idle").is_none());
         assert_eq!(tab.clear(true), "\x1b]7501;state=clear\x1b\\");
         assert_eq!(tab.clear(false), "\x1b]7501;state=clear\x1b\\\x1b]2;\x07");
+    }
+
+    #[test]
+    fn the_title_is_the_mark_then_the_whole_name_with_no_state_word() {
+        let mut tab = Tab::in_rex();
+        // Before the state is known: the name alone, no mark invented.
+        assert_eq!(
+            tab.update("calc.halves", false, None, "").unwrap(),
+            "\x1b]2;calc.halves\x07"
+        );
+        for (word, title) in [
+            ("held: sign in to ChatGPT", "? calc.halves"),
+            ("failed", "✗ calc.halves"),
+            ("needs you", "? calc.halves"),
+            ("working", "● calc.halves"),
+            ("queued", "◌ calc.halves"),
+            ("interrupted", "■ calc.halves"),
+            ("done", "✓ calc.halves"),
+            ("idle", "○ calc.halves"),
+        ] {
+            let bytes = tab.update("calc.halves", false, None, word).unwrap();
+            assert_eq!(bytes, format!("\x1b]2;{title}\x07"));
+            assert!(!bytes.contains(" · "));
+        }
+        // The sky keeps its own title whatever the state behind it, and
+        // the agent's comes back with its mark once the sky goes.
+        assert_eq!(
+            tab.update("calc.halves", true, None, "needs you").unwrap(),
+            "\x1b]2;Sonny Sky\x07"
+        );
+        let bytes = tab
+            .update("calc.halves", true, Some("working"), "working")
+            .unwrap();
+        assert!(!bytes.contains("]2;"));
+        assert_eq!(
+            tab.update("calc.halves", false, None, "working").unwrap(),
+            "\x1b]2;● calc.halves\x07"
+        );
     }
 
     #[test]

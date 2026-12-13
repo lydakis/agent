@@ -11,6 +11,7 @@ use serde_json::Value;
 
 /// One agent, as listed.
 pub struct Agent {
+    bot_id: Option<i64>,
     pub name: String,
     /// What its work is, in the person's words: a task's title, which its
     /// muted description leads with, before what it is doing; empty for
@@ -130,6 +131,7 @@ pub fn listed(
                 .filter(|w| rank > 1 && *w != workspace)
                 .map(|folder| crate::footer::fish(&crate::tilde(folder)));
             Agent {
+                bot_id: bot["bot_id"].as_i64(),
                 name: name.to_owned(),
                 title: title(bot).unwrap_or_default(),
                 about: Agent::about(&state, folder.as_deref()),
@@ -318,6 +320,10 @@ impl Picker {
     /// The composer's line while the list is open, and its cursor.
     pub fn line(&self, asked: &str) -> (ratatui::text::Line<'static>, u16) {
         self.list.line(asked)
+    }
+
+    pub fn chosen_id(&self) -> Option<i64> {
+        self.agents[self.list.chosen()?].bot_id
     }
 
     /// The agent picked, when typing leaves any.
