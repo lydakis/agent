@@ -24,6 +24,10 @@ import zlib
 
 class Model(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    # Headers and body go out in separate writes. With Nagle on, the second
+    # waits about 40 ms for Linux's delayed ACK on a kept-alive connection,
+    # which swamped the daemon time local screens measure.
+    disable_nagle_algorithm = True
 
     def log_message(self, *_):
         pass

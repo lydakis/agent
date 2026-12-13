@@ -72,6 +72,9 @@ struct Slot {
     name: String,
     config: McpServer,
     live: tokio::sync::Mutex<Option<Live>>,
+    /// What a live connection reported, mirrored under a short sync lock so
+    /// `known()` and `listing()` never stall behind a slow server startup.
+    reported: Mutex<Option<Known>>,
     used: Mutex<Instant>,
     /// Calls in flight, which keep it up.
     busy: AtomicUsize,
@@ -172,6 +175,7 @@ impl Hub {
                         name: name.clone(),
                         config: config.clone(),
                         live: tokio::sync::Mutex::default(),
+                        reported: Mutex::default(),
                         used: Mutex::new(Instant::now()),
                         busy: AtomicUsize::new(0),
                         kept: Mutex::default(),
@@ -228,14 +232,8 @@ impl Hub {
     /// up, else its last listing on disk, if made with the same config.
     pub async fn known(&self, server: &str) -> Result<Known, String> {
         let slot = self.slot(server)?;
-        if let Some(live) = slot.live.lock().await.as_ref() {
-            return Ok(Known {
-                tools: live.tools.clone(),
-                events: live.events.clone(),
-                instructions: live.instructions.clone(),
-                error: None,
-                live: true,
-            });
+        if let Some(live) = slot.reported.lock().unwrap().clone() {
+            return Ok(live);
         }
         Ok(self.cached(&slot).unwrap_or_default())
     }
@@ -266,7 +264,7 @@ impl Hub {
     /// again. One listed with no tools has none to start it for.
     pub async fn listing(&self, server: &str) -> Result<Arc<[Value]>, String> {
         let slot = self.slot(server)?;
-        if let Some(live) = slot.live.lock().await.as_ref() {
+        if let Some(live) = slot.reported.lock().unwrap().as_ref() {
             return Ok(live.tools.clone());
         }
         match self.cached(&slot) {
@@ -358,6 +356,7 @@ impl Hub {
         if live.as_ref().is_some_and(|live| live.client.is_closed())
             && let Some(gone) = live.take()
         {
+            *slot.reported.lock().unwrap() = None;
             gone.stop().await;
         }
         if live.is_none() {
@@ -384,6 +383,13 @@ impl Hub {
                 Ok(started) => {
                     let listed = (&started.tools[..], &started.events[..]);
                     self.keep(slot, listed, &started.instructions, None);
+                    *slot.reported.lock().unwrap() = Some(Known {
+                        tools: started.tools.clone(),
+                        events: started.events.clone(),
+                        instructions: started.instructions.clone(),
+                        error: None,
+                        live: true,
+                    });
                     *live = Some(started);
                 }
                 Err(error) => {
@@ -457,6 +463,7 @@ impl Drop for Busy<'_> {
 impl Slot {
     async fn stop(&self) {
         if let Some(live) = self.live.lock().await.take() {
+            *self.reported.lock().unwrap() = None;
             live.stop().await;
         }
     }
@@ -1459,6 +1466,7 @@ mod tests {
             name: "s".into(),
             config: config.clone(),
             live: tokio::sync::Mutex::default(),
+            reported: Mutex::default(),
             used: Mutex::new(Instant::now()),
             busy: AtomicUsize::new(0),
             kept: Mutex::default(),
@@ -1514,6 +1522,7 @@ mod tests {
             name: "s".into(),
             config: McpServer::default(),
             live: tokio::sync::Mutex::default(),
+            reported: Mutex::default(),
             used: Mutex::new(Instant::now()),
             busy: AtomicUsize::new(0),
             kept: Mutex::default(),
@@ -1530,6 +1539,42 @@ mod tests {
             None,
         );
         assert_eq!(hub.cached(&slot).unwrap().tools.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cached_known_and_listing_do_not_wait_on_a_starting_server() {
+        let dir = std::env::temp_dir().join(format!("sonny-mcp-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = Hub::new(Some(dir.join("mcp")));
+        let mut servers = Servers::new();
+        servers.insert(
+            "slow".into(),
+            McpServer {
+                enabled: true,
+                ..McpServer::default()
+            },
+        );
+        hub.configure(&servers).await;
+        let slot = hub.slot("slow").unwrap();
+        hub.keep(&slot, (&[json!({"name": "ping"})], &[]), &None, None);
+
+        // Hold `slot.live` as a 30s startup does: cached metadata must return immediately.
+        let _starting = slot.live.lock().await;
+        let known = tokio::time::timeout(Duration::from_millis(200), hub.known("slow"))
+            .await
+            .expect("known() stalled behind slot.live")
+            .unwrap();
+        assert!(!known.live);
+        assert_eq!(known.tools.len(), 1);
+        assert_eq!(known.tools[0]["name"], "ping");
+
+        let tools = tokio::time::timeout(Duration::from_millis(200), hub.listing("slow"))
+            .await
+            .expect("listing() stalled behind slot.live")
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "ping");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

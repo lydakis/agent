@@ -2,6 +2,8 @@
 //! machine the audio half runs on: echo-cancelled mic frames up (16 kHz,
 //! 512 samples, 32 ms), speech down (24 kHz), and a few words of control.
 use crate::log::note;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -105,7 +107,11 @@ pub struct AudioEnd {
 }
 
 pub fn to_bytes(samples: &[i16]) -> Vec<u8> {
-    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
 }
 
 pub fn from_bytes(bytes: &[u8]) -> Vec<i16> {
@@ -119,7 +125,7 @@ pub fn from_bytes(bytes: &[u8]) -> Vec<i16> {
 /// `"type"` (`flush`, `mute`, `device_error`, `moved`), 1 for PCM, s16le
 /// mono (the mic's up, speech down).
 pub mod pipe {
-    use super::{FromAudio, ToAudio, from_bytes, to_bytes};
+    use super::{FromAudio, ToAudio, from_bytes};
     use serde_json::{Value, json};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -130,7 +136,7 @@ pub mod pipe {
 
     pub fn encode_to(to: &ToAudio) -> Vec<u8> {
         match to {
-            ToAudio::Speak(samples) => frame(PCM, &to_bytes(samples)),
+            ToAudio::Speak(samples) => frame_pcm(samples),
             ToAudio::Flush => frame(JSON, json!({"type": "flush"}).to_string().as_bytes()),
             ToAudio::Mute(on) => frame(
                 JSON,
@@ -141,7 +147,7 @@ pub mod pipe {
 
     pub fn encode_from(from: &FromAudio) -> Vec<u8> {
         match from {
-            FromAudio::Mic(samples) => frame(PCM, &to_bytes(samples)),
+            FromAudio::Mic(samples) => frame_pcm(samples),
             FromAudio::DeviceError(code, detail) => frame(
                 JSON,
                 json!({"type": "device_error", "code": code, "detail": detail})
@@ -165,29 +171,40 @@ pub mod pipe {
         out
     }
 
-    /// The next frame's kind and body; `None` once the pipe closes or
-    /// breaks.
-    async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> Option<(u8, Vec<u8>)> {
+    fn frame_pcm(samples: &[i16]) -> Vec<u8> {
+        let byte_len = samples.len() * 2;
+        let mut out = Vec::with_capacity(5 + byte_len);
+        out.extend_from_slice(&(byte_len as u32 + 1).to_be_bytes());
+        out.push(PCM);
+        for &sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    /// The next raw frame (`[kind, body...]`) without shifting the payload;
+    /// `None` once the pipe closes or breaks.
+    async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
         let mut len = [0u8; 4];
         reader.read_exact(&mut len).await.ok()?;
         let len = u32::from_be_bytes(len) as usize;
         if len == 0 || len > MOST {
             return None;
         }
-        let mut body = vec![0u8; len];
-        reader.read_exact(&mut body).await.ok()?;
-        let kind = body.remove(0);
-        Some((kind, body))
+        let mut frame = vec![0u8; len];
+        reader.read_exact(&mut frame).await.ok()?;
+        Some(frame)
     }
 
     /// The next frame the session sends the audio half.
     pub async fn read_to<R: AsyncRead + Unpin>(reader: &mut R) -> Option<ToAudio> {
         loop {
-            let (kind, body) = read(reader).await?;
+            let frame = read(reader).await?;
+            let (kind, body) = (frame[0], &frame[1..]);
             if kind == PCM {
-                return Some(ToAudio::Speak(from_bytes(&body)));
+                return Some(ToAudio::Speak(from_bytes(body)));
             }
-            let value: Value = serde_json::from_slice(&body).ok()?;
+            let value: Value = serde_json::from_slice(body).ok()?;
             match value["type"].as_str() {
                 Some("flush") => return Some(ToAudio::Flush),
                 Some("mute") => return Some(ToAudio::Mute(value["on"].as_bool() == Some(true))),
@@ -200,11 +217,12 @@ pub mod pipe {
     /// The next frame the audio half sends the session.
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Option<FromAudio> {
         loop {
-            let (kind, body) = read(reader).await?;
+            let frame = read(reader).await?;
+            let (kind, body) = (frame[0], &frame[1..]);
             if kind == PCM {
-                return Some(FromAudio::Mic(from_bytes(&body)));
+                return Some(FromAudio::Mic(from_bytes(body)));
             }
-            let value: Value = serde_json::from_slice(&body).ok()?;
+            let value: Value = serde_json::from_slice(body).ok()?;
             match value["type"].as_str() {
                 Some("moved") => {
                     let to = value["to"].as_str().map(str::to_owned);
@@ -276,7 +294,7 @@ impl AudioLink {
 /// carried beside, so a full pipe one way never holds up the other.
 struct Leg {
     said: mpsc::Receiver<FromAudio>,
-    tell: mpsc::UnboundedSender<ToAudio>,
+    tell: RemoteSender,
 }
 
 impl Leg {
@@ -300,7 +318,7 @@ impl Leg {
                 .kill_on_drop(true),
         )
         .map_err(|e| ("device_lost", format!("{program}: {e}")))?;
-        let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(("device_lost", format!("{program}: no pipes")));
         };
         let (tx, said) = mpsc::channel(256);
@@ -313,19 +331,77 @@ impl Leg {
                 }
             }
         });
-        let (tell, mut told) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            // A write that fails is a leg that ended: its read says so.
-            while let Some(to) = told.recv().await {
-                if pipe::write(&mut stdin, &pipe::encode_to(&to))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
+        let (tell, writer) = remote_queue();
+        tokio::spawn(writer.write_to(stdin));
         Ok(Leg { said, tell })
+    }
+}
+
+/// One FIFO per leg. The sole sender announces a Flush before queueing it,
+/// so the writer knows whether speech at the head has already been cut off
+/// without draining or searching the tail. No extra field on each chunk.
+struct RemoteSender {
+    commands: mpsc::UnboundedSender<ToAudio>,
+    flushes: Arc<AtomicUsize>,
+}
+
+struct RemoteWriter {
+    commands: mpsc::UnboundedReceiver<ToAudio>,
+    flushes: Arc<AtomicUsize>,
+}
+
+fn remote_queue() -> (RemoteSender, RemoteWriter) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let sender = RemoteSender {
+        commands: tx,
+        flushes: flushes.clone(),
+    };
+    let writer = RemoteWriter {
+        commands: rx,
+        flushes,
+    };
+    (sender, writer)
+}
+
+impl RemoteSender {
+    fn send(&mut self, to: ToAudio) {
+        if matches!(to, ToAudio::Flush) {
+            self.flushes.fetch_add(1, Ordering::Release);
+        }
+        // No await between announcing a Flush and sending it. A failed
+        // send means this leg's only reader (and counter user) is gone.
+        let _ = self.commands.send(to);
+    }
+}
+
+impl RemoteWriter {
+    async fn next(&mut self) -> Option<ToAudio> {
+        // recv cooperatively yields even while skipping a long stale run.
+        while let Some(to) = self.commands.recv().await {
+            match to {
+                ToAudio::Speak(_) if self.flushes.load(Ordering::Acquire) != 0 => continue,
+                ToAudio::Flush => {
+                    self.flushes.fetch_sub(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            return Some(to);
+        }
+        None
+    }
+
+    async fn write_to(mut self, mut stdin: impl tokio::io::AsyncWrite + Unpin) {
+        // Once selected, finish the frame even if a Flush arrives mid-write.
+        // A failed write ends this leg; its read says so.
+        while let Some(to) = self.next().await {
+            if pipe::write(&mut stdin, &pipe::encode_to(&to))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -370,7 +446,7 @@ async fn carry(
                             if let ToAudio::Mute(on) = to {
                                 muted = on;
                             }
-                            let _ = leg.tell.send(to);
+                            leg.tell.send(to);
                         }
                         None => return,
                     }
@@ -406,10 +482,10 @@ async fn carry(
             }
         }
         leg = Leg::open(&argv, &opening).map_err(|(_, why)| format!("it didn't start: {why}"));
-        if let Ok(leg) = &leg
+        if let Ok(leg) = &mut leg
             && muted
         {
-            let _ = leg.tell.send(ToAudio::Mute(true));
+            leg.tell.send(ToAudio::Mute(true));
         }
     }
 }
@@ -668,6 +744,122 @@ mod tests {
         assert_eq!(
             pipe::read_from(&mut read).await,
             Some(FromAudio::Moved(None))
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_read_parses_large_pcm_and_rejects_invalid_lengths_without_shifting() {
+        // 24,000 i16 samples = 48 KiB PCM frame (1 second of speech at 24 kHz).
+        let speech: Vec<i16> = (0..24_000).map(|i| (i as i16).wrapping_mul(3)).collect();
+        let mut wire = pipe::encode_to(&ToAudio::Speak(speech.clone()));
+        wire.extend(pipe::encode_to(&ToAudio::Flush));
+        let mut reader = wire.as_slice();
+        assert_eq!(
+            pipe::read_to(&mut reader).await,
+            Some(ToAudio::Speak(speech))
+        );
+        assert_eq!(pipe::read_to(&mut reader).await, Some(ToAudio::Flush));
+        assert_eq!(pipe::read_to(&mut reader).await, None);
+
+        // Zero-length and oversized (> 1 MiB) frames return None cleanly.
+        let zero = 0u32.to_be_bytes();
+        assert_eq!(pipe::read_to(&mut zero.as_slice()).await, None);
+        let huge = ((1u32 << 20) + 1).to_be_bytes();
+        assert_eq!(pipe::read_from(&mut huge.as_slice()).await, None);
+    }
+
+    #[tokio::test]
+    async fn flush_preempts_queued_speak_chunks_while_preserving_mute_and_post_flush_speech() {
+        let (mut tell, mut writer) = remote_queue();
+        tell.send(ToAudio::Speak(vec![1, 2]));
+        tell.send(ToAudio::Mute(true));
+        tell.send(ToAudio::Speak(vec![3, 4]));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![5, 6]));
+        drop(tell);
+        assert_eq!(writer.next().await, Some(ToAudio::Mute(true)));
+        assert_eq!(writer.next().await, Some(ToAudio::Flush));
+        assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![5, 6])));
+        assert_eq!(writer.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn remote_speech_takes_one_command_per_chunk_without_looking_ahead() {
+        let (mut tell, mut writer) = remote_queue();
+        for sample in 0..1024 {
+            tell.send(ToAudio::Speak(vec![sample]));
+        }
+        // The channel has no peek or scan. Each call must leave the entire
+        // tail there, even as more speech keeps coming.
+        for sample in 0..1024 {
+            tell.send(ToAudio::Speak(vec![1024 + sample]));
+            assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![sample])));
+            assert_eq!(writer.commands.len(), 1024);
+        }
+        drop(tell);
+        for sample in 1024..2048 {
+            assert_eq!(writer.next().await, Some(ToAudio::Speak(vec![sample])));
+            assert_eq!(writer.commands.len(), 2047 - sample as usize);
+        }
+        assert_eq!(writer.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn remote_flushes_during_a_write_spare_only_the_started_frame_and_new_speech() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut tell, writer) = remote_queue();
+        let (mut reader, pipe) = tokio::io::duplex(1);
+        tell.send(ToAudio::Speak(vec![1]));
+        tell.send(ToAudio::Speak(vec![2]));
+        let writing = tokio::spawn(writer.write_to(pipe));
+        // One byte crossed. The first frame must finish, but its writer
+        // cannot take another command until we read the rest.
+        let mut bytes = vec![reader.read_u8().await.unwrap()];
+        tell.send(ToAudio::Mute(true));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![3]));
+        tell.send(ToAudio::Mute(false));
+        tell.send(ToAudio::Flush);
+        tell.send(ToAudio::Speak(vec![4]));
+        drop(tell);
+        reader.read_to_end(&mut bytes).await.unwrap();
+        writing.await.unwrap();
+        let expected = [
+            ToAudio::Speak(vec![1]),
+            ToAudio::Mute(true),
+            ToAudio::Flush,
+            ToAudio::Mute(false),
+            ToAudio::Flush,
+            ToAudio::Speak(vec![4]),
+        ];
+        let wire: Vec<_> = expected.iter().flat_map(pipe::encode_to).collect();
+        assert_eq!(bytes, wire);
+    }
+
+    /// Cost of reading 1,000 one-second (48 KiB) PCM frames from the audio pipe.
+    /// `cargo test --release -p sonny-voice -- --ignored --nocapture pipe_read_cost`
+    #[tokio::test]
+    #[ignore]
+    async fn pipe_read_cost() {
+        let speech = vec![1234i16; 24_000];
+        let one = pipe::encode_to(&ToAudio::Speak(speech));
+        let mut wire = Vec::with_capacity(one.len() * 1000);
+        for _ in 0..1000 {
+            wire.extend_from_slice(&one);
+        }
+        let started = std::time::Instant::now();
+        let mut reader = wire.as_slice();
+        let mut count = 0usize;
+        while let Some(ToAudio::Speak(samples)) = pipe::read_to(&mut reader).await {
+            count += samples.len();
+        }
+        let spent = started.elapsed();
+        println!(
+            "pipe_read: {:.3} ms for 1,000 x 48 KiB frames ({:.1} us/frame, {} samples)",
+            spent.as_secs_f64() * 1000.0,
+            spent.as_secs_f64() * 1e6 / 1000.0,
+            count
         );
     }
 }

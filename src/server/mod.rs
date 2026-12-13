@@ -1012,6 +1012,21 @@ enum Command {
         name: String,
         arguments: Value,
     },
+    /// Take up step `step` of a declared call this client answers, which
+    /// the client that asked for it (`run_step`) left: a script its tool
+    /// host runs again after it restarted asks for the step it was running.
+    /// A step whose asker left runs on for as long as its call waits;
+    /// rejoined, it is this client's, answered once it ends (a client
+    /// still waiting on it is answered `step_rejoined`), or at once with
+    /// how it ended, as its call keeps it (`step_not_started` when
+    /// the daemon never started it, `tool_outcome_unknown` when it started
+    /// and its end was lost).
+    RejoinStep {
+        bot: String,
+        turn: i64,
+        call_id: String,
+        step: String,
+    },
     /// A sandboxed command's call of one of its bot's declared tools,
     /// accepted only on a session the command's broker opened while the
     /// command runs in the foreground of the call or step that launched
@@ -1123,12 +1138,16 @@ enum Command {
     Stats,
     /// The program this session is, such as a client's window or its
     /// reviewer, so `stats` counts its requests under it, and, with
-    /// `label`, which one, such as the agent a window shows. A bot's own
-    /// socket is named `agent` by the daemon and keeps that name. Said
-    /// again, it names the session anew.
+    /// `label`, which one, such as the agent a window shows. With
+    /// `priority` `bots`, its reads are bots' and take their seats, not
+    /// a person's. A bot's own socket is named `agent` by the daemon, and
+    /// keeps that name and bots' seats. Said again, it names the session
+    /// anew.
     Hello {
         program: String,
         label: Option<String>,
+        #[serde(default)]
+        priority: agent_runtime::store::Priority,
     },
     /// Each provider's own model listing, for a client writing its model
     /// list. Asked when requested and kept five minutes; nothing runs on it.
@@ -1139,7 +1158,9 @@ enum Command {
     Tools,
     /// A page of bots in name order: with `name`, those matching a GLOB
     /// pattern; with `active`, those with a turn running; with
-    /// `created_by_id`, those the bot with that id made.
+    /// `created_by_id`, those the bot with that id made; with
+    /// `turn_since_ms`, those with a turn running or whose last turn ended
+    /// (or, ending, started) at or after that time, closed or not.
     Bots {
         after: Option<String>,
         limit: Option<usize>,
@@ -1150,6 +1171,9 @@ enum Command {
         /// Only bots not closed.
         #[serde(default)]
         open: bool,
+        /// Only bots with a turn since this time (Unix ms): running one,
+        /// or their last one ended then or later.
+        turn_since_ms: Option<i64>,
         /// Only these bots, by name: up to 256, each read by its name, so
         /// a client that heard some changed reads only their rows.
         names: Option<Vec<String>>,
@@ -1538,6 +1562,7 @@ impl Command {
             | Command::Follow { bot, .. }
             | Command::Artifact { bot, .. }
             | Command::RunStep { bot, .. }
+            | Command::RejoinStep { bot, .. }
             | Command::ProcessOutput { bot, .. } => Some(vec![bot]),
             _ => None,
         }
@@ -1572,6 +1597,7 @@ impl Command {
             | Command::TakeCall { bot, .. }
             | Command::ApproveStep { bot, .. }
             | Command::RunStep { bot, .. }
+            | Command::RejoinStep { bot, .. }
             | Command::CallOutput { bot, .. }
             | Command::StepResult { bot, .. }
             | Command::Relate { bot, .. }
@@ -1664,6 +1690,7 @@ impl Command {
             Command::Call { .. } => "call",
             Command::CallOutput { .. } => "call_output",
             Command::RunStep { .. } => "run_step",
+            Command::RejoinStep { .. } => "rejoin_step",
             Command::ToolCalls { .. } => "tool_calls",
             Command::Approvals { .. } => "approvals",
             Command::ServeApprovals { .. } => "serve_approvals",
@@ -3215,7 +3242,7 @@ impl Binder {
         let (searches, speeds) = (provider.searches(), provider.speeds());
         let mut binding = json!({"family":spec.family.name(),"url":spec.url,
             "transport":spec.transport(),"efforts":spec.family.efforts(),
-            "speeds":speeds,
+            "persistent":provider.persistent(),"speeds":speeds,
             "web_search":searches});
         if let Some(Value::Object(auth)) = auth {
             binding.as_object_mut().expect("object").extend(auth);
@@ -3543,8 +3570,8 @@ pub async fn run(config: Configuration) -> Result<()> {
         .with_process_budget(limits.processes)
         .with_lasting_budget(limits.lasting)
         .with_load_gate(limits.load);
-    // Observation reads and replay pages share all but one reader, so turns'
-    // own reads always find one.
+    // Bots' observation reads and replay pages share all but one reader,
+    // so turns' own reads always find one; a person's take one seat more.
     let lane = lane::Lane::new(limits.readers.saturating_sub(1), deliver);
     let hub = Hub::default().with_page_seats(lane.seats());
     let lineage = store.op("store_identity", |db| db.store_identity()).await?;
@@ -4231,7 +4258,10 @@ pub async fn run(config: Configuration) -> Result<()> {
                             let mut ready = ready.clone();
                             ready["paused"] = json!(service.paused);
                             let _ = output.try_send(ready);
-                            if caller.is_some() { output.name_program(AGENT); }
+                            if caller.is_some() {
+                                output.name_program(AGENT);
+                                output.set_priority(agent_runtime::store::Priority::Bots);
+                            }
                             service.commands.open(id, &output);
                             sessions.insert(id, output);
                             if let Some(caller) = caller { callers.insert(id, caller); }
@@ -4412,7 +4442,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                         let until = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
                         drain_until = Some(drain_until.map_or(until, |current| current.min(until)));
                         service.draining.store(true, std::sync::atomic::Ordering::Relaxed);
-                        service.steps_held("the daemon is stopping");
+                        service.stop_steps("the daemon is stopping", false);
                         if grace_ms == 0 || service.active.is_empty() {
                             // The socket writer is a task on this runtime. Give
                             // it time to acknowledge shutdown before exiting.
@@ -4787,7 +4817,9 @@ impl Service {
             Command::TakeCall { .. } => return refuse("take a declared tool call"),
             Command::YieldCall { .. } => return refuse("yield a declared tool call"),
             Command::ApproveStep { .. } => return refuse("put a declared call's step to a gate"),
-            Command::RunStep { .. } => return refuse("run a declared call's step"),
+            Command::RunStep { .. } | Command::RejoinStep { .. } => {
+                return refuse("run a declared call's step");
+            }
             Command::StepResult { .. } => return refuse("record a declared call's step"),
             Command::CallOutput { .. } => return refuse("write a declared call's output"),
             // The trail is the person's record of what bots did.
@@ -5901,10 +5933,11 @@ impl Service {
         };
         lifts.check(processes, self.held().is_some());
     }
-    /// Drop the steps a closed session's client put.
+    /// Drop the steps a closed session's client put. A daemon step on its
+    /// gate waits on, as one running runs on ([`Service::steps_session_closed`]).
     fn abandon_steps(&mut self, session: u64) {
         let gone: Vec<i64> = (self.stepping.iter())
-            .filter(|(_, stepping)| stepping.session == session)
+            .filter(|(_, stepping)| stepping.session == session && stepping.daemon.is_none())
             .map(|(approval, _)| *approval)
             .collect();
         self.check_steps(gone, true);
@@ -6670,7 +6703,7 @@ impl Service {
                 }
                 turn::shaped(served, given.as_ref().unwrap_or(&record.settings))?;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(name, level)?;
                 }
                 for reference in others.into_iter().flatten().flatten() {
                     let (other, _) = split_model(reference)?;
@@ -6893,7 +6926,7 @@ impl Service {
         effort: Option<&str>,
         settings: Option<&serde_json::Map<String, Value>>,
     ) -> Result<Option<agent_runtime::store::Translation>> {
-        let (provider, _) = split_model(reference)?;
+        let (provider, model) = split_model(reference)?;
         let Some(served) = self.providers.get(provider) else {
             return Ok(None);
         };
@@ -6908,7 +6941,7 @@ impl Service {
         }
         // Refused before anything is written, as it would be after.
         if let Some(level) = effort {
-            to.check_effort(level)?;
+            served.check_effort(model, level)?;
         }
         let custom = custom_tools(served, &record);
         // Its window as the settings the same change gives will have it,
@@ -7131,7 +7164,7 @@ impl Service {
                 output,
                 id,
             },
-            carry(read),
+            read,
         );
         Err(Error::new("deferred"))
     }
@@ -7377,6 +7410,7 @@ impl Service {
         agent_runtime::store::Who {
             bot: command.bot().map(Into::into),
             program: Some(self.commands.shared_name(output.program())),
+            priority: output.priority(),
         }
     }
 
@@ -7475,7 +7509,7 @@ impl Service {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))??;
                 if let Some(level) = &effort {
-                    family.check_effort(level)?;
+                    served.check_effort(model, level)?;
                 }
                 let instructions = instructions.ok_or(Error::new("instructions_required"))?;
                 if instructions.len() > 64 * 1024 {
@@ -8226,7 +8260,11 @@ impl Service {
                 }
                 (None, None) => Ok(json!({"companions": self.companions.listed()})),
             },
-            Command::Hello { program, label } => {
+            Command::Hello {
+                program,
+                label,
+                priority,
+            } => {
                 // A short name of its own; the daemon's are its own.
                 let fits = (1..=32).contains(&program.len())
                     && (program.bytes())
@@ -8249,6 +8287,7 @@ impl Service {
                 // A bot's own socket keeps the daemon's name for it.
                 if output.program() != AGENT {
                     output.name_program(self.commands.place(&program));
+                    output.set_priority(priority);
                     self.commands.label(session, output, label);
                 }
                 Ok(json!({}))
@@ -8720,6 +8759,31 @@ impl Service {
                 };
                 self.run_step(session, output, id, ask, prepared)
             }
+            Command::RejoinStep {
+                bot,
+                turn,
+                call_id,
+                step,
+            } => {
+                name("bot", &bot)?;
+                if call_id.is_empty() {
+                    return fail_with("invalid_call_id", "call_id may not be empty");
+                }
+                name("step", &step).map_err(|e| Error {
+                    code: "invalid_step".into(),
+                    ..e
+                })?;
+                let ask = agent_runtime::store::StepAsk {
+                    bot,
+                    turn,
+                    call_id,
+                    step,
+                    tool: String::new(),
+                    arguments: String::new(),
+                    links: Default::default(),
+                };
+                self.rejoin_step(session, output, id, ask)
+            }
             Command::Call { tool, arguments } => {
                 let Some(launch) = self.called.launch(session).filter(|l| l.in_foreground()) else {
                     return fail_with(
@@ -9011,6 +9075,7 @@ impl Service {
                 active,
                 created_by_id,
                 open,
+                turn_since_ms,
                 names,
             } => {
                 let reader = store.reader();
@@ -9023,6 +9088,7 @@ impl Service {
                             active,
                             created_by_id,
                             open,
+                            turn_since_ms,
                             names.as_deref(),
                         )
                     }))
@@ -10203,6 +10269,7 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
             let family = provider.family();
             entry.insert("family".into(), json!(family.name()));
             entry.insert("efforts".into(), json!(family.efforts()));
+            entry.insert("persistent".into(), json!(provider.persistent()));
         }
     }
     Ok(json!({"providers": answer}))
@@ -12734,6 +12801,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+    /// Let a store go and wait until it has closed, so its folder can be
+    /// removed: its publications end only once its worker has ended, which
+    /// first ends its index's thread and closes its connection. Both write
+    /// beside the store until then.
+    pub(super) async fn close(store: Store, mut publications: mpsc::Receiver<Publication>) {
+        drop(store);
+        let ended = async { while publications.recv().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the store is still held elsewhere");
+    }
     /// Hold the storage worker inside a job until the gate is fed, so the
     /// jobs queued meanwhile join its group. It returns once the worker runs
     /// the job: every group queued before it has been answered and counted.
@@ -13036,9 +13114,14 @@ mod tests {
                 .as_u64()
                 .unwrap_or(0)
         };
-        // Every reader seat the lane has, taken.
+        // Every reader seat the lane has, taken: bots' and the person's.
         let seats = service.lane.seats();
-        let taken = seats.clone().acquire_many_owned(2).await.unwrap();
+        let window = agent_runtime::store::Who::default();
+        let taken = (
+            seats.take().await,
+            seats.take().await,
+            agent_runtime::store::asked_by(window, seats.take()).await,
+        );
         let (daemon, client) = tokio::io::duplex(1 << 16);
         let asker = Output::writer(daemon);
         // More handles than one batch; any of them answers the wait.
@@ -13066,7 +13149,7 @@ mod tests {
         // the seat went back with the batch.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(lookups(), 1);
-        assert_eq!(seats.available_permits(), 2);
+        assert_eq!(seats.free(), 3);
         drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -13081,6 +13164,7 @@ mod tests {
         let hello = Command::Hello {
             program: "window".into(),
             label: None,
+            priority: Default::default(),
         };
         let named = service.dispatch(hello, 1, &output, json!(1), Bound::default());
         named.await.unwrap();
@@ -13144,6 +13228,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hello_says_whose_reads_its_session_s_are() {
+        use agent_runtime::store::Priority;
+        let dir = scratch("hello-priority");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        let hello = |request: Value| serde_json::from_value::<Command>(request).unwrap();
+        assert_eq!(output.priority(), Priority::Person);
+        let bots = hello(json!({"op": "hello", "program": "tool_host", "priority": "bots"}));
+        let said = service.dispatch(bots, 1, &output, json!(1), Bound::default());
+        said.await.unwrap();
+        assert_eq!(output.priority(), Priority::Bots);
+        // Said again, it names the session anew.
+        let again = hello(json!({"op": "hello", "program": "tool_host"}));
+        let said = service.dispatch(again, 1, &output, json!(2), Bound::default());
+        said.await.unwrap();
+        assert_eq!(output.priority(), Priority::Person);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stats_name_each_programs_requests_and_keep_slow_holds() {
         let dir = scratch("programs");
         let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
@@ -13152,6 +13257,7 @@ mod tests {
         let hello = |program: &str| Command::Hello {
             program: program.into(),
             label: None,
+            priority: Default::default(),
         };
         let named = service.dispatch(hello("window"), 1, &output, json!(1), Bound::default());
         named.await.unwrap();
@@ -13168,6 +13274,7 @@ mod tests {
         let labeled = |label: &str| Command::Hello {
             program: "window".into(),
             label: Some(label.into()),
+            priority: Default::default(),
         };
         let named = service.dispatch(labeled("shop.lead"), 1, &output, json!(5), Bound::default());
         named.await.unwrap();
@@ -13329,7 +13436,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_s_write_waits_for_its_commit_beside_the_run_loop() {
         let dir = scratch("held-writes");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         requests(&mut service, vec![create("A", &dir)], &output).await;
@@ -13399,14 +13506,14 @@ mod tests {
         );
         assert!(service.writing.lane.is_empty());
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_step_decided_before_its_write_lands_is_checked_as_it_lands() {
         let dir = scratch("early-step");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let stepping = |id: &str| Stepping {
@@ -13460,7 +13567,7 @@ mod tests {
         assert!(!service.stepping[&43].checking, "nothing to check");
         while service.step_checks.join_next().await.is_some() {}
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -13491,7 +13598,7 @@ mod tests {
     #[tokio::test]
     async fn a_step_allowed_or_a_call_taken_as_the_daemon_stops_starts_nothing() {
         let dir = scratch("stopping-step");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let stepping = || Stepping {
@@ -13535,7 +13642,7 @@ mod tests {
         let refused = service.written(Then::Taken, taken()).unwrap().unwrap_err();
         assert_eq!(refused.code, "daemon_draining");
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -13841,8 +13948,9 @@ mod tests {
         let (store, _publications) = Store::open_with(&dir.join("state.sqlite"), 1)
             .await
             .unwrap();
-        let seats = Arc::new(tokio::sync::Semaphore::new(1));
+        let seats = Arc::new(lane::Seats::new(1));
         let hub = Hub::default().with_page_seats(seats.clone());
+        let free = seats.free();
         // The one reader is busy, so the replay's page waits in its queue.
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let busy = tokio::spawn({
@@ -13858,17 +13966,17 @@ mod tests {
         });
         let sub = hub.subscribe(hub::ALL, 1, Output::writer(tokio::io::sink()), 0, None);
         let paging = tokio::spawn(replay(store.clone(), hub.clone(), hub::ALL.to_owned(), sub));
-        while seats.available_permits() > 0 {
+        while seats.free() == free {
             tokio::task::yield_now().await;
         }
         paging.abort();
         let _ = paging.await;
         // The read it queued still runs on the reader: its seat is still held.
-        assert_eq!(seats.available_permits(), 0);
+        assert_eq!(seats.free(), free - 1);
         release.send(()).unwrap();
         busy.await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while seats.available_permits() == 0 {
+            while seats.free() < free {
                 tokio::task::yield_now().await;
             }
         })
@@ -14917,7 +15025,7 @@ mod tests {
     async fn a_withdrawn_steer_does_not_wake_the_wait_even_on_a_retry() {
         let dir = scratch("withdrawn-steer-wake");
         let path = dir.join("state.sqlite");
-        let (store, _publications) = Store::open(&path).await.unwrap();
+        let (store, publications) = Store::open(&path).await.unwrap();
         let turn = parked_on_wait(&store).await;
         let steer = store
             .call(|db| {
@@ -14959,14 +15067,14 @@ mod tests {
             "waiting"
         );
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_handle_resolved_as_a_steer_won_cannot_wake_the_next_wait() {
         let dir = scratch("late-handle-wake");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let turn = parked_on_wait(&store).await;
         let mut service = bare_service(&store);
         let (resume, mut wakes) = mpsc::unbounded_channel();
@@ -14994,7 +15102,7 @@ mod tests {
         service.handles.process_finished(1, json!({"exit_code":0}));
         assert_eq!(wakes.try_recv().unwrap().2, WakeFor::Wait(next));
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

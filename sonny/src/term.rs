@@ -635,6 +635,10 @@ fn luminance((r, g, b): (f32, f32, f32)) -> f32 {
 /// Put `text` on the clipboard: through `pbcopy` on the Mac Sonny runs on,
 /// else OSC 52, which the terminal answers wherever it is.
 pub fn copy(text: &str) {
+    // A test run's terminal keeps its own clipboard.
+    if cfg!(test) {
+        return;
+    }
     if cfg!(target_os = "macos")
         && std::env::var_os("SSH_CONNECTION").is_none()
         && let Ok(mut child) = agent_client::process::spawn(

@@ -15,7 +15,9 @@
 //!
 //! One file a call, beside the store, written as the script goes, one line
 //! a record: `start` (what the script began with), `call` (a call it made,
-//! written before the call starts), `result` (what a call returned,
+//! written before the call starts), `step` (the id of the daemon step a
+//! call runs as, written before it is asked for, so a script run again
+//! takes up the step it was running), `result` (what a call returned,
 //! written before the script sees it), `load` (what `load()` read),
 //! `yielded` (the call was handed back to the model) and `end` (the answer,
 //! once the script ended). Each is written whole by one `write`, which a
@@ -26,7 +28,7 @@
 //! locked knows another host still runs the script, and lets the call be.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
@@ -89,6 +91,10 @@ pub struct Journal {
     /// What an earlier run of the script recorded, taken as it is given
     /// to the script again; empty for a script that starts afresh.
     pub replay: Mutex<Replay>,
+    /// Whether the script waits on a call of its own: one that starts
+    /// afresh does, and one run again once it was given every result its
+    /// journal recorded.
+    caught_up: tokio::sync::watch::Sender<bool>,
 }
 
 /// The lock goes with the journal, not only with its descriptor: a
@@ -120,6 +126,8 @@ pub struct Replay {
     pub stores: VecDeque<String>,
     /// The calls that have a result.
     pub answered: HashSet<u64>,
+    /// The daemon step each call that runs as one runs as, by its number.
+    pub steps: HashMap<u64, String>,
     pub loads: VecDeque<Option<String>>,
     pub yielded: bool,
     pub end: Option<Value>,
@@ -178,6 +186,7 @@ impl Journal {
             path,
             file: Mutex::new(Some(file)),
             replay: Mutex::default(),
+            caught_up: tokio::sync::watch::Sender::new(true),
         })
     }
 
@@ -212,6 +221,7 @@ impl Journal {
             path: path.to_owned(),
             file: Mutex::new(Some(file)),
             replay: Mutex::new(replay),
+            caught_up: tokio::sync::watch::Sender::new(false),
         }))
     }
 
@@ -243,6 +253,11 @@ impl Journal {
             .map(|(n, tool, args)| json!({"t": "call", "n": n, "tool": tool, "args": args}))
             .collect();
         self.write(&lines);
+    }
+
+    /// Call `n` runs as daemon step `step`.
+    pub fn step(&self, n: u64, step: &str) {
+        self.write(&[json!({"t": "step", "n": n, "step": step})]);
     }
 
     pub fn result(&self, given: &Given) {
@@ -278,6 +293,18 @@ impl Journal {
 
     pub fn load(&self, value: &Option<String>) {
         self.write(&[json!({"t": "load", "value": value})]);
+    }
+
+    /// The script waits on a call of its own.
+    pub fn caught_up(&self) {
+        self.caught_up
+            .send_if_modified(|caught| !std::mem::replace(caught, true));
+    }
+
+    /// Once the script waits on a call of its own, having said again what
+    /// it said before.
+    pub async fn replayed(&self) {
+        let _ = self.caught_up.subscribe().wait_for(|caught| *caught).await;
     }
 
     pub fn yielded(&self) {
@@ -335,6 +362,14 @@ fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
                     at,
                     len: read,
                 });
+            }
+            "step" => {
+                let call = record["n"].as_u64()?;
+                if call > replay.calls.len() as u64 {
+                    return None;
+                }
+                let step = record["step"].as_str()?.to_owned();
+                replay.steps.insert(call, step);
             }
             "load" => replay
                 .loads
@@ -502,6 +537,7 @@ mod tests {
         assert!(matches!(Journal::claim(&at), Claim::Held));
         journal.start(json!({"t": "start", "v": VERSION, "code": "x"}));
         journal.calls(&[(1, "a".into(), "h1".into()), (2, "b".into(), "h2".into())]);
+        journal.step(1, "run.1");
         journal.result(&Given {
             call: 2,
             now_ms: 5,
@@ -518,6 +554,7 @@ mod tests {
         };
         let replay = again.replay.lock().unwrap();
         assert_eq!(replay.calls.len(), 2);
+        assert_eq!(replay.steps[&1], "run.1");
         assert_eq!(replay.loads, [Some("7".to_owned())]);
         assert!(replay.yielded && replay.end.is_none());
         drop(replay);

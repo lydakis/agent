@@ -39,8 +39,9 @@ pub struct Project {
     pub title: String,
     /// The folder its lead works in, which nests it.
     pub folder: String,
-    /// Whether its lead runs as the superlead.
-    pub superlead: bool,
+    /// Shown only from a fresh read, never the counts kept on disk.
+    #[serde(skip)]
+    pub role: crate::project::LeadLabel,
     /// Its agents' counts, as `/status`'s head counts them.
     pub counts: Counts,
     /// The state of its most pressing agent, as **States** orders them.
@@ -941,12 +942,6 @@ impl View {
             }
         }
         self.top = self.top.min(body.len().saturating_sub(room_rows));
-        let labels: Vec<usize> = (shown.iter())
-            .map(|row| match row {
-                Shown::Project(at, depth) => label_width(&self.projects[*at], *depth),
-                Shown::Fold(..) => 0,
-            })
-            .collect();
         let counted: Vec<usize> = (shown.iter())
             .map(|row| match row {
                 Shown::Project(at, _) => spans_width(&counts(&self.projects[*at].counts)),
@@ -957,8 +952,16 @@ impl View {
         // leaves the widest counts room.
         let room = width.saturating_sub(1);
         let widest = counted.iter().copied().max().unwrap_or(0);
-        let column =
-            (labels.iter().copied().max().unwrap_or(0)).min(room.saturating_sub(2 + widest));
+        let column = shown
+            .iter()
+            .zip(&counted)
+            .map(|(row, count)| match row {
+                Shown::Project(at, depth) => label_width(&self.projects[*at], *depth, *count, room),
+                Shown::Fold(..) => 0,
+            })
+            .max()
+            .unwrap_or(0)
+            .min(room.saturating_sub(2 + widest));
         let top = self.top;
         for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
             let (mut line, row) = match part {
@@ -1085,46 +1088,41 @@ impl View {
     }
 
     /// A project's row: indent, its mark, its title (bold for the project
-    /// the window is in), a muted `superlead`, then its counts in the
-    /// column. Too long, the counts go first, then the title is cut at a
-    /// word; the mark stays.
+    /// the window is in), a muted role, then its counts. The role yields
+    /// first, then the counts, then the title is cut. The mark stays.
     fn row(&self, at: usize, depth: usize, column: usize, room: usize) -> Line<'static> {
         let project = &self.projects[at];
         let indent = 2 * depth;
         let counts = counts(&project.counts);
-        let tail = match project.superlead {
-            true => "  superlead",
-            false => "",
-        };
-        let label = label_width(project, depth);
-        let goes = label + 2 + spans_width(&counts) > room;
-        // Where the title must be cut: room for the indent, the mark and
-        // its space, and the `superlead` where it fits.
         let fixed = indent + 2;
-        // The muted `superlead` gives way before the title is cut.
-        let mut tail = tail;
-        if fixed + project.called().width() + tail.width() > room {
-            tail = "";
-        }
-        let called = crate::title::cut(project.called(), room.saturating_sub(fixed + tail.width()));
+        let count = spans_width(&counts);
+        let label = label_width(project, depth, count, room);
+        let special = label > fixed + project.called().width();
+        let inline = special && project.title.is_empty() && !project.is_project();
+        let called = if inline {
+            project
+                .role
+                .label(&project.lead)
+                .unwrap_or_else(|| project.name.clone())
+        } else {
+            crate::title::cut(project.called(), room.saturating_sub(fixed))
+        };
         let mut spans = vec![
             Span::raw(format!(" {}", " ".repeat(indent))),
             status::mark(&project.state),
         ];
         spans.push(match project.lead == self.here {
-            true => Span::raw(called.clone()).bold(),
-            false => Span::raw(called.clone()),
+            true => Span::raw(called).bold(),
+            false => Span::raw(called),
         });
-        if !tail.is_empty() {
-            spans.push(Span::raw(tail).dim());
+        if special
+            && !inline
+            && let Some(role) = project.role.special()
+        {
+            spans.push(Span::raw(format!("  {role}")).dim());
         }
-        if !goes && !counts.is_empty() {
-            let drawn = fixed + called.width() + tail.width();
-            let at = match drawn <= column {
-                true => column,
-                false => drawn,
-            };
-            spans.push(Span::raw(" ".repeat(at - drawn + 2)));
+        if count > 0 && label + 2 + count <= room {
+            spans.push(Span::raw(" ".repeat(column.saturating_sub(label) + 2)));
             spans.extend(counts);
         }
         Line::from(spans)
@@ -1132,13 +1130,23 @@ impl View {
 }
 
 /// The columns a project's row takes before its counts.
-fn label_width(project: &Project, depth: usize) -> usize {
-    let tail = if project.superlead {
-        "  superlead".width()
-    } else {
-        0
+fn label_width(project: &Project, depth: usize, count: usize, room: usize) -> usize {
+    let base = 2 * depth + 2 + project.called().width();
+    let Some(role) = project.role.special() else {
+        return base;
     };
-    2 * depth + 2 + project.called().width() + tail
+    // An untitled second lead is already called "shop lead ops". Replace
+    // only that word; don't repeat the role after its name.
+    let full = if project.title.is_empty() && !project.is_project() {
+        base + role.width() - "lead".width()
+    } else {
+        base + 2 + role.width()
+    };
+    if full + if count == 0 { 0 } else { 2 + count } <= room {
+        full
+    } else {
+        base
+    }
 }
 
 fn spans_width(spans: &[Span]) -> usize {
@@ -1237,7 +1245,7 @@ mod tests {
     /// outside it, four idle ones folded.
     fn rulebook() -> View {
         let mut books = project("books.lead", "Bookkeeping", "/h/books", (0, 0, 0));
-        books.superlead = true;
+        books.role = crate::project::LeadLabel::Superlead;
         let mut projects = vec![
             books,
             project("tally.lead", "Tally invoices", "/h/books/tally", (1, 0, 2)),
@@ -1844,7 +1852,9 @@ mod tests {
             other.name = lead.replace('.', " ");
             other.last = last;
             // A lead of a superlead's folder is a superlead too.
-            other.superlead = lead.starts_with("books.");
+            if lead.starts_with("books.") {
+                other.role = crate::project::LeadLabel::Superlead;
+            }
             projects.push(other);
         }
         let mut view = View::new(here);
@@ -1913,7 +1923,7 @@ mod tests {
         key(&mut view, KeyCode::Right);
         let drawn = text(&mut view, 70);
         assert_eq!(drawn[11], "   ▾ 1 idle lead");
-        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
+        assert_eq!(drawn[12], "     ○ books superlead ops");
         assert_eq!(drawn[13], " ▸ 4 idle projects");
         // ← inside folds the quiet ones, ← again the section, the pick
         // on each fold's row in turn.
@@ -1947,7 +1957,7 @@ mod tests {
         assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
         let drawn = text(&mut view, 70);
         assert_eq!(drawn[11], "   ▾ 1 idle lead");
-        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
+        assert_eq!(drawn[12], "     ○ books superlead ops");
         // It is bold, as the project the window is in is.
         let lines = view.lines(70, 40, NOW);
         let bold = lines[12].spans[2].style.add_modifier;
@@ -1980,10 +1990,7 @@ mod tests {
         );
         view.paste("ops", NOW);
         let drawn = text(&mut view, 70);
-        assert_eq!(
-            &drawn[4..],
-            [" ▾ 1 other lead", "   ○ books lead ops  superlead"]
-        );
+        assert_eq!(&drawn[4..], [" ▾ 1 other lead", "   ○ books superlead ops"]);
         assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
         view.key(&KeyEvent::from(KeyCode::Left), NOW);
         view.key(&KeyEvent::from(KeyCode::Up), NOW);

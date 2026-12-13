@@ -334,8 +334,11 @@ pub struct Screen {
     width: usize,
     /// How many rows the view is scrolled up from the newest.
     back: usize,
-    /// How many rows tall the view was drawn last; none before its first
-    /// draw, as after a repaint.
+    /// Reading above the open reply, even if hiding it let every written
+    /// row fit and brought `back` to zero.
+    reading_live: bool,
+    /// The last height to anchor a resize against; none before the first
+    /// draw or when following an open reply that took space below.
     tall: Option<usize>,
     /// Where the rows were drawn last, the first one drawn there, and
     /// how many.
@@ -1183,7 +1186,7 @@ impl Screen {
             return;
         };
         let before = self.shown.len();
-        let hold = self.back > 0 && at >= self.top;
+        let hold = self.reading() && at >= self.top;
         if self.width == 0 {
             self.shown.truncate(at);
             self.wrapped = row;
@@ -1426,6 +1429,7 @@ impl Screen {
 
     /// Back to the newest rows.
     pub fn latest(&mut self) {
+        self.reading_live = false;
         self.back = 0;
     }
 
@@ -1437,6 +1441,22 @@ impl Screen {
     /// How many rows the view is up from the newest.
     pub fn back(&self) -> usize {
         self.back
+    }
+
+    /// Whether the person is reading above the newest words. Anchor both
+    /// row and height changes even if hiding the reply let every row fit.
+    pub fn reading(&self) -> bool {
+        self.back > 0 || self.reading_live
+    }
+
+    /// Record the reply under the rows just drawn. Scrolling away from
+    /// it gives its room back to the history: not a resize, which would
+    /// subtract those rows from the scroll and could undo it altogether.
+    pub fn live_below(&mut self, hidden: bool, rows: usize) {
+        self.reading_live = hidden;
+        if rows > 1 {
+            self.tall = None;
+        }
     }
 
     /// The view `back` rows up from the newest, as it was before the rows
@@ -1800,6 +1820,9 @@ impl Screen {
     pub fn scroll(&mut self, rows: isize) {
         let most = self.most(self.area.height as usize);
         self.back = self.back.saturating_add_signed(rows).min(most);
+        if rows < 0 && self.back == 0 {
+            self.reading_live = false;
+        }
     }
 
     /// The view shows the first row drawn: as far back as it goes.
@@ -1871,7 +1894,7 @@ impl Screen {
         }
         self.wrapped = self.rows.len();
         let relaid = std::mem::take(&mut self.relaid);
-        if self.back > 0 && before > 0 {
+        if self.reading() && before > 0 {
             self.back =
                 (self.back.saturating_add(self.shown.len() - before)).saturating_sub(relaid);
         }
@@ -2182,7 +2205,7 @@ impl Screen {
         // take more or less room, as a reply's open lines or a taller
         // composer do: only the newest rows, followed, stay at the bottom.
         if let Some(before) = self.tall.replace(height)
-            && self.back > 0
+            && self.reading()
         {
             self.back = self.back.saturating_add(before).saturating_sub(height);
         }
@@ -4427,6 +4450,48 @@ mod tests {
         assert_eq!(screen.back(), 0);
         let buf = drawn(&mut screen, at(25));
         assert_eq!(row(&buf, 24).trim_end(), "row 43");
+    }
+
+    /// Page Up hides a tall reply, leaving just enough room for all the
+    /// written rows. We're still reading even though the offset is zero.
+    fn reading_above_a_reply() -> Screen {
+        let mut screen = Screen::default();
+        screen.push_marked(rows(0..8), vec![(7, Mark::Tag(Tag::Live(1)))]);
+        drawn(&mut screen, Rect::new(0, 0, 20, 4));
+        screen.live_below(false, 5);
+        screen.page(true);
+        let hidden = screen.reading();
+        let buf = drawn(&mut screen, Rect::new(0, 0, 20, 8));
+        screen.live_below(hidden, 0);
+        assert_eq!(row(&buf, 0).trim_end(), "row 0");
+        assert_eq!(screen.back(), 0);
+        assert!(screen.reading());
+        screen
+    }
+
+    #[test]
+    fn a_live_block_growing_below_the_reader_keeps_the_first_row() {
+        let mut screen = reading_above_a_reply();
+        let area = Rect::new(0, 0, 20, 8);
+        assert!(screen.replace_tagged(Tag::Live(1), rows(7..11), Vec::new()));
+        let buf = drawn(&mut screen, area);
+        assert_eq!(row(&buf, 0).trim_end(), "row 0");
+        assert_eq!(screen.back(), 3);
+        screen.page(false);
+        assert!(!screen.reading());
+        assert_eq!(row(&drawn(&mut screen, area), 7).trim_end(), "row 10");
+    }
+
+    #[test]
+    fn a_taller_composer_keeps_the_first_row_only_while_reading() {
+        let mut screen = reading_above_a_reply();
+        let short = Rect::new(0, 0, 20, 5);
+        assert_eq!(row(&drawn(&mut screen, short), 0).trim_end(), "row 0");
+        drawn(&mut screen, Rect::new(0, 0, 20, 8));
+        assert_eq!(screen.back(), 0);
+        assert!(screen.reading());
+        screen.latest();
+        assert_eq!(row(&drawn(&mut screen, short), 0).trim_end(), "row 3");
     }
 
     #[test]

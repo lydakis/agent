@@ -410,7 +410,7 @@ class Bench:
         time.sleep(seconds)
         return {'lookout': sampler.done(), 'daemon': daemon.done()}
 
-    def load(self, seconds, with_lookout=True, rounds=None):
+    def load(self, seconds, with_lookout=True, rounds=None, batch_done=None):
         """Every task runs turns back to back for `seconds`, or for exactly
         `rounds` rounds when given, so two builds face the same work."""
         self.phase = getattr(self, 'phase', 0) + 1
@@ -431,12 +431,17 @@ class Bench:
                                           'turn': self.from_turn[task.split('.')[0] + '.lead']}})
                      for task in tasks]
             n += 1
+            if batch_done:
+                offered_at = time.monotonic_ns()
             replies = self.control.many(batch)
-            submitted += sum('result' in r for r in replies)
+            accepted = sum('result' in r for r in replies)
+            submitted += accepted
             time.sleep(count * ms / 1000 * .8)
             deadline = (time.monotonic() if rounds else stop) + 600
-            while self.running_tasks() and time.monotonic() < deadline:
+            while (busy := self.running_tasks()) and time.monotonic() < deadline:
                 time.sleep(.2)
+            if batch_done:
+                batch_done(offered_at, time.monotonic_ns(), len(batch), accepted, not busy)
         ran = time.monotonic() - started
         time.sleep(self.args.settle)
         result = {'submitted_turns': submitted, 'ran_s': round(ran, 1),
