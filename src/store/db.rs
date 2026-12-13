@@ -22034,6 +22034,7 @@ impl Database {
             }
         }
         drop(rows);
+        drop(statement);
         let mut statement = snapshot.prepare_cached(&format!(
             "SELECT m.model,COUNT(*),SUM(m.input_tokens),SUM(m.cached_input_tokens),
                     SUM(m.output_tokens),SUM(m.cache_write_tokens),SUM(m.cache_write_1h_tokens),
@@ -22066,6 +22067,7 @@ impl Database {
             models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, key, times));
         }
         drop(rows);
+        drop(statement);
         // What the finished turns with timed calls took, by bot, from the
         // turns' own rows.
         let mut statement = snapshot.prepare_cached(&format!(
@@ -22089,6 +22091,15 @@ impl Database {
             clocks.insert(r.get(0)?, clock);
         }
         drop(rows);
+        drop(statement);
+        // All three groups are in memory. Let checkpoints advance while
+        // we rank the bots and build the reply.
+        snapshot.commit()?;
+        debug_assert_eq!(
+            self.conn.transaction_state(Some("main"))?,
+            rusqlite::TransactionState::None,
+            "usage must release its read snapshot before sorting and building the reply"
+        );
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
             .map(|(bot, (id, spent))| {
