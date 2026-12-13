@@ -506,8 +506,13 @@ class CompactionTests(ModelFixture):
                 for n in range(2):
                     self.run_turn(client, 'Bob', n, str(n) * 300)
                 self.requests()
-                self.model.compaction_refusals = 64
+                # Only the final 429 uses this delay. With the default 400 ms
+                # the ordinary call has just 150 ms after refusal to find at
+                # least MIN_PARK left, including recording compaction_failed.
+                # Leave it 1.75 s as in the paced-copy fixture (#1368).
+                self.model.compaction_refusals, self.model.compaction_retry_after = 64, '2'
                 turn = client.request('submit', bot='Bob', request_id='next', prompt='2' * 500)['result']['message']
+
                 def ours(m):
                     return m.get('bot') == 'Bob' and m.get('turn') == turn
 
