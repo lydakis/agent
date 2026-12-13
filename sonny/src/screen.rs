@@ -2201,6 +2201,11 @@ impl Screen {
         }
     }
 
+    /// Whether a click in the last viewport could reach this link.
+    pub fn shows_link(&self, link: &str) -> bool {
+        self.links.iter().any(|(.., url)| url == link)
+    }
+
     /// The agent named lowest in the rows drawn last: the conversation's
     /// newest mention of one in view.
     pub fn last_agent(&self) -> Option<String> {

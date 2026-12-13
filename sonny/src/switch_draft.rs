@@ -18,6 +18,8 @@ use ratatui::{
 use std::collections::HashMap;
 use std::time::Instant;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// Neither a store path nor a name identifies the recipient after reuse.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -227,7 +229,7 @@ impl Drafts {
 pub(super) struct Opening {
     name: String,
     draft: Draft,
-    edited: bool,
+    show_draft: bool,
     warning: Option<&'static str>,
     /// Enter was pressed on words while the destination was still read.
     held: bool,
@@ -274,7 +276,7 @@ impl Opening {
         Self {
             name,
             draft,
-            edited: false,
+            show_draft: false,
             failed: None,
             warning: None,
             held: false,
@@ -287,6 +289,16 @@ impl Opening {
 
     pub(super) fn insert_into(self, input: &mut prompt::Prompt) {
         input.insert_pending(&self.draft.input);
+    }
+
+    /// Esc changes the owner immediately. Repaint the entire strip, not
+    /// just the rows needed by a shorter (or empty) returning draft.
+    pub(super) fn back_to(&self, name: String) -> Self {
+        let mut back = Self::new(name, Draft::default());
+        back.bottom = self.bottom;
+        back.reach.set(self.reach.get());
+        back.show_draft = self.visible();
+        back
     }
 
     pub(super) fn has_input(&self) -> bool {
@@ -308,7 +320,7 @@ impl Opening {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.edited || self.held || self.failed.is_some() || self.warning.is_some()
+        self.show_draft || self.held || self.failed.is_some() || self.warning.is_some()
     }
 
     pub(super) fn edit(&mut self, event: Event) -> bool {
@@ -381,7 +393,7 @@ impl Opening {
             Event::Resize(..) => return self.visible(),
             _ => return false,
         }
-        self.edited = true;
+        self.show_draft = true;
         self.warning = None;
         self.held = false;
         true
@@ -394,23 +406,61 @@ impl Opening {
     }
 
     /// The line above the composer while the destination is read.
-    fn said(&self) -> Line<'static> {
-        if let Some(why) = &self.failed {
-            return reading::failed(&self.name, why);
-        }
-        if let Some(why) = self.warning {
-            return Line::from(why);
-        }
-        if self.held {
-            return Line::from(format!("not sent yet: {} is still being read", self.name));
-        }
-        if !self.visible() {
+    fn said(&self, width: usize) -> Line<'static> {
+        let (line, short) = if let Some(why) = &self.failed {
+            (reading::failed(&self.name, why), "failed")
+        } else if let Some(why) = self.warning {
+            (Line::from(format!("{} · {why}", self.name)), "full")
+        } else if self.held {
+            (
+                Line::from(format!("not sent yet: {} is still being read", self.name)),
+                "not sent",
+            )
+        } else if !self.visible() {
             return reading::line(self.since);
+        } else {
+            let word = reading::word(self.since);
+            let time = word.strip_prefix(reading::WORD).unwrap_or_default();
+            (
+                Line::from(format!("reading {}…{time}", self.name)).dim(),
+                "",
+            )
+        };
+        if line.width() <= width {
+            return line;
         }
-        // From the first key, the sign names where the words will go.
-        let word = reading::word(self.since);
-        let time = word.strip_prefix(reading::WORD).unwrap_or_default();
-        Line::from(format!("reading {}…{time}", self.name)).dim()
+        // Never clip the recipient off the end of an explanation. Even
+        // when the name itself must be cut, keep both project and suffix.
+        let name_width = self.name.width();
+        let keep = if name_width > width { 6 } else { name_width };
+        let suffix = match short {
+            "" => "…".to_owned(),
+            _ if width >= short.len() + 3 + keep => format!(" · {short}"),
+            _ => " !".to_owned(),
+        };
+        let room = width.saturating_sub(suffix.width());
+        let name = if name_width <= room {
+            self.name.clone()
+        } else {
+            let mut head = crate::transcript::cut(&self.name, room.div_ceil(2));
+            let mut left = room.saturating_sub(head.width());
+            let mut tail = self.name.len();
+            for g in self.name.graphemes(true).rev() {
+                if g.width() > left {
+                    break;
+                }
+                left -= g.width();
+                tail -= g.len();
+            }
+            head.push_str(&self.name[tail..]);
+            head
+        };
+        let compact = Line::from(format!("{name}{suffix}"));
+        if short.is_empty() {
+            compact.dim()
+        } else {
+            compact
+        }
     }
 
     /// Only the rows the switch owns: the line above the composer and,
@@ -419,50 +469,75 @@ impl Opening {
     /// Reading has a wait never show less than the screen before it.
     pub(super) fn paint<B: Backend>(&self, out: &mut B) -> Result<(), B::Error> {
         let size = out.size()?;
-        let whole = Rect::new(0, 0, size.width, size.height);
-        if whole.height < 6 || whole.width < 10 {
+        self.paint_in(out, Rect::new(0, 0, size.width, size.height))
+    }
+
+    fn paint_in<B: Backend>(&self, out: &mut B, whole: Rect) -> Result<(), B::Error> {
+        // The sign, one row under the cursor and the old footer.
+        if whole.height < 3 || whole.width < 10 {
             return Ok(());
         }
-        let bottom = (self.bottom)
-            .filter(|bottom| bottom.screen == whole)
+        let compact = whole.height < 6;
+        let mut bottom = self
+            .bottom
+            .filter(|b| b.screen == whole && b.composer.width >= 6)
             .unwrap_or_else(|| Bottom::under(whole));
-        let said = self.said();
+        if compact {
+            bottom.status = whole.height - 3;
+        } else if bottom.composer.y < 3 || bottom.pad < 4 || bottom.pad >= whole.height {
+            let fallback = Bottom::under(whole);
+            bottom.status = fallback.status;
+            bottom.composer.y = fallback.composer.y;
+            bottom.pad = fallback.pad;
+        }
         let column = bottom.composer.width.min(super::measure() as u16);
-        let mut buf = Buffer::empty(whole);
-        let mut owned = Vec::new();
+        let said = self.said(usize::from(column));
+        if said.width() == 0 {
+            return Ok(());
+        }
+        let line = Rect::new(bottom.composer.x, bottom.status, column, 1);
         let mut cursor = None;
-        let status = if self.visible() {
+        // Allocate and style only our strip, not the whole viewport.
+        let (mut buf, status) = if self.visible() {
             let width = usize::from(column);
             let rows = self.draft.input.layout(super::typed(width));
             let (at, x) = self.draft.input.cursor(&rows);
-            let room = usize::from(bottom.pad.saturating_sub(4)).min(super::COMPOSER_ROWS);
-            if room == 0 {
-                // No row for the composer on a screen this short.
-                return Ok(());
-            }
+            let end = if compact {
+                whole.height - 1
+            } else {
+                bottom.pad
+            };
+            let room = if compact {
+                1
+            } else {
+                usize::from(end - 3).min(super::COMPOSER_ROWS)
+            };
             let start = (at + 1).saturating_sub(room);
             let shown = &rows[start..rows.len().min(start + room)];
             let (on, reach) = self.reach.get();
-            let top = (bottom.composer.y)
-                .min(bottom.pad - shown.len() as u16)
-                .min(if on == whole { reach } else { u16::MAX });
+            let mut top = end - shown.len() as u16;
+            if !compact {
+                top = top.min(bottom.composer.y);
+                if on == whole {
+                    top = top.min(reach);
+                }
+            }
             self.reach.set((whole, top));
-            let composer = Rect {
-                y: top,
-                height: bottom.pad - top,
-                ..bottom.composer
+            let composer = Rect::new(line.x, top, column, end - top);
+            let status = Rect {
+                y: top - if compact { 1 } else { 3 },
+                ..line
             };
-            let gap = Rect {
-                y: top - 1,
-                height: 1,
-                ..composer
-            };
-            let pad = Rect {
-                y: bottom.pad,
-                height: 1,
-                ..composer
-            };
-            super::edge(&mut buf, whole, gap, composer, pad);
+            let mut buf = Buffer::empty(Rect {
+                y: status.y,
+                height: end - status.y + u16::from(!compact),
+                ..super::banded(whole, composer)
+            });
+            if !compact {
+                let gap = Rect { y: top - 1, ..line };
+                let pad = Rect { y: end, ..line };
+                super::edge(&mut buf, whole, gap, composer, pad);
+            }
             let lines: Vec<Line> = (shown.iter().enumerate())
                 .map(|(i, range)| {
                     let lead = if start + i == 0 { "› " } else { "  " };
@@ -471,32 +546,39 @@ impl Opening {
                 })
                 .collect();
             Paragraph::new(lines).render(composer, &mut buf);
-            let band = super::banded(whole, composer);
-            owned.extend((gap.y..=pad.y).map(|y| Rect {
-                y,
-                height: 1,
-                ..band
-            }));
-            // The blank row between the line and the band.
-            owned.push(Rect::new(composer.x, top - 2, column, 1));
-            cursor = Some((composer.x + x as u16, top + (at - start) as u16));
-            top - 3
-        } else if said.width() == 0 {
-            return Ok(());
+            cursor = Some((
+                (composer.x + x.min(width) as u16).min(whole.width - 1),
+                top + (at - start) as u16,
+            ));
+            (buf, status)
         } else {
-            bottom.status
+            (Buffer::empty(line), line)
         };
-        let line = Rect::new(bottom.composer.x, status, column, 1);
-        Paragraph::new(said).render(line, &mut buf);
-        owned.push(line);
+        Paragraph::new(said).render(status, &mut buf);
         look::Look::now().finish(&mut buf);
-        let cells = owned
-            .iter()
-            .flat_map(|area| area.positions())
-            .map(|at| (at.x, at.y, &buf[at]));
+        // As in Terminal's diff, don't print a blank in the second
+        // column of a wide glyph. Leave the sign's gutters untouched.
+        let mut skip = 0;
+        let band_top = status.y + if compact { 1 } else { 2 };
+        let cells = buf.area.positions().filter_map(|at| {
+            if at.x == buf.area.x {
+                skip = 0;
+            }
+            if at.y < band_top && !(line.x..line.right()).contains(&at.x) {
+                return None;
+            }
+            if skip > 0 {
+                skip -= 1;
+                return None;
+            }
+            let cell = &buf[at];
+            skip = cell.symbol().width().saturating_sub(1);
+            Some((at.x, at.y, cell))
+        });
         out.draw(cells)?;
         if let Some(at) = cursor {
             out.set_cursor_position(at)?;
+            out.show_cursor()?;
         }
         Backend::flush(out)
     }
@@ -613,6 +695,13 @@ impl Arriving {
         swap(&mut shown.quotes, &mut app.quotes);
         app.chatting = chatting;
         app.drafts.saved = saved;
+        // Esc in the final drain returns over the preview, whose
+        // composer can differ in both width and height from the source.
+        if let Some(bottom) = app.bottom_at {
+            pending.opening.bottom = Some(bottom);
+            pending.opening.reach.set((bottom.screen, u16::MAX));
+            pending.opening.show_draft = true;
+        }
         result
     }
 
@@ -770,19 +859,17 @@ impl Drafts {
             back,
             ..
         } = pending;
-        let bottom = opening.bottom;
-        self.abandon(source.as_ref(), target, opening, first);
         let name = back
             .windows(2)
             .find(|args| args[0] == "--agent")
             .expect("back to source")[1]
             .clone();
-        let draft = source
+        let mut returned = opening.back_to(name);
+        self.abandon(source.as_ref(), target, opening, first);
+        returned.draft = source
             .as_ref()
             .and_then(|who| self.take(who))
             .unwrap_or_default();
-        let mut returned = Opening::new(name, draft);
-        returned.bottom = bottom;
         returned.limit = returned.limit.min(
             SAVED_BYTES.saturating_sub(self.bytes + returned.draft.bytes())
                 + returned.draft.input.len(),
@@ -986,12 +1073,89 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_with_no_row_for_the_composer_paints_nothing() {
+    fn a_short_screen_keeps_the_name_and_cursor_row_without_touching_the_footer() {
         let mut opening = Opening::new("beta.lead".into(), Draft::default());
-        opening.edit(Event::Paste("one".into()));
-        let mut term = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        opening.edit(Event::Paste("one\ntwo\nthree".into()));
+        for height in [6, 5, 4, 3, 2, 1, 8] {
+            let mut term = Terminal::new(TestBackend::new(40, height)).unwrap();
+            term.draw(|frame| frame.render_widget("footer", Rect::new(0, height - 1, 40, 1)))
+                .unwrap();
+            opening.paint(term.backend_mut()).unwrap();
+            assert_eq!(row(&term, height - 1).trim(), "footer");
+            if height >= 3 {
+                assert!(shown(&term).contains("beta.lead"));
+                let at = term.backend_mut().get_cursor_position().unwrap();
+                assert!(row(&term, at.y).contains("three"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_switch_keeps_the_pane_and_the_delayed_signs_row() {
+        let whole = Rect::new(0, 0, 80, 5);
+        let mut opening = Opening::new("beta.lead".into(), Draft::default());
+        opening.bottom = Some(Bottom {
+            screen: whole,
+            status: 0,
+            composer: Rect::new(11, 2, 22, 1),
+            pad: 3,
+        });
+        opening.since -= reading::SHOW_AFTER;
+        let mut term = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        term.draw(|f| {
+            f.render_widget("old view", Rect::new(11, 0, 22, 1));
+            f.render_widget("pane", Rect::new(38, 3, 12, 1));
+        })
+        .unwrap();
         opening.paint(term.backend_mut()).unwrap();
-        assert!((0..6).all(|y| row(&term, y).trim().is_empty()));
+        assert_eq!(row(&term, 2).trim(), "reading…");
+        // Trailing spaces stay on their word's row even beyond the
+        // edge; cursor width must be clamped before converting to u16.
+        opening.edit(Event::Paste(format!("x{}", " ".repeat(65531))));
+        opening.paint(term.backend_mut()).unwrap();
+        let at = term.backend_mut().get_cursor_position().unwrap();
+        assert_eq!((at.x, at.y), (33, 3));
+        assert!(row(&term, 3).contains("pane"));
+        assert_eq!(row(&term, 0).trim(), "old view");
+        assert_eq!(shown(&term).matches("reading").count(), 1);
+        assert!(row(&term, 2).trim().starts_with("reading beta.lead…"));
+    }
+
+    #[test]
+    fn narrow_enter_warnings_and_failure_keep_the_recipient() {
+        let mut opening = Opening::new("beta.lead".into(), Draft::default());
+        let mut term = Terminal::new(TestBackend::new(24, 12)).unwrap();
+        opening.edit(Event::Paste("yes".into()));
+        opening.edit(key(KeyCode::Enter));
+        opening.paint(term.backend_mut()).unwrap();
+        let held = shown(&term);
+        assert!(held.contains("beta.lead") && held.contains("not sent") && held.contains("› yes"));
+        opening.limit = 3;
+        assert!(!opening.edit(key(KeyCode::Char('x'))));
+        opening.paint(term.backend_mut()).unwrap();
+        assert!(shown(&term).contains("beta.lead") && shown(&term).contains("full"));
+        opening.failed = Some("unavailable".into());
+        opening.paint(term.backend_mut()).unwrap();
+        assert!(shown(&term).contains("beta.lead") && shown(&term).contains("failed"));
+        opening.name = "reallylongproject.worker42".into();
+        opening.paint(term.backend_mut()).unwrap();
+        let short = shown(&term);
+        assert!(short.contains("rea") && short.contains('…') && short.contains("42"));
+    }
+
+    #[test]
+    fn the_held_editor_shows_its_cursor_and_skips_wide_continuation_cells() {
+        let mut opening = Opening::new("beta.lead".into(), Draft::default());
+        opening.edit(Event::Paste("東z".into()));
+        let mut bytes = Vec::new();
+        let mut backend = ratatui::backend::CrosstermBackend::new(&mut bytes);
+        opening
+            .paint_in(&mut backend, Rect::new(0, 0, 44, 12))
+            .unwrap();
+        let sent = String::from_utf8(bytes).unwrap();
+        assert!(sent.contains("\x1b[?25h"), "{sent:?}");
+        let after = sent.split_once('東').unwrap().1.split_once('z').unwrap().0;
+        assert!(!after.contains(' '), "{sent:?}");
     }
 
     #[test]

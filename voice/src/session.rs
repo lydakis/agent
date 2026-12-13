@@ -6,8 +6,8 @@
 //! one as Pipecat's Nova Sonic service does: after about six minutes it
 //! opens the next at the next quiet moment or when the voice next starts
 //! talking, asks the window for its agent's conversation as it stands, and
-//! switches once nobody is talking and that has come, with the last three
-//! seconds of mic audio sent again so words said at the switch reach it.
+//! switches once nobody is talking and that has come. Mic audio is never
+//! replayed: the old stream may already have acted on it.
 //! The new connection is told what a new session is, as Codex tells a
 //! voice it starts: the agent's conversation as background, never the
 //! voice's past turns as its own. Sonic's history holds words only, not
@@ -29,7 +29,7 @@
 //! in its place.
 use crate::audio::{self, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::events;
-use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
+use crate::frames::{Admission, CallIds, Ended, FromWindow, Start, State, ToWindow};
 use crate::levels::Meter;
 use crate::log::{note, took};
 use crate::sonic::{Connection, Down, Endpoint, Failure};
@@ -42,7 +42,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 /// When the next connection is due, when it must be switched to whatever
-/// is going on, and how much is replayed into it.
+/// is going on, and how long to wait for quiet.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
     pub switch_after: Duration,
@@ -72,8 +72,26 @@ const FRAME: Duration = Duration::from_millis(MIC_FRAME as u64 * 1000 / audio::M
 pub const HISTORY_BYTES: usize = 200 * 1024;
 /// What heads the talk since the voice last sent, told with the background.
 pub const TALK_HEADER: &str = "Voice conversation since the last request was sent to the agent:";
-/// The mic audio sent again into a new connection: three seconds.
-pub const REPLAY_FRAMES: usize = 3 * audio::MIC_RATE as usize / MIC_FRAME;
+/// Only audio not yet sent, up to three seconds. Never discard its head.
+pub const HELD_FRAMES: usize =
+    audio::HANDOFF.as_secs() as usize * audio::MIC_RATE as usize / MIC_FRAME;
+const SCREEN_BYTES: usize = 16 * 1024;
+const REPEAT: &str = "voice couldn't catch up; restart /voice and repeat";
+
+/// The old connection is sealed. The new one can warm up, but gets
+/// neither user history nor mic until pending submissions have settled.
+struct Refresh {
+    serial: u64,
+    pending: bool,
+    since: Instant,
+    seal: Instant,
+}
+
+impl Refresh {
+    fn deadline(&self) -> Instant {
+        self.since + audio::HANDOFF
+    }
+}
 
 /// One content block coming down, as its `contentStart` named it.
 struct Block {
@@ -129,8 +147,26 @@ pub struct Session {
     /// conversation, which may then not hold what the call sent: it is
     /// asked again once it answers.
     background_stale: bool,
-    /// The last three seconds of mic audio.
-    replay: VecDeque<Vec<i16>>,
+    /// A bounded suffix of the window's updates since the last snapshot.
+    screen: VecDeque<String>,
+    screen_bytes: usize,
+    refresh: Option<Refresh>,
+    capture: audio::Capture,
+    /// Never sent to any connection. While catching up, continue
+    /// capturing, then drain at most one frame every half-frame.
+    unsent: VecDeque<Vec<i16>>,
+    pace: Instant,
+    /// A send requires new unconsumed speech on this connection. IDs
+    /// never regain authority, even when a response arrives late.
+    words: bool,
+    /// Audible input already sent which may still be mid-utterance.
+    sounded: Option<Instant>,
+    audible_frames: u8,
+    speech_at: Option<Instant>,
+    /// Between Name/unmute and the following Fence. The mic may have
+    /// confirmed the cut first; do not send it to the old stream.
+    leaving: Option<Instant>,
+    calls: CallIds,
     /// Text from the window not yet sent: before the first connection,
     /// while one is being switched to, or while Sonic answers or hears the
     /// person ([`Self::flush`]); each marked when it is a turn's reply.
@@ -195,7 +231,18 @@ impl Session {
             sent: false,
             background_due: false,
             background_stale: false,
-            replay: VecDeque::new(),
+            screen: VecDeque::new(),
+            screen_bytes: 0,
+            refresh: None,
+            capture: audio::Capture::default(),
+            unsent: VecDeque::new(),
+            pace: Instant::now(),
+            words: false,
+            sounded: None,
+            audible_frames: 0,
+            speech_at: None,
+            leaving: None,
+            calls: Default::default(),
             queued: Vec::new(),
             held: Vec::new(),
             hearing: false,
@@ -255,8 +302,9 @@ impl Session {
     /// The talk kept within the cap, the background told with it counted.
     fn trim(&mut self) {
         let separator = if self.start.context.is_empty() { 0 } else { 2 };
-        let cap =
-            HISTORY_BYTES.saturating_sub(self.start.context.len() + separator + TALK_HEADER.len());
+        let cap = HISTORY_BYTES.saturating_sub(
+            self.start.context.len() + separator + TALK_HEADER.len() + self.screen_bytes,
+        );
         while self.talk_bytes > cap {
             let line = self.talk.pop_front().expect("the bytes belong to the talk");
             self.talk_bytes -= line.len();
@@ -279,11 +327,46 @@ impl Session {
 
     /// A tool call told to the window: a call to send ends the talk the
     /// next connection is told.
-    fn tell_tool(&mut self, tool: ToWindow) {
-        if matches!(&tool, ToWindow::Tool { name, .. } if name == "send") {
+    fn tell_tool(&mut self, live: &Live, tool: ToWindow) {
+        if let ToWindow::Tool { name, id, .. } = &tool
+            && name == "send"
+        {
+            if !self.words {
+                self.pending.remove(id);
+                let result = self.name("result");
+                let why = events::result_json("not sent: no new spoken words");
+                for event in events::tool_result(&live.prompt, &result, id, &why) {
+                    live.conn.send(&event);
+                }
+                return;
+            }
             self.sent = true;
         }
+        self.words = false;
         self.tell(tool);
+    }
+
+    fn keep(&mut self, text: String) {
+        if !text.is_empty() {
+            self.screen_bytes += text.len() + 2;
+            self.screen.push_back(text);
+            while self.screen_bytes > SCREEN_BYTES {
+                self.screen_bytes -= self.screen.pop_front().unwrap().len() + 2;
+            }
+            self.trim();
+        }
+    }
+
+    fn update(&mut self, text: String, serial: u64, pending: bool) {
+        self.keep(text);
+        let now = Instant::now();
+        let since = self.refresh.as_ref().map_or(now, |r| r.since);
+        self.refresh = Some(Refresh {
+            serial,
+            pending,
+            since,
+            seal: (now + Duration::from_millis(125)).min(since + Duration::from_millis(500)),
+        });
     }
 
     /// The next connection, opened to continue the talk: the window is
@@ -303,6 +386,8 @@ impl Session {
     /// The window's answer, its agent's conversation, the next connection's
     /// background; asked for again if a call's result came in meanwhile.
     fn background(&mut self, context: String) {
+        self.screen.clear();
+        self.screen_bytes = 0;
         self.start.context = context;
         self.background_due = false;
         self.trim();
@@ -396,7 +481,19 @@ impl Session {
         }
     }
 
-    fn send_mic(live: &Live, samples: &[i16]) {
+    fn send_mic(&mut self, live: &Live, samples: &[i16]) {
+        // A click can peak in one slice. A possible split command is
+        // different: a provider transcript in progress or sustained
+        // sound across three 32 ms frames. Neither is speech recognition.
+        if samples.iter().any(|s| s.unsigned_abs() > 512) {
+            self.sounded = Some(Instant::now());
+            self.audible_frames = self.audible_frames.saturating_add(1);
+            if self.audible_frames >= 3 {
+                self.speech_at = self.sounded;
+            }
+        } else {
+            self.audible_frames = 0;
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(audio::to_bytes(samples));
         live.conn
             .send(&events::audio_input(&live.prompt, &live.audio, &b64));
@@ -418,6 +515,8 @@ impl Session {
     /// way while one is under way (`RealtimeResponseCreateQueue`).
     fn flush(&mut self, live: &Live) {
         if self.answering
+            || self.leaving.is_some()
+            || !self.unsent.is_empty()
             || self.hearing
             || self.queued.is_empty()
             || Instant::now() < self.playing_until
@@ -504,16 +603,60 @@ impl Session {
         let mut next_lost = false;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
+            // A typed burst shares one opening, including one already
+            // under way for an ordinary renewal. Only the newest serial
+            // gets a receipt, ordered before any of its words or calls.
+            let mut wake = None;
+            if self.capture.expired() {
+                return self.fail(Failure::new("catch_up", audio::UNCONFIRMED));
+            }
+            if self
+                .leaving
+                .is_some_and(|cut| cut.elapsed() >= audio::HANDOFF)
+            {
+                return self.fail(Failure::new("catch_up", REPEAT));
+            }
+            if let Some(refresh) = &self.refresh
+                && heard_mic
+            {
+                let now = Instant::now();
+                if now >= refresh.deadline() {
+                    return self.fail(Failure::new("catch_up", REPEAT));
+                }
+                wake = Some(refresh.deadline());
+                if !refresh.pending && self.leaving.is_none() && next.is_some() {
+                    if now >= refresh.seal {
+                        let mut live = next.take().unwrap();
+                        self.switched(&mut live);
+                        current = Some(live);
+                        next_lost = false;
+                        self.show();
+                        continue;
+                    }
+                    wake = Some(refresh.seal);
+                }
+            }
             tokio::select! {
+                _ = async { tokio::time::sleep_until(wake.unwrap()).await }, if wake.is_some() => {}
+                _ = tokio::time::sleep_until(self.pace), if current.is_some() && self.leaving.is_none() && !self.unsent.is_empty() => {
+                    let live = current.as_ref().unwrap();
+                    let frame = self.unsent.pop_front().unwrap();
+                    self.send_mic(live, &frame);
+                    self.pace = Instant::now() + FRAME / 2;
+                    if self.unsent.is_empty() {
+                        self.flush(live);
+                    }
+                }
                 opened = async { opening.as_mut().unwrap().await }, if opening.is_some() => {
                     opening = None;
                     let conn = match opened {
                         Ok(Ok(conn)) => conn,
+                        _ if self.refresh.is_some() => return self.fail(Failure::new("catch_up", REPEAT)),
                         Ok(Err(failure)) => return self.fail(failure),
                         Err(_) => return self.fail(Failure::new("network", "the connection was dropped")),
                     };
                     let mut live = self.ready(conn);
-                    if current.is_none() && !self.background_due {
+                    if current.is_none() && !self.background_due && self.refresh.is_none() && self.leaving.is_none() {
                         // The first connection, or one for the agent the
                         // window went to with none in use, takes over at
                         // once.
@@ -527,6 +670,32 @@ impl Session {
                     }
                 }
                 Some(frame) = window.recv() => {
+                    let mut since = None;
+                    // Flush and seal in the same receive. A typed task
+                    // answer interrupts too, but shares no screen here.
+                    let frame = if let FromWindow::Typed { screen } = frame {
+                        for (text, reply) in std::mem::take(&mut self.queued) {
+                            if reply {
+                                self.keep(text);
+                            } else {
+                                self.queued.push((text, false));
+                            }
+                        }
+                        self.hushed = true;
+                        self.words = false;
+                        self.sounded = None;
+                        self.silence();
+                        if !screen {
+                            continue;
+                        }
+                        FromWindow::Screen { serial: 0, pending: true, text: String::new() }
+                    } else if let FromWindow::Fence { serial } = frame {
+                        since = self.leaving.take();
+                        let pending = self.refresh.as_ref().is_some_and(|r| r.pending);
+                        FromWindow::Screen { serial, pending, text: String::new() }
+                    } else {
+                        frame
+                    };
                     match frame {
                         FromWindow::Stop | FromWindow::InputError(_) => {
                             Self::finish([current, next, draining]).await;
@@ -537,22 +706,50 @@ impl Session {
                         }
                         FromWindow::Mute { on } => {
                             self.muted = on;
+                            self.unsent.clear();
+                            self.words = false;
+                            self.sounded = None;
+                            self.audible_frames = 0;
+                            self.speech_at = None;
+                            self.hearing = false;
+                            self.held.clear();
                             let _ = self.audio.to.send(ToAudio::Mute(on));
+                            if !on {
+                                self.leaving.get_or_insert_with(Instant::now);
+                                self.capture.cut(&self.audio);
+                            }
                             if current.is_some() {
                                 self.show();
                             }
                         }
                         FromWindow::Inject { text, reply } => self.told(current.as_ref(), next.is_some(), text, reply),
-                        // Typing supersedes what the voice says and the
-                        // replies still waiting to be told, as Codex's: its
-                        // speech is cut off and nothing it goes on to say is
-                        // played until it hears the person, even what it is
-                        // told meanwhile. Sonic can't be told to stop, so
-                        // the answer under way runs its course unheard.
-                        FromWindow::Typed => {
-                            self.queued.retain(|(_, reply)| !reply);
-                            self.hushed = true;
-                            self.silence();
+                        FromWindow::Typed { .. } | FromWindow::Fence { .. } => unreachable!(),
+                        FromWindow::ScreenOverflow => return self.fail(Failure::new("catch_up", REPEAT)),
+                        FromWindow::Screen { serial, pending, text } => {
+                            if self.hearing || self.speech_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                                || text.len() + 2 > SCREEN_BYTES {
+                                return self.fail(Failure::new("catch_up", REPEAT));
+                            }
+                            if let Some(mut old) = current.take() {
+                                Self::close(&old);
+                                old.closed = true;
+                                draining = Some(old);
+                                if self.speaking || self.playing_until > Instant::now() {
+                                    self.silence();
+                                }
+                            }
+                            self.words = false;
+                            self.held.clear();
+                            self.pending.clear();
+                            self.background_due = false;
+                            self.background_stale = false;
+                            self.update(text, serial, pending);
+                            if let Some(since) = since && let Some(refresh) = &mut self.refresh {
+                                refresh.since = refresh.since.min(since);
+                            }
+                            if heard_mic && opening.is_none() && next.is_none() {
+                                opening = Some(self.open());
+                            }
                         }
                         // The window went to another agent: the talk goes on,
                         // with that agent's conversation as the background in
@@ -563,6 +760,18 @@ impl Session {
                         // opening ahead, is opened now and takes over as a
                         // continuation does, at the first quiet moment.
                         FromWindow::Name { name, context } => {
+                            self.capture.cut(&self.audio);
+                            self.leaving.get_or_insert_with(Instant::now);
+                            self.words = false;
+                            self.held.clear();
+                            self.hearing = false;
+                            self.sounded = None;
+                            self.speech_at = None;
+                            self.audible_frames = 0;
+                            self.unsent.clear();
+                            if let Some(refresh) = &mut self.refresh {
+                                refresh.pending = false;
+                            }
                             self.background(context);
                             self.queued.push((crate::frames::window_line(&name), false));
                             if current.is_some() && next.is_none() && opening.is_none() {
@@ -571,7 +780,11 @@ impl Session {
                         }
                         // The agent's conversation as it stands, asked for as
                         // the next connection opened.
-                        FromWindow::Background { context } => self.background(context),
+                        FromWindow::Background { context } => {
+                            if self.background_due {
+                                self.background(context);
+                            }
+                        }
                         FromWindow::ToolResult { id, content } => {
                             let Some(number) = self.pending.remove(&id) else { continue };
                             // What the call sent is in the agent's
@@ -601,7 +814,7 @@ impl Session {
                     }
                     // After a loss, the replacement takes over once the
                     // window has said how its agent's conversation stands.
-                    if current.is_none() && !self.background_due && let Some(mut live) = next.take() {
+                    if current.is_none() && !self.background_due && self.refresh.is_none() && self.leaving.is_none() && let Some(mut live) = next.take() {
                         note!("connection {} takes over", live.number);
                         next_lost = false;
                         self.switched(&mut live);
@@ -610,6 +823,12 @@ impl Session {
                     }
                 }
                 heard = self.audio.from.recv() => match heard {
+                    Some(FromAudio::Captured(epoch)) => {
+                        if let Some(serial) = self.capture.captured(epoch) {
+                            self.tell(ToWindow::ScreenReady {serial});
+                        }
+                    }
+                    Some(FromAudio::Mic(_)) if self.capture.waiting() => {}
                     Some(FromAudio::Mic(frame)) => {
                         self.mic_at = Instant::now();
                         if self.silent_to.take().is_some() {
@@ -617,6 +836,9 @@ impl Session {
                         }
                         if !heard_mic {
                             heard_mic = true;
+                            if let Some(refresh) = &mut self.refresh {
+                                refresh.since = Instant::now();
+                            }
                             opening = Some(self.open_with(prefetch.take()));
                         }
                         let frame = match self.muted {
@@ -631,12 +853,12 @@ impl Session {
                         {
                             self.tell(ToWindow::Levels { mic: levels.mic, voice: levels.voice });
                         }
-                        if let Some(live) = &current {
-                            Self::send_mic(live, &frame);
-                        }
-                        self.replay.push_back(frame);
-                        if self.replay.len() > REPLAY_FRAMES {
-                            self.replay.pop_front();
+                        if let Some(live) = &current && self.leaving.is_none() && self.unsent.is_empty() {
+                            self.send_mic(live, &frame);
+                        } else if self.unsent.len() == HELD_FRAMES || frame.len() > MIC_FRAME {
+                            return self.fail(Failure::new("catch_up", REPEAT));
+                        } else {
+                            self.unsent.push_back(frame);
                         }
                     }
                     Some(FromAudio::DeviceError(code, detail)) => {
@@ -660,10 +882,15 @@ impl Session {
                 },
                 down = async { current.as_mut().unwrap().conn.down.recv().await }, if current.is_some() => {
                     match down {
+                        Some(Down::Event(_)) if self.leaving.is_some() => continue,
                         Some(Down::Event(event)) => {
                             lost_again = false;
                             let live = current.as_mut().unwrap();
-                            if self.output(live, &event) == Spoke::Started
+                            let spoke = self.output(live, &event);
+                            if spoke == Spoke::CallsFull {
+                                return self.fail(Failure::new("catch_up", CallIds::FULL));
+                            }
+                            if spoke == Spoke::Started
                                 && next.is_none() && opening.is_none()
                                 && live.opened.elapsed() >= self.timing.switch_after
                             {
@@ -724,6 +951,9 @@ impl Session {
                         failure.detail
                     );
                     next = None;
+                    if self.refresh.is_some() {
+                        return self.fail(Failure::new("catch_up", REPEAT));
+                    }
                     // Refused, lost again before one took over, or lost
                     // as it waited to replace one lost: ended, as a
                     // connection refused as it opens ends it.
@@ -747,6 +977,9 @@ impl Session {
                 }
                 _ = tick.tick() => {
                     let Some(live) = &current else { continue };
+                    if !self.unsent.is_empty() || self.leaving.is_some() {
+                        continue;
+                    }
                     self.fill_silence(live);
                     // Speech that ended playing lets what waited go.
                     if next.is_none() {
@@ -781,25 +1014,34 @@ impl Session {
     }
 
     /// What a connection taking over gets: the background with the talk
-    /// since the voice last sent, the mic's block with its last seconds of
-    /// audio, and what the window sent meanwhile. What waited on the
+    /// since the voice last sent, the mic's block and what the window
+    /// sent meanwhile. What waited on the
     /// connection before it is let go: its tool calls are not this one's.
     ///
     /// The background goes as the person's, not interactive, so nothing is
     /// asked of Sonic: in the system prompt, Sonic's content filter refuses
     /// words a conversation may well hold.
     fn switched(&mut self, live: &mut Live) {
-        let background =
-            &self.start.context[..self.start.context.floor_char_boundary(HISTORY_BYTES)];
+        let background = &self.start.context[..self
+            .start
+            .context
+            .floor_char_boundary(HISTORY_BYTES.saturating_sub(self.screen_bytes))];
+        let screen = self
+            .screen
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
         let talk = self.talk_since_sent();
         live.told.push_str(&format!(
-            ", background {} bytes, talk {} lines ({} bytes), mic replay {} frames",
+            ", background {} bytes, screen {} bytes, talk {} lines ({} bytes), fresh mic {} frames",
             background.len(),
+            screen.len(),
             talk.as_ref().map_or(0, |_| self.talk.len()),
             talk.as_ref().map_or(0, String::len),
-            self.replay.len()
+            self.unsent.len()
         ));
-        let told: Vec<&str> = [Some(background), talk.as_deref()]
+        let told: Vec<&str> = [Some(background), talk.as_deref(), Some(&screen)]
             .into_iter()
             .flatten()
             .filter(|part| !part.is_empty())
@@ -813,9 +1055,16 @@ impl Session {
         }
         live.conn
             .send(&events::audio_start(&live.prompt, &live.audio));
-        for frame in &self.replay {
-            Self::send_mic(live, frame);
+        if let Some(refresh) = self.refresh.take()
+            && let Some(serial) = self.capture.ready(refresh.serial)
+        {
+            self.tell(ToWindow::ScreenReady { serial });
         }
+        self.pace = Instant::now();
+        self.audible_frames = 0;
+        self.speech_at = None;
+        self.words = false;
+        self.sounded = None;
         self.hearing = false;
         self.answering = false;
         self.held.clear();
@@ -839,7 +1088,7 @@ impl Session {
         });
         let frames = now.duration_since(from).as_millis() / FRAME.as_millis();
         for _ in 0..frames {
-            Self::send_mic(live, &[0; MIC_FRAME]);
+            self.send_mic(live, &[0; MIC_FRAME]);
         }
         self.silent_to = Some(from + FRAME * frames as u32);
     }
@@ -869,7 +1118,7 @@ impl Session {
                 let stage = (body.get("additionalModelFields").and_then(Value::as_str))
                     .and_then(|fields| serde_json::from_str::<Value>(fields).ok())
                     .and_then(|fields| fields.get("generationStage")?.as_str().map(str::to_owned));
-                if role == "USER" && kind == "TEXT" {
+                if role == "USER" && kind == "TEXT" && !self.muted && self.leaving.is_none() {
                     self.hearing = true;
                 }
                 let started = role == "ASSISTANT" && kind == "AUDIO";
@@ -920,18 +1169,24 @@ impl Session {
                 }
             }
             "toolUse" => {
+                let call = str_of(body, "toolUseId");
+                match self.calls.admit(&call) {
+                    Admission::Ignore => return Spoke::No,
+                    Admission::Full => return Spoke::CallsFull,
+                    Admission::New => {}
+                }
                 let input = (body.get("content").and_then(Value::as_str))
                     .and_then(|content| serde_json::from_str(content).ok())
                     .unwrap_or_else(|| Value::Object(Default::default()));
                 let tool = ToWindow::Tool {
-                    id: str_of(body, "toolUseId"),
+                    id: call.clone(),
                     name: str_of(body, "toolName"),
                     input,
                 };
-                self.pending.insert(str_of(body, "toolUseId"), live.number);
+                self.pending.insert(call, live.number);
                 match self.hearing {
                     true => self.held.push(tool),
-                    false => self.tell_tool(tool),
+                    false => self.tell_tool(live, tool),
                 }
             }
             "contentEnd" => {
@@ -948,14 +1203,21 @@ impl Session {
                 let text = block.text.trim();
                 match (block.role.as_str(), block.kind.as_str(), block.final_stage) {
                     ("USER", "TEXT", true) => {
-                        if !text.is_empty() {
+                        if !text.is_empty()
+                            && !self.muted
+                            && self.leaving.is_none()
+                            && self.sounded.take().is_some()
+                        {
+                            self.audible_frames = 0;
+                            self.speech_at = None;
+                            self.words = true;
                             self.hushed = false;
                             self.remember("USER", text);
                             self.tell(ToWindow::Heard {
                                 text: text.to_owned(),
                             });
                         }
-                        self.release();
+                        self.release(live);
                     }
                     ("ASSISTANT", "TEXT", true) if !text.is_empty() => {
                         self.remember("ASSISTANT", text);
@@ -976,7 +1238,7 @@ impl Session {
             }
             "completionEnd" => {
                 self.answering = false;
-                self.release();
+                self.release(live);
             }
             _ => {}
         }
@@ -984,10 +1246,10 @@ impl Session {
     }
 
     /// The person's words are out: the tool calls they led to go.
-    fn release(&mut self) {
+    fn release(&mut self, live: &Live) {
         self.hearing = false;
         for tool in std::mem::take(&mut self.held) {
-            self.tell_tool(tool);
+            self.tell_tool(live, tool);
         }
     }
 
@@ -1011,6 +1273,7 @@ impl Session {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Spoke {
+    CallsFull,
     No,
     Started,
 }
