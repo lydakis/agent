@@ -104,6 +104,47 @@ class DiskTests(ModelFixture):
                               name='shell', arguments=dict(command=command, background=True, **args),
                               disk=self.guard())['result']
 
+    def test_only_unclaimed_preparation_recovers_a_definite_miss(self):
+        # Reconstruct the two commit boundaries without relying on a slow mount:
+        # one step still has its marker, one already consumed it to claim.
+        client = self.start()
+        turn = self.script(client)
+        step = dict(bot='Build', turn=turn, call_id='script-0')
+        self.guarded(client, turn, 'queued')
+        self.guarded(client, turn, 'before')
+        client.close(kill=True)
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('DELETE FROM processes WHERE id=2')
+            db.execute("UPDATE steps SET ended_ms=NULL WHERE turn=?", (turn,))
+            db.execute("UPDATE step_calls SET output=NULL,failed=NULL WHERE turn=?", (turn,))
+            db.execute("INSERT INTO disk_preflight SELECT audit FROM steps WHERE turn=? AND call_id='script-0/before'",
+                       (turn,))
+            db.commit()
+        for _ in range(2):
+            client = self.start()
+            result = client.request('rejoin_step', **step, step='before')['result']
+            self.assertTrue(result['failed'])
+            miss = json.loads(result['output'])
+            self.assertEqual((miss['error'], miss['ran'], miss['retryable']), ('disk_not_started', False, True))
+            self.assertEqual(client.request('rejoin_step', **step, step='queued')['error'], 'tool_outcome_unknown')
+            with closing(sqlite3.connect(self.store)) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))
+                self.assertEqual(db.execute('SELECT count(*) FROM disk_waits').fetchone(), (1,))
+            client.close()
+        self.assertFalse((self.path / 'ran').exists())
+
+    def test_133_adds_only_the_empty_preflight_table(self):
+        self.start().close()
+        with closing(sqlite3.connect(self.store)) as db:
+            db.executescript('DROP TABLE disk_preflight; PRAGMA user_version=133;')
+        self.start().close()
+        with closing(sqlite3.connect(self.store)) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (134,))
+            self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))
+            self.assertFalse(list(self.path.glob('*.backup*')))
+
     def test_zero_hold_attempts_once_without_an_executable_wait(self):
         client = self.start()
         turn = self.script(client, settings={'hold_ms': 0})
@@ -281,7 +322,7 @@ class DiskTests(ModelFixture):
         for _ in range(2):
             client = self.start()
             with closing(sqlite3.connect(self.store)) as db:
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (133,))
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (134,))
                 self.assertEqual(db.execute('SELECT * FROM disk_waits').fetchall(), original)
                 auth = json.loads(db.execute('SELECT request FROM disk_waits').fetchone()[0])['authority']
                 self.assertEqual(db.execute('SELECT process,device,head,authority FROM disk_probes').fetchall(),
@@ -313,7 +354,7 @@ class DiskTests(ModelFixture):
         for _ in range(2):
             self.start().close()
             with closing(sqlite3.connect(self.store)) as db:
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (133,))
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (134,))
                 self.assertEqual(db.execute('SELECT count(*) FROM disk_probes').fetchone(), (0,))
 
     def test_a_queued_handle_rejoins_without_resubmitting_or_releasing_its_workspace(self):

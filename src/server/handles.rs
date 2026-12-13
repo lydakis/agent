@@ -1273,6 +1273,73 @@ mod tests {
     }
 
     #[test]
+    fn expiry_does_not_return_a_capture_lane_or_accept_a_late_result() {
+        let mut h = Handles::new(mpsc::unbounded_channel().0);
+        h.disk_width = 2;
+        let w = h.request_waiter();
+        h.prepare_disk(w, 1, Some(100), false).unwrap();
+        let (first, mut worker) = h.next_capture().unwrap();
+        assert_eq!(first, w);
+        assert!(worker.pin_path(std::path::Path::new("/one")));
+        let bad = h.request_waiter();
+        let mut other = h.prepare_disk(bad, 2, None, true).unwrap().unwrap();
+        assert!(!other.pin_path(std::path::Path::new("/one/.")));
+        assert!(h.prepare_disk(h.request_waiter(), 3, None, true).is_err());
+        drop(other);
+        h.forget(bad);
+        assert!(h.take_due(100).is_empty());
+        let mut events = h.take_captures();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events.pop(), Some((id, None)) if id == w));
+        assert!(h.probe(1, None).unwrap().is_none());
+        assert!(h.probe(2, None).unwrap().is_some());
+        worker.finish_capture(w, Err(agent_runtime::Error::new("late")));
+        assert!(h.take_captures().is_empty());
+        assert!(h.probe(1, None).unwrap().is_some());
+    }
+
+    #[test]
+    fn saturated_capture_fifo_and_sweep_share_the_next_free_lane() {
+        let mut h = Handles::new(mpsc::unbounded_channel().0);
+        h.disk_width = 2;
+        let slow = h.probe(1, None).unwrap().unwrap();
+        let busy = h.probe(2, None).unwrap().unwrap();
+        for _ in 0..256 {
+            h.prepare_disk(h.request_waiter(), 1, Some(1000), false)
+                .unwrap();
+        }
+        let a = h.request_waiter();
+        let b = h.request_waiter();
+        let c = h.request_waiter();
+        for (w, d) in [(a, 2), (b, 2), (c, 3)] {
+            h.prepare_disk(w, d, Some(2000), false).unwrap();
+        }
+        assert!(h.next_capture().is_none());
+        assert!(h.probe(4, Some((4, 5))).is_err());
+        drop(busy);
+        let (id, capture) = h.next_capture().unwrap();
+        assert_eq!(id, a);
+        assert!(h.prepare_disk(h.request_waiter(), 2, None, true).is_err());
+        h.forget(a);
+        drop(capture);
+        assert!(h.next_capture().is_none());
+        assert_eq!(h.disk_cursor(), Some((4, 5)));
+        let sweep = h.probe(4, Some((4, 5))).unwrap().unwrap();
+        assert!(h.next_capture().is_none());
+        drop(sweep);
+        for expected in [b, c] {
+            let (id, worker) = h.next_capture().unwrap();
+            assert_eq!(id, expected);
+            h.forget(id);
+            drop(worker);
+        }
+        h.take_due(1000);
+        assert_eq!(h.take_captures().len(), 256);
+        drop(slow);
+        assert!(h.next_capture().is_none());
+    }
+
+    #[test]
     fn a_busy_device_cannot_stall_a_later_page_or_admit_a_duplicate() {
         let mut handles = Handles::new(mpsc::unbounded_channel().0);
         handles.disk_width = 2;

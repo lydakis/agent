@@ -2544,6 +2544,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn a_capture_never_resumes_after_pause_drain_or_its_calls_end() {
+        for (i, why) in ["paused", "drained", "ended"].into_iter().enumerate() {
+            let dir =
+                std::env::temp_dir().join(format!("agent-step-capture-{}-{i}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut b = bench(&dir, Phase::Running).await;
+            let service = &mut b.service;
+            let w = service.handles.request_waiter();
+            service
+                .handles
+                .prepare_disk(w, 1, Some(u64::MAX), false)
+                .unwrap();
+            let (_, worker) = service.handles.next_capture().unwrap();
+            let flight = service.steps.flights.get_mut(&b.key).unwrap();
+            flight.state = State::Parked {
+                waiter: w,
+                parks: Parks::Capture {
+                    confined: false,
+                    held_until: Some(u64::MAX),
+                },
+            };
+            service.steps.parked.insert(w, (b.key.clone(), b.serial));
+            assert!(service.steps.jobs.is_empty());
+            match why {
+                "paused" => service.steps_held("pause"),
+                "drained" => service.stop_steps("drain", false),
+                _ => service.call_ended(b.key.0, &b.key.1, "ended"),
+            }
+            assert!(service.steps.parked.is_empty());
+            assert!(service.handles.probe(1, None).unwrap().is_none());
+            worker.finish_capture(w, Err(Error::new("late")));
+            assert!(service.handles.take_captures().is_empty());
+            assert!(service.handles.probe(1, None).unwrap().is_some());
+            while let Some(done) = service.steps.jobs.join_next().await {
+                let (key, serial, done) = done.unwrap();
+                service.step_done(key, serial, done);
+            }
+            assert!(service.steps.flights.is_empty());
+            drop(b);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     // The registration has passed the writer's final cancellation check.
     // Hold that writer until the pause reaches the step, then let it commit.
     #[tokio::test]

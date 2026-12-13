@@ -8,6 +8,23 @@ import store_down
 
 
 class BackFromDisk(unittest.TestCase):
+    def test_an_uncaptured_step_must_be_recovered_before_downgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory) / "state.sqlite"
+            conn = sqlite3.connect(store)
+            conn.executescript(
+                "CREATE TABLE disk_preflight(audit INTEGER PRIMARY KEY);"
+                "INSERT INTO disk_preflight VALUES(3); PRAGMA user_version=134;")
+            for dry in (True, False):
+                with self.assertRaisesRegex(SystemExit, "recover pending disk"):
+                    store_down.down(store, 133, dry=dry)
+            self.assertEqual(conn.execute('SELECT audit FROM disk_preflight').fetchall(), [(3,)])
+            conn.execute('DELETE FROM disk_preflight')
+            conn.commit()
+            self.assertEqual(store_down.down(store, 133), 134)
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='disk_preflight'").fetchall())
+            conn.close()
+
     def test_only_the_projection_goes_on_the_way_back_to_132(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Path(directory) / "state.sqlite"
