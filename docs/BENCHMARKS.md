@@ -649,8 +649,9 @@ code the small store made 6, 7 or 8 `bots` requests while the store four
 times its size made 14. At 6→14 the measured ratio exceeds the existing
 1.86 × 1.25 bound. The old totals cannot identify the varying call.
 The counted start now retains the op counts and bytes at the original
-boundary (conversation, composer and quiet CPU), and waits for the idle
-status bar and the store-wide startup reads before advancing to Projects.
+boundary (conversation, composer and quiet CPU). The readiness flags
+are read separately just **after** that snapshot. The step waits for the
+idle status bar and store-wide startup reads before advancing to Projects.
 On this fixture one connection must finish the fleet, active and flagged
 walks, in any order, each through its terminal page. The tap correlates
 replies by connection and request id. It emits counts by request shape,

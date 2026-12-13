@@ -175,7 +175,8 @@ def idle_footer(lines):
 
 def shape(request):
     """Fixed labels only. No project names, cursors or payloads in the report."""
-    if request.get('op') == 'flagged' and request.get('bot') == '*.*':
+    if (request.get('op') == 'flagged' and request.get('bot') == '*.*'
+            and request.get('flag') == 'sonny.ask'):
         return 'questions'
     if request.get('op') != 'bots':
         return None
@@ -324,11 +325,13 @@ def run(args, store, root, name):
 
             if startup:
                 original = delta(tap.observe(startup))
-                original.update(idle_bar='idle' in footer.seen, seed=startup.ready.is_set())
+                # The terminal and tap have different reader threads. These
+                # flags are observations *after* the counter snapshot.
+                after_original = dict(idle_bar='idle' in footer.seen, seed=startup.ready.is_set())
                 deadline = began + limit
                 try:
                     footer.wait(max(0, deadline - time.monotonic()))
-                    if not original['idle_bar'] or not original['seed']:
+                    if not all(after_original.values()):
                         if startup.finished.wait(max(0, deadline - time.monotonic())) and not startup.invalid:
                             quiet([window.pid, daemon.pid])
                 finally:
@@ -336,7 +339,8 @@ def run(args, store, root, name):
                     sql = counted()
                     print(f'{name} original start: {json.dumps(original, sort_keys=True)}', flush=True)
                 report = startup.report(row['requests'].get('bots', 0))
-                row['startup'] = dict(original=original, idle_bar=True, **report)
+                row['startup'] = dict(original=original, observed_after_original=after_original,
+                                      idle_bar=True, **report)
                 print(f'{name} startup: {json.dumps(row, sort_keys=True)}', flush=True)
             else:
                 row = delta(tap.counts())

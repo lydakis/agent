@@ -16,7 +16,7 @@ class StartupTests(unittest.TestCase):
 
     def test_independent_walks_can_reorder_and_use_multiple_pages(self):
         link = self.link
-        link.request(dict(id=1, op='flagged', bot='*.*'))
+        link.request(dict(id=1, op='flagged', bot='*.*', flag='sonny.ask'))
         link.request(dict(id=2, op='bots', name='*.*', active=True))
         link.request(dict(id=3, op='bots', name='*.*', limit=2))
         reply(link, 3, after='p0.t0')
@@ -36,11 +36,25 @@ class StartupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'count'):
             self.start.report(6)
 
+    def test_another_flag_does_not_prove_the_questions_walk(self):
+        for number, active in enumerate((False, True), 1):
+            self.link.request(dict(id=number, op='bots', name='*.*', active=active))
+            reply(self.link, number)
+        self.link.request(dict(id=3, op='flagged', bot='*.*', flag='other'))
+        reply(self.link, 3, 'flagged')
+        self.assertFalse(self.start.ready.is_set())
+        self.link.request(dict(id=4, op='flagged', bot='*.*', flag='sonny.ask'))
+        reply(self.link, 4, 'flagged', [21, 1])
+        self.assertFalse(self.start.ready.is_set())
+        self.link.request(dict(id=5, op='flagged', bot='*.*', flag='sonny.ask', after=[21, 1]))
+        reply(self.link, 5, 'flagged')
+        self.assertTrue(self.start.ready.is_set())
+
     def test_two_connections_or_a_filtered_listing_do_not_make_one_seed(self):
         link = self.link
         link.request(dict(id=1, op='bots', name='*.*', active=True))
         reply(link, 1)
-        link.request(dict(id=2, op='flagged', bot='*.*'))
+        link.request(dict(id=2, op='flagged', bot='*.*', flag='sonny.ask'))
         reply(link, 2, 'flagged')
         other = self.start.connection()
         other.request(dict(id=1, op='bots', name='*.*'))

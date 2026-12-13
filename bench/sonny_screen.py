@@ -70,7 +70,7 @@ class Tap:
                         except ValueError:
                             request = {}
                         op = request.get('op', '?')
-                        if witness is not None and self.observer is not None:
+                        if witness is not None and witness.start is self.observer:
                             witness.request(request)
                         del request
                         self.ops[op] = self.ops.get(op, 0) + 1
@@ -80,7 +80,7 @@ class Tap:
                     else:
                         self.read += len(line)
                         self.lines += 1
-                        if witness is not None and self.observer is not None:
+                        if witness is not None and witness.start is self.observer:
                             witness.reply(line)
                     writer.write(line)
                     await writer.drain()
