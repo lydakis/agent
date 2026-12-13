@@ -81,6 +81,28 @@ impl Home {
     }
 }
 
+/// A private folder for one test fixture, not shared by parallel tests.
+/// Keep the guard until every user of the path has closed. Unlike the
+/// process home this never changes the environment, even for child tests.
+#[must_use]
+pub struct Scratch(Home);
+
+impl Scratch {
+    pub fn new() -> io::Result<Self> {
+        Home::new(&std::env::temp_dir()).map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.0.cleanup();
+    }
+}
+
 fn pin(path: &Path) -> io::Result<File> {
     let dir = File::options()
         .read(true)
@@ -181,6 +203,20 @@ mod tests {
         assert!(
             home.starts_with(std::path::absolute(std::env::temp_dir()).unwrap()) && home.is_dir()
         );
+    }
+
+    #[test]
+    fn scratch_drops_only_its_own_fixture_even_if_replaced() {
+        let outer = Scratch::new().unwrap();
+        let original = outer.path().join("original");
+        let owner = Scratch(Home::new(outer.path()).unwrap());
+        let path = owner.path().to_owned();
+        fs::rename(&path, &original).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(path.join("keep"), "replacement").unwrap();
+        drop(owner);
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"replacement");
+        assert!(original.is_dir());
     }
 
     #[test]
