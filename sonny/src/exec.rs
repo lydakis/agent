@@ -4800,7 +4800,7 @@ mod tests {
     /// Codex's `exec` yields once a message comes, and its step waits on.
     #[tokio::test]
     async fn a_script_its_daemon_asks_to_yield_yields_with_what_it_said_so_far() {
-        let dir = scratch("asked");
+        let dir = yield_dir("asked");
         let hub = hub(&dir).await;
         let mut servers = hub.servers();
         let test = servers.get_mut("test").unwrap();
@@ -4810,7 +4810,10 @@ mod tests {
         hub.tools("test").await.unwrap();
         let go = Arc::new(tokio::sync::Semaphore::new(0));
         let (client, mut asked) = gate(&dir, Duration::ZERO, Some(go)).await;
-        let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        // ASKED belongs to the whole process, not the fixture daemon.
+        let call = (7, "yield-active".to_owned());
+        let other = (7, "yield-control".to_owned());
+        let steps = Steps::new(client, "shop.lead".into(), call.0, call.1.clone());
         let script = r#"text("sent 1 of 3");
 await tools.mcp__test__echo({text: "hi"});
 text("sent 2 of 3");"#;
@@ -4832,9 +4835,9 @@ text("sent 2 of 3");"#;
         };
         next(&mut asked, "approve_step").await;
         // A call no script here answers is not this one.
-        yield_now(&(7, "c2".into()));
-        unask(&(7, "c2".into()));
-        yield_now(&(7, "c1".into()));
+        yield_now(&other);
+        unask(&other);
+        yield_now(&call);
         let yielded = next(&mut asked, "yield_call").await;
         let said = yielded["output"].to_string();
         assert!(said.contains("Script running"), "{said}");
@@ -6436,7 +6439,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
         said.split_once("Output:\n").unwrap().1
     }
 
-    fn replay_dir(name: &str) -> PathBuf {
+    fn yield_dir(name: &str) -> PathBuf {
         let dir = agent_client::test_home::made().unwrap().join(name);
         std::fs::create_dir(&dir).unwrap();
         dir
@@ -6452,7 +6455,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
 
     #[tokio::test]
     async fn a_completed_script_leaves_no_yielder_holding_its_journal() {
-        let dir = replay_dir("done");
+        let dir = yield_dir("done");
         let hub = Hub::new(None);
         let (client, _asked) = gate(&dir, Duration::ZERO, None).await;
         let call = (7, "done".to_owned());
@@ -6482,7 +6485,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
 
     #[tokio::test]
     async fn only_a_proven_not_started_tail_is_submitted_with_its_original_id() {
-        let dir = replay_dir("tail");
+        let dir = yield_dir("tail");
         let hub = hub(&dir).await;
         let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
         let path = journal::path(&dir.join("journals"), 7, "tail");
@@ -6541,7 +6544,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
 
     #[tokio::test]
     async fn replay_rejoins_only_missing_results_without_inserting_late_effects() {
-        let dir = replay_dir("siblings");
+        let dir = yield_dir("siblings");
         let hub = hub(&dir).await;
         let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
         let path = journal::path(&dir.join("journals"), 7, "siblings");
