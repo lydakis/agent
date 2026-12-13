@@ -331,18 +331,6 @@ def main():
     print(json.dumps(run, indent=1))
     (out / 'result.json').write_text(json.dumps({'runs': [run]}, indent=1))
 
-    # Only the screen introducing receipts. After the last matched
-    # sample in perf.yml, not in its result or the comparison.
-    # Remove this hook with the recorded observation before integration.
-    base = Path('.local/base')
-    if out.name == 'sonny-head-2' and base.is_dir() and not (base / 'sonny/src/lookout/subs/loss.rs').exists():
-        try:
-            from bench.receipt_observation import observe
-            extra = observe(args.agent, args.sonny)
-        except Exception as error:
-            extra = {'incomplete': type(error).__name__}
-        print('Unmatched receipt observation:', json.dumps(extra, sort_keys=True), flush=True)
-
 
 if __name__ == '__main__':
     main()
