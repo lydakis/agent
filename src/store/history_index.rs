@@ -304,8 +304,11 @@ pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
     // The file is made into an index by the indexer, after readers attach it.
     if !attached
         || !conn
-            .prepare_cached("SELECT 1 FROM history_index.sqlite_schema WHERE name='progress'")?
-            .exists([])?
+            .prepare_cached(
+                "SELECT count(*)=2 FROM history_index.sqlite_schema
+                    WHERE type='table' AND name IN ('progress','trigrams')",
+            )?
+            .query_row([], |r| r.get::<_, bool>(0))?
     {
         return Ok(None);
     }
@@ -353,6 +356,17 @@ impl Indexer {
         conn.execute_batch(
             "PRAGMA history_index.journal_mode=WAL; PRAGMA history_index.synchronous=NORMAL;",
         )?;
+        // Only a file that is the index alone is written, or emptied to be
+        // built again: one of its own (not the store, nor any other file
+        // under a second name), holding the index's tables or none. Any
+        // other is left as it is, searches read the store, and `stats`
+        // tells why ([`Health`]).
+        if let Some(found) = not_the_index(store, &conn)? {
+            return Err(crate::Error::with(
+                "history_index_not_ours",
+                format!("{} {found}", path(store).display()),
+            ));
+        }
         let version: i32 = conn.query_row("PRAGMA history_index.user_version", [], |r| r.get(0))?;
         let ahead = version == VERSION && {
             let indexed: i64 =
@@ -444,6 +458,40 @@ impl Health {
             "last_error": last.as_ref().map(|e| serde_json::json!({"code": e.code, "detail": e.detail})),
         })
     }
+}
+
+/// The tables a file that is only the index holds, in every layout so far:
+/// the FTS5 table, those FTS5 keeps for it, and `progress`.
+const TABLES: [&str; 6] = [
+    "trigrams",
+    "trigrams_data",
+    "trigrams_idx",
+    "trigrams_docsize",
+    "trigrams_config",
+    "progress",
+];
+
+/// What makes the file attached to `conn` as the index of the store at
+/// `store` other than the index alone: the store itself under a second
+/// name, or anything in it but [`TABLES`]. None when it is the index alone,
+/// or empty.
+fn not_the_index(store: &Path, conn: &Connection) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let (kept, index) = (std::fs::metadata(store)?, std::fs::metadata(path(store))?);
+    if (kept.dev(), kept.ino()) == (index.dev(), index.ino()) {
+        return Ok(Some("is the store itself".into()));
+    }
+    let mut schema = conn.prepare("SELECT type, name FROM history_index.sqlite_schema")?;
+    let mut rows = schema.query([])?;
+    while let Some(row) = rows.next()? {
+        let (kind, name): (String, String) = (row.get(0)?, row.get(1)?);
+        if kind != "table" || !TABLES.contains(&name.as_str()) {
+            return Ok(Some(format!(
+                "holds the {kind} {name}, which is not the index's"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// The thread keeping a store's index; it stops when this is dropped,

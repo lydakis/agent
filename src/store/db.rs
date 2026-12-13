@@ -4612,6 +4612,26 @@ const SEARCH_CONTAINS: &str = concat!(
 /// Text shown on each side of a history search's match.
 const HISTORY_AROUND_BYTES: usize = 160;
 
+type Hook = Option<Box<dyn FnMut(bool)>>;
+thread_local! {
+    /// What a unit test does as a search hands its older nodes to the
+    /// history index, to force a rebuild in between ([`handing_off`]).
+    static HANDING_OFF: std::cell::RefCell<Hook> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where a search hands its older nodes to the history index: before the
+/// read that asks it (false), and inside that read (true). Nothing happens
+/// here outside unit tests, which run [`HANDING_OFF`].
+fn handing_off(inside: bool) {
+    if cfg!(test) {
+        HANDING_OFF.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(inside)
+            }
+        });
+    }
+}
+
 /// The match at `at`, `len` bytes long, with up to `HISTORY_AROUND_BYTES`
 /// on each side, cut at character boundaries.
 /// The end of a piece of a history search's walk: its read of the store
@@ -10920,14 +10940,12 @@ impl Database {
                 // it reaches: one built again since `to` was read (another
                 // layout, or a store put back) may not hold this node yet,
                 // and the walk goes on in that snapshot instead.
-                #[cfg(test)]
-                tests::handing_off(false);
+                handing_off(false);
                 let read = self.conn.unchecked_transaction()?;
                 if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| id <= now)
                     && let Some((fts, _)) = &indexed
                 {
-                    #[cfg(test)]
-                    tests::handing_off(true);
+                    handing_off(true);
                     let searched = self.search_indexed(
                         name,
                         query,
@@ -29429,21 +29447,6 @@ mod tests {
                 None => return (all, pages),
             }
         }
-    }
-
-    type Hook = Option<Box<dyn FnMut(bool)>>;
-    thread_local! {
-        /// What a test does as a search hands its older nodes to the
-        /// history index: before the read that asks it (false), and inside
-        /// that read (true).
-        static HANDING_OFF: std::cell::RefCell<Hook> = const { std::cell::RefCell::new(None) };
-    }
-    pub(super) fn handing_off(inside: bool) {
-        HANDING_OFF.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().as_mut() {
-                hook(inside)
-            }
-        });
     }
 
     /// A search through the history index that stops after looking at a

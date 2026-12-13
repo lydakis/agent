@@ -11627,6 +11627,75 @@ async fn a_store_keeps_its_history_index_in_the_background() {
     close_store(store, publications).await;
 }
 
+/// A file at the index's place that is not the index alone is never
+/// emptied or written, whatever layout it names: someone's database there
+/// keeps its table and rows, searches read the store and find what they
+/// found, and `stats` says why. The store itself under that name too.
+#[tokio::test]
+async fn a_file_that_is_not_only_the_index_is_left_as_it_is() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "a turn", "needle 1", true);
+    searched_turn(&mut db, "Bob", "k2", "a turn", "needle 2", true);
+    let expected = db.history_search("Bob", "needle", None, false).unwrap();
+    drop(db);
+    let index = history_index::path(&searches.path);
+    // The store under the index's name: refused before anything is read.
+    std::fs::hard_link(&searches.path, &index).unwrap();
+    let refused = history_index::Indexer::open(&searches.path).err().unwrap();
+    assert_eq!(refused.code, "history_index_not_ours");
+    std::fs::remove_file(&index).unwrap();
+    // Someone's database, naming layout 1, which an index would be emptied
+    // for, beside the index's own tables.
+    let theirs = Connection::open(&index).unwrap();
+    theirs
+        .execute_batch(
+            "CREATE TABLE sentinel(kept TEXT);
+             INSERT INTO sentinel VALUES ('theirs');
+             CREATE TABLE progress(singleton INTEGER PRIMARY KEY, indexed_to INTEGER NOT NULL);
+             INSERT INTO progress VALUES (1, 1000000);
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+    drop(theirs);
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
+    let started = std::time::Instant::now();
+    while store.stats()["history_index"]["failed_opens"] == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let told = store.stats()["history_index"].clone();
+    assert_eq!(
+        told["last_error"]["code"], "history_index_not_ours",
+        "{told}"
+    );
+    assert_eq!(told["writes"], 0, "{told}");
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found["matches"], expected["matches"]);
+    close_store(store, publications).await;
+    let theirs = Connection::open(&index).unwrap();
+    let kept: Vec<String> = (theirs.prepare("SELECT kept FROM sentinel").unwrap())
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, ["theirs"]);
+    let (version, reach): (i32, i64) = theirs
+        .query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version), indexed_to FROM progress",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((version, reach), (1, 1000000));
+}
+
 /// An index its thread cannot open (another holds its write lock as it
 /// is to be built again) is told in `stats`, and opened at a later round
 /// once it can be.
