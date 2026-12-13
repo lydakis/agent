@@ -1324,12 +1324,17 @@ mod tests {
         let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         // One session sends `n` waits on one command, as a controller
         // pipelining them might, and as many parked turns wait on it too.
+        // Each reply goes to a queue of its own, read after the timing, so
+        // what is timed is the waits leaving, never one session's queue
+        // filling: `n` replies to one session outgrow its byte budget.
         let finish = |n: u64| {
             let handles = Handles::new(mpsc::unbounded_channel().0);
-            let output = Output::writer(tokio::io::sink());
+            let mut replies = Vec::new();
             {
                 let mut inner = handles.inner.lock().unwrap();
                 for id in 1..=n {
+                    let (output, lines) = Output::in_process();
+                    replies.push(lines);
                     for (waiter, completion) in [
                         (
                             Waiter::Request(id),
@@ -1381,6 +1386,19 @@ mod tests {
             let inner = handles.inner.lock().unwrap();
             assert!(inner.waiters.is_empty() && inner.by_session.is_empty());
             assert!(inner.by_process.is_empty() && inner.retained.is_empty());
+            // Each wait was answered with the command's result.
+            for (id, mut lines) in (1..=n).zip(replies) {
+                // Queued already: ready at the first poll, past the
+                // runtime's budget for one task.
+                let line = std::pin::pin!(tokio::task::unconstrained(lines.next()))
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+                let std::task::Poll::Ready(Some(line)) = line else {
+                    panic!("wait {id} was not answered");
+                };
+                let reply: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["result"]["results"]["proc:1"]["exit_code"], 0);
+            }
             elapsed
         };
         let n = 8_000;
