@@ -1885,6 +1885,71 @@ mod tests {
     /// the rows that moved, and once none asks the follow is let go; the
     /// window that follows asks for them the same way.
     #[tokio::test]
+    async fn projects_keeps_the_idle_agents_question_across_row_round_trips() {
+        // The daemon omits the time or gives null while open. One
+        // agent closed while its turn was still running.
+        let snapshot = json!({"all": true, "set": [
+            {"name": "shop.lead", "bot_id": 1, "closed_ms": null,
+                "last": {"turn": 1, "status": "completed"}},
+            {"name": "shop.ask", "bot_id": 2, "created_by": "shop.lead",
+                "last": {"turn": 2, "status": "completed"}},
+            {"name": "shop.busy", "bot_id": 3, "created_by": "shop.lead", "running_turn": 3},
+            {"name": "shop.closing", "bot_id": 4, "created_by": "shop.lead",
+                "running_turn": 4, "closed_ms": 42},
+            {"name": "shop.done", "bot_id": 5, "created_by": "shop.lead", "closed_ms": 0}
+        ]});
+        let mut rows = Rows::default();
+        rows.take(&serde_json::from_value(snapshot).unwrap());
+        for _ in 0..2 {
+            let line = serde_json::to_string(&Line::Rows(rows.all())).unwrap();
+            let Line::Rows(moved) = serde_json::from_str(&line).unwrap() else {
+                panic!("expected rows");
+            };
+            rows.take(&moved);
+            assert!(!rows.agents["shop.lead"].closed);
+            assert!(!rows.agents["shop.ask"].closed);
+            assert!(!rows.agents["shop.busy"].closed);
+            assert!(rows.agents["shop.closing"].closed);
+            assert!(rows.agents["shop.done"].closed);
+        }
+
+        // Projects combines those rows with the questions the other
+        // follow supplies. Done would hide the open question.
+        let (root, dir) = crate::testing::fixture();
+        std::fs::create_dir(&dir).unwrap();
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        let ask = crate::asks::call(&crate::asks::id(2, "ask"), &json!({"question": "Ship?"}));
+        let waiting = Questions::from([("shop.ask".into(), vec![ask.unwrap()])]);
+        let mut state = crate::ProjectsState::default();
+        let listed: Vec<_> = rows.agents.into_values().collect();
+        let (found, whole) = crate::read_projects(
+            &client,
+            &dir.join("state.sqlite"),
+            &listed,
+            "other.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert!(whole);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].state, crate::status::NEEDS_YOU);
+        let counts = found[0].counts;
+        assert_eq!(counts.needs_you, 1);
+        assert_eq!(counts.idle, 1);
+        assert_eq!(counts.working, 2);
+        assert_eq!(counts.done, 1);
+        if let Some(writing) = state.writing.take() {
+            writing.await.unwrap();
+        }
+        crate::testing::cleaned(root, &dir);
+    }
+
+    #[tokio::test]
     async fn every_agents_row_is_followed_once_for_the_windows_that_ask_and_only_while_they_do() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let dir = std::env::temp_dir().join(format!("hub-rows-{}", std::process::id()));
@@ -2022,6 +2087,7 @@ mod tests {
         // A window that hears asks: every row, followed once.
         second.want_rows(true);
         until("every row", || head(&second, "site.lead") == Some(1)).await;
+        second.rows(|rows| assert!(!rows.unwrap().agents["site.lead"].closed));
         assert_eq!(head(&second, "tally.lead"), Some(1));
         assert_eq!(*follows.lock().unwrap(), 1);
         // One moves: its row alone is read and told.
@@ -2040,6 +2106,7 @@ mod tests {
             "following": "*.*"}),
         );
         until("the moved row", || head(&second, "site.lead") == Some(9)).await;
+        second.rows(|rows| assert!(!rows.unwrap().agents["site.lead"].closed));
         // One goes: it is let go.
         heads.lock().unwrap().remove("tally.lead");
         tell(json!({"cursor": 6, "bot": "tally.lead", "event": "deleted",
