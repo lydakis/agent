@@ -6,7 +6,8 @@ tables and temporary B-trees. Structural cases are listed, not counted:
 `SCAN CONSTANT ROW` from EXISTS subqueries, the recursive-CTE step scans that
 are bounded by a window or one turn, or by one bot's descendants (`kin`,
 each step found by the `bots_maker` index), the `held` turns (each half
-found by the `turns_ready` or `turns_paced` index), and per-turn sorts over a turn's tool
+found by the `turns_ready` or `turns_paced` index), the bounded device
+page (two indexed range seeks, not scans of the probe table), and per-turn sorts over a turn's tool
 rows, plus schema metadata (`sqlite_sequence` holds one row per
 autoincrement table), the tool sets, read whole once at open: a row for
 each set a client declares, which no turn or bot adds to, the keys a page
@@ -124,14 +125,33 @@ def connect(path):
     return conn
 
 
+def runtime_disk(source):
+    """Exclude only the one-time 132 backfill. The next item is an impl,
+    not a free function like the migrations in db.rs."""
+    before, start, rest = source.partition('\npub(super) fn project_waits(')
+    _, end, after = rest.partition('\n}')
+    return before + after if start and end else source
+
+
+def structural_device_page(statement, steps):
+    """Only the recursive result is scanned. Both the seed and successor
+    must still seek the device range in the partial head index."""
+    seek = 'SEARCH disk_probes USING INDEX disk_devices (device>? AND device<?)'
+    return (statement.startswith('WITH RECURSIVE devices(id) AS (')
+            and statement.endswith('FROM devices WHERE id IS NOT NULL LIMIT ?3 ) '
+                                   'SELECT id FROM devices WHERE id IS NOT NULL')
+            and sum(s.replace('COVERING ', '') == seek for s in steps) == 2)
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
         return 2
     root = Path(__file__).resolve().parent.parent
     modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/db/relations.rs',
-               'src/store/db/workspace.rs', 'src/store/db/disk.rs', 'src/store/artifact.rs')
+               'src/store/db/workspace.rs', 'src/store/artifact.rs')
     source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in modules)
+    source += '\n' + runtime_disk((root / 'src/store/db/disk.rs').read_text().split('#[cfg(test)]', 1)[0])
     # One-time migrations may read a whole table by design; audit the runtime
     # paths. Every `fn migrate*` is one, including the backfills it calls.
     while '\nfn migrate' in source:
@@ -165,7 +185,8 @@ def main():
         flagged = [s for s in steps if (s.startswith('SCAN') and 'INDEX' not in s) or 'TEMP B-TREE' in s]
         if not flagged:
             continue
-        if all(s in STRUCTURAL_SCANS or 'TEMP B-TREE' in s for s in flagged):
+        if all(s in STRUCTURAL_SCANS or 'TEMP B-TREE' in s
+               or (s == 'SCAN devices' and structural_device_page(statement, steps)) for s in flagged):
             structural.append((statement, steps))
         else:
             scans.append((statement, steps))
