@@ -42,6 +42,7 @@ from types import SimpleNamespace
 import pyte
 
 from bench.lookout_scale import Bench, Sampler, cpu_seconds
+from bench.quiet_window import Quiet
 
 
 class Tap:
@@ -57,42 +58,59 @@ class Tap:
         threading.Thread(target=self.serve, daemon=True).start()
         self.ready.wait(10)
 
+    async def pipe(self, reader, writer, upward, witness):
+        quiet = witness.start if witness is not None and isinstance(witness.start, Quiet) else None
+        try:
+            while line := await reader.readline():
+                if upward:
+                    self.sent += len(line)
+                    try:
+                        request = json.loads(line)
+                    except (ValueError, RecursionError):
+                        request = {}
+                    if not isinstance(request, dict):
+                        request = {}
+                    op = request.get('op', '?')
+                    if not isinstance(op, str):
+                        op = '?'
+                    if witness is not None and witness.start is self.observer:
+                        if quiet is None:
+                            witness.request(request)
+                        else:
+                            if not line.endswith(b'\n'):
+                                quiet.invalid.add('request_frame')
+                            quiet.timed(witness.request, request)
+                    del request
+                    self.ops[op] = self.ops.get(op, 0) + 1
+                    if quiet is None and os.environ.get('SS_TAP_LOG'):
+                        with open(os.environ['SS_TAP_LOG'], 'a') as log:
+                            log.write(line.decode(errors='replace')[:300])
+                else:
+                    self.read += len(line)
+                    self.lines += 1
+                    if witness is not None and witness.start is self.observer:
+                        if quiet is None:
+                            witness.reply(line)
+                        else:
+                            quiet.timed(witness.reply, line)
+                writer.write(line)
+                await writer.drain()
+        except (ConnectionError, asyncio.LimitOverrunError, ValueError):
+            pass
+        finally:
+            # A client half-close does not preclude replies.
+            if not upward and quiet is not None and quiet is self.observer:
+                witness.closed()
+            writer.close()
+
     def serve(self):
         asyncio.set_event_loop(self.loop)
-
-        async def pipe(reader, writer, upward, witness):
-            try:
-                while line := await reader.readline():
-                    if upward:
-                        self.sent += len(line)
-                        try:
-                            request = json.loads(line)
-                        except ValueError:
-                            request = {}
-                        op = request.get('op', '?')
-                        if witness is not None and witness.start is self.observer:
-                            witness.request(request)
-                        del request
-                        self.ops[op] = self.ops.get(op, 0) + 1
-                        if os.environ.get('SS_TAP_LOG'):
-                            with open(os.environ['SS_TAP_LOG'], 'a') as log:
-                                log.write(line.decode(errors='replace')[:300])
-                    else:
-                        self.read += len(line)
-                        self.lines += 1
-                        if witness is not None and witness.start is self.observer:
-                            witness.reply(line)
-                    writer.write(line)
-                    await writer.drain()
-            except (ConnectionError, asyncio.LimitOverrunError, ValueError):
-                pass
-            finally:
-                writer.close()
 
         async def client(reader, writer):
             witness = self.observer.connection() if self.observer is not None else None
             up_reader, up_writer = await asyncio.open_unix_connection(self.daemon, limit=64 << 20)
-            await asyncio.gather(pipe(reader, up_writer, True, witness), pipe(up_reader, writer, False, witness))
+            await asyncio.gather(self.pipe(reader, up_writer, True, witness),
+                                 self.pipe(up_reader, writer, False, witness))
 
         async def main():
             await asyncio.start_unix_server(client, self.path, limit=64 << 20)
@@ -104,11 +122,14 @@ class Tap:
     def counts(self):
         return dict(self.ops), self.sent, self.read
 
-    def observe(self, observer):
+    def observe(self, observer, mark=None):
         """Switch observation of new connections at an exact count boundary."""
         boundary = Future()
+        queued = time.monotonic_ns()
 
         def switch():
+            if mark is not None:
+                mark(time.monotonic_ns() - queued)
             self.observer = observer
             boundary.set_result(self.counts())
 
@@ -250,6 +271,8 @@ def window(args, bench):
     """One quiet lead's Sonny while every task in the fleet runs turns."""
     bench.create(['quiet.lead'])
     tap = Tap(bench.socket, bench.tmp / 'tap.sock')
+    quiet = Quiet(tap)
+    tap.observe(quiet)
     env = {**bench.env, 'TERM': 'xterm-256color', 'AGENT_STORE': str(bench.store),
            'AGENT_SOCKET': str(tap.path)}
     screen = Screen([str(bench.sonny), '--store', str(bench.store), '--socket', tap.path,
@@ -257,19 +280,20 @@ def window(args, bench):
                     env, bench.out)
     try:
         opened = screen.settle()
-        # What it reads as it opens is done before the window is counted.
+        # Keep the original delay. It does not prove opening reads are over.
         time.sleep(2)
         screen.check('as the window opened')
-        ops, sent, read = tap.counts()
+        ops, sent, read = tap.observe(quiet, quiet.begin)
         drawn = screen.drawn
         sampler = Sampler(screen.pid)
-        load = bench.load(args.idle_s, with_lookout=False)
+        load = bench.load(args.idle_s, with_lookout=False, batch_done=quiet.batch)
         stats = sampler.done()
         screen.check('while the fleet ran')
-        after_ops, after_sent, after_read = tap.counts()
+        after_ops, after_sent, after_read = tap.observe(None, quiet.end)
         seconds = stats['seconds']
         asked = {op: n - ops.get(op, 0) for op, n in after_ops.items() if n - ops.get(op, 0)}
         return {'open_s': opened, 'seconds': seconds, 'fleet_turns': load['submitted_turns'],
+                'socket': quiet.report(),
                 'cpu_ms_per_s': round(1000 * stats['cpu_s'] / seconds, 2),
                 'peak_rss_mib': stats['peak_rss_mib'],
                 'requests_per_s': round(sum(asked.values()) / seconds, 2), 'requests': asked,

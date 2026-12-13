@@ -628,6 +628,63 @@ the Python interpreter's SQLite version, which can differ from the daemon's
 bundled SQLite. This is a plan check, not a runtime timing benchmark. Open a
 copy of a store once with the current binary to migrate it before auditing.
 
+## The quiet window's socket
+
+In `bench.sonny_screen`, “quiet” means the fleet's turns belong to other
+agents. The screen still counts **all** requests and socket bytes from
+after the opening CPU lull, two seconds and the window check (O) through the
+check after the load and sampler (E). Neither check proves the window has
+finished opening. The existing Perf comparison still uses those full counts
+and the sampler's duration. Keep both rounds, including unmatched workloads,
+warnings and incomplete diagnostics.
+
+The additional `window.socket` record uses the same Tap. These are bytes of
+lines intercepted at the proxy, including LF, before forwarding, not disk I/O
+or evidence that the client consumed them. A line belongs to the interval
+in which the proxy counted it, not when its first byte arrived. Marks and
+lines are ordered by the proxy loop, even when timestamps tie. Each link
+matches its own request IDs. The record separates replies (including errors)
+to earlier and new requests from notifications. A follow response does not
+mean its stream is live. Categories use only fixed labels, never the names,
+IDs or message contents. Successful replies over 16 KiB are counted by the
+daemon's canonical envelope prefix and line ending, not by decoding their
+bodies; `prefix_only` counts these from launch. This assumes the daemon's
+own encoding (one field per key), not arbitrary input or body validation.
+Event labels describe explicit `following` or, absent that, the marker or
+source bot; a source alone does not identify a subscription.
+For decoded `related` notifications, the fixed `related.margin_ready` bucket
+counts `data.kind == "sonny.margin.ready"`; the mutually exclusive
+`related` bucket counts the rest. The host can write this marker even on
+histories with no margin calls. Count each delivery, not distinct relations.
+Neither a marker nor a `relate` or `relations` reply proves which process
+originated a change or whether the indirect work is over. Large events
+outside the decode limit remain unclassified and invalidate the split.
+
+`to_drain` ends **after** the final reply to requests outstanding at O (D).
+If there were none, D is O. `after_drain` is the remainder through E, not
+a new run or an idle guarantee. Later traffic, including events and further
+requests, counts wherever it falls. Missing or ambiguous matches, invalid
+framing, a tracking overflow (4,096 pending), failed count reconciliation
+or no remaining interval leave the split unavailable. Retain the original
+totals, reasons and pending counts at both ends; an outstanding opening
+request is censored at E, not assigned a zero wait.
+
+Compare totals alongside elapsed times. Later D selects a shorter, different
+mix of work. Each batch spans the existing submission through the paged poll
+that saw no running or queued tasks, or timed out. `past_idle_poll` counts
+accepted submissions that passed this observation, not individual successful
+turns. Compare offered, accepted and observed work; never assign batches
+crossing D to either side. Above 1,024 batches only totals are kept.
+Derive request and sent-byte rates from each interval's totals and elapsed
+nanoseconds. The socket and CPU sampler have different boundaries. Report
+Sonny CPU and RSS for the full sample only. Observer thread CPU and total
+and maximum hook wall time include launch through E, excluding ordinary
+Tap request parsing and forwarding. Inspect these and both mark queue
+delays: classification can delay forwarding
+and shift both the opening boundary and fleet throughput. These costs do not
+bound indirect scheduling effects. Do not infer a timing change from the
+diagnostic without a matched observer-on/off calibration.
+
 ## Store growth
 
 A plan check cannot see a read that is indexed and still walks more rows as
