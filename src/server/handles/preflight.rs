@@ -47,8 +47,8 @@ impl Inner {
         let missed = self.captures.skipped.remove(&device);
         if let Some(waiter) = worker {
             // Includes a panic or a task cancelled before it entered.
-            if self.captures.owners.contains_key(&waiter) {
-                self.capture_done(
+            if self.remove_capture(waiter) {
+                self.capture_ready(
                     waiter,
                     Some(Err(agent_runtime::Error::new("disk_workspace_unknown"))),
                 );
@@ -86,11 +86,9 @@ impl Inner {
         self.unline(waiter, device);
         true
     }
-    pub(super) fn capture_done(&mut self, waiter: Waiter, result: Option<CapturedResult>) {
-        if self.remove_capture(waiter) {
-            self.captures.results.push((waiter, result));
-            self.sooner.notify_one();
-        }
+    pub(super) fn capture_ready(&mut self, waiter: Waiter, result: Option<CapturedResult>) {
+        self.captures.results.push((waiter, result));
+        self.sooner.notify_one();
     }
     pub(super) fn capture_turn(&self) -> bool {
         !self.captures.ready.is_empty() && !self.captures.prefer_sweep
@@ -110,6 +108,13 @@ impl Inner {
 }
 
 impl Handles {
+    #[cfg(test)]
+    pub(in crate::server) fn charged_without_blocking(&self, device: i64) -> bool {
+        self.inner
+            .try_lock()
+            .is_ok_and(|inner| inner.disk_devices.contains(&device))
+    }
+
     pub(in crate::server) fn prepare_disk(
         &self,
         w: Waiter,
@@ -133,7 +138,7 @@ impl Handles {
         if immediate {
             inner.claim_device(device, true);
             Ok(Some(Probe {
-                handles: self.clone(),
+                handles: Arc::downgrade(&self.inner),
                 device,
                 capture: Some(w),
             }))
@@ -151,7 +156,7 @@ impl Handles {
                 (
                     device,
                     Probe {
-                        handles: self.clone(),
+                        handles: Arc::downgrade(&self.inner),
                         device,
                         capture: None,
                     },
@@ -171,7 +176,7 @@ impl Handles {
         Some((
             w,
             Probe {
-                handles: self.clone(),
+                handles: Arc::downgrade(&self.inner),
                 device,
                 capture: Some(w),
             },
@@ -187,7 +192,10 @@ impl Probe {
     /// caller names a different device. Aliases cannot be resolved without
     /// I/O: the shared width remains authoritative in every case.
     pub(in crate::server) fn pin_path(&mut self, path: &Path) -> bool {
-        let mut inner = self.handles.inner.lock().unwrap();
+        let Some(handles) = self.handles.upgrade() else {
+            return false;
+        };
+        let mut inner = handles.lock().unwrap();
         if self
             .capture
             .is_none_or(|w| !inner.captures.owners.contains_key(&w))
@@ -198,11 +206,22 @@ impl Probe {
         inner.captures.paths.insert(path.to_owned(), self.device);
         true
     }
-    pub(in crate::server) fn finish_capture(self, waiter: Waiter, result: CapturedResult) {
-        self.handles
-            .inner
-            .lock()
-            .unwrap()
-            .capture_done(waiter, Some(result));
+    pub(in crate::server) fn finish_capture(self, waiter: Waiter, mut result: CapturedResult) {
+        // A cancelled worker disposes its answer in-place, after dropping
+        // the lock and before returning the lane. A queued grant instead
+        // owns the lane until consumed by registration or cleaned up.
+        if let Some(handles) = self.handles.upgrade() {
+            let mut inner = handles.lock().unwrap();
+            if inner.remove_capture(waiter) {
+                if let Ok(captured) = &mut result
+                    && captured.has_grant()
+                {
+                    captured.keep_lane(self);
+                }
+                inner.capture_ready(waiter, Some(result));
+                return;
+            }
+        }
+        drop(result);
     }
 }

@@ -222,20 +222,21 @@ pub(super) struct ProbeFull;
 /// A running probe keeps its device even across pause and expiry, until
 /// the blocking work really returns. It owns no process or store permit.
 pub(super) struct Probe {
-    handles: Handles,
+    // A fresh zero-wait grant can remain in the completion queue until
+    // the next poll. Never pin the entire registry through its lane.
+    handles: std::sync::Weak<Mutex<Inner>>,
     device: i64,
     capture: Option<Waiter>,
 }
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        let resume = {
-            let mut inner = self.handles.inner.lock().unwrap();
+        if let Some(handles) = self.handles.upgrade() {
+            let mut inner = handles.lock().unwrap();
             inner.release_device(self.device, self.capture);
-            inner.disk_cursor.is_some()
-        };
-        if resume {
-            self.handles.disk_changed();
+            if inner.disk_cursor.is_some() {
+                Handles::disk_changed_locked(&mut inner);
+            }
         }
     }
 }
@@ -317,7 +318,7 @@ impl Handles {
         }
         inner.claim_device(device, false);
         Ok(Some(Probe {
-            handles: self.clone(),
+            handles: Arc::downgrade(&self.inner),
             device,
             capture: None,
         }))
@@ -358,7 +359,10 @@ impl Handles {
     /// New work, or the end of a sweep. Coalesce registrations that
     /// race an in-flight read. Only an occupied queue has a clock.
     pub fn disk_changed(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        Self::disk_changed_locked(&mut self.inner.lock().unwrap());
+    }
+
+    fn disk_changed_locked(inner: &mut Inner) {
         if inner.disk_running {
             inner.disk_again = true;
             return;
@@ -368,7 +372,8 @@ impl Handles {
         }
         let at = now_ms();
         inner.disk_at = Some(at);
-        Self::schedule_locked(&mut inner, &self.sooner, at, Due::Disk);
+        let sooner = inner.sooner.clone();
+        Self::schedule_locked(inner, &sooner, at, Due::Disk);
     }
     pub fn disk_checked(&self, next: Option<u64>) {
         let mut inner = self.inner.lock().unwrap();
@@ -539,7 +544,9 @@ impl Handles {
                     inner.disk_due = true;
                 }
                 Due::Capture(waiter) => {
-                    inner.capture_done(waiter, None);
+                    if inner.remove_capture(waiter) {
+                        inner.capture_ready(waiter, None);
+                    }
                     captures += 1;
                 }
                 Due::Command(serial) => {
@@ -1106,7 +1113,13 @@ impl Handles {
         inner.by_process.clear();
         inner.by_session.clear();
         inner.retained.clear();
-        std::mem::take(&mut inner.reads)
+        inner.disk_cursor = None;
+        let reads = std::mem::take(&mut inner.reads);
+        // Revoke producers while locked, but never close a grant here.
+        let captures = std::mem::take(&mut inner.captures);
+        drop(inner);
+        drop(captures);
+        reads
     }
 
     /// Release what a waiter holds: its share of retained results, and its

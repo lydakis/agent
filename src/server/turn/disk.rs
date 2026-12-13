@@ -103,7 +103,69 @@ pub(in crate::server) struct Captured {
     folder: DiskDirectory,
     authority: Vec<u8>,
     environment: Vec<u8>,
-    measured: Option<Grant>,
+    measured: Option<PendingGrant>,
+}
+
+impl Captured {
+    pub(in crate::server) fn has_grant(&self) -> bool {
+        self.measured.is_some()
+    }
+    pub(in crate::server) fn keep_lane(&mut self, lane: Probe) {
+        self.measured.as_mut().expect("a zero-wait grant").lane = Some(lane);
+    }
+}
+
+/// A late success owns descriptors and may own a sandbox hold. Before
+/// handoff it is already on a blocking worker. After handoff keep that
+/// lane charged through disposal, even if the run loop is shutting down.
+struct PendingGrant {
+    grant: Option<Grant>,
+    lane: Option<Probe>,
+    #[cfg(test)]
+    observer: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PendingGrant {
+    fn new(grant: Grant) -> Self {
+        Self {
+            grant: Some(grant),
+            lane: None,
+            #[cfg(test)]
+            observer: None,
+        }
+    }
+
+    fn take(mut self) -> Grant {
+        self.grant.take().expect("one handoff")
+    }
+}
+
+impl Drop for PendingGrant {
+    fn drop(&mut self) {
+        let Some((mut disk, sandbox)) = self.grant.take() else {
+            return;
+        };
+        #[cfg(test)]
+        let observer = self.observer.take();
+        let dispose = move || {
+            #[cfg(test)]
+            if let Some(observe) = observer {
+                observe();
+            }
+            if let Some(held) = disk.held.take() {
+                held.release();
+            }
+            drop((disk, sandbox));
+        };
+        if let Some(lane) = self.lane.take() {
+            tokio::task::spawn_blocking(move || {
+                dispose();
+                drop(lane);
+            });
+        } else {
+            dispose();
+        }
+    }
 }
 
 pub(in crate::server) fn expired(
@@ -182,7 +244,7 @@ impl Lifts {
                     folder,
                     authority,
                     environment,
-                    measured,
+                    measured: measured.map(PendingGrant::new),
                 }))
             };
             let result = read();
@@ -229,7 +291,10 @@ impl Lifts {
             environment,
         };
         let (grant, sandbox) = match measured {
-            Some((disk, sandbox)) => (Some(disk), sandbox),
+            Some(pending) => {
+                let (disk, sandbox) = pending.take();
+                (Some(disk), sandbox)
+            }
             None => (None, None),
         };
         let (parent, call) = (parent.to_owned(), call_id.to_owned());
