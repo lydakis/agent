@@ -132,3 +132,63 @@ class QuietTests(unittest.TestCase):
         self.assertEqual(r['work']['before']['accepted'], 9)
         self.assertEqual(r['work']['after']['accepted'], 10)
         self.assertEqual(r['work']['total']['past_idle_poll'], 29)
+
+    def test_overlong_load_has_totals_without_any_claim_of_a_split(self):
+        self.q.begin()
+        for i in range(1030):
+            self.q.batch(i, i + 1, 2, 1, True)
+        r = self.finish()
+        self.assertEqual(r['work']['total']['offered'], 2060)
+        self.assertEqual(r['work']['split_unavailable'], 'capacity')
+
+    def test_an_unclassified_large_event_does_not_count_as_a_reply(self):
+        self.ask(self.a, 1)
+        self.q.begin()
+        self.reply(self.a, b'{"event":"text_delta","data":{"id":1,"result":"' + b'x' * DECODE + b'"}}\n')
+        r = self.finish()
+        self.assertEqual(r['pending_close']['earlier'], 1)
+        self.assertIsNone(r['after_drain'])
+
+
+class TapTests(unittest.TestCase):
+    def test_observation_does_not_change_forwarding_or_counts(self):
+        import asyncio
+        from bench.sonny_screen import Tap
+
+        class Writer:
+            def __init__(self):
+                self.lines = []
+
+            def write(self, line):
+                self.lines.append(line)
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        async def relay(watch):
+            tap = Tap.__new__(Tap)
+            tap.ops, tap.read, tap.lines, tap.sent = {}, 0, 0, 0
+            tap.loop = asyncio.get_running_loop()
+            tap.observer = None
+            q = Quiet(tap) if watch else None
+            await asyncio.to_thread(tap.observe, q)
+            link = q.connection() if q else None
+            up, down = asyncio.StreamReader(), asyncio.StreamReader()
+            wrote, read = Writer(), Writer()
+            up.feed_data(b'{"op":"bots","id":1}\n')
+            up.feed_eof()
+            await tap.pipe(up, wrote, True, link)
+            opened = await asyncio.to_thread(tap.observe, q, q.begin if q else None)
+            down.feed_data(b'{"event":"ready"}\n{"id":1,"result":[]}\n')
+            down.feed_eof()
+            await tap.pipe(down, read, False, link)
+            ended = await asyncio.to_thread(tap.observe, None, q.end if q else None)
+            if q:
+                self.assertEqual(q.report()['original']['bytes'], ended[2] - opened[2])
+                self.assertEqual(q.report()['invalid'], [])
+            return opened, ended, wrote.lines, read.lines
+
+        self.assertEqual(asyncio.run(relay(False)), asyncio.run(relay(True)))
