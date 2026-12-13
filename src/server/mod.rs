@@ -13029,7 +13029,9 @@ mod tests {
                 |_| -> Result<Option<()>> { panic!("unclaimed work consumed") },
             );
             tokio::pin!(claim);
-            assert!(futures_util::poll!(&mut claim).is_pending());
+            use std::task::{Context, Waker};
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(claim.as_mut().poll(&mut cx).is_pending());
             if stage == "disk-pause" {
                 service.registry.end_running();
             } else if stage == "disk-drain" {
@@ -13041,7 +13043,7 @@ mod tests {
             }
             let recorded = service.registry.recorded(Duration::from_secs(10));
             tokio::pin!(recorded);
-            assert!(futures_util::poll!(&mut recorded).is_pending());
+            assert!(recorded.as_mut().poll(&mut cx).is_pending());
             gate.send(()).unwrap();
             held.await.unwrap();
             assert!(claim.await.unwrap().is_none());
