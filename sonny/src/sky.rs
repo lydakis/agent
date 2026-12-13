@@ -816,6 +816,8 @@ pub struct View {
     centre: Option<String>,
     /// The star picked with the arrows, to centre on with Enter.
     pick: Option<String>,
+    detail: Option<Box<crate::work::Detail>>,
+    last_height: usize,
     /// Where the last card drew each agent, and the person: what a click
     /// there centres on.
     hits: Vec<Hit>,
@@ -1296,6 +1298,8 @@ impl View {
             models: false,
             centre: None,
             pick: None,
+            detail: None,
+            last_height: 0,
             hits: Vec::new(),
             person: Glide::default(),
             moved: None,
@@ -1331,6 +1335,7 @@ impl View {
     /// Stop following while the view is put aside, so nothing piles up
     /// unread.
     pub fn pause(&mut self) {
+        self.detail = None;
         self.paused = true;
         self.task.abort();
         self.scans = None;
@@ -1347,6 +1352,7 @@ impl View {
     }
 
     fn restart(&mut self) {
+        self.detail = None;
         self.task.abort();
         self.scans = None;
         let (send, feed) = Feeder::with_wake(self.wake.clone());
@@ -1768,7 +1774,10 @@ impl View {
                     }
                 }
                 Feed::Ready => (self.live, self.ready) = (true, true),
-                Feed::Down(why) => self.down = Some(why),
+                Feed::Down(why) => {
+                    self.detail = None;
+                    self.down = Some(why)
+                }
             }
         }
         // The tape let go of what had not played: the replay starts again
@@ -3687,8 +3696,15 @@ impl View {
         shown
     }
 
+    pub fn inspecting(&self) -> bool {
+        self.detail.is_some()
+    }
+
     /// The agent whose star is picked, which Enter goes to.
     pub fn picked(&self) -> Option<&str> {
+        if self.detail.is_some() {
+            return None;
+        }
         self.pick.as_deref()
     }
 
@@ -3728,6 +3744,39 @@ impl View {
     /// of, or the key isn't the sky's.
     pub fn press(&mut self, code: ratatui::crossterm::event::KeyCode) -> bool {
         use ratatui::crossterm::event::KeyCode;
+        if let Some(detail) = &mut self.detail {
+            if code == KeyCode::Tab {
+                return false;
+            }
+            if code == KeyCode::Esc {
+                self.detail = None
+            } else {
+                detail.press(code)
+            }
+            return true;
+        }
+        if code == KeyCode::Char('i')
+            && self.replay.is_none()
+            && self.ready
+            && self.down.is_none()
+            && let Some(name) = self.pick.as_deref()
+            && let Some(index) = self.star(name)
+        {
+            let selected = self.agents[index]
+                .id
+                .zip(self.store_id.as_deref())
+                .zip(self.kept_from.as_ref().and_then(Option::as_deref))
+                .map(|((id, store), file)| (id, store, file));
+            self.detail = Some(crate::work::Detail::open(
+                &self.socket,
+                &self.resolved,
+                self.wake.clone(),
+                name,
+                selected,
+                self.last_height,
+            ));
+            return true;
+        }
         let now = Instant::now();
         if let Some(replay) = &mut self.replay {
             match code {
@@ -3855,6 +3904,10 @@ impl View {
     fn card_at(&mut self, now: Instant, cols: usize, rows: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         self.hits.clear();
+        self.last_height = rows;
+        if let Some(detail) = &mut self.detail {
+            return detail.lines(cols, rows);
+        }
         // The sky opens whole: until who is here, what they did, what they
         // hold and what they ask are all read, one quiet line, and laid out
         // once, so no star moves for what was only late. A follow lost on
@@ -5890,7 +5943,8 @@ const OPENING: Duration = Duration::from_millis(4);
 /// How long `sonny sky` waits before following a daemon that went again.
 const RETRY: Duration = Duration::from_secs(3);
 /// What the keys do in `sonny sky`.
-const KEYS: &str = "↑↓←→ pick · c center · m models · r replay · z zen · ? legend · esc close";
+const KEYS: &str =
+    "↑↓←→ pick · i work · c center · m models · r replay · z zen · ? legend · esc close";
 /// A replay's keys, in the title's place.
 pub const REPLAY_KEYS: &str = "space pause · ←→ step · [ ] speed · esc back";
 
@@ -6056,6 +6110,7 @@ impl ratatui::widgets::Widget for &mut View {
         let width = area.width as usize;
         let mut head = vec![Span::raw(" "), Span::raw("sky").bold()];
         let mut keys = match self.replay {
+            _ if self.inspecting() => "esc back".to_owned(),
             Some(_) => REPLAY_KEYS.to_owned(),
             None => KEYS.to_owned(),
         };
@@ -6081,7 +6136,7 @@ impl ratatui::widgets::Widget for &mut View {
             buf.set_line(area.x + 1, area.y + 2 + at as u16, &line, area.width - 1);
         }
         // Zen keeps the sky alone.
-        if self.zen {
+        if self.zen || self.inspecting() {
             return;
         }
         // The footer's own margin, one column less, as the title's.
@@ -6917,6 +6972,16 @@ mod tests {
         assert_eq!(order.len(), 200_000);
         assert!(places.iter().all(Option::is_some));
         assert_eq!(order.last(), Some(&(199_999, 199_999)));
+    }
+
+    #[tokio::test]
+    async fn a_replay_does_not_read_a_live_work_detail() {
+        let (mut view, _send) = view();
+        view.ready = true;
+        view.pick = Some("shop.lead".into());
+        view.replay = Some(Replay::new(1, &view.socket));
+        view.press(ratatui::crossterm::event::KeyCode::Char('i'));
+        assert!(view.detail.is_none());
     }
 
     fn view() -> (View, Feeder) {
@@ -8466,6 +8531,16 @@ mod tests {
         assert_eq!(view.pick.as_ref(), Some(&first));
         let listed = text(&view.card(40, 12));
         assert!(listed.contains(&short(&first)), "{listed}");
+        // A selected row without an id cannot transfer the pick to a
+        // same-named successor, even by pressing Enter behind the page.
+        assert!(view.press(KeyCode::Char('i')));
+        assert!(text(&view.card(40, 12)).contains("Work"));
+        assert!(view.inspecting());
+        assert!(!view.press(KeyCode::Tab));
+        assert_eq!(view.picked(), None);
+        assert!(view.press(KeyCode::Enter));
+        assert!(view.press(KeyCode::Esc));
+        assert_eq!(view.picked(), Some(first.as_str()));
     }
 
     #[tokio::test]

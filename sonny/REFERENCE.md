@@ -193,6 +193,7 @@ Press `/projects` (or `←` on an empty composer) to browse all projects in plac
 - A muted `superlead` or `superfan` beside the title shows the selected lead profile. The label gives way to the name and counts on a narrow screen. An untitled named lead reads `shop superfan ops`; its name is still `shop.lead.ops`.
 - A project is a folder's own lead (`shop.lead`). A folder's other leads (`shop.lead.billing`), whatever made them, are listed apart under `▸ N other leads`, between the projects and the idle fold; folded by default, opened and closed like the idle fold, with those quiet for 7+ days folded inside it to `▸ N idle leads`.
 - **Keys:** `↑`/`↓` select, `Enter`/`→` open lead, `←` jump to parent project, `Ctrl+F` filter, `Esc` return.
+- **Work:** `i` on a lead or pin, outside Find, inspects just that agent, as `i` does in the live sky. Use `↑`/`↓` and `i` on a child to see its work, even an unpinned agent reused for a different job. `→` reads another page where available. `Esc` returns to the original list; `Enter` on that list opens the agent as before.
 - **Pinned agents:** `/pin` in any agent's window (or `p` on a project's row, or on an agent picked in the pane's list) pins it at the top of Projects, numbered; `←` then its number (`1`–`9`) opens it from anywhere. The same again unpins; nine at most.
 - **Fast switching inside a project (empty composer):**
   - `Alt+←` / `Alt+→` (or `Ctrl+←` / `Ctrl+→`): step through agents in this project.
@@ -1521,6 +1522,28 @@ reviewer = "model"      # model, you, or none (refuse without asking)
 
 ![An approval in words: Run git push origin main outside the sandbox?, the agent's reason and the command muted under it](../docs/sonny/approval-words.png)
 
+### Work snapshot
+
+This is a read, not a subscription or permission to act. Leave and inspect
+again to refresh. The title records the task's original purpose, not a
+claim about today's work. A plan step is evidence from the running or last
+turn only, shown when a recent successful plan names one step in progress.
+A missing or clipped source means unknown. Wait handles name what was
+requested, not which results the agent used. Board samples check recorded
+takes against the thread; boards record a name and id, not a store identity.
+Direct children are agents this agent made, not necessarily helpers. Counts
+describe only the displayed sample. A running turn can itself be waiting.
+
+Agents with the usual Sonny tools can inspect one named agent with
+`agent_work({agent:"shop.audit"})`, also as `tools.agent_work` in a script.
+Pass the returned `subject` as `expect` to guard a later read. For a child
+use the same store and identity and the child's `bot_id`. Request 1–32
+children with `limit` (default 12); pass `next` as `after` with `expect`.
+Each page is a fresh read. A partial page with `limited:true` can't advance
+without exposing an excluded name. The tool shares neither raw dialogue
+nor tool output. It requires history and agent listing access; board data
+also requires the commons. The normal listing is unchanged.
+
 ### `/status` — Project task monitor
 
 Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, low `/tmp` space or inodes, unseen `/background` failures).
@@ -1569,6 +1592,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
 - **Live animations:** Blue/magenta sparks for messages, cyan twinkles for tool calls, ripples for commons posts, red/yellow streaks for reviewer denials/handoffs, rim ticks for schedules, yellow cord + rings for `/pause`, and occasional haikus from the busiest agent (`[sonny] sky_haikus = false` disables).
 - **Keys:** `↑↓←→` + `Enter` (or click) center on any agent, `m` color by model, `z` zen sky, `?` legend + stats, `r` replay past hour (`Space` pause, `←`/`→` step, `[`/`]` speed up to 512×), `Esc` unfocus/exit.
+
+- In live Sky, including the compact list and `sonny sky`, `i` on a picked star opens the same [work snapshot](#work-snapshot) as Projects. Replay never consults live work.
 
 ![/sky with states and its chat log](../docs/sonny/sky-states.png)
 
