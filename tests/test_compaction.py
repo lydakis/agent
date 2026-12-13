@@ -559,10 +559,25 @@ class CompactionTests(ModelFixture):
                 for n in range(2):
                     self.run_turn(client, 'Bob', n, str(n) * 300)
                 self.requests()
-                self.model.compaction_refusals = 64
+                # Only the final 429 uses this delay. With the default 400 ms
+                # the ordinary call has just 150 ms after refusal to find at
+                # least MIN_PARK left, including recording compaction_failed.
+                # Leave it 1.75 s as in the paced-copy fixture (#1368).
+                self.model.compaction_refusals, self.model.compaction_retry_after = 64, '2'
                 turn = client.request('submit', bot='Bob', request_id='next', prompt='2' * 500)['result']['message']
-                client.receive(lambda m: m.get('event') == 'compaction_failed', timeout=15)
-                client.receive(lambda m: m.get('event') == 'turn_paced' and m.get('turn') == turn)
+
+                def ours(m):
+                    return m.get('bot') == 'Bob' and m.get('turn') == turn
+
+                failed = client.receive(lambda m: ours(m) and m.get('event') == 'compaction_failed', timeout=15)
+                self.assertEqual(failed['data']['error'], 'provider_http_429')
+                # receive also searches saved events. A summary retry's earlier
+                # park is not the ordinary call parking after exhaustion.
+                paced = client.receive(lambda m: ours(m) and m.get('event') == 'turn_paced'
+                                       and m['cursor'] > failed['cursor'])
+                self.assertGreater(paced['data']['resume_at_ms'], 0)
+                self.assertNotIn('blocked', paced['data'])
+                self.assertNotIn('retrying', paced['data'])
                 if restart:
                     client.close(kill=True)
                     client = Client(self.binary, path, self.url)
