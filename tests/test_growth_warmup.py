@@ -68,6 +68,18 @@ class WarmupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'restart'):
             self.host.ready()
 
+    def test_a_rescan_cannot_hide_a_failed_initial_pass(self):
+        for event in ('config_unread', 'pass_incomplete'):
+            with self.subTest(event=event):
+                self.log.unlink(missing_ok=True)
+                self.record.unlink(missing_ok=True)
+                host = Warmup(self.store, 512, home=False)
+                self.record.write_text(self.migrations)
+                self.emit(self.serving, dict(event=event, config=True, error='private'),
+                          {**self.config, 'config': False}, self.config)
+                with self.assertRaisesRegex(RuntimeError, 'incomplete warmup config pass'):
+                    host.ready()
+
     def test_a_reconnect_is_not_an_uninterrupted_warmup(self):
         self.record.write_text(self.migrations)
         self.emit(self.serving, self.config, dict(event='disconnected'))

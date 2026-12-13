@@ -341,6 +341,8 @@ class Warmup:
                 self.owner = serving
             elif event in ('disconnected', 'follow_refused', 'daemon_gone', 'already_serving'):
                 raise RuntimeError('warmup host disconnected')
+            elif event in ('config_unread', 'pass_incomplete'):
+                raise RuntimeError('incomplete warmup config pass')
             elif event == 'pass' and entry.get('config') is True:
                 # The fixture's turns have all finished. A busy agent would
                 # leave work on the next config tick; a no-op is fine.
