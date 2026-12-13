@@ -194,10 +194,25 @@ pub fn ask(asked: &Ask, rows: &[Row]) -> Result<Picked, String> {
         _ => None,
     };
     if let Some(answer) = answer {
-        println!("{BOLD}{}{RESET} {answer}", asked.title);
+        let columns = crate::term::size().map_or(80, |s| s.columns as usize);
+        println!("{}", folded(asked.title, &answer, columns));
     }
     let _ = std::io::stdout().flush();
     picked
+}
+
+/// The one line a pick folds into, cut to the terminal's width so going
+/// back a step always takes exactly one row with it.
+fn folded(title: &str, answer: &str, columns: usize) -> String {
+    let line = clip(&format!("{title} {answer}"), columns.saturating_sub(1));
+    let at = title.len().min(line.len());
+    let at = if line.is_char_boundary(at) {
+        at
+    } else {
+        line.len()
+    };
+    let (title, answer) = line.split_at(at);
+    format!("{BOLD}{title}{RESET}{answer}")
 }
 
 /// Asks `title` over `rows`, each ticked or not as `ticked` says, Space
@@ -738,6 +753,18 @@ mod tests {
                 "No agent models are listed.",
                 "type PROVIDER/MODEL, or read…"
             ]
+        );
+    }
+
+    #[test]
+    fn a_folded_answer_is_one_row() {
+        let answer = "~/Code/a-projects-folder-with-a-long-name";
+        let line = plain(&[folded("Projects folder", answer, 44)]).remove(0);
+        assert_eq!(line, "Projects folder ~/Code/a-projects-folder-w…");
+        assert_eq!(line.chars().count(), 43);
+        assert_eq!(
+            folded("Projects folder", "~/Code", 44),
+            "\x1b[1mProjects folder\x1b[0m ~/Code"
         );
     }
 
