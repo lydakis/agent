@@ -652,6 +652,10 @@ Both intervals and the measured lead step report item and lineage statement
 counts as `[runs, VM steps, most steps in one run]`. The tap sees the
 window's connections, not the companions' direct connections. The SQL
 counter sees both; a statement shape does not identify its caller.
+The tap and SQL snapshots are not atomic. In particular, the lead's
+SQL interval starts at the end of Projects, including the down arrow and
+the next half second. Its window request and byte counts start at Enter.
+The lead's display time ends when the conversation shows, before settling.
 
 This separation matters: [a hosted run](https://github.com/lydakis/agent/actions/runs/49047954316/job/150869831015)
 counted 12,157,037 steps switching leads on the store axis, including
@@ -662,6 +666,8 @@ the growth, or explain the extra 403,025 window bytes compared with the
 
 The next window is **warmed**, not another cold start. A fresh tool host
 must report a config pass over every fixture bot, none busy or failed.
+The transition records each such pass, including how many agents needed
+configuring (zero is valid).
 Independently the store must record its migrations: asks and flags,
 margin, tool sets, retired question files and, when the host has a home,
 reactions. Update the witness when these retire. Missing evidence after

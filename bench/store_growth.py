@@ -304,7 +304,7 @@ class Warmup:
         if home:  # tool_host::follow_config imports reactions only with HOME.
             self.required.add('reaction-relations')
         self.missing = self.required
-        self.config = None
+        self.passes = []
         self.owner = None
 
     def ready(self):
@@ -323,7 +323,7 @@ class Warmup:
         if len(raw) == 1 << 20:
             raise RuntimeError('warmup host evidence reached 1 MiB')
         serving = None
-        self.config = None
+        self.passes = []
         for line in raw.split(b'\n')[:-1]:
             try:
                 entry = json.loads(line)
@@ -346,12 +346,13 @@ class Warmup:
             elif event == 'pass' and entry.get('config') is True:
                 # The fixture's turns have all finished. A busy agent would
                 # leave work on the next config tick; a no-op is fine.
-                counts = {key: entry.get(key) for key in ('read', 'bots', 'busy', 'failed')}
+                counts = {key: entry.get(key) for key in ('read', 'bots', 'busy', 'failed', 'configured')}
                 if (not serving or any(type(n) is not int for n in counts.values())
-                        or counts != dict(read=self.bots, bots=self.bots, busy=0, failed=0)):
+                        or counts['read'] != self.bots or counts['bots'] != self.bots
+                        or counts['busy'] or counts['failed'] or not 0 <= counts['configured'] <= self.bots):
                     raise RuntimeError('incomplete warmup config pass')
-                self.config = counts
-        return raw.endswith(b'\n') and self.config is not None and not self.missing
+                self.passes.append(counts)
+        return raw.endswith(b'\n') and bool(self.passes) and not self.missing
 
     def finish(self, name, counted, began, original, limit=120):
         # The count socket drains at each read. Retain both disjoint
@@ -369,7 +370,7 @@ class Warmup:
             complete = True
         finally:
             transition = warm_sample(counted(), time.monotonic() - edge)
-            transition.update(complete=complete, config=self.config, missing=sorted(self.missing))
+            transition.update(complete=complete, passes=self.passes, missing=sorted(self.missing))
             print(f'{name} warmup transition: {json.dumps(transition, sort_keys=True)}', flush=True)
         return dict(first=cold, transition=transition)
 

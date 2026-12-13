@@ -48,7 +48,8 @@ class WarmupTests(unittest.TestCase):
         self.assertTrue(self.host.ready())
 
     def test_a_failed_busy_or_incomplete_pass_is_not_steady_state(self):
-        for change in (dict(bots=511, read=511), dict(read=511), dict(failed=1), dict(busy=1)):
+        for change in (dict(bots=511, read=511), dict(read=511), dict(failed=1), dict(busy=1),
+                       dict(configured=-1), dict(configured=513), dict(configured=None)):
             with self.subTest(change=change):
                 self.log.unlink(missing_ok=True)
                 self.record.unlink(missing_ok=True)
@@ -87,7 +88,7 @@ class WarmupTests(unittest.TestCase):
             self.host.ready()
 
     def test_first_window_and_late_steps_are_never_subtracted_from_measured_start(self):
-        self.emit(self.serving, self.config)
+        self.emit(self.serving, self.config, {**self.config, 'configured': 8})
         self.record.write_text(self.migrations)
         counter = Mock(side_effect=[{'a': [3, 80, 33]}, {'a': [1, 11, 11]}, {'a': [1, 12, 12]}])
         with patch('builtins.print'):
@@ -96,6 +97,7 @@ class WarmupTests(unittest.TestCase):
         self.assertEqual(result['first']['bytes'], 200)
         self.assertEqual(result['transition']['steps'], 11)
         self.assertTrue(result['transition']['complete'])
+        self.assertEqual([row['configured'] for row in result['transition']['passes']], [0, 8])
         self.assertEqual(counter(), {'a': [1, 12, 12]})
 
     def test_a_timeout_preserves_both_phases_without_logging_payloads(self):
