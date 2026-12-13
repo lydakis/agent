@@ -274,6 +274,18 @@ pub(super) fn project_waits(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Consume in the registration savepoint or clear when the guarded
+/// step fails before it. An absent marker never authorizes a process.
+pub(super) fn clear_preflight(conn: &Connection, turn: i64, id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "DELETE FROM disk_preflight WHERE audit=(
+        SELECT audit FROM steps WHERE turn=? AND call_id=?)",
+        )?
+        .execute(params![turn, id])?
+        == 1)
+}
+
 impl Database {
     /// Read in the first decision job, before any gate or path lookup.
     /// Closing even a lifted call's owner revokes this generation.
@@ -319,6 +331,7 @@ impl Database {
         turn: i64,
         parent: &str,
         call: &str,
+        step: &str,
         limits: agent_client::disk::Limits,
         request: DiskCommand,
         approval: Option<u64>,
@@ -340,13 +353,12 @@ impl Database {
         {
             return fail("disk_not_started");
         }
-        let id = self.step_process_start(
-            turn,
-            parent,
-            call,
-            ProcessKind::Background,
-            &request.command,
-        )?;
+        let tx = Quick::savepoint(&self.conn)?;
+        if !clear_preflight(&tx, turn, step)? {
+            return fail("disk_not_started");
+        }
+        let id = self.register_process(turn, Some(parent), call, "background", &request.command)?;
+        tx.commit()?;
         Ok((
             id,
             DiskRun {
@@ -367,6 +379,7 @@ impl Database {
         turn: i64,
         parent: &str,
         call: &str,
+        step: &str,
         limits: agent_client::disk::Limits,
         root: &DiskDirectory,
         folder: &DiskDirectory,
@@ -374,6 +387,7 @@ impl Database {
         launch_until: Option<u64>,
         generation: i64,
         expected_hold: u64,
+        held_until: u64,
         budget: usize,
     ) -> Result<(i64, u64)> {
         let bot = self.disk_owner(turn, generation, expected_hold)?;
@@ -390,14 +404,18 @@ impl Database {
         );
         let size = root.len() + folder.len() + limits.len() + body.len() + name.len();
         let now = epoch_ms() as u64;
-        let held_until = now.saturating_add(bot.settings.hold_ms());
+        // The hold began before capture. Neither enqueue nor restart
+        // gives the command another hold.
+        if held_until > now.saturating_add(expected_hold) {
+            return fail("disk_authority_changed");
+        }
         let approval = launch_until.is_some_and(|at| at <= held_until);
         let expires = held_until.min(launch_until.unwrap_or(u64::MAX));
         if expires <= now {
             return fail(if approval {
                 "approval_expired"
             } else {
-                "disk_not_started"
+                "disk_hold_expired"
             });
         }
         let tx = Quick::savepoint(&self.conn)?;
@@ -410,6 +428,9 @@ impl Database {
             )? == 0
         {
             return fail("capacity_exhausted");
+        }
+        if !clear_preflight(&tx, turn, step)? {
+            return fail("disk_not_started");
         }
         let id = self.register_process(turn, Some(parent), call, "disk", &request.command)?;
         tx.execute(

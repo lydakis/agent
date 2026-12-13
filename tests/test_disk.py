@@ -112,6 +112,8 @@ class DiskTests(ModelFixture):
         step = dict(bot='Build', turn=turn, call_id='script-0')
         self.guarded(client, turn, 'queued')
         self.guarded(client, turn, 'before')
+        self.assertEqual(client.request('step_result', **step, step='queued', output='not the daemon')['error'],
+                         'no_allowed_step')
         client.close(kill=True)
         with closing(sqlite3.connect(self.store)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM disk_preflight').fetchone(), (0,))

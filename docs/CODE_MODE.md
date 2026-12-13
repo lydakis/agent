@@ -1129,8 +1129,11 @@ the volume, and converts [its settings](LOOKOUT.md#disk-pressure) into
 `min_free_bytes = resume_bytes`,
 `bytes_per_active = resume_bytes - critical_bytes`, and an optional
 `max_parallel` cap. Without a cap it uses the full computed headroom.
-The agent's hold time bounds launch, not execution: zero tries once,
-and a shorter approval lifetime wins. Saturation can prevent launch
+Sonny measures the volume before sending the request. That host-side
+measurement is outside the daemon’s hold and can itself stall. Once
+allowed, the daemon counts directory capture against a positive hold.
+Zero tries once without waiting for capacity, not a time limit on an
+OS call. A shorter approval lifetime wins. Saturation can prevent launch
 before that deadline. Only a confirmed `ran:false` means nothing ran;
 do not repeat an unknown command. Use `stop_process` to cancel a queued
 handle even during a pause. Subsequent edits affect new commands, not existing waits. Unmarked work

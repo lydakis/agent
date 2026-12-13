@@ -6,6 +6,8 @@
 //! What waits here has no task or timer of its own: every deadline, a
 //! wait's and a waiting step's, is one entry in this registry's schedule,
 //! which the service's run loop sleeps on.
+mod preflight;
+
 use agent_runtime::{
     Result, fail_with,
     output::Output,
@@ -140,6 +142,7 @@ enum Due {
     Lifted(i64),
     Disk,
     DiskExpiry,
+    Capture(Waiter),
     Command(u64),
 }
 struct Retained {
@@ -181,6 +184,7 @@ struct Inner {
     // worker. Keep the cursor, never a task or permit waiting for room.
     disk_devices: BTreeSet<i64>,
     disk_cursor: Option<(i64, i64)>,
+    captures: preflight::Captures,
     // The earliest expiry is independent of a slow or paused sweep.
     disk_deadline: Option<u64>,
     disk_expired: bool,
@@ -220,13 +224,14 @@ pub(super) struct ProbeFull;
 pub(super) struct Probe {
     handles: Handles,
     device: i64,
+    capture: Option<Waiter>,
 }
 
 impl Drop for Probe {
     fn drop(&mut self) {
         let resume = {
             let mut inner = self.handles.inner.lock().unwrap();
-            inner.disk_devices.remove(&self.device);
+            inner.release_device(self.device, self.capture);
             inner.disk_cursor.is_some()
         };
         if resume {
@@ -297,23 +302,32 @@ impl Handles {
     ) -> std::result::Result<Option<Probe>, ProbeFull> {
         let mut inner = self.inner.lock().unwrap();
         if inner.disk_devices.contains(&device) {
+            if cursor.is_some() {
+                inner.captures.skipped.insert(device);
+            }
             return Ok(None);
         }
-        if inner.disk_devices.len() >= self.disk_width {
+        if inner.disk_devices.len() >= self.disk_width
+            || (inner.disk_devices.len() + 1 == self.disk_width && inner.capture_turn())
+        {
             if let Some(cursor) = cursor {
                 inner.disk_cursor = Some(cursor);
             }
             return Err(ProbeFull);
         }
-        inner.disk_devices.insert(device);
+        inner.claim_device(device, false);
         Ok(Some(Probe {
             handles: self.clone(),
             device,
+            capture: None,
         }))
     }
 
     pub(super) fn disk_cursor(&self) -> Option<(i64, i64)> {
-        self.inner.lock().unwrap().disk_cursor.take()
+        let mut inner = self.inner.lock().unwrap();
+        let cursor = inner.disk_cursor.take();
+        inner.captures.resuming = cursor.is_some();
+        cursor
     }
 
     /// Insert only an earlier expiry. An old wake after cancellation or
@@ -359,6 +373,10 @@ impl Handles {
     pub fn disk_checked(&self, next: Option<u64>) {
         let mut inner = self.inner.lock().unwrap();
         inner.disk_running = false;
+        inner.captures.resuming = false;
+        if inner.has_capture(self.disk_width) {
+            self.sooner.notify_one();
+        }
         let next = if std::mem::take(&mut inner.disk_again) {
             Some(now_ms())
         } else {
@@ -459,7 +477,10 @@ impl Handles {
         loop {
             let next = {
                 let inner = self.inner.lock().unwrap();
-                if !inner.stepped.is_empty() || !inner.ended.is_empty() || !inner.polled.is_empty()
+                if !inner.stepped.is_empty()
+                    || !inner.ended.is_empty()
+                    || !inner.polled.is_empty()
+                    || inner.has_capture(self.disk_width)
                 {
                     return;
                 }
@@ -485,8 +506,10 @@ impl Handles {
     pub fn take_due(&self, now: u64) -> Vec<i64> {
         let mut inner = self.inner.lock().unwrap();
         let mut steps = std::mem::take(&mut inner.stepped);
+        let mut captures = 0;
         while let Some(&(at, due)) = inner.schedule.first()
             && at <= now
+            && captures < agent_runtime::store::PROCESSES_PAGE
         {
             inner.schedule.pop_first();
             match due {
@@ -514,6 +537,10 @@ impl Handles {
                 Due::Disk => {
                     inner.disk_at = None;
                     inner.disk_due = true;
+                }
+                Due::Capture(waiter) => {
+                    inner.capture_done(waiter, None);
+                    captures += 1;
                 }
                 Due::Command(serial) => {
                     inner.commands.remove(&serial);
@@ -1019,8 +1046,15 @@ impl Handles {
     /// Drop a waiter's registration: interrupts, or a session closing.
     pub fn forget(&self, waiter: Waiter) {
         let mut inner = self.inner.lock().unwrap();
+        let resume = inner.remove_capture(waiter)
+            && inner.disk_cursor.is_some()
+            && inner.disk_devices.len() < self.disk_width;
         Self::detach_locked(&mut inner, waiter);
         Self::remove_locked(&mut inner, waiter);
+        drop(inner);
+        if resume {
+            self.disk_changed();
+        }
     }
 
     /// Sessions own only their still-pending requests, not a history of waits.
@@ -1333,10 +1367,37 @@ mod tests {
             h.forget(id);
             drop(worker);
         }
-        h.take_due(1000);
-        assert_eq!(h.take_captures().len(), 256);
+        for _ in 0..2 {
+            h.take_due(1000);
+            assert_eq!(h.take_captures().len(), 128);
+        }
         drop(slow);
         assert!(h.next_capture().is_none());
+    }
+
+    #[test]
+    fn a_sweep_skipped_by_capture_gets_the_next_place_before_its_followers() {
+        let h = Handles::new(mpsc::unbounded_channel().0);
+        let w = h.request_waiter();
+        let lane = h.prepare_disk(w, 1, None, true).unwrap().unwrap();
+        let next = h.request_waiter();
+        h.prepare_disk(next, 1, Some(900), false).unwrap();
+        for _ in 0..3 {
+            assert!(h.probe(1, Some((1, 9))).unwrap().is_none());
+        }
+        h.forget(w);
+        drop(lane);
+        assert!(h.next_capture().is_none());
+        let mut handoffs = h.take_handoffs();
+        assert_eq!(handoffs.len(), 1);
+        let (d, sweep) = handoffs.pop().unwrap();
+        assert_eq!(d, 1);
+        assert!(h.next_capture().is_none());
+        drop(sweep);
+        let (got, lane) = h.next_capture().unwrap();
+        assert_eq!(got, next);
+        h.forget(got);
+        drop(lane);
     }
 
     #[test]

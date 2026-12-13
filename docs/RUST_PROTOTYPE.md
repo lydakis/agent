@@ -271,7 +271,7 @@ A tool call may finish later than the model call that made it. The following ope
 ### Disk admission
 
 `run_step` accepts an optional `disk` object **beside** `arguments` for
-an explicitly background shell (preliminary protocol 143, schema 133). Any client
+an explicitly background shell (preliminary protocol 143, schema 134). Any client
 can provide it. Select `"wait":"hold"` explicitly and give `limits`.
 The four unsigned integer fields in `limits` are required:
 `device` is the working directory's filesystem device number; the other
@@ -300,11 +300,15 @@ If the daemon stops before confirming the enqueue, an unknown step outcome
 is not permission to repeat it. Read `processes` and the turn's history.
 
 The effective bot `hold_ms` bounds the wait to launch, not the command's
-running time. The writer fixes the deadline at registration (five days
-by default), shortened by any earlier approval expiry. Neither rejoining,
+running time. Registration starts once the step is allowed, **before**
+the daemon captures the working directories. It fixes the deadline
+(five days by default), shortened by any earlier approval expiry. The
+writer checks it again when registering the process. Neither rejoining,
 restarting nor changing settings renews it. A concurrent change before
 registration refuses the stale request. With zero hold the command gets
-one immediate attempt: no handle or queued work on a miss
+one immediate attempt: no waiting for a lane, lease or process slot.
+This is not a deadline on an operating system call already in flight.
+A miss leaves no handle or queued work
 (`disk_not_started`, `ran:false`, `retryable:true`). A queued request
 that times out returns `disk_hold_expired` with those flags on its handle.
 Stop a queued handle even while paused with `stop_process` and its owner.
@@ -326,12 +330,32 @@ cannot authorize a launch. A confined command prepares its sandbox and
 shared placeholder locks before either grant. Only a successful spawn
 arms cleanup of files that the command might leave.
 
+Before a handle exists, the step parks on the same schedule under its
+own deadline. No process can start without verified, immutable directory
+identities. A positive hold joins a FIFO per device. An ordered set of
+free devices’ oldest waiters avoids walking a line for a busy one. There
+is one waiter entry and at most one deadline per preparing step, bounded
+by the ordinary step limits. No extra command is kept in the scheduler.
+A sweep and directory capture share the same lanes, rather than keeping
+separate worker pools. A sweep that finds its device being captured gets
+that lane next. At saturation captures and a suspended sweep alternate
+on the last lane. Stopping the step cannot reclaim a worker still inside
+a syscall. Even a wrong device number cannot bypass the shared bound.
+
 A slow sample keeps one device busy, not the sweep. At most one worker
 per device and one per available CPU (at least two lanes and at most
 one 128-entry page) use the existing blocking pool. A full pass resumes
 at the first unexamined device when a lane frees. If all workers stall,
 no fresh grant is promised; deadlines and stops still run independently.
 Different limits on one device are considered in the same finite pass.
+
+Schema 134 adds a preflight marker keyed by the audit row. The step’s
+arguments are written at allowance, not duplicated in the marker. The
+same transaction that registers a process consumes its marker. On
+restart only a surviving marker proves that registration did not happen:
+the step ends with a durable `ran:false` result. An interrupted registration
+with no marker and no receipt stays unknown. Downgrading to 133 requires
+an empty marker table; open with the current daemon to recover first.
 
 Schema 133 projects the device, queue head bit and 32-byte authority
 digest into a disposable lookup per wait. A 132 upgrade streams the

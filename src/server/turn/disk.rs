@@ -1,11 +1,11 @@
 //! Durable guarded starts. At most one sweep runs, and only while a
 //! queue exists. Never park an interpreter, task, slot or lease on disk.
 use super::*;
+use crate::server::handles::Probe;
 use agent_runtime::{
     store::{DiskCommand, DiskDirectory, DiskRun},
     tools::{DiskLaunch, Queued, Recorded},
 };
-use std::path::Path;
 
 /// The inherited environment can change on restart too. Compare its
 /// effective values, including non-UTF8 ones, without storing them.
@@ -82,7 +82,7 @@ fn sample(
     )))
 }
 
-fn not_started() -> Outcome {
+pub(in crate::server) fn not_started() -> Outcome {
     let mut outcome = Outcome::text(
         json!({"error":"disk_not_started","ran":false,"retryable":true,
                         "detail":"No immediate disk and process capacity. Nothing ran."})
@@ -96,68 +96,73 @@ pub(in crate::server) fn receipt(id: i64) -> Outcome {
     Outcome::text(json!({"handle":format!("proc:{id}"),"background":true}).to_string())
 }
 
+/// The worker owns only data needed for capture. The parked step keeps
+/// its command and is the only place that can submit a registration.
+pub(in crate::server) struct Captured {
+    root: DiskDirectory,
+    folder: DiskDirectory,
+    authority: Vec<u8>,
+    environment: Vec<u8>,
+    measured: Option<Grant>,
+}
+
+pub(in crate::server) fn expired(
+    held_until: Option<u64>,
+    approval: Option<u64>,
+) -> Result<Outcome> {
+    if approval.is_some_and(|at| held_until.is_none_or(|held| at <= held)) {
+        return Err(Error::new("approval_expired"));
+    }
+    let mut out = Outcome::text(
+        json!({"error":"disk_hold_expired","ran":false,"retryable":true,
+        "detail":"The hold expired before registration. Nothing ran."})
+        .to_string(),
+    );
+    out.failed = true;
+    Ok(out)
+}
+
 impl Lifts {
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::server) async fn guard(
+    pub(in crate::server) fn capture_disk(
         &self,
+        waiter: Waiter,
+        mut lane: Probe,
         capture: Arc<agent_runtime::store::Capture>,
-        turn: i64,
-        parent: &str,
-        call_id: &str,
-        root: &Path,
+        root: PathBuf,
         folder: PathBuf,
-        command: String,
-        timeout_ms: Option<u64>,
         confined: bool,
         launch_until: Option<u64>,
         limits: agent_client::disk::Limits,
-        generation: i64,
-        cord: Cord,
-        mut stopping: oneshot::Receiver<&'static str>,
-    ) -> Result<Outcome> {
-        let budget = self.registry.process_budget();
-        let expected_hold = capture.bot.settings.hold_ms();
-        let root = root.to_owned();
+    ) {
         let registry = self.registry.clone();
-        let lane = if expected_hold == 0 {
-            match self.handles.probe(limits.device as i64, None) {
-                Ok(Some(lane)) => Some(lane),
-                _ => return Ok(not_started()),
-            }
-        } else {
-            None
-        };
-        let prepare = tokio::task::spawn_blocking(move || {
-            // Even a cancelled zero-hold step cannot detach a blocking
-            // worker and let a duplicate probe in on the same volume.
-            let _lane = lane;
-            let root =
-                DiskDirectory::capture(&root).map_err(|_| Error::new("disk_workspace_unknown"))?;
-            let folder = DiskDirectory::capture(&folder)
-                .map_err(|_| Error::new("disk_workspace_unknown"))?;
-            if folder.dev != limits.device {
-                return Err(Error::new("disk_workspace_changed"));
-            }
-            let authority = DiskCommand::authority(&capture.bot)?;
-            let request = DiskCommand {
-                command,
-                timeout_ms,
-                confined,
-                model: capture.model.clone(),
-                effort: capture.effort.clone(),
-                speed: capture.speed,
-                authority,
-                environment: environment_key(&registry),
-            };
-            let measured = if expected_hold == 0 {
-                sample(
-                    &root,
-                    &folder,
-                    limits,
-                    launch_until.map(|at| at as i64),
-                    true,
-                    || {
-                        if confined {
+        tokio::task::spawn_blocking(move || {
+            let mut read = || -> Result<Box<Captured>> {
+                // No client assertion can create a worker beyond the shared
+                // width. Verify the working device before reading the root.
+                if !lane.pin_path(&folder) {
+                    return Err(Error::new("disk_workspace_changed"));
+                }
+                let folder = DiskDirectory::capture(&folder)
+                    .map_err(|_| Error::new("disk_workspace_unknown"))?;
+                if folder.dev != limits.device {
+                    return Err(Error::new("disk_workspace_changed"));
+                }
+                let root = DiskDirectory::capture(&root)
+                    .map_err(|_| Error::new("disk_workspace_unknown"))?;
+                let authority = DiskCommand::authority(&capture.bot)?;
+                let environment = environment_key(&registry);
+                let measured = if capture.bot.settings.hold_ms() == 0 {
+                    sample(
+                        &root,
+                        &folder,
+                        limits,
+                        launch_until.map(|at| at as i64),
+                        true,
+                        || {
+                            if !confined {
+                                return Ok(None);
+                            }
                             let policy = bot_sandbox(
                                 &capture.bot.settings,
                                 &root.path,
@@ -166,25 +171,66 @@ impl Lifts {
                             )?
                             .ok_or_else(|| Error::new("sandbox_unavailable"))?;
                             Ok(Some(Arc::new(policy)))
-                        } else {
-                            Ok(None)
-                        }
-                    },
-                )
-                .map_err(Error::new)?
-            } else {
-                None
+                        },
+                    )
+                    .map_err(Error::new)?
+                } else {
+                    None
+                };
+                Ok(Box::new(Captured {
+                    root,
+                    folder,
+                    authority,
+                    environment,
+                    measured,
+                }))
             };
-            let (grant, sandbox) = match measured {
-                Some((disk, sandbox)) => (Some(disk), sandbox),
-                None => (None, None),
-            };
-            Ok::<_, Error>((root, folder, request, grant, sandbox))
+            let result = read();
+            lane.finish_capture(waiter, result);
         });
-        let (root, folder, request, grant, sandbox) = tokio::select! {
-            biased;
-            why = &mut stopping => return Err(Error::with("step_stopped", why.unwrap_or("its call ended"))),
-            ready = cord.clone().until_pulled(async { prepare.await.map_err(|_| Error::new("disk_workspace_unknown"))? }) => ready?,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::server) async fn guard(
+        &self,
+        capture: Arc<agent_runtime::store::Capture>,
+        turn: i64,
+        parent: &str,
+        step: String,
+        call_id: &str,
+        captured: Captured,
+        command: String,
+        timeout_ms: Option<u64>,
+        confined: bool,
+        launch_until: Option<u64>,
+        held_until: Option<u64>,
+        limits: agent_client::disk::Limits,
+        generation: i64,
+        cord: Cord,
+        stopping: oneshot::Receiver<&'static str>,
+    ) -> Result<Outcome> {
+        let budget = self.registry.process_budget();
+        let expected_hold = capture.bot.settings.hold_ms();
+        let Captured {
+            root,
+            folder,
+            authority,
+            environment,
+            measured,
+        } = captured;
+        let request = DiskCommand {
+            command,
+            timeout_ms,
+            confined,
+            model: capture.model.clone(),
+            effort: capture.effort.clone(),
+            speed: capture.speed,
+            authority,
+            environment,
+        };
+        let (grant, sandbox) = match measured {
+            Some((disk, sandbox)) => (Some(disk), sandbox),
+            None => (None, None),
         };
         let (parent, call) = (parent.to_owned(), call_id.to_owned());
         if expected_hold == 0 {
@@ -200,6 +246,7 @@ impl Lifts {
                         turn,
                         &parent,
                         &call,
+                        &step,
                         limits,
                         request,
                         launch_until,
@@ -234,12 +281,13 @@ impl Lifts {
             );
             return Ok(receipt(id));
         }
-        let (id, expires) = self
+        let registered = self
             .register_disk(cord, stopping, move |db| {
                 db.disk_enqueue(
                     turn,
                     &parent,
                     &call,
+                    &step,
                     limits,
                     &root,
                     &folder,
@@ -247,10 +295,16 @@ impl Lifts {
                     launch_until,
                     generation,
                     expected_hold,
+                    held_until.ok_or_else(|| Error::new("disk_authority_changed"))?,
                     budget,
                 )
             })
-            .await?;
+            .await;
+        let (id, expires) = match registered {
+            Ok(result) => result,
+            Err(e) if e.code == "disk_hold_expired" => return expired(held_until, launch_until),
+            Err(e) => return Err(e),
+        };
         self.handles.disk_deadline(expires);
         self.handles.disk_changed();
         Ok(receipt(id))
@@ -403,23 +457,33 @@ impl Lifts {
                     Ok(None) => continue,
                     Ok(Some(lane)) => lane,
                 };
-                let (lifts, cord, draining) = (self.clone(), cord.clone(), draining.clone());
-                tokio::spawn(async move {
-                    let result = lifts.probe_device(device, cord, draining).await;
-                    drop(lane);
-                    match result {
-                        Ok(true) => lifts.handles.disk_changed(),
-                        Ok(false) => {}
-                        Err(error) => {
-                            let _ = lifts.failures.send(error);
-                        }
-                    }
-                });
+                self.start_probe(device, lane, cord.clone(), draining.clone());
             }
             if cursor.is_none() {
                 return Ok(Some(now_ms() + 2000));
             }
         }
+    }
+
+    pub(in crate::server) fn start_probe(
+        &self,
+        device: i64,
+        lane: Probe,
+        cord: Cord,
+        draining: Arc<AtomicBool>,
+    ) {
+        let lifts = self.clone();
+        tokio::spawn(async move {
+            let result = lifts.probe_device(device, cord, draining).await;
+            drop(lane);
+            match result {
+                Ok(true) => lifts.handles.disk_changed(),
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = lifts.failures.send(error);
+                }
+            }
+        });
     }
 
     async fn probe_device(

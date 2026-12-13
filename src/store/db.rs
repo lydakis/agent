@@ -5051,7 +5051,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 133;
+    pub const SCHEMA: i32 = 134;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5591,6 +5591,8 @@ impl Database {
             WHEN OLD.status='running' AND NEW.status<>'running' BEGIN
                 DELETE FROM workspace_processes WHERE process=NEW.id;
             END;
+            CREATE TABLE IF NOT EXISTS disk_preflight(
+                audit INTEGER PRIMARY KEY REFERENCES step_calls(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS disk_waits(
                 process INTEGER PRIMARY KEY REFERENCES processes(id) ON DELETE CASCADE,
                 bot TEXT NOT NULL, root TEXT NOT NULL,
@@ -5718,15 +5720,30 @@ impl Database {
         conn.execute("DELETE FROM approvals WHERE step_of IS NOT NULL", [])?;
         // A daemon step the daemon stopped running when it stopped ended
         // with no outcome known: it may have had effects.
-        let started: Vec<(i64, String)> = conn
-            .prepare("SELECT turn,call_id FROM steps WHERE ended_ms IS NULL")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let started: Vec<(i64, String, Option<i64>)> = conn
+            .prepare(
+                "SELECT s.turn,s.call_id,d.audit FROM steps s LEFT JOIN disk_preflight d
+                      ON d.audit=s.audit WHERE s.ended_ms IS NULL",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if !started.is_empty() {
             let now = epoch_ms().max(0) as u64;
             let tx = conn.unchecked_transaction()?;
-            for (turn, id) in started {
-                step_ended(&tx, turn, &id, true, Some("tool_outcome_unknown"), now)?;
+            for (turn, id, preflight) in started {
+                // Only a guarded step whose marker survived provably never
+                // registered a process. Never tell a client to replay it.
+                let error = if let Some(audit) = preflight {
+                    let output = json!({"error":"disk_not_started","ran":false,"retryable":true,
+                        "detail":"The daemon stopped before registering the command. Nothing ran."});
+                    step_kept_end(&tx, turn, &id, &output.to_string(), true)?;
+                    tx.prepare_cached("DELETE FROM disk_preflight WHERE audit=?")?
+                        .execute([audit])?;
+                    "disk_not_started"
+                } else {
+                    "tool_outcome_unknown"
+                };
+                step_ended(&tx, turn, &id, true, Some(error), now)?;
             }
             tx.commit()?;
         }
@@ -14933,6 +14950,7 @@ impl Database {
         ask: &StepAsk,
         captured: Option<Arc<Capture>>,
         now_ms: u64,
+        guarded: bool,
     ) -> Result<StepOpened> {
         let (name, turn, call_id) = (ask.bot.as_str(), ask.turn, ask.call_id.as_str());
         self.step_turn(name, turn, Some(call_id))?;
@@ -15095,7 +15113,11 @@ impl Database {
         let confined = plan.confined();
         if !gates.is_empty() {
             let arguments: Value = serde_json::from_str(&ask.arguments)?;
-            let arguments = json!({"arguments":arguments,"audit":facts.to_json(),"daemon":true});
+            let mut arguments =
+                json!({"arguments":arguments,"audit":facts.to_json(),"daemon":true});
+            if guarded {
+                arguments["disk_preflight"] = json!(true);
+            }
             let bot = bot.clone();
             let stepped = self.gate_step(
                 &bot, turn, call_id, &id, &ask.tool, arguments, gates, lifted, now_ms,
@@ -15130,7 +15152,7 @@ impl Database {
             call_id,
             row,
             now_ms,
-            (&ask.tool, &ask.arguments),
+            (&ask.tool, &ask.arguments, guarded),
         )?;
         if ask.tool == "shell" {
             pause_call(&tx, turn, call_id, now_ms)?;
@@ -15205,18 +15227,18 @@ impl Database {
         let Some(bot) = step_ended(&tx, turn, id, outcome.failed, error, now_ms)? else {
             return Ok(None);
         };
-        (self.held_steps).end(turn, id, &outcome.words(), outcome.failed);
+        if durable {
+            disk::clear_preflight(&tx, turn, id)?;
+            step_kept_end(&tx, turn, id, &outcome.words(), outcome.failed)?;
+        } else {
+            (self.held_steps).end(turn, id, &outcome.words(), outcome.failed);
+        }
         let waiting: bool = tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM answers WHERE turn=? AND call_id=? AND output IS NULL)",
             )?
             .query_row(params![turn, parent], |r| r.get(0))?;
         if waiting {
-            // A handle for work that survives a restart must itself be
-            // retrievable through rejoin_step before its reply goes out.
-            if durable {
-                keep_steps(&tx, &mut self.held_steps, turn, HeldOf::Step(id))?;
-            }
             for (stream, data) in &outcome.artifacts {
                 artifact::put(&tx, turn, id, stream, data)?;
             }
@@ -15346,6 +15368,15 @@ impl Database {
     ) -> Result<Value> {
         self.step_turn(name, turn, Some(call_id))?;
         let id = format!("{call_id}/{step}");
+        // A client cannot finish a daemon-owned shell with a fabricated
+        // receipt while its real preflight or registration is in flight.
+        if self
+            .conn
+            .prepare_cached("SELECT 1 FROM steps WHERE turn=? AND call_id=?")?
+            .exists(params![turn, id])?
+        {
+            return fail("no_allowed_step");
+        }
         // The step's row in the audit trail, written after its call's own:
         // read from the newest back to that.
         let row: Option<(i64, String, String)> = self
@@ -23124,14 +23155,15 @@ fn end_step(
         .step_of
         .as_deref()
         .ok_or(Error::new("invalid_tool_state"))?;
-    let (id, name, arguments, facts, daemon): (String, String, String, Option<String>, bool) = tx
+    type Decision = (String, String, String, Option<String>, bool, bool);
+    let (id, name, arguments, facts, daemon, guarded): Decision = tx
         .prepare_cached(
             "DELETE FROM approvals WHERE id=? RETURNING call_id,name,
                 json_extract(arguments,'$.arguments'),json_extract(arguments,'$.audit'),
-                json_extract(arguments,'$.daemon') IS 1",
+                json_extract(arguments,'$.daemon') IS 1, json_extract(arguments,'$.disk_preflight') IS 1",
         )?
         .query_row([request.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?;
     let row = audit_step(
         tx,
@@ -23162,7 +23194,7 @@ fn end_step(
             parent,
             row,
             now_ms,
-            (&name, &arguments),
+            (&name, &arguments, guarded),
         )?;
         if name == "shell" {
             pause_call(tx, turn, parent, now_ms)?;
@@ -23343,13 +23375,24 @@ fn step_started(
     parent: &str,
     audit: i64,
     now_ms: u64,
-    (name, arguments): (&str, &str),
+    (name, arguments, guarded): (&str, &str, bool),
 ) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO steps(turn,call_id,step_of,bot,audit,started_ms) VALUES (?,?,?,?,?,?)",
     )?
     .execute(params![turn, id, parent, bot, audit, now_ms as i64])?;
-    held.start(turn, id, audit, name, arguments);
+    if guarded {
+        // A crash during directory capture must be distinguishable from
+        // one after launch. Keep the arguments here, not a second copy.
+        tx.prepare_cached(
+            "INSERT INTO step_calls(id,turn,call_id,name,arguments) VALUES(?,?,?,?,?)",
+        )?
+        .execute(params![audit, turn, id, name, arguments])?;
+        tx.prepare_cached("INSERT INTO disk_preflight(audit) VALUES(?)")?
+            .execute([audit])?;
+    } else {
+        held.start(turn, id, audit, name, arguments);
+    }
     Ok(())
 }
 /// Mark a daemon step refused: ended as it was decided, its name spent.
@@ -24953,7 +24996,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133,
+    133, 134,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.

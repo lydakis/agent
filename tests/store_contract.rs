@@ -24491,7 +24491,7 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
     };
     let edit = ask("e", "edit", json!({"new":long,"old":"a","path":"notes.md"}));
     assert!(matches!(
-        db.step_open(&edit, None, 0).unwrap(),
+        db.step_open(&edit, None, 0, false).unwrap(),
         StepOpened::Run { .. }
     ));
     let patch = format!(
@@ -24499,13 +24499,13 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
     );
     let patch = ask("p", "apply_patch", json!({"input":patch}));
     assert!(matches!(
-        db.step_open(&patch, None, 0).unwrap(),
+        db.step_open(&patch, None, 0, false).unwrap(),
         StepOpened::Run { .. }
     ));
     // A gated step names them too once its gate allows it.
     let write = ask("w", "write", json!({"content":long,"path":"run.sh"}));
     assert!(matches!(
-        db.step_open(&write, None, 0).unwrap(),
+        db.step_open(&write, None, 0, false).unwrap(),
         StepOpened::Pending { .. }
     ));
     db.answer(Decision {
