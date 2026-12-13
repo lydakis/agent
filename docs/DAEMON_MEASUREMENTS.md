@@ -18012,6 +18012,34 @@ second round matches the change; its first, the screen's first runs,
 reads low, as which binary file was written last has moved RSS here
 before.
 
+### Follow-up: the extra reader counts a person's read already running
+
+A person's read could open one reader past bots' most only when it was
+the read being queued. With a window's read and a bot's read already
+running on two readers, a turn's read waited for one of them although
+bots held one reader of two. The pool now opens that reader when a
+person's read is queued or running, so the order reads arrive in no
+longer matters (`store::tests::bots_and_a_person_all_start_in_either_order`).
+
+A reader also counts itself free before handing back its answer, not
+after. A read that answered let its lane seat go, so the next bot's read
+could reach the pool while the reader that answered still counted as
+busy, and open a reader past bots' most when a person's read was running.
+That reader stayed open for its 30 s idle, with the 2 MiB cache split
+five ways instead of four.
+
+The same `long_search` run as above, release builds of main 63336d6,
+the extra reader rule alone, and both changes, 20 rounds each,
+alternating which went first, on a 4-CPU cloud container:
+
+| Measure | Main | Rule alone | Both |
+| --- | ---: | ---: | ---: |
+| Window's history read p50, ms (mean of rounds) | 0.46 | 0.50 | 0.42 |
+| Window's history read p95, ms (mean of rounds) | 1.17 | 1.59 | 1.00 |
+| Window's history read p95, ms (worst round) | 2.5 | 3.5 | 1.5 |
+| Window's history read max, ms (median of rounds) | 7.2 | 8.0 | 6.9 |
+| Four bots' sessions' searches, s (mean of rounds) | 3.13 | 3.19 | 3.19 |
+
 ## History search through a trigram index (schema 128), 2026-12-12
 
 `history_search` read a bot's history newest first until it had 20
