@@ -290,15 +290,12 @@ mod tests {
             if case == "inherit" {
                 cmd.env(MARK, "set");
             }
-            let ran = cmd
-                .env(CASE, case)
-                .args([
-                    "--exact",
-                    "--nocapture",
-                    "test_home::tests::child_homes_are_isolated_unless_explicitly_inherited",
-                ])
-                .output()
-                .unwrap();
+            let ran = crate::process::output(cmd.env(CASE, case).args([
+                "--exact",
+                "--nocapture",
+                "test_home::tests::child_homes_are_isolated_unless_explicitly_inherited",
+            ]))
+            .unwrap();
             assert!(ran.status.success(), "{ran:?}");
             assert!(String::from_utf8_lossy(&ran.stdout).contains("child home checked"));
             assert!(chosen.is_dir());
@@ -307,7 +304,7 @@ mod tests {
         // A file instead of a temp directory must stop even --list.
         let bad = parent.join("file");
         fs::write(&bad, "not a directory").unwrap();
-        let failed = child().env("TMPDIR", bad).arg("--list").output().unwrap();
+        let failed = crate::process::output(child().env("TMPDIR", bad).arg("--list")).unwrap();
         assert_eq!(failed.status.code(), Some(1));
     }
 }
