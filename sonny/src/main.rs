@@ -18554,7 +18554,7 @@ impl App {
                 || w.audit.as_ref().is_some_and(audit::View::due)
                 || w.background
                     .as_ref()
-                    .is_some_and(background::View::commands_due)
+                    .is_some_and(|view| view.commands_due() || view.removal_ready())
         })
     }
 
@@ -20224,7 +20224,7 @@ impl App {
                                         Ok(()) => format!("removed {name}"),
                                         Err(error) => format!("could not remove {name}: {error}"),
                                     };
-                                    *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(words);
+                                    let _ = said.send(words);
                                     woken.notify_one();
                                 });
                             }

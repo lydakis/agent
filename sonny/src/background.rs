@@ -856,6 +856,9 @@ pub struct View {
     selected: usize,
     /// The item the first `d` picked, by kind, agent and name.
     confirm: Option<Confirmation>,
+    /// Only while a confirmed follow removal is out. A command read
+    /// already in flight must not consume the wake for a file change.
+    removal: Option<tokio::sync::oneshot::Receiver<String>>,
     /// The commands the agents left running, picked after the items.
     commands: Commands,
     /// The stop `x` asked of a command, by handle and what it names,
@@ -1316,6 +1319,7 @@ impl View {
             icons: HashMap::new(),
             selected: 0,
             confirm: None,
+            removal: None,
             commands: Commands::default(),
             stopping: None,
             notice: None,
@@ -1511,7 +1515,6 @@ impl View {
         self.changed = self.changed.wrapping_add(1);
         if let Some(came) = self.commands.loaded(page) {
             self.notice = Some(came);
-            self.reload();
         }
         // A command's page stays on it, wherever it is now; one that
         // ended closes.
@@ -1533,8 +1536,14 @@ impl View {
         }
     }
 
-    pub fn removing(&self) -> Arc<Mutex<Option<String>>> {
-        self.commands.came()
+    pub fn removing(&mut self) -> tokio::sync::oneshot::Sender<String> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.removal = Some(receive);
+        send
+    }
+
+    pub fn removal_ready(&self) -> bool {
+        self.removal.as_ref().is_some_and(|read| !read.is_empty())
     }
 
     /// A stop of `handle` going out: it says so until it comes to
@@ -1547,6 +1556,16 @@ impl View {
 
     /// Read it all again, the pick kept on the same row where it still is.
     pub fn reload(&mut self) {
+        if let Some(read) = self.removal.as_mut() {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match read.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                result => {
+                    self.removal = None;
+                    self.notice = Some(result.unwrap_or_else(|_| "removal result unknown".into()));
+                }
+            }
+        }
         self.changed = self.changed.wrapping_add(1);
         let picked = self.items.get(self.selected).map(key_of);
         let mut items = read_scope(
@@ -1885,6 +1904,10 @@ impl View {
                     );
                 } else {
                     let selected = if item.kind == Kind::Subscription {
+                        if self.removal.is_some() {
+                            self.notice = Some("a follow removal is still pending".into());
+                            return Key::Stay;
+                        }
                         let (Some(lineage), Some((stamp, _)), Some(sub)) =
                             (self.store_id.as_deref(), item.saved, item.sub.clone())
                         else {
@@ -3709,19 +3732,26 @@ pub(crate) mod tests {
         let mut view = view_of(store.clone(), Vec::new());
         view.store_id = Some("first".into());
         view.reload();
-        assert_eq!(view.items.len(), 1);
+        let listed = |view: &View| {
+            view.items
+                .iter()
+                .any(|item| item.sub.as_ref() == Some(&sub))
+        };
+        assert!(listed(&view));
         // The commands request is out already. Its answer can arrive
         // after the follow has been removed but before the next reload.
         assert!(view.commands_due());
         let removed = view.removing();
         assert!(lookout::subs::remove(&store, bot, &sub.name).unwrap());
-        *removed.lock().unwrap() = Some("removed the follow".into());
+        removed.send("removed the follow".into()).unwrap();
         view.commands_loaded(Ok(json!({"processes": []})));
-        assert_eq!(view.items.len(), 1, "commands do not reload the files");
+        assert!(listed(&view), "commands do not reload the files");
         assert!(!view.commands_due(), "no extra processes request");
+        assert!(view.removal_ready());
         assert_eq!(view.notice, None);
         view.reload();
-        assert!(view.items.is_empty());
+        assert!(!view.removal_ready());
+        assert!(!listed(&view));
         assert_eq!(view.notice.as_deref(), Some("removed the follow"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3822,6 +3852,7 @@ pub(crate) mod tests {
             ]),
             selected: 0,
             confirm: None,
+            removal: None,
             commands: Commands::default(),
             stopping: None,
             notice: None,
@@ -4931,6 +4962,7 @@ pub(crate) mod tests {
             icons,
             selected: 0,
             confirm: None,
+            removal: None,
             commands: Commands::default(),
             stopping: None,
             notice: None,
@@ -5019,6 +5051,7 @@ pub(crate) mod tests {
             icons: HashMap::new(),
             selected: 0,
             confirm: None,
+            removal: None,
             commands: Commands::default(),
             stopping: None,
             notice: None,
@@ -5432,6 +5465,7 @@ pub(crate) mod tests {
             icons: HashMap::new(),
             selected: 1,
             confirm: None,
+            removal: None,
             commands: Commands::default(),
             stopping: None,
             notice: None,
@@ -5649,6 +5683,7 @@ pub(crate) mod tests {
             icons: HashMap::new(),
             selected: 0,
             confirm: None,
+            removal: None,
             commands: Commands::default(),
             stopping: None,
             notice: None,
