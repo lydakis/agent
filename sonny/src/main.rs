@@ -56032,10 +56032,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_spoken_steer_does_not_make_an_earlier_typed_answer_spoken() {
-        for first_spoken in [false, true] {
+        for (first_spoken, drawn) in [(false, false), (false, true), (true, false)] {
             let (mut app, mut hears) = pending_spoken_steer(first_spoken).await;
             let steer = turn_event("steered", 1, json!({"message": 5, "node": 5}));
+            // A repaint can draw the steer before the window hears it.
+            if drawn {
+                app.seen_node = 5;
+            }
             app.daemon(steer.clone()).await;
+            assert!(app.voice.as_ref().unwrap().reply.is_none());
             if first_spoken {
                 assert_eq!(told(&mut hears).await["text"], "[agent] Turn one's answer.");
             }
