@@ -1217,7 +1217,16 @@ mod tests {
     /// follow of the thread after, as its file holds it.
     fn called(home: &Path, agent: &str, id: i64, arguments: Value) -> Option<Sub> {
         let store = home.join("store");
-        let said = send(home, agent, "shop", None, false, arguments.clone()).unwrap();
+        let said = send_as(
+            home,
+            agent,
+            Some(id),
+            "shop",
+            None,
+            false,
+            arguments.clone(),
+        )
+        .unwrap();
         let thread = said["thread"].as_str().unwrap().to_owned();
         let on_board = follows(&store, agent, Some(id), &arguments, &said, None);
         commons::subscribed(&store, agent, Some(id), &thread, on_board, None).unwrap();
@@ -1256,6 +1265,20 @@ mod tests {
         gone: bool,
         arguments: Value,
     ) -> Result<Value, String> {
+        send_as(home, name, None, project, profile, gone, arguments)
+    }
+
+    // When a fixture writes a follow for an agent ID, sign its post
+    // with the same identity as the tool host does.
+    fn send_as(
+        home: &Path,
+        name: &str,
+        id: Option<i64>,
+        project: &str,
+        profile: Option<&str>,
+        gone: bool,
+        arguments: Value,
+    ) -> Result<Value, String> {
         if let Some(thread) = arguments["reply"]["thread"].as_str()
             && let Ok(posts) = commons::posts(&commons::dir(home).join(format!("{thread}.jsonl")))
         {
@@ -1263,7 +1286,7 @@ mod tests {
         }
         let caller = Caller {
             name,
-            id: None,
+            id,
             reader: name,
             model: None,
             project: Some(project),
@@ -2460,7 +2483,7 @@ mod tests {
             Some("shop/errors")
         );
         let take = act("store", "take");
-        let said = send(&home, "shop.w1", "shop", None, false, take.clone()).unwrap();
+        let said = send_as(&home, "shop.w1", Some(2), "shop", None, false, take.clone()).unwrap();
         let held = follows(&store, "shop.w1", Some(2), &take, &said, None).unwrap();
         assert_eq!(held.about.as_deref(), Some(HOLDS));
         assert_eq!(held.quiet, None);
@@ -2487,7 +2510,7 @@ mod tests {
         assert_eq!(thread_follow(&store, "shop.w1", "store"), Some(held));
         let drop = act("store", "drop");
         let said = lead(drop.clone()).unwrap();
-        assert_eq!(said["dropped_from"]["name"], "shop.w1");
+        assert_eq!(said["dropped_from"], json!({"name":"shop.w1","id":2}));
         follows(&store, "shop.lead", Some(1), &drop, &said, None).unwrap();
         let after = crate::lookout::subs::read(&store, "shop.w1");
         let thread = after
@@ -2783,7 +2806,7 @@ mod tests {
             act("store", "drop"),
         )
         .unwrap();
-        assert_eq!(said["dropped_from"]["name"], "shop.w1");
+        assert_eq!(said["dropped_from"], json!({"name":"shop.w1","id":2}));
         follows(
             &store,
             "shop.lead",
@@ -2829,6 +2852,7 @@ mod tests {
         );
         // Dropped, its follow says it posted there.
         let said = send(&home, "shop.lead", "shop", None, false, act("idea", "drop")).unwrap();
+        assert_eq!(said["dropped_from"], json!({"name":"shop.w1","id":2}));
         follows(
             &store,
             "shop.lead",
