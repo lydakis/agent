@@ -68,9 +68,20 @@ class StartupTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'invalid'):
                     start.report(sum(start.bots.values()))
 
+    def test_seen_cursor_does_not_count_as_terminal(self):
+        self.link.request(dict(id=1, op='bots', name='*.*'))
+        reply(self.link, 1, after='p0.a')
+        self.link.request(dict(id=2, op='bots', name='*.*', after='p0.a'))
+        reply(self.link, 2, after='p0.a')
+        self.assertTrue(self.start.finished.is_set())
+        self.assertFalse(self.start.ready.is_set())
+        with self.assertRaisesRegex(RuntimeError, 'repeated cursor'):
+            self.start.report(2)
+
     def test_idle_bar_belongs_below_the_composer(self):
         self.assertTrue(idle_footer(['› Message', '', '○ 5']))
         self.assertFalse(idle_footer(['○ 5', '› Message', '']))
+        self.assertFalse(idle_footer(['› Message', '○ idle']))
         self.assertFalse(idle_footer(['› Message', '● 1  ○ 5']))
 
     def test_new_witness_does_not_excuse_the_original_count_failure(self):
