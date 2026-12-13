@@ -885,11 +885,13 @@ async fn slow_receipt_keeps_only_fresh_audio_and_releases_it_in_order_with_a_pac
     );
 }
 
-#[tokio::test]
-async fn sonic_never_sends_the_tail_of_an_overfull_follow_up() {
-    let mut mock = mock(None).await;
-    let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
-    old.next_audio().await;
+/// Fill the actual handoff FIFO while a submission is outstanding.
+async fn full_handoff(mock: &mut Mock) -> (Run, Taken) {
+    let (mut run, mut old) = listening(mock, Timing::default()).await;
+    assert_eq!(
+        crate::audio::from_bytes(&old.next_audio().await),
+        vec![0; MIC_FRAME]
+    );
     run.window
         .send(FromWindow::Screen {
             serial: 1,
@@ -898,9 +900,57 @@ async fn sonic_never_sends_the_tail_of_an_overfull_follow_up() {
         })
         .unwrap();
     old.next_not_audio().await;
-    for _ in 0..=crate::session::HELD_FRAMES {
-        run.mic(1).await;
+    let new = mock.take().await;
+    // After the opening frame, the 93rd held frame closes the 30th
+    // meter slice. Only it is loud: this proves the session has read
+    // the whole queue, not just that the audio pipe accepted the input.
+    assert_eq!(crate::session::HELD_FRAMES, 93);
+    for sample in 1..93 {
+        run.mic(sample).await;
     }
+    run.mic(8192).await;
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 7, voice: 0 });
+    (run, new)
+}
+
+#[tokio::test]
+async fn sonic_drains_an_exactly_full_follow_up_in_order() {
+    let mut mock = mock(None).await;
+    let (mut run, mut new) = full_handoff(&mut mock).await;
+    run.window
+        .send(FromWindow::Screen {
+            serial: 2,
+            text: "[typed] Ready.".into(),
+            pending: false,
+        })
+        .unwrap();
+    setup(&mut new).await;
+    assert_eq!(run.seen().await, ToWindow::ScreenReady { serial: 2 });
+    let started = std::time::Instant::now();
+    for sample in (1..93).chain([8192]) {
+        assert_eq!(
+            crate::audio::from_bytes(&new.next_audio().await),
+            vec![sample; MIC_FRAME]
+        );
+    }
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "sonic-screen full receipt: {} frames, {} PCM bytes, {} ms drain",
+        crate::session::HELD_FRAMES,
+        crate::session::HELD_FRAMES * MIC_FRAME * size_of::<i16>(),
+        started.elapsed().as_millis()
+    );
+}
+
+#[tokio::test]
+async fn sonic_never_sends_the_tail_of_an_overfull_follow_up() {
+    let mut mock = mock(None).await;
+    let (mut run, _new) = full_handoff(&mut mock).await;
+    // Fail on frame 94 itself, not eventually on the catch-up deadline.
+    tokio::time::pause();
+    let at = tokio::time::Instant::now();
+    run.mic(1).await;
     loop {
         match run.seen().await {
             ToWindow::Error { code, detail } => {
@@ -912,6 +962,7 @@ async fn sonic_never_sends_the_tail_of_an_overfull_follow_up() {
             _ => {}
         }
     }
+    assert_eq!(at.elapsed(), Duration::ZERO);
     assert_eq!(run.done.await.unwrap(), Outcome::Failed("catch_up".into()));
 }
 
@@ -1851,11 +1902,17 @@ async fn one_for_the_agent_the_window_went_to_lost_twice_ends_the_session() {
 async fn a_tool_call_held_on_a_connection_lost_never_reaches_the_window() {
     let mut mock = mock(None).await;
     let mut run = run(&mock, Timing::default());
-    run.mic(0).await;
+    run.mic(1400).await;
     let mut first = mock.take().await;
     setup(&mut first).await;
     run.seen().await;
     run.seen().await;
+    // Setup opens the audio block, not the first paced mic frame. The
+    // provider must actually have heard this request before it can act.
+    assert_eq!(
+        crate::audio::from_bytes(&first.next_audio().await),
+        vec![1400; MIC_FRAME]
+    );
     // Words still coming, so the call waits on them; then the link goes.
     user_final(&first, "u");
     first.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
@@ -1865,7 +1922,23 @@ async fn a_tool_call_held_on_a_connection_lost_never_reaches_the_window() {
     setup(&mut second).await;
     // The replacement's own turn ends: nothing of the old call comes out.
     run.mic(1600).await;
-    second.next_audio().await;
+    // A stalled mic can insert whole frames of silence while the new
+    // stream opens. The very first non-silent frame must be fresh.
+    // One deadline for the entire wait, not another per silent frame.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let samples = crate::audio::from_bytes(&second.next_audio().await);
+            assert_eq!(samples.len(), MIC_FRAME);
+            if samples.iter().all(|&sample| sample == 0) {
+                continue;
+            }
+            assert!(!samples.contains(&1400), "the old request was replayed");
+            assert_eq!(samples, vec![1600; MIC_FRAME]);
+            break;
+        }
+    })
+    .await
+    .expect("no fresh mic frame on the replacement");
     user_final(&second, "v");
     second.say(json!({"textOutput": {"contentId": "v", "content": "hello"}}));
     second.say(json!({"contentEnd": {"contentId": "v", "type": "TEXT"}}));
@@ -1898,6 +1971,12 @@ async fn the_meter_is_told_two_levels_as_they_change_only_while_the_mic_is_open(
         ToWindow::State {
             state: State::Listening
         }
+    );
+    // Wait for the opening FIFO to drain before driving the meter in
+    // unpaced batches. Setup by itself only opens the audio block.
+    assert_eq!(
+        crate::audio::from_bytes(&taken.next_audio().await),
+        vec![0; MIC_FRAME]
     );
     // The person talks. A slice is 100 ms, 1,600 samples: 25 frames of
     // 512 are 8 whole slices, the first frame (silent) among them.
