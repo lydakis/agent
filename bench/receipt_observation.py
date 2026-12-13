@@ -26,10 +26,13 @@ from bench.runner import stop
 
 
 @contextmanager
-def running(argv, env):
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+def running(argv, env, ready=None):
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE if ready else subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, env=env)
     try:
+        if ready and json.loads(process.stdout.readline())['event'] != ready:
+            raise RuntimeError('tool host not ready')
         yield process
     finally:
         if process.poll() is None:
@@ -39,6 +42,8 @@ def running(argv, env):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        if process.stdout:
+            process.stdout.close()
 
 
 def observe(agent, sonny):
@@ -90,8 +95,9 @@ def exercise(daemon, sonny, store, env, tap):
     if not __debug__:
         raise RuntimeError('requires assertions')
     bots = [f'worker{i}' for i in range(24)]
-    spec = {'name': 'follows', 'description': 'Subscriptions.',
-            'parameters': {'type': 'object', 'additionalProperties': True}}
+    spec = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
+            'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'},
+                                                             'lost': {'type': 'boolean'}}}}
     add = {'add': {'name': 'deploy', 'agents': ['ops.deploy']}}
     samples = {case: [] for case in ('ordinary_list', 'cold', 'warm')}
     ops = {case: {} for case in samples}
@@ -116,12 +122,13 @@ def exercise(daemon, sonny, store, env, tap):
                     ops[key][op] = ops[key].get(op, 0) + delta
         event, = [e for e in daemon.followers[bot].saved if e.get('turn') == msg
                   and e.get('event') == 'tool_completed']
-        output = node_item(daemon, bot, event['data']['output_node'])['result']['output']
+        output = node_item(daemon, bot, event['data']['node'])['result']['output']
         return json.loads(output)
 
     flags = ['--store', str(store), '--socket', tap.path]
     deadline = time.monotonic() + 45
-    with running([sonny, 'tools', '--host', *flags], env) as host:
+    assert 'result' in daemon.request('create', bot='ops.deploy', workspace=str(store.parent))
+    with running([sonny, 'tool-host', *flags], env, ready='serving') as host:
         for bot in bots:
             if host.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError('tool calls did not complete')
