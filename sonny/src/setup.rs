@@ -1464,17 +1464,10 @@ fn pick_model(
     if retry {
         rows.push(Row::new("Read the list again", ""));
     }
-    let check = |text: &str| match whole(text) {
-        true => Ok(()),
-        false => Err(format!(
-            "{text} is not PROVIDER/MODEL, as anthropic/claude-opus-5-5 is"
-        )),
-    };
     let mut asked = picker::Ask {
         typed: true,
         marked: current.unwrap_or(if retry { models.len() } else { 0 }),
         prompt: Some("type to narrow, or PROVIDER/MODEL"),
-        check: Some(&check),
         ..picker::Ask::new("Default model")
     };
     if let Some(id) = &missing {
@@ -1487,11 +1480,16 @@ fn pick_model(
             format!("{DIM}type PROVIDER/MODEL, or read the list again{RESET}"),
         ];
     }
-    match pick(&asked, &rows)? {
-        Picked::Row(index) if index == models.len() => Ok(None),
-        Picked::Row(index) => Ok(Some(models[index].id.clone())),
-        Picked::Typed(text) => Ok(Some(text)),
-        Picked::Back => unreachable!("the model list is no later step"),
+    loop {
+        match pick(&asked, &rows)? {
+            Picked::Row(index) if index == models.len() => return Ok(None),
+            Picked::Row(index) => return Ok(Some(models[index].id.clone())),
+            Picked::Typed(text) if whole(&text) => return Ok(Some(text)),
+            Picked::Typed(text) => {
+                println!("{text} is not PROVIDER/MODEL, as anthropic/claude-opus-5-5 is.")
+            }
+            Picked::Back => unreachable!("the model list is no later step"),
+        }
     }
 }
 
@@ -1658,13 +1656,6 @@ mod tests {
             let typed = pick_model(models(&["lab/tts"]), saved, |asked, rows| {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(asked.above[0], "No agent models are listed.");
-                // A word that is not PROVIDER/MODEL is refused where typed.
-                let check = asked.check.unwrap();
-                assert_eq!(
-                    check("manual").unwrap_err(),
-                    "manual is not PROVIDER/MODEL, as anthropic/claude-opus-5-5 is"
-                );
-                assert!(check("lab/manual").is_ok());
                 Ok(Picked::Typed("lab/manual".into()))
             })
             .unwrap();

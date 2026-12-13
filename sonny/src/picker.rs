@@ -490,12 +490,7 @@ fn frame(
         0 => String::new(),
         n => format!("{n} more · "),
     };
-    let enter = asked.enter;
-    // With text typed over rows, Esc drops it before anything else.
-    let esc = match list.filter.is_empty() || rows.is_empty() {
-        true => asked.esc.as_str(),
-        false => "cancel",
-    };
+    let (enter, esc) = (asked.enter, &asked.esc);
     let hint = match (hint, shown.is_empty()) {
         (Hint::Tick, _) => {
             format!("{more}↑↓ pick · space tick · a all · enter choose · esc close")
@@ -681,7 +676,7 @@ mod tests {
                 "↑↓ pick · enter choose · esc keep lab/alpine",
             ]
         );
-        // What is typed goes on the composer row; Esc then drops it.
+        // What is typed goes on the composer row.
         list.type_over("quartz".into());
         let lines = draw(&mut list, 60);
         assert_eq!(
@@ -689,14 +684,17 @@ mod tests {
             [
                 "  lab/quartz ",
                 "› quartz",
-                "↑↓ pick · enter choose · esc cancel"
+                "↑↓ pick · enter choose · esc keep lab/alpine"
             ]
         );
         list.type_over("lab/q".into());
         let lines = draw(&mut list, 60);
         assert_eq!(
             lines[1..],
-            ["› lab/q", "enter choose what you typed · esc cancel"]
+            [
+                "› lab/q",
+                "enter choose what you typed · esc keep lab/alpine"
+            ]
         );
         // Narrow, the phrase is cut at a word, then goes.
         list.type_over(String::new());

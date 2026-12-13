@@ -491,8 +491,7 @@ instead of switching models, and the keys say what Esc does:
 `esc keep lab/alpine`. With no model left after filtering, `No agent models
 are listed.` and the same row. Pick a listed row, or type on the composer
 row (`› type to narrow, or PROVIDER/MODEL`) a full `PROVIDER/MODEL` to use
-that exact ID; anything else is refused on the muted row and Enter does
-nothing. Esc clears typed text first, then cancels. Keeping the provider and
+that exact ID. Esc clears typed text first, then cancels. Keeping the provider and
 cancelling the model picker leaves the config unchanged; changes already
 confirmed for a provider are kept.
 
