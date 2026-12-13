@@ -16877,6 +16877,9 @@ impl App {
                 // A turn of its own opens it again.
                 self.own_closed = false;
                 self.closed_unpinned = false;
+                if let Some(voice) = &mut self.voice {
+                    voice.takes(turn, turn);
+                }
                 self.staged.retain(|(staged, _)| Some(*staged) != turn);
                 self.end_live(Words::Reply);
                 self.live_item = None;
@@ -16953,11 +16956,8 @@ impl App {
                     self.yours = turn;
                 }
                 // What the person said goes to the turn it joined.
-                if let Some(voice) = &mut self.voice
-                    && joined.is_some()
-                    && voice.spoken == joined
-                {
-                    voice.speaks = turn;
+                if let Some(voice) = &mut self.voice {
+                    voice.takes(joined, turn);
                 }
                 // A reply that called nothing would have ended the turn but
                 // for this steer: it is the answer, told now, not once the
@@ -23079,8 +23079,8 @@ impl App {
                             // opened, or, as it joins one, the one its
                             // steer names: never a guess that may be stale.
                             Then::Spoken { .. } => {
-                                voice.speaks = reply["turn"].as_i64();
                                 voice.spoken = Some(turn);
+                                voice.takes(Some(turn), reply["turn"].as_i64());
                             }
                             Then::Composed { .. } => (voice.speaks, voice.spoken) = (None, None),
                             _ => {}
@@ -24049,7 +24049,7 @@ impl App {
         };
         // A spoken message that waited in line opens a turn of its own,
         // numbered as the message is.
-        let spoken = turn == voice.speaks || turn == voice.spoken;
+        let spoken = turn == voice.spoken.or(voice.speaks);
         let reply = (voice.reply.take())
             .filter(|reply| turn.is_some() && spoken && voice::speakable(reply));
         if let Some(reply) = reply {
