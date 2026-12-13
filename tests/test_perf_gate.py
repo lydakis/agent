@@ -1,8 +1,11 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
+from bench.footprint import owner_index, rss_checkpoint
 from bench.lookout_scale import Bench
 from bench.perf_gate import compare
 
@@ -13,6 +16,36 @@ def footprint(cpu, jobs=3, next_ready=1, checkpoints=0):
         operations['checkpoint'] = {'count': checkpoints}
     return {'idle_rss_mib': 18.0, 'per_idle_bot_kib': 1.0, 'turns_rss_mib': 27.0, 'cpu_ms_per_turn': cpu,
             'operations': operations}
+
+
+class WorkspaceFootprintTests(unittest.TestCase):
+    def test_checkpoint_keeps_only_light_counters_in_native_units(self):
+        process = Mock(pid=123)
+        process.io_counters.return_value.write_bytes = 4096
+        status = b'Name:\tagent\nVmRSS:\t19 kB\nRssAnon: 11 kB\nRssFile: 7 kB\nRssShmem: 1 kB\n'
+        with patch.object(Path, 'read_bytes', return_value=status):
+            self.assertEqual(rss_checkpoint(process), {
+                'VmRSS': 19, 'RssAnon': 11, 'RssFile': 7, 'RssShmem': 1, 'write_bytes': 4096})
+        with patch.object(Path, 'read_bytes', side_effect=PermissionError):
+            self.assertIsNone(rss_checkpoint(process))
+
+    def test_owner_allocation_is_distinct_from_absence_or_an_unreadable_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite'
+            self.assertIsNone(owner_index(path))
+            self.assertFalse(path.exists())
+            db = sqlite3.connect(path)
+            self.addCleanup(db.close)
+            if not db.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]:
+                self.skipTest('SQLite dbstat required')
+            db.executescript("CREATE TABLE bots(workspace TEXT, id INTEGER);"
+                             "INSERT INTO bots VALUES('/shared',1),('/shared',2);")
+            self.assertEqual(owner_index(path), {'bindings': 2, 'paths': 1, 'path_bytes': 14,
+                                                 'owner_pages_bytes': 0})
+            size, = db.execute('PRAGMA page_size').fetchone()
+            db.execute('CREATE INDEX workspace_owners ON bots(workspace,id) WHERE workspace IS NOT NULL')
+            db.commit()
+            self.assertEqual(owner_index(path)['owner_pages_bytes'], size)
 
 
 class PerfGateTests(unittest.TestCase):
