@@ -162,6 +162,32 @@ class QuietTests(unittest.TestCase):
         self.assertEqual(set(kinds), {'event.global.follow_live', 'event.global.accepted',
                                       'event.other.accepted'})
 
+    def test_related_is_an_event_even_with_a_pending_matching_relation_id(self):
+        self.ask(self.a, 7, 'relations')
+        self.q.begin()
+        # A global follow can deliver just the source. A relation ID is
+        # data, not a response to a request with the same numeric ID.
+        event = {'event': 'related', 'cursor': 9, 'bot': 'hidden.source',
+                 'data': {'id': 7, 'kind': 'sonny.margin.ready', 'node': 1}}
+        before = self.reply(self.a, event)
+        self.assertIsNone(self.q.drained)
+        self.now = 4
+        response = self.reply(self.a, {'id': 7, 'result': {'relations': [event['data']]}})
+        after = self.reply(self.b, dict(event, following='*.*',
+                                        data={'id': 7, 'kind': 'hidden.kind', 'body': event}))
+        ready = self.reply(self.b, event)
+        report = self.finish()
+        self.assertEqual(report['invalid'], [])
+        label = 'event.other.related.margin_ready'
+        self.assertEqual(report['to_drain']['by_kind'], {
+            label: {'lines': 1, 'bytes': before},
+            'earlier.result.relations': {'lines': 1, 'bytes': response}})
+        self.assertEqual(report['after_drain']['by_kind'], {
+            'event.fleet.related': {'lines': 1, 'bytes': after},
+            label: {'lines': 1, 'bytes': ready}})
+        self.assertEqual(report['original']['by_kind'][label], {'lines': 2, 'bytes': before + ready})
+        self.assertNotIn('hidden', json.dumps(report))
+
     def test_an_unclassified_large_event_does_not_count_as_a_reply(self):
         self.ask(self.a, 1)
         self.q.begin()
