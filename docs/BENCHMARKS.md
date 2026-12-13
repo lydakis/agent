@@ -668,9 +668,12 @@ that saw no running or queued tasks, or timed out. `past_idle_poll` counts
 accepted submissions that passed this observation, not individual successful
 turns. Compare offered, accepted and observed work; never assign batches
 crossing D to either side. Above 1,024 batches only totals are kept.
-The socket clock differs from the CPU sampler's. Report CPU and RSS for
-the full sample only. Inspect observer thread CPU, total and maximum hook
-wall time and both mark queue delays: classification can delay forwarding
+Derive request and sent-byte rates from each interval's totals and elapsed
+nanoseconds. The socket and CPU sampler have different boundaries. Report
+Sonny CPU and RSS for the full sample only. Observer thread CPU and total
+and maximum hook wall time include launch through E, excluding ordinary
+Tap request parsing and forwarding. Inspect these and both mark queue
+delays: classification can delay forwarding
 and shift both the opening boundary and fleet throughput. These costs do not
 bound indirect scheduling effects. Do not infer a timing change from the
 diagnostic without a matched observer-on/off calibration.

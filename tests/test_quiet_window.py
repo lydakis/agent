@@ -118,6 +118,18 @@ class QuietTests(unittest.TestCase):
                 self.assertIsNone(r['after_drain'])
                 self.assertEqual(r['original']['bytes'], self.tap.read)
 
+    def test_offsetting_skew_across_drain_invalidates_only_the_split(self):
+        self.ask(self.a, 1)
+        self.q.begin()
+        self.tap.read += 1
+        self.reply(self.a, {'id': 1, 'result': []})
+        self.tap.read -= 1
+        self.reply(self.b, {'event': 'ready'})
+        r = self.finish()
+        self.assertIn('counter_mismatch', r['invalid'])
+        self.assertIsNone(r['after_drain'])
+        self.assertEqual(r['original']['bytes'], self.tap.read)
+
     def test_large_reply_and_uncertain_batch_intersection(self):
         self.ask(self.a, 4)
         self.q.begin()

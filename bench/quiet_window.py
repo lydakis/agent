@@ -184,10 +184,13 @@ class Quiet:
 
     def report(self):
         original = interval(self.opened, self.ended)
-        parts = original['by_kind'].values()
-        for key in ('bytes', 'lines'):
-            if sum(p[key] for p in parts) != original[key]:
-                self.invalid.add('counter_mismatch')
+        first = interval(self.opened, self.drained) if self.drained else None
+        last = interval(self.drained, self.ended) if self.drained else None
+        for sample in (original, first, last):
+            if sample is not None:
+                for key in ('bytes', 'lines'):
+                    if sum(p[key] for p in sample['by_kind'].values()) != sample[key]:
+                        self.invalid.add('counter_mismatch')
         if self.remaining:
             self.invalid.add('pending')
         if not self.drained or self.drained.at >= self.ended.at:
@@ -197,8 +200,8 @@ class Quiet:
                     prefix_only=self.prefix_only, pending_open=self.initial,
                     pending_close=dict(earlier=self.remaining, new=len(self.pending) - self.remaining),
                     censored_ns=original['elapsed_ns'] if self.remaining else None,
-                    to_drain=interval(self.opened, d) if d else None,
-                    after_drain=interval(d, self.ended) if d else None,
+                    to_drain=first if d else None,
+                    after_drain=last if d else None,
                     fraction_after=(self.ended.at - d.at) / original['elapsed_ns'] if d else None,
                     work=self.work(d.at if d else None), hook_wall_ns=self.hook_ns,
                     hook_cpu_ns=self.cpu_ns, max_hook_wall_ns=self.max_hook_ns, barrier_ns=self.marks)
