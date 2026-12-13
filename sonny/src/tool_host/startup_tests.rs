@@ -17,7 +17,8 @@ fn page(asked: &Value) -> Value {
 async fn a_failed_consumer_retries_alone_and_a_finished_store_does_not_list_again() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
-    let dir = std::env::temp_dir().join(crate::unique("shared-start"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("state.sonny-migrated");
     let files = dir.join(".agent/sonny/reactions");
     std::fs::create_dir_all(&files).unwrap();
@@ -70,12 +71,12 @@ async fn a_failed_consumer_retries_alone_and_a_finished_store_does_not_list_agai
     requests.lock().unwrap().clear();
     histories(&client, &record, Some(&dir), &dir).await;
     assert_eq!(requests.lock().unwrap().as_slice(), ["flagged:*"]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn an_interrupted_listing_marks_no_consumer_and_does_not_convert_a_prefix() {
-    let dir = std::env::temp_dir().join(crate::unique("failed-page"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("state.sonny-migrated");
     let changed = Arc::new(Mutex::new(false));
     let seen = changed.clone();
@@ -101,12 +102,12 @@ async fn an_interrupted_listing_marks_no_consumer_and_does_not_convert_a_prefix(
     assert!(crate::upgrade::lines(&record).is_empty());
     assert!(!crate::declared::move_onto(&client, &crate::declared::sets(), &record).await);
     assert!(!*changed.lock().unwrap());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn a_late_closed_holder_still_denies_a_missing_tool_to_the_first_page() {
-    let dir = std::env::temp_dir().join(crate::unique("late-holder"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("store.sonny-migrated");
     let configured = Arc::new(Mutex::new(Vec::new()));
     let seen = configured.clone();
@@ -135,7 +136,6 @@ async fn a_late_closed_holder_still_denies_a_missing_tool_to_the_first_page() {
     assert_eq!(changes.len(), 2);
     assert_eq!(changes[0]["bot_id"], 1);
     assert_eq!(changes[0]["select"]["remove"], json!(["memory"]));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -251,7 +251,8 @@ async fn a_failed_inspect_retries_only_that_incarnation() {
 
 #[tokio::test]
 async fn an_unfinished_conversion_is_retried_not_certified_by_the_first_walk() {
-    let dir = std::env::temp_dir().join(crate::unique("partial-conversion"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("store.sonny-migrated");
     let lists = Arc::new(Mutex::new(0));
     let seen = lists.clone();
@@ -275,12 +276,12 @@ async fn an_unfinished_conversion_is_retried_not_certified_by_the_first_walk() {
     assert!(!crate::declared::move_onto(&client, &sets, &record).await);
     assert!(crate::declared::move_onto(&client, &sets, &record).await);
     assert_eq!(*lists.lock().unwrap(), 6);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn an_unread_step_keeps_the_question_import_and_flags_pending_only() {
-    let dir = std::env::temp_dir().join(crate::unique("missing-step"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("state.sonny-migrated");
     let client = crate::tests::daemon_answering(|q| match q["op"].as_str() {
         Some("bots") => page(q),
@@ -294,7 +295,6 @@ async fn an_unread_step_keeps_the_question_import_and_flags_pending_only() {
     .await;
     histories(&client, &record, None, &dir).await;
     assert_eq!(crate::upgrade::lines(&record), [crate::margin::BACKFILLED]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -320,7 +320,8 @@ async fn a_repeat_or_missing_cursor_is_not_the_end_of_a_walk() {
 
 #[tokio::test]
 async fn reconnect_after_a_converted_prefix_uses_the_original_holdings() {
-    let dir = std::env::temp_dir().join(crate::unique("prefix"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("store.sonny-migrated");
     let setup = |reconnect: bool, saved: PathBuf, changes: Arc<Mutex<Vec<Value>>>| async move {
         crate::tests::daemon_answering(move |q| match q["op"].as_str() {
@@ -376,12 +377,12 @@ async fn reconnect_after_a_converted_prefix_uses_the_original_holdings() {
     assert!(crate::upgrade::done(&record, crate::declared::ONTO_SETS));
     assert!(crate::upgrade::done(&record, crate::asks::RELATED));
     assert!(crate::upgrade::held_tools(&record).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn a_damaged_preflight_never_grants_tools_or_resets_the_record() {
-    let dir = std::env::temp_dir().join(crate::unique("damaged-holdings"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     std::fs::create_dir_all(&dir).unwrap();
     let record = dir.join("store.sonny-migrated");
     for bad in [
@@ -395,12 +396,12 @@ async fn a_damaged_preflight_never_grants_tools_or_resets_the_record() {
         assert!(!crate::declared::move_onto(&client, &[], &record).await);
         assert_eq!(std::fs::read_to_string(&record).unwrap(), bad);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn a_failed_flag_pass_after_import_is_retried_without_reading_the_histories_again() {
-    let dir = std::env::temp_dir().join(crate::unique("flag-retry"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("store.sonny-migrated");
     crate::upgrade::add(&record, &[crate::asks::FLAGGED.to_owned()]);
     let client = crate::tests::daemon_answering(|q| match q["op"].as_str() {
@@ -421,12 +422,12 @@ async fn a_failed_flag_pass_after_import_is_retried_without_reading_the_historie
     .await;
     histories(&again, &record, None, &dir).await;
     assert!(crate::upgrade::done(&record, crate::asks::FLAGGED));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn startup_writers_preserve_each_others_steps_and_fail_on_unreadable_state() {
-    let dir = std::env::temp_dir().join(crate::unique("startup-writers"));
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let dir = scratch.path().join("state");
     let record = dir.join("store.sonny-migrated");
     let names = [String::from("memory")].into();
     let (asks, sets) = tokio::join!(
@@ -444,7 +445,6 @@ async fn startup_writers_preserve_each_others_steps_and_fail_on_unreadable_state
             .is_err()
     );
     assert_eq!(std::fs::read(&record).unwrap(), [0xff]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
