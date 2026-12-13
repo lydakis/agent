@@ -406,6 +406,32 @@ mod tests {
     }
 
     #[test]
+    fn a_survivor_can_be_removed_while_the_missed_close_remains_unread() {
+        let store = place("stop-survivor");
+        let prior = add(&store, "mine", None);
+        let keep = Sub::commons("thread", Some(7));
+        subs::ensure(&store, BOT, keep.clone()).unwrap();
+        let book = subs::all_for(&store, Some("store")).pop().unwrap();
+        let selected = subs::Selection::new(book.stamp.unwrap(), keep);
+        let closed = |store, id| Fence {
+            owner: Owner::new(store, id),
+            closed: true,
+            cursor: Some(21),
+        };
+        assert!(selected.remove(&store, BOT, &closed("store", 8)).is_err());
+        assert!(selected.remove(&store, BOT, &closed("other", 7)).is_err());
+        selected.remove(&store, BOT, &closed("store", 7)).unwrap();
+        assert_eq!(subs::read(&store, BOT), [prior.clone()]);
+        let owner = Owner::new("store", 7);
+        advance(&store, BOT, &owner, close(21, None), None).unwrap();
+        assert_eq!(
+            lost(&store, BOT, &owner, Some(21), 0).unwrap()["lost"][0]["definition"],
+            prior.to_json()
+        );
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn missed_cycles_and_recycled_ids_do_not_invent_a_loss() {
         let store = place("identity");
         let owner = Owner::new("store", 7);

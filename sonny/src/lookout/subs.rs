@@ -1269,7 +1269,25 @@ impl Selection {
             return Err(loss::STALE.into());
         }
         let mut book = read_whole(store, bot)?;
-        book.check(Some(fence))?;
+        // A survivor in the same lifetime is removable even if the
+        // subscriber hasn't reopened to resolve a missed close. Never
+        // touch its mortal neighbours or vouch for another store.
+        if self.sub.outlives_close {
+            if self.sub.owner != Some(fence.owner.id)
+                || book
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.owner != fence.owner)
+                || book
+                    .authored
+                    .values()
+                    .any(|owner| owner.store != fence.owner.store)
+            {
+                return Err(loss::STALE.into());
+            }
+        } else {
+            book.check(Some(fence))?;
+        }
         if !book.active.contains(&self.sub) {
             return Err(loss::STALE.into());
         }

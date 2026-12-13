@@ -198,7 +198,7 @@ struct Asked {
 pub struct Shared {
     /// A lead changed identity or closed: invalidate cached routes, even
     /// if no one was asking yet. Zero until the first listing.
-    pub lead_epoch: u64,
+    pub leads: crate::routes::Changes,
     /// Each project's place in **Projects**, by name.
     pub order: HashMap<String, usize>,
     /// Unknown, not an assertion that these agents have nothing open.
@@ -359,8 +359,8 @@ impl Elsewhere {
                             shared.unread.clone(),
                         );
                     }
-                    if now != was || moved || shared.lead_epoch != epoch {
-                        epoch = shared.lead_epoch;
+                    if now != was || moved || shared.leads.epoch != epoch {
+                        epoch = shared.leads.epoch;
                         was = now;
                         woken.notify_one();
                     }
@@ -459,9 +459,9 @@ fn beside(store: &Path) -> (PathBuf, PathBuf) {
         path.push(end);
         PathBuf::from(path)
     };
-    let lock = at(".open-asks.lock");
-    let told = agent_client::socket::default_socket(&at(".open-asks"))
-        .unwrap_or_else(|_| at(".open-asks.sock"));
+    let lock = at(".ask-routes.lock");
+    let told = agent_client::socket::default_socket(&at(".ask-routes"))
+        .unwrap_or_else(|_| at(".ask-routes.sock"));
     (lock, told)
 }
 
@@ -526,7 +526,7 @@ async fn share(socket: &Path, store: &Path, tell: &watch::Sender<Shared>, here: 
             Ok(stream) => {
                 missed = 0;
                 hear(stream, tell, &here).await;
-                tell.send_modify(|shared| shared.lead_epoch = 0);
+                tell.send_modify(|shared| shared.leads.epoch = 0);
             }
             // The window that took the lock is still making its socket.
             Err(_) => {
@@ -1027,10 +1027,12 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     // then those it hears close): done, so a question of theirs is set
     // aside once their turn ends, until a message opens them again. A call
     // one holds for the person waits on them all the same.
-    let mut epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |since| since.as_micros() as u64);
-    tell_waiting(&needs, &order, &made_by, epoch, tell);
+    let mut leads = crate::routes::Changes::seeded(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |since| since.as_micros() as u64),
+    );
+    tell_waiting(&needs, &order, &made_by, &leads, tell);
     // At most one repair in flight. Dropping this follow cancels it.
     let mut repairing = tokio::task::JoinSet::new();
     loop {
@@ -1060,7 +1062,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
                         let read = reads.as_mut().and_then(|reads| reads.take(&bot));
                         needs.repair(&bot, started, read, closed.contains(&bot));
                     }
-                    tell_waiting(&needs, &order, &made_by, epoch, tell);
+                    tell_waiting(&needs, &order, &made_by, &leads, tell);
                 }
             }
             continue;
@@ -1083,8 +1085,8 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             Some("created" | "forked" | "deleted" | "closed")
         ) && crate::project::is_lead(&bot)
         {
-            epoch = epoch.wrapping_add(1);
-            tell.send_modify(|shared| shared.lead_epoch = epoch);
+            leads.note(&bot);
+            tell.send_modify(|shared| shared.leads = leads.clone());
         }
         match event["event"].as_str() {
             // Who made it, as it was made: a name made again is another's.
@@ -1211,7 +1213,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             }
         }
         if changed || read {
-            tell_waiting(&needs, &order, &made_by, epoch, tell);
+            tell_waiting(&needs, &order, &made_by, &leads, tell);
         }
         if let Some(waited) = narrow.get_mut(&bot) {
             *waited |= needs.waits(&bot) || event["event"] == "turn_finished";
@@ -1535,7 +1537,7 @@ fn tell_waiting(
     needs: &needs::Needs,
     order: &HashMap<String, usize>,
     made_by: &Makers,
-    epoch: u64,
+    leads: &crate::routes::Changes,
     tell: &watch::Sender<Shared>,
 ) {
     let mut agents: Vec<(usize, String, String)> = (needs.waiting())
@@ -1557,7 +1559,7 @@ fn tell_waiting(
         .map(|(bot, turn, call)| (bot.to_owned(), turn, call.to_owned()))
         .collect();
     let shared = Shared {
-        lead_epoch: epoch,
+        leads: leads.clone(),
         order: order.clone(),
         unread: needs.unread().cloned().collect(),
         agents,
@@ -1865,7 +1867,13 @@ mod tests {
         let mut needs = needs::Needs::default();
         needs.asked("calc.lead", vec![ask("Which release?"), ask("Tag it?")]);
         let (tell, told) = watch::channel(Shared::default());
-        tell_waiting(&needs, &HashMap::new(), &Makers::default(), 1, &tell);
+        tell_waiting(
+            &needs,
+            &HashMap::new(),
+            &Makers::default(),
+            &Default::default(),
+            &tell,
+        );
         let told = told.borrow();
         assert_eq!(told.asks.len(), 1);
         assert_eq!(told.asks["calc.lead"], shared.asks["calc.lead"]);
@@ -1879,11 +1887,11 @@ mod tests {
         let (lock, told) = beside(&short);
         assert!(
             lock.to_string_lossy()
-                .ends_with("state.sqlite.open-asks.lock")
+                .ends_with("state.sqlite.ask-routes.lock")
         );
         assert!(
             told.to_string_lossy()
-                .ends_with("state.sqlite.open-asks.sock")
+                .ends_with("state.sqlite.ask-routes.sock")
         );
         let long = std::env::temp_dir()
             .join("a".repeat(120))
@@ -1891,7 +1899,7 @@ mod tests {
         let (lock, told) = beside(&long);
         assert!(
             lock.to_string_lossy()
-                .ends_with("state.sqlite.open-asks.lock")
+                .ends_with("state.sqlite.ask-routes.lock")
         );
         assert!(
             std::os::unix::net::SocketAddr::from_pathname(&told).is_ok(),

@@ -2399,7 +2399,10 @@ impl Service {
         let result = subs::loss::advance(&self.store, name, &owner, close, Some(&spent));
         self.crossed(name, id, cursor);
         let changed = result.as_ref().is_ok_and(|changed| *changed);
-        if result.is_err() {
+        // A tool may have retired these rows while we still had them
+        // seated. Don't wait for a file notification before retiring
+        // that membership, even when there was nothing left to write.
+        if !changed {
             self.reread_files([name.to_owned()].into());
         }
         if changed || result.is_err() {
@@ -8386,6 +8389,32 @@ mod tests {
         assert_eq!(service.lookouts[name].subs, [keep.clone()]);
         assert_eq!(subs::revisions(&store), before);
         assert_eq!(subs::read(&store, name), [keep, chat]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_close_the_caller_won_retires_the_old_seat_before_a_file_notice() {
+        let dir = std::env::temp_dir().join(format!("sonny-won-close-{}", std::process::id()));
+        let store = dir.join("store");
+        let name = "calc.lead";
+        let listed = json!({"name":name,"bot_id":7});
+        let mut service = service(store.clone(), std::slice::from_ref(&listed));
+        service.files.1 = Some("first".into());
+        let mut chat = hears("chat");
+        chat.owner = Some(7);
+        let keep = subs::Sub::commons("thread", Some(7));
+        subs::ensure(&store, name, chat).unwrap();
+        subs::ensure(&store, name, keep.clone()).unwrap();
+        service.snapshot(&subs::revisions(&store));
+        service.setup_seat(&listed);
+        assert_eq!(service.lookouts[name].subs.len(), 2);
+        let event = json!({"event":"closed","bot":name,"cursor":83,
+            "data":{"bot_id":7,"closed_ms":110,"previous_close_cursor":null}});
+        let owner = subs::loss::Owner::new("first", 7);
+        let close = subs::loss::Close::of(&event, name, &owner, 83).unwrap();
+        assert!(subs::loss::advance(&store, name, &owner, close, None).unwrap());
+        assert!(!service.close_event("first", &event));
+        assert_eq!(service.lookouts[name].subs, [keep]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

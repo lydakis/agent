@@ -5,6 +5,7 @@ use crate::{lookout::subs, project, standing};
 use agent_client::Client;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Edge {
@@ -14,7 +15,66 @@ struct Edge {
     targets: Vec<String>,
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+/// The last few lead lifecycle notices in the shared question feed.
+/// A window that missed more checks all its routes. Fingerprint
+/// collisions only cause an extra validation, never a missed change.
+#[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Changes {
+    pub epoch: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    recent: Vec<u32>,
+}
+
+impl Changes {
+    pub fn seeded(epoch: u64) -> Self {
+        Self {
+            epoch,
+            ..Self::default()
+        }
+    }
+
+    pub fn note(&mut self, bot: &str) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.recent.len() == 8 {
+            self.recent.remove(0);
+        }
+        self.recent.push(crate::name_key(bot) as u32);
+    }
+
+    pub fn affects(&self, epoch: u64, graph: &Graph) -> bool {
+        let gap = self.epoch.wrapping_sub(epoch);
+        if gap == 0 {
+            return false;
+        }
+        if epoch == 0 || gap > self.recent.len() as u64 {
+            return true;
+        }
+        let changed = &self.recent[self.recent.len() - gap as usize..];
+        graph
+            .edges
+            .keys()
+            .any(|bot| changed.contains(&(crate::name_key(bot) as u32)))
+    }
+}
+
+/// One short job on the existing blocking pool; no polling task, timer
+/// or extra channel. Reuse the window's tick for an unchanged result.
+pub(super) struct Scan(tokio::task::JoinHandle<Arc<Graph>>);
+
+impl Scan {
+    pub fn ready(&mut self) -> Option<Result<Arc<Graph>, tokio::task::JoinError>> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::Pin::new(&mut self.0).poll(&mut cx) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        }
+    }
+    pub async fn finish(self) -> Result<Arc<Graph>, tokio::task::JoinError> {
+        self.0.await
+    }
+}
+
+#[derive(Default, Debug)]
 pub(super) struct Graph {
     root: String,
     stamps: Vec<(PathBuf, Option<crate::kept::Stamp>)>,
@@ -58,12 +118,56 @@ impl Graph {
         graph
     }
 
-    pub fn unchanged(&self) -> bool {
+    /// Cache refreshed stamps even if a sibling follow changed but
+    /// every actual route is identical. No daemon operation in this pass.
+    pub fn scan(
+        self: &Arc<Self>,
+        store: PathBuf,
+        lineage: Option<&str>,
+        root: &str,
+        woken: Option<Arc<tokio::sync::Notify>>,
+    ) -> Scan {
+        let previous = self.clone();
+        let root = root.to_owned();
+        let lineage = lineage.map(str::to_owned);
+        Scan(tokio::task::spawn_blocking(move || {
+            if previous.root == root && previous.unchanged() {
+                return previous;
+            }
+            let store = agent_client::socket::canonical_store(&store).unwrap_or(store);
+            let next = Arc::new(Self::read(&store, lineage.as_deref(), &root));
+            if let Some(woken) = woken
+                && !next.same(&previous)
+            {
+                woken.notify_one();
+            }
+            next
+        }))
+    }
+
+    pub fn same(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.root == other.root && self.edges == other.edges
+    }
+
+    fn unchanged(&self) -> bool {
         !self.stamps.is_empty()
             && self
                 .stamps
                 .iter()
                 .all(|(path, stamp)| crate::kept::stamp(path) == *stamp)
+    }
+
+    pub fn may_cover(&self, bot: &str) -> bool {
+        self.edges
+            .values()
+            .flatten()
+            .flat_map(|edge| &edge.targets)
+            .any(|lead| {
+                project::lead_project(lead).is_some_and(|project| {
+                    bot.strip_prefix(project)
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+                })
+            })
     }
 
     pub fn contains(&self, bot: &str) -> bool {
@@ -74,7 +178,7 @@ impl Graph {
         self.edges.is_empty()
     }
 
-    pub async fn resolve(&self, client: &Client) -> Option<Vec<String>> {
+    pub async fn resolve(self: &Arc<Self>, client: &Client) -> Option<Vec<String>> {
         let names: Vec<_> = self
             .edges
             .iter()
@@ -86,7 +190,10 @@ impl Graph {
             .map(|(name, _)| name.clone())
             .collect();
         let rows = standing::rows(client, &names).await.ok()?;
-        self.unchanged().then(|| self.verified(&rows))
+        let graph = self.clone();
+        tokio::task::spawn_blocking(move || graph.unchanged().then(|| graph.verified(&rows)))
+            .await
+            .ok()?
     }
 
     pub fn verified(&self, rows: &[standing::Agent]) -> Vec<String> {
