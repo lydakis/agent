@@ -16808,8 +16808,11 @@ impl App {
         // A message taken in is out of line, its node drawn or not: one
         // staged from a `queued` event heard after history drew it too.
         if kind == "steered" {
-            self.staged
-                .retain(|(staged, _)| Some(*staged) != data["message"].as_i64());
+            let message = data["message"].as_i64();
+            self.staged.retain(|(staged, _)| Some(*staged) != message);
+            if let Some(voice) = &mut self.voice {
+                voice.takes(message, turn);
+            }
         }
         // So is a message waiting for its own turn: the line is kept
         // whether or not the node is drawn again.
@@ -16954,10 +16957,6 @@ impl App {
                 let joined = data["message"].as_i64().filter(|_| turn.is_some());
                 if joined.is_some() && self.yours == joined {
                     self.yours = turn;
-                }
-                // What the person said goes to the turn it joined.
-                if let Some(voice) = &mut self.voice {
-                    voice.takes(joined, turn);
                 }
                 // A reply that called nothing would have ended the turn but
                 // for this steer: it is the answer, told now, not once the
