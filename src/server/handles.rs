@@ -1319,8 +1319,8 @@ mod tests {
         let mut other = h.prepare_disk(bad, 2, None, true).unwrap().unwrap();
         assert!(!other.pin_path(std::path::Path::new("/one/.")));
         assert!(h.prepare_disk(h.request_waiter(), 3, None, true).is_err());
-        drop(other);
         h.forget(bad);
+        drop(other);
         assert!(h.take_due(100).is_empty());
         let mut events = h.take_captures();
         assert_eq!(events.len(), 1);
@@ -1373,6 +1373,25 @@ mod tests {
         }
         drop(slow);
         assert!(h.next_capture().is_none());
+    }
+
+    #[test]
+    fn an_expired_yield_does_not_strand_a_sweep_behind_a_hung_worker() {
+        let mut h = Handles::new(mpsc::unbounded_channel().0);
+        h.disk_width = 2;
+        let slow = h.probe(1, None).unwrap().unwrap();
+        let first = h.request_waiter();
+        h.prepare_disk(first, 2, Some(20), false).unwrap();
+        // A sweep leaves the last free lane for a waiting preparation.
+        assert!(h.probe(3, Some((3, 9))).is_err());
+        h.disk_checked(None);
+        h.take_due(20);
+        assert!(h.next_capture().is_none());
+        h.take_due(u64::MAX);
+        assert!(h.take_launches().1);
+        assert_eq!(h.disk_cursor(), Some((3, 9)));
+        assert!(h.probe(3, Some((3, 9))).unwrap().is_some());
+        drop(slow);
     }
 
     #[test]
