@@ -10875,7 +10875,7 @@ impl Database {
                 (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
         ))?;
         // Nodes the index reaches are searched in it.
-        let indexed = match super::history_index::query(query) {
+        let mut indexed = match super::history_index::query(query) {
             Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
             None => None,
         };
@@ -10909,26 +10909,39 @@ impl Database {
                 }
             }
             let (id, turn, size, _) = piece.pop_front().expect("a piece has its nodes");
-            if let Some((fts, to)) = &indexed
+            if let Some((_, to)) = &indexed
                 && id <= *to
                 && let Some(head) = head
             {
                 if let Some(snapshot) = snapshot.take() {
                     search_piece(snapshot)?;
                 }
-                return self.search_indexed(
-                    name,
-                    query,
-                    fts,
-                    head,
-                    before,
-                    skipping,
-                    id,
-                    matches,
-                    found,
-                    looks,
-                    (&mut contains, &mut reading),
-                );
+                // The index is read in one snapshot from here, with how far
+                // it reaches: one built again since `to` was read (another
+                // layout, or a store put back) may not hold this node yet,
+                // and the walk goes on in that snapshot instead.
+                let read = self.conn.unchecked_transaction()?;
+                if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| id <= now)
+                    && let Some((fts, _)) = &indexed
+                {
+                    let searched = self.search_indexed(
+                        name,
+                        query,
+                        fts,
+                        head,
+                        before,
+                        skipping,
+                        id,
+                        matches,
+                        found,
+                        looks,
+                        (&mut contains, &mut reading),
+                    );
+                    read.commit()?;
+                    return searched;
+                }
+                snapshot = Some(read);
+                indexed = None;
             }
             if skipping {
                 if let Some(turn) = turn
