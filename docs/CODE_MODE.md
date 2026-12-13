@@ -737,6 +737,11 @@ scripts again the same way once it connects again, so a command a daemon
 restart ended answers with its output so far, as Pi Durable tells a call
 cut off.
 
+While the script runs, the host polls its yield request alongside the
+script's final answer. If both are ready, it takes the answer. A yield
+does not end the script. Its listener drops before the host records the
+answer, so that listener cannot retain the journal lock after completion.
+
 Replay is also how scripts scale past memory: a script that waits on one
 long step can drop its engine and be run again when the step ends, as a
 turn parks. That is the reason to build it, more than restarts.

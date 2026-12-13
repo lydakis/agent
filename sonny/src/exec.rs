@@ -1857,7 +1857,7 @@ async fn run_keeping(
             let (clock, now) = (Arc::clone(&run.clock), Arc::clone(&run.yielding));
             let journal = journal.clone();
             let asked = steps.call().map(|call| Asked::new(call, &now));
-            Abort(tokio::spawn(async move {
+            async move {
                 let _asked = asked;
                 tokio::select! {
                     // Tokio holds a time too far for an instant to hold
@@ -1877,7 +1877,7 @@ async fn run_keeping(
                         journal.yielded();
                     }
                 }
-            }))
+            }
         });
     let _stop = Stop(Arc::clone(&run.halt));
     let (output, calls, pictures) = (
@@ -1888,7 +1888,7 @@ async fn run_keeping(
     let clock = Arc::clone(&run.clock);
     // Each script on a thread of its own, as each of Codex's cells is, so
     // none waits behind another for a thread.
-    let (done, ran) = tokio::sync::oneshot::channel();
+    let (done, mut ran) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("exec".into())
         .spawn(move || {
@@ -1902,8 +1902,20 @@ async fn run_keeping(
             ));
         })
         .map_err(|e| e.to_string())?;
-    let (text, sent) = ran.await.map_err(|e| e.to_string())??;
-    drop(yielder);
+    // Run the yield alongside the script, not in a task whose abort
+    // leaves the journal locked until that task is polled again. When
+    // both are ready there is a final answer, not a partial one. If the
+    // yield finishes first the script still runs to its own answer.
+    let result = if let Some(yielder) = yielder {
+        tokio::select! {
+            biased;
+            result = &mut ran => result,
+            () = yielder => ran.await,
+        }
+    } else {
+        ran.await
+    };
+    let (text, sent) = result.map_err(|e| e.to_string())??;
     if let (Whole::Sent(_, cut), Some(sent)) = (whole, sent) {
         *cut.lock().unwrap() = Some(sent);
     }
