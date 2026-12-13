@@ -141,6 +141,15 @@ class QuietTests(unittest.TestCase):
         self.assertEqual(r['work']['total']['offered'], 2060)
         self.assertEqual(r['work']['split_unavailable'], 'capacity')
 
+    def test_global_follow_marker_and_pattern_are_not_inferred_from_a_source(self):
+        self.q.begin()
+        self.reply(self.a, {'event': 'follow_live', 'bot': '*'})
+        self.reply(self.a, {'event': 'accepted', 'bot': 'p1.t', 'following': '*'})
+        self.reply(self.a, {'event': 'accepted', 'bot': 'p1.t'})
+        kinds = self.finish()['original']['by_kind']
+        self.assertEqual(set(kinds), {'event.global.follow_live', 'event.global.accepted',
+                                      'event.other.accepted'})
+
     def test_an_unclassified_large_event_does_not_count_as_a_reply(self):
         self.ask(self.a, 1)
         self.q.begin()

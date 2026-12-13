@@ -648,7 +648,10 @@ to earlier and new requests from notifications. A follow response does not
 mean its stream is live. Categories use only fixed labels, never the names,
 IDs or message contents. Successful replies over 16 KiB are counted by the
 daemon's canonical envelope prefix and line ending, not by decoding their
-bodies; `prefix_only` counts these from launch.
+bodies; `prefix_only` counts these from launch. This assumes the daemon's
+own encoding (one field per key), not arbitrary input or body validation.
+Event labels describe explicit `following` or, absent that, the marker or
+source bot; a source alone does not identify a subscription.
 
 `to_drain` ends **after** the final reply to requests outstanding at O (D).
 If there were none, D is O. `after_drain` is the remainder through E, not

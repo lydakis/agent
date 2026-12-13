@@ -26,13 +26,14 @@ def ident(n):
 
 
 def scope(message):
-    # The event's bot can be a member of an unrelated subscription.
+    # Explicit scope if present, otherwise the marker or source, not
+    # an inferred subscription. The daemon's all-bots marker is '*'.
     pattern = message.get('following', message.get('bot'))
     if pattern == '*.*':
         return 'fleet'
     if pattern in ('quiet.*', 'quiet.lead'):
         return 'own'
-    return 'global' if pattern is None else 'other'
+    return 'global' if pattern in (None, '*') else 'other'
 
 
 class Connection:
