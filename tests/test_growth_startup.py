@@ -154,13 +154,14 @@ class TraceTests(unittest.TestCase):
             'seed.names': [1, 0, 1, 0], 'project.names': [0, 1, 1, 0],
             'project.active': [0, 1, 0, 1]})
         self.assertEqual(seen['answers'], {'names.empty': 1, 'names.lead_idle': 1, 'active.empty': 1})
+        self.assertEqual(seen['active_after_idle_lead'], {'empty': 1})
         self.assertEqual(seen['submit'], {'upgrade': 1})
         self.assertEqual(seen['finish'], 'after_idle')
         self.assertEqual(seen['unknown'], [])
         self.assertNotIn('private', str(seen))
         self.assertNotIn('p0.', str(seen))
 
-    def test_only_the_submit_links_matching_turn_counts_even_if_its_event_wins(self):
+    def test_another_links_event_or_ambiguous_submit_cannot_explain_the_cut(self):
         w = self.window
         w.request(dict(id=1, op='submit', bot='p0.lead', origin='private'))
         self.send(self.seed, event='turn_finished', turn=72, bot='p0.lead')

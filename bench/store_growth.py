@@ -56,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench import store_gen  # noqa: E402
 from bench.ends import connect, need  # noqa: E402
 from bench.sonny_screen import Tap  # noqa: E402
+from bench.startup_trace import Trace  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 from bench.ui_loads import ENTER, ESC, LEFT, DOWN, Term, bar, composer_reads, has, lacks, quiet  # noqa: E402
 
@@ -196,6 +197,7 @@ class Startup:
     """One measured window, never the warm-up's connections."""
     def __init__(self):
         self.bots = Counter()
+        self.trace = Trace()
         self.ready = threading.Event()
         self.finished = threading.Event()
         self.invalid = None
@@ -236,6 +238,7 @@ class Walks:
 
     def request(self, request):
         kind = shape(request)
+        self.start.trace.request(self, request, kind)
         after = request.get('after')
         if request.get('op') == 'bots':
             self.start.bots[kind + ('_more' if after is not None else '')] += 1
@@ -254,6 +257,7 @@ class Walks:
         self.done.discard(kind)
 
     def reply(self, line):
+        self.start.trace.reply(self, line)
         if not self.pending:
             return
         try:
@@ -419,7 +423,7 @@ def run(args, store, root, name):
                         'bytes': sent - read}
 
             if startup:
-                original = delta(tap.observe(startup))
+                original = delta(tap.observe(startup, startup.trace.original))
                 # The terminal and tap have different reader threads. These
                 # flags are observations *after* the counter snapshot.
                 after_original = dict(idle_bar='idle' in footer.seen, seed=startup.ready.is_set())
@@ -434,6 +438,7 @@ def run(args, store, root, name):
                     sql = counted()
                     print(f'{name} original start: {json.dumps(original, sort_keys=True)}', flush=True)
                 report = startup.report(row['requests'].get('bots', 0))
+                report['trace'] = startup.trace.report(footer.seen['idle'])
                 row['startup'] = dict(original=original, observed_after_original=after_original,
                                       idle_bar=True, **report)
                 print(f'{name} startup: {json.dumps(row, sort_keys=True)}', flush=True)

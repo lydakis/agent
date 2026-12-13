@@ -749,6 +749,38 @@ never subtracts a call or raises a bound. This is not proof of quiescence
 of every background task. The separate timed run retains its original
 display boundary.
 
+[One counted run](https://github.com/lydakis/agent/actions/runs/49073642163/job/150952628649)
+still failed at 6→15. All five warmups and seed walks completed. Six extra
+fleet pages were expected; the rest were two project requests and one
+named read. The original cut saw 6→13, before the large window's idle
+bar was observed. These totals cannot distinguish a full project listing
+from checking which agents still run, or tell when the submitted turn ended.
+
+The optional `startup.trace` splits only project and named reads. Each
+`reads` row counts **[through original, later, before idle, at/after idle]**:
+two views of the same calls, not four disjoint buckets. A link is labelled
+by an observed project follow or seed walk, not a caller identity. The
+first idle observation uses the terminal's chunk timestamp (or the
+initial screen check); the tap stamps requests and replies on another
+thread. `submit` groups origins into fixed labels. `finish` compares the
+first observed matching terminal event on the submitting link with idle
+for a single submission that opened a turn. It does not establish success
+or that the frame reflected that event. `answers` counts observed active
+and named page results. `active_after_idle_lead` counts the next project
+active request after a named reply containing only the lead with no
+running turn, by response, on that link. Even an empty result does not
+prove a request was redundant.
+
+`unknown` lists diagnostic gaps, **not product failures**. For example,
+an unobserved finish may be outside the interval or a queued submission
+may have opened no turn. The trace records at most 128 requests and 128
+distinct terminal turns; it skips decoding replies over 16 KiB, using
+only a standard success header to recognize an oversized reply. These
+limits never cap the tap or the required walk checks. The extra work on
+the forwarding thread may affect scheduling. No new wait, probe, store
+or measurement step is added. All original readiness checks and gates
+remain in force even if the trace is incomplete.
+
 The stores come from `bench.store_gen`: a seed grown by the daemon itself
 (projects with a lead and tasks, the synthetic model's replies, asks
 answered and closed), then copied in SQL with every id moved, along one
