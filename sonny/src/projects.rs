@@ -72,16 +72,22 @@ impl Project {
     /// Its count of what needs the person, its state and its agents'
     /// groups as `waiting` says: the agents of it waiting on the person,
     /// each with the questions it has open ([`View::told`]). An agent no
-    /// longer waiting leaves the pane, as one at rest does.
+    /// longer waiting leaves the pane, as one at rest does. One held on a
+    /// cause the person fixes (a key, a sign-in), which the follow does
+    /// not tell, still needs them as its row was read.
     fn told(&mut self, waiting: &HashMap<&str, usize>) {
-        let needs_you = waiting.values().map(|open| status::needing(*open)).sum();
+        let listed = std::mem::take(&mut self.agents.listed);
+        let (mut moved, mut held) = (Vec::new(), 0);
+        self.agents.listed = (listed.into_iter())
+            .filter_map(|agent| listed_told(agent, waiting, &mut moved, &mut held))
+            .collect();
+        let needs_you = held
+            + waiting
+                .values()
+                .map(|open| status::needing(*open))
+                .sum::<usize>();
         self.counts.needs_you = needs_you;
         self.agents.counts.needs_you = needs_you;
-        let listed = std::mem::take(&mut self.agents.listed);
-        let mut moved = Vec::new();
-        self.agents.listed = (listed.into_iter())
-            .filter_map(|agent| listed_told(agent, waiting, &mut moved))
-            .collect();
         // Each agent the pane lists that came to wait or stopped waiting
         // leaves its group's count for its new one's.
         for counts in [&mut self.counts, &mut self.agents.counts] {
@@ -1260,8 +1266,12 @@ fn indented(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 
 /// `state` as `waiting` says: the questions its agent has open, if it
 /// waits on the person. One that waits needs the person; one that no
-/// longer does is at rest.
+/// longer does is at rest. One held on a cause the person fixes stays
+/// as it was read: the follow tells questions and calls, not causes.
 fn told(state: &mut String, waiting: Option<usize>) {
+    if state.starts_with(status::HELD) {
+        return;
+    }
     let needs = status::State::of(state.as_str()).group == Group::NeedsYou;
     match waiting {
         // A call held for the person says so itself.
@@ -1273,18 +1283,24 @@ fn told(state: &mut String, waiting: Option<usize>) {
 
 /// A listed agent as `waiting` says ([`Project::told`]): None once it,
 /// and every agent of its task, is at rest and not the lead, which the
-/// pane does not list.
+/// pane does not list. `held` counts those held on a cause the person
+/// fixes that `waiting` leaves out.
 fn listed_told(
     mut agent: status::Listed,
     waiting: &HashMap<&str, usize>,
     moved: &mut Vec<(Group, Group)>,
+    held: &mut usize,
 ) -> Option<status::Listed> {
     // A workflow's, drawn as it runs, says nothing of the person.
     if agent.run.is_some() {
         return Some(agent);
     }
     let mut rested = |agent: &mut status::Listed| {
-        told(&mut agent.state, waiting.get(agent.bot.as_str()).copied());
+        let open = waiting.get(agent.bot.as_str()).copied();
+        if open.is_none() && agent.state.starts_with(status::HELD) {
+            *held += 1;
+        }
+        told(&mut agent.state, open);
         let was = std::mem::replace(&mut agent.group, status::State::of(&agent.state).group);
         if was != agent.group {
             moved.push((was, agent.group));
@@ -1390,7 +1406,7 @@ mod tests {
     /// lists that waits since shows so.
     #[test]
     fn kept_rows_count_only_the_questions_the_follow_says_are_open() {
-        let mut calc = project("calc.lead", "Calculator", "/h/calc", (3, 0, 1));
+        let mut calc = project("calc.lead", "Calculator", "/h/calc", (4, 0, 1));
         calc.agents = status::Agents {
             project: "Calculator".into(),
             counts: calc.counts,
@@ -1400,6 +1416,7 @@ mod tests {
                 listed("calc.a1", "needs you"),
                 listed("calc.a2", "needs you"),
                 listed("calc.b", "working"),
+                listed("calc.k", "held: API key refused"),
             ],
         };
         calc.pinned = vec![Pin {
@@ -1420,20 +1437,21 @@ mod tests {
         assert_eq!(
             row(&mut view),
             [
-                " every project · 3 need you · 1 working",
-                " ? Calculator  ? 3  ● 1"
+                " every project · 4 need you · 1 working",
+                " ? Calculator  ? 4  ● 1"
             ]
         );
         let above = || vec!["calc.lead".to_owned()];
         // a1 asked again, two open; the others answered; calc.b's call is
-        // held for the person.
+        // held for the person; calc.k is still held on its key, which the
+        // follow does not tell.
         view.told(&[
             ("calc.a1".into(), 2, above()),
             ("calc.b".into(), 0, above()),
         ]);
         assert_eq!(
             row(&mut view),
-            [" every project · 3 need you", " ? Calculator  ? 3"]
+            [" every project · 4 need you", " ? Calculator  ? 4"]
         );
         let calc = &view.projects[0];
         let shown: Vec<_> = (calc.agents.listed.iter())
@@ -1444,14 +1462,28 @@ mod tests {
             [
                 ("calc.lead", Group::Idle),
                 ("calc.a1", Group::NeedsYou),
-                ("calc.b", Group::NeedsYou)
+                ("calc.b", Group::NeedsYou),
+                ("calc.k", Group::NeedsYou)
             ]
         );
-        assert_eq!(calc.agents.counts.needs_you, 3);
+        assert_eq!(calc.agents.counts.needs_you, 4);
+        assert_eq!(calc.agents.listed[3].state, "held: API key refused");
         assert_eq!(calc.pinned[0].state, "idle");
-        // Every question answered, the call let go: nothing needs the
-        // person, and the agents that waited are at rest until a read
-        // says what they do.
+        // Every question answered, the call let go: only the held agent
+        // needs the person, and the agents that waited are at rest until
+        // a read says what they do.
+        view.told(&[]);
+        assert_eq!(
+            row(&mut view),
+            [" every project · 1 needs you", " ? Calculator  ? 1"]
+        );
+        let calc = &view.projects[0];
+        let shown: Vec<_> = (calc.agents.listed.iter())
+            .map(|agent| agent.bot.as_str())
+            .collect();
+        assert_eq!(shown, ["calc.lead", "calc.k"]);
+        // Once it goes on too, nothing does.
+        view.projects[0].agents.listed.pop();
         view.told(&[]);
         assert_eq!(row(&mut view), [" every project", " ○ Calculator"]);
         let calc = &view.projects[0];
