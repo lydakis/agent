@@ -1,0 +1,149 @@
+name: Sonny evidence (one review)
+
+# Evidence only. No push, synchronize, rerun or fork collection.
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: [".github/workflows/sonny-evidence.yml"]
+
+permissions:
+  contents: read
+
+env:
+  EVIDENCE_COMMIT: ${{ github.event.pull_request.head.sha }}
+
+jobs:
+  captures:
+    if: >-
+      github.repository == 'lydakis/agent' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/sonny-evidence-once' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: repo
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 33be18f514da2857d372f4fd3148b44c2d5ef739
+          path: adapter
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 63336d668687d53369f7270ddf7b146c9b959506
+          path: fit-base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 8c017c4312a2f2ce3c706e2468c98a18c6c01142
+          path: fit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b96e38098b7e7a7ea16c5e43ff5f8149e154637c
+          path: redraw-base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7d1a8125195cded9962cf626dc9b069be470cbaf
+          path: redraw
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e113ad6b828c38381efb37754fdd36011b9130ee
+          path: maintenance
+          persist-credentials: false
+      - name: Install Ubuntu's renderer and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil fonts-dejavu-core fonts-dejavu-extra
+      - name: Verify sources and capture exact-fit, redraw and maintenance buffers
+        shell: bash
+        run: |
+          test "$(git -C repo rev-parse HEAD)" = "$EVIDENCE_COMMIT"
+          root="$(mktemp -d /tmp/sonny.XXXXXXXX)"
+          mkdir "$root/home" "$root/tmp"
+          env -i HOME="$root/home" TMPDIR="$root/tmp" LANG=C.UTF-8 TZ=UTC \
+            PATH="$HOME/.cargo/bin:/usr/bin:/bin" RUSTUP_HOME="$HOME/.rustup" \
+            CARGO_HOME="$root/cargo" CARGO_TARGET_DIR="$RUNNER_TEMP/target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 \
+            EVIDENCE_COMMIT="$EVIDENCE_COMMIT" GITHUB_JOB="$GITHUB_JOB" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -B repo/.github/scripts/sonny-evidence/run.py captures
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-sonny
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            evidence/exact-fit.png
+            evidence/exact-fit.gif
+            evidence/redraw.png
+            evidence/redraw.gif
+            evidence/maintenance.png
+            evidence/maintenance.gif
+            evidence/manifest.json
+
+  held:
+    if: >-
+      github.repository == 'lydakis/agent' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/sonny-evidence-once' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: repo
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 33be18f514da2857d372f4fd3148b44c2d5ef739
+          path: adapter
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b9cbb09d035db8b7c8ebe0e8ef6c21456c3c0523
+          path: product
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: c93875d815755477b9beff36a933bc1b2fb826d8
+          path: harness
+          persist-credentials: false
+      - name: Install Ubuntu's renderer and fonts and Python venv
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil fonts-dejavu-core fonts-dejavu-extra python3-venv libasound2-dev
+      - name: Verify sources, build unmodified release pair, exercise the PTY, then capture test buffers
+        shell: bash
+        run: |
+          test "$(git -C repo rev-parse HEAD)" = "$EVIDENCE_COMMIT"
+          root="$(mktemp -d /tmp/sonny.XXXXXXXX)"
+          mkdir "$root/home" "$root/tmp"
+          env -i HOME="$root/home" TMPDIR="$root/tmp" LANG=C.UTF-8 TZ=UTC \
+            PATH="$HOME/.cargo/bin:/usr/bin:/bin" RUSTUP_HOME="$HOME/.rustup" \
+            CARGO_HOME="$root/cargo" CARGO_TARGET_DIR="$RUNNER_TEMP/target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 \
+            EVIDENCE_COMMIT="$EVIDENCE_COMMIT" GITHUB_JOB="$GITHUB_JOB" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -B repo/.github/scripts/sonny-evidence/run.py held
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-held-switch
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            evidence/draft.png
+            evidence/draft.gif
+            evidence/second.png
+            evidence/second.gif
+            evidence/failure.png
+            evidence/failure.gif
+            evidence/ordered.jsonl
+            evidence/manifest.json
