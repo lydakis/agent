@@ -297,7 +297,14 @@ fn attach(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Every node up to this ID is in the index; None when `conn` has no index
 /// to read (a store in memory, or an index not made yet).
+///
+/// Read in one snapshot, the caller's or its own: the index may be emptied
+/// and made again between its statements.
 pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
+    let _read = match conn.is_autocommit() {
+        true => Some(conn.unchecked_transaction()?),
+        false => None,
+    };
     let attached = conn
         .prepare_cached("SELECT 1 FROM pragma_database_list WHERE name='history_index'")?
         .exists([])?;
@@ -320,10 +327,41 @@ pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
     if version != VERSION {
         return Ok(None);
     }
+    race(Moment::Reading);
     Ok(conn
         .prepare_cached("SELECT indexed_to FROM history_index.progress")?
         .query_row([], |r| r.get(0))
         .optional()?)
+}
+
+/// Where a unit test may empty or build the index again, to race a search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Moment {
+    /// In [`indexed_to`], once it has found an index of this layout and
+    /// before it reads how far that index reaches.
+    Reading,
+    /// As a search hands its older nodes to the index, before the read that
+    /// asks it.
+    HandingOff,
+    /// Inside that read.
+    Asking,
+}
+
+type Race = Option<Box<dyn FnMut(Moment)>>;
+thread_local! {
+    /// What a unit test does at each [`Moment`].
+    pub(super) static RACE: std::cell::RefCell<Race> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs a unit test's [`RACE`] at `at`; nothing outside unit tests.
+pub(super) fn race(at: Moment) {
+    if cfg!(test) {
+        RACE.with(|race| {
+            if let Some(race) = race.borrow_mut().as_mut() {
+                race(at)
+            }
+        });
+    }
 }
 
 /// The FTS5 query that finds the items holding `query`: each of its

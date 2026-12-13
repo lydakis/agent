@@ -1,5 +1,6 @@
 mod message_pairs;
 
+use super::history_index::{Moment, race};
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
 /// its length) unpacked, a plain one as it is. `unpacked!(n)` reads the
@@ -4611,26 +4612,6 @@ const SEARCH_CONTAINS: &str = concat!(
 );
 /// Text shown on each side of a history search's match.
 const HISTORY_AROUND_BYTES: usize = 160;
-
-type Hook = Option<Box<dyn FnMut(bool)>>;
-thread_local! {
-    /// What a unit test does as a search hands its older nodes to the
-    /// history index, to force a rebuild in between ([`handing_off`]).
-    static HANDING_OFF: std::cell::RefCell<Hook> = const { std::cell::RefCell::new(None) };
-}
-
-/// Where a search hands its older nodes to the history index: before the
-/// read that asks it (false), and inside that read (true). Nothing happens
-/// here outside unit tests, which run [`HANDING_OFF`].
-fn handing_off(inside: bool) {
-    if cfg!(test) {
-        HANDING_OFF.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().as_mut() {
-                hook(inside)
-            }
-        });
-    }
-}
 
 /// The match at `at`, `len` bytes long, with up to `HISTORY_AROUND_BYTES`
 /// on each side, cut at character boundaries.
@@ -10940,12 +10921,12 @@ impl Database {
                 // it reaches: one built again since `to` was read (another
                 // layout, or a store put back) may not hold this node yet,
                 // and the walk goes on in that snapshot instead.
-                handing_off(false);
+                race(Moment::HandingOff);
                 let read = self.conn.unchecked_transaction()?;
                 if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| id <= now)
                     && let Some((fts, _)) = &indexed
                 {
-                    handing_off(true);
+                    race(Moment::Asking);
                     let searched = self.search_indexed(
                         name,
                         query,
@@ -29498,7 +29479,7 @@ mod tests {
     /// far that one reaches, never the old reach with the new rows.
     #[test]
     fn a_search_across_an_index_built_again_finds_what_the_walk_finds() {
-        use super::super::history_index::{Indexer, path as index_path};
+        use super::super::history_index::{Indexer, RACE, path as index_path};
         let (dir, path, writer) = needles("agent-index-again");
         let walked: Vec<_> = [false, true]
             .map(|own| search_pages(&writer, own, usize::MAX).0)
@@ -29519,7 +29500,11 @@ mod tests {
         let handed = std::rc::Rc::new(std::cell::Cell::new(0));
         let counting = || {
             let handed = handed.clone();
-            Box::new(move |_| handed.set(handed.get() + 1)) as Box<dyn FnMut(bool)>
+            Box::new(move |at| {
+                if at == Moment::HandingOff {
+                    handed.set(handed.get() + 1)
+                }
+            }) as Box<dyn FnMut(Moment)>
         };
         // Layout 1 as it was made: every node indexed, its parts merged.
         let v1 = Connection::open(&index).unwrap();
@@ -29551,7 +29536,7 @@ mod tests {
         .unwrap();
         drop(v1);
         let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
-        HANDING_OFF.with(|hook| *hook.borrow_mut() = Some(counting()));
+        RACE.with(|race| *race.borrow_mut() = Some(counting()));
         searched(&reader);
         assert_eq!(handed.get(), 0, "a layout-1 index was asked");
         // Built again from it, a write at a time.
@@ -29567,18 +29552,27 @@ mod tests {
         assert!(writes > 3, "{writes} writes");
         assert!(handed.get() > 0);
         drop(indexer);
-        // Built again as a search hands over: then `kept` writes of the
-        // rebuild, before the read or inside it.
-        for inside in [false, true] {
-            for kept in [0, 1, 3, usize::MAX] {
+        // Emptied as a search reads how far the index reaches, or as it
+        // hands over, before that read or inside it; then `kept` writes of
+        // the rebuild (None: not yet made again).
+        let moments = [Moment::Reading, Moment::HandingOff, Moment::Asking];
+        for at in moments {
+            for kept in [None, Some(0), Some(1), Some(3), Some(usize::MAX)] {
                 let fired = std::rc::Rc::new(std::cell::Cell::new(false));
-                HANDING_OFF.with(|hook| {
+                RACE.with(|race| {
                     let (fired, path, index) = (fired.clone(), path.clone(), index.clone());
-                    *hook.borrow_mut() = Some(Box::new(move |now| {
-                        if now != inside || fired.get() {
+                    *race.borrow_mut() = Some(Box::new(move |now| {
+                        if now != at || fired.get() {
                             return;
                         }
                         fired.set(true);
+                        let Some(kept) = kept else {
+                            let conn = Connection::open(&index).unwrap();
+                            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)
+                                .unwrap();
+                            conn.execute_batch("VACUUM").unwrap();
+                            return;
+                        };
                         Connection::open(&index)
                             .unwrap()
                             .execute_batch("PRAGMA user_version=1")
@@ -29592,9 +29586,9 @@ mod tests {
                     }));
                 });
                 let found = search_pages(&reader, false, 4).0;
-                assert!(fired.get(), "inside {inside}, kept {kept}");
-                assert_eq!(found, walked[0], "inside {inside}, kept {kept}");
-                HANDING_OFF.with(|hook| *hook.borrow_mut() = None);
+                assert!(fired.get(), "{at:?}, kept {kept:?}");
+                assert_eq!(found, walked[0], "{at:?}, kept {kept:?}");
+                RACE.with(|race| *race.borrow_mut() = None);
                 let indexer = Indexer::open(&path).unwrap();
                 while indexer.step().unwrap() {}
             }
