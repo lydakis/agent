@@ -4645,8 +4645,7 @@ fn events_keep_when_they_were_written_and_a_time_finds_its_cursor() {
 
 #[test]
 fn an_event_is_never_written_before_the_one_before_it() {
-    let path = std::env::temp_dir().join(format!("agent-clock-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     drop(db);
@@ -22512,8 +22511,7 @@ fn clocked_turn(
 
 #[test]
 fn each_turn_counts_its_calls_and_their_time_once() {
-    let path = std::env::temp_dir().join(format!("agent-clock-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let tools = ["shell".to_owned(), "read".to_owned()];
     db.create(
