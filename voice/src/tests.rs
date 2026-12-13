@@ -1017,18 +1017,10 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
         closing.push(kind(&event).to_owned());
     }
     assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
-    // The second gets the last seconds of mic audio again, then the mic
-    // from now on.
+    // The first already heard the mic, including the spoken request:
+    // the second gets only the mic from now on, even on a quiet switch.
     run.mic(5).await;
-    let mut replayed = Vec::new();
-    while replayed.last() != Some(&vec![5; MIC_FRAME]) {
-        let event = second.next().await;
-        let samples = B64
-            .decode(event["event"]["audioInput"]["content"].as_str().unwrap())
-            .unwrap();
-        replayed.push(crate::audio::from_bytes(&samples));
-    }
-    assert_eq!(replayed.first(), Some(&vec![0; MIC_FRAME]));
+    assert_eq!(crate::audio::from_bytes(&second.next_audio().await), vec![5; MIC_FRAME]);
     // Text that comes after goes to the second.
     run.window
         .send(FromWindow::Inject {
@@ -1900,6 +1892,26 @@ async fn text_waits_until_the_speech_received_has_played() {
     taken.next_not_audio().await;
     taken.next_not_audio().await;
     assert!(since.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn a_failed_screen_replacement_neither_falls_back_nor_sends_the_follow_up() {
+    let mut mock = mock(None).await;
+    let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
+    run.window.send(FromWindow::Screen {
+        serial: 1, pending: true, text: "[typed] A fact.".into(),
+    }).unwrap();
+    let next = mock.take().await;
+    run.mic(17).await;
+    next.say.send(None).unwrap();
+    assert_eq!(kind(&old.next_not_audio().await), "contentEnd");
+    let ToWindow::Error { code, detail } = run.seen().await else {
+        panic!("no retry notice")
+    };
+    assert_eq!(code, "catch_up");
+    assert!(detail.contains("repeat"));
+    assert_eq!(run.done.await.unwrap(), Outcome::Failed(code));
+    assert!(mock.taken.try_recv().is_err());
 }
 
 #[tokio::test]
