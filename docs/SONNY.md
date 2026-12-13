@@ -2170,12 +2170,16 @@ the failure (`✗ could not read usage: why`) that can take its place.
 
 - Going to another agent (`/switch NAME`, Projects, alt+arrows, alt+n,
   ctrl+g, ctrl+6) leaves the screen as it is until the new one draws
-  whole, unless the person starts editing. Then show the destination
-  and the unsent draft at once, even if the conversation is still being
-  read. Text and paste edit that draft. No key approves, answers or
-  sends while it opens, including while the first frame is drawn or
-  retried. Enter is not saved. To send, press Enter anew after the
-  destination appears.
+  whole, typed in or not. Past half a second the line above the
+  composer says `reading…`. From the first key it names where the
+  words will go, `reading shop.lead…`, then its time, and the words are
+  in the composer and nowhere else: being there is the sign they are not
+  sent. Only those two places are written; every other row stays. Text
+  and paste edit that draft. No key approves, answers or sends while it
+  opens, including while the first frame is drawn or retried. Enter on
+  the words sends nothing and says so on that line, `not sent yet:
+  shop.lead is still being read`. Once the destination draws, the words
+  are in its composer and Enter sends them there.
 - Esc backs out. A read that fails says why with the draft still there;
   go back and choose the same agent to try again. A failed named lookup
   never types into the agent left behind: try the same name from there.

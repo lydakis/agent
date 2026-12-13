@@ -157,6 +157,7 @@ use markdown::parts;
 use ratatui::{
     Terminal,
     backend::Backend,
+    buffer::Buffer,
     crossterm::{
         event::{
             self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
@@ -170,7 +171,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Widget},
 };
 use serde_json::{Value, json};
 use std::{
@@ -5422,21 +5423,19 @@ fn nowhere_to_open(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, mac: bool) 
 /// and never sit on its edge; the cursor at a full row's end takes the
 /// last. Without color (`NO_COLOR`) a muted rule above it, from the lead
 /// to the column's edge.
-fn edge(frame: &mut ratatui::Frame, gap: Rect, composer: Rect, pad: Rect) {
+fn edge(buffer: &mut Buffer, whole: Rect, gap: Rect, composer: Rect, pad: Rect) {
     let width = composer.width.min(measure() as u16);
     if look::no_color() {
         let rule = Line::from("─".repeat(width as usize)).dim();
-        frame.render_widget(Paragraph::new(rule), Rect { width, ..gap });
+        Paragraph::new(rule).render(Rect { width, ..gap }, buffer);
         return;
     }
     let band = Rect {
         y: gap.y,
         height: pad.bottom().saturating_sub(gap.y),
-        ..banded(frame.area(), composer)
+        ..banded(whole, composer)
     };
-    frame
-        .buffer_mut()
-        .set_style(band, Style::default().bg(look::BAND));
+    buffer.set_style(band, Style::default().bg(look::BAND));
 }
 
 /// The columns the band takes beside rows laid in `area`, in a window
@@ -8194,6 +8193,9 @@ struct App {
     /// area, the first of its rows shown there, and the width it was laid
     /// out at; none while something else is drawn over it.
     composer_at: Option<(Rect, usize, usize)>,
+    /// Where the line above the composer and the composer were last drawn,
+    /// for a switch to write there and nowhere else.
+    bottom_at: Option<switch_draft::Bottom>,
     /// What a click opens around the composer, by row and columns: the
     /// footer's counts, and the agent the composer's guess came from.
     opens_at: Vec<(u16, std::ops::Range<u16>, String)>,
@@ -10493,6 +10495,7 @@ impl App {
             pane_mouse: false,
             closed: None,
             composer_at: None,
+            bottom_at: None,
             opens_at: Vec::new(),
             model_at: Vec::new(),
             composing: None,
@@ -10817,10 +10820,13 @@ impl App {
             .lookup
             .take()
             .unwrap_or_else(|| self.drafts.named(self.recipient.as_ref(), &target));
+        editing.bottom = self.bottom_at;
         let mut voice = self.voice.take();
         let mut cancelled = None;
         let source = self.bot.clone();
         let mut ahead = std::mem::take(&mut self.typed_ahead).into_iter();
+        // Rows written past the frame the next draw compares with.
+        let mut painted = false;
         {
             let settled = async {
                 self.finish_writes().await;
@@ -10828,12 +10834,19 @@ impl App {
             };
             tokio::pin!(settled);
             loop {
+                let sign = editing.changes_at();
                 let event = match ahead.next() {
                     Some(event) => event,
                     None => tokio::select! {
                         biased;
                         () = &mut settled => break,
                         event = keys.recv() => event.ok_or("the terminal closed")?,
+                        () = tokio::time::sleep_until(sign.unwrap_or_else(Instant::now).into()), if sign.is_some() => {
+                            frames::frame(|| editing.paint(terminal.backend_mut()))
+                                .map_err(|e| e.to_string())?;
+                            painted = true;
+                            continue;
+                        }
                     },
                 };
                 if switch_draft::mute_key(&event) {
@@ -10849,15 +10862,14 @@ impl App {
                 }
                 editing.edit(event);
                 if editing.visible() {
-                    frames::frame(|| {
-                        terminal.draw(|frame| editing.draw(frame))?;
-                        Ok(())
-                    })
-                    .map_err(|e| e.to_string())?;
+                    frames::frame(|| editing.paint(terminal.backend_mut()))
+                        .map_err(|e| e.to_string())?;
+                    painted = true;
                 }
             }
         }
         self.voice = voice;
+        self.stale |= painted;
         if let Some(was) = cancelled {
             self.lookup = Some(was);
             editing.insert_into(&mut self.input);
@@ -27822,10 +27834,10 @@ impl App {
         if let Some(lookup) = &self.lookup
             && lookup.visible()
         {
-            return frames::frame(|| {
-                terminal.draw(|frame| lookup.draw(frame))?;
-                Ok(())
-            });
+            let painted = frames::frame(|| lookup.paint(terminal.backend_mut()));
+            // Written past the frame the next draw compares with.
+            self.stale = true;
+            return painted;
         }
         self.draw_conversation(terminal, true)
     }
@@ -27926,6 +27938,7 @@ impl App {
         cursor_row += headings.len();
         composer_rows.splice(0..0, headings.iter().cloned());
         let mut composer_at = None;
+        let mut bottom_at = None;
         let mut opens_at = Vec::new();
         let mut model_at = Vec::new();
         // Then what was sent and has not landed, kept in view below it.
@@ -28566,6 +28579,11 @@ impl App {
                 linked.extend(self.screen.link_cells(frame.buffer_mut()));
             }
             let [live, status, gap, composer, pad, footer] = areas(view, live_rows);
+            bottom_at = Some(switch_draft::Bottom {
+                status: status.y,
+                composer,
+                pad: pad.y,
+            });
             frame.render_widget(Paragraph::new(open_rows.clone()), live);
             // The conversation's column and no wider, as the composer and
             // the footer are.
@@ -28814,7 +28832,8 @@ impl App {
                     );
                 }
                 over(frame, rows, gap);
-                edge(frame, gap, composer, pad);
+                let whole = frame.area();
+                edge(frame.buffer_mut(), whole, gap, composer, pad);
                 frame.render_widget(Paragraph::new(composer_rows), composer);
                 let (keys, cursor) = search.keys();
                 frame.render_widget(Paragraph::new(keys), footer);
@@ -28975,7 +28994,8 @@ impl App {
                 frame.render_widget(Paragraph::new(keys), footer);
                 return;
             }
-            edge(frame, gap, composer, pad);
+            let whole = frame.area();
+            edge(frame.buffer_mut(), whole, gap, composer, pad);
             // The agent the guess came from opens it, as its name does
             // wherever it is drawn: its last word, once it is an agent's.
             let cue = (self.suggested())
@@ -29099,6 +29119,7 @@ impl App {
         // Only the links that changed, or that the frame drew over.
         let linked = self.links_written.changed(linked, drawn.buffer);
         self.composer_at = composer_at;
+        self.bottom_at = bottom_at;
         self.opens_at = opens_at;
         self.model_at = model_at;
         // Over themselves, the cursor kept where the frame left it.

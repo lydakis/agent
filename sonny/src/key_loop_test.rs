@@ -1156,7 +1156,7 @@ async fn an_edit_and_mute_land_before_the_second_chunk_even_on_failure_or_escape
                 destination.confirm_history()
             };
             let draw = |opening: &switch_draft::Opening| {
-                terminal.draw(|frame| opening.draw(frame)).unwrap();
+                opening.paint(terminal.backend_mut()).unwrap();
                 Ok(())
             };
             let waiting = drafts.during(load, receive, draw, || mutes.set(mutes.get() + 1));
@@ -1901,16 +1901,25 @@ async fn first_edit_during_a_switch_is_unsent_until_a_fresh_key_in_the_new_windo
     assert_eq!(terminal.backend().screen.buffer(), &baseline);
 
     let mut pending = switch_draft::Opening::new("beta.lead".into(), Default::default());
+    pending.bottom = source.bottom_at;
     pending.edit(key(KeyCode::Char('y')));
-    terminal.draw(|frame| pending.draw(frame)).unwrap();
+    pending.paint(terminal.backend_mut()).unwrap();
+    // The old rows stay; the words are in the composer and the line above
+    // it names where they will go.
     let echo = screen_now(&frames);
-    assert!(echo.contains("beta.lead") && echo.contains("› y") && !echo.contains("alpha"));
+    let old_rows = |shown: &str| shown.lines().take(20).collect::<Vec<_>>().join("\n");
+    assert_eq!(old_rows(&echo), old_rows(&screen_of(&baseline)));
+    assert!(
+        echo.contains("reading beta.lead…") && echo.contains("› y"),
+        "{echo}"
+    );
+    assert!(!echo.contains("keep this in alpha"), "{echo}");
     pending.edit(Event::Paste("es".into()));
-    terminal.draw(|frame| pending.draw(frame)).unwrap();
-    let before_enter = terminal.backend().screen.buffer().clone();
+    pending.paint(terminal.backend_mut()).unwrap();
     pending.edit(key(KeyCode::Enter));
-    terminal.draw(|frame| pending.draw(frame)).unwrap();
-    assert_eq!(terminal.backend().screen.buffer(), &before_enter);
+    pending.paint(terminal.backend_mut()).unwrap();
+    let held = screen_now(&frames);
+    assert!(held.contains("not sent yet: beta.lead is still being read") && held.contains("› yes"));
 
     let mut destination = window(client, socket);
     destination.bot = "beta.lead".into();
@@ -2124,6 +2133,17 @@ const WRITES: &[&str] = &["/resume"];
 const READ_HERE: &[&str] = &["/memory", "/problems"];
 
 /// What the probe shows now, every row.
+fn screen_of(buffer: &ratatui::buffer::Buffer) -> String {
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn screen_now(frames: &Mutex<Vec<(Instant, String, String)>>) -> String {
     (frames.lock().unwrap().last())
         .map(|(_, _, whole)| whole.clone())

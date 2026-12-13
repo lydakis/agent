@@ -3,16 +3,20 @@
 mod handoff;
 
 use super::{
-    App, Event, KeyCode, KeyEventKind, KeyModifiers, Quote, attach, frames, prompt, read_keys, wipe,
+    App, Event, KeyCode, KeyEventKind, KeyModifiers, Quote, attach, frames, prompt, read_keys,
 };
+use crate::{look, reading};
 use ratatui::{
     Terminal,
+    backend::Backend,
+    buffer::Buffer,
     layout::Rect,
     style::Stylize,
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Widget},
 };
 use std::collections::HashMap;
+use std::time::Instant;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// Neither a store path nor a name identifies the recipient after reuse.
@@ -225,8 +229,41 @@ pub(super) struct Opening {
     draft: Draft,
     edited: bool,
     warning: Option<&'static str>,
+    /// Enter was pressed on words while the destination was still read.
+    held: bool,
     limit: usize,
     pub(super) failed: Option<String>,
+    /// When the switch began, for the reading sign's time.
+    since: Instant,
+    /// Where the window left on the screen drew its composer.
+    pub(super) bottom: Option<Bottom>,
+    /// The highest row the composer has reached, so rows it took for
+    /// words since deleted are not left showing them.
+    reach: std::cell::Cell<u16>,
+}
+
+/// Where a window's line above the composer and its composer were last
+/// drawn, so a switch writes only those rows and leaves the rest of the
+/// old screen as it was until the destination draws whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Bottom {
+    pub(super) status: u16,
+    pub(super) composer: Rect,
+    pub(super) pad: u16,
+}
+
+impl Bottom {
+    /// A screen this window did not draw: a one-row composer above the
+    /// footer, as [`super::areas`] lays one out.
+    fn under(area: Rect) -> Self {
+        let pad = area.bottom().saturating_sub(2);
+        let column = area.width.saturating_sub(2 * super::GUTTER);
+        Self {
+            status: pad.saturating_sub(4),
+            composer: Rect::new(super::GUTTER, pad.saturating_sub(1), column, 1),
+            pad,
+        }
+    }
 }
 
 impl Opening {
@@ -237,7 +274,11 @@ impl Opening {
             edited: false,
             failed: None,
             warning: None,
+            held: false,
             limit: agent_client::PROMPT_BYTES,
+            since: Instant::now(),
+            bottom: None,
+            reach: std::cell::Cell::new(u16::MAX),
         }
     }
 
@@ -264,10 +305,11 @@ impl Opening {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.edited || self.failed.is_some() || self.warning.is_some()
+        self.edited || self.held || self.failed.is_some() || self.warning.is_some()
     }
 
     pub(super) fn edit(&mut self, event: Event) -> bool {
+        let words = !self.draft.empty();
         let input = &mut self.draft.input;
         let added = match &event {
             Event::Paste(text) => text.len(),
@@ -316,6 +358,11 @@ impl Opening {
                     KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
                         input.insert("\n")
                     }
+                    // Nothing is sent before the destination is read.
+                    KeyCode::Enter if words => {
+                        self.held = true;
+                        return true;
+                    }
                     KeyCode::Backspace if ctrl || alt => input.delete_word(),
                     KeyCode::Backspace => input.backspace(),
                     KeyCode::Delete => input.delete(),
@@ -333,43 +380,115 @@ impl Opening {
         }
         self.edited = true;
         self.warning = None;
+        self.held = false;
         true
     }
 
-    pub(super) fn draw(&self, frame: &mut ratatui::Frame) {
-        let area = frame.area();
-        if area.height < 4 || area.width < 10 {
-            return;
+    /// When what [`Opening::paint`] draws next changes on its own: the
+    /// reading sign shows, takes its time, or its time counts on.
+    pub(super) fn changes_at(&self) -> Option<Instant> {
+        (self.failed.is_none()).then(|| reading::changes_at(self.since))
+    }
+
+    /// The line above the composer while the destination is read.
+    fn said(&self) -> Line<'static> {
+        if let Some(why) = &self.failed {
+            return reading::failed(&self.name, why);
         }
-        let width = usize::from(area.width - 4).min(super::measure());
-        let rows = self.draft.input.layout(super::typed(width));
-        let (cursor, column) = self.draft.input.cursor(&rows);
-        let room = (area.height as usize - 3).min(super::COMPOSER_ROWS);
-        let start = (cursor + 1).saturating_sub(room);
-        let shown = &rows[start..rows.len().min(start + room)];
-        let at = area.height - shown.len() as u16 - 2;
-        let row = |y| Rect::new(2, y, area.width - 3, 1);
-        let state = self.warning.or(self.failed.as_deref()).unwrap_or("opening");
-        let heading = Line::from(vec![
-            Span::raw(self.name.clone()).bold(),
-            Span::raw(format!(" · unsent · {state}")).dim(),
-        ]);
-        frame.render_widget(Paragraph::new(heading), row(at - 1));
-        for (i, range) in shown.iter().enumerate() {
-            let lead = if i == 0 { "› " } else { "  " };
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "{lead}{}",
-                    &self.draft.input[range.start..range.end]
-                )),
-                row(at + i as u16),
-            );
+        if let Some(why) = self.warning {
+            return Line::from(why);
         }
-        frame.set_cursor_position((2 + column as u16, at + (cursor - start) as u16));
-        frame.render_widget(
-            Paragraph::new("esc back · draft kept").dim(),
-            row(area.height - 1),
-        );
+        if self.held {
+            return Line::from(format!("not sent yet: {} is still being read", self.name));
+        }
+        if !self.visible() {
+            return reading::line(self.since);
+        }
+        // From the first key, the sign names where the words will go.
+        let word = reading::word(self.since);
+        let time = word.strip_prefix(reading::WORD).unwrap_or_default();
+        Line::from(format!("reading {}…{time}", self.name)).dim()
+    }
+
+    /// Only the rows the switch owns: the line above the composer and,
+    /// once something is typed, the composer with the words. Every other
+    /// row of the window left keeps what it showed, as the Rulebook's
+    /// Reading has a wait never show less than the screen before it.
+    pub(super) fn paint<B: Backend>(&self, out: &mut B) -> Result<(), B::Error> {
+        let size = out.size()?;
+        let whole = Rect::new(0, 0, size.width, size.height);
+        if whole.height < 6 || whole.width < 10 {
+            return Ok(());
+        }
+        let bottom = self.bottom.unwrap_or_else(|| Bottom::under(whole));
+        let said = self.said();
+        let column = bottom.composer.width.min(super::measure() as u16);
+        let mut buf = Buffer::empty(whole);
+        let mut owned = Vec::new();
+        let mut cursor = None;
+        let status = if self.visible() {
+            let width = usize::from(column);
+            let rows = self.draft.input.layout(super::typed(width));
+            let (at, x) = self.draft.input.cursor(&rows);
+            let room = usize::from(bottom.pad.saturating_sub(4)).min(super::COMPOSER_ROWS);
+            let start = (at + 1).saturating_sub(room);
+            let shown = &rows[start..rows.len().min(start + room)];
+            let top = (bottom.composer.y)
+                .min(bottom.pad - shown.len() as u16)
+                .min(self.reach.get());
+            self.reach.set(top);
+            let composer = Rect {
+                y: top,
+                height: bottom.pad - top,
+                ..bottom.composer
+            };
+            let gap = Rect {
+                y: top - 1,
+                height: 1,
+                ..composer
+            };
+            let pad = Rect {
+                y: bottom.pad,
+                height: 1,
+                ..composer
+            };
+            super::edge(&mut buf, whole, gap, composer, pad);
+            let lines: Vec<Line> = (shown.iter().enumerate())
+                .map(|(i, range)| {
+                    let lead = if start + i == 0 { "› " } else { "  " };
+                    let text = self.draft.input[range.start..range.end].to_owned();
+                    Line::from(vec![Span::raw(lead).bold(), Span::raw(text)])
+                })
+                .collect();
+            Paragraph::new(lines).render(composer, &mut buf);
+            let band = super::banded(whole, composer);
+            owned.extend((gap.y..=pad.y).map(|y| Rect {
+                y,
+                height: 1,
+                ..band
+            }));
+            // The blank row between the line and the band.
+            owned.push(Rect::new(composer.x, top - 2, column, 1));
+            cursor = Some((composer.x + x as u16, top + (at - start) as u16));
+            top - 3
+        } else if said.width() == 0 {
+            return Ok(());
+        } else {
+            bottom.status
+        };
+        let line = Rect::new(bottom.composer.x, status, column, 1);
+        Paragraph::new(said).render(line, &mut buf);
+        owned.push(line);
+        look::Look::now().finish(&mut buf);
+        let cells = owned
+            .iter()
+            .flat_map(|area| area.positions())
+            .map(|at| (at.x, at.y, &buf[at]));
+        out.draw(cells)?;
+        if let Some(at) = cursor {
+            out.set_cursor_position(at)?;
+        }
+        Backend::flush(out)
     }
 }
 
@@ -549,6 +668,7 @@ impl Drafts {
             drafts.keep(who.clone(), source);
         }
         let mut opening = lookup.resolve(draft);
+        opening.bottom = app.bottom_at;
         opening.name = other.to_owned();
         opening.draft.bound = other.to_owned();
         opening.limit = opening.limit.min(
@@ -600,21 +720,9 @@ impl Drafts {
             let _ = send.send(event);
         }
         let reader = tokio::spawn(read_keys(send));
-        let mut screen = None;
+        let mut screen = frames::Backend::screen();
         let paint = |opening: &Opening| {
-            let first = screen.is_none();
-            if first {
-                screen = Some(Terminal::new(frames::Backend::screen()).map_err(|e| e.to_string())?);
-            }
-            let terminal = screen.as_mut().expect("opening terminal");
-            frames::frame(|| {
-                if first {
-                    wipe(terminal)?;
-                }
-                terminal.draw(|frame| opening.draw(frame))?;
-                Ok(())
-            })
-            .map_err(|e| e.to_string())
+            frames::frame(|| opening.paint(&mut screen)).map_err(|e| e.to_string())
         };
         let mut result = self.during(load, keys, paint, mute_left).await?;
         if let Some((_, arriving)) = &mut result {
@@ -652,6 +760,7 @@ impl Drafts {
             back,
             ..
         } = pending;
+        let bottom = opening.bottom;
         self.abandon(source.as_ref(), target, opening, first);
         let name = back
             .windows(2)
@@ -663,6 +772,7 @@ impl Drafts {
             .and_then(|who| self.take(who))
             .unwrap_or_default();
         let mut returned = Opening::new(name, draft);
+        returned.bottom = bottom;
         returned.limit = returned.limit.min(
             SAVED_BYTES.saturating_sub(self.bytes + returned.draft.bytes())
                 + returned.draft.input.len(),
@@ -704,9 +814,14 @@ impl Drafts {
             paint(opening)?;
         }
         loop {
+            let sign = opening.changes_at();
             let event = tokio::select! {
                 biased;
                 event = keys.recv() => event.ok_or("the terminal closed")?,
+                () = tokio::time::sleep_until(sign.unwrap_or_else(Instant::now).into()), if sign.is_some() => {
+                    paint(opening)?;
+                    continue;
+                }
                 result = &mut load, if opening.failed.is_none() => match result {
                     Ok(loaded) => return Ok(Some((loaded, Arriving {reader:None,keys: Some(keys), pending}))),
                     Err(why) => {
@@ -753,6 +868,13 @@ mod tests {
         Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    fn row(term: &Terminal<TestBackend>, y: u16) -> String {
+        let buffer = term.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    }
+
     fn shown(term: &Terminal<TestBackend>) -> String {
         term.backend()
             .buffer()
@@ -763,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn an_untouched_switch_keeps_the_old_frame_then_drafts_only_for_the_destination() {
+    fn a_switch_keeps_the_old_rows_and_types_only_in_the_composer() {
         let mut term = Terminal::new(TestBackend::new(90, 26)).unwrap();
         term.draw(|frame| frame.render_widget("every project · alpha", frame.area()))
             .unwrap();
@@ -772,7 +894,16 @@ mod tests {
         draft.input.set("beta:");
         let mut opening = Opening::new("beta.lead".into(), draft);
         assert!(!opening.visible());
+        // Untouched and under half a second: nothing is written.
+        opening.paint(term.backend_mut()).unwrap();
         assert_eq!(term.backend().buffer(), &before);
+        // Past half a second, the Rulebook's sign on the line above the
+        // composer, and nothing else.
+        opening.since -= reading::SHOW_AFTER;
+        opening.paint(term.backend_mut()).unwrap();
+        let line = Bottom::under(Rect::new(0, 0, 90, 26)).status;
+        assert_eq!(row(&term, line).trim(), "reading…");
+        assert!(shown(&term).starts_with("every project · alpha"));
         for event in [
             key(KeyCode::Char('a')),
             Event::Paste("bc".into()),
@@ -780,23 +911,53 @@ mod tests {
             key(KeyCode::Char('X')),
         ] {
             opening.edit(event);
-            term.draw(|frame| opening.draw(frame)).unwrap();
+            opening.paint(term.backend_mut()).unwrap();
         }
+        // From the first key the line names where the words will go; the
+        // words are in the composer and nowhere else; the old rows stay.
         let shown_now = shown(&term);
-        assert!(shown_now.contains("beta.lead") && shown_now.contains("› beta:abXc"));
-        assert!(!shown_now.contains("alpha"));
-        let typed = term.backend().buffer().clone();
+        assert!(shown_now.starts_with("every project · alpha"));
+        assert_eq!(row(&term, line).trim(), "reading beta.lead…");
+        assert_eq!(shown_now.matches("beta:abXc").count(), 1);
+        assert!(shown_now.contains("› beta:abXc"));
+        opening.since -= reading::CLOCK_AFTER;
+        opening.paint(term.backend_mut()).unwrap();
+        assert_eq!(row(&term, line).trim(), "reading beta.lead… 2s");
+        // Enter sends nothing and says so; the words stay.
         opening.edit(key(KeyCode::Enter));
-        term.draw(|frame| opening.draw(frame)).unwrap();
-        assert_eq!(term.backend().buffer(), &typed);
-        opening.failed = Some("history unavailable".into());
-        term.draw(|frame| opening.draw(frame)).unwrap();
-        assert!(shown(&term).contains("history unavailable"));
-        assert_eq!(&*opening.draft.input, "beta:abXc");
+        opening.paint(term.backend_mut()).unwrap();
         assert_eq!(
-            opening.draft.input.cursor(&opening.draft.input.layout(80)),
-            (0, 10)
+            row(&term, line).trim(),
+            "not sent yet: beta.lead is still being read"
         );
+        assert!(shown(&term).contains("› beta:abXc"));
+        opening.edit(key(KeyCode::Char('!')));
+        opening.paint(term.backend_mut()).unwrap();
+        assert!(row(&term, line).trim().starts_with("reading beta.lead…"));
+        opening.failed = Some("history unavailable".into());
+        opening.paint(term.backend_mut()).unwrap();
+        assert_eq!(
+            row(&term, line).trim(),
+            "✗ could not read beta.lead: history unavailable"
+        );
+        assert_eq!(&*opening.draft.input, "beta:abX!c");
+    }
+
+    #[test]
+    fn a_draft_taller_than_the_old_composer_grows_up_over_the_old_rows() {
+        let mut term = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        term.draw(|frame| frame.render_widget("top row", frame.area()))
+            .unwrap();
+        let mut opening = Opening::new("beta.lead".into(), Draft::default());
+        opening.edit(Event::Paste(
+            "one two three four five six seven eight nine ten".into(),
+        ));
+        opening.paint(term.backend_mut()).unwrap();
+        let rows: Vec<String> = (0..20).map(|y| row(&term, y)).collect();
+        let first = rows.iter().position(|r| r.starts_with("  › one")).unwrap();
+        assert!(rows[first + 1].trim().starts_with("ten") || rows[first + 1].contains("ten"));
+        assert_eq!(rows[first - 3].trim(), "reading beta.lead…");
+        assert!(rows[0].starts_with("top row"));
     }
 
     #[test]
