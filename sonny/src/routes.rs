@@ -77,6 +77,7 @@ impl Scan {
 #[derive(Default, Debug)]
 pub(super) struct Graph {
     root: String,
+    lineage: Option<String>,
     stamps: Vec<(PathBuf, Option<crate::kept::Stamp>)>,
     edges: BTreeMap<String, Vec<Edge>>,
 }
@@ -85,6 +86,7 @@ impl Graph {
     pub fn read(store: &Path, lineage: Option<&str>, lead: &str) -> Self {
         let mut graph = Graph {
             root: lead.into(),
+            lineage: lineage.map(str::to_owned),
             ..Self::default()
         };
         let mut seen = BTreeSet::new();
@@ -131,7 +133,7 @@ impl Graph {
         let root = root.to_owned();
         let lineage = lineage.map(str::to_owned);
         Scan(tokio::task::spawn_blocking(move || {
-            if previous.root == root && previous.unchanged() {
+            if previous.root == root && previous.lineage == lineage && previous.unchanged() {
                 return previous;
             }
             let store = agent_client::socket::canonical_store(&store).unwrap_or(store);
@@ -146,7 +148,8 @@ impl Graph {
     }
 
     pub fn same(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other) || self.root == other.root && self.edges == other.edges
+        std::ptr::eq(self, other)
+            || self.root == other.root && self.lineage == other.lineage && self.edges == other.edges
     }
 
     fn unchanged(&self) -> bool {
@@ -179,6 +182,9 @@ impl Graph {
     }
 
     pub async fn resolve(self: &Arc<Self>, client: &Client) -> Option<Vec<String>> {
+        if self.lineage.as_deref() != client.store() {
+            return None;
+        }
         let names: Vec<_> = self
             .edges
             .iter()

@@ -1885,11 +1885,13 @@ impl View {
                     );
                 } else {
                     let selected = if item.kind == Kind::Subscription {
-                        let (Some((stamp, _)), Some(sub)) = (item.saved, item.sub.clone()) else {
+                        let (Some(lineage), Some((stamp, _)), Some(sub)) =
+                            (self.store_id.as_deref(), item.saved, item.sub.clone())
+                        else {
                             self.notice = Some("follow changed; read it again".into());
                             return Key::Stay;
                         };
-                        Some(Box::new(lookout::subs::Selection::new(stamp, sub)))
+                        Some(Box::new(lookout::subs::Selection::new(lineage, stamp, sub)))
                     } else {
                         None
                     };
@@ -3718,6 +3720,7 @@ pub(crate) mod tests {
         );
         assert!(status.is_empty());
         let mut view = view_of(store.clone(), saved);
+        view.store_id = Some("first".into());
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert_eq!(view.key(key(KeyCode::Delete), 0..0), Key::Stay);
         subs::remove(&store, bot, &sub.name).unwrap();

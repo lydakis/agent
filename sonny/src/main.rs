@@ -45016,6 +45016,33 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn a_graph_with_unchanged_files_is_not_reused_across_store_replacement() {
+        use lookout::subs;
+        let dir = std::env::temp_dir().join(format!("route-store-{}", std::process::id()));
+        let store = dir.join("store");
+        let mut sub = subs::Sub::commons("work", Some(7));
+        sub.outlives_close = false;
+        sub.agents = vec!["shop.lead".into()];
+        let fence = subs::loss::Fence::listed(Some("first"), &json!({"bot_id":7})).unwrap();
+        subs::ensure_at(&store, "home.lead", sub, Some(&fence)).unwrap();
+        let first = Arc::new(routes::Graph::read(&store, Some("first"), "home.lead"));
+        assert!(!first.empty());
+        let other = first
+            .scan(store.clone(), Some("other"), "home.lead", None)
+            .finish()
+            .await
+            .unwrap();
+        assert!(other.empty());
+        let back = other
+            .scan(store, Some("first"), "home.lead", None)
+            .finish()
+            .await
+            .unwrap();
+        assert!(back.same(&first));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_transitive_route_needs_the_current_identity_and_close_of_each_follower() {
         use routes::Graph;

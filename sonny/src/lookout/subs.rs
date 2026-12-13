@@ -1226,13 +1226,18 @@ pub(crate) fn current(store: &Path, bot: &str, fence: &loss::Fence) -> Vec<Sub> 
 /// and definition shown, even if an identical one takes its place.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Selection {
+    lineage: String,
     revision: crate::kept::Stamp,
     sub: Sub,
 }
 
 impl Selection {
-    pub(crate) fn new(revision: crate::kept::Stamp, sub: Sub) -> Self {
-        Self { revision, sub }
+    pub(crate) fn new(lineage: &str, revision: crate::kept::Stamp, sub: Sub) -> Self {
+        Self {
+            lineage: lineage.into(),
+            revision,
+            sub,
+        }
     }
 
     pub(crate) async fn confirm(
@@ -1262,7 +1267,8 @@ impl Selection {
         fence: &loss::Fence,
     ) -> Result<(), String> {
         let _lock = held(store)?;
-        if revision(&file(store, bot)) != Some(self.revision)
+        if self.lineage != fence.owner.store
+            || revision(&file(store, bot)) != Some(self.revision)
             || self.sub.owner.is_some_and(|id| id != fence.owner.id)
             || fence.closed && !self.sub.outlives_close
         {

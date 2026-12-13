@@ -384,7 +384,7 @@ mod tests {
         let select = |sub: &Sub| {
             let book = subs::all_for(&store, Some("store")).pop().unwrap();
             assert!(book.subs.contains(sub));
-            subs::Selection::new(book.stamp.unwrap(), sub.clone())
+            subs::Selection::new("store", book.stamp.unwrap(), sub.clone())
         };
         let selected = select(&prior);
         assert_eq!(subs::current(&store, BOT, &before), [prior.clone()]);
@@ -408,11 +408,10 @@ mod tests {
     #[test]
     fn a_survivor_can_be_removed_while_the_missed_close_remains_unread() {
         let store = place("stop-survivor");
-        let prior = add(&store, "mine", None);
         let keep = Sub::commons("thread", Some(7));
         subs::ensure(&store, BOT, keep.clone()).unwrap();
         let book = subs::all_for(&store, Some("store")).pop().unwrap();
-        let selected = subs::Selection::new(book.stamp.unwrap(), keep);
+        let selected = subs::Selection::new("store", book.stamp.unwrap(), keep);
         let closed = |store, id| Fence {
             owner: Owner::new(store, id),
             closed: true,
@@ -420,6 +419,15 @@ mod tests {
         };
         assert!(selected.remove(&store, BOT, &closed("store", 8)).is_err());
         assert!(selected.remove(&store, BOT, &closed("other", 7)).is_err());
+        // With no authored neighbour or receipt yet, the selected
+        // store alone must fence an old view.
+        let prior = add(&store, "mine", None);
+        let book = subs::all_for(&store, Some("store")).pop().unwrap();
+        let selected = subs::Selection::new(
+            "store",
+            book.stamp.unwrap(),
+            Sub::commons("thread", Some(7)),
+        );
         selected.remove(&store, BOT, &closed("store", 7)).unwrap();
         assert_eq!(subs::read(&store, BOT), [prior.clone()]);
         let owner = Owner::new("store", 7);
