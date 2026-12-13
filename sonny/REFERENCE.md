@@ -190,7 +190,7 @@ chat keeps to its agent, and `/new` is for the main window only.
 Press `/projects` (or `←` on an empty composer) to browse all projects in place, with the side pane previewing the selected project's agents:
 
 - Rows stay in stable title order; nested projects indent beneath parent folders; projects inactive for 7+ days fold into `▸ N idle projects`.
-- A muted `superlead` or `superfan` beside the title shows the selected lead profile. The label gives way to the name and counts on a narrow screen. An untitled named lead reads `shop superfan ops`; its name is still `shop.lead.ops`.
+- A muted `superlead` or `superfan`, two spaces after the title or name, shows the selected lead profile. It is never part of the name: an untitled named lead reads `shop lead ops  superfan`. On a narrow screen it gives way first, then the counts, then the title is cut. An ordinary lead shows no role.
 - A project is a folder's own lead (`shop.lead`). A folder's other leads (`shop.lead.billing`), whatever made them, are listed apart under `▸ N other leads`, between the projects and the idle fold; folded by default, opened and closed like the idle fold, with those quiet for 7+ days folded inside it to `▸ N idle leads`.
 - **Keys:** `↑`/`↓` select, `Enter`/`→` open lead, `←` jump to parent project, `Ctrl+F` filter, `Esc` return.
 - **Pinned agents:** `/pin` in any agent's window (or `p` on a project's row, or on an agent picked in the pane's list) pins it at the top of Projects, numbered; `←` then its number (`1`–`9`) opens it from anywhere. The same again unpins; nine at most.
@@ -199,7 +199,7 @@ Press `/projects` (or `←` on an empty composer) to browse all projects in plac
   - `→` (or `Tab`): move keyboard focus to the side pane (`←` returns from page 1).
   - `Alt+N` (or click `← ? N` in the footer): jump to the next agent needing your approval or answer across **any** project, landing on its card.
 
-![Projects at 44 and 24 columns: Efficiency keeps its count when the superfan label no longer fits](../docs/sonny/projects-lead-roles.png)
+![Projects at 44 and 24 columns: each role a muted word after its name, shop lead ops  superfan among the other leads; at 24 Efficiency keeps its count when its role no longer fits](../docs/sonny/projects-lead-roles.png)
 
 ![Projects at 150, 120, 60 and 44 columns: a superlead with two projects under it, a third outside it, four idle projects folded; the pane shows the picked project's agents where there is room](../docs/sonny/projects-projects.png)
 
@@ -2291,9 +2291,10 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   an hour ago when not said); Esc leaves it, and a daemon that goes is
   followed again once it is back.
 
-  In live Sky, `efficiency superfan` and `studio superlead` show which
-  profile is selected without renaming either agent. In a crowd or a
-  narrow list, the shorter `lead` can take its place. Other profiles,
+  In live Sky's list, a muted `superfan` or `superlead` two spaces after
+  the name (`efficiency lead  superfan`, `studio lead  superlead`) shows
+  which profile is selected; a list too narrow for it shows the name
+  alone. A star shows its name alone, never a role. Other profiles,
   unknown roles and replays keep the ordinary labels. Use `/status` for
   custom profiles. Reopen Sky after editing an idle project's settings;
   Sky doesn't poll project files. If another client changes or clears
