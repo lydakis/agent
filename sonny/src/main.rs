@@ -833,6 +833,10 @@ struct ProjectsOpen {
     waiting: elsewhere::Questions,
     /// The rows' version the last read counted ([`elsewhere::Rows`]).
     version: Option<u64>,
+    /// What waits on the person as the rows shown say it: the last read's
+    /// `waiting`, or the follow's since ([`projects::View::told`]). None
+    /// for rows another window counted.
+    told: Option<elsewhere::Questions>,
     /// The pins the last read counted with: once they are not this
     /// window's, each project that holds a pin found or let go is counted
     /// again, though the page closed between.
@@ -1008,6 +1012,7 @@ impl App {
             read_at: None,
             state: kept.state,
             whole: kept.whole,
+            told: kept.version.map(|_| kept.waiting.clone()),
             waiting: kept.waiting,
             version: kept.version,
             pins: kept.pins,
@@ -1045,6 +1050,17 @@ impl App {
         self.projects_kept = Some(Box::new(kept));
     }
 
+    /// What **Projects** read in the window before, which went to this
+    /// agent ([`PROJECTS_LEFT`]): the page opens on it, and the lead picked
+    /// there shows what the page did.
+    fn projects_left(&mut self) {
+        self.projects_kept = PROJECTS_LEFT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.open_on_picked();
+    }
+
     /// A window opened from **Projects** on the project picked there: its
     /// footer counts and the pane's agents as the page showed them, read
     /// from the store's one follow, until the window's own count lands.
@@ -1053,8 +1069,11 @@ impl App {
         let Some(picked) = picked.filter(|picked| picked.lead == self.bot) else {
             return;
         };
-        self.counts.get_or_insert(picked.counts);
-        self.margin.set_agents(picked.agents, &self.bot);
+        // Its own count, once landed, says more.
+        if self.counts.is_none() {
+            self.counts = Some(picked.counts);
+            self.margin.set_agents(picked.agents, &self.bot);
+        }
     }
 
     /// What needs the person in every project, followed for as long as
@@ -1319,11 +1338,30 @@ impl App {
                     open.view.set_gone(read.gone);
                     open.state = read.state;
                     open.whole = read.whole;
+                    open.told = Some(read.waiting.clone());
                     open.waiting = read.waiting;
                     open.version = Some(read.version);
                     open.pins = read.pins;
                 }
                 _ => open.version = None,
+            }
+        }
+        // Rows counted before what waits on the person last changed, as
+        // those kept from the page's last opening, show what the follow
+        // says now, until a read counts them again: no question answered
+        // since is counted.
+        if let Some((shared, _)) = &self.other_projects {
+            let shared = shared.waiting.borrow();
+            if shared.told() && open.told.as_ref() != Some(&waiting) {
+                let told: Vec<_> = (waiting.iter())
+                    .map(|(bot, asks)| {
+                        let above = shared.above.get(bot).cloned().unwrap_or_default();
+                        (bot.clone(), asks.len(), above)
+                    })
+                    .collect();
+                open.view.told(&told);
+                open.told = Some(waiting.clone());
+                set = true;
             }
         }
         if open.job.is_some() || open.read_at.is_some_and(|at| at.elapsed() < STATUS_AGAIN) {
@@ -10775,10 +10813,7 @@ impl App {
             marker.mark();
         }
         tokio::spawn(away::back(Some(self.bot.clone())));
-        self.projects_kept = PROJECTS_LEFT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        self.projects_left();
         self.publish_status();
         self.voice_comes();
         self.start_window();
@@ -37943,6 +37978,7 @@ mod tests {
             whole: true,
             waiting: Default::default(),
             version: None,
+            told: None,
             pins: Vec::new(),
             page: Rect::default(),
             side: Rect::default(),
@@ -37959,8 +37995,8 @@ mod tests {
             opened.tab_change(),
             Some((None, "\x1b]2;shop.lead\x07".into()))
         );
-        opened.projects_kept = left.projects_kept.take();
-        opened.open_on_picked();
+        *PROJECTS_LEFT.lock().unwrap() = left.projects_kept.take();
+        opened.projects_left();
         assert_eq!(opened.counts, Some(shop.counts));
         assert_eq!(opened.margin.agents().project, "shop");
         // Taken once: the page it opens again picks nothing.
@@ -38004,6 +38040,7 @@ mod tests {
             whole: true,
             waiting: Default::default(),
             version: None,
+            told: None,
             pins: Vec::new(),
             page: Rect::default(),
             side: Rect::default(),
@@ -53124,6 +53161,7 @@ mod tests {
                 whole: true,
                 waiting: Default::default(),
                 version: None,
+                told: None,
                 pins: Vec::new(),
                 page: Rect::default(),
                 side: Rect::default(),
