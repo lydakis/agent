@@ -134,10 +134,24 @@ impl PendingGrant {
             observer: None,
         }
     }
+}
 
-    fn take(mut self) -> Grant {
-        self.grant.take().expect("one handoff")
-    }
+/// No await between accepting a grant and submitting the writer job.
+/// A full writer drops the guarded grant untouched; the sweep can try
+/// its still-eligible row next time, a zero-hold request cannot wait.
+struct Offer<'a> {
+    slot: Slot<'a>,
+    lane: Option<Probe>,
+    grant: Option<Grant>,
+}
+
+fn offer(store: &Store, mut pending: Option<PendingGrant>) -> Result<Option<Offer<'_>>> {
+    let Some(slot) = store.try_slot()? else {
+        return Ok(None);
+    };
+    let grant = pending.as_mut().and_then(|p| p.grant.take());
+    let lane = pending.as_mut().and_then(|p| p.lane.take());
+    Ok(Some(Offer { slot, lane, grant }))
 }
 
 impl Drop for PendingGrant {
@@ -290,43 +304,42 @@ impl Lifts {
             authority,
             environment,
         };
-        let (grant, sandbox) = match measured {
-            Some(pending) => {
-                let (disk, sandbox) = pending.take();
-                (Some(disk), sandbox)
-            }
-            None => (None, None),
-        };
         let (parent, call) = (parent.to_owned(), call_id.to_owned());
         if expected_hold == 0 {
             // One immediate attempt: a miss creates no executable row.
             let registry = self.registry.clone();
             let recording = registry.recording();
-            let attempt = self
-                .register_disk(cord.clone(), stopping, move |db| {
-                    let queued = grant
-                        .filter(|disk| disk.checked.elapsed() < Duration::from_secs(2))
-                        .and_then(|disk| registry.disk_slot(disk));
-                    let (id, run) = db.disk_now(
-                        turn,
-                        &parent,
-                        &call,
-                        &step,
-                        limits,
-                        request,
-                        launch_until,
-                        generation,
-                        queued.is_some(),
-                    )?;
-                    Ok((
-                        id,
-                        run,
-                        registry.stopper(id),
-                        queued.expect("grant checked"),
-                    ))
-                })
-                .await;
-            let (id, run, stopper, queued) = match attempt {
+            let Some(Offer { slot, lane, grant }) = offer(&self.store, measured)? else {
+                return Ok(not_started());
+            };
+            let (grant, sandbox) = match grant {
+                Some((disk, sandbox)) => (Some(disk), sandbox),
+                None => (None, None),
+            };
+            let submitted = Self::register_disk(slot, cord.clone(), stopping, move |db| {
+                let queued = grant
+                    .filter(|disk| disk.checked.elapsed() < Duration::from_secs(2))
+                    .and_then(|disk| registry.disk_slot(disk));
+                let (id, run) = db.disk_now(
+                    turn,
+                    &parent,
+                    &call,
+                    &step,
+                    limits,
+                    request,
+                    launch_until,
+                    generation,
+                    queued.is_some(),
+                )?;
+                Ok((
+                    id,
+                    run,
+                    registry.stopper(id),
+                    queued.expect("grant checked"),
+                ))
+            });
+            drop(lane);
+            let (id, run, stopper, queued) = match submitted.await {
                 Ok(start) => start,
                 Err(error) if error.code == "disk_not_started" => {
                     return Ok(not_started());
@@ -346,25 +359,24 @@ impl Lifts {
             );
             return Ok(receipt(id));
         }
-        let registered = self
-            .register_disk(cord, stopping, move |db| {
-                db.disk_enqueue(
-                    turn,
-                    &parent,
-                    &call,
-                    &step,
-                    limits,
-                    &root,
-                    &folder,
-                    &request,
-                    launch_until,
-                    generation,
-                    expected_hold,
-                    held_until.ok_or_else(|| Error::new("disk_authority_changed"))?,
-                    budget,
-                )
-            })
-            .await;
+        let registered = Self::register_disk(self.store.slot().await?, cord, stopping, move |db| {
+            db.disk_enqueue(
+                turn,
+                &parent,
+                &call,
+                &step,
+                limits,
+                &root,
+                &folder,
+                &request,
+                launch_until,
+                generation,
+                expected_hold,
+                held_until.ok_or_else(|| Error::new("disk_authority_changed"))?,
+                budget,
+            )
+        })
+        .await;
         let (id, expires) = match registered {
             Ok(result) => result,
             Err(e) if e.code == "disk_hold_expired" => return expired(held_until, launch_until),
@@ -377,24 +389,22 @@ impl Lifts {
 
     /// Cancellation is ordered at the writer. After the check, wait for
     /// the registration's commit even when a pause reaches the step.
-    pub(in crate::server) async fn register_disk<T: Send + 'static>(
-        &self,
+    pub(in crate::server) fn register_disk<T: Send + 'static>(
+        slot: Slot<'_>,
         cord: Cord,
         mut stopping: oneshot::Receiver<&'static str>,
         put: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.store
-            .op("disk_enqueue", move |db| {
-                use tokio::sync::oneshot::error::TryRecvError;
-                match stopping.try_recv() {
-                    Ok(why) => return Err(Error::with("step_stopped", why)),
-                    Err(TryRecvError::Closed) => return Err(Error::new("step_stopped")),
-                    Err(TryRecvError::Empty) => {}
-                }
-                cord.check()?;
-                put(db)
-            })
-            .await
+    ) -> Answer<T> {
+        slot.op("disk_enqueue", move |db| {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match stopping.try_recv() {
+                Ok(why) => return Err(Error::with("step_stopped", why)),
+                Err(TryRecvError::Closed) => return Err(Error::new("step_stopped")),
+                Err(TryRecvError::Empty) => {}
+            }
+            cord.check()?;
+            put(db)
+        })
     }
 
     /// Never wait for a sweep, approval, process or volume. The same
@@ -459,9 +469,13 @@ impl Lifts {
         draining: &Arc<AtomicBool>,
     ) -> Result<()> {
         let ended = self
-            .decide_disk("disk_end", cord.clone(), draining.clone(), move |db| {
-                db.disk_end(process, None, why)
-            })
+            .decide_disk(
+                self.store.slot().await?,
+                "disk_end",
+                cord.clone(),
+                draining.clone(),
+                move |db| db.disk_end(process, None, why),
+            )
             .await?;
         if let Some((Lifted::Ended { result, ready }, _recording)) = ended {
             self.handles.process_finished(process, result);
@@ -474,24 +488,22 @@ impl Lifts {
 
     /// Register the hand-off before submitting the writer job. Until a
     /// collector takes over, the daemon waits for this registration too.
-    pub(in crate::server) async fn decide_disk<T: Send + 'static>(
+    pub(in crate::server) fn decide_disk<T: Send + 'static>(
         &self,
+        slot: Slot<'_>,
         label: &'static str,
         cord: Cord,
         draining: Arc<AtomicBool>,
         claim: impl FnOnce(&mut Database) -> Result<Option<T>> + Send + 'static,
-    ) -> Result<Option<(T, agent_runtime::tools::Recorded)>> {
+    ) -> impl Future<Output = Result<Option<(T, Recorded)>>> {
         let recording = self.registry.recording();
-        let run = self
-            .store
-            .op(label, move |db| {
-                if cord.check().is_err() || draining.load(Relaxed) {
-                    return Ok(None);
-                }
-                claim(db)
-            })
-            .await?;
-        Ok(run.map(|run| (run, recording)))
+        let submitted = slot.op(label, move |db| {
+            if cord.check().is_err() || draining.load(Relaxed) {
+                return Ok(None);
+            }
+            claim(db)
+        });
+        async move { Ok(submitted.await?.map(|run| (run, recording))) }
     }
 
     /// Dispatch each volume independently. Never join the whole page:
@@ -539,8 +551,7 @@ impl Lifts {
     ) {
         let lifts = self.clone();
         tokio::spawn(async move {
-            let result = lifts.probe_device(device, cord, draining).await;
-            drop(lane);
+            let result = lifts.probe_device(device, lane, cord, draining).await;
             match result {
                 Ok(true) => lifts.handles.disk_changed(),
                 Ok(false) => {}
@@ -554,6 +565,7 @@ impl Lifts {
     async fn probe_device(
         &self,
         device: i64,
+        mut lane: Probe,
         cord: Cord,
         draining: Arc<AtomicBool>,
     ) -> Result<bool> {
@@ -607,7 +619,7 @@ impl Lifts {
                 let sample = tokio::task::spawn_blocking(move || {
                     // Finish all potentially blocking sandbox work before
                     // acquiring either the shared lease or a process slot.
-                    sample(
+                    let observed = sample(
                         &candidate.root,
                         &candidate.folder,
                         candidate.limits,
@@ -626,43 +638,68 @@ impl Lifts {
                             }
                             None => Ok(None),
                         },
-                    )
-                    .map(|grant| {
-                        grant.map(|(disk, sandbox)| (environment_key(&registry), disk, sandbox))
-                    })
+                    );
+                    match observed {
+                        Ok(Some(grant)) => {
+                            let mut pending = PendingGrant::new(grant);
+                            pending.lane = Some(lane);
+                            Ok((environment_key(&registry), pending))
+                        }
+                        Ok(None) => Err((lane, None)),
+                        Err(why) => Err((lane, Some(why))),
+                    }
                 })
-                .await
-                .unwrap_or(Err("disk_unavailable"));
+                .await;
                 // Discard even an error from a worker a pause outlived.
                 // Success rechecks expiry, owner and stop at the writer.
                 if cord.check().is_err() || draining.load(Relaxed) {
                     return Ok(false);
                 }
-                let (environment, disk, sandbox) = match sample {
-                    Ok(Some(disk)) => disk,
-                    Ok(None) => continue,
-                    Err(why) => {
-                        self.reject_disk(process, why, &cord, &draining).await?;
-                        progress = true;
+                let (environment, pending) = match sample {
+                    Ok(Ok(read)) => read,
+                    Ok(Err((returned, why))) => {
+                        lane = returned;
+                        if let Some(why) = why {
+                            self.reject_disk(process, why, &cord, &draining).await?;
+                            progress = true;
+                        }
                         continue;
                     }
+                    Err(_) => {
+                        self.reject_disk(process, "disk_unavailable", &cord, &draining)
+                            .await?;
+                        return Ok(true);
+                    }
                 };
+                let Some(ready) = offer(&self.store, Some(pending))? else {
+                    // No progress signal: retry on the next ordinary pass.
+                    return Ok(false);
+                };
+                lane = ready.lane.expect("a sampled device");
+                let (disk, sandbox) = ready.grant.expect("a sampled grant");
                 let registry = self.registry.clone();
                 let confined = sandbox.is_some();
                 let claim = self
-                    .decide_disk("disk_claim", cord.clone(), draining.clone(), move |db| {
-                        if disk.checked.elapsed() >= Duration::from_secs(2) {
-                            return Ok(None);
-                        }
-                        let Some(queued) = registry.disk_slot(disk) else {
-                            return Ok(None);
-                        };
-                        let Some(run) = db.disk_claim(process, &environment, confined, device)?
-                        else {
-                            return Ok(None);
-                        };
-                        Ok(Some((run, registry.stopper(process), queued)))
-                    })
+                    .decide_disk(
+                        ready.slot,
+                        "disk_claim",
+                        cord.clone(),
+                        draining.clone(),
+                        move |db| {
+                            if disk.checked.elapsed() >= Duration::from_secs(2) {
+                                return Ok(None);
+                            }
+                            let Some(queued) = registry.disk_slot(disk) else {
+                                return Ok(None);
+                            };
+                            let Some(run) =
+                                db.disk_claim(process, &environment, confined, device)?
+                            else {
+                                return Ok(None);
+                            };
+                            Ok(Some((run, registry.stopper(process), queued)))
+                        },
+                    )
                     .await;
                 let ((run, stopper, queued), recording) = match claim {
                     Ok(Some(run)) => run,

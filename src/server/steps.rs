@@ -2774,14 +2774,13 @@ mod tests {
         let lifts = b.service.lifts();
         let cord = b.service.registry.cord();
         let job = tokio::spawn(async move {
-            lifts
-                .register_disk(cord, stopping, move |db| {
-                    let id = db.process_start(turn, "c:s", ProcessKind::Background, "true")?;
-                    entered.send(()).unwrap();
-                    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
-                    Ok(id)
-                })
-                .await
+            turn::Lifts::register_disk(lifts.store.slot().await?, cord, stopping, move |db| {
+                let id = db.process_start(turn, "c:s", ProcessKind::Background, "true")?;
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(id)
+            })
+            .await
         });
         ready.await.unwrap();
         b.service.registry.end_running();

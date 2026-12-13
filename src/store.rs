@@ -1338,6 +1338,16 @@ impl Store {
     ) -> Result<Answer<T>> {
         Ok(self.slot().await?.send(label, pruning_bot, operation))
     }
+    /// Reserve only if room is available now. A caller holding another
+    /// scarce resource can give it back rather than wait in two lines.
+    pub fn try_slot(&self) -> Result<Option<Slot<'_>>> {
+        let queued = std::time::Instant::now();
+        match self.sender.try_reserve() {
+            Ok(permit) => Ok(Some(Slot(permit, queued))),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::new("storage_worker_failed")),
+        }
+    }
     /// Wait for room on the worker's queue without giving it a job yet, so
     /// a caller can keep what the job will own until it is surely queued.
     /// Its wait counts as the job's time queued.

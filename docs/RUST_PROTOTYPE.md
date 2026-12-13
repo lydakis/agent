@@ -306,7 +306,8 @@ the daemon captures the working directories. It fixes the deadline
 writer checks it again when registering the process. Neither rejoining,
 restarting nor changing settings renews it. A concurrent change before
 registration refuses the stale request. With zero hold the command gets
-one immediate attempt: no waiting for a lane, lease or process slot.
+one immediate attempt: no waiting for a lane, lease, process slot or
+space in the writer queue.
 This is not a deadline on an operating system call already in flight.
 A miss leaves no handle or queued work
 (`disk_not_started`, `ran:false`, `retryable:true`). A queued request
@@ -316,7 +317,9 @@ A kill ordered after claim follows normal process cancellation.
 
 Admission is **best effort**. A continuous backlog of ordinary commands
 can keep every process slot busy until the hold expires. A guarded job
-does not reserve a slot or a disk lease in that line. Two entries on the
+does not reserve a slot or a disk lease in that line. After sampling,
+a full writer queue releases the grant off-thread and leaves a parked
+request eligible for the next ordinary sweep. Two entries on the
 existing run-loop schedule suffice for the whole queue: a sweep every two
 seconds (sooner on arrival or progress), and the earliest indexed expiry.
 Expiry can run while paused, behind a blocked head or during a slow sample.

@@ -13036,6 +13036,7 @@ mod tests {
             let (held, gate) = hold(&store).await;
             let lifts = service.lifts();
             let claim = lifts.decide_disk(
+                lifts.store.slot().await.unwrap(),
                 label,
                 service.registry.cord(),
                 service.draining.clone(),
