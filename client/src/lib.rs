@@ -989,11 +989,9 @@ mod tests {
         // Neither daemon can schedule siblings. Test the actual greetings
         // even after the current protocol moves on.
         for protocol in [133, 134, PROTOCOL + 1] {
-            let path = std::env::temp_dir().join(format!(
-                "agent-mismatch-{}-{protocol}.sock",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_file(&path);
+            let path = crate::test_home::made()
+                .unwrap()
+                .join(format!("p{protocol}.sock"));
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let daemon = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -1014,7 +1012,7 @@ mod tests {
                 Some(json!({"protocol":protocol,"pid":37}))
             );
             daemon.await.unwrap();
-            let _ = std::fs::remove_file(path);
+            std::fs::remove_file(path).unwrap();
         }
     }
 

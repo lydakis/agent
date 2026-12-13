@@ -2375,7 +2375,8 @@ mod tests {
     //! cause that stops one: what it does at once, and how the step ends.
     use super::super::tests::{bare_service, running};
     use super::*;
-    use agent_runtime::store::Store;
+    use agent_runtime::store::{Publication, Store};
+    use std::os::unix::fs::DirBuilderExt;
     use std::time::Duration;
 
     #[derive(Clone, Copy, Debug)]
@@ -2424,6 +2425,7 @@ mod tests {
 
     struct Bench {
         service: Service,
+        publications: tokio::sync::mpsc::Receiver<Publication>,
         lines: output::Lines,
         key: Key,
         serial: u64,
@@ -2431,8 +2433,29 @@ mod tests {
         stop: Option<oneshot::Receiver<&'static str>>,
     }
 
+    impl Bench {
+        async fn close(self) {
+            let store = self.service.store.clone();
+            drop(self.service);
+            super::super::tests::close(store, self.publications).await;
+        }
+    }
+
+    fn sibling_dir(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "agent-{tag}-{}-{}",
+            std::process::id(),
+            handles_now()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        root
+    }
+
     async fn bench(dir: &std::path::Path, phase: Phase) -> Bench {
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let turn = running(&store, &["Bob".into()]).await[0].1;
         let bot = store.call(|db| db.inspect("Bob")).await.unwrap();
         let capture = Arc::new(Capture {
@@ -2532,6 +2555,7 @@ mod tests {
         }
         Bench {
             service,
+            publications,
             lines,
             key,
             serial,
@@ -2573,14 +2597,10 @@ mod tests {
     #[tokio::test]
     async fn a_parent_end_at_handoff_returns_the_share_and_closes_once() {
         use futures_util::StreamExt;
-        let root = std::env::temp_dir().join(format!(
-            "agent-step-handoff-{}-{}",
-            std::process::id(),
-            handles_now()
-        ));
+        let root = sibling_dir("step-handoff");
         for busy in [false, true] {
             let dir = root.join(busy.to_string());
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir(&dir).unwrap();
             let mut bench = bench(&dir, Phase::Gated).await;
             let service = &mut bench.service;
             let key = bench.key.clone();
@@ -2618,20 +2638,16 @@ mod tests {
             assert_eq!(end(&mut bench).await, End::Stopped("its call ended"));
             assert!(bench.service.steps.flights.is_empty());
             assert!(bench.service.steps.jobs.is_empty());
+            bench.close().await;
         }
-        let _ = std::fs::remove_dir_all(root);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Taking one live sibling must not remove the receiving session's
     /// index for another, even when the previous session becomes empty.
     #[tokio::test]
     async fn taking_a_sibling_preserves_the_receivers_other_requests() {
-        let root = std::env::temp_dir().join(format!(
-            "agent-sibling-take-{}-{}",
-            std::process::id(),
-            handles_now()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = sibling_dir("sibling-take");
         let mut bench = bench(&root, Phase::Ending).await;
         let service = &mut bench.service;
         let (to, mut receiver) = Output::in_process();
@@ -2681,8 +2697,8 @@ mod tests {
         assert!(service.steps.families.is_empty());
         assert!(service.steps.flights.is_empty());
         assert_eq!((service.steps.storing, service.steps.bytes), (0, 0));
-        drop(bench);
-        let _ = std::fs::remove_dir_all(root);
+        bench.close().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// What its decision's job, its gate, its run or its end's job brings

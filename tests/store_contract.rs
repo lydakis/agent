@@ -1467,12 +1467,14 @@ fn epoch_now() -> u64 {
 
 #[test]
 fn a_turn_parks_on_load_and_admission_before_its_commands_and_resumes_after_restart() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-capacity-{}-{}.sqlite",
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!(
+        "agent-capacity-{}-{}",
         std::process::id(),
         epoch_now()
     ));
-    std::fs::File::create_new(&path).unwrap();
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let path = dir.join("state.sqlite");
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let tools = ["shell".to_owned()];
     db.create(
@@ -1567,7 +1569,7 @@ fn a_turn_parks_on_load_and_admission_before_its_commands_and_resumes_after_rest
     // It runs s1 as any call: it had not started.
     db.tool_start(turn, &round[0], false, false).unwrap();
     drop(db);
-    let _ = std::fs::remove_file(path);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
