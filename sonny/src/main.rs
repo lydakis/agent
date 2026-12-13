@@ -36263,10 +36263,20 @@ mod tests {
             .iter()
             .position(|s| s.contains("The build is green."))
             .unwrap();
-        assert!(lines[reply - 1].contains("New"), "{lines:?}");
-        assert_eq!(lines.iter().filter(|s| s.contains("New")).count(), 1);
+        // A muted rule with one lower-case word, in line with the reply,
+        // not indented past it, on the blank row that was there.
+        let rule = lines[reply - 1].trim_end();
+        let indent = |s: &str| s.chars().take_while(|c| *c == ' ').count();
+        assert!(rule.trim_start().starts_with("── new ───"), "{lines:?}");
+        assert_eq!(indent(rule), indent(&lines[reply]), "{lines:?}");
+        assert!(rule.chars().count() > lines[reply].trim_end().chars().count());
+        let y = reply as u16 - 1;
+        let x = indent(rule) as u16;
+        let cell = &term.backend().0.buffer()[(x, y)];
+        assert!(cell.modifier.contains(Modifier::DIM) || cell.fg != Color::Reset);
+        assert_eq!(lines.iter().filter(|s| s.contains("── new")).count(), 1);
         assert_eq!(app.catchup.through(), 38);
-        assert!(!app.screen.texts().iter().any(|row| row.contains("New")));
+        assert!(!app.screen.texts().iter().any(|row| row.contains("new ─")));
         app.draw(&mut term).unwrap();
         assert_eq!(
             drawn_row(&mut term, Rect::new(0, 0, 68, 28), reply as u16 - 1).0,

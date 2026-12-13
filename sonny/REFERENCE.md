@@ -2978,7 +2978,7 @@ defined further on, waits until it can be drawn as it will stay.
 
 - **Column width:** Conversation stays at `text_width = 100` columns (set `0` for full width) so replies remain comfortable to read while leaving room for the side pane.
 - **Selection & scroll:** Drag to select and copy unwrapped text, double-click word, triple-click line, mouse wheel to scroll back (`Home`/`End` or `PgDn` jump to start/bottom; `Ctrl+F` searches conversation; `Ctrl+L` redraws).
-- **Catching up:** When you return to a conversation, including through Projects or `/switch`, `─ New ─` marks the first reply after your last viewing position. It uses the blank line above the reply. It never scrolls for you. If the line is above the screen, scroll up to it.
+- **Catching up:** When you return to a conversation, including through Projects or `/switch`, a muted rule, `── new ───`, as wide as the conversation's text, marks the first reply after your last viewing position. The same line marks the first reply that came in while you were scrolled up. It uses the blank line above the reply. It never scrolls for you. If the line is above the screen, scroll up to it.
 - **Rich file pane:** Clicking any file path (`src/main.rs:120`), directory, image, Mermaid diagram, or HTML fence opens it beside the chat with syntax highlighting, git status markers, rendered Markdown/math, and browser-style history (`Ctrl+[` / `Ctrl+]`, `←`/`→`).
 - **Focus switching:** `Ctrl+\` (or `Tab` on an empty composer) toggles focus between chat and pane.
 
@@ -2997,7 +2997,7 @@ flipping between the two).
 
 ![A reply at text_width = 0 filling a 170-column window, as Claude Code's does](../docs/sonny/text-width-0.png)
 
-![A build conversation on two returns, with New above the first reply since each visit](../docs/sonny/first-unseen.gif)
+![A conversation with the muted new line above the first reply since the last visit](../docs/sonny/first-unseen-dark-100.png)
 
 The line stays put during a visit. It marks a display position, not a read
 receipt. Sonny remembers a reply only after a successful conversation

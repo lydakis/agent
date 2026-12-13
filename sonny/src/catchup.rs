@@ -27,6 +27,18 @@ fn file(store: &Path, identity: Option<&str>, id: Option<i64>) -> Option<PathBuf
     Some(crate::lookout::beside(store, ".read-positions").join(format!("{identity}-{id}")))
 }
 
+/// The line above the first unseen reply: a muted rule the conversation's
+/// width with one lower-case word near its left end, `── new ───…`, so it
+/// reads the same with or without color (the Rulebook's Conversation).
+fn rule(width: u16) -> String {
+    let mut rule = String::from("── new ");
+    rule.extend(std::iter::repeat_n(
+        '─',
+        usize::from(width).saturating_sub(7),
+    ));
+    rule
+}
+
 /// Zero means a first visit, not a failed read.
 fn read(file: &Path) -> io::Result<i64> {
     let opened = match File::open(file) {
@@ -197,13 +209,9 @@ impl Tracker {
                 // Draw in the existing gap only, never over text, a
                 // timestamp or a link. No copied or wrapped row changes.
                 let gap = Rect::new(area.x, y - 1, area.width, 1);
-                if gap.width >= 9 && gap.positions().all(|at| buf[at].symbol() == " ") {
-                    buf.set_string(
-                        area.x,
-                        y - 1,
-                        "  ─ New ─",
-                        Style::new().fg(ratatui::style::Color::Cyan),
-                    );
+                if gap.positions().all(|at| buf[at].symbol() == " ") {
+                    let style = Style::new().dim();
+                    buf.set_stringn(area.x, y - 1, rule(area.width), area.width.into(), style);
                 }
             }
             if !attended {
@@ -286,7 +294,7 @@ impl Tracker {
 mod tests {
     use super::*;
     use crate::screen::{Mark, Tag};
-    use ratatui::text::Line;
+    use ratatui::{style::Modifier, text::Line};
 
     fn draw(tracker: &mut Tracker, nodes: &[i64], active: bool, success: bool) -> String {
         let mut screen = Screen::default();
@@ -307,16 +315,82 @@ mod tests {
     fn no_anchor_no_guess_and_a_failed_frame_cannot_consume_a_reply() {
         let mut window = Tracker::at(10);
         window.reply(30, 30);
-        assert!(!draw(&mut window, &[30], true, true).contains("New"));
+        assert!(!draw(&mut window, &[30], true, true).contains("── new ─"));
         assert_eq!(window.through(), 10);
         window.reply(10, 10);
         window.reply(24, 24);
-        assert!(draw(&mut window, &[10, 24, 30], true, false).contains("New"));
+        assert!(draw(&mut window, &[10, 24, 30], true, false).contains("── new ─"));
         assert_eq!(window.through(), 10);
-        assert!(!draw(&mut window, &[30], true, true).contains("New"));
+        assert!(!draw(&mut window, &[30], true, true).contains("── new ─"));
         assert_eq!(window.through(), 10);
-        assert!(draw(&mut window, &[24, 30], true, true).contains("New"));
+        assert!(draw(&mut window, &[24, 30], true, true).contains("── new ─"));
         assert_eq!(window.through(), 30);
+    }
+
+    #[test]
+    fn the_line_is_a_muted_rule_with_one_word_as_wide_as_the_text() {
+        let mut window = Tracker::at(10);
+        window.reply(10, 10);
+        window.reply(24, 24);
+        let mut screen = Screen::default();
+        for node in [10, 24] {
+            screen.push(vec![Line::default(), Line::from(format!("• {node}"))]);
+            screen.mark_last(Mark::Opens);
+            screen.mark_last(Mark::Tag(Tag::End(node)));
+        }
+        let area = Rect::new(0, 0, 20, 6);
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        window.paint(&screen, &mut buf, area, true);
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let at = rows.iter().position(|row| row.starts_with("• 24")).unwrap();
+        assert_eq!(rows[at - 1], "── new ─────────────");
+        assert!((0..area.width).all(|x| buf[(x, at as u16 - 1)].modifier == Modifier::DIM));
+        assert_eq!(rule(7), "── new ");
+    }
+
+    #[test]
+    fn a_reply_that_came_while_scrolled_up_gets_the_line_when_reached() {
+        let push = |screen: &mut Screen, node: i64| {
+            screen.push(vec![Line::default(), Line::from(format!("• {node}"))]);
+            screen.mark_last(Mark::Opens);
+            screen.mark_last(Mark::Tag(Tag::End(node)));
+        };
+        let area = Rect::new(0, 0, 30, 8);
+        let paint = |window: &mut Tracker, screen: &mut Screen| {
+            let mut buf = Buffer::empty(area);
+            screen.render(area, &mut buf, |_| None);
+            window.paint(screen, &mut buf, area, true);
+            window.finish(true);
+            buf.content.iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let mut window = Tracker::at(16);
+        let mut screen = Screen::default();
+        for node in [2, 4, 6, 8, 10, 12, 14, 16] {
+            window.reply(node, node);
+            push(&mut screen, node);
+        }
+        // Read to the bottom: nothing left unseen, no line.
+        assert!(!paint(&mut window, &mut screen).contains("new"));
+        assert_eq!(window.through(), 16);
+        // Up to read an older reply; one comes in below, out of view.
+        screen.scroll(4);
+        paint(&mut window, &mut screen);
+        window.reply(18, 18);
+        push(&mut screen, 18);
+        assert!(!paint(&mut window, &mut screen).contains("• 18"));
+        assert_eq!(window.through(), 16);
+        // Back down: the line stands above it, and stays while it is read.
+        screen.latest();
+        let shown = paint(&mut window, &mut screen);
+        assert!(
+            shown.contains("── new ─") && shown.contains("• 18"),
+            "{shown}"
+        );
+        assert_eq!(window.through(), 18);
+        assert!(paint(&mut window, &mut screen).contains("── new ─"));
     }
 
     #[tokio::test]
@@ -330,9 +404,9 @@ mod tests {
         let mut window = Tracker::open(&store, Some(&identity), Some(4), &wake);
         wake.notified().await;
         window.reply(10, 10);
-        assert!(!draw(&mut window, &[10], false, true).contains("New"));
+        assert!(!draw(&mut window, &[10], false, true).contains("── new ─"));
         assert!(!path.exists());
-        assert!(!draw(&mut window, &[10], true, true).contains("New"));
+        assert!(!draw(&mut window, &[10], true, true).contains("── new ─"));
         assert_eq!(window.through(), 10);
         let writing = window.writing.clone();
         drop(window);
@@ -348,9 +422,9 @@ mod tests {
         wake.notified().await;
         back.reply(10, 10);
         back.reply(20, 20);
-        assert!(draw(&mut back, &[10, 20], false, true).contains("New"));
+        assert!(draw(&mut back, &[10, 20], false, true).contains("── new ─"));
         back.reconnect(&store, Some(&other), Some(4), &wake);
-        assert!(!draw(&mut back, &[10, 20], true, true).contains("New"));
+        assert!(!draw(&mut back, &[10, 20], true, true).contains("── new ─"));
         assert_eq!(
             read(&file(&store, Some(&other), Some(4)).unwrap()).unwrap(),
             0
