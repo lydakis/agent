@@ -778,10 +778,23 @@ mod tests {
         };
         let device = folder.dev as i64;
         let workdir = folder.reopen().unwrap();
-        for stage in ["late", "queued", "shutdown"] {
+        let scratch = crate::server::tests::disk_scratch("writer-slots");
+        let (store, _events) = Store::open(&scratch.join("state.sqlite")).await.unwrap();
+        // Reserve, but submit nothing. A full queue is not a reason to
+        // retain a sampled grant, or to enqueue a registration later.
+        let mut held = Vec::new();
+        while let Some(slot) = store.try_slot().unwrap() {
+            held.push(slot);
+        }
+        assert!(!held.is_empty());
+        for stage in ["late", "queued", "shutdown", "zero-full", "sweep-full"] {
             let h = Handles::new(tokio::sync::mpsc::unbounded_channel().0);
             let w = h.request_waiter();
-            let lane = h.prepare_disk(w, device, None, true).unwrap().unwrap();
+            let lane = if stage == "sweep-full" {
+                h.probe(device, None).unwrap().unwrap()
+            } else {
+                h.prepare_disk(w, device, None, true).unwrap().unwrap()
+            };
             let permit = agent_client::disk::claim(&path, &workdir, limits)
                 .unwrap()
                 .unwrap();
@@ -814,13 +827,23 @@ mod tests {
             if stage == "late" {
                 h.forget(w);
             }
-            tokio::task::spawn_blocking(move || lane.finish_capture(w, Ok(captured)))
-                .await
-                .unwrap();
-            if stage != "late" {
+            if stage == "sweep-full" {
+                let mut pending = captured.measured.unwrap();
+                pending.lane = Some(lane);
+                assert!(offer(&store, Some(pending)).unwrap().is_none());
+            } else {
+                tokio::task::spawn_blocking(move || lane.finish_capture(w, Ok(captured)))
+                    .await
+                    .unwrap();
+            }
+            if !matches!(stage, "late" | "sweep-full") {
                 assert!(h.probe(device, None).unwrap().is_none());
                 if stage == "shutdown" {
                     drop(h.shutdown());
+                } else if stage == "zero-full" {
+                    let (_, result) = h.take_captures().pop().unwrap();
+                    let pending = result.unwrap().unwrap().measured.unwrap();
+                    assert!(offer(&store, Some(pending)).unwrap().is_none());
                 } else {
                     h.forget(w);
                     drop(h.take_captures());
@@ -847,6 +870,10 @@ mod tests {
                     .is_some()
             );
         }
+        drop(held);
+        assert!(store.try_slot().unwrap().is_some());
+        drop(store);
+        let _ = std::fs::remove_dir_all(scratch);
         std::fs::remove_file(path.join(format!("disk-{device:x}.lock"))).unwrap();
         std::fs::remove_dir(path).unwrap();
     }
