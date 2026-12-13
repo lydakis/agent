@@ -55976,10 +55976,9 @@ mod tests {
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(4));
     }
 
-    #[tokio::test]
-    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
-        // The window still saw typed turn 1 run; it ended in the daemon and
-        // turn 4 started before the words went, joining 4.
+    /// While turn 1 runs, spoken message 5 goes out. The window learns
+    /// where it went only after reading the answer already written at 4.
+    async fn pending_spoken_steer(first_spoken: bool) -> (App, std::os::unix::net::UnixStream) {
         let client = daemon_answering(|asked| match asked["op"].as_str() {
             Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
             _ => {
@@ -55990,6 +55989,8 @@ mod tests {
                 json!({"items": asked["nodes"].as_array().into_iter().flatten()
                     .map(|node| json!({"node": node, "item": match node.as_i64() {
                         Some(4) => said("Turn one's answer."),
+                        Some(5) => json!({"role": "user", "content": [
+                            {"type": "input_text", "text": "Ship it."}]}),
                         _ => said("Shipped."),
                     }}))
                     .collect::<Vec<_>>()})
@@ -56007,7 +56008,8 @@ mod tests {
             acted: false,
             paced: None,
         });
-        let (voice, mut hears, mut says) = mock_voice();
+        let (mut voice, mut hears, mut says) = mock_voice();
+        voice.speaks = first_spoken.then_some(1);
         app.voice = Some(voice);
         helper_says(
             &mut app,
@@ -56025,6 +56027,74 @@ mod tests {
         );
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
+        (app, hears)
+    }
+
+    #[tokio::test]
+    async fn a_spoken_steer_does_not_make_an_earlier_typed_answer_spoken() {
+        for first_spoken in [false, true] {
+            let (mut app, mut hears) = pending_spoken_steer(first_spoken).await;
+            let steer = turn_event("steered", 1, json!({"message": 5, "node": 5}));
+            app.daemon(steer.clone()).await;
+            if first_spoken {
+                assert_eq!(told(&mut hears).await["text"], "[agent] Turn one's answer.");
+            }
+            app.daemon(turn_event("message", 1, json!({"node": 6})))
+                .await;
+            app.daemon(steer).await;
+            assert!(app.voice.as_ref().unwrap().reply.is_some(), "replay");
+            app.daemon(turn_event(
+                "turn_finished",
+                1,
+                json!({"status": "completed"}),
+            ))
+            .await;
+            assert_eq!(
+                told(&mut hears).await,
+                json!({"type": "inject", "reply": true, "text": "[agent] Shipped."})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_typed_update_before_a_tool_is_not_a_spoken_steers_empty_answer() {
+        let (mut app, mut hears) = pending_spoken_steer(false).await;
+        app.daemon(turn_event(
+            "tool_started",
+            1,
+            json!({"call_id": "c1", "name": "shell"}),
+        ))
+        .await;
+        app.daemon(turn_event("steered", 1, json!({"message": 5})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        app.voice.as_mut().unwrap().inject("next".into(), false);
+        assert_eq!(told(&mut hears).await["text"], "next");
+    }
+
+    #[tokio::test]
+    async fn pending_speech_can_open_its_own_turn_without_telling_the_previous_one() {
+        let (mut app, mut hears) = pending_spoken_steer(true).await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        reply_and_end(&mut app, 5, 6).await;
+        assert_eq!(told(&mut hears).await["text"], "[agent] Shipped.");
+    }
+
+    #[tokio::test]
+    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
+        // The window still saw typed turn 1 run; it ended in the daemon and
+        // turn 4 started before the words went, joining 4.
+        let (mut app, mut hears) = pending_spoken_steer(false).await;
         app.daemon(turn_event(
             "turn_finished",
             1,
