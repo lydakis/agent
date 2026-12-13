@@ -436,7 +436,8 @@ impl Database {
         Ok(self
             .conn
             .prepare_cached("SELECT min(expires) FROM disk_waits")?
-            .query_row([], |r| r.get(0))?)
+            .query_row([], |r| r.get::<_, Option<i64>>(0))?
+            .map(|at| at.max(0) as u64))
     }
 
     /// Expire in index order, including non-heads, independently of any
