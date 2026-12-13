@@ -18240,3 +18240,130 @@ The listing itself, under load: `bench.held_reads --agents 5000 --busy 30
 | `tool_calls` p50 / p99, ms | 1.7 / 20.0 | 1.8 / 18.9 |
 | `take_call` p50 / p99, ms | 3.8 / 21.2 | 4.0 / 19.9 |
 | `tool_result` p50 / p99, ms | 3.3 / 21.2 | 3.4 / 18.4 |
+
+## Release 0.12.12 against 0.12.11
+
+0.12.12 is a patch release. It holds every pull request merged since
+0.12.11 up to #1824, the release commit; #1838, merged just after it, only
+adds a benchmark. The protocol
+moves from 125 to 133 and the schema from 127 to 128 (#1793, the history
+search index, built beside the store).
+
+This measures v0.12.11 (cefc538) against the v0.12.12 commit (1f8384b),
+with the same setup as "Release 0.12.11 against 0.12.10": each side built
+with one `cargo build --release -p agent-runtime -p sonny` in its own
+worktree and target folder, each side its own daemon and Sonny with its own
+10,000-agent seed, base and head alternated, binaries copied fresh and the
+page cache dropped before each run. A 4-CPU Linux cloud container.
+
+### Low end
+
+`bench.ends --end low`, twelve rounds a side.
+
+| Measure | 0.12.11 | 0.12.12 |
+| --- | ---: | ---: |
+| window start, s | 0.044 / 0.037 / 0.031 / 0.035 / 0.037 / 0.034 / 0.035 / 0.041 / 0.035 / 0.028 / 0.035 / 0.029 | 0.036 / 0.037 / 0.04 / 0.038 / 0.036 / 0.031 / 0.032 / 0.036 / 0.039 / 0.037 / 0.035 / 0.033 |
+| key p99, ms | 2.06 / 1.68 / 1.95 / 1.9 / 2.37 / 1.78 / 1.97 / 2.13 / 1.57 / 1.9 / 1.58 / 2.47 | 2.25 / 1.42 / 1.48 / 1.98 / 2.56 / 1.97 / 1.48 / 1.85 / 2.13 / 1.42 / 1.38 / 1.11 |
+| turn p50, ms | 3.37 / 3.18 / 3.16 / 3.19 / 3.2 / 3.24 / 3.32 / 3.41 / 3.22 / 2.33 / 2.38 / 1.95 | 3.16 / 3.4 / 3.34 / 3.08 / 3.39 / 3.61 / 3.43 / 3.35 / 3.78 / 2.66 / 2.51 / 2.14 |
+| turn p99, ms | 17.02 / 14.45 / 12.01 / 13.65 / 11.98 / 13.17 / 13.06 / 12.25 / 13.76 / 20.57 / 9.8 / 11.71 | 13.03 / 13.79 / 11.62 / 13.58 / 15.29 / 14.59 / 12.18 / 14.58 / 15.3 / 10.61 / 12.57 / 9.92 |
+| idle daemon PSS, MiB | 18.8 / 19.2 / 19.6 / 18.9 / 19.6 / 19.1 / 19.1 / 19.9 / 19 / 20 / 19.4 / 19.4 | 22.4 / 21.8 / 22.1 / 21.9 / 22.6 / 22.6 / 22.5 / 21.9 / 22.5 / 22.5 / 21.8 / 22.4 |
+| idle window PSS, MiB | 16.9 / 16.8 / 16.7 / 16.9 / 16.6 / 16.9 / 16.9 / 16.7 / 16.9 / 16.7 / 16.5 / 16.7 | 16.9 / 17.1 / 17.1 / 16.8 / 17.2 / 17.1 / 16.9 / 17.2 / 16.8 / 17 / 17.3 / 16.9 |
+| idle window wakeups, /s | 4.7 / 4.7 / 4.6 / 4.6 / 4.6 / 4.6 / 4.6 / 4.6 / 4.6 / 4.6 / 4.6 / 4.6 | 5.5 / 5.6 / 5.5 / 5.5 / 5.6 / 5.6 / 5.7 / 5.5 / 5.5 / 5.6 / 5.6 / 5.6 |
+
+- Even for speed. Turn p50 is 3.20 and 3.34 ms, turn p99 13.1 and 13.3 ms,
+  key p99 1.92 and 1.67 ms, window start 35 and 36 ms at the median.
+- The idle daemon is 3 MiB larger (PSS 19.3 against 22.4 MiB) and an idle
+  window wakes 5.6 times a second against 4.6. The window's PSS is 16.75
+  and 17.05 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.11 | 0.12.12 |
+| --- | ---: | ---: |
+| turns finished | 8611 / 8617 / 8709 / 9204 | 9818 / 9378 / 9539 / 9963 |
+| scripts finished | 1966 / 1896 / 2011 / 2365 | 2480 / 2197 / 2365 / 2563 |
+| windows CPU, % | 4.78 / 4.63 / 4.45 / 3.6 | 3.83 / 4.45 / 4.38 / 3.77 |
+| windows PSS, MiB | 156.2 / 156.3 / 155.8 / 155.6 | 157.2 / 157.5 / 157.6 / 156.9 |
+| daemon CPU, % | 158.73 / 156.11 / 157.99 / 157.39 | 176.8 / 175.92 / 180.81 / 179.28 |
+| daemon PSS, MiB | 39.4 / 39 / 38 / 38.4 | 44 / 43.9 / 43 / 43.1 |
+| key p50, ms | 1.97 / 1.73 / 1.67 / 1.24 | 1.91 / 2.1 / 1.77 / 1.7 |
+| key p99, ms | 13.97 / 16.07 / 12.06 / 6.69 | 8.15 / 11.92 / 12.33 / 10.59 |
+| window start p50, ms | 18.85 / 21.62 / 23.56 / 18.25 | 20.56 / 19.62 / 23.06 / 17.84 |
+| window start p99, ms | 48.57 / 47.26 / 49.29 / 49.46 | 48.48 / 49.95 / 49.07 / 48.94 |
+
+- Agents finish 12% more turns (8,663 against 9,679 at the median) and 22%
+  more scripts. Daemon CPU is 157.7 and 178.0%, about 1% more per turn
+  finished. Daemon PSS is 38.7 and 43.5 MiB.
+- Keys are even: p50 1.70 and 1.84 ms, p99 13.0 and 11.3 ms. Window start
+  p50 is 20.2 and 20.1 ms, p99 48.9 and 49.0 ms. Windows PSS over 32
+  windows is 156.0 and 157.4 MiB.
+- On b96e380, the commit first chosen (main before #1812 to #1829), the
+  same bench put keys at p50 2.0 against 3.2 ms and p99 12.9 against 19.4
+  ms; on 1f8384b they are even.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents, on
+13668f5 (main before #1801, #1804, #1808 and #1811). Milliseconds until
+the conversation shows, mean of two rounds:
+
+| Agents | Step | 0.12.11 | 0.12.12 |
+| ---: | --- | ---: | ---: |
+| 50 | lead_new | 36.8 | 33.6 |
+| 50 | asks_new | 45.4 | 40.7 |
+| 50 | busy_lead_new | 41.4 | 34.3 |
+| 50 | busy_asks_new | 49.8 | 44.5 |
+| 5,000 | lead_new | 43.7 | 39.8 |
+| 5,000 | asks_new | 48.5 | 44.8 |
+| 5,000 | asks_again | 46.0 | 50.8 |
+| 5,000 | busy_lead_new | 40.2 | 41.5 |
+| 5,000 | busy_asks_new | 45.4 | 44.9 |
+| 10,000 | lead_new | 50.5 | 48.1 |
+| 10,000 | asks_new | 63.8 | 64.2 |
+| 10,000 | asks_again | 54.8 | 66.9 |
+| 10,000 | busy_lead_new | 57.4 | 47.5 |
+| 10,000 | busy_asks_new | 64.7 | 57.6 |
+
+- Even or faster. The two slower rows (`asks_again` at 5,000 and 10,000)
+  are two samples each, inside the spread of the other steps.
+
+### A heavy fleet
+
+A fleet shaped like a heavy real one: 22,000 agents in 25 projects of 880,
+600 open, 120 working at once on endless `work:` turns, about 150 messages
+a minute steered between agents, a second window on `/sky`, and a window
+switching leads and typing (20 switches a round, two rounds a side). The
+store, made with `bench.store_gen` (`--projects 25 --tasks 8 --seed-turns
+12 --lead-turns 20000 --agents 880`), is 3.3 GB with 2.2 M nodes and 4.5 M
+events; 600 agents were reopened in SQL. Each side waits 30 s after the
+first Projects open before switching.
+
+| Measure | 0.12.11 | 0.12.12 |
+| --- | ---: | ---: |
+| lead switch p50, ms | 35.7 / 39.5 / 42.2 / 37.9 | 42.5 / 46.8 / 37.9 / 38.5 |
+| lead switch p95, ms | 44 / 47.5 / 50.8 / 48.9 | 51.6 / 52.8 / 78.2 / 48.8 |
+| key p50, ms | 1.1 / 1.2 / 0.9 / 1.0 | 0.8 / 0.9 / 0.9 / 1.0 |
+| key p99, ms | 6.1 / 5.8 / 5.1 / 5.0 | 12.6 / 5.8 / 5.6 / 6.3 |
+| first Projects open, s | 0.3 / 0.3 / 0.31 / 0.36 | 0.3 / 0.32 / 0.31 / 0.32 |
+| messages steered, /min | 138 / 142 / 139 / 142 | 156 / 153 / 159 / 158 |
+| daemon CPU, % | 147 / 156.7 / 140.5 / 147.1 | 153.8 / 157 / 152.9 / 152.9 |
+| daemon RSS, MiB | 64.5 / 64.3 / 65.1 / 64.1 | 70.2 / 71 / 70.4 / 70.3 |
+| switching window CPU, % | 27 / 27.1 / 28.1 / 28.3 | 28.3 / 27 / 25.2 / 28.3 |
+
+- Even. Lead switch p50 is 38.7 and 40.5 ms at the median, the rounds
+  overlapping (35.7 to 42.2 against 37.9 to 46.8). Keys are even or faster
+  (p50 1.05 against 0.9 ms; one 12.6 ms p99 round on 0.12.12). The first
+  Projects open takes about 0.3 s on both.
+- 0.12.12 gets about 12% more messages steered through a minute (138 to 142
+  against 153 to 159) for 3 to 4% more daemon CPU, and its daemon is 6 MiB
+  larger.
+
+The tool host's cursor must be written at the end of the seed's event log
+(`STORE.tool-host.cursor`), as on a machine that has run Sonny. Without it
+the tool host replays all 4.5 M events from 0 and inspects each old lead
+turn's agent, about 1,900 inspects a second, and those reads land on the
+window's: under 0.12.12 that replay ran fast enough to double lead switch
+time (77 against 107 to 138 ms), and under 0.12.11 it was slow enough to
+hold the first Projects open for 28 to 56 s. Neither is what a person sees.
