@@ -753,6 +753,7 @@ mod tests {
     #[test]
     fn pages_skip_identical_limits_and_surface_deadlines_behind_them() {
         let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        assert_eq!(db.disk_deadline().unwrap(), None);
         // Synthetic queue only: one blocked device and a page of others.
         db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         let dir =
@@ -782,6 +783,15 @@ mod tests {
                 .unwrap();
             project(&db.conn, process, device, &[0; 32]).unwrap();
         }
+        for deadline in [i64::MAX, 0, -1] {
+            db.conn
+                .execute("UPDATE disk_waits SET expires=?", [deadline])
+                .unwrap();
+            assert_eq!(db.disk_deadline().unwrap(), Some(deadline.max(0) as u64));
+        }
+        db.conn
+            .execute("UPDATE disk_waits SET expires=900", [])
+            .unwrap();
         db.conn
             .execute("UPDATE disk_waits SET expires=5 WHERE process=2", [])
             .unwrap();
