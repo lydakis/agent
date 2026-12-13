@@ -184,6 +184,20 @@ mod tests {
     }
 
     #[test]
+    fn scratch_drops_only_its_own_fixture_even_if_replaced() {
+        let outer = Scratch::new().unwrap();
+        let original = outer.path().join("original");
+        let owner = Scratch(Home::new(outer.path()).unwrap());
+        let path = owner.path().to_owned();
+        fs::rename(&path, &original).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(path.join("keep"), "replacement").unwrap();
+        drop(owner);
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"replacement");
+        assert!(original.is_dir());
+    }
+
+    #[test]
     fn a_fresh_private_home_does_not_reuse_or_clean_an_old_one() {
         let parent = made().unwrap().join("homes");
         fs::create_dir(&parent).unwrap();

@@ -19,6 +19,35 @@ use serde_json::{Value, json};
 mod schema_90;
 use schema_90::Older;
 
+#[path = "support/store_path.rs"]
+mod store_path;
+use store_path::store_path;
+
+#[test]
+fn two_live_stores_with_the_same_filename_reopen_independently() {
+    let (first, a) = store_path();
+    let (_second, b) = store_path();
+    assert_eq!(a.file_name(), b.file_name());
+    assert_ne!(a.parent(), b.parent());
+    for (path, name) in [(&a, "Bob"), (&b, "Carol")] {
+        let mut db = Database::initialize(Connection::open(path).unwrap()).unwrap();
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+    }
+    let read = |path: &std::path::Path| {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT name FROM bots", [], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    assert_eq!(read(&a), "Bob");
+    let keep = b.with_file_name("keep");
+    std::fs::write(&keep, "untouched").unwrap();
+    drop(first);
+    assert!(!a.parent().unwrap().try_exists().unwrap());
+    assert_eq!(read(&b), "Carol");
+    assert_eq!(std::fs::read(&keep).unwrap(), b"untouched");
+}
+
 // These tests isolate store contracts; runtime tests cover provider admission.
 fn allow_provider(_: &Bot, _: Option<&str>) -> Result<()> {
     Ok(())
