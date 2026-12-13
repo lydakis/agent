@@ -2595,6 +2595,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_first_decision_cannot_strand_another_bots_step() {
+        let root = sibling_dir("cold-stop");
+        for late in [false, true] {
+            let dir = root.join(late.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let mut bench = bench(&dir, Phase::Deciding).await;
+            let service = &mut bench.service;
+            let first = service.steps.flights.get_mut(&bench.key).unwrap();
+            let mut ask = first.ask.clone();
+            first.ask.bot = "Eve".into();
+            ask.step = "second".into();
+            let (to, _lines) = Output::in_process();
+            let key = (ask.turn, bench.key.1.clone(), Arc::from("second"));
+            // An answer stops that bot's steps before the store can
+            // refuse it. Bob can arrive on either side of that stop.
+            if late {
+                service.call_answered("Eve", key.0, "c");
+            }
+            let asked = service.run_step(2, &to, json!(8), ask, Prepared::Echo("hi".into()));
+            assert_eq!(asked.unwrap_err().code, "deferred");
+            if !late {
+                service.call_answered("Eve", key.0, "c");
+            }
+            assert!(matches!(service.steps.flights[&key].state, State::Waiting));
+            assert_eq!(
+                service.steps.flights[&bench.key].stopped,
+                Some("the call was answered")
+            );
+            assert!(service.steps.flights[&key].stopped.is_none());
+            service.step_done(
+                bench.key.clone(),
+                bench.serial,
+                Done::Opened(Err(Error::new("turn_not_found"))),
+            );
+            assert!(matches!(service.steps.flights[&key].state, State::Deciding));
+            assert_eq!(service.steps.waiting, 0);
+            assert_eq!(service.steps.storing, 1);
+            assert_eq!(service.steps.jobs.len(), 1);
+            let (child, serial, done) = service.steps.jobs.join_next().await.unwrap().unwrap();
+            assert_eq!(child, key);
+            service.step_done(child, serial, done);
+            assert!(service.steps.flights.is_empty());
+            assert!(service.steps.families.is_empty());
+            assert_eq!(service.steps.storing, 0);
+            bench.close().await;
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rejoined_frame_uses_the_lookup_window_and_charges_a_lagged_recipient() {
+        let root = sibling_dir("retold");
+        let mut bench = bench(&root, Phase::Ending).await;
+        let service = &mut bench.service;
+        let key = &bench.key;
+        let flight = service.steps.flights.get_mut(key).unwrap();
+        let ask = flight.ask.clone();
+        flight.bytes = STEP_OVERHEAD + 42;
+        service.steps.bytes = flight.bytes;
+        let (to, mut second) = Output::in_process();
+        let taken = service.rejoin_step(2, &to, json!(8), ask.clone());
+        assert_eq!(taken.unwrap_err().code, "deferred");
+        // The first recipient's line was already framed. Other jobs
+        // occupy every decision slot even after this commit returns.
+        service.steps.storing += STORE_WINDOW;
+        let old = output::Frame::encode(&json!({"id":7,"result":"obsolete"})).unwrap();
+        service.step_done(
+            key.clone(),
+            bench.serial,
+            Done::Closed(Ok(Answer::Line(old)), None),
+        );
+        assert_eq!(service.steps.storing, STORE_WINDOW);
+        assert_eq!(service.steps.asking.live, 1);
+        assert!(service.steps.jobs.is_empty());
+        assert!(matches!(service.steps.flights[key].state, State::Lookup));
+        assert!(!service.steps.flights[key].admitted);
+        assert_eq!(service.steps.families[&parent(key)].lanes[0].active, 0);
+        assert_eq!(service.steps.bytes, STEP_OVERHEAD + 42);
+        assert!(service.steps.by_session[&2].contains(key));
+
+        // A third recipient, already full, takes the queued lookup.
+        let (latest, mut lines) = Output::in_process();
+        let mut pads = 0;
+        for pad in [json!({"pad": "x".repeat(64 << 10)}), json!({})] {
+            while latest.try_send(pad.clone()).is_ok() {
+                pads += 1;
+            }
+        }
+        let taken = service.rejoin_step(3, &latest, json!(9), ask);
+        assert_eq!(taken.unwrap_err().code, "deferred");
+        let replaced: Value = serde_json::from_slice(&second.next().await.unwrap()).unwrap();
+        assert_eq!(replaced["id"], 8);
+        assert_eq!(replaced["error"], "step_rejoined");
+        service.steps.storing -= 1;
+        service.ask_steps();
+        assert_eq!(service.steps.storing, STORE_WINDOW);
+        assert_eq!(service.steps.jobs.len(), 1);
+        let (child, serial, done) = service.steps.jobs.join_next().await.unwrap().unwrap();
+        assert_eq!(&child, key);
+        service.step_done(child, serial, done);
+        assert_eq!(service.steps.storing, STORE_WINDOW - 1);
+        assert_eq!(service.steps.asking.live, 0);
+        assert!(service.steps.flights.is_empty());
+        assert!(service.steps.by_session.is_empty());
+        assert_eq!(service.steps.sending.len(), 1);
+        assert!(service.steps.bytes >= STEP_OVERHEAD);
+        for _ in 0..pads {
+            lines.next().await.unwrap();
+        }
+        // The fixture has no durable parent. Only the new recipient
+        // gets the store's answer, never the obsolete id or output.
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["error"], "no_pending_call");
+        let charged = service.steps.sending.join_next().await.unwrap().unwrap();
+        service.step_sent(charged);
+        assert_eq!(service.steps.bytes, 0);
+        assert_eq!(service.steps.ran, 1);
+        bench.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_parent_end_at_handoff_returns_the_share_and_closes_once() {
         use futures_util::StreamExt;
         let root = sibling_dir("step-handoff");
