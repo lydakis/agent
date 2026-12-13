@@ -1555,7 +1555,7 @@ reviewer = "model"      # model, you, or none (refuse without asking)
 
 ### `/status` — Project task monitor
 
-Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, disk pressure, low temporary space or inodes, unseen `/background` failures).
+Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, unseen `/background` failures), open questions under **Asks** and **Asks elsewhere**, and last **Machine** (folded: disk pressure, low temporary space or inodes).
 
 **Universal state marks** (used consistently across `/status`, `/switch`, `/projects`, `/sky`, rosters, and the footer):
 
@@ -1976,22 +1976,33 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
   ![A task whose command a restart cut: a muted ■ before Ran ./deploy.sh, and under it cut by a restart: it may have run, and was not run again](../docs/sonny/call-cut-by-restart.png)
 
+  After the last group, `/status` lists every open question under `Asks`
+  and `Asks elsewhere`, each card whole: the question bold on its row,
+  then why it asks, its options and what happens meanwhile, one row after
+  another, and one empty row between two cards.
+
   Under its heading, `/status` says only what is broken around the
   agents, each with a red `✗`: a companion of the daemon that keeps
   restarting (down and waiting for its next start, or up for less than a
   minute after a restart), with how it exits and its log, turns held
-  on something only you can fix, with how to fix it, and a temporary
+  on something only you can fix, with how to fix it, and how many of
+  `/background`'s failures you have not seen yet.
+
+  How the machine is doing is the last thing in `/status`, under
+  `Machine · N ▸`, folded each time `/status` opens: `→`, `enter` or a
+  click opens it and `←` folds it, and it is not drawn when it has
+  nothing. Opened, each alert is a red `✗` and its words: a temporary
   folder every agent's commands share with under a tenth of its space or
   inodes left (`temp folder /tmp: 3% inodes left`, from the daemon's
-  `stats`, read every 30 seconds), and how many of `/background`'s
-  failures you have not seen yet. It also shows [disk pressure](../docs/LOOKOUT.md#disk-pressure)
+  `stats`, read every 30 seconds), and [disk pressure](../docs/LOOKOUT.md#disk-pressure)
   once per affected volume, refreshing available bytes every 30 seconds
   while open. Rows arrive independently. The last warning stays visible
   until the current scan finishes. A disk warning replaces the same temporary space warning,
   never an inode warning. Only Sonny reads `[sonny.disk]` watermarks;
   invalid settings show up here, without affecting Agent. Nothing is removed.
+  Nothing of it is in the footer; agents hear disk pressure from the lookout.
 
-  ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
+  ![/status with its questions tighter and Machine folded last, then opened](../docs/sonny/status-machine-machine-dark-100.png)
 
   When all is well it
   says nothing; the lookout's own line is in `/background`. Each Sonny start keeps the reviewer again on its own binary

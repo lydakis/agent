@@ -55,7 +55,7 @@ pub const FLAG: &str = "sonny.ask";
 const OPTIONS: usize = 9;
 /// The mark a decision starts with, and the bar down its left side.
 const GLYPH: &str = "? ";
-const BAR: &str = "┃ ";
+pub const BAR: &str = "┃ ";
 /// The marks an answered question, one whose answer waits unread, and a
 /// withdrawn one start with.
 const TICK: &str = "✓ ";

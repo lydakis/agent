@@ -932,7 +932,11 @@ pub fn card_after(
                 Span::raw(heading).bold(),
                 Span::raw(format!(" · {open}")).dim(),
             ]));
-            for ask in asks {
+            for (n, ask) in asks.iter().enumerate() {
+                // One empty row between two cards, none under the heading.
+                if n > 0 {
+                    out.push(Line::default());
+                }
                 let key = ask.key();
                 let answer = (asked.answered)
                     .and_then(|(answered, label)| (answered == key).then_some(label));
@@ -1028,7 +1032,7 @@ fn question_lines(
                 Span::raw(" "),
                 mark(),
                 Span::raw(" "),
-                Span::raw(crate::transcript::cut(&question, room)),
+                Span::raw(crate::transcript::cut(&question, room)).bold(),
             ]),
             by,
         )],
@@ -1036,7 +1040,7 @@ fn question_lines(
         // the question; the asker after it on its first row.
         true => {
             let rows = crate::transcript::wrap(
-                Line::from(question),
+                Line::from(Span::raw(question).bold()),
                 room.saturating_sub(1).max(1) + 2,
                 Span::raw("? ").bold().fg(Color::Yellow),
                 Span::raw("  "),
@@ -1060,14 +1064,20 @@ fn question_lines(
         false,
         width.saturating_sub(INSET.width()),
     );
-    let options = (card.options.iter().enumerate())
-        .map(|(n, at)| ((out.len() + at).saturating_sub(card.question.end), n + 1))
-        .collect();
-    out.extend(
-        card.rows[card.question.end..]
-            .iter()
-            .map(|row| Line::from([vec![Span::raw(INSET)], row.spans.clone()].concat())),
-    );
+    // The card's rows one after another: none is its bar alone.
+    let (mut options, mut kept) = (Vec::new(), out.len());
+    for (at, row) in card.rows.iter().enumerate().skip(card.question.end) {
+        if let Some(n) = card.options.iter().position(|option| *option == at) {
+            options.push((kept, n + 1));
+        }
+        if row.to_string().trim() == crate::asks::BAR.trim() {
+            continue;
+        }
+        out.push(Line::from(
+            [vec![Span::raw(INSET)], row.spans.clone()].concat(),
+        ));
+        kept += 1;
+    }
     (out, options)
 }
 
