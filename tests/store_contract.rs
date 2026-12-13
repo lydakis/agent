@@ -10748,6 +10748,7 @@ fn searched_turn(db: &mut Database, bot: &str, key: &str, prompt: &str, reply: &
 /// alone, or the history index too, as the daemon's readers read it, with
 /// the index `lag` nodes behind the newest.
 struct Searches {
+    _root: Scratch,
     lag: Option<i64>,
     path: std::path::PathBuf,
 }
@@ -10766,17 +10767,8 @@ impl Searches {
         ]
         .into_iter()
         .map(|lag| {
-            let dir = std::env::temp_dir().join(format!(
-                "agent-searches-{}-{}",
-                std::process::id(),
-                STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Searches {
-                lag,
-                path: dir.join("state.sqlite"),
-            }
+            let (_root, path) = store_path();
+            Searches { _root, lag, path }
         })
     }
     fn db(&self) -> Database {
@@ -10795,7 +10787,9 @@ impl Searches {
         };
         let index = history_index::path(&self.path);
         for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", index.display()));
+            let mut part = index.as_os_str().to_owned();
+            part.push(suffix);
+            let _ = std::fs::remove_file(part);
         }
         let indexer = history_index::Indexer::open(&self.path).unwrap();
         while indexer.step().unwrap() {}
@@ -10808,12 +10802,6 @@ impl Searches {
         reader.history_search(bot, query, before, own)
     }
 }
-impl Drop for Searches {
-    fn drop(&mut self) {
-        remove_store(&self.path);
-    }
-}
-static STORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
 fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
@@ -28412,15 +28400,12 @@ fn pack_all(db: &mut Database, now_ms: i64) -> usize {
     batches
 }
 
-/// A store at `name` with Bob, idle a week, and Carol, at work: each
+/// A store with Bob, idle a week, and Carol, at work: each
 /// turn's answer is long and repeats, so packing frees whole pages and a
 /// `VACUUM` the room left inside them. Bob's turns, and what a client
 /// reads of his history.
-fn shrinkable_store(name: &str) -> (std::path::PathBuf, Vec<i64>, Vec<Value>) {
-    let dir = std::env::temp_dir().join(format!("agent-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.sqlite");
+fn shrinkable_store() -> (Scratch, std::path::PathBuf, Vec<i64>, Vec<Value>) {
+    let (root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     db.create("Carol", Some("/synthetic"), binding()).unwrap();
@@ -28452,11 +28437,7 @@ fn shrinkable_store(name: &str) -> (std::path::PathBuf, Vec<i64>, Vec<Value>) {
         .unwrap();
     let reads = every_read(&mut db, "Bob", &turns);
     drop(db);
-    (path, turns, reads)
-}
-
-fn remove_store(path: &std::path::Path) {
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    (root, path, turns, reads)
 }
 
 /// A shrink by hand packs every bot due now and rewrites the file without
@@ -28465,7 +28446,7 @@ fn remove_store(path: &std::path::Path) {
 /// pages back. Carol's turns, written all the while, all land.
 #[tokio::test]
 async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
-    let (path, turns, before) = shrinkable_store("shrink");
+    let (_root, path, turns, before) = shrinkable_store();
     let (store, _publications) = Store::open(&path).await.unwrap();
     let now = epoch_now() as i64;
     let plan = store.shrink_plan(now, |_| Some(u64::MAX)).await.unwrap();
@@ -28534,14 +28515,13 @@ async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
     );
     assert_eq!(mode, 2);
     assert_eq!(check, "ok");
-    remove_store(&path);
 }
 
 /// A file system with less free than the `VACUUM` may write there: the
 /// shrink is refused before it changes anything, and says what it needs.
 #[tokio::test]
 async fn a_shrink_without_room_is_refused_and_changes_nothing() {
-    let (path, _, _) = shrinkable_store("shrink-no-room");
+    let (_root, path, _, _) = shrinkable_store();
     let (store, _publications) = Store::open(&path).await.unwrap();
     let now = epoch_now() as i64;
     let file = || std::fs::read(&path).unwrap();
@@ -28566,7 +28546,6 @@ async fn a_shrink_without_room_is_refused_and_changes_nothing() {
     assert_eq!(packed, 0);
     assert_eq!(file(), before);
     drop(store);
-    remove_store(&path);
 }
 
 /// What a client reads of a bot's history, every way it can.
