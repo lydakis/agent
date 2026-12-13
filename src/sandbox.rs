@@ -4445,6 +4445,13 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    // Leave the workspace itself for the test to create as before.
+    fn gone_fixture() -> (agent_client::test_home::Scratch, std::path::PathBuf) {
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let base = root.path().join("workspace");
+        (root, base)
+    }
+
     #[test]
     fn two_gone_fixtures_keep_their_own_placeholders() {
         let (first, a) = gone_fixture();

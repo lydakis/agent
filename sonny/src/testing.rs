@@ -21,6 +21,25 @@ pub fn script(path: &Path, text: &str) {
     assert!(sh.wait().unwrap().success());
 }
 
+/// Each test creates the child itself, with its own layout and permissions.
+/// Keep the guard until its users have gone. Short for Unix socket paths.
+pub fn fixture() -> (agent_client::test_home::Scratch, std::path::PathBuf) {
+    let root = agent_client::test_home::Scratch::new().unwrap();
+    let dir = root.path().join("t");
+    (root, dir)
+}
+
+/// Where a test checked removal, fail on a missing directory or failed cleanup.
+pub fn cleaned(root: agent_client::test_home::Scratch, dir: &Path) {
+    assert!(dir.symlink_metadata().unwrap().is_dir());
+    let owned = root.path().to_owned();
+    drop(root);
+    assert_eq!(
+        owned.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
 #[test]
 fn parallel_fixtures_can_use_the_same_child_and_clean_it_independently() {
     let (first, a) = fixture();
