@@ -360,7 +360,19 @@ impl Steps {
         }
     }
 
+    /// A completed decision, verdict or close can be the last blocker
+    /// even when stopped: other children could have arrived since then.
     fn take(&mut self, key: &Key) -> Option<Flight> {
+        let flight = self.remove(key)?;
+        if flight.admitted {
+            self.release(&parent(key));
+        }
+        Some(flight)
+    }
+
+    /// During a bulk stop, remove queued children without inviting any
+    /// more in the middle of the sweep. A selective stop releases after it.
+    fn remove(&mut self, key: &Key) -> Option<Flight> {
         let flight = self.flights.remove(key)?;
         let id = parent(key);
         let family = self.families.get_mut(&id).expect("indexed flight");
@@ -378,8 +390,6 @@ impl Steps {
         }
         if family.children.is_empty() {
             self.families.remove(&id);
-        } else if flight.stopped.is_none() {
-            self.release(&id);
         }
         if let Some(keys) = self.by_session.get_mut(&flight.session) {
             keys.remove(key);
@@ -389,6 +399,14 @@ impl Steps {
         }
         self.bytes -= flight.bytes;
         Some(flight)
+    }
+
+    /// Both a completed rejoin and a takeover of an already framed
+    /// reply must read the answer under the shared decision window.
+    fn lookup(&mut self, flight: Flight) -> Result<()> {
+        let (key, serial) = self.fly(flight, 1)?;
+        self.asking.push(key, serial);
+        Ok(())
     }
 
     /// Admission bounds queued bytes and descriptors, not just the
@@ -594,11 +612,14 @@ impl Service {
         // Looking up a completed sibling takes no execution share, but it
         // does take a store seat. A wave of reconnects cannot spawn more
         // work than the normal shared decision window.
-        let (key, serial) = steps.fly(
-            Flight::new(session, output, request, ask, None, State::Lookup),
-            1,
-        )?;
-        steps.asking.push(key, serial);
+        steps.lookup(Flight::new(
+            session,
+            output,
+            request,
+            ask,
+            None,
+            State::Lookup,
+        ))?;
         self.ask_steps();
         Err(Error::new("deferred"))
     }
@@ -705,21 +726,25 @@ impl Service {
                     Some(why) if closed.is_ok() => Err(stopped(why)),
                     _ => closed,
                 };
-                self.steps.ran += 1;
-                match closed {
-                    Ok(Answer::Line(_)) if flight.retold && !flight.orphaned => {
-                        let (bot, id, store) =
-                            (flight.ask.bot.clone(), flight.ask.id(), self.store.clone());
-                        let (output, request) = (flight.output.clone(), flight.request.clone());
-                        tokio::spawn(async move {
-                            let ended =
-                                store.op("step_end", move |db| db.step_end(&bot, key.0, &id));
-                            let _ = output.respond(request, ended.await).await;
-                        });
+                if flight.retold && !flight.orphaned && matches!(closed, Ok(Answer::Line(_))) {
+                    // The encoded ID belongs to the previous session.
+                    // Replace the flight just taken, with the same byte
+                    // charge but no execution share. Count the answer once
+                    // when the lookup returns, using the latest recipient.
+                    let mut lookup = flight;
+                    lookup.admitted = false;
+                    lookup.retold = false;
+                    lookup.state = State::Lookup;
+                    self.steps
+                        .lookup(lookup)
+                        .expect("replacing a charged flight");
+                } else {
+                    self.steps.ran += 1;
+                    match closed {
+                        Ok(Answer::Line(frame)) => send_line(&mut self.steps, &flight, frame),
+                        Ok(Answer::Value(value)) => reply(&mut self.steps, &flight, Ok(value)),
+                        Err(error) => reply(&mut self.steps, &flight, Err(error)),
                     }
-                    Ok(Answer::Line(frame)) => send_line(&mut self.steps, &flight, frame),
-                    Ok(Answer::Value(value)) => reply(&mut self.steps, &flight, Ok(value)),
-                    Err(error) => reply(&mut self.steps, &flight, Err(error)),
                 }
                 self.pump_steps();
             }
@@ -1363,7 +1388,7 @@ impl Service {
         flight.stopped.get_or_insert(why);
         match &mut flight.state {
             State::Waiting => {
-                let flight = self.steps.take(key).expect("waiting flight");
+                let flight = self.steps.remove(key).expect("waiting flight");
                 reply(&mut self.steps, &flight, Err(stopped(why)));
             }
             state @ (State::Fenced | State::Capacity(_)) => {
@@ -1376,7 +1401,7 @@ impl Service {
             // Nothing of it was recorded: dropped, and answered so.
             // Its entry in `asking` is passed over where it stands.
             State::Asked | State::Lookup => {
-                let flight = self.steps.take(key).expect("a flight");
+                let flight = self.steps.remove(key).expect("a flight");
                 let flights = &self.steps.flights;
                 (self.steps.asking).left(|entry| Steps::asked(flights, entry));
                 reply(&mut self.steps, &flight, Err(stopped(why)));
@@ -2607,7 +2632,7 @@ mod tests {
             first.ask.bot = "Eve".into();
             ask.step = "second".into();
             let (to, _lines) = Output::in_process();
-            let key = (ask.turn, bench.key.1.clone(), Arc::from("second"));
+            let key: Key = (ask.turn, bench.key.1.clone(), Arc::from("second"));
             // An answer stops that bot's steps before the store can
             // refuse it. Bob can arrive on either side of that stop.
             if late {
@@ -2685,7 +2710,11 @@ mod tests {
         }
         let taken = service.rejoin_step(3, &latest, json!(9), ask);
         assert_eq!(taken.unwrap_err().code, "deferred");
-        let replaced: Value = serde_json::from_slice(&second.next().await.unwrap()).unwrap();
+        let replaced = tokio::time::timeout(Duration::from_secs(5), second.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let replaced: Value = serde_json::from_slice(&replaced).unwrap();
         assert_eq!(replaced["id"], 8);
         assert_eq!(replaced["error"], "step_rejoined");
         service.steps.storing -= 1;
