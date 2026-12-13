@@ -1317,6 +1317,22 @@ impl App {
             Some((shared, _)) => shared.waiting.borrow().questions(),
             None => Default::default(),
         };
+        // Those answered here stay out until the follow hears them taken,
+        // as `/status` keeps them: one taken back unread is listed again.
+        if !open.taken.is_empty()
+            && let Some((shared, _)) = &self.other_projects
+        {
+            let follow = shared.waiting.borrow();
+            let open_now = |key: &String| {
+                (follow.asks.iter()).any(|(bot, asked)| {
+                    (asked.iter()).any(|ask| match *bot == self.bot {
+                        true => ask.key() == *key,
+                        false => format!("@{bot}/{}", ask.id) == *key,
+                    })
+                })
+            };
+            open.taken.retain(open_now);
+        }
         let mut set = false;
         if let Some(job) = open.job.take_if(|job| job.is_finished()) {
             set = true;
@@ -53019,7 +53035,7 @@ mod tests {
             _ => json!({}),
         })
         .await;
-        let (mut app, _tell) = status_asking(
+        let (mut app, tell) = status_asking(
             client,
             ("calc.lead", "calc"),
             vec![status_row(
@@ -53142,6 +53158,20 @@ mod tests {
             .map(|y| drawn_row(&mut terminal, side, y).0)
             .collect();
         assert!(!rows.iter().any(|row| row.contains("Asks")), "{rows:#?}");
+        // Still open as the follow has it: kept out.
+        app.projects_tick().await;
+        assert!(app.projects_asks().is_empty());
+        // The follow hears it taken, then taken back unread: listed again.
+        let asked = tell.borrow().asks["shop.web"].clone();
+        tell.send_modify(|shared| {
+            shared.asks.remove("shop.web");
+        });
+        app.projects_tick().await;
+        assert!(app.projects.as_ref().unwrap().taken.is_empty());
+        tell.send_modify(|shared| {
+            shared.asks.insert("shop.web".into(), asked);
+        });
+        assert_eq!(app.projects_asks().len(), 1);
     }
 
     #[tokio::test]
