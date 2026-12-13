@@ -321,9 +321,14 @@ class YieldedCalls(Calls):
                 # Asked once, and nothing moved until the client yields.
                 self.assertEqual(len(self.events(client, 'yield_asked')), 1)
                 self.assertEqual(self.events(client, 'call_lifted'), [])
+                # A client that lost the ask finds it on the waiting call.
+                listed = client.request('tool_calls', tag='sonny')['result']['calls']
+                self.assertEqual([c.get('yield_asked') for c in listed if c['call_id'] == 'script-0'], [True])
                 self.drain()
                 handle = client.request('yield_call', bot='Lead', turn=turn, call_id='script-0',
                                         output='sent 1 of 3')['result']['handle']
+                listed = client.request('tool_calls', tag='sonny')['result']['calls']
+                self.assertFalse([c for c in listed if 'yield_asked' in c], listed)
                 said = json.loads(self.output_of('script-0'))
                 self.assertEqual(said, {'handle': handle, 'background': True, 'yielded': True,
                                         'output': 'sent 1 of 3'})

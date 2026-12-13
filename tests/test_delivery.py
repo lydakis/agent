@@ -234,7 +234,14 @@ class DeliveryTests(ModelFixture):
     def test_interrupt_queued_work_while_the_bot_is_running(self):
         client = self.client()
         client.request('create', bot='Bob', workspace=str(self.path))
-        first = client.request('submit', bot='Bob', request_id='a', prompt='wait')['result']['message']
+        # A steer may already be taken at the first model boundary. Hold
+        # the request in flight so both interrupts target work still in line.
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.model.request_gates = queue.Queue()
+        self.model.request_gates.put(gate)
+        first = client.request('submit', bot='Bob', request_id='a', prompt='first')['result']['message']
+        self.model.requests.get(timeout=3)
         for delivery in ('queue', 'steer'):
             pending = client.request('submit', bot='Bob', request_id=delivery,
                                      prompt='unwanted', delivery=delivery)['result']['message']
