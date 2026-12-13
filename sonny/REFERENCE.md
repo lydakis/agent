@@ -2605,9 +2605,26 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   or the quote's `>` marks. Sonny never runs it. Empty or unfinished blocks
   and missing files are skipped. The picker checks up to 512 distinct
   path candidates and lists up to 512 parts; above either limit use `/copy`.
-  A remote terminal may not honor clipboard requests.
 
   ![Opening a file or picking a block to copy](../docs/sonny/parts.gif)
+
+- **Where copies go.** For selections, `/copy` and code in `/parts`, Sonny
+  asks the terminal to copy the text (OSC 52) over SSH and in a direct
+  Rex terminal. That lets the computer showing a Rex session handle the
+  copy instead of putting it on the Mac running Sonny. A copy notice is a
+  request, not a receipt: the terminal can decline it.
+
+  **Shared Rex sessions:** forwarding is automatic. The clipboard event
+  can include the full copied text. Other subscribers, **even read-only
+  viewers** who cannot type in the terminal, may receive it. Sonny cannot
+  tell who is listening or restrict a copy to one client. Copy sensitive
+  text only when you trust everyone who can receive those events.
+
+  On macOS, Sonny keeps using `pbcopy` locally unless `SSH_CONNECTION` is
+  present or the window identifies itself as Rex (`TERM_PROGRAM=rex`,
+  nonempty `REX_BLOCK`, no sign of an intervening multiplexer). An inner
+  terminal can have its own clipboard policy. On other systems Sonny
+  uses OSC 52 as before.
 
 - Project colors (experimental, `[sonny] project_colors`) color a busy
   lead's window by project: when
