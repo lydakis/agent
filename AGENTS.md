@@ -114,6 +114,16 @@ source needs lives in the source, one-time upgrade work in `upgrade.rs`
 (run at Sonny's start), and anything else wherever it belongs, never the
 lookout (George, 11-17).
 
+## No broken windows
+
+Don't walk past a flaky test, a correctness bug, a performance regression or
+a misleading benchmark because your change didn't cause it. Fix it or get
+a named owner to take it on. Either way, follow through until the fix is
+verified. Keep unrelated fixes in separate pull requests.
+
+An intermittent failure may expose a race in production. Rerun to diagnose
+it, never to get a green check. Don't weaken assertions to make it pass.
+
 ## Working rules
 
 - A pull request that adds, changes or removes a Sonny feature updates its
