@@ -291,10 +291,10 @@ pub fn event_of(posts: &[Value], n: usize, thread: &str) -> &'static str {
     }
 }
 
-/// The board the agent `agent` works from, as its board follow in
-/// `store` names it: none when it follows none.
-pub fn followed(store: &std::path::Path, agent: &str) -> Option<String> {
-    let boards: Vec<Sub> = (crate::lookout::subs::read(store, agent).into_iter())
+/// The board the agent works from, among its current follows.
+pub fn followed_by(subs: Vec<Sub>) -> Option<String> {
+    let boards: Vec<Sub> = subs
+        .into_iter()
         .filter(|sub| sub.name.starts_with("board."))
         .collect();
     // Its task's board, before boards it follows for work it took.
@@ -1231,6 +1231,10 @@ mod tests {
         let on_board = follows(&store, agent, Some(id), &arguments, &said, None);
         commons::subscribed(&store, agent, Some(id), &thread, on_board, None).unwrap();
         thread_follow(&store, agent, &thread)
+    }
+
+    fn followed(store: &Path, agent: &str) -> Option<String> {
+        followed_by(crate::lookout::subs::read(store, agent))
     }
 
     fn thread_follow(store: &Path, agent: &str, thread: &str) -> Option<Sub> {

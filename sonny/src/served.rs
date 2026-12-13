@@ -871,7 +871,6 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
     let caller = invocation.bot.clone();
     if let Some(fence) = &invocation.follows
         && (name == FOLLOWS
-            || (name == START && arguments["board"].is_string())
             || (name == COMMONS
                 && (arguments["post"].is_object() || arguments["reply"].is_object())))
     {
@@ -937,7 +936,12 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // one follows none.
             let member = (joined.iter().rev()).find_map(|(_, bot)| {
                 let name = bot["name"].as_str()?;
-                let board = crate::board::followed(store.as_deref()?, name)?;
+                let fence = invocation.follows.as_ref()?.for_bot(bot)?;
+                let board = crate::board::followed_by(crate::lookout::subs::current(
+                    store.as_deref()?,
+                    name,
+                    &fence,
+                ))?;
                 Some((bot, board))
             });
             let (title, board) = match joined.last() {
@@ -971,6 +975,17 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 }
                 None => (text("title").unwrap_or_default(), text("board")),
             };
+            // Joining an existing group can supply the board even though
+            // the caller omitted it. No other start touches a follow.
+            if board.is_some()
+                && let Some(fence) = &invocation.follows
+            {
+                let (store, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
+                fence
+                    .prepare(&store, &socket, &caller)
+                    .await
+                    .map_err(|e| ("follow_refused", e))?;
+            }
             let title = crate::title::checked(&title).map_err(|e| ("invalid_arguments", e))?;
             // Work that one of the starter's tasks may hold already goes to
             // it, unless the starter says why it is separate. Joining one

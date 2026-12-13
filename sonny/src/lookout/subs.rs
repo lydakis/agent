@@ -798,10 +798,10 @@ pub fn read(store: &Path, subscriber: &str) -> Vec<Sub> {
     active(store, subscriber, None).0
 }
 
-type Generation = Option<(i64, i64)>;
+pub(crate) type Generation = Option<(i64, i64)>;
 /// Read the close generation alongside the subscriptions. A close and
 /// identical re-add between reads look like no change without it.
-pub(super) fn active(
+pub(crate) fn active(
     store: &Path,
     subscriber: &str,
     lineage: Option<&str>,
@@ -965,22 +965,38 @@ impl Read {
 #[cfg(test)]
 pub fn all(store: &Path) -> Vec<(String, Vec<Sub>)> {
     all_for(store, None)
+        .into_iter()
+        .map(|book| (book.bot, book.subs))
+        .collect()
 }
 
-pub fn all_for(store: &Path, lineage: Option<&str>) -> Vec<(String, Vec<Sub>)> {
+#[derive(Clone)]
+pub(crate) struct Saved {
+    pub bot: String,
+    pub subs: Vec<Sub>,
+    pub stamp: Option<crate::kept::Stamp>,
+    pub close: Generation,
+}
+
+pub(crate) fn all_for(store: &Path, lineage: Option<&str>) -> Vec<Saved> {
     let Ok(entries) = std::fs::read_dir(dir(store)) else {
         return Vec::new();
     };
-    let mut all: Vec<(String, Vec<Sub>)> = entries
+    let mut all: Vec<Saved> = entries
         .filter_map(|entry| {
-            let name = entry.ok()?.file_name().to_string_lossy().into_owned();
-            let bot = name.strip_suffix(".json")?.to_owned();
-            let subs = active(store, &bot, lineage).0;
-            Some((bot, subs))
+            let entry = entry.ok()?;
+            let bot = subscriber(&entry.file_name())?;
+            let stamp = revision(&entry.path());
+            let (subs, close) = active(store, &bot, lineage);
+            (!subs.is_empty()).then_some(Saved {
+                bot,
+                subs,
+                stamp,
+                close,
+            })
         })
-        .filter(|(_, subs)| !subs.is_empty())
         .collect();
-    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all.sort_by(|a, b| a.bot.cmp(&b.bot));
     all
 }
 
@@ -1191,7 +1207,78 @@ fn write(store: &Path, subscriber: &str, book: &Book) -> Result<(), String> {
     super::write_moved(&partial, &path, &format!("{body:#}\n")).map_err(|e| e.to_string())
 }
 
+/// A saved definition is not proof of active membership. Raw readers
+/// making decisions use the daemon's current identity and close.
+pub(crate) fn current(store: &Path, bot: &str, fence: &loss::Fence) -> Vec<Sub> {
+    let Ok(book) = read_whole(store, bot) else {
+        return Vec::new();
+    };
+    if fence.closed || book.check(Some(fence)).is_err() {
+        return Vec::new();
+    }
+    book.active
+        .into_iter()
+        .filter(|s| s.owner.is_none_or(|id| id == fence.owner.id))
+        .collect()
+}
+
+/// A removal confirmed in the background card belongs to the exact file
+/// and definition shown, even if an identical one takes its place.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Selection {
+    revision: crate::kept::Stamp,
+    sub: Sub,
+}
+
+impl Selection {
+    pub(crate) fn new(revision: crate::kept::Stamp, sub: Sub) -> Self {
+        Self { revision, sub }
+    }
+
+    pub(crate) async fn confirm(
+        self: Box<Self>,
+        client: &agent_client::Client,
+        store: PathBuf,
+        bot: String,
+    ) -> Result<(), String> {
+        let page = client
+            .request("bots", json!({"name":bot,"limit":1}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let listed = &page["bots"][0];
+        if listed["name"] != bot {
+            return Err(loss::STALE.into());
+        }
+        let fence = loss::Fence::listed(client.store(), listed).ok_or(loss::STALE)?;
+        tokio::task::spawn_blocking(move || self.remove(&store, &bot, &fence))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    pub(crate) fn remove(
+        &self,
+        store: &Path,
+        bot: &str,
+        fence: &loss::Fence,
+    ) -> Result<(), String> {
+        let _lock = held(store)?;
+        if revision(&file(store, bot)) != Some(self.revision)
+            || self.sub.owner.is_some_and(|id| id != fence.owner.id)
+            || fence.closed && !self.sub.outlives_close
+        {
+            return Err(loss::STALE.into());
+        }
+        let mut book = read_whole(store, bot)?;
+        book.check(Some(fence))?;
+        if !book.active.contains(&self.sub) {
+            return Err(loss::STALE.into());
+        }
+        drop_named(store, bot, &mut book, &self.sub.name).map(drop)
+    }
+}
+
 /// Remove the subscriber's subscription by that name: whether it had one.
+#[cfg(test)]
 pub fn remove(store: &Path, subscriber: &str, name: &str) -> Result<bool, String> {
     let _held = held(store)?;
     let mut book = read_whole(store, subscriber)?;

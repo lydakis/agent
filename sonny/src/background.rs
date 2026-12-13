@@ -76,6 +76,8 @@ pub struct Item {
     pub message: String,
     /// A follow as the lookout keeps it, which its page shows whole.
     pub sub: Option<lookout::subs::Sub>,
+    /// The exact revision and generation read with that definition.
+    saved: Option<(kept::Stamp, lookout::subs::Generation)>,
     /// A question's reminder: Sonny's own automation for an agent's open
     /// question, shown as the question and what happens when, never as
     /// its gate. It goes once the question is answered.
@@ -104,12 +106,13 @@ pub fn read(
         }
     }
     let down = down(store);
-    for (subscriber, subs) in subscriptions(store, store_id) {
+    for book in subscriptions(store, store_id) {
+        let subscriber = book.bot;
         if !ours(&subscriber) {
             continue;
         }
         let project = crate::project::lead_project(&subscriber);
-        for sub in subs {
+        for sub in book.subs {
             let own = project.is_some_and(|p| sub == lookout::subs::Sub::lead(&subscriber, p));
             let described = sub.describe();
             let mut sources: Vec<String> = (sub.sources.iter())
@@ -155,13 +158,36 @@ pub fn read(
                 episode,
                 sources,
                 message: String::new(),
-                sub: Some(sub.clone()),
+                sub: Some(sub),
+                saved: book.stamp.map(|stamp| (stamp, book.close)),
                 reminder: None,
                 row: Value::Null,
             });
         }
     }
     items
+}
+
+/// The status view has actual daemon rows. A stale saved definition
+/// should not contribute an active icon or count there.
+pub fn current(items: &mut Vec<Item>, listed: &[crate::standing::Agent]) {
+    if !items.iter().any(|item| item.sub.is_some()) {
+        return;
+    }
+    let rows: HashMap<_, _> = listed.iter().map(|row| (&row.name, row)).collect();
+    items.retain(|item| {
+        let Some(sub) = &item.sub else { return true };
+        let Some(row) = rows.get(&item.bot) else {
+            return false;
+        };
+        let Some(id) = row.bot_id else { return false };
+        sub.owner.is_none_or(|owner| owner == id)
+            && (sub.outlives_close
+                || !row.closed
+                    && item.saved.is_some_and(|(_, close)| {
+                        close == row.last_close_cursor.map(|at| (id, at))
+                    }))
+    });
 }
 
 /// Remove the rows of triggers made on the daemon whose store is
@@ -190,8 +216,8 @@ fn triggers(store_id: &str) -> Vec<(Value, Vec<String>)> {
 
 /// Every subscription beside `store`, as [`lookout::subs::all_for`] reads
 /// them, read again only once their folder changes.
-fn subscriptions(store: &Path, store_id: Option<&str>) -> Vec<(String, Vec<lookout::subs::Sub>)> {
-    static KEPT: kept::Slot<Vec<(String, Vec<lookout::subs::Sub>)>> = kept::Slot::new(None);
+fn subscriptions(store: &Path, store_id: Option<&str>) -> Vec<lookout::subs::Saved> {
+    static KEPT: kept::Slot<Vec<lookout::subs::Saved>> = kept::Slot::new(None);
     let key = format!("{}\n{}", store.display(), store_id.unwrap_or_default());
     kept::read(&KEPT, &key, vec![lookout::subs::dir(store)], || {
         (lookout::subs::all_for(store, store_id), None)
@@ -285,16 +311,6 @@ fn source_said(store: &Path, source: &str) -> Vec<lookout::sources::Event> {
     kept::read(&KEPT, &key, vec![file], || {
         let (said, _) = lookout::sources::status(store, source, |_| true);
         (said.into_iter().map(|(event, _)| event).collect(), None)
-    })
-}
-
-/// Every subscriber's follows, as [`lookout::subs::all_for`] reads them, read
-/// again only once a subscriber's file comes, goes or is moved in anew.
-fn every_follow(store: &Path, store_id: Option<&str>) -> Vec<(String, Vec<lookout::subs::Sub>)> {
-    static KEPT: kept::Slot<Vec<(String, Vec<lookout::subs::Sub>)>> = kept::Slot::new(None);
-    let key = format!("{}\n{}", store.display(), store_id.unwrap_or_default());
-    kept::read(&KEPT, &key, vec![lookout::subs::dir(store)], || {
-        (lookout::subs::all_for(store, store_id), None)
     })
 }
 
@@ -466,6 +482,7 @@ fn cleanup_item(row: &Value) -> Item {
         fired_ms: looked["at_ms"].as_u64(),
         message: String::new(),
         sub: None,
+        saved: None,
         reminder: None,
         row: row.clone(),
     }
@@ -513,6 +530,7 @@ fn unscheduled(cleanup: Option<(String, i64)>) -> Option<Item> {
         fired_ms: None,
         message: String::new(),
         sub: None,
+        saved: None,
         reminder: None,
         row: Value::Null,
     })
@@ -559,6 +577,7 @@ fn servers(view: &Value) -> Vec<Item> {
                 sources: Vec::new(),
                 message: String::new(),
                 sub: None,
+                saved: None,
                 reminder: None,
                 row: Value::Null,
             });
@@ -710,6 +729,7 @@ fn trigger_item(row: &Value, bots: Vec<String>) -> Item {
         sources: Vec::new(),
         message: text("message"),
         sub: None,
+        saved: None,
         reminder: crate::asks::reminder(&text("if"), &text("when"), &text("message")),
         row: row.clone(),
     }
@@ -835,7 +855,7 @@ pub struct View {
     icons: HashMap<String, String>,
     selected: usize,
     /// The item the first `d` picked, by kind, agent and name.
-    confirm: Option<(Kind, String, String)>,
+    confirm: Option<Confirmation>,
     /// The commands the agents left running, picked after the items.
     commands: Commands,
     /// The stop `x` asked of a command, by handle and what it names,
@@ -1249,6 +1269,12 @@ enum Target {
 /// was clicked.
 pub const BUTTON: &str = "background-page/";
 
+#[derive(Debug, PartialEq)]
+struct Confirmation {
+    key: (Kind, String, String),
+    selected: Option<Box<lookout::subs::Selection>>,
+}
+
 /// What a key did to the view.
 #[derive(Debug, PartialEq)]
 pub enum Key {
@@ -1258,6 +1284,12 @@ pub enum Key {
     Open(String),
     /// Scroll the page one row: up (true) or down.
     Scroll(bool),
+    /// The exact definition selected before confirmation.
+    Remove {
+        bot: String,
+        name: String,
+        selected: Box<lookout::subs::Selection>,
+    },
     /// Stop this agent's command, by its handle.
     Stop {
         bot: String,
@@ -1479,6 +1511,7 @@ impl View {
         self.changed = self.changed.wrapping_add(1);
         if let Some(came) = self.commands.loaded(page) {
             self.notice = Some(came);
+            self.reload();
         }
         // A command's page stays on it, wherever it is now; one that
         // ended closes.
@@ -1498,6 +1531,10 @@ impl View {
         {
             self.stopping = None;
         }
+    }
+
+    pub fn removing(&self) -> Arc<Mutex<Option<String>>> {
+        self.commands.came()
     }
 
     /// A stop of `handle` going out: it says so until it comes to
@@ -1539,7 +1576,9 @@ impl View {
             self.selected = self.items.len() + at;
         }
         // A removal waits only on the row it was asked for, still picked.
-        if self.confirm.is_some() && self.items.get(self.selected).map(key_of) != self.confirm {
+        if self.confirm.as_ref().is_some_and(|asked| {
+            self.items.get(self.selected).map(key_of).as_ref() != Some(&asked.key)
+        }) {
             self.confirm = None;
         }
         self.lookout =
@@ -1576,9 +1615,10 @@ impl View {
         let hears = |sub: &lookout::subs::Sub| {
             (sub.sources.iter()).any(|s| lookout::sources::named(s).0 == name)
         };
-        let followed = (every_follow(&self.store, self.store_id.as_deref()).into_iter())
-            .flat_map(|(bot, subs)| {
-                (subs.into_iter())
+        let followed = (subscriptions(&self.store, self.store_id.as_deref()).into_iter())
+            .flat_map(|book| {
+                let bot = book.bot;
+                (book.subs.into_iter())
                     .filter(|sub| hears(sub))
                     .map(move |sub| (sub.name, bot.clone()))
             })
@@ -1707,8 +1747,18 @@ impl View {
         // A removal asked for: only Enter, with no modifier, says yes;
         // any other key keeps the row, and says so, and Ctrl+C closes too.
         if let Some(asked) = self.confirm.take() {
-            match self.items.iter().find(|item| key_of(item) == asked) {
-                Some(item) if key.code == KeyCode::Enter && plain => self.remove(&item.clone()),
+            match self.items.iter().find(|item| key_of(item) == asked.key) {
+                Some(item) if key.code == KeyCode::Enter && plain => {
+                    if let Some(selected) = asked.selected {
+                        self.notice = Some(format!("removing {}…", item.name));
+                        return Key::Remove {
+                            bot: item.bot.clone(),
+                            name: item.name.clone(),
+                            selected,
+                        };
+                    }
+                    self.remove(&item.clone());
+                }
                 _ => self.notice = Some("not removed".into()),
             }
             return if close { Key::Close } else { Key::Stay };
@@ -1834,7 +1884,19 @@ impl View {
                             .into(),
                     );
                 } else {
-                    self.confirm = Some(key_of(&item));
+                    let selected = if item.kind == Kind::Subscription {
+                        let (Some((stamp, _)), Some(sub)) = (item.saved, item.sub.clone()) else {
+                            self.notice = Some("follow changed; read it again".into());
+                            return Key::Stay;
+                        };
+                        Some(Box::new(lookout::subs::Selection::new(stamp, sub)))
+                    } else {
+                        None
+                    };
+                    self.confirm = Some(Confirmation {
+                        key: key_of(&item),
+                        selected,
+                    });
                 }
             }
             _ => {}
@@ -2026,9 +2088,7 @@ impl View {
             Kind::Trigger => {
                 trigger::Places::home().and_then(|places| trigger::remove(&places, &item.name))
             }
-            Kind::Subscription => {
-                lookout::subs::remove(&self.store, &item.bot, &item.name).map(drop)
-            }
+            Kind::Subscription => return,
             Kind::Cleanup => std::env::var_os("HOME")
                 .ok_or_else(|| "no HOME".to_owned())
                 .and_then(|home| crate::cleanup::unschedule(Path::new(&home)).map(drop)),
@@ -2109,7 +2169,7 @@ impl View {
         // What failed first, whatever it is; then the rest by kind.
         let section = |item: &Item| match (&item.failed, item.kind) {
             (Some(_), _) => "Failed",
-            (None, Kind::Subscription) => "Follows",
+            (None, Kind::Subscription) => "Saved follows",
             (None, _) => "Automations",
         };
         // The scheduler not running heads the automations: under their
@@ -2123,7 +2183,7 @@ impl View {
             true => "Automations",
             false => "Failed",
         };
-        for heading in ["Failed", "Automations", "Follows"] {
+        for heading in ["Failed", "Automations", "Saved follows"] {
             // While finding, a section with no row that says it is not
             // drawn.
             let takes =
@@ -2415,7 +2475,7 @@ impl View {
             out.push(Line::from(item.name.clone()).bold());
             match item.kind {
                 Kind::Subscription => about.push(vec![
-                    ("follow for ".into(), None),
+                    ("saved follow for ".into(), None),
                     (short(&item.bot), Some(item.bot.clone())),
                 ]),
                 // Sonny's own job, each night on a new agent: the last
@@ -2597,7 +2657,7 @@ impl View {
         };
         fields.push(("said", said));
         let followed = match page.followed.is_empty() {
-            true => vec![Field::text("no one follows it".into())],
+            true => vec![Field::text("no saved follow".into())],
             false => (page.followed.iter())
                 .map(|(follow, bot)| Field {
                     spans: vec![
@@ -2608,7 +2668,7 @@ impl View {
                 })
                 .collect(),
         };
-        fields.push(("followed", followed));
+        fields.push(("saved as", followed));
         fields
     }
 
@@ -3233,7 +3293,10 @@ impl View {
                 Span::raw(" It can't be undone.").dim(),
             ]));
         }
-        if let Some((_, _, name)) = &self.confirm {
+        if let Some(Confirmation {
+            key: (_, _, name), ..
+        }) = &self.confirm
+        {
             return Some(Line::from(vec![
                 Span::raw(format!("Remove {name}?")).bold(),
                 Span::raw(" It can't be undone.").dim(),
@@ -3628,9 +3691,44 @@ pub(crate) mod tests {
             sources: Vec::new(),
             message: "Read preferences.md".into(),
             sub: None,
+            saved: None,
             reminder: None,
             row: Value::Null,
         }
+    }
+
+    #[test]
+    fn a_stale_background_selection_cannot_remove_a_readded_follow() {
+        use crate::lookout::subs;
+        let dir = std::env::temp_dir().join(format!("background-closed-{}", std::process::id()));
+        let store = dir.join("store");
+        let bot = "calc.lead";
+        let sub = crate::board::follow("calc/work", Some(7));
+        subs::ensure(&store, bot, sub.clone()).unwrap();
+        let saved = read(&store, Some("first"), &HashMap::new(), |name| name == bot);
+        let mut status = saved.clone();
+        current(
+            &mut status,
+            &[crate::standing::Agent {
+                name: bot.into(),
+                bot_id: Some(7),
+                last_close_cursor: Some(21),
+                ..Default::default()
+            }],
+        );
+        assert!(status.is_empty());
+        let mut view = view_of(store.clone(), saved);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(view.key(key(KeyCode::Delete), 0..0), Key::Stay);
+        subs::remove(&store, bot, &sub.name).unwrap();
+        subs::ensure(&store, bot, sub.clone()).unwrap();
+        let Key::Remove { selected, .. } = view.key(key(KeyCode::Enter), 0..0) else {
+            panic!("missing selection")
+        };
+        let fence = subs::loss::Fence::listed(Some("first"), &json!({"bot_id":7})).unwrap();
+        assert!(selected.remove(&store, bot, &fence).is_err());
+        assert_eq!(subs::read(&store, bot), [sub]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3950,7 +4048,7 @@ pub(crate) mod tests {
             page_text(&mut view, 60),
             [
                 "inbox".to_owned(),
-                "follow for lead".into(),
+                "saved follow for lead".into(),
                 "".into(),
                 format!(
                     "✗ mail is down since {}: exit status 3",
@@ -4136,7 +4234,7 @@ pub(crate) mod tests {
                 "".into(),
                 "command   ~/bin/mail-poll --inbox".into(),
                 format!("said      nothing since {}", since_of(u128::from(last))),
-                "followed  inbox for lead".into(),
+                "saved as  inbox for lead".into(),
                 format!("set in {config}"),
             ]
         );
@@ -4162,7 +4260,7 @@ pub(crate) mod tests {
                 "command   ci-watch".into(),
                 "said      nightly  nightly: build 9 failed · 1m ago".into(),
                 "          main     main: build 412 passed · 2m ago".into(),
-                "followed  builds for fix".into(),
+                "saved as  builds for fix".into(),
                 "          inbox for lead".into(),
                 format!("set in {config}"),
             ]
@@ -4208,7 +4306,7 @@ pub(crate) mod tests {
                 "source · Sonny's own".into(),
                 "".into(),
                 "said      nothing yet".into(),
-                "followed  no one follows it".into(),
+                "saved as  no saved follow".into(),
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -4301,7 +4399,7 @@ pub(crate) mod tests {
             page_text(&mut view, 60),
             [
                 "tasks",
-                "follow for lead · Sonny's own",
+                "saved follow for lead · Sonny's own",
                 "",
                 "watches  tasks of lead, agents calc.site*",
                 "           ? halves   needs you",
@@ -5549,7 +5647,7 @@ pub(crate) mod tests {
         assert_eq!(lines[4], "  ↻ nightly every 1d → lead ");
         assert_eq!(lines[5], "    sent 2");
         assert_eq!(lines[6], "    └ Read preferences.md");
-        assert_eq!(lines[8], "Follows · 1");
+        assert_eq!(lines[8], "Saved follows · 1");
         assert_eq!(lines[9], "  ◎ tasks for lead");
         // A read of the scheduler goes while an automation is listed, one
         // at a time; when it does not run, the automations say so first,
@@ -5617,7 +5715,7 @@ pub(crate) mod tests {
         assert_eq!(view.confirm, None);
         assert_eq!(press(&mut view, KeyCode::Char('x')), Key::Stay);
         assert_eq!(
-            view.confirm,
+            view.confirm.as_ref().map(|asked| asked.key.clone()),
             Some((Kind::Trigger, "calc.lead".into(), "nightly".into()))
         );
         // It asks once, in words that name it; only Enter says yes.

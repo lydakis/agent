@@ -196,6 +196,9 @@ struct Asked {
 /// each with the agents above it, and the questions open.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Shared {
+    /// A lead changed identity or closed: invalidate cached routes, even
+    /// if no one was asking yet. Zero until the first listing.
+    pub lead_epoch: u64,
     /// Each project's place in **Projects**, by name.
     pub order: HashMap<String, usize>,
     /// Unknown, not an assertion that these agents have nothing open.
@@ -334,6 +337,7 @@ impl Elsewhere {
         let task = tokio::spawn(async move {
             let wake = async {
                 let mut was = Waiting::default();
+                let mut epoch = 0;
                 let mut asked = (
                     BTreeMap::new(),
                     BTreeMap::new(),
@@ -355,7 +359,8 @@ impl Elsewhere {
                             shared.unread.clone(),
                         );
                     }
-                    if now != was || moved {
+                    if now != was || moved || shared.lead_epoch != epoch {
+                        epoch = shared.lead_epoch;
                         was = now;
                         woken.notify_one();
                     }
@@ -521,6 +526,7 @@ async fn share(socket: &Path, store: &Path, tell: &watch::Sender<Shared>, here: 
             Ok(stream) => {
                 missed = 0;
                 hear(stream, tell, &here).await;
+                tell.send_modify(|shared| shared.lead_epoch = 0);
             }
             // The window that took the lock is still making its socket.
             Err(_) => {
@@ -1021,7 +1027,10 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     // then those it hears close): done, so a question of theirs is set
     // aside once their turn ends, until a message opens them again. A call
     // one holds for the person waits on them all the same.
-    tell_waiting(&needs, &order, &made_by, tell);
+    let mut epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |since| since.as_micros() as u64);
+    tell_waiting(&needs, &order, &made_by, epoch, tell);
     // At most one repair in flight. Dropping this follow cancels it.
     let mut repairing = tokio::task::JoinSet::new();
     loop {
@@ -1051,7 +1060,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
                         let read = reads.as_mut().and_then(|reads| reads.take(&bot));
                         needs.repair(&bot, started, read, closed.contains(&bot));
                     }
-                    tell_waiting(&needs, &order, &made_by, tell);
+                    tell_waiting(&needs, &order, &made_by, epoch, tell);
                 }
             }
             continue;
@@ -1069,6 +1078,14 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             copies.insert(bot.clone());
         }
         let ours = theirs(&bot, &copies);
+        if matches!(
+            event["event"].as_str(),
+            Some("created" | "forked" | "deleted" | "closed")
+        ) && crate::project::is_lead(&bot)
+        {
+            epoch = epoch.wrapping_add(1);
+            tell.send_modify(|shared| shared.lead_epoch = epoch);
+        }
         match event["event"].as_str() {
             // Who made it, as it was made: a name made again is another's.
             Some("created") => {
@@ -1194,7 +1211,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             }
         }
         if changed || read {
-            tell_waiting(&needs, &order, &made_by, tell);
+            tell_waiting(&needs, &order, &made_by, epoch, tell);
         }
         if let Some(waited) = narrow.get_mut(&bot) {
             *waited |= needs.waits(&bot) || event["event"] == "turn_finished";
@@ -1518,6 +1535,7 @@ fn tell_waiting(
     needs: &needs::Needs,
     order: &HashMap<String, usize>,
     made_by: &Makers,
+    epoch: u64,
     tell: &watch::Sender<Shared>,
 ) {
     let mut agents: Vec<(usize, String, String)> = (needs.waiting())
@@ -1539,6 +1557,7 @@ fn tell_waiting(
         .map(|(bot, turn, call)| (bot.to_owned(), turn, call.to_owned()))
         .collect();
     let shared = Shared {
+        lead_epoch: epoch,
         order: order.clone(),
         unread: needs.unread().cloned().collect(),
         agents,
@@ -1846,7 +1865,7 @@ mod tests {
         let mut needs = needs::Needs::default();
         needs.asked("calc.lead", vec![ask("Which release?"), ask("Tag it?")]);
         let (tell, told) = watch::channel(Shared::default());
-        tell_waiting(&needs, &HashMap::new(), &Makers::default(), &tell);
+        tell_waiting(&needs, &HashMap::new(), &Makers::default(), 1, &tell);
         let told = told.borrow();
         assert_eq!(told.asks.len(), 1);
         assert_eq!(told.asks["calc.lead"], shared.asks["calc.lead"]);
