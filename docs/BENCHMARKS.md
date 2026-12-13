@@ -655,6 +655,14 @@ generated N's, so the generator stays honest as the schema moves.
 `bench/load_profile.json` holds the shape of a heavy box (counts and
 distributions only).
 
+For a standalone `bench.store_gen` invocation, name a **new** `--root`:
+the project folders stay there, not in the seed daemon's temporary home.
+Give it an unused output path. It refuses the store, its history index,
+either set of SQLite sidecars, the store lock, exit files and index move
+record if already there. Use a private folder, not one being written
+concurrently. An explicit `--seeds` reuses a regular seed file, copying
+it to the new output and rebinding the copy's workspaces to this root.
+
 `bench.large_store` runs the same steps timed, on a store the profile's
 size and on one 3 times it (`--deep` makes each lead's history 3 times as
 long too; `--scale` shrinks everything to try it). It warns and never
