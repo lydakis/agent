@@ -1836,7 +1836,7 @@ mod tests {
 
     #[test]
     fn the_line_asked_for_shows_under_a_long_line_above() {
-        let dir = std::env::temp_dir().join(format!("sonny-above-{}", std::process::id()));
+        let (fixture, dir) = crate::testing::fixture();
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         let long = "word ".repeat(40);
@@ -1852,12 +1852,12 @@ mod tests {
         let shown = rows(&mut pane, 30, 8);
         // Three drawn rows above it, however many lines they are.
         assert_eq!(shown[5], " 20  line 20", "{shown:?}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::testing::cleaned(fixture, &dir);
     }
 
     #[test]
     fn a_pipe_is_not_read() {
-        let dir = std::env::temp_dir().join(format!("sonny-fifo-{}", std::process::id()));
+        let (fixture, dir) = crate::testing::fixture();
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("pipe.svg");
         let made = agent_client::process::status(std::process::Command::new("mkfifo").arg(&fifo));
@@ -1871,7 +1871,7 @@ mod tests {
             assert!(!shown[0].contains("open bigger"), "{shown:?}");
             assert!(crate::image::bigger(&fifo).is_err());
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::testing::cleaned(fixture, &dir);
     }
 
     #[test]
