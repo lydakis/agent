@@ -197,7 +197,8 @@ Press `/projects` (or `←` on an empty composer) to browse all projects in plac
 - **Fast switching inside a project (empty composer):**
   - `Alt+←` / `Alt+→` (or `Ctrl+←` / `Ctrl+→`): step through agents in this project.
   - `→` (or `Tab`): move keyboard focus to the side pane (`←` returns from page 1).
-  - `Alt+N` (or click `← ? N` in the footer): jump to the next agent needing your approval or answer across **any** project, landing on its card.
+  - `Alt+N`: jump to the next agent needing your approval or answer across **any** project, landing on its card. A click on `← ? N` in the footer opens Projects with the first project that needs you elsewhere picked.
+- **Questions:** the pane lists the picked project's open questions under its agents, `Asks · N`, in short as `/status` draws them, the project you are in too. A click on an option answers it from here: the window stays on its agent, and the line above the composer says `sent to NAME`. No number key answers there.
 
 ![Projects at 44 and 24 columns: Efficiency keeps its count when the superfan label no longer fits](../docs/sonny/projects-lead-roles.png)
 
@@ -1542,7 +1543,8 @@ Opens the project's agents in the side pane grouped by **Needs you**, **Failed**
 | `■` | Interrupted |
 | `✓` *(green)* | Done: closed (`close_agent`) |
 
-- Press `m` to reveal models, profiles, follows, PR links, background counts, and latest step; `→`/`←` fold/unfold groups, helpers, and multi-agent tasks; `Enter` opens the selected agent; `Ctrl+F` filters; `x` stops a workflow.
+- **Asks:** after the last group, `Asks · N` lists the open questions of the agents this `/status` lists, oldest first, in short: the question with its asker at the right, then its options on the row under it (`1 Half to even · recommended   2 Half up`), going on to the next row at an option, and muted, after the last option or on a row of its own, when it goes ahead (`goes with 1 at 21:17`) or is raised again (`reminder at 21:17`). A question answered in typed words has no options row. A click on an option or its number answers it; `enter` lands on its card where it was asked. An agent whose question is listed there no longer says `└ asks:` on its row.
+- Press `m` to reveal models, profiles, follows, PR links, background counts, and latest step, and every question's card whole under `Asks` (`m` again, short); `→`/`←` fold/unfold groups, helpers, and multi-agent tasks; `Enter` opens the selected agent; `Ctrl+F` filters; `x` stops a workflow.
 - Scriptable via `sonny status [AGENT] [--json]`.
 
 ![/status as it opens: a head counting 1 needs you, 1 working, 1 idle and 1 done; one task under Needs you saying what it asks, one under Working with its time, Idle and Done folded to their headings](../docs/sonny/status-groups.png)

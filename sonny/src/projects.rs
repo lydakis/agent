@@ -210,6 +210,10 @@ pub struct View {
     /// Where each pinned agent's name was drawn as a link: its line, its
     /// columns, the agent.
     linked: Vec<(usize, std::ops::Range<usize>, String)>,
+    /// Opened from the footer's `← ? N`: the first read that lists a
+    /// project outside the window's that needs the person puts the pick
+    /// on it, unless a key moved the pick first.
+    needing: bool,
 }
 
 /// Which folds are open.
@@ -268,6 +272,13 @@ impl View {
         }
     }
 
+    /// The page opened from the footer's `← ? N`: the pick starts on the
+    /// first project outside the window's that needs the person.
+    pub fn needing(mut self) -> Self {
+        self.needing = true;
+        self
+    }
+
     /// The page in a window that shows `bot`, one of its project's tasks:
     /// going to the project's lead goes there, not back.
     pub fn showing(mut self, bot: &str) -> Self {
@@ -303,6 +314,19 @@ impl View {
         };
         if !kept {
             self.pick = self.first_project(&rows);
+        }
+        let needs = |row: &&Row| match row {
+            Row::Shown(Shown::Project(at, _)) => {
+                let project = &self.projects[*at];
+                project.lead != self.here && project.counts.needs_you > 0
+            }
+            _ => false,
+        };
+        if self.needing
+            && let Some(row) = rows.iter().find(needs)
+        {
+            self.pick = Some(self.pick_of(*row));
+            self.needing = false;
         }
     }
 
@@ -644,6 +668,7 @@ impl View {
     /// A key, the page having the keys.
     pub fn key(&mut self, key: &KeyEvent, now: u64) -> Act {
         self.scrolled = false;
+        self.needing = false;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // Finding: what is typed narrows the rows; the arrows still pick.
         if let Some(find) = &mut self.finding {
@@ -796,6 +821,7 @@ impl View {
     /// A click on the line `line` of the page as drawn: it picks the row
     /// and presses `enter` on it.
     pub fn click(&mut self, line: usize, now: u64) -> Act {
+        self.needing = false;
         let Some(Some(row)) = self.drawn.get(line).copied() else {
             return Act::Stay;
         };
@@ -1285,6 +1311,29 @@ mod tests {
             ]
         );
         assert_eq!(view.picked().unwrap().lead, "tally.lead");
+    }
+
+    #[test]
+    fn opened_from_the_footer_the_pick_starts_on_the_first_project_needing_you_elsewhere() {
+        let now = NOW;
+        let listed = || {
+            vec![
+                project("a.lead", "Alpha", "/w/a", (1, 0, 0)),
+                project("b.lead", "Beta", "/w/b", (0, 0, 1)),
+                project("c.lead", "Gamma", "/w/c", (2, 0, 0)),
+            ]
+        };
+        let mut view = View::new("a.lead").needing();
+        view.set(listed(), now);
+        assert_eq!(view.picked().unwrap().lead, "c.lead");
+        // Once there, a read does not move it again.
+        view.key(&KeyEvent::from(KeyCode::Up), now);
+        view.set(listed(), now);
+        assert_eq!(view.picked().unwrap().lead, "b.lead");
+        // Opened another way it starts where the window is.
+        let mut view = View::new("a.lead");
+        view.set(listed(), now);
+        assert_eq!(view.picked().unwrap().lead, "a.lead");
     }
 
     #[test]

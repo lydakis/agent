@@ -604,7 +604,7 @@ struct Options {
     /// view once known.
     land: bool,
     /// Opened on the card of its own question at this key (`enter` on it
-    /// under `/status`'s `Asks elsewhere`): the composer answers it.
+    /// in another window's `/status`): the composer answers it.
     land_ask: Option<String>,
     /// Opened on a turn a problem report names (`/problems`): its start is
     /// brought into view once drawn.
@@ -841,6 +841,13 @@ struct ProjectsOpen {
     /// Where the page and the pane beside it were drawn, for the mouse.
     page: Rect,
     side: Rect,
+    /// Each option drawn under a question beside the page: its row, its
+    /// columns, its question's key and its number, which a click answers
+    /// it with.
+    answers: Vec<(u16, std::ops::Range<u16>, String, usize)>,
+    /// The questions answered here, not drawn again while the store's
+    /// follow still lists them.
+    taken: Vec<String>,
 }
 
 impl Drop for ProjectsOpen {
@@ -951,12 +958,16 @@ impl App {
     }
 
     /// **Projects** in the conversation's place, the pick on the project
-    /// the window is in: `←` with nothing typed, `/projects`, or a click
-    /// on the footer's `← ? N`. Every agent's row is asked of the store's
-    /// one follow while it is open.
-    async fn open_projects(&mut self) {
+    /// the window is in: `←` with nothing typed or `/projects`; or a
+    /// click on the footer's `← ? N` (`needing`), the pick on the first
+    /// project outside it that needs the person. Every agent's row is
+    /// asked of the store's one follow while it is open.
+    async fn open_projects(&mut self, needing: bool) {
         let here = self.scope().lead;
         let mut view = projects::View::new(&here).showing(&self.bot);
+        if needing {
+            view = view.needing();
+        }
         // The pins as this window knows them, so a number goes at once;
         // read again beside it, as another window may have pinned since.
         view.set_pins(self.pins.names().to_vec(), now_ms());
@@ -1014,6 +1025,8 @@ impl App {
             pins: kept.pins,
             page: Rect::default(),
             side: Rect::default(),
+            answers: Vec::new(),
+            taken: Vec::new(),
         }));
         self.elsewhere_tick();
         if let Some((shared, _)) = &self.other_projects {
@@ -1445,6 +1458,17 @@ impl App {
                     }
                     MouseEventKind::Down(MouseButton::Left) if open.page.contains(at) => {
                         open.view.click((mouse.row - open.page.y) as usize, now)
+                    }
+                    // An option under a question beside the page answers it.
+                    MouseEventKind::Down(MouseButton::Left)
+                        if let Some((key, n)) = (open.answers.iter())
+                            .find(|(row, columns, ..)| {
+                                mouse.row == *row && columns.contains(&mouse.column)
+                            })
+                            .map(|(_, _, key, n)| (key.clone(), *n)) =>
+                    {
+                        self.answer_in_projects(&key, n);
+                        return;
                     }
                     // A name in the pane goes to its agent, as anywhere.
                     MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right)) => {
@@ -7407,21 +7431,19 @@ struct Watch {
     /// `ctrl+f` in `/status`: what is typed narrows its rows; `esc` puts
     /// back the pick and the helpers shown as they were.
     finding: Option<find::Find<StatusBefore>>,
-    /// The questions that reach this window, as `/status` lists them.
+    /// The open questions of the agents `/status` lists.
     asked: Asked,
     /// The agent the last answer from `/status` went to, by its name and
     /// itself, which its foot names until another key.
     sent: Option<(String, String)>,
 }
 
-/// Every question open, as `/status` last listed them from what the
-/// window holds and the store's one follow tells ([`App::list_questions`]).
+/// The open questions of the agents `/status` lists, as it last listed
+/// them from what the window holds and the store's one follow tells
+/// ([`App::list_questions`]), oldest first.
 #[derive(Default)]
 struct Asked {
-    /// Those whose cards this window draws, oldest first.
-    here: Vec<asks::Ask>,
-    /// Every other, oldest first.
-    elsewhere: Vec<asks::Ask>,
+    asks: Vec<asks::Ask>,
     /// The window's own agent, asker of a question with no task.
     own: String,
     /// The question answered here, folded to its answer until two
@@ -7457,8 +7479,6 @@ struct Answered {
     ask: asks::Ask,
     /// Its option's label, as its fold says it.
     label: String,
-    /// Whether it was under `Asks`.
-    here: bool,
     at: Instant,
 }
 
@@ -7466,12 +7486,12 @@ struct Answered {
 const ANSWERED_FOR: Duration = Duration::from_secs(2);
 
 impl Asked {
-    /// The open question at `key`, from either section, not one answered.
+    /// The open question at `key`, not one answered.
     fn get(&self, key: &str) -> Option<&asks::Ask> {
         if (self.answered.as_ref()).is_some_and(|answered| answered.ask.key() == key) {
             return None;
         }
-        (self.here.iter().chain(&self.elsewhere)).find(|ask| ask.key() == key)
+        self.asks.iter().find(|ask| ask.key() == key)
     }
 
     /// Whether a question or its asker says `query`, as a find in
@@ -17814,64 +17834,61 @@ impl App {
             hash.finish()
         };
         if watch.asked.from.replace(from) != Some(from) {
-            // This window's, then every other the store's one follow
-            // knows, each by its asker.
-            let mut here = self.asks.clone();
+            // Those of the agents `/status` lists: this window's, then every
+            // other the store's one follow knows, each by its asker.
+            let listed = status::bots(&watch.rows);
+            let asker = |ask: &asks::Ask| match &ask.task {
+                Some(task) => task.bot.clone(),
+                None => self.bot.clone(),
+            };
+            let mut asked: Vec<asks::Ask> = (self.asks.iter())
+                .filter(|ask| listed.contains(&asker(ask)))
+                .cloned()
+                .collect();
             let mut had: std::collections::HashSet<String> =
-                here.iter().map(asks::Ask::key).collect();
-            // This window's own asked further back than it drew are known
-            // from the follow alone: its cards all the same.
+                asked.iter().map(asks::Ask::key).collect();
             if let Some((open, _)) = &self.other_projects {
-                for ask in (open.waiting.borrow().asks.get(&self.bot).into_iter()).flatten() {
-                    if had.insert(ask.key()) {
-                        here.push(ask.clone());
+                let waiting = open.waiting.borrow();
+                for (bot, open) in (waiting.asks.iter()).filter(|(bot, _)| listed.contains(*bot)) {
+                    for ask in open {
+                        // This window's own asked further back than it
+                        // drew are known from the follow alone.
+                        let ask = match *bot == self.bot {
+                            true => ask.clone(),
+                            false => asks::Ask {
+                                task: Some(asks::Asker {
+                                    bot: bot.clone(),
+                                    name: bot.clone(),
+                                }),
+                                ..ask.clone()
+                            },
+                        };
+                        if had.insert(ask.key()) {
+                            asked.push(ask);
+                        }
                     }
                 }
             }
-            let mut elsewhere: Vec<asks::Ask> = match &self.other_projects {
-                Some((open, _)) => (open.waiting.borrow().asks.iter())
-                    .filter(|(bot, _)| **bot != self.bot)
-                    .flat_map(|(bot, open)| {
-                        open.iter().map(|ask| asks::Ask {
-                            task: Some(asks::Asker {
-                                bot: bot.clone(),
-                                name: bot.clone(),
-                            }),
-                            ..ask.clone()
-                        })
-                    })
-                    .filter(|ask| !had.contains(&ask.key()))
-                    .collect(),
-                None => Vec::new(),
-            };
             // Those answered here are not listed until the follow hears
             // them taken; the one folded goes where it stood.
             let taken = std::mem::take(&mut watch.asked.taken);
             watch.asked.taken = (taken.into_iter())
-                .filter(|key| (here.iter().chain(&elsewhere)).any(|ask| ask.key() == *key))
+                .filter(|key| asked.iter().any(|ask| ask.key() == *key))
                 .collect();
             if !watch.asked.taken.is_empty() {
                 let taken = &watch.asked.taken;
-                here.retain(|ask| !taken.contains(&ask.key()));
-                elsewhere.retain(|ask| !taken.contains(&ask.key()));
+                asked.retain(|ask| !taken.contains(&ask.key()));
             }
             if let Some(answered) = &watch.asked.answered {
-                match answered.here {
-                    true => here.push(answered.ask.clone()),
-                    false => elsewhere.push(answered.ask.clone()),
-                }
+                asked.push(answered.ask.clone());
             }
-            let oldest = |ask: &asks::Ask| (asks::turn_of(&ask.id), ask.key());
-            here.sort_by_key(oldest);
-            elsewhere.sort_by_key(oldest);
+            asked.sort_by_key(|ask| (asks::turn_of(&ask.id), ask.key()));
             // The rows laid out of those that left go with them.
-            let listed: std::collections::HashSet<String> = (here.iter().chain(&elsewhere))
-                .map(asks::Ask::key)
-                .collect();
-            (watch.asked.drawn.get_mut()).retain(|key, _| listed.contains(key));
+            let keys: std::collections::HashSet<String> =
+                asked.iter().map(asks::Ask::key).collect();
+            (watch.asked.drawn.get_mut()).retain(|key, _| keys.contains(key));
             watch.asked.own = self.bot.clone();
-            watch.asked.here = here;
-            watch.asked.elsewhere = elsewhere;
+            watch.asked.asks = asked;
             watch.asked.version += 1;
             // The question picked keeps the pick; one that left gives it
             // to the next question, or the one before where there is none.
@@ -17954,30 +17971,88 @@ impl App {
         let Some(label) = ask.options.get(n - 1).map(|choice| choice.label.clone()) else {
             return;
         };
-        let here = watch.asked.here.iter().any(|open| open.key() == key);
         let name = watch.asked.name(&ask);
         let bot = ask
             .task
             .as_ref()
             .map_or(&watch.asked.own, |task| &task.bot)
             .clone();
-        let answer = asks::answer(&ask, &n.to_string());
-        match &ask.task {
-            Some(_) => self.answer_task(&ask, &answer, &[], None, None),
-            None => self.send(answer, None, (false, false), &[], Then::Closes(ask.clone())),
-        }
+        self.answer_ask(&ask, n);
         if let Some(watch) = &mut self.watch {
             watch.sent = Some((name, bot));
             watch.asked.taken.push(ask.key());
             watch.asked.answered = Some(Answered {
                 ask,
                 label,
-                here,
                 at: Instant::now(),
             });
             watch.asked.from = None;
         }
         self.list_questions();
+    }
+
+    /// `ask` answered with its option `n` (from 1), as its card's number
+    /// answers it: a task's goes to the task.
+    fn answer_ask(&mut self, ask: &asks::Ask, n: usize) {
+        let answer = asks::answer(ask, &n.to_string());
+        match &ask.task {
+            Some(_) => self.answer_task(ask, &answer, &[], None, None),
+            None => self.send(answer, None, (false, false), &[], Then::Closes(ask.clone())),
+        }
+    }
+
+    /// The open questions of the project picked in **Projects**, oldest
+    /// first, as the store's one follow has them: those of the agents the
+    /// pane beside it lists, those answered here left out.
+    fn projects_asks(&self) -> Vec<asks::Ask> {
+        let (Some(open), Some((follow, _))) = (&self.projects, &self.other_projects) else {
+            return Vec::new();
+        };
+        let Some(project) = open.view.picked() else {
+            return Vec::new();
+        };
+        let listed: std::collections::HashSet<&str> = (project.agents.listed.iter())
+            .flat_map(|agent| std::iter::once(agent).chain(&agent.agents))
+            .map(|agent| agent.bot.as_str())
+            .collect();
+        let waiting = follow.waiting.borrow();
+        let mut asked: Vec<asks::Ask> = (waiting.asks.iter())
+            .filter(|(bot, _)| listed.contains(bot.as_str()))
+            .flat_map(|(bot, open)| {
+                open.iter().map(|ask| asks::Ask {
+                    task: (*bot != self.bot).then(|| asks::Asker {
+                        bot: bot.clone(),
+                        name: bot.clone(),
+                    }),
+                    ..ask.clone()
+                })
+            })
+            .filter(|ask| !open.taken.contains(&ask.key()))
+            .collect();
+        asked.sort_by_key(|ask| (asks::turn_of(&ask.id), ask.key()));
+        asked
+    }
+
+    /// The question at `key` beside **Projects** answered with its option
+    /// `n` (from 1): the window stays where it is, and the line above the
+    /// composer says to whom it went.
+    fn answer_in_projects(&mut self, key: &str, n: usize) {
+        let Some(ask) = self
+            .projects_asks()
+            .into_iter()
+            .find(|ask| ask.key() == key)
+        else {
+            return;
+        };
+        if n == 0 || n > ask.options.len() {
+            return;
+        }
+        let bot = (ask.task.as_ref()).map_or(self.bot.clone(), |task| task.bot.clone());
+        self.answer_ask(&ask, n);
+        if let Some(open) = &mut self.projects {
+            open.taken.push(ask.key());
+        }
+        self.notice = Some(format!("sent to {bot}"));
     }
 
     /// What runs for the project's agents with no one typing:
@@ -21155,7 +21230,7 @@ impl App {
             // The footer's voice: what f9 does.
             "voice" => self.voice_mute(),
             "status" if self.options.side.is_none() => self.status().await,
-            "projects" if self.projects_here() => self.open_projects().await,
+            "projects" if self.projects_here() => self.open_projects(true).await,
             "projects" => {}
             // An agent's title button: this window becomes its Sonny.
             "main" => self.switch_command(id),
@@ -22150,7 +22225,7 @@ impl App {
                             && !self.new_brief()
                             && self.projects_here() =>
                     {
-                        self.open_projects().await
+                        self.open_projects(false).await
                     }
                     KeyCode::Left => self.input.left(),
                     KeyCode::Right => self.input.right(),
@@ -22533,7 +22608,7 @@ impl App {
                 _ if self.options.embedded => {
                     self.notice = Some("/projects shows in the main window".into())
                 }
-                _ => self.open_projects().await,
+                _ => self.open_projects(false).await,
             }
             return;
         }
@@ -24865,11 +24940,8 @@ impl App {
             return;
         }
         let Some(ask) = (self.watch.as_ref()).and_then(|watch| {
-            watch
-                .asked
-                .here
-                .iter()
-                .find(|ask| ask.key() == key)
+            (watch.asked.asks.iter())
+                .find(|ask| ask.task.is_none() && ask.key() == key)
                 .cloned()
         }) else {
             return;
@@ -28017,6 +28089,8 @@ impl App {
             Some(_) => "ctrl+\\",
             None => "tab",
         };
+        // The questions beside **Projects**, read before it is drawn.
+        let projects_asks = self.projects_asks();
         let paint = |frame: &mut ratatui::Frame,
                      linked: &mut Vec<(u16, u16, ratatui::buffer::Cell)>| {
             // The rows that move stay at the bottom, as a chat's composer
@@ -28036,9 +28110,35 @@ impl App {
             if let (Some(at), Some(open)) = (side, &mut self.projects) {
                 open.side = at;
                 let width = (pane::margin_room(at.width).saturating_sub(1) as usize).min(measure());
-                let drawn = (open.view.picked())
+                let picked = open.view.picked();
+                let mut drawn = picked
                     .map(|project| status::agents_drawn(&project.agents, None, width))
                     .unwrap_or_default();
+                // Under them the project's open questions, in short, each
+                // asker by the name the list gives it.
+                let names: HashMap<&str, &str> = (picked.into_iter())
+                    .flat_map(|project| &project.agents.listed)
+                    .flat_map(|agent| std::iter::once(agent).chain(&agent.agents))
+                    .map(|agent| (agent.bot.as_str(), agent.name.as_str()))
+                    .collect();
+                let who = |ask: &asks::Ask| {
+                    let bot = (ask.task.as_ref()).map_or(self.bot.clone(), |task| task.bot.clone());
+                    let name = names
+                        .get(bot.as_str())
+                        .map_or(bot.clone(), |name| name.to_string());
+                    (name, bot)
+                };
+                let (asked, options) = status::asks_short(&projects_asks, &who, width);
+                let first = drawn.len();
+                drawn.extend(asked);
+                open.answers = (options.into_iter())
+                    .map(|(row, columns, key, n)| {
+                        let x = |column: usize| at.x + column as u16;
+                        let y = at.y + (first + row) as u16;
+                        (y, x(columns.start)..x(columns.end), key, n)
+                    })
+                    .filter(|(y, ..)| *y < at.bottom())
+                    .collect();
                 for (row, (line, goes)) in drawn.into_iter().enumerate() {
                     let y = at.y + row as u16;
                     if y >= at.bottom() {
@@ -29800,7 +29900,7 @@ fn normalize_card_pick(watch: &Watch, from: &mut CardFrom) {
     if watch.more {
         return;
     }
-    if watch.asked.here.is_empty() && watch.asked.elsewhere.is_empty() {
+    if watch.asked.asks.is_empty() {
         from.pick = None;
         return;
     }
@@ -29911,16 +30011,17 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
             .cloned()
             .collect()
     };
-    let (here, elsewhere) = match &found {
-        Some(_) => (says(&watch.asked.here), says(&watch.asked.elsewhere)),
-        None => (watch.asked.here.clone(), watch.asked.elsewhere.clone()),
+    let asked = match &found {
+        Some(_) => says(&watch.asked.asks),
+        None => watch.asked.asks.clone(),
     };
     let answered = (watch.asked.answered.as_ref())
         .map(|answered| (answered.ask.key(), answered.label.as_str()));
     let card = |details, picked: Option<&str>| {
         let asked = status::Asked {
-            here: &here,
-            elsewhere: &elsewhere,
+            asks: &asked,
+            own: &watch.asked.own,
+            whole: watch.more,
             picked,
             answered: (answered.as_ref()).map(|(key, label)| (key.as_str(), *label)),
             name: &|ask| watch.asked.name(ask),
@@ -30027,9 +30128,8 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
     let mut found = links::agents_on(&card, &names);
     card.extend(questions_drawn);
     // Each question's asker, by its name at its first row's right.
-    let asked: std::collections::HashMap<String, &asks::Ask> = (here.iter().chain(&elsewhere))
-        .map(|ask| (ask.key(), ask))
-        .collect();
+    let asked: std::collections::HashMap<String, &asks::Ask> =
+        asked.iter().map(|ask| (ask.key(), ask)).collect();
     for (at, key) in &questions {
         let (at, Some(ask)) = (below(*at), asked.get(key)) else {
             continue;
@@ -30048,11 +30148,18 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
             .map(|(at, picked)| (below(at), screen::Mark::Link(picked.link())))
             .collect();
     marks.extend(opening);
-    // A click on a question's option answers it with that.
-    marks.extend(options.into_iter().map(|(at, key, n)| {
+    // A click on a question's option answers it with that: each a button
+    // on its row, a column in from the line between, as the card is drawn.
+    let mut buttons: Vec<(usize, screen::Buttons)> = Vec::new();
+    for (at, cols, key, n) in options {
         let link = format!("{}status-answer/{n}/{key}", screen::BUTTON);
-        (below(at), screen::Mark::Link(link))
-    }));
+        let button = (cols.start as u16 + 1, cols.end as u16 + 1, link);
+        match buttons.last_mut() {
+            Some((row, on)) if *row == below(at) => on.push(button),
+            _ => buttons.push((below(at), vec![button])),
+        }
+    }
+    marks.extend((buttons.into_iter()).map(|(at, on)| (at, screen::Mark::Buttons(on))));
     marks.extend(helpers.into_iter().map(|(at, bot)| {
         let link = format!("{}helpers/{bot}", screen::BUTTON);
         (below(at), screen::Mark::Link(link))
@@ -37214,7 +37321,7 @@ mod tests {
         // A new window's page opens on them all before any read.
         let mut app = app(client.clone());
         app.options.store = store.clone();
-        app.open_projects().await;
+        app.open_projects(false).await;
         assert_eq!(app.projects.as_ref().unwrap().view.projects().len(), 3);
     }
 
@@ -37250,6 +37357,8 @@ mod tests {
             pins: Vec::new(),
             page: Rect::default(),
             side: Rect::default(),
+            answers: Vec::new(),
+            taken: Vec::new(),
         }));
         let enter = Event::Key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         left.projects_event(enter).await;
@@ -37311,6 +37420,8 @@ mod tests {
             pins: Vec::new(),
             page: Rect::default(),
             side: Rect::default(),
+            answers: Vec::new(),
+            taken: Vec::new(),
         }));
         // The read set the page: the window draws it now, though nothing
         // else woke it.
@@ -37439,7 +37550,7 @@ mod tests {
     #[tokio::test]
     async fn p_in_projects_pins_a_lead_and_a_number_not_there_is_answered() {
         let mut app = pinning("tally.lead", std::path::Path::new("")).await;
-        app.open_projects().await;
+        app.open_projects(false).await;
         let tally = projects::Project {
             lead: "tally.lead".into(),
             name: "tally".into(),
@@ -37465,7 +37576,7 @@ mod tests {
         assert_eq!(app.notice.as_deref(), Some("tally.gone is not there"));
         // Closed and opened again, it is still not there, before any read.
         app.close_projects();
-        app.open_projects().await;
+        app.open_projects(false).await;
         app.notice = None;
         app.key(pressed(KeyCode::Char('2'))).await;
         assert!(app.projects.is_some());
@@ -46154,6 +46265,19 @@ mod tests {
         }
     }
 
+    /// `bot`'s row in `/status` with `questions` open, the first `asks`.
+    fn asking_row(bot: &str, title: &str, asks: &str, questions: usize) -> status::Row {
+        status::Row {
+            questions,
+            ..status_row(
+                bot,
+                title,
+                status::Group::NeedsYou,
+                &format!("asks: {asks}"),
+            )
+        }
+    }
+
     /// A question asked in turn `turn` as call `call`, with two options.
     fn two_way(turn: i64, call: &str, question: &str) -> asks::Ask {
         let mut ask = asks::call(&asks::id(turn, call), &json!({"question": question, "why": "w",
@@ -46269,23 +46393,17 @@ mod tests {
         app.list_questions();
     }
 
-    /// In a project's window, `/status` lists every question open after
-    /// its last group: under `Asks` those whose cards this window draws
-    /// (its agents' and those of the lead it follows), under `Asks
-    /// elsewhere` every other, each oldest first, counted by questions,
-    /// with its asker's name at the right, whole where it is of another
-    /// project. Each card goes under its question, three columns in. The
-    /// rows above are as they are without them.
+    /// In a project's window, `/status` lists after its last group, under
+    /// `Asks`, the open questions of the agents it lists and no others,
+    /// oldest first, counted by questions: each in short, its row with its
+    /// asker's name at the right and its options on the row under it, in
+    /// line with its words. Its agent's row no longer says its question;
+    /// the rows above are otherwise as they are without them.
     #[tokio::test]
-    async fn status_lists_every_question_under_its_groups() {
+    async fn status_lists_its_agents_questions_in_short_under_asks() {
         let rows = vec![
             status_row("calc.lead", "Calculator", status::Group::Idle, ""),
-            status_row(
-                "calc.notes",
-                "Write the release notes",
-                status::Group::NeedsYou,
-                "asks: Tag 3.0.0?",
-            ),
+            asking_row("calc.notes", "Write the release notes", "Tag 3.0.0?", 2),
             status_row("calc.docs", "Check the docs", status::Group::Working, ""),
         ];
         let asks: &[(&str, &[&str], Vec<asks::Ask>)] = &[
@@ -46319,19 +46437,54 @@ mod tests {
         .await;
         let (bare, _) =
             status_asking(client, ("calc.lead", "calc"), rows, &["shop.lead"], &[]).await;
-        let (above, _) = status_parts(&app, 80);
-        assert_eq!(above, status_text(&bare, 80).0);
+        let (above, below) = status_parts(&app, 80);
+        let bare: Vec<String> = (status_text(&bare, 80).0.into_iter())
+            .filter(|line| !line.contains("└ asks:"))
+            .collect();
+        assert_eq!(above, bare);
         assert_eq!(
-            question_rows(&app, 80),
+            below,
             [
-                "Asks · 3",
-                "? Tag 3.0.0? notes",
-                "? Ship it? shop.fix",
-                "? Write the notes now? notes",
-                "Asks elsewhere · 1",
-                "? Up or even? tally.halves",
+                "",
+                "Asks · 2",
+                "? Tag 3.0.0?                                                              notes",
+                "1 Yes   2 No",
+                "? Write the notes now?                                                    notes",
+                "1 Yes   2 No",
             ]
         );
+        let (lines, _) = status_text(&app, 80);
+        let options = lines.iter().find(|line| line.contains("1 Yes")).unwrap();
+        assert!(options.starts_with("    1 Yes"), "{options:?}");
+        assert_eq!(
+            question_picks(&app),
+            ["@calc.notes/ask:2/q1", "@calc.notes/ask:5/q4"]
+        );
+        // The footer is as it was.
+        let footer = app.footer(100).0.to_string();
+        assert!(
+            footer.contains(" ? 3 ") && footer.contains("← ? 1"),
+            "{footer}"
+        );
+        // Answered in its chat or another window, a question leaves at
+        // once, with no fold.
+        tell.send_modify(|shared| {
+            shared
+                .asks
+                .insert("calc.notes".into(), vec![two_way(2, "q1", "Tag 3.0.0?")]);
+        });
+        app.pin_task_asks();
+        app.list_questions();
+        assert_eq!(question_rows(&app, 80), ["Asks · 1", "? Tag 3.0.0? notes"]);
+    }
+
+    /// `m` shows every card whole, as the conversation draws it, the one
+    /// picked whole too; `m` again puts them back in short.
+    #[tokio::test]
+    async fn m_shows_every_question_s_card_whole_and_m_again_short() {
+        let (mut app, _tell, _sent) = status_answering().await;
+        let short = status_parts(&app, 80).1;
+        app.watch.as_mut().unwrap().more = true;
         let (_, below) = status_parts(&app, 80);
         assert_eq!(
             below[..9],
@@ -46347,48 +46500,18 @@ mod tests {
                 "┃    e",
             ]
         );
-        let (lines, _) = status_text(&app, 80);
-        let card = lines.iter().find(|line| line.contains("┃ w")).unwrap();
-        assert!(card.starts_with("    ┃"), "{card:?}");
-        assert_eq!(
-            question_picks(&app),
-            [
-                "@calc.notes/ask:2/q1",
-                "@shop.fix/ask:3/q2",
-                "@calc.notes/ask:5/q4",
-                "@tally.halves/ask:4/q3",
-            ]
-        );
-        // The footer is as it was.
-        let footer = app.footer(100).0.to_string();
-        assert!(
-            footer.contains(" ? 3 ") && footer.contains("← ? 1"),
-            "{footer}"
-        );
-        // Answered in its chat or another window, a question leaves at
-        // once, with no fold; the section goes with its last.
-        tell.send_modify(|shared| {
-            shared.asks.remove("tally.halves");
-            shared.agents.retain(|(_, _, bot)| bot != "tally.halves");
-        });
-        app.pin_task_asks();
-        app.list_questions();
-        assert_eq!(
-            question_rows(&app, 80),
-            [
-                "Asks · 3",
-                "? Tag 3.0.0? notes",
-                "? Ship it? shop.fix",
-                "? Write the notes now? notes",
-            ]
-        );
+        app.watch.as_mut().unwrap().more = false;
+        assert_eq!(status_parts(&app, 80).1, short);
     }
 
-    /// On a superlead every question reaches it: there is `Asks` alone,
-    /// each asker by its whole name.
+    /// A superlead's `/status` lists its own agents' questions alone:
+    /// another project's go to **Projects**.
     #[tokio::test]
-    async fn a_superleads_status_lists_every_question_under_asks() {
-        let rows = vec![status_row("home.lead", "", status::Group::Idle, "")];
+    async fn a_superleads_status_lists_only_its_own_agents_questions() {
+        let rows = vec![
+            status_row("home.lead", "", status::Group::Idle, ""),
+            asking_row("home.fix", "Fix it", "Fix it now?", 1),
+        ];
         let (app, _tell) = status_asking(
             daemon_answering(|_| json!({})).await,
             ("home.lead", "home"),
@@ -46405,21 +46528,19 @@ mod tests {
                     &["home.lead"],
                     vec![two_way(3, "q2", "Ship it?")],
                 ),
+                (
+                    "home.fix",
+                    &["home.lead"],
+                    vec![two_way(4, "q3", "Fix it now?")],
+                ),
             ],
         )
         .await;
-        assert_eq!(
-            question_rows(&app, 80),
-            [
-                "Asks · 2",
-                "? Tag 3.0.0? calc.notes",
-                "? Ship it? shop.lead"
-            ]
-        );
+        assert_eq!(question_rows(&app, 80), ["Asks · 1", "? Fix it now? fix"]);
     }
 
-    /// A task's window lists under `Asks` the questions of those below
-    /// it, and under `Asks elsewhere` a sibling's and another project's.
+    /// A task's window lists under `Asks` the questions of the agents its
+    /// `/status` lists, a sibling's too; another project's not.
     #[tokio::test]
     async fn a_tasks_status_lists_its_own_under_asks() {
         let mut helper = status_row("calc.check", "", status::Group::NeedsYou, "asks: Run it?");
@@ -46466,13 +46587,7 @@ mod tests {
         .await;
         assert_eq!(
             question_rows(&app, 80),
-            [
-                "Asks · 1",
-                "? Run it? check",
-                "Asks elsewhere · 2",
-                "? Other? other",
-                "? Ship it? shop.web",
-            ]
+            ["Asks · 2", "? Run it? check", "? Other? other"]
         );
     }
 
@@ -46480,12 +46595,11 @@ mod tests {
     /// kept, and the pick goes to it.
     #[tokio::test]
     async fn finding_in_status_keeps_the_questions_that_say_it() {
-        let rows = vec![status_row(
-            "calc.lead",
-            "Calculator",
-            status::Group::Idle,
-            "",
-        )];
+        let rows = vec![
+            status_row("calc.lead", "Calculator", status::Group::Idle, ""),
+            asking_row("calc.notes", "", "Ship the cargo?", 3),
+            asking_row("calc.web", "", "Ship the banner?", 1),
+        ];
         let (mut app, _tell) = status_asking(
             daemon_answering(|_| json!({})).await,
             ("calc.lead", "calc"),
@@ -46502,8 +46616,8 @@ mod tests {
                     ],
                 ),
                 (
-                    "shop.web",
-                    &["shop.lead"],
+                    "calc.web",
+                    &["calc.lead"],
                     vec![two_way(3, "q2", "Ship the banner?")],
                 ),
             ],
@@ -46517,7 +46631,7 @@ mod tests {
         watch.finding = Some(find);
         for (query, key) in [
             ("ship", "@calc.notes/ask:1/q0"),
-            ("ship the b", "@calc.notes/ask:4/q3"),
+            ("ship the bo", "@calc.notes/ask:4/q3"),
         ] {
             let watch = app.watch.as_mut().unwrap();
             watch.finding.as_mut().unwrap().query = query.into();
@@ -46544,19 +46658,18 @@ mod tests {
         let watch = app.watch.as_ref().unwrap();
         let first =
             status_first_match(watch, 80).and_then(|at| card_picks(watch, 80).into_iter().nth(at));
-        assert_eq!(first, Some(Picked::Question("@shop.web/ask:3/q2".into())));
-        // So does one whose asker is named.
+        assert_eq!(first, Some(Picked::Question("@calc.web/ask:3/q2".into())));
+        // So is one whose asker is named.
         let watch = app.watch.as_mut().unwrap();
-        watch.finding.as_mut().unwrap().query = "shop.web".into();
-        let watch = app.watch.as_ref().unwrap();
-        let first =
-            status_first_match(watch, 80).and_then(|at| card_picks(watch, 80).into_iter().nth(at));
-        assert_eq!(first, Some(Picked::Question("@shop.web/ask:3/q2".into())));
+        watch.finding.as_mut().unwrap().query = "calc.web".into();
+        let picks = status_text(&app, 80).1;
+        assert!(picks.contains(&Picked::Question("@calc.web/ask:3/q2".into())));
+        assert!(!picks.contains(&Picked::Question("@calc.notes/ask:2/q1".into())));
     }
 
     /// A window whose `/status` answers: `calc.lead`'s, its agents'
-    /// questions under `Asks` and another project's under `Asks
-    /// elsewhere`, and every prompt the daemon is sent.
+    /// questions under `Asks`, another project's in none, and every
+    /// prompt the daemon is sent.
     async fn status_answering() -> (
         App,
         tokio::sync::watch::Sender<elsewhere::Shared>,
@@ -46574,18 +46687,9 @@ mod tests {
         .await;
         let rows = vec![
             status_row("calc.lead", "Calculator", status::Group::Idle, ""),
-            status_row(
-                "calc.notes",
-                "Write the notes",
-                status::Group::NeedsYou,
-                "asks: Tag 3.0.0?",
-            ),
-            status_row(
-                "calc.halves",
-                "Round halves",
-                status::Group::NeedsYou,
-                "asks: Up or even?",
-            ),
+            asking_row("calc.notes", "Write the notes", "Tag 3.0.0?", 1),
+            asking_row("calc.halves", "Round halves", "Up or even?", 1),
+            asking_row("calc.web", "Ship the site", "Ship it?", 1),
         ];
         let (app, tell) = status_asking(
             client,
@@ -46604,9 +46708,14 @@ mod tests {
                     vec![two_way(3, "q2", "Up or even?")],
                 ),
                 (
+                    "calc.web",
+                    &["calc.lead"],
+                    vec![two_way(4, "q3", "Ship it?")],
+                ),
+                (
                     "shop.web",
                     &["shop.lead"],
-                    vec![two_way(4, "q3", "Ship it?")],
+                    vec![two_way(5, "q4", "Ship the shop?")],
                 ),
             ],
         )
@@ -46648,12 +46757,11 @@ mod tests {
         assert_eq!(
             question_rows(&app, 80),
             [
-                "Asks · 1",
+                "Asks · 2",
                 "✓ Tag 3.0.0? notes",
                 "└ Answered · Yes",
                 "? Up or even? halves",
-                "Asks elsewhere · 1",
-                "? Ship it? shop.web",
+                "? Ship it? web",
             ]
         );
         let watch = app.watch.as_ref().unwrap();
@@ -46675,12 +46783,7 @@ mod tests {
         assert_eq!(app.watch.as_ref().unwrap().sent, None);
         assert_eq!(
             question_rows(&app, 80),
-            [
-                "Asks · 1",
-                "? Up or even? halves",
-                "Asks elsewhere · 1",
-                "? Ship it? shop.web",
-            ]
+            ["Asks · 2", "? Up or even? halves", "? Ship it? web"]
         );
     }
 
@@ -46709,19 +46812,14 @@ mod tests {
         assert!(leave(&mut app));
         assert_eq!(
             question_rows(&app, 80),
-            [
-                "Asks · 1",
-                "? Up or even? halves",
-                "Asks elsewhere · 1",
-                "? Ship it? shop.web",
-            ]
+            ["Asks · 2", "? Up or even? halves", "? Ship it? web"]
         );
         assert_eq!(
             picked(&app),
             Some(Picked::Question("@calc.halves/ask:3/q2".into()))
         );
         // The last answered, the pick goes to the one before.
-        pick_question(&mut app, "@shop.web/ask:4/q3");
+        pick_question(&mut app, "@calc.web/ask:4/q3");
         app.key(key(KeyCode::Char('2'))).await;
         assert!(leave(&mut app));
         assert_eq!(
@@ -46731,8 +46829,8 @@ mod tests {
     }
 
     /// A click on an option under a question answers it with that, as a
-    /// click on its card does: one under `Asks elsewhere` goes to its
-    /// asker as one under `Asks` does, the same steer.
+    /// click on its card does: each option is a button of its own on the
+    /// row under the question, and the answer goes to its asker.
     #[tokio::test]
     async fn a_click_on_an_option_in_status_answers_its_question() {
         let (mut app, _tell, sent) = status_answering().await;
@@ -46741,36 +46839,37 @@ mod tests {
         let question = (lines.iter())
             .position(|line| line.to_string().trim().starts_with("? Ship it?"))
             .unwrap();
-        let (row, link) = (marks.iter())
+        let (row, from, to, link) = (marks.iter())
             .find_map(|(row, mark)| match mark {
-                screen::Mark::Link(link) if link.contains("status-answer/2/@shop.web") => {
-                    Some((*row, link.clone()))
-                }
+                screen::Mark::Buttons(buttons) => (buttons.iter())
+                    .find(|(_, _, link)| link.contains("status-answer/2/@calc.web"))
+                    .map(|(from, to, link)| (*row, *from, *to, link.clone())),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(lines[row].to_string().trim(), "┃ 2  No");
-        assert!(row > question);
+        assert_eq!(row, question + 1);
+        let text = lines[row].to_string();
+        let option: String = (text.chars())
+            .skip(from as usize)
+            .take((to - from) as usize)
+            .collect();
+        assert_eq!(option, "2 No");
         app.act(link.strip_prefix(screen::BUTTON).unwrap());
         app.beside_done().await;
         let submitted = sent.lock().unwrap().clone();
         assert_eq!(submitted.len(), 1, "{submitted:?}");
-        assert_eq!(submitted[0]["bot"], "shop.web");
+        assert_eq!(submitted[0]["bot"], "calc.web");
         assert_eq!(
             asks::answer_of(submitted[0]["prompt"].as_str().unwrap(), None),
             Some("ask:4/q3")
         );
         assert_eq!(
             question_rows(&app, 80)[3..],
-            [
-                "Asks elsewhere · 0",
-                "✓ Ship it? shop.web",
-                "└ Answered · No"
-            ]
+            ["✓ Ship it? web", "└ Answered · No"]
         );
         assert_eq!(
             app.watch.as_ref().unwrap().sent,
-            Some(("shop.web".into(), "shop.web".into()))
+            Some(("web".into(), "calc.web".into()))
         );
         // A second click on it does nothing.
         app.act(link.strip_prefix(screen::BUTTON).unwrap());
@@ -46848,25 +46947,23 @@ mod tests {
             _ => json!({}),
         })
         .await;
-        let rows = vec![status_row(
-            "calc.lead",
-            "Calculator",
-            status::Group::Idle,
-            "",
-        )];
+        let rows = vec![
+            status_row("calc.lead", "Calculator", status::Group::Idle, ""),
+            asking_row("calc.web", "Ship the site", "Ship it?", 1),
+        ];
         let (mut app, _tell) = status_asking(
             client,
             ("calc.lead", "calc"),
             rows,
             &[],
             &[(
-                "shop.web",
-                &["shop.lead"],
+                "calc.web",
+                &["calc.lead"],
                 vec![two_way(4, "q3", "Ship it?")],
             )],
         )
         .await;
-        pick_question(&mut app, "@shop.web/ask:4/q3");
+        pick_question(&mut app, "@calc.web/ask:4/q3");
         app.key(Event::Key(event::KeyEvent::new(
             KeyCode::Char('1'),
             KeyModifiers::NONE,
@@ -46874,10 +46971,7 @@ mod tests {
         .await;
         app.beside_done().await;
         app.list_questions();
-        assert_eq!(
-            question_rows(&app, 80),
-            ["Asks elsewhere · 1", "? Ship it? shop.web"]
-        );
+        assert_eq!(question_rows(&app, 80), ["Asks · 1", "? Ship it? web"]);
         assert_eq!(app.watch.as_ref().unwrap().sent, None);
     }
 
@@ -46893,8 +46987,6 @@ mod tests {
                 "calc.lead".into(),
                 vec![two_way(1, "q0", "Keep the old name?")],
             );
-            let ship = shared.asks.get_mut("shop.web").unwrap();
-            ship.push(two_way(6, "q5", "Ship the banner too?"));
         });
         app.pin_task_asks();
         app.watch.as_mut().unwrap().asked.from = None;
@@ -46902,22 +46994,39 @@ mod tests {
         assert_eq!(
             question_rows(&app, 80),
             [
-                "Asks · 3",
+                "Asks · 4",
                 "? Keep the old name? lead",
                 "? Tag 3.0.0? notes",
                 "? Up or even? halves",
-                "Asks elsewhere · 2",
-                "? Ship it? shop.web",
-                "? Ship the banner too? shop.web",
+                "? Ship it? web",
             ]
         );
-        pick_question(&mut app, "@shop.web/ask:6/q5");
+        // A task's window: a sibling's question, its second, is another
+        // window's.
+        let rows = vec![
+            status_row("calc.lead", "Calculator", status::Group::Idle, ""),
+            status_row("calc.release", "Tag it", status::Group::Working, ""),
+            asking_row("calc.other", "Something else", "Other?", 2),
+        ];
+        let (mut app, _tell) = status_asking(
+            daemon_answering(|_| json!({})).await,
+            ("calc.release", "calc"),
+            rows,
+            &[],
+            &[(
+                "calc.other",
+                &["calc.lead"],
+                vec![two_way(3, "q2", "Other?"), two_way(6, "q5", "And this?")],
+            )],
+        )
+        .await;
+        pick_question(&mut app, "@calc.other/ask:6/q5");
         app.key(Event::Key(event::KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )))
         .await;
-        assert_eq!(app.switch_to.as_deref(), Some("shop.web"));
+        assert_eq!(app.switch_to.as_deref(), Some("calc.other"));
         assert_eq!(app.land_ask.as_deref(), Some("ask:6/q5"));
         // This window's own, asked further back than it read, is pinned
         // for the composer to answer as it lands on it.
@@ -46979,17 +47088,16 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), before);
     }
 
-    /// A question's row at 60 and 44 columns: not picked, cut at a word
-    /// with `…`, its asker's name at the right; picked, whole, wrapped.
+    /// A question's rows at 60 and 44 columns: its row cut with `…`, its
+    /// asker's name at the right, its options under it, picked or not;
+    /// with `m`, picked, its question whole, wrapped.
     #[tokio::test]
     async fn status_question_rows_fit_60_and_44_columns() {
-        let rows = vec![status_row(
-            "calc.lead",
-            "Calculator",
-            status::Group::Idle,
-            "",
-        )];
         let long = "Tag 3.0.0 now that the notes are written and the docs are checked?";
+        let rows = vec![
+            status_row("calc.lead", "Calculator", status::Group::Idle, ""),
+            asking_row("calc.notes", "Write the notes", long, 1),
+        ];
         let (mut app, _tell) = status_asking(
             daemon_answering(|_| json!({})).await,
             ("calc.lead", "calc"),
@@ -47006,22 +47114,29 @@ mod tests {
                 .unwrap();
             lines[at..]
                 .iter()
-                .take_while(|line| !line.contains('┃'))
+                .take_while(|line| !line.contains('┃') && !line.is_empty())
                 .cloned()
                 .collect::<Vec<_>>()
         };
         let unpicked = [row(&app, 60), row(&app, 44)];
-        pick_question(&mut app, "@calc.notes/ask:2/q1");
-        let picked = [row(&app, 60), row(&app, 44)];
         assert_eq!(
             unpicked,
             [
-                ["  ? Tag 3.0.0 now that the notes are written and the…   notes"],
-                ["  ? Tag 3.0.0 now that the notes are…   notes"],
+                [
+                    "  ? Tag 3.0.0 now that the notes are written and the…   notes",
+                    "    1 Yes   2 No",
+                ],
+                [
+                    "  ? Tag 3.0.0 now that the notes are…   notes",
+                    "    1 Yes   2 No",
+                ],
             ]
         );
+        pick_question(&mut app, "@calc.notes/ask:2/q1");
+        assert_eq!([row(&app, 60), row(&app, 44)], unpicked);
+        app.watch.as_mut().unwrap().more = true;
         assert_eq!(
-            picked,
+            [row(&app, 60), row(&app, 44)],
             [
                 [
                     "  ? Tag 3.0.0 now that the notes are written and the    notes",
@@ -52246,6 +52361,8 @@ mod tests {
                 pins: Vec::new(),
                 page: Rect::default(),
                 side: Rect::default(),
+                answers: Vec::new(),
+                taken: Vec::new(),
             }));
             let open = app.projects.as_mut().unwrap();
             open.view.set(view.projects().to_vec(), now);
@@ -52292,6 +52409,149 @@ mod tests {
                 .count();
             assert_eq!(composer, 1, "{at}: one field");
         }
+    }
+
+    /// Beside **Projects**, under the picked project's agents, its open
+    /// questions under `Asks · N`, in short as `/status` draws them: a
+    /// click on an option answers it from where the window is, which
+    /// stays, and the line above the composer says to whom it went.
+    /// Opened from the footer's `← ? N`, the pick starts on the first
+    /// project outside the window's that needs the person.
+    #[tokio::test]
+    async fn projects_shows_the_picked_project_s_questions_and_a_click_answers_one() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = daemon_answering(move |asked| match asked["op"].as_str().unwrap_or("") {
+            "submit" => {
+                seen.lock().unwrap().push(asked.clone());
+                json!({"message": 9, "turn": 9})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let (mut app, _tell) = status_asking(
+            client,
+            ("calc.lead", "calc"),
+            vec![status_row(
+                "calc.lead",
+                "Calculator",
+                status::Group::Idle,
+                "",
+            )],
+            &[],
+            &[(
+                "shop.web",
+                &["shop.lead"],
+                vec![two_way(4, "q3", "Ship the new banner with it?")],
+            )],
+        )
+        .await;
+        app.close_pane(false);
+        let now = now_ms();
+        let project = |lead: &str, title: &str, rows: Vec<status::Row>| {
+            let agents = status::agents(title, &rows);
+            projects::Project {
+                lead: lead.into(),
+                name: lead.split_once('.').unwrap().0.into(),
+                title: title.into(),
+                folder: format!("/work/{title}"),
+                counts: agents.counts,
+                state: projects::pressing(&rows),
+                last: now,
+                agents,
+                ..Default::default()
+            }
+        };
+        let listed = vec![
+            project(
+                "calc.lead",
+                "Calculator",
+                vec![status_row(
+                    "calc.lead",
+                    "Calculator",
+                    status::Group::Idle,
+                    "",
+                )],
+            ),
+            project(
+                "shop.lead",
+                "Shop",
+                vec![
+                    status_row("shop.lead", "Shop", status::Group::Idle, ""),
+                    asking_row(
+                        "shop.web",
+                        "Ship the site",
+                        "Ship the new banner with it?",
+                        1,
+                    ),
+                ],
+            ),
+        ];
+        app.projects = Some(Box::new(ProjectsOpen {
+            view: projects::View::new("calc.lead").needing(),
+            job: None,
+            read_at: Some(Instant::now()),
+            state: ProjectsState::default(),
+            whole: true,
+            waiting: Default::default(),
+            version: None,
+            pins: Vec::new(),
+            page: Rect::default(),
+            side: Rect::default(),
+            answers: Vec::new(),
+            taken: Vec::new(),
+        }));
+        let open = app.projects.as_mut().unwrap();
+        open.view.set(listed, now);
+        assert_eq!(open.view.picked().unwrap().lead, "shop.lead");
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(150, 16))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let side = app.projects.as_ref().unwrap().side;
+        let rows: Vec<String> = (0..side.height)
+            .map(|y| drawn_row(&mut terminal, side, y).0.trim_end().to_owned())
+            .filter(|row| !row.is_empty())
+            .collect();
+        let at = rows
+            .iter()
+            .position(|row| row.contains("Asks · 1"))
+            .unwrap();
+        assert_eq!(rows[at].trim(), "Asks · 1");
+        assert!(
+            rows[at + 1]
+                .trim_start()
+                .starts_with("? Ship the new banner with it?")
+        );
+        assert!(rows[at + 1].ends_with("web"), "{rows:#?}");
+        assert_eq!(rows[at + 2].trim(), "1 Yes   2 No");
+        let (row, columns, ..) = (app.projects.as_ref().unwrap().answers.iter())
+            .find(|(.., n)| *n == 2)
+            .cloned()
+            .unwrap();
+        app.projects_event(Event::Mouse(event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Left),
+            column: columns.start,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .await;
+        app.beside_done().await;
+        let submitted = sent.lock().unwrap().clone();
+        assert_eq!(submitted.len(), 1, "{submitted:?}");
+        assert_eq!(submitted[0]["bot"], "shop.web");
+        assert_eq!(
+            asks::answer_of(submitted[0]["prompt"].as_str().unwrap(), None),
+            Some("ask:4/q3")
+        );
+        assert!(app.projects.is_some());
+        assert_eq!(app.bot, "calc.lead");
+        assert_eq!(app.notice.as_deref(), Some("sent to shop.web"));
+        // Answered here, it is drawn no more.
+        app.draw(&mut terminal).unwrap();
+        let rows: Vec<String> = (0..side.height)
+            .map(|y| drawn_row(&mut terminal, side, y).0)
+            .collect();
+        assert!(!rows.iter().any(|row| row.contains("Asks")), "{rows:#?}");
     }
 
     #[tokio::test]

@@ -1448,6 +1448,18 @@ pub fn until_picked(
     }
 }
 
+/// When `ask` goes ahead or is raised again, in short, `now` in seconds
+/// since the epoch: `goes with 1 at 21:17`, `reminder at 21:17`; none
+/// with no deadline.
+pub fn by_when(ask: &Ask, now: i64) -> Option<String> {
+    let deadline = clock(ask.deadline?, now);
+    match (ask.unanswered?, ask.recommended) {
+        (Unanswered::Later, Some(pick)) => Some(format!("goes with {} at {deadline}", pick + 1)),
+        (Unanswered::Wait, _) => Some(format!("reminder at {deadline}")),
+        _ => None,
+    }
+}
+
 /// `epoch` as a clock shows it: the time today, else tomorrow's or the
 /// date's, as `11-03 09:30`.
 pub fn clock(epoch: i64, now: i64) -> String {
@@ -1464,7 +1476,7 @@ pub fn clock(epoch: i64, now: i64) -> String {
     }
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
