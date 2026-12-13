@@ -18330,3 +18330,36 @@ dbstat allocation separately. Missing observations are null, not zero.
 No change to gate metrics. Production activation still needs an integrated
 screen and independent evidence for progress, recovery and exclusive
 restoration; this screen neither moves a workspace nor authorizes cleanup.
+
+## Guarded background commands before bounded preparation (#1848, 2026-12-13)
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49053309731/job/150887223632)
+on the dependency stack, **not main**: `1a2cfbe8` against `17e0513b`,
+the pull request merge with the same tree as `9eae4885` (schema 133).
+Medians over two alternating base/head rounds on one runner. Each side
+per round: five admission and five completion bursts, two footprint runs
+and one 32-bot socket echo lifecycle.
+
+| Measure | Stack base | Guarded commands |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 30.112 | 30.432 |
+| Admission burst submit p99, ms | 3.504 | 3.411 |
+| Completion release to terminal p99, ms | 7.312 | 7.295 |
+| Footprint idle RSS, MiB | 20.586 | 22.025 |
+| Footprint per idle bot, KiB | 2.458 | 2.336 |
+| Footprint RSS after a turn each, MiB | 42.959 | 42.484 |
+| Footprint CPU per turn, ms | 0.677 | 0.668 |
+| Footprint written per turn, KiB | 48.216 | 44.862 |
+| Lifecycle CPU, s | 0.430 | 0.430 |
+| Lifecycle turn p95, ms | 576.781 | 574.282 |
+| Lifecycle peak RSS, MiB | 32.691 | 32.990 |
+
+The store-work gate passed; no timing warning. Sonny’s 10×1 lookout
+CPU per 1,000 deltas rose from 18.75 to 25.0 ms (+33.3%); these samples
+do not establish a cause. The separate [growth job](https://github.com/lydakis/agent/actions/runs/49053309731/job/150887223906)
+failed building the counted test binary, before measuring anything.
+
+These ordinary-workload screens neither exercise guarded commands nor
+cover the subsequent preparation queue and schema 134. Still needed:
+a fresh integrated comparison against main, and direct measurements
+of guarded registration, migration, contention, expiry and cancellation.
