@@ -1041,7 +1041,7 @@ async fn mute_reopen_fences_old_tools_before_receipting_the_new_mic() {
 async fn an_isolated_click_does_not_stop_typing_but_a_possible_split_request_does() {
     for count in [1, 4] {
         let mut mock = mock(None).await;
-        let (mut run, mut old) = listening(&mut mock, Timing::default()).await;
+        let (run, mut old) = listening(&mut mock, Timing::default()).await;
         old.next_audio().await;
         for _ in 0..count {
             run.mic(2500).await;

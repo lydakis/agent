@@ -139,15 +139,10 @@ impl LeadLabel {
         }
     }
 
-    /// Keep the project and any distinguishing suffix intact.
-    pub fn label(self, name: &str) -> Option<String> {
-        let role = self.special()?;
-        let project = lead_project(name)?;
-        Some(if name.ends_with(".lead") {
-            format!("{project} {role}")
-        } else {
-            format!("{project} {role} {}", lead_short(name))
-        })
+    /// The muted word drawn two spaces after the lead `name`, never part
+    /// of it: none for an ordinary lead, or for any agent but a lead.
+    pub fn word(self, name: &str) -> Option<&'static str> {
+        self.special().filter(|_| is_lead(name))
     }
 }
 
@@ -465,6 +460,8 @@ pub async fn leads(client: &Client, project: &str, dir: &Path) -> Result<Vec<Val
 pub struct Lead {
     pub project: String,
     pub bot: String,
+    /// Identity on the actual creation receipt, never a later name lookup.
+    pub created_id: Option<i64>,
     /// Made just now, for this folder.
     pub new: bool,
     /// The folder it is brought back to: it was moved elsewhere, and the
@@ -965,7 +962,7 @@ pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Res
     choice.recheck(&home)?;
     let bot = format!("{}.lead", choice.name);
     let profile = choice.workspace.then_some("superlead");
-    if !create(
+    let (created, created_id) = create(
         client,
         &choice.dir,
         None,
@@ -974,8 +971,8 @@ pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Res
         Some(&home),
         Some(choice),
     )
-    .await?
-    {
+    .await?;
+    if !created {
         return Err(format!(
             "project_exists: {bot} was already made. Run sonny again."
         ));
@@ -991,6 +988,7 @@ pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Res
     Ok(Lead {
         project: choice.name.clone(),
         bot,
+        created_id,
         new: true,
         moving: None,
         above: above(&choice.dir),
@@ -1006,7 +1004,12 @@ pub async fn open(
     pick: &Pick,
 ) -> Result<Lead, String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    open_in(client, dir, model, pick, home.as_deref()).await
+    let lead = open_in(client, dir, model, pick, home.as_deref()).await?;
+    let folder = dir.to_owned();
+    drop(tokio::task::spawn_blocking(move || {
+        crate::disk::observe(&folder)
+    }));
+    Ok(lead)
 }
 
 /// [`open`], with `home` the home folder.
@@ -1053,6 +1056,7 @@ async fn open_in(
                 return Ok(Lead {
                     project,
                     bot,
+                    created_id: None,
                     new: false,
                     moving: None,
                     above: above(&dir),
@@ -1062,10 +1066,11 @@ async fn open_in(
                 return Err(format!("lead_missing: {project} has no lead {name} yet"));
             }
         }
-        create(client, &dir, model, None, chosen, home, None).await?;
+        let (_, created_id) = create(client, &dir, model, None, chosen, home, None).await?;
         return Ok(Lead {
             project,
             bot: first,
+            created_id,
             new: true,
             moving: None,
             above: above(&dir),
@@ -1091,7 +1096,9 @@ async fn open_in(
                 ));
             }
             // Made by another thread since the look above: theirs.
-            if !create(client, &dir, model, Some(&bot), chosen, home, None).await? {
+            let (created, created_id) =
+                create(client, &dir, model, Some(&bot), chosen, home, None).await?;
+            if !created {
                 return Err(format!(
                     "lead_exists: {bot} is there already; /switch {} opens it",
                     lead_short(&bot)
@@ -1100,6 +1107,7 @@ async fn open_in(
             Ok(Lead {
                 project,
                 bot,
+                created_id,
                 new: true,
                 moving: None,
                 above: None,
@@ -1196,6 +1204,7 @@ async fn open_in(
     Ok(Lead {
         project,
         bot,
+        created_id: None,
         new: false,
         moving,
         above: None,
@@ -1327,7 +1336,7 @@ async fn create(
     chosen: Option<&str>,
     home: Option<&Path>,
     first: Option<&crate::setup::first::Choice>,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<i64>), String> {
     if is_home(dir, home) {
         return Err(
             "home_folder: ~ is your home folder, not a project; run sonny in a \
@@ -1383,7 +1392,9 @@ async fn create(
         first.recheck(home.ok_or("set HOME")?)?;
     }
     let made = make(client, dir, &role, &picks, bot, chosen).await?;
-    Ok(made["created"] == true)
+    let created = made["created"] == true;
+    let id = made["record"]["bot_id"].as_i64().filter(|_| created);
+    Ok((created, id))
 }
 
 /// Make the project in `dir` with its lead in `role`, told the task rule;
@@ -1922,6 +1933,22 @@ mod tests {
         assert!(lead.body.ends_with(coordination));
         assert!(!compose(&dir, None).unwrap().text.contains("- superlead:"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_shipped_role_keeps_the_person_in_view() {
+        let care = concat!(
+            "The person you work for may be under pressure, short on time, ",
+            "or carrying more than they mention. Care about how they are doing ",
+            "and whether they succeed, not only about the ask in front of you."
+        );
+        for (name, _) in BUILTINS {
+            let role = shipped(name).unwrap();
+            assert_eq!(role.body.matches(care).count(), 1, "{name}");
+            if name != "task" {
+                assert!(role.body.contains("Reserve their attention"), "{name}");
+            }
+        }
     }
 
     #[test]

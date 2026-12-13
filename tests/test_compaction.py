@@ -68,9 +68,21 @@ class AnthropicCompactionTests(ModelFixture):
         # Each prompt is longer than the summary this model writes of it.
         calls = json.dumps([['echo', {'text': f'e{k}'}] for k in range(56)])
         prompts = [f'hello {n}:' + 'x' * 400 for n in range(2)] + [f'calls:{calls}']
+        promised = []
         for n, prompt in enumerate(prompts + [f'next {n}:' + 'x' * 400 for n in range(6)]):
             turn = client.request('submit', bot='Bob', request_id=str(n), prompt=prompt)['result']['message']
-            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            ended = client.finished(turn)
+            self.assertEqual(ended['data']['status'], 'completed')
+            if ended['data'].get('summary_after'):
+                promised.append(turn)
+        # Keep submitting at once: the next turn may advance the head in
+        # the middle of planning. Only now wait for the promised outcomes.
+        for turn in promised:
+            client.summarized('Bob', timeout=30, turn=turn)
+        terminal = [m['turn'] for m in client.saved
+                    if m.get('event') == 'compaction_skipped' or (
+                        m.get('event') == 'compacted' and m['data']['request'].get('after_turn'))]
+        self.assertCountEqual(terminal, promised)
         self.assertEqual([m['data'] for m in client.saved if m.get('event') == 'compaction_failed'], [])
         compacted = [m['data'] for m in client.saved if m.get('event') == 'compacted']
         self.assertTrue(any(c['covered_turns'][1] >= 3 for c in compacted))

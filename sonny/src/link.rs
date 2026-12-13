@@ -1391,11 +1391,18 @@ async fn connect(
 }
 
 /// Open `target`, a web address or a file here, on a machine linked here
-/// that is connected: the machine's name, or why none did.
+/// that is connected: the machine's name, or why none did, as the window
+/// says it. That one is not connected is all it says: why is the link's
+/// state, not this click's.
 pub fn open(target: &str) -> Result<String, String> {
+    open_in(&here().unwrap_or_default(), target)
+}
+
+/// [`open`], with the machines linked here kept in `dir`.
+fn open_in(dir: &Path, target: &str) -> Result<String, String> {
     // Those heard from lately, each tried in turn while one is not there.
-    let connected: Vec<Machine> = (machines().into_iter())
-        .filter(|machine| machine.open && up(&machine.name))
+    let connected: Vec<Machine> = (machines_in(dir).into_iter())
+        .filter(|machine| machine.open && up_in(dir, &machine.name))
         .collect();
     if connected.is_empty() {
         return Err("no machine linked here is connected".into());
@@ -1425,6 +1432,7 @@ pub fn open(target: &str) -> Result<String, String> {
         }
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_owned();
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1447,12 +1455,12 @@ pub fn open(target: &str) -> Result<String, String> {
             } else {
                 payload.as_ref().unwrap().clone()
             };
-            match runtime.block_on(call_admitted(&machine.name, "open", msg, None, None)) {
+            match runtime.block_on(call_in(&dir, &machine.name, "open", msg, None, None)) {
                 Ok(_) => {
                     let _ = tx.send(Ok(Ok(machine.name)));
                     return;
                 }
-                Err(("not_connected", detail)) => why = detail,
+                Err(("not_connected", _)) => why = format!("{} is not connected", machine.name),
                 Err((_, detail)) => {
                     let _ = tx.send(Err(detail));
                     return;
@@ -4873,6 +4881,31 @@ mod tests {
         // Should it reach the machine yet, it is not to run.
         let cancel = lab.machine.recv().await.unwrap().unwrap().0;
         assert_eq!(cancel.value, json!({"id": 1, "cancel": true}));
+    }
+
+    #[test]
+    fn a_click_on_a_machine_not_connected_says_only_that() {
+        let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
+        private(&dir).unwrap();
+        std::fs::write(dir.join("mac.json"), r#"{"open": true}"#).unwrap();
+        assert_eq!(
+            open_in(&dir, "https://example.org/"),
+            Err("no machine linked here is connected".into())
+        );
+        // Heard from lately, but nothing serves its socket: why, and when
+        // it last was, are the link's to tell, not this click's.
+        std::fs::write(dir.join("mac.sock"), "").unwrap();
+        std::fs::write(dir.join("mac.seen"), now_ms().to_string()).unwrap();
+        let (_, detail) = not_connected(&dir, "mac");
+        assert_eq!(
+            detail,
+            "mac is not connected; it was last connected just now"
+        );
+        assert_eq!(
+            open_in(&dir, "https://example.org/"),
+            Err("mac is not connected".into())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

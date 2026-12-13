@@ -2959,6 +2959,7 @@ impl Part {
 /// ([`Bot::summary_setup`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterTurn {
+    pub bot_id: i64,
     pub turn: i64,
     pub base: Option<i64>,
     pub setup: u64,
@@ -3094,6 +3095,8 @@ type CatchUpRow = (
 /// budget however long the backlog is.
 #[derive(Debug)]
 pub struct CatchUp {
+    bot_id: i64,
+    base: Option<i64>,
     head: i64,
     previous_cut: i64,
     /// The head's bytes, and the bytes and depth before the previous cut,
@@ -9202,6 +9205,8 @@ impl Database {
             || head_depth - depth_before > max_items
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -9358,6 +9363,8 @@ impl Database {
                 > max_items as usize
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -9469,9 +9476,21 @@ impl Database {
     /// budget goes unread, up to the next prompt. Nothing when the step
     /// takes nothing off the view ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
-        let bot = self.inspect(name)?;
-        if walk.next.is_some() || bot.head != Some(walk.head) {
+        if !walk.done() {
             return fail("compaction_walk_incomplete");
+        }
+        let bot = self.inspect(name)?;
+        if bot.bot_id != walk.bot_id || bot.status == "deleting" || bot.compaction != walk.base {
+            return fail("compaction_stale");
+        }
+        if bot.head != Some(walk.head) {
+            // A post-turn walk yields between pieces. Only an extension
+            // of this same history can be overtaken by ordinary work.
+            return fail(if self.in_lineage(bot.head, walk.head)? {
+                "compaction_history_advanced"
+            } else {
+                "compaction_stale"
+            });
         }
         let CatchUp {
             totals: (head_total, before, depth_before, thinking_before),
@@ -9789,11 +9808,13 @@ impl Database {
             return fail_with("compaction_stale", "the bot is being deleted");
         }
         if let Some(ended) = ended
-            && (bot.compaction != ended.base || bot.summary_setup() != ended.setup)
+            && (bot.bot_id != ended.bot_id
+                || bot.compaction != ended.base
+                || bot.summary_setup() != ended.setup)
         {
             return fail_with(
                 "compaction_stale",
-                "another summary, model, or summarizer replaced the one this was planned for",
+                "another bot, summary, model, or summarizer replaced the one this was planned for",
             );
         }
         if let Some(head) = bot.head
@@ -12999,15 +13020,28 @@ impl Database {
         event(&self.conn, &bot.name, Some(turn), "retry", data)?;
         Ok(())
     }
+    /// Turn ids outlive event pruning and are never reused. A deletion
+    /// removes the bot's turns before its name is free. A late outcome
+    /// belongs to neither a deleting bot nor a replacement of that name.
+    /// For a still-owned turn, return whether it is the current one.
+    fn summary_owner(&self, bot: &str, turn: i64) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT b.running_turn IS ?2 FROM turns t JOIN bots b ON b.name=t.bot
+                 WHERE t.id=?2 AND b.name=?1 AND b.status!='deleting'",
+            )?
+            .query_row(params![bot, turn], |r| r.get(0))
+            .optional()?)
+    }
     /// A summary that did not apply, as `turn`'s event: the turn it ran
     /// in, or the one it was started after, which may have ended since.
     /// Its turn's `turn_finished` says so when it was that turn's last
     /// summary.
     pub fn compaction_failed(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         // The bot keeps its newest failure if it was a refusal, apart from
         // events that retention prunes, so pruning never asks again for a
         // summary that would be refused again.
@@ -13016,7 +13050,7 @@ impl Database {
         event(&tx, bot, Some(turn), "compaction_failed", data)?;
         tx.prepare_cached("UPDATE bots SET refused_summary=? WHERE name=?")?
             .execute(params![refused, bot])?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;
@@ -13025,13 +13059,12 @@ impl Database {
     /// A summary started after `turn` that came to nothing without
     /// failing, as that turn's event, with its `reason`.
     pub fn compaction_skipped(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         let tx = self.conn.savepoint()?;
         event(&tx, bot, Some(turn), "compaction_skipped", data)?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;

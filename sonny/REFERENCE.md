@@ -177,6 +177,17 @@ picking the main window's own agent goes back to the conversation, the
 pane put aside for Ctrl+]. A side
 chat keeps to its agent, and `/new` is for the main window only.
 
+While the window goes to another agent, the screen you left stays until
+the other agent's conversation is read and drawn. Past half a second the
+line above the composer says `reading…`. Type meanwhile and that line
+names where the words will go, `reading shop.lead…`, its time after two
+seconds, and the words are in the composer, unsent. Enter there sends
+nothing and says `not sent yet: shop.lead is still being read`; once the
+other agent's window draws, the words are in its composer and Enter sends
+them. Esc goes back, the words kept for that agent.
+
+![Typing during a switch: the old conversation stays, the line above the composer says reading shop.lead… 3s, the words in the composer](../docs/sonny/switch-typing-dark-100.png)
+
 ![The pane after /switch tally.docs typed in it: its title docs ↗ with ← back, the docs task's conversation under it](../docs/sonny/pane-switch.png)
 
 ![shop.refunds clicked in shop.webhooks in the pane: refunds in its place, ‹ back to webhooks](../docs/sonny/pane-link-in-place.png)
@@ -190,7 +201,7 @@ chat keeps to its agent, and `/new` is for the main window only.
 Press `/projects` (or `←` on an empty composer) to browse all projects in place, with the side pane previewing the selected project's agents:
 
 - Rows stay in stable title order; nested projects indent beneath parent folders; projects inactive for 7+ days fold into `▸ N idle projects`.
-- A muted `superlead` or `superfan` beside the title shows the selected lead profile. The label gives way to the name and counts on a narrow screen. An untitled named lead reads `shop superfan ops`; its name is still `shop.lead.ops`.
+- A muted `superlead` or `superfan`, two spaces after the title or name, shows the selected lead profile. It is never part of the name: an untitled named lead reads `shop lead ops  superfan`. On a narrow screen it gives way first, then the counts, then the title is cut. An ordinary lead shows no role.
 - A project is a folder's own lead (`shop.lead`). A folder's other leads (`shop.lead.billing`), whatever made them, are listed apart under `▸ N other leads`, between the projects and the idle fold; folded by default, opened and closed like the idle fold, with those quiet for 7+ days folded inside it to `▸ N idle leads`.
 - **Keys:** `↑`/`↓` select, `Enter`/`→` open lead, `←` jump to parent project, `Ctrl+F` filter, `Esc` return.
 - **Pinned agents:** `/pin` in any agent's window (or `p` on a project's row, or on an agent picked in the pane's list) pins it at the top of Projects, numbered; `←` then its number (`1`–`9`) opens it from anywhere. The same again unpins; nine at most.
@@ -199,7 +210,7 @@ Press `/projects` (or `←` on an empty composer) to browse all projects in plac
   - `→` (or `Tab`): move keyboard focus to the side pane (`←` returns from page 1).
   - `Alt+N` (or click `← ? N` in the footer): jump to the next agent needing your approval or answer across **any** project, landing on its card.
 
-![Projects at 44 and 24 columns: Efficiency keeps its count when the superfan label no longer fits](../docs/sonny/projects-lead-roles.png)
+![Projects at 44 and 24 columns: each role a muted word after its name, shop lead ops  superfan among the other leads; at 24 Efficiency keeps its count when its role no longer fits](../docs/sonny/projects-lead-roles.png)
 
 ![Projects at 150, 120, 60 and 44 columns: a superlead with two projects under it, a third outside it, four idle projects folded; the pane shows the picked project's agents where there is room](../docs/sonny/projects-projects.png)
 
@@ -416,23 +427,31 @@ or existing project at the launch location. Explicit destinations, existing
 installs, scripts and ACP skip the choice. Running `sonny setup` first is still
 a separate path: it doesn’t make a project.
 
-“One workspace” asks for an existing projects folder, not home, a checkout,
-an existing project or a task folder. Check the resolved path and name before
-confirming. Sonny creates the folder’s first lead with the `superlead` profile
-and writes `.agents/project.toml`. It saves `[sonny] opens` only after verifying
-the lead. It doesn’t import projects, claim their folders, or add source feeds.
-The built-in Superlead follows its direct child leads and all existing and
-newly added sources by default, including those outside the workspace.
-That’s coverage of sources, not every event from each one. Your filters
-and exclusions still apply. The picker itself adds no subscriptions.
-Leads start broadly within their remit and use what proves useful to refine
-filters. They ask before creating a source and when uncertainty, scope or
-cost calls for a decision. Roots in the same store do not isolate work,
-memory or sources. “Folder by folder”
-keeps the default above. Cancel at either destination picker before confirming
-and no setup runs; later provider setup saves its own choices as usual.
+It is setup’s first steps, drawn by setup’s own picker after its welcome,
+one question a step:
 
-![Confirm the Superlead’s folder and see what it follows before creating it](../docs/sonny/onboarding-check.png)
+1. **Where should Sonny start?** “One workspace” (a superlead for your
+   projects, recommended) or “Folder by folder” (a lead where you run sonny).
+2. **Projects folder**, after One workspace: type an existing folder that
+   holds your projects, not home, a checkout, an existing project or a task
+   folder. One that can’t be used is said on the muted row under it, after a
+   red `✗` (`~/Cod is not there`), and Enter does nothing. Folder by folder
+   from home asks for one project’s folder the same way; anywhere else it
+   asks none.
+3. **Start in ~/Code?** “Create the superlead” (or “Create the lead”), with
+   what it writes, `~/Code/.agents/project.toml`, beside it, or “Go back”.
+   One muted line under it, for a workspace: every project shares one store,
+   so folders are not private.
+
+Esc on step two or three goes back one step; on step one it closes. Nothing
+is written before step three, so closing sets nothing up; later provider
+setup saves its own choices as usual. Sonny creates the folder’s first lead
+with the `superlead` profile, writes `.agents/project.toml`, and saves
+`[sonny] opens` only after verifying the lead. It doesn’t import projects,
+claim their folders, or add source feeds; what the superlead follows is
+under [profiles](#profiles-for-leads-and-tasks). “Folder by folder” keeps the default above.
+
+![The three first-launch steps at 100, 60 and 44 columns: where to start, the projects folder, then what will be written](../docs/sonny/setup-first-3-confirm-dark.png)
 
 **Interactive & scripted `sonny setup`:**
 
@@ -477,13 +496,17 @@ images, realtime) and dated snapshots of a listed name are left out, and
 Bedrock's global inference profiles come first. A provider that will not
 list says how to fix it (`aws sso login --profile NAME` for an expired AWS
 session). Only the exact saved model is marked current. If it isn’t listed,
-or no model remains after filtering, Enter reads again instead of switching
-models. Pick a listed row or type a full `PROVIDER/MODEL` to use that exact
-ID. Esc clears typed text first, then cancels. Keeping the provider and
+a muted phrase beside the title says so (`lab/alpine is not listed`), a last
+row, `Read the list again`, is marked first so Enter reads the list again
+instead of switching models, and the keys say what Esc does:
+`esc keep lab/alpine`. With no model left after filtering, `No agent models
+are listed.` and the same row. Pick a listed row, or type on the composer
+row (`› type to narrow, or PROVIDER/MODEL`) a full `PROVIDER/MODEL` to use
+that exact ID. Esc clears typed text first, then cancels. Keeping the provider and
 cancelling the model picker leaves the config unchanged; changes already
 confirmed for a provider are kept.
 
-![Setup with a saved model missing from the list](../docs/sonny/setup-model-missing.png)
+![Setup with a saved model missing from the list, at 100, 60 and 44 columns](../docs/sonny/setup-model-missing-dark.png)
 
 The pick is kept as `model`, and a new
 `config.toml` starts with comments saying what each setting does. Setup
@@ -642,6 +665,8 @@ Review each task's diff before marking work ready to land.
 
 `superlead` coordinates projects under an umbrella folder. Choosing it includes watching direct child leads and following **every existing and newly added source**. That means coverage of all sources, not every event. The Superlead refreshes its follow as the lists change, keeping your filters and exclusions. Otherwise a lead watches another lead only at your request.
 
+The first launch’s One workspace makes one: for `~/Code` it is `Code.lead · ~/Code`, the folder’s first lead. It follows its direct child leads and every current and future source, including those outside the folder; your filters and exclusions still apply. Its projects share one store, so separate folders don’t keep private work apart. `sonny .` opens the local folder’s lead instead.
+
 `superfan` is a lead for one recurring outcome that crosses projects and lacks a standing owner. It checks findings a second way, brings evidence to the responsible lead and verifies whether a change helped. It gets no extra authority or automatic cross-project subscriptions. For a one-off investigation, use a task.
 
 **New Superfan project.** Give it a dedicated folder. Before opening Sonny there, create `.agents/project.toml` with a unique project name:
@@ -689,6 +714,11 @@ and a project file names it for its lead:
 | --- | --- | --- |
 | The profile a lead runs as | `[sonny] lead_profile` | `profile` |
 | The profile every other agent is told | `[sonny] task_profile` | `task_profile` |
+
+The built-in lead owns the result even after handing work to a task.
+It checks the evidence, follows up on stalled reviews and verifies what
+landed. Tasks report what they tested or measured and what remains.
+Permission to publish doesn't authorize a merge or deletion.
 
 Both `superfan` and `superlead` build on `lead`. Leads start broadly
 within their remit and filter or drop signals based on what actually
@@ -800,7 +830,7 @@ When opened inside **Rex**, **Herdr**, or **cmux**, Sonny gives each project one
 - **Tab cap (`most_task_tabs = 32`):** Past the limit, Sonny closes the least-recently-used tab—never closing unread, failed, or needs-you tabs (`~/.agent/sonny/used/`, `held/`, `aside/`).
 - **Active terminal tracking:** Agents act in whichever terminal window you last interacted with (`~/.agent/sonny/places`; agents query this via `sonny where`). Use `--rex-host HOST` for remote Rex or `--no-layout` to disable multiplexer integration.
 - **Multiplexer details:**
-  - **Rex:** An automatic tab title follows the full agent name, including after Projects or `/switch`. It says **Sonny Sky** for `sonny sky` or while `/sky` is showing, then returns to the agent. Rex chooses which program titles and icons to display. A custom tab name can take precedence; clear it in Rex to return to automatic titles. Sonny sends [program status](https://www.superlogical.com/rex/docs/build/program-status#keys) (OSC 7501, `app=sonny`) separately from the title (OSC 2) and the resume command (OSC 7577). The app identifier can help Rex choose an icon, but does not supply artwork.
+  - **Rex:** An automatic tab title is the agent's state mark, then its full name (`? calc.halves`, `● calc.halves`, `○ calc.halves`), with no state word; the mark comes first so a tab cut short still shows it. It follows the agent after Projects or `/switch`, and is written only when it changes. It says **Sonny Sky** for `sonny sky` or while `/sky` is showing, then returns to the agent. Rex chooses which program titles and icons to display. A custom tab name can take precedence; clear it in Rex to return to automatic titles. Sonny sends [program status](https://www.superlogical.com/rex/docs/build/program-status#keys) (OSC 7501, `app=sonny`) separately from the title (OSC 2) and the resume command (OSC 7577). The app identifier can help Rex choose an icon, but does not supply artwork.
   - **Herdr:** Registers each agent via `herdr pane report-agent` (`Sonny: NAME`), supports `herdr agent wait`/`prompt`, and restores the exact bot on Herdr restart.
   - **cmux:** Emits OSC 7501/777 sidebar status and notifications, sets `cmux surface resume set` for relaunch recovery. Enable **Settings → Automation → Automation mode** in cmux so daemon-hosted agents can control cmux tabs.
 - **Skills:** Sonny installs `rex-windows`, `herdr-panes`, or `cmux-tabs` for detected multiplexers.
@@ -1298,7 +1328,8 @@ Press `Ctrl+V` to paste a clipboard image, or drag/paste an image file path; att
 **Web links on another computer.** For an ordinary click on an HTTP or
 HTTPS link, Sonny runs the program named by `BROWSER` with the URL as
 its only argument. Use one executable name or path, not a shell command.
-If it fails, Sonny shows the error instead of opening the link on the host.
+If it fails, the status row says so, as `✗ could not open the link:
+BROWSER exited 7`, instead of opening the link on the host.
 With `BROWSER` unset or empty, the usual system or headless route applies.
 File previews and the terminal's own link gesture are separate.
 
@@ -1526,7 +1557,7 @@ reviewer = "model"      # model, you, or none (refuse without asking)
 
 ### `/status` — Project task monitor
 
-Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, low `/tmp` space or inodes, unseen `/background` failures).
+Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, disk pressure, low temporary space or inodes, unseen `/background` failures).
 
 **Universal state marks** (used consistently across `/status`, `/switch`, `/projects`, `/sky`, rosters, and the footer):
 
@@ -1955,7 +1986,16 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   folder every agent's commands share with under a tenth of its space or
   inodes left (`temp folder /tmp: 3% inodes left`, from the daemon's
   `stats`, read every 30 seconds), and how many of `/background`'s
-  failures you have not seen yet. When all is well it
+  failures you have not seen yet. It also shows [disk pressure](../docs/LOOKOUT.md#disk-pressure)
+  once per affected volume, refreshing available bytes every 30 seconds
+  while open. Rows arrive independently. The last warning stays visible
+  until the current scan finishes. A disk warning replaces the same temporary space warning,
+  never an inode warning. Only Sonny reads `[sonny.disk]` watermarks;
+  invalid settings show up here, without affecting Agent. Nothing is removed.
+
+  ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
+
+  When all is well it
   says nothing; the lookout's own line is in `/background`. Each Sonny start keeps the reviewer again on its own binary
   and build, with the model it has, so an upgrade restarts it with the
   lookout and the tool host.
@@ -2279,9 +2319,10 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   an hour ago when not said); Esc leaves it, and a daemon that goes is
   followed again once it is back.
 
-  In live Sky, `efficiency superfan` and `studio superlead` show which
-  profile is selected without renaming either agent. In a crowd or a
-  narrow list, the shorter `lead` can take its place. Other profiles,
+  In live Sky's list, a muted `superfan` or `superlead` two spaces after
+  the name (`efficiency lead  superfan`, `studio lead  superlead`) shows
+  which profile is selected; a list too narrow for it shows the name
+  alone. A star shows its name alone, never a role. Other profiles,
   unknown roles and replays keep the ordinary labels. Use `/status` for
   custom profiles. Reopen Sky after editing an idle project's settings;
   Sky doesn't poll project files. If another client changes or clears
@@ -2561,7 +2602,10 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   ![With NO_COLOR, each bar is the quote's muted mark](../docs/sonny/project-colors-no-color.png)
 - Over SSH with no display and no `BROWSER`, what Sonny would open (a
   link, a file, the page) is copied instead, so it doesn't start on the
-  remote machine's screen.
+  remote machine's screen. With a linked machine that opens, it goes
+  there; when that machine is not connected, the status row says only
+  that, as `mac is not connected; copied https://…`, and `sonny link`
+  says why.
 
 </details>
 
@@ -2741,6 +2785,7 @@ agents' new tools are answered. `/background` says when no tool host runs, as
   - `words` *(default)*: Only your messages, agent replies, questions, and failures.
   - `steps`: Adds concise clickable rows for coordination, plans, memory, automations, and folded lookout gaps (`Ctrl+O` expands/collapses all folds).
   - `verbose` (or `/verbose`): Shows every tool call and diff.
+- **Status row or conversation:** the status row above the composer says what just happened, because of you or around you, and leaves on its own. The conversation holds only the chat's record, what was said and what a turn set going: a line belongs there if it would make sense tomorrow at that place in the chat. Something still true after the next notice is a state, drawn where that thing lives; a notice says only that it began.
 - **Reply hints:** `↳` above a reply shows what woke the turn (agent, lookout, `↻` automation, workflow); `└` below shows tasks started/messaged or active workflows. Waiting messages show `›↪` (steer) or `›⋯` (queued); attached notes appear as `📎 From AGENT ▸` once read.
 
 <details>
@@ -2967,6 +3012,7 @@ defined further on, waits until it can be drawn as it will stay.
 
 - **Column width:** Conversation stays at `text_width = 100` columns (set `0` for full width) so replies remain comfortable to read while leaving room for the side pane.
 - **Selection & scroll:** Drag to select and copy unwrapped text, double-click word, triple-click line, mouse wheel to scroll back (`Home`/`End` or `PgDn` jump to start/bottom; `Ctrl+F` searches conversation; `Ctrl+L` redraws).
+- **Catching up:** When you return to a conversation, including through Projects or `/switch`, a muted rule, `── new ───`, as wide as the conversation's text, marks the first reply after your last viewing position. The same line marks the first reply that came in while you were scrolled up. It uses the blank line above the reply. It never scrolls for you. If the line is above the screen, scroll up to it.
 - **Rich file pane:** Clicking any file path (`src/main.rs:120`), directory, image, Mermaid diagram, or HTML fence opens it beside the chat with syntax highlighting, git status markers, rendered Markdown/math, and browser-style history (`Ctrl+[` / `Ctrl+]`, `←`/`→`).
 - **Focus switching:** `Ctrl+\` (or `Tab` on an empty composer) toggles focus between chat and pane.
 
@@ -2985,15 +3031,32 @@ flipping between the two).
 
 ![A reply at text_width = 0 filling a 170-column window, as Claude Code's does](../docs/sonny/text-width-0.png)
 
+![A conversation with the muted new line above the first reply since the last visit](../docs/sonny/first-unseen-dark-100.png)
+
+The line stays put during a visit. It marks a display position, not a read
+receipt. Sonny remembers a reply only after a successful conversation
+draw with focus or recent input. Just opening a window, seeing a step or
+preview, or looking at a picker doesn't count. Once there's a position,
+showing a newer reply doesn't skip an unseen one above it.
+
+The first visit sets a baseline. If Sonny can't establish the boundary
+from the pages already loaded, or the gap is occupied, it leaves the line
+out rather than guessing. A position is local to the store and agent,
+including the particular incarnation of a reused name. It's kept beside
+the store in `<store>.read-positions/` as a history node number, not a
+copy of the conversation. No agent is notified.
+
 The composer sits on the same
 tinted band as your messages, a row of it above and below the words, so it stays
 apart from the conversation in any theme and what you write looks as it will once
 sent; without colour (`NO_COLOR`) a rule above it does the same. The footer sits
 under the band and keeps to the same column, so its right edge is the band's. The conversation is Sonny's
 to draw, so it rewraps when the window changes size and the wheel scrolls
-it, older messages loading as you go past the first; rows that arrive
-while you have scrolled back leave the view still, and PgDn or Enter
-takes you back to the latest. Copying needs no key held:
+it, older messages loading as you go past the first. While you read
+back, the first row stays put as a reply streams, a live block grows
+below it or you type another line. Scroll or page down to the bottom,
+press End with an empty composer or send a message to follow the reply again.
+Copying needs no key held:
 a drag selects and copies when you let go, a double click takes a word and
 a triple click its line, Ctrl+C copies a selection instead of
 interrupting, and Esc clears it. With the keys in the pane and nothing

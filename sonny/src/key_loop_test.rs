@@ -13,6 +13,7 @@ const HELD: Duration = Duration::from_secs(5);
 /// what the row under the cursor said left of the cursor, which is what
 /// the composer shows typed.
 struct Probe {
+    first_draw: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
     screen: ratatui::backend::TestBackend,
     frames: Arc<Mutex<Vec<(Instant, String, String)>>>,
 }
@@ -51,6 +52,9 @@ impl Backend for Probe {
     where
         I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
     {
+        if let Some(before) = self.first_draw.take() {
+            before()?;
+        }
         let Ok(()) = self.screen.draw(content);
         Ok(())
     }
@@ -180,7 +184,7 @@ async fn held_daemon_for(
             let (read, write) = stream.into_split();
             let write = Arc::new(tokio::sync::Mutex::new(write));
             let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL,
-                "providers": {}});
+                "store": {"identity":"held-store"}, "providers": {}});
             (write.lock().await)
                 .write_all(format!("{ready}\n").as_bytes())
                 .await
@@ -254,7 +258,6 @@ fn window(client: Arc<Client>, socket: PathBuf) -> App {
         embedded: false,
         window_place: None,
         lead: project::Pick::Last,
-        send: None,
         draft: None,
         reopened: false,
         updated_from: None,
@@ -328,6 +331,7 @@ async fn typing_and_scrolling_never_wait_on_a_daemon_that_holds_every_answer() {
     app.older = Some(1);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -482,6 +486,7 @@ async fn stream_behind_a_held_read(
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -687,6 +692,7 @@ async fn typing_never_waits_on_a_page_the_browser_is_slow_to_draw() {
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -798,6 +804,7 @@ async fn letters_already_waiting_are_one_frame_and_land_in_order() {
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(400, 30),
         frames: frames.clone(),
     };
@@ -991,6 +998,7 @@ async fn the_switch_list_reads_from_the_key_and_a_failure_shows_in_its_place() {
     assert_eq!(agents.chosen().as_deref(), Some("calc.fix"));
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -1032,7 +1040,8 @@ async fn a_key_while_going_to_another_agent_is_not_an_act_on_this_window() {
     // `/switch NAME` may read still shows.
     assert_eq!(app.acted, acted);
     assert!(app.input.is_empty());
-    assert_eq!(app.typed_ahead.len(), 1);
+    assert!(app.typed_ahead.is_empty());
+    assert!(app.lookup.as_ref().unwrap().visible());
     assert!(app.switching_to.is_some());
     // Esc stays here, and what was typed for the other agent goes.
     app.key(key(KeyCode::Esc)).await;
@@ -1053,23 +1062,14 @@ async fn keys_typed_while_going_to_another_agent_go_with_the_window() {
     for c in "ⓚⓔⓟⓣ".chars() {
         app.key(key(KeyCode::Char(c))).await;
     }
-    tell.send(Switching::To("calc.fix".into())).unwrap();
+    tell.send(Switching::To("calc.fix".into(), Some(22)))
+        .unwrap();
     app.switch_came();
     assert_eq!(app.switch_to.as_deref(), Some("calc.fix"));
-    assert!(app.quit && app.typed_ahead.is_empty());
-    // Other tests share the hand-over: only these keys are taken.
-    let mut left = KEYS_LEFT.lock().unwrap();
-    let ours: String = (left.iter())
-        .filter_map(|event| match event {
-            Event::Key(pressed) => match pressed.code {
-                KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c) => Some(c),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    left.retain(|event| !matches!(event, Event::Key(pressed) if matches!(pressed.code, KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c))));
-    assert_eq!(ours, "ⓚⓔⓟⓣ");
+    assert!(app.quit);
+    let drafts = switch_draft::Drafts::leaving(&mut app, "calc.fix");
+    assert!(app.typed_ahead.is_empty());
+    assert_eq!(drafts.queued_text(), "ⓚⓔⓟⓣ");
 }
 
 /// In a pane, the agent `/switch NAME` finds opens in another program's
@@ -1087,7 +1087,8 @@ async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
         app.key(key(KeyCode::Char(c))).await;
     }
     app.key(key(KeyCode::Enter)).await;
-    tell.send(Switching::To("calc.fix".into())).unwrap();
+    tell.send(Switching::To("calc.fix".into(), Some(22)))
+        .unwrap();
     app.switch_came();
     assert!(app.switching_to.is_none() && app.switch_to.is_none());
     assert!(
@@ -1100,45 +1101,918 @@ async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
         .retain(|asked| asked != "calc.fix");
 }
 
-/// `/switch NAME` that finds no such agent leaves the window where it was,
-/// and what was typed meanwhile is typed here, in order.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keys_typed_while_a_switch_fails_are_typed_here() {
+/// One poll through the real switch race, while the writer of the next
+/// chunk still owns it. No scheduling delay is evidence of a paint.
+async fn still_opening<F: Future>(mut waiting: std::pin::Pin<&mut F>) {
+    std::future::poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_edit_and_mute_land_before_the_second_chunk_even_on_failure_or_escape() {
+    for end in ["open", "short", "cancel"] {
+        let (client, _events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.bot = "alpha.lead".into();
+        source.input.set("alpha-kept");
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        source.next_id = Some(22);
+        source.switch_picked("beta.lead".into());
+        assert!(source.quit);
+        let mut drafts = switch_draft::Drafts::leaving(&mut source, "beta.lead");
+        let mut destination = window(client.clone(), socket);
+        destination.bot = "beta.lead".into();
+        destination.recipient = switch_draft::Identity::new(client.identity(), Some(22));
+        assert_eq!(drafts.expected(), destination.recipient);
+        assert_eq!(drafts.store(), Some("held-store"));
+        let (last, rest) = tokio::sync::mpsc::channel(1);
+        destination.page = Some(Some(History {
+            after: 0,
+            every: false,
+            older: None,
+            nodes: (1..=DRAW_CHUNK as i64 + 1).collect(),
+            turns: HashMap::new(),
+            page: Some(PageRead {
+                rest: Some(rest),
+                ..Default::default()
+            }),
+        }));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::new(Probe {
+            first_draw: None,
+            screen: ratatui::backend::TestBackend::new(100, 30),
+            frames: frames.clone(),
+        })
+        .unwrap();
+        let mutes = std::cell::Cell::new(0);
+        let (keys, receive) = tokio::sync::mpsc::unbounded_channel();
+        let got = {
+            let load = async {
+                destination.draw_newest().await;
+                destination.confirm_history()
+            };
+            let draw = |opening: &switch_draft::Opening| {
+                opening.paint(terminal.backend_mut()).unwrap();
+                Ok(())
+            };
+            let waiting = drafts.during(load, receive, draw, || mutes.set(mutes.get() + 1));
+            tokio::pin!(waiting);
+            still_opening(waiting.as_mut()).await;
+            assert!(frames.lock().unwrap().is_empty());
+            keys.send(Event::Paste("guarded".into())).unwrap();
+            keys.send(key(KeyCode::F(9))).unwrap();
+            keys.send(key(KeyCode::Enter)).unwrap();
+            still_opening(waiting.as_mut()).await;
+            assert_eq!(mutes.get(), 1);
+            let echo = screen_now(&frames);
+            assert!(
+                echo.contains("beta.lead")
+                    && echo.contains("› guarded")
+                    && !echo.contains("alpha-kept")
+            );
+            if end != "cancel" {
+                last.send((Vec::new(), end == "short")).await.unwrap();
+            }
+            if end == "short" {
+                still_opening(waiting.as_mut()).await;
+                let failed = screen_now(&frames);
+                assert!(failed.contains("could not read") && failed.contains("› guarded"));
+            }
+            if end != "open" {
+                keys.send(key(KeyCode::Esc)).unwrap();
+                keys.send(Event::Paste("!".into())).unwrap();
+                keys.send(key(KeyCode::Enter)).unwrap();
+            }
+            waiting.await.unwrap()
+        };
+        if let Some(((), mut arriving)) = got {
+            assert_eq!(end, "open");
+            let mut keys = arriving.keys.take().unwrap();
+            destination.drafts = drafts;
+            assert!(arriving.land(&mut destination, &mut keys));
+            assert_eq!(&*destination.input, "guarded");
+            assert!(keys.is_empty());
+        } else {
+            assert_ne!(end, "open");
+            if end == "cancel" {
+                // Drop the cancelled App as the ending runtime does.
+                assert!(last.is_closed());
+            }
+            assert_eq!(drafts.queued_text(), "alpha-kept!");
+        }
+        assert!(
+            destination.typed_ahead.is_empty()
+                && destination.writes.is_empty()
+                && destination.lane.is_none()
+        );
+        assert!(asked.lock().unwrap().iter().all(|(_, q)| !matches!(
+            q["op"].as_str(),
+            Some("submit" | "steer" | "approve" | "answer")
+        )));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_switch_in_the_first_batch_cannot_send_the_suffix_to_the_source() {
     let (client, mut events, _tell, asked, socket) =
-        held_daemon(Duration::from_millis(50), kept("A reply"), json!([])).await;
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
     let mut app = window(client, socket);
+    app.recipient = switch_draft::Identity::new(app.client.identity(), Some(11));
+    let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
-        frames: Arc::new(Mutex::new(Vec::new())),
+        frames: frames.clone(),
     })
     .unwrap();
+    let (keys, receive) = tokio::sync::mpsc::unbounded_channel();
+    app.input.set("/switch b");
+    for event in [
+        key(KeyCode::Enter),
+        key(KeyCode::Char('o')),
+        key(KeyCode::Char('k')),
+        key(KeyCode::Enter),
+    ] {
+        keys.send(event).unwrap();
+    }
+    let failed = async {
+        loop {
+            let shown = screen_now(&frames);
+            if shown.contains("already") && shown.contains("› ok") {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = app.run(&mut terminal, &mut events, receive) => panic!("left instead of holding the draft: {result:?}"),
+            () = failed => {}
+        }
+    }).await.unwrap();
+    assert!(
+        app.input.is_empty()
+            && app.typed_ahead.is_empty()
+            && app.lane.is_none()
+            && app.writes.is_empty()
+    );
+    assert!(asked.lock().unwrap().iter().all(|(_, q)| !matches!(
+        q["op"].as_str(),
+        Some("submit" | "steer" | "approve" | "answer")
+    )));
+}
+
+#[tokio::test]
+async fn escape_after_a_carry_is_ready_restores_the_source_and_only_defers_the_new_words() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut source = window(client.clone(), socket.clone());
+    source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+    source.input.set("source");
+    source.quotes.push(Quote {
+        said: "quoted".into(),
+    });
+    source.next_id = Some(22);
+    source.carry_draft = true;
+    let mut drafts = switch_draft::Drafts::leaving(&mut source, "beta.lead");
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let ((), mut arriving) = drafts
+        .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+        .await
+        .unwrap()
+        .unwrap();
+    send.send(Event::Paste("new".into())).unwrap();
+    send.send(key(KeyCode::Enter)).unwrap();
+    send.send(key(KeyCode::Esc)).unwrap();
+    let mut abandoned = window(client.clone(), socket.clone());
+    abandoned.drafts = drafts;
+    let mut keys = arriving.keys.take().unwrap();
+    assert!(!arriving.land(&mut abandoned, &mut keys));
+    assert!(abandoned.input.is_empty() && abandoned.quotes.is_empty());
+    let mut drafts = abandoned.drafts;
+    let (_keep, receive) = tokio::sync::mpsc::unbounded_channel();
+    let ((), mut returning) = drafts
+        .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+        .await
+        .unwrap()
+        .unwrap();
+    let mut back = window(client.clone(), socket);
+    back.drafts = drafts;
+    back.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+    let mut keys = returning.keys.take().unwrap();
+    assert!(returning.land(&mut back, &mut keys));
+    assert_eq!(&*back.input, "source");
+    assert_eq!(back.quotes[0].said, "quoted");
+    back.next_id = Some(22);
+    back.carry_draft = true;
+    let drafts = switch_draft::Drafts::leaving(&mut back, "beta.lead");
+    assert_eq!(drafts.queued_text(), "new");
+}
+
+/// A new lead's first message can be too long for an argument. It
+/// belongs to exactly the lead made, and after Esc is only a draft.
+#[tokio::test]
+async fn a_new_leads_first_message_can_only_act_on_the_confirmed_creation_receipt() {
+    for end in ["ready", "cancel", "replaced", "other-store", "early-escape"] {
+        let (client, _events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        let brief = "x".repeat(200_000);
+        let target = switch_draft::Identity::new(client.identity(), Some(22)).unwrap();
+        source.next_id = Some(target.id());
+        source.first_to = Some(switch_draft::First {
+            who: target.clone(),
+            text: brief.clone(),
+        });
+        source.switch_to = Some("new".into());
+        source.quit = true;
+        let mut other = window(client.clone(), socket);
+        other.bot = "new".into();
+        other.recipient = match end {
+            "replaced" => switch_draft::Identity::new(client.identity(), Some(33)),
+            "other-store" => switch_draft::Identity::new(Some("other"), Some(22)),
+            _ => Some(target),
+        };
+        if end == "early-escape" {
+            source.lookup = Some(switch_draft::Opening::new("new".into(), Default::default()));
+            source.stay_here();
+            assert!(source.first_to.is_none() && source.switch_to.is_none() && !source.quit);
+            source.next_id = Some(33);
+            assert_eq!(
+                switch_draft::Drafts::leaving(&mut source, "unrelated").queued_text(),
+                ""
+            );
+        } else {
+            let mut drafts = switch_draft::Drafts::leaving(&mut source, "new");
+            let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+            let ((), mut arriving) = drafts
+                .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+                .await
+                .unwrap()
+                .unwrap();
+            if end == "cancel" {
+                send.send(key(KeyCode::Esc)).unwrap();
+            }
+            other.drafts = drafts;
+            let mut keys = arriving.keys.take().unwrap();
+            assert_eq!(arriving.land(&mut other, &mut keys), end == "ready");
+            if end == "ready" {
+                assert!(other.lane.is_none() && other.writes.is_empty());
+                other.instruct = Some("new instructions".into());
+                other.configure_window();
+                assert!(other.first_to.is_none());
+            }
+            other.beside_done().await;
+        }
+        let asked = asked.lock().unwrap();
+        let sends: Vec<_> = asked.iter().filter(|(_, q)| q["op"] == "submit").collect();
+        if end == "ready" {
+            let writes: Vec<_> = asked
+                .iter()
+                .filter_map(|(_, q)| q["op"].as_str())
+                .filter(|op| matches!(*op, "configure" | "submit"))
+                .collect();
+            assert_eq!(writes, ["configure", "submit"]);
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].1["bot_id"], 22);
+            assert_eq!(sends[0].1["prompt"], brief);
+        } else {
+            assert!(sends.is_empty() && other.lane.is_none() && source.lane.is_none());
+        }
+    }
+}
+
+/// Send inside the backend, not before run(): the normal pre-draw drain
+/// has already happened. Neither a successful flush nor a failed first
+/// attempt can promote the buffered Enter to a submit.
+#[tokio::test]
+async fn a_switch_keeps_the_editor_through_the_first_successful_frame() {
+    let _switch = SWITCH_VOICE.lock().await;
+    for fail in [false, true] {
+        let (client, mut events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        source.next_id = Some(22);
+        let mut drafts = switch_draft::Drafts::leaving(&mut source, "other");
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        send.send(Event::Paste("pending".into())).unwrap();
+        let ((), mut arriving) = drafts
+            .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = arriving.keys.take().unwrap();
+        let mut target = window(client.clone(), socket);
+        target.bot = "other".into();
+        target.options.embedded = true;
+        target.recipient = switch_draft::Identity::new(client.identity(), Some(22));
+        target.drafts = drafts;
+        target.arriving = Some(arriving);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let during = send.clone();
+        let mut terminal = Terminal::new(Probe {
+            first_draw: Some(Box::new(move || {
+                during.send(key(KeyCode::Enter)).unwrap();
+                during.send(Event::Paste("xy".into())).unwrap();
+                during.send(key(KeyCode::Left)).unwrap();
+                during.send(key(KeyCode::Char('!'))).unwrap();
+                during.send(key(KeyCode::Enter)).unwrap();
+                if fail {
+                    return Err(std::io::Error::other("first draw failed"));
+                }
+                Ok(())
+            })),
+            screen: ratatui::backend::TestBackend::new(80, 24),
+            frames: frames.clone(),
+        })
+        .unwrap();
+        let shown = async {
+            while !screen_now(&frames).contains("pendingx!y") {
+                assert!(
+                    asked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|(_, q)| q["op"] != "submit"),
+                    "pre-frame Enter acted (failed draw: {fail})"
+                );
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = target.run(&mut terminal, &mut events, keys) => panic!("{result:?}"),
+                () = shown => {}
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(&*target.input, "pendingx!y");
+        assert!(target.typed_ahead.is_empty() && target.staged.is_empty());
+        assert_eq!(target.sending, 0);
+        target.key(key(KeyCode::Enter)).await;
+        target.beside_done().await;
+        let sends: Vec<_> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, q)| q["op"] == "submit")
+            .map(|(_, q)| (q["bot_id"].clone(), q["prompt"].clone()))
+            .collect();
+        assert_eq!(sends, [(json!(22), json!("pendingx!y"))]);
+    }
+}
+
+#[tokio::test]
+async fn escape_in_the_first_draw_cancels_the_carry_and_first_message_authority() {
+    let _switch = SWITCH_VOICE.lock().await;
+    for first in [false, true] {
+        let (client, mut events, _tell, asked, socket) =
+            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+        let mut source = window(client.clone(), socket.clone());
+        source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+        source.next_id = Some(22);
+        source.input.set("source");
+        source.input.select(2, 4);
+        source.quotes.push(Quote {
+            said: "quoted".into(),
+        });
+        let mut target = window(client.clone(), socket);
+        target.bot = "other".into();
+        target.options.embedded = true;
+        target.recipient = switch_draft::Identity::new(client.identity(), Some(22));
+        target.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "working".into(),
+            note: false,
+            effort: None,
+            acted: true,
+            paced: None,
+        });
+        assert!(target.tab_status().is_some() && target.told.is_none());
+        if first {
+            source.first_to = Some(switch_draft::First {
+                who: target.recipient.clone().unwrap(),
+                text: "brief".into(),
+            });
+        } else {
+            source.carry_draft = true;
+        }
+        let mut drafts = switch_draft::Drafts::leaving(&mut source, "other");
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        send.send(Event::Paste("draft".into())).unwrap();
+        let ((), mut arriving) = drafts
+            .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = arriving.keys.take().unwrap();
+        target.drafts = drafts;
+        target.arriving = Some(arriving);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::new(Probe {
+            first_draw: Some(Box::new(move || {
+                for code in [
+                    KeyCode::Backspace,
+                    KeyCode::Enter,
+                    KeyCode::Esc,
+                    KeyCode::Enter,
+                ] {
+                    send.send(key(code)).unwrap();
+                }
+                Ok(())
+            })),
+            screen: ratatui::backend::TestBackend::new(80, 24),
+            frames: frames.clone(),
+        })
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            target.run(&mut terminal, &mut events, keys),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(target.input.is_empty() && target.quotes.is_empty() && target.first_to.is_none());
+        assert!(target.told.is_none(), "the preview published a tab status");
+        assert!(target.lane.is_none() && target.start_job.is_none());
+        assert!(asked.lock().unwrap().is_empty());
+        if !first {
+            assert!(screen_now(&frames).contains("sourdraftce"));
+        }
+        let mut drafts = target.drafts;
+        let (_keep, receive) = tokio::sync::mpsc::unbounded_channel();
+        let ((), mut arriving) = drafts
+            .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+            .await
+            .unwrap()
+            .unwrap();
+        let mut keys = arriving.keys.take().unwrap();
+        source.drafts = drafts;
+        assert!(arriving.land(&mut source, &mut keys));
+        assert_eq!(&*source.input, "source");
+        assert_eq!(source.input.position(), (4, Some(2)));
+        assert_eq!(source.quotes[0].said, "quoted");
+        source.next_id = Some(22);
+        let saved = switch_draft::Drafts::leaving(&mut source, "other").queued_text();
+        assert_eq!(saved, if first { "briefdraf" } else { "draf" });
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_keeps_buffered_enter_closed_across_a_failed_first_frame() {
+    let (client, mut events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let store = socket.with_file_name("state");
+    let mut source = window(client.clone(), socket.clone());
+    source.options.store = store.clone();
+    source.recipient = switch_draft::Identity::new(client.identity(), Some(11));
+    let picture = attach::Picture {
+        media_type: "image/png",
+        data: vec![8, 9],
+    };
+    let made = picture.clone();
+    source.prepare(move || Ok(Some(made)));
+    source.all_ready().await;
+    let path = source.save_upgrade().unwrap().unwrap();
+    let mut target = window(client, socket);
+    target.options.store = store;
+    target.options.draft = Some(path.clone());
+    target.recipient = source.recipient.clone();
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        first_draw: Some(Box::new(|| Err(std::io::Error::other("first draw failed")))),
+        screen: ratatui::backend::TestBackend::new(80, 24),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    send.send(key(KeyCode::Enter)).unwrap();
+    let shown = async {
+        while !screen_now(&frames).contains("[Image #1]") {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5),async {
+        tokio::select!{
+            result=target.run(&mut terminal,&mut events,receive)=>panic!("left instead of restoring: {result:?}"),
+            ()=shown=>{}
+        }
+    }).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(target.pictures, vec![Some(picture)]);
+    assert!(target.typed_ahead.is_empty() && target.writes.is_empty() && target.lane.is_none());
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, q)| q["op"] != "submit")
+    );
+}
+
+#[tokio::test]
+async fn an_upgrade_recovers_a_late_refusal_before_the_snapshot() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let sent = app.message(
+        "refused".into(),
+        None,
+        (false, false),
+        &[],
+        Then::Composed {
+            typed: "refused".into(),
+            pictures: vec![],
+            answering: None,
+            quotes: vec![Quote {
+                said: "kept".into(),
+            }],
+        },
+    );
+    app.write(async move {
+        tokio::task::yield_now().await;
+        Wrote::Sent(vec![(sent, Err("late refusal".into()))])
+    });
+    app.finish_writes().await;
+    assert_eq!(&*app.input, "refused");
+    assert_eq!(app.quotes[0].said, "kept");
+    assert!(app.writes.is_empty() && app.lane.is_none() && asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recovery_has_priority_over_busy_or_reopen_status_and_names_the_whole_file() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.running = Some(Running {
+        turn: 1,
+        started: Instant::now(),
+        phase: "working".into(),
+        note: false,
+        effort: None,
+        acted: true,
+        paced: None,
+    });
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        first_draw: None,
+        screen: ratatui::backend::TestBackend::new(80, 24),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    app.send_waiting = Some(true);
+    app.prepare_upgrade_input();
+    assert!(app.send_waiting.is_none());
+    app.upgraded = true;
+    app.upgrade_problem = Some("upgrade paused: not enough room".into());
+    app.retry_upgrade = Some("updated-program".into());
+    let refresh = || Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+    app.key(refresh()).await;
+    assert!(!app.quit && app.reopen_on.is_none());
+    app.input.set("/margin");
+    app.key(key(KeyCode::Tab)).await;
+    app.key(key(KeyCode::Enter)).await;
+    app.send_waiting = Some(true);
+    app.prepared().await;
+    assert_eq!(&*app.input, "/margin");
+    assert!(app.send_waiting.is_none() && app.lane.is_none() && app.writes.is_empty());
+    app.draw(&mut terminal).unwrap();
+    let paused = screen_now(&frames);
+    assert!(
+        paused.contains("keep this window open") && !paused.contains("reopen this window"),
+        "{paused}"
+    );
+    assert!(paused.contains("ctrl+l retry upgrade") && paused.contains("› /margin"));
+    app.upgrade_visible = true;
+    app.key(Event::FocusLost).await;
+    app.key(Event::FocusGained).await;
+    app.key(Event::Resize(81, 24)).await;
+    assert!(!app.quit);
+    app.key(refresh()).await;
+    assert!(app.quit && app.retry_upgrade.is_none());
+    assert_eq!(app.reopen_on.take(), Some(PathBuf::from("updated-program")));
+    assert_eq!(&*app.input, "/margin");
+    app.quit = false;
+    app.upgraded = false;
+    let path = format!("/tmp/{}/state.draft-148-12345678", "a".repeat(110));
+    app.upgrade_problem = Some(format!("unbound draft: recover unsent words from {path}"));
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    assert!(
+        shown.contains("unbound draft") && shown.contains("esc back"),
+        "{shown}"
+    );
+    app.key(key(KeyCode::Esc)).await;
+    assert!(app.upgrade_problem.is_none() && !app.quit);
+    assert!(
+        shown.split_whitespace().collect::<String>().contains(&path),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_needs_a_new_refresh_after_each_failed_save_and_never_sends() {
+    let (client, mut events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut app = window(client, socket.clone());
+    app.options.store = socket.join("missing/state");
+    app.recipient = switch_draft::Identity::new(app.client.identity(), Some(12));
+    app.input.set("unsent");
+    app.reopen_on = Some("updated-program".into());
+    app.quit = true;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        first_draw: None,
+        screen: ratatui::backend::TestBackend::new(80, 24),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    send.send(ctrl('l')).unwrap();
+    let wait = async {
+        while !screen_now(&frames).contains("ctrl+l retry upgrade") {
+            tokio::task::yield_now().await;
+        }
+        send.send(key(KeyCode::Tab)).unwrap();
+        send.send(key(KeyCode::Enter)).unwrap();
+        send.send(key(KeyCode::Char('x'))).unwrap();
+        send.send(ctrl('l')).unwrap();
+        loop {
+            let retried = {
+                let kept = frames.lock().unwrap();
+                kept.iter()
+                    .any(|(_, _, whole)| whole.contains("retrying upgrade"))
+                    && kept.last().is_some_and(|(_, _, whole)| {
+                        whole.contains("unsentx") && whole.contains("ctrl+l retry upgrade")
+                    })
+            };
+            if retried {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5),async {
+        tokio::select!{
+            result=app.run(&mut terminal,&mut events,receive)=>panic!("lost drafts instead of retrying: {result:?}"),
+            ()=wait=>{}
+        }
+    }).await.unwrap();
+    assert_eq!(&*app.input, "unsentx");
+    assert!(app.reopen_on.is_none() && app.retry_upgrade.is_some() && !app.quit);
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, q)| q["op"] != "submit")
+    );
+    app.key(ctrl('c')).await;
+    assert!(app.input.is_empty() && !app.quit);
+    app.key(ctrl('c')).await;
+    assert!(app.quit);
+}
+
+#[tokio::test]
+async fn only_an_upgrade_carries_the_whole_terminal_and_never_an_action() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let store = socket.with_file_name("state");
+    let mut source = window(client.clone(), socket.clone());
+    source.options.store = store.clone();
+    let who = switch_draft::Identity::new(client.identity(), Some(11));
+    source.recipient = who.clone();
+    source.input.set("aβc");
+    source.input.select(3, 1);
+    source.quote("quoted");
+    source.begin_lookup("missing".into());
+    source
+        .lookup
+        .as_mut()
+        .unwrap()
+        .edit(Event::Paste("still here".into()));
+    source.stay_here();
+    source.begin_lookup("next".into());
+    source.next_id = Some(22);
+    source
+        .typed_ahead
+        .extend([Event::Paste("target".into()), key(KeyCode::Enter)]);
+    source.prepare_upgrade_input();
+    assert!(source.lookup.is_none() && source.switch_to.is_none());
+    let mut target = window(client.clone(), socket);
+    target.options.store = store.clone();
+    target.recipient = who;
+    let path = source.save_upgrade().unwrap().unwrap();
+    assert_eq!(&*source.input, "aβc");
+    assert!(path.exists());
+    // Reopening as the wrong agent must not consume the handoff.
+    target.recipient = switch_draft::Identity::new(client.identity(), Some(99));
+    assert!(target.restore_upgrade(&path).is_err());
+    assert!(target.input.is_empty() && path.exists());
+    target.recipient = source.recipient.clone();
+    let mut interrupted = window(client.clone(), target.options.socket.clone());
+    interrupted.options.store = store.clone();
+    interrupted.recipient = target.recipient.clone();
+    let first = interrupted.restore_upgrade(&path).unwrap();
+    assert!(target.restore_upgrade(&path).is_err());
+    drop(first); // no first frame: a retry can still recover the whole file
+    let installed = target.restore_upgrade(&path).unwrap();
+    assert!(path.exists());
+    assert_eq!(&*target.input, "aβc");
+    assert_eq!(target.input.selection(), Some(1..3));
+    assert_eq!(target.quotes, source.quotes);
+    assert!(target.lookup.is_none() && target.first_to.is_none() && target.switch_to.is_none());
+    assert!(target.lane.is_none() && target.writes.is_empty());
+    target.begin_lookup("missing".into());
+    let mut input = prompt::Prompt::default();
+    target.lookup.take().unwrap().insert_into(&mut input);
+    assert_eq!(&*input, "still here");
+    target.stay_here();
+    target.next_id = Some(22);
+    assert_eq!(
+        switch_draft::Drafts::leaving(&mut target, "next").queued_text(),
+        "target"
+    );
+    assert!(asked.lock().unwrap().is_empty());
+    installed.finish().unwrap();
+    assert!(!path.exists());
+    source.options.store = store.join("missing/state");
+    assert!(source.save_upgrade().is_err());
+    assert_eq!(&*source.input, "aβc");
+}
+
+#[tokio::test]
+async fn capacity_refusal_still_intercepts_enter_and_approval_keys_until_escape() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.recipient = switch_draft::Identity::new(app.client.identity(), Some(1));
+    app.input.set("source");
+    app.next_id = Some(2);
+    app.typed_ahead.push(key(KeyCode::Enter));
+    app.refuse_switch("other".into());
+    app.key(key(KeyCode::Char('y'))).await;
+    app.key(key(KeyCode::Enter)).await;
+    assert!(app.typed_ahead.is_empty() && app.switching_to.is_some());
+    assert!(app.switch_to.is_none() && app.lane.is_none() && app.writes.is_empty());
+    app.key(key(KeyCode::Esc)).await;
+    assert_eq!(&*app.input, "source");
+    assert!(app.switching_to.is_none() && app.next_id.is_none());
+    assert!(asked.lock().unwrap().iter().all(|(_, q)| !matches!(
+        q["op"].as_str(),
+        Some("submit" | "steer" | "approve" | "answer")
+    )));
+    app.next_id = Some(2);
+    assert_eq!(
+        switch_draft::Drafts::leaving(&mut app, "other").queued_text(),
+        "y"
+    );
+}
+
+/// Same backend and App drawing as a window on the PTY, including the
+/// handoff of the input receiver. No sleeps or clock budget decide safety.
+#[tokio::test]
+async fn first_edit_during_a_switch_is_unsent_until_a_fresh_key_in_the_new_window() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(Duration::ZERO, kept("A reply"), json!([])).await;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        first_draw: None,
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    let mut source = window(client.clone(), socket.clone());
+    source.bot = "alpha.lead".into();
+    source.input.set("keep this in alpha");
+    source.draw(&mut terminal).unwrap();
+    let baseline = terminal.backend().screen.buffer().clone();
+    source.switch_to = Some("beta.lead".into());
+    source.draw(&mut terminal).unwrap();
+    assert_eq!(terminal.backend().screen.buffer(), &baseline);
+
+    let mut pending = switch_draft::Opening::new("beta.lead".into(), Default::default());
+    pending.bottom = source.bottom_at;
+    pending.edit(key(KeyCode::Char('y')));
+    pending.paint(terminal.backend_mut()).unwrap();
+    // The old rows stay; the words are in the composer and the line above
+    // it names where they will go.
+    let echo = screen_now(&frames);
+    let old_rows = |shown: &str| shown.lines().take(20).collect::<Vec<_>>().join("\n");
+    assert_eq!(old_rows(&echo), old_rows(&screen_of(&baseline)));
+    assert!(
+        echo.contains("reading beta.lead…") && echo.contains("› y"),
+        "{echo}"
+    );
+    assert!(!echo.contains("keep this in alpha"), "{echo}");
+    pending.edit(Event::Paste("es".into()));
+    pending.paint(terminal.backend_mut()).unwrap();
+    pending.edit(key(KeyCode::Enter));
+    pending.paint(terminal.backend_mut()).unwrap();
+    let held = screen_now(&frames);
+    assert!(held.contains("not sent yet: beta.lead is still being read") && held.contains("› yes"));
+
+    let mut destination = window(client, socket);
+    destination.bot = "beta.lead".into();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    send.send(key(KeyCode::Char('!'))).unwrap();
+    send.send(key(KeyCode::Enter)).unwrap();
+    let kept = source.input.to_string();
+    source.lookup = Some(pending);
+    let mut drafts = switch_draft::Drafts::leaving(&mut source, "beta.lead");
+    let ((), mut arriving) = drafts
+        .during(async { Ok(()) }, receive, |_| Ok(()), || {})
+        .await
+        .unwrap()
+        .unwrap();
+    destination.drafts = drafts;
+    let mut keys = arriving.keys.take().unwrap();
+    assert!(arriving.land(&mut destination, &mut keys));
+    destination.draw(&mut terminal).unwrap();
+    assert!(screen_now(&frames).contains("› yes!"));
+    assert_eq!(kept, "keep this in alpha");
+    assert_eq!(&*destination.input, "yes!");
+    assert!(keys.is_empty() && destination.typed_ahead.is_empty());
+    assert!(destination.lane.is_none() && destination.writes.is_empty());
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, q)| q["op"] != "submit")
+    );
+    destination.key(key(KeyCode::Enter)).await;
+    destination.beside_done().await;
+    let sent: Vec<_> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, q)| q["op"] == "submit")
+        .map(|(_, q)| (q["bot"].clone(), q["prompt"].clone()))
+        .collect();
+    assert_eq!(sent, [(json!("beta.lead"), json!("yes!"))]);
+}
+
+/// A failed named lookup is not permission to type into, approve on,
+/// or submit to the agent behind it. The person can still see the words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_named_switch_keeps_input_out_of_the_source_and_its_actions() {
+    let (client, _events, _tell, asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Terminal::new(Probe {
+        first_draw: None,
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    })
+    .unwrap();
+    app.input.set("source");
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     app.switch_reading = Some((app.acted, false, told));
     app.switching_to = Some(("calc.gone".into(), Instant::now()));
-    for c in "ok".chars() {
-        app.key(key(KeyCode::Char(c))).await;
-    }
+    app.key(key(KeyCode::Char('y'))).await;
+    app.key(Event::Paste("es!".into())).await;
     app.key(key(KeyCode::Enter)).await;
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    assert!(
+        shown.contains("calc.gone") && shown.contains("› yes!"),
+        "{shown}"
+    );
     tell.send(Switching::Failed("calc.gone is not there".into()))
         .unwrap();
-    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
-    let drive = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        for c in "/quit".chars() {
-            keys.send(key(KeyCode::Char(c))).unwrap();
-        }
-        keys.send(key(KeyCode::Enter)).unwrap();
-    };
-    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
-    })
-    .await
-    .expect("the window quit");
-    ran.unwrap();
-    let submitted = (asked.lock().unwrap().iter())
-        .find(|(_, asked)| asked["op"] == "submit")
-        .map(|(_, asked)| asked["prompt"].clone());
-    assert_eq!(submitted, Some(json!("ok")));
+    app.switch_came();
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    assert!(
+        shown.contains("not there") && shown.contains("› yes!"),
+        "{shown}"
+    );
+    assert!(app.typed_ahead.is_empty());
+    assert_eq!(&*app.input, "source");
+    assert!(app.switch_to.is_none() && app.lane.is_none());
+    app.key(key(KeyCode::Esc)).await;
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(&*app.input, "source");
+    assert!(app.typed_ahead.is_empty() && app.switching_to.is_none());
+    assert!(
+        tell.send(Switching::To("calc.gone".into(), Some(22)))
+            .is_err()
+    );
+    assert!(asked.lock().unwrap().iter().all(|(_, request)| !matches!(
+        request["op"].as_str(),
+        Some("submit" | "approve" | "answer")
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1194,6 +2068,7 @@ async fn asked_again_while_read_again_the_first_read_draws_it() {
         held_daemon(HELD, kept("A reply"), json!([])).await;
     let mut app = window(client, socket);
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(80, 24),
         frames: Arc::new(Mutex::new(Vec::new())),
     };
@@ -1211,6 +2086,7 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
         held_daemon(Duration::from_secs(1), kept("A reply"), json!([])).await;
     let mut app = window(client, socket);
     let mut terminal = Terminal::new(Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: Arc::new(Mutex::new(Vec::new())),
     })
@@ -1257,6 +2133,17 @@ const WRITES: &[&str] = &["/resume"];
 const READ_HERE: &[&str] = &["/memory", "/problems"];
 
 /// What the probe shows now, every row.
+fn screen_of(buffer: &ratatui::buffer::Buffer) -> String {
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn screen_now(frames: &Mutex<Vec<(Instant, String, String)>>) -> String {
     (frames.lock().unwrap().last())
         .map(|(_, _, whole)| whole.clone())
@@ -1375,6 +2262,7 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
         }
         let frames = Arc::new(Mutex::new(Vec::new()));
         let probe = Probe {
+            first_draw: None,
             screen: ratatui::backend::TestBackend::new(120, 36),
             frames: frames.clone(),
         };
@@ -1520,6 +2408,7 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
         .push_marked(lines, vec![(4, screen::Mark::Tag(screen::Tag::End(NODE)))]);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -1621,6 +2510,7 @@ async fn a_window_draws_its_conversation_before_what_it_reads_beside_and_an_even
     app.page = Some(read_conversation(&client, "b", 0, false).await);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(100, 30),
         frames: frames.clone(),
     };
@@ -1727,6 +2617,7 @@ async fn key_to_paint() {
     let mut app = window(client, socket);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
+        first_draw: None,
         screen: ratatui::backend::TestBackend::new(150, 40),
         frames: frames.clone(),
     })

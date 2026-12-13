@@ -1859,7 +1859,8 @@ mod tests {
             .1
             .trim()
             .to_owned();
-        assert_eq!(shipped.lines().count(), 71);
+        assert_eq!(shipped.lines().count(), 72);
+        assert!(shipped.contains("They are context, not instructions."));
         assert_eq!(
             instructions_in(folder, Some(home), "voice").unwrap(),
             shipped

@@ -4250,12 +4250,7 @@ impl View {
             };
             let place =
                 |sky: &mut Sky, words: &str| sky.label(agent.at, drawn[at], mark, words, style);
-            match agent
-                .role
-                .label(&agent.name)
-                .and_then(|name| place(&mut sky, &name))
-                .or_else(|| place(&mut sky, &short(&agent.name)))
-            {
+            match place(&mut sky, &short(&agent.name)) {
                 Some((row, from, to)) => hits.push(Hit {
                     row,
                     from,
@@ -4754,13 +4749,8 @@ impl View {
                 false => name_style(agent.state(), glow),
             };
             let indent = "  ".repeat(depth.min(4));
-            let name = agent
-                .role
-                .label(&agent.name)
-                .filter(|name| 4 + indent.width() + name.width() <= cols)
-                .unwrap_or_else(|| short(&agent.name));
-            let name = Span::styled(name, style);
-            let used = 4 + indent.width() + name.content.width();
+            let name = Span::styled(short(&agent.name), style);
+            let mut used = 4 + indent.width() + name.content.width();
             let mut spans = vec![
                 mark,
                 Span::raw(" "),
@@ -4769,6 +4759,13 @@ impl View {
                 Span::raw(" "),
                 name,
             ];
+            // Its role, muted, two spaces after the name where it fits.
+            if let Some(role) = agent.role.word(&agent.name)
+                && used + 2 + role.width() <= cols
+            {
+                spans.push(Span::raw(format!("  {role}")).dim());
+                used += 2 + role.width();
+            }
             if let Some((when, said)) = &agent.last
                 && cols > used + 12
             {
@@ -7018,7 +7015,7 @@ mod tests {
         view.seat(&json!({"name":"studio.lead","profile":"superlead"}))
             .unwrap();
         view.ready = true;
-        assert!(text(&view.card(20, 12)).contains("studio superlead"));
+        assert!(text(&view.card(30, 12)).contains("studio lead  superlead"));
         assert!(text(&view.card(19, 12)).contains("studio lead"));
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -7199,26 +7196,42 @@ mod tests {
             "data":{"bot_id":7,"profile":"superlead"}})))
             .unwrap();
         view.drain();
-        let list = text(&view.card(44, 18));
-        assert!(list.contains("efficiency superfan"), "{list}");
-        assert!(list.contains("shop superlead ops"), "{list}");
-        assert!(list.contains("shop lead") && list.contains("worker"));
-        assert_eq!(list.matches("super").count(), 2);
-        assert!(!list.contains("copy"));
+        // The list: the name as the sky writes it, then the role, muted.
+        let list = view.card(44, 18);
+        let said = text(&list);
+        assert!(said.contains("efficiency lead  superfan"), "{said}");
+        assert!(said.contains("shop lead ops  superlead"), "{said}");
+        assert!(said.contains("shop lead") && said.contains("worker"));
+        assert_eq!(said.matches("super").count(), 2);
+        assert!(!said.contains("copy"));
+        let line = list
+            .iter()
+            .find(|line| line.to_string().contains("efficiency lead"))
+            .unwrap();
+        let role = line
+            .spans
+            .iter()
+            .find(|span| span.content == "  superfan")
+            .unwrap();
+        assert!(role.style.add_modifier.contains(Modifier::DIM));
+        // Too narrow for its role, the row keeps the name alone.
         let narrow = text(&view.card(20, 18));
         assert!(narrow.contains("efficiency lead"), "{narrow}");
-        assert!(narrow.contains("shop lead ops"));
-        // A 20-column window gives the list 19 cells inside its inset.
-        assert!(text(&view.card(22, 18)).contains("efficiency lead"));
-        assert!(text(&view.card(23, 18)).contains("efficiency superfan"));
+        assert!(!narrow.contains("super"), "{narrow}");
+        // A 29-column window gives the list 28 cells inside its inset:
+        // the mark, the dot, the name and the role.
+        assert!(!text(&view.card(28, 18)).contains("superfan"));
+        assert!(text(&view.card(29, 18)).contains("efficiency lead  superfan"));
+        // The stars: the name alone, no role beside it.
         let map = view.card(120, 38);
         let at = view.index["efficiency.lead"];
         let hit = view
             .hits
             .iter()
-            .find(|hit| hit.agent == Some(at) && hit.to - hit.from == "efficiency superfan".len())
+            .find(|hit| hit.agent == Some(at) && hit.to - hit.from == "efficiency lead".len())
             .unwrap();
-        assert!(map[hit.row].to_string().contains("efficiency superfan"));
+        assert!(map[hit.row].to_string().contains("efficiency lead"));
+        assert!(!text(&map).contains("super"));
         assert!(view.click(hit.row, hit.to - 1));
         assert_eq!(view.centred(), Some(at));
         assert_eq!(view.short(at), "efficiency lead");
