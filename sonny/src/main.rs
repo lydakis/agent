@@ -16811,7 +16811,7 @@ impl App {
             let message = data["message"].as_i64();
             self.staged.retain(|(staged, _)| Some(*staged) != message);
             if let Some(voice) = &mut self.voice {
-                voice.takes(message, turn);
+                voice.steered(data, turn);
             }
         }
         // So is a message waiting for its own turn: the line is kept

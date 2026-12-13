@@ -705,6 +705,8 @@ pub struct Voice {
     /// Newer spoken words whose turn is not known yet, by message.
     /// While they wait, no answer to an earlier turn is told.
     pub spoken: Option<i64>,
+    /// Last steer heard, independent of how far a repaint drew.
+    steered_node: i64,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
@@ -848,6 +850,7 @@ impl Voice {
             held: Vec::new(),
             speaks: None,
             spoken: None,
+            steered_node: 0,
             renewing: false,
             starting: None,
         }
@@ -857,6 +860,7 @@ impl Voice {
     /// window sent and has not heard back on, it never will: its calls
     /// are told so.
     pub fn leave(mut self) {
+        self.steered_node = 0;
         for call in std::mem::take(&mut self.waiting) {
             self.result(&call, LEFT_UNKNOWN);
         }
@@ -906,6 +910,27 @@ impl Voice {
             }
             self.speaks = turn;
             self.spoken = None;
+        }
+    }
+
+    /// A typed steer from another window ends the spoken part of the
+    /// turn too. A later spoken send may already be on its way here.
+    pub fn steered(&mut self, data: &Value, turn: Option<i64>) {
+        let (Some(node), Some(message)) = (data["node"].as_i64(), data["message"].as_i64()) else {
+            return;
+        };
+        if node <= self.steered_node {
+            return;
+        }
+        self.steered_node = node;
+        if data["spoken"] == true {
+            self.takes(Some(message), turn);
+        } else if data["attached"] != true && crate::needs::from_person(data) {
+            if self.speaks == turn {
+                self.reply = None;
+                self.speaks = None;
+            }
+            self.spoken = self.spoken.filter(|pending| *pending > message);
         }
     }
 
