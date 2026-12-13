@@ -163,21 +163,14 @@ async fn held_daemon_for(
     Arc<Mutex<Vec<(Instant, Value)>>>,
     PathBuf,
 ) {
-    static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sonny-held-{}-{}",
-        std::process::id(),
-        STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("agent.sock");
-    // One left by an earlier run under the same process id.
-    let _ = std::fs::remove_file(&socket);
+    let (fixture, socket) = crate::testing::fixture();
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let (tell, told) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = asked.clone();
     tokio::spawn(async move {
+        // Keep the socket and its siblings for as long as the window can reconnect.
+        let _fixture = fixture;
         let mut told = Some(told);
         let message = Arc::new(std::sync::atomic::AtomicI64::new(1));
         while let Ok((stream, _)) = listener.accept().await {
