@@ -388,6 +388,7 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     run.window
         .send(FromWindow::Inject {
             text: reply.clone(),
+            reply: false,
         })
         .unwrap();
     let mut said = String::new();
@@ -420,6 +421,7 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Looking.".into(),
+            reply: false,
         })
         .unwrap();
     let said = session.next_not_audio().await;
@@ -469,6 +471,56 @@ async fn speech_plays_and_the_voice_is_speaking_until_it_has_been_played() {
             state: State::Listening
         }
     );
+}
+
+#[tokio::test]
+async fn typing_silences_the_voice_even_muted_until_it_hears_the_person() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    let speech = |sample: i16| -> Value {
+        let bytes: Vec<u8> = std::iter::repeat_n(sample.to_le_bytes(), 48_000)
+            .flatten()
+            .collect();
+        json!({"type": "session.output_audio.delta", "delta": B64.encode(&bytes)})
+    };
+    session.say(speech(7));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![7; 48_000]));
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    run.window.send(FromWindow::Typed).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    // GPT-Live is told nothing; what it goes on to say is not played.
+    session.say(speech(8));
+    session.say(json!({"type": "session.output_transcript.delta", "delta": "As I said"}));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Told something, it is still not heard, as Codex's speaker stays
+    // quiet; nor for a sound the keys made.
+    run.window
+        .send(FromWindow::Inject {
+            text: "[ask] #1 Ship it?".into(),
+            reply: false,
+        })
+        .unwrap();
+    loop {
+        let event = session.next_not_audio().await;
+        if event["type"] == "session.commentary.append" {
+            break;
+        }
+    }
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": " ",
+        "start_ms": 100, "end_ms": 200}),
+    );
+    session.say(speech(9));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The person's words bring it back.
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Ship it.",
+        "start_ms": 300, "end_ms": 900}),
+    );
+    session.say(speech(10));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![10; 48_000]));
 }
 
 #[tokio::test]
@@ -744,7 +796,10 @@ async fn split_send_and_recv_delivers_downlink_speech_during_large_uplink_burst(
     // every chunk still reaches the server in order.
     let big = format!("[agent] {}", "x".repeat(20_000));
     run.window
-        .send(FromWindow::Inject { text: big.clone() })
+        .send(FromWindow::Inject {
+            text: big.clone(),
+            reply: false,
+        })
         .unwrap();
     let speech: Vec<u8> = std::iter::repeat_n(42i16.to_le_bytes(), 2400)
         .flatten()
@@ -767,6 +822,7 @@ fn stalled(seats: usize) -> (live::LiveConn, mpsc::UnboundedReceiver<live::LiveU
     let conn = live::LiveConn {
         up,
         mic: Arc::new(tokio::sync::Semaphore::new(seats)),
+        events: Arc::new(tokio::sync::Semaphore::new(live::EVENTS)),
         down,
         tasks: [tokio::spawn(async {}), tokio::spawn(async {})],
     };
@@ -804,13 +860,39 @@ async fn a_stalled_writer_keeps_the_window_s_events_in_order() {
     assert!(conn.send_mic(&[1]));
     let first = json!({"type": "session.commentary.append", "content": "one"});
     let second = json!({"type": "session.commentary.append", "content": "two"});
-    assert!(conn.send(&first));
+    assert!(conn.send(&first).await);
     assert!(conn.send_mic(&[2]));
-    assert!(conn.send(&second));
+    assert!(conn.send(&second).await);
     assert_eq!(written(&mut pending), live::mic_event(&[1]).to_string());
     assert_eq!(written(&mut pending), first.to_string());
     assert_eq!(written(&mut pending), second.to_string());
     assert!(pending.is_empty());
+}
+
+/// As Codex's text queue: past `EVENTS` events waiting, the next waits
+/// until one is written, and a writer that ends lets it go, refused.
+#[tokio::test]
+async fn past_its_events_a_stalled_writer_makes_the_next_wait() {
+    let (conn, mut pending) = stalled(1);
+    let event = |n: usize| json!({"type": "session.commentary.append", "content": n.to_string()});
+    for n in 0..live::EVENTS {
+        assert!(conn.send(&event(n)).await);
+    }
+    let next = event(live::EVENTS);
+    let waits = tokio::time::timeout(Duration::from_millis(50), conn.send(&next)).await;
+    assert!(waits.is_err());
+    assert_eq!(written(&mut pending), event(0).to_string());
+    assert!(conn.send(&next).await);
+    let last = event(live::EVENTS + 1);
+    let send = conn.send(&last);
+    tokio::pin!(send);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut send)
+            .await
+            .is_err()
+    );
+    drop(pending);
+    assert!(!send.await);
 }
 
 /// The real session with its writer held and speech playing: the window's
@@ -839,6 +921,7 @@ async fn a_held_writer_never_holds_the_person_s_words() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] one".into(),
+            reply: false,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -882,6 +965,7 @@ async fn a_held_writer_never_holds_a_stop() {
     run.window
         .send(FromWindow::Inject {
             text: "[agent] one".into(),
+            reply: false,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {

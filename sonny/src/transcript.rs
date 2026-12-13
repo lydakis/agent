@@ -5172,7 +5172,7 @@ mod tests {
 
     #[test]
     fn a_file_that_could_block_is_not_read_for_a_diff() {
-        let dir = std::env::temp_dir().join(format!("sonny-fifo-{}", std::process::id()));
+        let (fixture, dir) = crate::testing::fixture();
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("pipe");
         let made =
@@ -5182,7 +5182,7 @@ mod tests {
         assert_eq!(current(&dir), None);
         std::fs::write(dir.join("f"), "a\n").unwrap();
         assert_eq!(current(&dir.join("f")).as_deref(), Some("a\n"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::testing::cleaned(fixture, &dir);
     }
 
     #[test]

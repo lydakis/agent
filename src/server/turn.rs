@@ -394,9 +394,9 @@ pub struct Turn {
     pub after: std::sync::Mutex<Option<After>>,
     /// Set while this turn's summary runs after it ended, which bills it.
     pub tailing: AtomicBool,
-    /// How many summaries of this turn were kept as failed for good (not
-    /// one a request of its own follows), so one run after it ended knows
-    /// whether its end was told.
+    /// Terminal failures reported during planning or a summary call,
+    /// so a tail knows whether its end was told. Install refusals are
+    /// terminal in the install job itself.
     pub failed: AtomicU32,
 }
 
@@ -2217,12 +2217,17 @@ impl Turn {
             route,
             handle,
         } = after;
-        let bot = self.bot.clone();
+        let (bot, bot_id) = (self.bot.clone(), record.bot_id);
         let base = self
             .store
-            .read("inspect", move |db| db.inspect(&bot))
-            .await
-            .map(|bot| bot.compaction);
+            .read("inspect", move |db| {
+                let owner = db.inspect(&bot)?;
+                if owner.bot_id != bot_id || owner.status == "deleting" {
+                    return Err(Error::new("compaction_stale"));
+                }
+                Ok(owner.compaction)
+            })
+            .await;
         // What the summary is written under: the turn's record, which a
         // change made since does not reach.
         let setup = record.summary_setup();
@@ -2241,6 +2246,7 @@ impl Turn {
             Err(error) => (None, Err(error)),
             Ok(base) => (
                 Some(AfterTurn {
+                    bot_id,
                     turn: self.turn,
                     base,
                     setup,
@@ -2332,6 +2338,12 @@ impl Turn {
                 Ok(Summary::Skipped) => Some(json!({"reason": "shutdown"})),
                 Ok(Summary::Parked(until)) => Some(json!({"reason": "parked", "until": until})),
                 Err(error) if error.code == PAUSED => Some(json!({"reason": "paused"})),
+                // The next prompt won the race with the last planning
+                // read. No provider call or install started. The next
+                // boundary can plan on its own head when it needs to.
+                Err(error) if error.code == "compaction_history_advanced" => {
+                    Some(json!({"reason": "history_advanced"}))
+                }
                 Err(error) => {
                     let _ = self.compaction_failed(self.turn, error).await;
                     None
@@ -2384,7 +2396,7 @@ impl Turn {
             _ => None,
         };
         if let Some(queued) = queued {
-            let _ = self.installed(queued).await;
+            let _ = queued.await;
         }
         ahead
             .landed
@@ -2425,7 +2437,7 @@ impl Turn {
             _ => None,
         };
         if let Some(queued) = queued {
-            let _ = self.installed(queued).await;
+            let _ = queued.await;
         }
         self.forget(ahead);
         drop(state);
@@ -2468,7 +2480,7 @@ impl Turn {
         // Installed first: the install job is what bills a summary that
         // was written, so its spend is in the store once it is answered.
         let installed = match queued {
-            Some(queued) => matches!(self.installed(queued).await?, Compaction::Done),
+            Some(queued) => matches!(queued.await?, Compaction::Done),
             None => false,
         };
         // What it spent is on the bot as the store keeps it, and on this
@@ -2728,7 +2740,8 @@ impl Turn {
             .await?
         {
             Summary::Written(written) => {
-                self.install(self.store.slot().await?, *written, None).await
+                self.queue_install(self.store.slot().await?, *written, None)
+                    .await
             }
             Summary::Parked(until) => Ok(Compaction::Parked(until)),
             Summary::Skipped => Ok(Compaction::Skipped),
@@ -2761,10 +2774,10 @@ impl Turn {
             &summarizer(record),
         )?;
         let (max_bytes, max_items) = (limit.bytes as i64, limit.items as i64);
-        // Nodes are immutable and only this turn moves the bot's head, so
-        // the reader's snapshot plans what the worker would. A catch-up walk
-        // over a long backlog goes in pieces, so neither other bots' commits
-        // nor their context reads wait behind all of it.
+        // Nodes are immutable. A catch-up walk yields between pieces so
+        // other bots' commits and reads do not wait behind all of it.
+        // After a turn ends only, its successor can move the head during
+        // the walk: run_tail reports that as a skip, not a failed summary.
         let plan = match self
             .plan_compaction(keep, keep_items, max_bytes, max_items, again)
             .await
@@ -2862,7 +2875,7 @@ impl Turn {
     }
 
     /// The summary's call, asked again as a request of its own when a
-    /// copy's reply is no summary; `install` records what it wrote. A
+    /// copy's reply is no summary; `queue_install` records what it wrote. A
     /// failed summary leaves the view unchanged and is reported live.
     async fn summarize(
         &self,
@@ -3089,7 +3102,9 @@ impl Turn {
         };
         spent.count(record, model_rounds);
         let installed = match (result, slot) {
-            (Ok(Summary::Written(written)), Some(slot)) => self.install(slot, *written, None).await,
+            (Ok(Summary::Written(written)), Some(slot)) => {
+                self.queue_install(slot, *written, None).await
+            }
             (Ok(Summary::Written(_)), None) => unreachable!("a written summary reserves a slot"),
             (Ok(Summary::Parked(until)), _) => {
                 accounting.summary_retry_at = until;
@@ -3101,27 +3116,15 @@ impl Turn {
         Ok(matches!(installed?, Compaction::Done))
     }
 
-    /// Record a summary as the new context start, at a boundary: the view
-    /// changes only between calls. One job holds the install and, when it
-    /// fails, the summary's bill, so once `slot` sends it no cancellation
-    /// can lose either. One started `after` a turn ended bills that turn.
-    async fn install(
-        &self,
-        slot: Slot<'_>,
-        written: Written,
-        after: Option<AfterTurn>,
-    ) -> Result<Compaction> {
-        let installed = self.queue_install(slot, written, after);
-        self.installed(installed).await
-    }
-
-    /// Queue a summary's install, to wait for with `installed`.
+    /// At a boundary, queue the install, its bill and any refusal in
+    /// one job for the turn that started it. The task queuing it may be
+    /// a different turn and can be cancelled before it hears the result.
     fn queue_install(
         &self,
         slot: Slot<'_>,
         written: Written,
         after: Option<AfterTurn>,
-    ) -> Answer<Value> {
+    ) -> Answer<Compaction> {
         let Written {
             plan,
             summary,
@@ -3153,21 +3156,19 @@ impl Turn {
                     after,
                 ),
             };
-            if installed.is_err() {
-                match after {
-                    None => db.compaction_usage(turn, usage.as_ref())?,
-                    Some(after) => db.compaction_usage_after(after.turn, usage.as_ref())?,
+            let Err(error) = installed else {
+                return Ok(Compaction::Done);
+            };
+            let owner = match after {
+                None => {
+                    db.compaction_usage(turn, usage.as_ref())?;
+                    turn
                 }
-            }
-            installed
-        })
-    }
-
-    /// How a queued install went: a summary that no longer fits the view,
-    /// or was planned on a view another replaced since, is reported live
-    /// and skipped.
-    async fn installed(&self, installed: Answer<Value>) -> Result<Compaction> {
-        if let Err(error) = installed.await {
+                Some(after) => {
+                    db.compaction_usage_after(after.turn, usage.as_ref())?;
+                    after.turn
+                }
+            };
             if matches!(
                 error.code.as_str(),
                 "compaction_not_smaller"
@@ -3175,12 +3176,11 @@ impl Turn {
                     | "compaction_version_shared"
                     | "compaction_stale"
             ) {
-                self.compaction_failed(self.turn, &error).await?;
+                db.compaction_failed(&bot, owner, Self::failure_data(&error))?;
                 return Ok(Compaction::Skipped);
             }
-            return Err(error);
-        }
-        Ok(Compaction::Done)
+            Err(error)
+        })
     }
 
     /// A copy of a call's view for a summary, `whole` when the view is
@@ -3405,18 +3405,22 @@ impl Turn {
         if !follows {
             self.failed.fetch_add(1, Relaxed);
         }
+        let (bot, data) = (self.bot.clone(), Self::failure_data(error));
+        self.store
+            .op("compaction_failed", move |db| {
+                db.compaction_failed(&bot, turn, data)
+            })
+            .await
+    }
+
+    fn failure_data(error: &Error) -> Value {
         let mut data = json!({"error":error.code,"detail":error.detail});
         if let (Some(data), Some(facts)) = (data.as_object_mut(), error.facts.as_deref()) {
             for (key, value) in facts {
                 data.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
-        let bot = self.bot.clone();
-        self.store
-            .op("compaction_failed", move |db| {
-                db.compaction_failed(&bot, turn, data)
-            })
-            .await
+        data
     }
 
     /// What a request of its own sends besides its items: the summarizer's

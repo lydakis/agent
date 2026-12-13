@@ -36,6 +36,7 @@ mod context;
 mod declared;
 mod desktop;
 mod diff;
+mod disk;
 #[cfg(test)]
 mod draw_bench;
 mod drawing;
@@ -2467,7 +2468,6 @@ async fn fill_status(
     fill: Fill,
     woken: &tokio::sync::Notify,
     logs: &str,
-    temp_due: bool,
 ) -> (Alerts, Option<Box<StatusRead>>) {
     let _underway = view.readers.map(Readers::underway);
     let Fill {
@@ -2485,7 +2485,7 @@ async fn fill_status(
             None => standing::list(client, &scope.glob).await.ok(),
         }
     };
-    let (alerts, listed) = tokio::join!(read_alerts(client, logs, temp_due), listing);
+    let (alerts, listed) = tokio::join!(read_alerts(client, logs), listing);
     let Some(mut listed) = listed else {
         return (alerts, None);
     };
@@ -6987,9 +6987,8 @@ type StatusCame = (
     HashMap<String, (i64, Seen)>,
 );
 
-/// What `/status` says is broken around the agents, with the temporary
-/// folders' when read ([`read_alerts`]).
-type Alerts = (Vec<status::Alert>, Option<Vec<status::Alert>>);
+/// What `/status` says is broken around the agents.
+type Alerts = Vec<status::Alert>;
 
 /// The rows `/status` drew as it opened, and each time it read more of
 /// them, for the window to take as they land ([`App::status_filled`]).
@@ -7088,12 +7087,8 @@ enum CardRead {
         Result<Value, String>,
         Vec<(String, agent_client::config::Prices)>,
     ),
-    /// `/status`'s alerts, with the temporary folders' when read, and
-    /// what it read, with what it knows of each agent after.
-    Status(
-        (Vec<status::Alert>, Option<Vec<status::Alert>>),
-        Option<StatusCame>,
-    ),
+    /// `/status`'s daemon alerts and rows with what it knows of each agent after.
+    Status(Alerts, Option<StatusCame>),
 }
 
 /// The commands `/background` lists, every page, as the daemon hands
@@ -7118,13 +7113,9 @@ async fn read_commands(client: &Client, mut query: Value) -> Result<Value, Strin
 
 /// What `/status` says is broken around the agents, as the daemon says
 /// it: its companions that are down or keep restarting, whose logs are
-/// at `logs`, and turns held on a cause the person can fix; and the
-/// temporary folders low on room, when `temp_due`.
-async fn read_alerts(
-    client: &Client,
-    logs: &str,
-    temp_due: bool,
-) -> (Vec<status::Alert>, Option<Vec<status::Alert>>) {
+/// at `logs`, and turns held on a cause the person can fix. Volume reads
+/// run separately: a slow mount must not hold up even the first rows.
+async fn read_alerts(client: &Client, logs: &str) -> Alerts {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -7138,15 +7129,7 @@ async fn read_alerts(
     if let Ok(listed) = client.request("held", json!({"limit": 64})).await {
         alerts.extend(status::held_alerts(&listed));
     }
-    // The temporary folders every agent's commands share, from `stats` at
-    // most every TEMP_READ: the rest of what it reads is not needed here
-    // every refresh.
-    let temp = match temp_due {
-        true => (client.request("stats", json!({})).await.ok())
-            .map(|stats| status::temp_alerts(&stats["temp"])),
-        false => None,
-    };
-    (alerts, temp)
+    alerts
 }
 
 /// The turn `bot` is on, or its last, with the newest node of its history.
@@ -7379,7 +7362,9 @@ struct Watch {
     /// When the rows were read: their times count on from here.
     read: Instant,
     /// What is broken around the agents, under the heading.
-    alerts: Vec<status::Alert>,
+    alerts: Alerts,
+    /// Volume alerts refresh independently of the agents and their alerts.
+    disk: Alerts,
     /// The groups that fold, opened with a click or their key.
     open: Vec<status::Group>,
     /// `/background` holds the screen instead of the card.
@@ -7565,9 +7550,7 @@ enum WatchPushed {
 }
 
 impl Watch {
-    /// `/status` as rows of its own: no other view and no run's page over
-    /// them.
-    fn rows_shown(&self) -> bool {
+    fn is_status(&self) -> bool {
         self.background.is_none()
             && self.usage.is_none()
             && self.audit.is_none()
@@ -7575,8 +7558,12 @@ impl Watch {
             && self.memory.is_none()
             && self.sky.is_none()
             && self.problems.is_none()
-            && self.run.is_none()
-            && self.stop.is_none()
+    }
+
+    /// `/status` as rows of its own: no other view and no run's page over
+    /// them.
+    fn rows_shown(&self) -> bool {
+        self.is_status() && self.run.is_none() && self.stop.is_none()
     }
 
     /// The find field over the rows, while finding in them: how many
@@ -8602,10 +8589,10 @@ struct App {
     behind_read: Option<Instant>,
     /// How the turns fires sent ended, asked beside the loop.
     behind: Option<tokio::task::JoinHandle<HashMap<String, Value>>>,
-    /// The temporary folders low on room as the daemon's `stats` last
-    /// said, and when: read at most every [`TEMP_READ`] while `/status`
-    /// is open, as they fill over minutes, not seconds.
-    temp_read: Option<(Instant, Vec<status::Alert>)>,
+    /// Keep the last disk and temporary-folder alerts as the next sample
+    /// runs, at most one per window even across closing and reopening.
+    temp_read: Option<(Instant, Alerts)>,
+    sampling: Option<tokio::sync::oneshot::Receiver<Alerts>>,
     /// How many of what `/background` lists failed since the person last
     /// opened it, as the footer's `✗` says: a count of what is unread, as
     /// a notification badge is, cleared by looking.
@@ -10407,6 +10394,7 @@ impl App {
             behind_read: None,
             behind: None,
             temp_read: None,
+            sampling: None,
             failed: 0,
             failures: Default::default(),
             turns: HashMap::new(),
@@ -11285,6 +11273,7 @@ impl App {
                 changed |= (self.auto_update.as_mut()).is_some_and(auto_update::Watch::tick);
                 self.picked.kick_refresh();
             }
+            keyed |= self.disk_sampled();
             keyed |= self.status_filled().await;
             // A card's read is taken as soon as it is in, and drawn at once
             // as the answer to the key that opened it; another is made once
@@ -17181,12 +17170,26 @@ impl App {
                 }
             }
             "steered" => {
+                // A message sent as nothing ran, taken as a turn of its
+                // own, joined one this window had not heard start: the
+                // person's turn is the one it joined.
+                let joined = data["message"].as_i64().filter(|_| turn.is_some());
+                if joined.is_some() && self.yours == joined {
+                    self.yours = turn;
+                }
+                // What the person said goes to the turn it joined.
+                if let Some(voice) = &mut self.voice
+                    && joined.is_some()
+                    && voice.spoken == joined
+                {
+                    voice.speaks = turn;
+                }
                 // A reply that called nothing would have ended the turn but
                 // for this steer: it is the answer, told now, not once the
                 // turn the steer keeps going ends.
                 if (self.voice.as_ref()).is_some_and(|voice| voice.reply.is_some() && !voice.called)
                 {
-                    self.voice_reply(turn, data["message"].as_i64());
+                    self.voice_reply(turn);
                 }
                 // A reaction was drawn when it was sent.
                 if let Some(node) = data["node"].as_i64()
@@ -17868,7 +17871,7 @@ impl App {
                     }
                     _ => {}
                 }
-                self.voice_reply(turn, None);
+                self.voice_reply(turn);
             }
             "related" => {
                 if margin::is_related(data) {
@@ -17976,6 +17979,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18235,6 +18239,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: Some(view),
             usage: None,
@@ -18383,6 +18388,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: Some(view),
@@ -18419,6 +18425,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18494,6 +18501,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18532,6 +18540,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18568,6 +18577,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18630,6 +18640,7 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18809,6 +18820,69 @@ impl App {
         }
     }
 
+    fn sample_disk(&mut self, sample: impl FnOnce(&Path, Value) -> Alerts + Send + 'static) {
+        if self.sampling.is_some()
+            || self
+                .temp_read
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < TEMP_READ)
+        {
+            return;
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.sampling = Some(receive);
+        let (client, store, woken) = (
+            self.client.clone(),
+            self.options.store.clone(),
+            self.woken.clone(),
+        );
+        tokio::spawn(async move {
+            let temp = client
+                .request("stats", json!({}))
+                .await
+                .ok()
+                .map(|mut stats| stats["temp"].take())
+                .unwrap_or_default();
+            if let Ok(alerts) = tokio::task::spawn_blocking(move || sample(&store, temp)).await {
+                let _ = send.send(alerts);
+            } else {
+                drop(send);
+            }
+            woken.notify_one();
+        });
+    }
+
+    /// Refresh alerts without touching the agents' ages or refresh clock.
+    fn disk_sampled(&mut self) -> bool {
+        let Some(sample) = &mut self.sampling else {
+            return false;
+        };
+        let alerts = match sample.try_recv() {
+            Ok(alerts) => alerts,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+            Err(_) => {
+                self.sampling = None;
+                return false;
+            }
+        };
+        self.sampling = None;
+        let (_, current) = self.temp_read.insert((Instant::now(), alerts));
+        // A card set aside for Ctrl+] can come back before another refresh.
+        let update = |watch: &mut Watch| {
+            if watch.is_status() && watch.listed && watch.disk != *current {
+                watch.disk.clone_from(current);
+                *watch.drawn.get_mut() = WatchCache::default();
+                true
+            } else {
+                false
+            }
+        };
+        if let Some((_, Some(watch))) = &mut self.closed {
+            update(watch);
+        }
+        self.watch.as_mut().is_some_and(update)
+    }
+
     /// `/status` read again beside the loop: its alerts, then its rows.
     fn read_status_beside(
         &mut self,
@@ -18828,7 +18902,7 @@ impl App {
             None => Box::new(|_| false),
         };
         let logs = tilde(&format!("{}.companions", self.store().display()));
-        let temp_due = (self.temp_read.as_ref()).is_none_or(|(at, _)| at.elapsed() >= TEMP_READ);
+        self.sample_disk(disk::alerts);
         // Who waits on the person, as the footer counts it; the calls held
         // are listed here, whole, as the window's agents take them from
         // this read.
@@ -18852,7 +18926,7 @@ impl App {
                 waiting: waiting.as_ref(),
             };
             let Some(fill) = fill else {
-                let alerts = read_alerts(&client, &logs, temp_due).await;
+                let alerts = read_alerts(&client, &logs).await;
                 let read =
                     read_status(&client, &store, scope, &turns, &mut latest, &mut seen, view)
                         .await
@@ -18872,7 +18946,6 @@ impl App {
                 fill,
                 &woken,
                 &logs,
-                temp_due,
             )
             .await;
             woken.notify_one();
@@ -18960,33 +19033,21 @@ impl App {
     /// counting on from now, and what is broken around them. Its first
     /// rows pick the agent named last in what shows, else the first, and
     /// open the run asked for, or say it ended.
-    fn status_landed(&mut self, (alerts, temp): Alerts, read: StatusRead) {
-        if let Some(temp) = temp {
-            self.temp_read = Some((Instant::now(), temp));
-        }
-        let mut alerts = alerts;
-        if let Some((_, temp)) = &self.temp_read {
-            alerts.extend(temp.iter().cloned());
-        }
+    fn status_landed(&mut self, mut alerts: Alerts, read: StatusRead) {
         alerts.extend(status::background_alert(self.failed));
         let (project, rows) = self.status_kept(read);
         let named = self.screen.last_agent();
         let width = self.width.max(40);
         // Into `/status`'s card, not another that took its place.
-        let Some(watch) = self.watch.as_mut().filter(|watch| {
-            watch.background.is_none()
-                && watch.usage.is_none()
-                && watch.audit.is_none()
-                && watch.commons.is_none()
-                && watch.memory.is_none()
-                && watch.sky.is_none()
-                && watch.problems.is_none()
-        }) else {
+        let Some(watch) = self.watch.as_mut().filter(|watch| watch.is_status()) else {
             return;
         };
         watch.rows = rows;
         watch.read = Instant::now();
         watch.alerts = alerts;
+        if let Some((_, temp)) = &self.temp_read {
+            watch.disk.clone_from(temp);
+        }
         if std::mem::replace(&mut watch.listed, true) {
             return;
         }
@@ -23022,6 +23083,7 @@ impl App {
         };
         // An answer to a task's question goes to the task, alone.
         if let Some(ask) = answering.clone().filter(|ask| ask.task.is_some()) {
+            self.voice_typed();
             let pictures = self.placed(&prompt);
             let typed = (*self.input).to_owned();
             let quotes = std::mem::take(&mut self.quotes);
@@ -23042,6 +23104,7 @@ impl App {
         }
         // Words are a message, whatever reply `/react` picked.
         self.react_to = None;
+        self.voice_typed();
         // What the person ran and the agent could not be given yet goes
         // first, each on its own, and this message joins the turn they start;
         // queued, each waits its turn too.
@@ -23301,21 +23364,31 @@ impl App {
             Some(turn) => {
                 // A steer is a message of its own that a turn takes in; the
                 // person's is the turn it joins: the running one, or the one
-                // the message before it started.
+                // the message before it started. One the daemon says opened
+                // a turn of its own (the running turn ended as it went, its
+                // end not yet heard) is that turn.
                 if origin.is_none() {
                     let before = self.staged[..at.unwrap_or(self.staged.len())].last();
-                    self.yours = match steer {
+                    self.yours = match steer && reply["turn"].is_null() {
                         false => Some(turn),
                         true => (self.running.as_ref().map(|r| r.turn))
                             .or_else(|| before.map(|(started, _)| *started)),
                     };
-                    // What the person typed, for the voice to be told with
-                    // the reply of the turn that takes it.
-                    if let (Then::Composed { typed, .. }, Some(voice), Some(answers)) =
-                        (&then, &mut self.voice, self.yours)
-                        && !typed.trim().is_empty()
-                    {
-                        voice.typed.push((answers, turn, typed.clone()));
+                    // Only the turn that what the person last said went to
+                    // is told its answer, as Codex speaks only the answer
+                    // to the latest voice input: typed words take that away.
+                    if let Some(voice) = &mut self.voice {
+                        match &then {
+                            // Its turn is the one the daemon says it
+                            // opened, or, as it joins one, the one its
+                            // steer names: never a guess that may be stale.
+                            Then::Spoken { .. } => {
+                                voice.speaks = reply["turn"].as_i64();
+                                voice.spoken = Some(turn);
+                            }
+                            Then::Composed { .. } => (voice.speaks, voice.spoken) = (None, None),
+                            _ => {}
+                        }
                     }
                 }
                 match at {
@@ -24271,26 +24344,28 @@ impl App {
         }
     }
 
-    /// The turn's reply not yet told, for the voice to say the gist of,
-    /// after what the person typed that it answers: their messages before
-    /// `steer`, the one joining now, when one is.
-    fn voice_reply(&mut self, turn: Option<i64>, steer: Option<i64>) {
+    /// The turn's reply not yet told, for the voice to say the gist of:
+    /// only in the turn what the person last said went to, and only one
+    /// short enough to say, as Codex speaks a turn's final answer.
+    fn voice_reply(&mut self, turn: Option<i64>) {
         let Some(voice) = &mut self.voice else {
             return;
         };
-        let (answered, typed) =
-            std::mem::take(&mut voice.typed)
-                .into_iter()
-                .partition(|(answers, message, _)| {
-                    Some(*answers) == turn && steer.is_none_or(|steer| *message < steer)
-                });
-        voice.typed = typed;
-        if let Some(reply) = voice.reply.take() {
-            let mut text = String::new();
-            for (_, _, typed) in answered {
-                text.push_str(&format!("[typed] {typed}\n"));
-            }
-            voice.inject(format!("{text}[agent] {reply}"));
+        // A spoken message that waited in line opens a turn of its own,
+        // numbered as the message is.
+        let spoken = turn == voice.speaks || turn == voice.spoken;
+        let reply = (voice.reply.take())
+            .filter(|reply| turn.is_some() && spoken && voice::speakable(reply));
+        if let Some(reply) = reply {
+            voice.inject(format!("[agent] {reply}"), true);
+        }
+    }
+
+    /// The person typed a message: the voice stops talking at once, as
+    /// Codex's does.
+    fn voice_typed(&mut self) {
+        if let Some(voice) = &mut self.voice {
+            voice.hush();
         }
     }
 
@@ -24300,7 +24375,8 @@ impl App {
     fn voice_comes(&mut self) {
         if let Some(mut voice) = voice::Voice::left() {
             voice.reply = None;
-            voice.typed.clear();
+            voice.speaks = None;
+            voice.spoken = None;
             voice.renewing = false;
             if voice.holds() {
                 self.voice_landed = Some(VoiceLanding {
@@ -24587,7 +24663,7 @@ impl App {
         // typed words do; the next once it is in focus.
         let asking: Vec<asks::Ask> = self.asking().into_iter().cloned().collect();
         for text in self.voice_new(&mut voice, &asking) {
-            voice.inject(text);
+            voice.inject(text, false);
         }
         self.voice = Some(voice);
     }
@@ -30168,7 +30244,7 @@ fn card_from(watch: &Watch, width: usize, since: u64) -> CardFrom {
         since,
         width,
         project: watch.project.clone(),
-        alerts: watch.alerts.len(),
+        alerts: watch.alerts.len() + watch.disk.len(),
         open: watch.open.clone(),
         helpers: watch.helpers.clone(),
         more: watch.more,
@@ -30293,7 +30369,7 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
     let mut above: Vec<Line<'static>> = Vec::new();
     // An alert that opens a view does so on a click on its first line.
     let mut opening = Vec::new();
-    for alert in &watch.alerts {
+    for alert in watch.alerts.iter().chain(&watch.disk) {
         if let Some(opens) = alert.opens {
             let link = format!("{}{opens}", screen::BUTTON);
             opening.push((1 + above.len(), screen::Mark::Link(link)));
@@ -30862,26 +30938,35 @@ async fn read_voice_history(client: &Client, bot: &str) -> Vec<Value> {
     let mut entries = Vec::new();
     let mut read = 0;
     let mut asked = json!({"bot": bot, "limit": 64});
-    while read < voice::HISTORY_BYTES {
-        let Ok(page) = client.request("history_nodes", asked.clone()).await else {
-            break;
-        };
+    'pages: while let Ok(page) = client.request("history_nodes", asked.clone()).await {
         let nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
             .filter_map(|n| n["node"].as_i64())
             .collect();
         if nodes.is_empty() {
             break;
         }
-        let Ok(items) = client
-            .request("history_items", json!({"bot": bot, "nodes": nodes}))
-            .await
-        else {
-            break;
-        };
-        // Newest first, as the nodes were asked for.
-        for entry in items["items"].as_array().into_iter().flatten() {
-            read += entry["item"].to_string().len();
-            entries.push(entry.clone());
+        // A reply may hold only a prefix. The page cursor skips every
+        // node on this page, so read the missing suffix before using it.
+        let mut rest = nodes.as_slice();
+        while !rest.is_empty() {
+            let Ok(items) = client
+                .request("history_items", json!({"bot": bot, "nodes": rest}))
+                .await
+            else {
+                break 'pages;
+            };
+            let Some(batch) = items["items"].as_array().filter(|batch| !batch.is_empty()) else {
+                break 'pages;
+            };
+            // Even an item_too_large entry accounts for its node.
+            rest = &rest[batch.len().min(rest.len())..];
+            for entry in batch {
+                read += entry["item"].to_string().len();
+                entries.push(entry.clone());
+            }
+            if read >= voice::HISTORY_BYTES {
+                break 'pages;
+            }
         }
         if page["next_from"].is_null() {
             break;
@@ -34518,6 +34603,81 @@ mod tests {
         broken.store(false, Ordering::SeqCst);
         app.status_rows().await.unwrap();
         assert_eq!(app.asks_seen["shop.t1"].1.asks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_rows_do_not_wait_for_disk_and_one_scan_covers_refreshes() {
+        let stats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = stats.clone();
+        let client = daemon_answering(move |ask| match ask["op"].as_str().unwrap_or_default() {
+            "bots" => json!({
+                "bots": [{"name":"shop.build","bot_id":1,"head":null,"last":null}],
+                "next_after": null
+            }),
+            "stats" => {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!({"temp":[]})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        let dir = std::env::temp_dir().join(unique("status-slow-disk"));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.options.store = dir.join("state.sqlite");
+        let old = status::Alert {
+            said: "disk low".into(),
+            detail: String::new(),
+            opens: None,
+        };
+        let fresh = status::Alert {
+            said: "disk critical".into(),
+            ..old.clone()
+        };
+        app.temp_read = Some((Instant::now() - TEMP_READ, vec![old.clone()]));
+        let (started, held) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let alert = fresh.clone();
+        app.sample_disk(move |_, _| {
+            let _ = started.send(());
+            let _ = gate.recv();
+            vec![alert]
+        });
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, held).await.unwrap().unwrap();
+        tokio::time::timeout(limit, async {
+            app.status().await;
+            app.status_whole().await;
+            let watch = app.watch.as_ref().unwrap();
+            assert_eq!(watch.rows[0].bot, "shop.build");
+            assert_eq!(watch.disk, std::slice::from_ref(&old));
+            // A second listing before the sample lands keeps the previous
+            // alert without scheduling a second stats read or volume walk.
+            let read = app
+                .read_status_beside(None, None::<std::future::Ready<mux::Places>>)
+                .await
+                .unwrap();
+            app.card_came(read);
+            assert_eq!(app.watch.as_ref().unwrap().disk, [old]);
+            assert_eq!(stats.load(std::sync::atomic::Ordering::SeqCst), 1);
+        })
+        .await
+        .unwrap();
+        let read = app.watch.as_ref().unwrap().read;
+        release.send(()).unwrap();
+        tokio::time::timeout(limit, async {
+            while !app.disk_sampled() {
+                app.woken.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        let watch = app.watch.as_ref().unwrap();
+        assert_eq!(watch.disk, [fresh]);
+        assert_eq!(watch.read, read);
+        assert_eq!(watch.rows[0].bot, "shop.build");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -40653,6 +40813,7 @@ mod tests {
             }],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -49848,6 +50009,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -50354,6 +50516,7 @@ mod tests {
             rows: vec![row("add"), row("neg")],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -50437,6 +50600,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: vec![status::Group::Idle],
             background: None,
             usage: None,
@@ -50582,6 +50746,7 @@ mod tests {
             }],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -50704,6 +50869,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -50785,6 +50951,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -50828,6 +50995,7 @@ mod tests {
             rows: vec![row(1), row(2)],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -50943,6 +51111,7 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -52464,6 +52633,7 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -52512,6 +52682,7 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -52561,6 +52732,7 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
+            disk: Vec::new(),
             open: Vec::new(),
             background: None,
             usage: None,
@@ -55633,6 +55805,8 @@ mod tests {
             told(&mut hears).await,
             json!({"type": "tool_result", "id": "t1", "content": "sent"})
         );
+        // Its turn is the one whose answer the voice is told.
+        assert_eq!(app.voice.as_ref().unwrap().speaks, Some(5));
         // Drawn as the person's own message, its band saying spoken, as
         // the history the daemon keeps says.
         app.daemon(turn_event("accepted", 5, json!({"node": 9})))
@@ -55788,7 +55962,7 @@ mod tests {
         app.voice_tell();
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "inject",
+            json!({"type": "inject", "reply": false,
                 "text": "[ask] #1 Which store?\n1. SQLite (recommended)\n2. Postgres"})
         );
         helper_says(
@@ -55894,6 +56068,87 @@ mod tests {
         assert_eq!(name["context"], start["context"]);
     }
 
+    #[tokio::test]
+    async fn voice_reads_the_unreturned_prompt_before_leaving_a_history_page() {
+        // The reply fits by itself. Its prompt is individually readable
+        // but would take the pair over history_items' 768 KiB target.
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({
+                "nodes": [{"node": 2, "turn": 1}, {"node": 1, "turn": 1}],
+                "next_from": null
+            }),
+            Some("history_items") if asked["nodes"] == json!([2, 1]) => json!({
+                "items": [{"node": 2, "item": {"role": "assistant",
+                    "content": [{"type": "output_text", "text": "It passed."}]}}]
+            }),
+            Some("history_items") if asked["nodes"] == json!([1]) => json!({
+                "items": [{"node": 1, "item": {"role": "user",
+                    "content": [{"type": "input_text",
+                        "text": format!("Check this: {}", "x".repeat(768 * 1024))}]}}]
+            }),
+            _ => json!({}),
+        })
+        .await;
+        let entries = read_voice_history(&client, "b").await;
+        let nodes: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["node"].as_i64().unwrap())
+            .collect();
+        assert_eq!(nodes, [1, 2]);
+        let context = voice::context(&entries);
+        assert!(context.contains("User:\nCheck this:"));
+        assert!(context.contains("Assistant:\nIt passed."));
+    }
+
+    #[tokio::test]
+    async fn voice_history_counts_an_unreadable_node_as_returned() {
+        let client = oversized_history().await;
+        let entries = read_voice_history(&client, "b").await;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["node"], 1);
+        assert_eq!(entries[1]["error"], "item_too_large");
+        assert_eq!(entries[2]["node"], 3);
+    }
+
+    #[tokio::test]
+    async fn voice_history_keeps_the_prefix_but_does_not_jump_past_a_gap() {
+        for suffix in [json!({"items": []}), json!({"error": "storage_error"})] {
+            let client = daemon_answering(move |asked| match asked["op"].as_str() {
+                Some("history_nodes") if asked["from"].is_null() => json!({
+                    "nodes": [{"node": 3}, {"node": 2}], "next_from": 1
+                }),
+                Some("history_nodes") => json!({"nodes": [{"node": 1}]}),
+                Some("history_items") if asked["nodes"] == json!([3, 2]) => {
+                    json!({"items": [{"node": 3, "item": {"role": "assistant"}}]})
+                }
+                Some("history_items") if asked["nodes"] == json!([2]) => suffix.clone(),
+                _ => json!({"items": [{"node": 1}]}),
+            })
+            .await;
+            let entries = read_voice_history(&client, "b").await;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["node"], 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_history_stops_after_the_batch_that_reaches_its_budget() {
+        // Finish the response that crosses the budget, not the rest of the page.
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": [{"node": 3}, {"node": 2}, {"node": 1}]}),
+            Some("history_items") if asked["nodes"] == json!([3, 2, 1]) => json!({
+                "items": [{"node": 3, "item": {"content": "x".repeat(voice::HISTORY_BYTES)}},
+                    {"node": 2, "item": {"role": "user"}}]
+            }),
+            _ => json!({"items": [{"node": 1}]}),
+        })
+        .await;
+        let entries = read_voice_history(&client, "b").await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["node"], 2);
+        assert_eq!(entries[1]["node"], 3);
+    }
+
     #[test]
     fn voice_context_is_the_newest_turns_as_codex_gives_them() {
         let text = |role: &str, text: &str| json!({"item": {"role": role, "content": [{"type": "input_text", "text": text}]}});
@@ -55959,79 +56214,90 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_turns_reply_is_told_to_the_voice_as_the_turn_ends() {
-        let client = daemon_answering(|asked| {
+    /// A daemon answering each read of nodes with an assistant message
+    /// saying `text`.
+    async fn replying(text: &'static str) -> Arc<Client> {
+        daemon_answering(move |asked| {
             let reply = json!({"type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": "All 40 tests pass."}]});
+                "content": [{"type": "output_text", "text": text}]});
             json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .filter(|node| node.as_i64() == Some(4))
-                .map(|_| json!({"node": 4, "item": reply}))
+                .map(|node| json!({"node": node, "item": reply}))
                 .collect::<Vec<_>>()})
         })
+        .await
+    }
+
+    /// Turn `turn` says its reply in `node` and ends.
+    async fn reply_and_end(app: &mut App, turn: i64, node: i64) {
+        app.daemon(turn_event("accepted", turn, json!({}))).await;
+        app.daemon(turn_event("message", turn, json!({"node": node})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            turn,
+            json!({"status": "completed"}),
+        ))
         .await;
-        let mut app = app(client);
+    }
+
+    #[tokio::test]
+    async fn only_the_answer_to_what_the_person_said_is_told_to_the_voice_as_codex() {
+        let mut app = app(replying("All 40 tests pass.").await);
         app.width = 80;
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
-        // What the person typed is told with the reply of the turn that
-        // takes it; what waits for a later turn waits on.
-        app.voice.as_mut().unwrap().typed =
-            vec![(1, 1, "Run the tests".into()), (2, 2, "Then deploy".into())];
-        app.daemon(turn_event("accepted", 1, json!({}))).await;
-        app.daemon(turn_event("message", 1, json!({"node": 4})))
-            .await;
+        // A turn nothing spoken went to is not told; the one the person
+        // last spoke to is, as it ends.
+        app.voice.as_mut().unwrap().speaks = Some(2);
+        reply_and_end(&mut app, 1, 4).await;
+        reply_and_end(&mut app, 2, 5).await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "inject", "reply": true, "text": "[agent] All 40 tests pass."})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_long_to_say_is_not_told_to_the_voice_as_codex() {
+        let mut app = app(replying("unused").await);
+        let (voice, mut hears, _says) = mock_voice();
+        app.voice = Some(voice);
+        // 990 tokens of four bytes are said; one byte more is not.
+        let long = "a".repeat(990 * 4);
+        assert!(voice::speakable(&long));
+        assert!(!voice::speakable(&format!("{long}a")));
+        app.voice.as_mut().unwrap().speaks = Some(1);
+        app.voice.as_mut().unwrap().reply = Some(format!("{long}a"));
         app.daemon(turn_event(
             "turn_finished",
             1,
             json!({"status": "completed"}),
         ))
         .await;
-        assert_eq!(
-            told(&mut hears).await,
-            json!({"type": "inject", "text": "[typed] Run the tests\n[agent] All 40 tests pass."})
-        );
-        assert_eq!(
-            app.voice.as_ref().unwrap().typed,
-            [(2, 2, "Then deploy".into())]
-        );
+        app.voice.as_mut().unwrap().inject("next".into(), false);
+        assert_eq!(told(&mut hears).await["text"], "next");
     }
 
     #[tokio::test]
     async fn a_reply_a_steer_keeps_from_ending_the_turn_is_told_as_the_steer_joins() {
-        let client = daemon_answering(|asked| {
-            let reply = json!({"type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": "All 40 tests pass."}]});
-            json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .filter(|node| matches!(node.as_i64(), Some(4 | 6)))
-                .map(|node| json!({"node": node, "item": reply}))
-                .collect::<Vec<_>>()})
-        })
-        .await;
-        let mut app = app(client);
+        let mut app = app(replying("All 40 tests pass.").await);
         app.width = 80;
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
-        app.voice.as_mut().unwrap().typed = vec![
-            (1, 1, "Run the tests".into()),
-            (1, 5, "And lint".into()),
-            (1, 8, "Ship it".into()),
-        ];
+        app.voice.as_mut().unwrap().speaks = Some(1);
         app.daemon(turn_event("accepted", 1, json!({}))).await;
-        // One that joins before any reply tells nothing and keeps what was
-        // typed for the reply.
+        // One that joins before any reply tells nothing.
         app.daemon(turn_event("steered", 1, json!({"message": 3})))
             .await;
-        assert_eq!(app.voice.as_ref().unwrap().typed.len(), 3);
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
         // A steer joins after a reply that called nothing: the reply is
-        // the answer, told now with what the person typed before it.
+        // the answer, told now.
         app.daemon(turn_event("steered", 1, json!({"message": 5})))
             .await;
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "inject", "text": "[typed] Run the tests\n[agent] All 40 tests pass."})
+            json!({"type": "inject", "reply": true, "text": "[agent] All 40 tests pass."})
         );
         // One that joins after a call is told nothing: the turn went on
         // anyway, and its reply comes at its end.
@@ -56053,26 +56319,196 @@ mod tests {
         .await;
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "inject",
-                "text": "[typed] And lint\n[typed] Ship it\n[agent] All 40 tests pass."})
+            json!({"type": "inject", "reply": true, "text": "[agent] All 40 tests pass."})
         );
-        assert!(app.voice.as_ref().unwrap().typed.is_empty());
     }
 
     #[tokio::test]
-    async fn what_the_person_types_while_voice_is_on_is_kept_for_the_voice() {
+    async fn typing_stops_the_voice_and_no_answer_is_told_until_the_person_speaks() {
         let client =
             daemon_answering(|_| json!({"message": 7, "turn": 7, "status": "accepted"})).await;
         let mut app = app(client);
         app.bot = "b".into();
-        let (voice, _hears, _says) = mock_voice();
+        let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
+        app.voice.as_mut().unwrap().speaks = Some(7);
+        app.voice.as_mut().unwrap().reply = Some("Looking at the logs.".into());
         app.input.set("Run the tests");
         app.submit().await;
+        // The voice stops talking as the person sends, before the daemon
+        // has the message, and nothing is told for the turn it joins.
+        assert_eq!(told(&mut hears).await, json!({"type": "typed"}));
+        assert_eq!(app.voice.as_ref().unwrap().reply, None);
+        app.beside_done().await;
+        assert_eq!(app.voice.as_ref().unwrap().speaks, None);
+    }
+
+    #[tokio::test]
+    async fn a_spoken_steer_that_opened_a_turn_as_the_last_one_ended_is_told_that_turn() {
+        // The running turn ended in the daemon as the words went, its end
+        // not yet heard: the daemon says they opened a turn of their own.
+        let client =
+            daemon_answering(|_| json!({"message": 5, "turn": 5, "status": "accepted"})).await;
+        let mut app = app(client);
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        let (voice, _hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        assert_eq!(app.yours, Some(5));
+        assert_eq!(app.voice.as_ref().unwrap().speaks, Some(5));
+    }
+
+    #[tokio::test]
+    async fn a_spoken_message_that_joined_a_turn_not_yet_heard_is_told_that_turn() {
+        // Nothing ran as far as the window knew, but another client had
+        // started a turn: the words joined it, opening none.
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        let (voice, _hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        app.daemon(turn_event("steered", 3, json!({"message": 5})))
+            .await;
+        assert_eq!(app.yours, Some(3));
+        assert_eq!(app.voice.as_ref().unwrap().speaks, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_spoken_steer_that_joined_a_newer_turn_than_the_one_running_is_told_that_turn() {
+        // The turn the window saw running ended and one waiting in line
+        // started before the words went: they joined that one.
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        let (voice, _hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        app.daemon(turn_event("steered", 4, json!({"message": 5})))
+            .await;
+        assert_eq!(app.voice.as_ref().unwrap().speaks, Some(4));
+    }
+
+    #[tokio::test]
+    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
+        // The window still saw typed turn 1 run; it ended in the daemon and
+        // turn 4 started before the words went, joining 4.
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
+            _ => {
+                let said = |text: &str| {
+                    json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]})
+                };
+                json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                    .map(|node| json!({"node": node, "item": match node.as_i64() {
+                        Some(4) => said("Turn one's answer."),
+                        _ => said("Shipped."),
+                    }}))
+                    .collect::<Vec<_>>()})
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.width = 80;
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        let (voice, mut hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
         app.beside_done().await;
         assert_eq!(
-            app.voice.as_ref().unwrap().typed,
-            [(7, 7, "Run the tests".into())]
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t1", "content": "sent"})
+        );
+        app.daemon(turn_event("message", 1, json!({"node": 4})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        app.daemon(turn_event("accepted", 4, json!({}))).await;
+        app.daemon(turn_event("steered", 4, json!({"message": 5})))
+            .await;
+        app.daemon(turn_event("message", 4, json!({"node": 6})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            4,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        // Only the answer to the turn the words joined.
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "inject", "reply": true, "text": "[agent] Shipped."})
         );
     }
 

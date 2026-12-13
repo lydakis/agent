@@ -2959,6 +2959,7 @@ impl Part {
 /// ([`Bot::summary_setup`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterTurn {
+    pub bot_id: i64,
     pub turn: i64,
     pub base: Option<i64>,
     pub setup: u64,
@@ -3094,6 +3095,8 @@ type CatchUpRow = (
 /// budget however long the backlog is.
 #[derive(Debug)]
 pub struct CatchUp {
+    bot_id: i64,
+    base: Option<i64>,
     head: i64,
     previous_cut: i64,
     /// The head's bytes, and the bytes and depth before the previous cut,
@@ -3821,6 +3824,9 @@ pub struct Shared {
     resolved: std::sync::Mutex<HashMap<Box<str>, ToolList>>,
     /// A turn of a bot with packed items ended: packing unpacks them.
     woken: tokio::sync::Notify,
+    /// The store left its history index unopened as it opened (one it
+    /// could not set aside whole): readers walk without attaching it.
+    index_unopened: std::sync::atomic::AtomicBool,
 }
 /// One running turn's verdicts and answers the worker holds, as `Live`
 /// keeps them.
@@ -3958,6 +3964,10 @@ impl Identities {
 /// miss cliff.
 const IDENTITIES: usize = 8192;
 impl Shared {
+    /// Readers opened from now on leave the history index unattached.
+    pub fn leave_index_unopened(&self) {
+        (self.index_unopened).store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Until a turn of a bot with packed items ends (at once if one has
     /// since this was last awaited).
     pub async fn woken(&self) {
@@ -5074,7 +5084,9 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
-        super::history_index::attach_reader(&conn)?;
+        if !(shared.index_unopened).load(std::sync::atomic::Ordering::Relaxed) {
+            super::history_index::attach_reader(&conn)?;
+        }
         conn.execute_batch(&format!(
             "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;
@@ -9193,6 +9205,8 @@ impl Database {
             || head_depth - depth_before > max_items
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -9349,6 +9363,8 @@ impl Database {
                 > max_items as usize
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -9460,9 +9476,21 @@ impl Database {
     /// budget goes unread, up to the next prompt. Nothing when the step
     /// takes nothing off the view ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
-        let bot = self.inspect(name)?;
-        if walk.next.is_some() || bot.head != Some(walk.head) {
+        if !walk.done() {
             return fail("compaction_walk_incomplete");
+        }
+        let bot = self.inspect(name)?;
+        if bot.bot_id != walk.bot_id || bot.status == "deleting" || bot.compaction != walk.base {
+            return fail("compaction_stale");
+        }
+        if bot.head != Some(walk.head) {
+            // A post-turn walk yields between pieces. Only an extension
+            // of this same history can be overtaken by ordinary work.
+            return fail(if self.in_lineage(bot.head, walk.head)? {
+                "compaction_history_advanced"
+            } else {
+                "compaction_stale"
+            });
         }
         let CatchUp {
             totals: (head_total, before, depth_before, thinking_before),
@@ -9780,11 +9808,13 @@ impl Database {
             return fail_with("compaction_stale", "the bot is being deleted");
         }
         if let Some(ended) = ended
-            && (bot.compaction != ended.base || bot.summary_setup() != ended.setup)
+            && (bot.bot_id != ended.bot_id
+                || bot.compaction != ended.base
+                || bot.summary_setup() != ended.setup)
         {
             return fail_with(
                 "compaction_stale",
-                "another summary, model, or summarizer replaced the one this was planned for",
+                "another bot, summary, model, or summarizer replaced the one this was planned for",
             );
         }
         if let Some(head) = bot.head
@@ -12990,15 +13020,28 @@ impl Database {
         event(&self.conn, &bot.name, Some(turn), "retry", data)?;
         Ok(())
     }
+    /// Turn ids outlive event pruning and are never reused. A deletion
+    /// removes the bot's turns before its name is free. A late outcome
+    /// belongs to neither a deleting bot nor a replacement of that name.
+    /// For a still-owned turn, return whether it is the current one.
+    fn summary_owner(&self, bot: &str, turn: i64) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT b.running_turn IS ?2 FROM turns t JOIN bots b ON b.name=t.bot
+                 WHERE t.id=?2 AND b.name=?1 AND b.status!='deleting'",
+            )?
+            .query_row(params![bot, turn], |r| r.get(0))
+            .optional()?)
+    }
     /// A summary that did not apply, as `turn`'s event: the turn it ran
     /// in, or the one it was started after, which may have ended since.
     /// Its turn's `turn_finished` says so when it was that turn's last
     /// summary.
     pub fn compaction_failed(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         // The bot keeps its newest failure if it was a refusal, apart from
         // events that retention prunes, so pruning never asks again for a
         // summary that would be refused again.
@@ -13007,7 +13050,7 @@ impl Database {
         event(&tx, bot, Some(turn), "compaction_failed", data)?;
         tx.prepare_cached("UPDATE bots SET refused_summary=? WHERE name=?")?
             .execute(params![refused, bot])?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;
@@ -13016,13 +13059,12 @@ impl Database {
     /// A summary started after `turn` that came to nothing without
     /// failing, as that turn's event, with its `reason`.
     pub fn compaction_skipped(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         let tx = self.conn.savepoint()?;
         event(&tx, bot, Some(turn), "compaction_skipped", data)?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;
@@ -15762,7 +15804,9 @@ impl Database {
         // one written since is in the rows.
         let held = self.held_view();
         let mut statement = self.conn.prepare_cached(
-            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent
+            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent,
+                    a.process IS NULL AND EXISTS(SELECT 1 FROM events e WHERE e.turn=a.turn
+                      AND e.kind='yield_asked' AND json_extract(e.data,'$.call_id')=a.call_id)
              FROM answers a
              JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
@@ -15793,6 +15837,11 @@ impl Database {
             // One a command made names the call or step that launched it.
             if let Some(parent) = r.get::<_, Option<String>>(9)? {
                 entry["parent"] = parent.into();
+            }
+            // One its client was asked to yield and has not yet, so a
+            // client that missed the ask still yields it.
+            if r.get::<_, bool>(10)? {
+                entry["yield_asked"] = true.into();
             }
             let size = crate::output::encoded_len(&entry)? + 1;
             if listed.len() == limit || (!listed.is_empty() && bytes + size > 256 * 1024) {
@@ -22034,6 +22083,7 @@ impl Database {
             }
         }
         drop(rows);
+        drop(statement);
         let mut statement = snapshot.prepare_cached(&format!(
             "SELECT m.model,COUNT(*),SUM(m.input_tokens),SUM(m.cached_input_tokens),
                     SUM(m.output_tokens),SUM(m.cache_write_tokens),SUM(m.cache_write_1h_tokens),
@@ -22066,6 +22116,7 @@ impl Database {
             models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, key, times));
         }
         drop(rows);
+        drop(statement);
         // What the finished turns with timed calls took, by bot, from the
         // turns' own rows.
         let mut statement = snapshot.prepare_cached(&format!(
@@ -22089,6 +22140,15 @@ impl Database {
             clocks.insert(r.get(0)?, clock);
         }
         drop(rows);
+        drop(statement);
+        // All three groups are in memory. Let checkpoints advance while
+        // we rank the bots and build the reply.
+        snapshot.commit()?;
+        debug_assert_eq!(
+            self.conn.transaction_state(Some("main"))?,
+            rusqlite::TransactionState::None,
+            "usage must release its read snapshot before sorting and building the reply"
+        );
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
             .map(|(bot, (id, spent))| {

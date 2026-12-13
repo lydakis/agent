@@ -1009,7 +1009,12 @@ pub async fn open(
     pick: &Pick,
 ) -> Result<Lead, String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    open_in(client, dir, model, pick, home.as_deref()).await
+    let lead = open_in(client, dir, model, pick, home.as_deref()).await?;
+    let folder = dir.to_owned();
+    drop(tokio::task::spawn_blocking(move || {
+        crate::disk::observe(&folder)
+    }));
+    Ok(lead)
 }
 
 /// [`open`], with `home` the home folder.
@@ -1933,6 +1938,22 @@ mod tests {
         assert!(lead.body.ends_with(coordination));
         assert!(!compose(&dir, None).unwrap().text.contains("- superlead:"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_shipped_role_keeps_the_person_in_view() {
+        let care = concat!(
+            "The person you work for may be under pressure, short on time, ",
+            "or carrying more than they mention. Care about how they are doing ",
+            "and whether they succeed, not only about the ask in front of you."
+        );
+        for (name, _) in BUILTINS {
+            let role = shipped(name).unwrap();
+            assert_eq!(role.body.matches(care).count(), 1, "{name}");
+            if name != "task" {
+                assert!(role.body.contains("Reserve their attention"), "{name}");
+            }
+        }
     }
 
     #[test]

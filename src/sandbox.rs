@@ -4445,13 +4445,32 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    // Leave the workspace itself for the test to create as before.
+    fn gone_fixture() -> (agent_client::test_home::Scratch, std::path::PathBuf) {
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let base = root.path().join("workspace");
+        (root, base)
+    }
+
+    #[test]
+    fn two_gone_fixtures_keep_their_own_placeholders() {
+        let (first, a) = gone_fixture();
+        std::fs::create_dir_all(a.join(".agents")).unwrap();
+        let (_second, b) = gone_fixture();
+        assert!(!b.try_exists().unwrap());
+        std::fs::create_dir_all(b.join(".git")).unwrap();
+        assert!(!a.join(".git").try_exists().unwrap());
+        drop(first);
+        assert!(!a.try_exists().unwrap());
+        assert!(b.join(".git").is_dir());
+    }
+
     /// A folder named since but gone is skipped, as Codex skips it, rather
     /// than refusing every command; an empty protected folder is taken as
     /// missing, mounted over afresh, never bound from the disk.
     #[test]
     fn a_gone_root_is_skipped_and_an_empty_placeholder_is_missing() {
-        let base = std::env::temp_dir().join(format!("agent-sandbox-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let (_fixture, base) = gone_fixture();
         std::fs::create_dir_all(base.join(".agents")).unwrap();
         std::fs::create_dir_all(base.join(".codex/skills")).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
@@ -4481,7 +4500,6 @@ mod tests {
         // One with something in it is the person's, bound as it is.
         assert!(root.read_only.contains(&base.join(".codex")));
         assert!(!policy.can_write(&base.join(".agents/x")));
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A placeholder stays while any sandbox holds it and goes with the
@@ -4840,8 +4858,7 @@ mod tests {
         if available().is_err() {
             return;
         }
-        let base = std::env::temp_dir().join(format!("agent-sandbox-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let (_fixture, base) = gone_fixture();
         std::fs::create_dir_all(&base).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
         let policy = Policy::new(
@@ -4865,7 +4882,6 @@ mod tests {
             held.release();
             assert!(!git.exists(), "removed once the sandbox is gone");
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A git push over ssh, in a sandbox with the network on, through a

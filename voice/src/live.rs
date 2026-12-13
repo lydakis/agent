@@ -217,6 +217,10 @@ pub struct Live {
     mic_resampled: Vec<f32>,
     muted: bool,
     speaking: bool,
+    /// The person typed: GPT-Live's speech is not played until it hears
+    /// the person, as Codex's speaker stays quiet until the voice answers
+    /// newer spoken input.
+    hushed: bool,
     /// When the speech sent to be played ends, as OpenAI asks the client
     /// to track: GPT-Live marks no end of what it says.
     played_by: Instant,
@@ -250,6 +254,7 @@ impl Live {
             mic_resampled: Vec::new(),
             muted: false,
             speaking: false,
+            hushed: false,
             played_by: Instant::now(),
             shown: None,
             meter: Meter::default(),
@@ -361,7 +366,7 @@ impl Live {
                         self.start.told().len()
                     );
                     let live_conn = LiveConn::new(ws, self.audio.from.max_capacity());
-                    if !live_conn.send(&hello) {
+                    if !live_conn.send(&hello).await {
                         return self.fail(Failure::new("network", "the connection closed"));
                     }
                     starting.as_mut().reset(Instant::now() + CONNECT);
@@ -395,12 +400,23 @@ impl Live {
                             }
                             vec![event]
                         }
-                        FromWindow::Inject { text } => {
+                        FromWindow::Inject { text, .. } => {
                             let delegation = self.delegation.clone();
                             self.appends("commentary", delegation, &text)
                         }
                         FromWindow::ToolResult { id, content } => {
                             self.appends("thinking", Some(id), &content)
+                        }
+                        // Typing supersedes what the voice says, as Codex's:
+                        // its speech is cut off and nothing it goes on to
+                        // say is played until it hears the person, even what
+                        // it is told meanwhile. Codex tells GPT-Live nothing of
+                        // it, and neither does this.
+                        FromWindow::Typed => {
+                            self.hushed = true;
+                            self.saying.clear();
+                            self.barge_in();
+                            vec![]
                         }
                         FromWindow::Start(_) => {
                             note!("the window sent start again");
@@ -429,7 +445,7 @@ impl Live {
                     match (conn.as_ref(), started) {
                         (Some(live_conn), true) => {
                             for event in sends {
-                                if !live_conn.send(&event) {
+                                if !live_conn.send(&event).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -533,12 +549,12 @@ impl Live {
                             let opening = std::mem::take(&mut self.opening);
                             let queued = std::mem::take(&mut self.queued);
                             for samples in opening {
-                                if !live_conn.send(&mic_event(&samples)) {
+                                if !live_conn.send(&mic_event(&samples)).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
                             for event in queued {
-                                if !live_conn.send(&event) {
+                                if !live_conn.send(&event).await {
                                     return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
@@ -588,6 +604,7 @@ impl Live {
         let text = |key: &str| event[key].as_str().unwrap_or_default();
         match text("type") {
             "session.started" => return Next::Started,
+            "session.output_audio.delta" | "session.output_transcript.delta" if self.hushed => {}
             "session.output_audio.delta" => {
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text("delta"))
                 else {
@@ -608,8 +625,12 @@ impl Live {
                 // GPT-Live is full-duplex and emits no separate turn-interrupted
                 // event; non-empty input transcript while speech is playing
                 // means the person is speaking over it, so flush local audio.
-                if self.speaking && !delta.trim().is_empty() {
-                    self.barge_in();
+                // Words, not a sound the keys made, also end a hush.
+                if !delta.trim().is_empty() {
+                    self.hushed = false;
+                    if self.speaking {
+                        self.barge_in();
+                    }
                 }
                 self.words.push_back(Words {
                     start_ms: event["start_ms"].as_u64().unwrap_or(0),
@@ -677,14 +698,19 @@ impl Live {
     }
 }
 
+/// Events other than live mic frames waiting to go up at once, as Codex
+/// bounds its text queue (`TEXT_IN_QUEUE_CAPACITY`): past them, the next
+/// waits for one to be written.
+const EVENTS: usize = 64;
+
 /// What goes up a GPT-Live WebSocket, in order, written by its dedicated
-/// uplink task so flushes never stall downlink speech reads. A live mic
-/// frame holds one of the uplink's mic seats until it is written.
+/// uplink task so flushes never stall downlink speech reads. Each holds one
+/// of the uplink's seats, a mic seat or an event seat, until it is written.
 /// Pongs are tungstenite's own, sent as it reads a ping.
 enum LiveUp {
     Event {
         text: String,
-        seat: Option<OwnedSemaphorePermit>,
+        seat: OwnedSemaphorePermit,
     },
     Close,
 }
@@ -696,14 +722,14 @@ enum LiveDown {
 }
 
 /// A split WebSocket connection: uplink writer and downlink reader run as
-/// independent tasks, matching `sonic::Connection`. Sending never waits:
-/// the session's loop goes on to the person's words and the window while
-/// the writer catches up. What it can't lose (the window's events, setup
-/// speech) queues in order; live mic frames past `mic`'s seats are dropped.
-/// A write that takes `CONNECT` closes the connection.
+/// independent tasks, matching `sonic::Connection`. What it can't lose (the
+/// window's events, setup speech) queues in order, up to `EVENTS` waiting,
+/// past which sending waits, as Codex's does; live mic frames past `mic`'s
+/// seats are dropped. A write that takes `CONNECT` closes the connection.
 struct LiveConn {
     up: mpsc::UnboundedSender<LiveUp>,
     mic: Arc<Semaphore>,
+    events: Arc<Semaphore>,
     down: mpsc::UnboundedReceiver<LiveDown>,
     tasks: [tokio::task::JoinHandle<()>; 2],
 }
@@ -716,7 +742,7 @@ impl LiveConn {
         let up_err = down_tx.clone();
         let up_task = tokio::spawn(async move {
             while let Some(item) = up_rx.recv().await {
-                // A mic frame keeps its seat until it is written.
+                // Each keeps its seat until it is written.
                 let (text, seat) = match item {
                     LiveUp::Event { text, seat } => (text, seat),
                     LiveUp::Close => {
@@ -764,15 +790,20 @@ impl LiveConn {
         LiveConn {
             up: up_tx,
             mic: Arc::new(Semaphore::new(depth)),
+            events: Arc::new(Semaphore::new(EVENTS)),
             down: down_rx,
             tasks: [up_task, down_task],
         }
     }
 
-    // Control events and speech captured during setup stay in order.
-    fn send(&self, event: &Value) -> bool {
+    // Control events and speech captured during setup stay in order. A
+    // writer that ends drops what waits, freeing every seat.
+    async fn send(&self, event: &Value) -> bool {
+        let Ok(seat) = self.events.clone().acquire_owned().await else {
+            return false;
+        };
         let text = event.to_string();
-        self.up.send(LiveUp::Event { text, seat: None }).is_ok()
+        self.up.send(LiveUp::Event { text, seat }).is_ok()
     }
 
     // Match the device queue: drop a live frame when the writer falls
@@ -781,12 +812,7 @@ impl LiveConn {
         match self.mic.clone().try_acquire_owned() {
             Ok(seat) => {
                 let text = mic_event(samples).to_string();
-                self.up
-                    .send(LiveUp::Event {
-                        text,
-                        seat: Some(seat),
-                    })
-                    .is_ok()
+                self.up.send(LiveUp::Event { text, seat }).is_ok()
             }
             Err(_) => !self.up.is_closed(),
         }
@@ -797,23 +823,25 @@ impl LiveConn {
     async fn close(mut self, started: bool) {
         if started {
             let close = json!({"type": "session.close", "event_id": "close"});
-            if self.send(&close) {
-                let _ = tokio::time::timeout(CLOSING, async {
-                    while let Some(item) = self.down.recv().await {
-                        match item {
-                            LiveDown::Text(text)
-                                if serde_json::from_str::<Value>(&text)
-                                    .is_ok_and(|event| event["type"] == "session.closed") =>
-                            {
-                                return;
-                            }
-                            LiveDown::Closed(_) => return,
-                            LiveDown::Text(_) => {}
+            // The time a stop has covers a wait for an event seat too.
+            let _ = tokio::time::timeout(CLOSING, async {
+                if !self.send(&close).await {
+                    return;
+                }
+                while let Some(item) = self.down.recv().await {
+                    match item {
+                        LiveDown::Text(text)
+                            if serde_json::from_str::<Value>(&text)
+                                .is_ok_and(|event| event["type"] == "session.closed") =>
+                        {
+                            return;
                         }
+                        LiveDown::Closed(_) => return,
+                        LiveDown::Text(_) => {}
                     }
-                })
-                .await;
-            }
+                }
+            })
+            .await;
         }
         let _ = self.up.send(LiveUp::Close);
         let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.tasks[0]).await;

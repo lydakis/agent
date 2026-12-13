@@ -690,6 +690,11 @@ and a project file names it for its lead:
 | The profile a lead runs as | `[sonny] lead_profile` | `profile` |
 | The profile every other agent is told | `[sonny] task_profile` | `task_profile` |
 
+The built-in lead owns the result even after handing work to a task.
+It checks the evidence, follows up on stalled reviews and verifies what
+landed. Tasks report what they tested or measured and what remains.
+Permission to publish doesn't authorize a merge or deletion.
+
 Both `superfan` and `superlead` build on `lead`. Leads start broadly
 within their remit and filter or drop signals based on what actually
 helps. A Superlead retains its existing all-source coverage. Following an existing
@@ -1523,7 +1528,7 @@ reviewer = "model"      # model, you, or none (refuse without asking)
 
 ### `/status` — Project task monitor
 
-Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, low `/tmp` space or inodes, unseen `/background` failures).
+Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, disk pressure, low temporary space or inodes, unseen `/background` failures).
 
 **Universal state marks** (used consistently across `/status`, `/switch`, `/projects`, `/sky`, rosters, and the footer):
 
@@ -1952,7 +1957,16 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   folder every agent's commands share with under a tenth of its space or
   inodes left (`temp folder /tmp: 3% inodes left`, from the daemon's
   `stats`, read every 30 seconds), and how many of `/background`'s
-  failures you have not seen yet. When all is well it
+  failures you have not seen yet. It also shows [disk pressure](../docs/LOOKOUT.md#disk-pressure)
+  once per affected volume, refreshing available bytes every 30 seconds
+  while open. Rows arrive independently. The last warning stays visible
+  until the current scan finishes. A disk warning replaces the same temporary space warning,
+  never an inode warning. Only Sonny reads `[sonny.disk]` watermarks;
+  invalid settings show up here, without affecting Agent. Nothing is removed.
+
+  ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
+
+  When all is well it
   says nothing; the lookout's own line is in `/background`. Each Sonny start keeps the reviewer again on its own binary
   and build, with the model it has, so an upgrade restarts it with the
   lookout and the tool host.
@@ -2988,9 +3002,11 @@ apart from the conversation in any theme and what you write looks as it will onc
 sent; without colour (`NO_COLOR`) a rule above it does the same. The footer sits
 under the band and keeps to the same column, so its right edge is the band's. The conversation is Sonny's
 to draw, so it rewraps when the window changes size and the wheel scrolls
-it, older messages loading as you go past the first; rows that arrive
-while you have scrolled back leave the view still, and PgDn or Enter
-takes you back to the latest. Copying needs no key held:
+it, older messages loading as you go past the first. While you read
+back, the first row stays put as a reply streams, a live block grows
+below it or you type another line. Scroll or page down to the bottom,
+press End with an empty composer or send a message to follow the reply again.
+Copying needs no key held:
 a drag selects and copies when you let go, a double click takes a word and
 a triple click its line, Ctrl+C copies a selection instead of
 interrupting, and Esc clears it. With the keys in the pane and nothing

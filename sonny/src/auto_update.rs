@@ -617,8 +617,7 @@ mod tests {
 
     #[test]
     fn of_windows_looking_at_once_one_starts_the_check_then_none_for_30_minutes() {
-        let dir = std::env::temp_dir().join(format!("sonny-due-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (fixture, dir) = crate::testing::fixture();
         let stamp = dir.join("sonny/auto-update.checked");
         let now = SystemTime::now();
         let started = |at: SystemTime| {
@@ -639,7 +638,7 @@ mod tests {
         assert_eq!(started(now), 1);
         assert_eq!(started(now + EVERY - Duration::from_secs(1)), 0);
         assert_eq!(started(now + EVERY), 1);
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::testing::cleaned(fixture, &dir);
     }
 
     fn release(opt: &Path, name: &str) {

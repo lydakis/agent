@@ -19,8 +19,10 @@ each step K times slower or more by half; exits 0 either way.
 """
 import argparse
 import json
+import shutil
 import sqlite3
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -48,25 +50,32 @@ def main():
     p.add_argument('--scale', type=float, default=1.0)
     p.add_argument('--idle', type=int, default=store_growth.IDLE)
     p.add_argument('--out', default='.local/large-store')
-    p.add_argument('--root', default='/tmp/large-store', help='the projects\' folders, which stores name')
+    p.add_argument('--root', help='the projects\' folders, which stores name: made for this run and refused '
+                   'if already there (a new temporary folder by default)')
     args = p.parse_args()
     args.agent, args.sonny, args.counted = Path(args.agent).resolve(), Path(args.sonny).resolve(), None
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    # The stores, their seeds and each step's folder go in a folder of
+    # this run's own, removed with its root once it ends.
+    args.scratch = Path(tempfile.mkdtemp(prefix='run-', dir=out))
+    root = store_gen.folder(args.root, 'large-store-')
     size = sizes(args.scale)
     results, stores, turns = {}, {}, {}
     lead = size['lead']
     for name, k in (('1x', 1), (f'{args.k}x', args.k)):
         # A lead's history doubles as it grows, so K times is of what 1x got.
-        store = store_gen.make(args.agent, out / f'{name}.sqlite', args.root, projects=size['projects'],
-                               seeds=out / 'seeds', lead=lead * (k if args.deep else 1), per=size['per'], k=k)
+        store = store_gen.make(args.agent, args.scratch / f'{name}.sqlite', root, projects=size['projects'],
+                               seeds=args.scratch, lead=lead * (k if args.deep else 1), per=size['per'], k=k)
         stores[name] = store.stat().st_size
         with closing(sqlite3.connect(store)) as db:
             turns[name] = db.execute("SELECT MIN(n) FROM (SELECT COUNT(*) n FROM turns WHERE bot GLOB '*.lead' "
                                      'GROUP BY bot)').fetchone()[0]
         lead = turns['1x']
-        results[name] = store_growth.run(args, store, Path(args.root), name)
+        results[name] = store_growth.run(args, store, root, name)
     (out / 'times.json').write_text(json.dumps(results, indent=1))
+    shutil.rmtree(args.scratch)
+    shutil.rmtree(root)
     small, big = results.values()
     one, many = results
     lines = [f'## Large store: {size["projects"]} projects of {size["per"]} agents', '',

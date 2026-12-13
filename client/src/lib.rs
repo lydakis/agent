@@ -5,6 +5,7 @@ pub mod approver;
 pub mod aws;
 pub mod clock;
 pub mod config;
+pub mod disk;
 pub mod env_file;
 pub mod files;
 pub mod hidden;
@@ -145,7 +146,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 133;
+pub const PROTOCOL: u64 = 134;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
