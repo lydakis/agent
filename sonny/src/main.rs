@@ -286,6 +286,10 @@ const OLDER_ITEMS: u64 = 50;
 /// How many nodes the way up to the first turn reads at a time, cut
 /// into pages of [`OLDER_ITEMS`].
 const WALKED_ITEMS: u64 = 400;
+/// How long a read that failed, or was cut short, waits before it is
+/// asked again: the pages it would draw wait, and what was drawn of it is
+/// drawn again whole then, not left with a gap.
+const READ_AGAIN: Duration = Duration::from_secs(2);
 /// How many pages of 400 nodes a task's history is read back to find
 /// where a note the margin shows of it starts.
 const REFERENCE_PAGES: usize = 25;
@@ -8407,6 +8411,12 @@ struct App {
         Option<tokio::sync::oneshot::Receiver<(i64, agent_client::Result<Value>, PageRead)>>,
     /// When the page being read before the oldest drawn was asked for.
     older_since: Instant,
+    /// Until when no older page, nor one let go, is read again: one failed
+    /// or was cut short ([`READ_AGAIN`]).
+    reads_wait: Option<Instant>,
+    /// When the conversation is read and drawn again, as [`App::repaint`]
+    /// does: a page it drew was cut short ([`READ_AGAIN`]).
+    repaint_at: Option<Instant>,
     /// The conversation read again for [`App::repaint`], beside the loop,
     /// and what to do with it once it comes.
     repaint_read: Option<(tokio::sync::oneshot::Receiver<Option<History>>, Repainted)>,
@@ -10601,6 +10611,8 @@ impl App {
             unsent_rows: 0,
             older_read: None,
             older_since: Instant::now(),
+            reads_wait: None,
+            repaint_at: None,
             repaint_read: None,
             again: None,
             verbose: false,
@@ -11411,6 +11423,10 @@ impl App {
                 changed |= self.by_rows().await;
             }
             self.repaint |= term::switched();
+            if self.repaint_at.is_some_and(|at| at <= Instant::now()) {
+                self.repaint_at = None;
+                self.repaint = true;
+            }
             if self.repaint && self.running.is_none() {
                 self.repaint = false;
                 self.repaint(terminal)?;
@@ -12430,6 +12446,9 @@ impl App {
         self.live = None;
         self.any_history = false;
         self.seen_node = 0;
+        // What was cut short is drawn again whole.
+        self.short_read.set(false);
+        self.repaint_at = None;
         self.bar = None;
         self.barred = false;
         let (after, every, then) = match (newest, self.first_node) {
@@ -12504,7 +12523,7 @@ impl App {
     fn older(&mut self) {
         // Not while the conversation is read again: its pages go back
         // above it first, and older ones are read after.
-        let idle = self.older_read.is_none() && self.repaint_read.is_none();
+        let idle = self.older_read.is_none() && self.repaint_read.is_none() && !self.reads_waiting();
         let Some(from) = self.older.filter(|_| idle) else {
             return;
         };
@@ -12584,6 +12603,7 @@ impl App {
                 // a landing that read back.
                 self.to_first = false;
                 self.landing = None;
+                self.read_again_later();
                 return true;
             }
         };
@@ -12599,17 +12619,19 @@ impl App {
             }
         }
         nodes.reverse();
-        self.older = page["next_from"].as_i64();
         if nodes.is_empty() {
             self.older = None;
             return true;
         }
-        // A read cut short: the rest of the way drawn a page at a time.
-        if self.to_first && read.short {
-            self.older = Some(from);
-            self.to_first = false;
+        // A read cut short is not drawn: read again from where it was, the
+        // rest of the way up a page at a time, a page after a pause.
+        if read.short {
+            if !std::mem::take(&mut self.to_first) {
+                self.read_again_later();
+            }
             return true;
         }
+        self.older = page["next_from"].as_i64();
         let mut items = std::mem::take(&mut read.items);
         // Newest first, those on the way up, by their ids and rows.
         let mut blanks: Vec<(u64, usize)> = Vec::new();
@@ -12673,7 +12695,8 @@ impl App {
     /// at a time.
     fn draw_again(&mut self, id: u64) {
         let prompts = self.zen.is_some() || !self.palette().is_empty() || self.words();
-        let Some(paged) = self.pages.get(&id).filter(|_| self.again.is_none()) else {
+        let idle = self.again.is_none() && !self.reads_waiting();
+        let Some(paged) = self.pages.get(&id).filter(|_| idle) else {
             return;
         };
         let (nodes, after) = (paged.nodes.clone(), paged.after.clone());
@@ -12718,11 +12741,36 @@ impl App {
         let (older, _) = self.draw_page(&paged, after, page).await;
         self.pages.insert(id, paged);
         let short = self.short_read.get();
-        if !short {
-            self.screen.fill(id, older);
-            self.join_page(id);
+        match short {
+            false => {
+                self.screen.fill(id, older);
+                self.join_page(id);
+            }
+            true => self.read_again_later(),
         }
         Some(short)
+    }
+
+    /// An older page, or one let go, failed or was cut short: none is
+    /// read again until [`READ_AGAIN`] has passed, then the loop wakes.
+    fn read_again_later(&mut self) {
+        let at = Instant::now() + READ_AGAIN;
+        self.reads_wait = Some(at);
+        self.wake_at(at);
+    }
+
+    /// Whether older pages wait to be read again ([`App::read_again_later`]).
+    fn reads_waiting(&self) -> bool {
+        self.reads_wait.is_some_and(|at| Instant::now() < at)
+    }
+
+    /// The loop woken at `at`, though nothing else wakes it.
+    fn wake_at(&self, at: Instant) {
+        let woken = self.woken.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at.into()).await;
+            woken.notify_one();
+        });
     }
 
     /// The rows of a page of older items, and what calls older than it
@@ -15841,7 +15889,16 @@ impl App {
         if from_start && self.older.is_none() {
             self.draw_answers_before(nodes.first().copied());
         }
+        let before = self.short_read.replace(false);
         let unpaired = (self.draw_nodes(&nodes, &turns, false, Vec::new(), page)).await;
+        // Cut short, what it drew is drawn again whole after a pause, from
+        // the start as a repaint does: no gap left, and nothing twice.
+        if self.short_read.get() {
+            let at = Instant::now() + READ_AGAIN;
+            self.repaint_at = Some(at);
+            self.wake_at(at);
+        }
+        self.short_read.set(before || self.short_read.get());
         if from_start {
             self.unpaired = unpaired;
         }
@@ -51901,6 +51958,149 @@ mod tests {
                 (4, "b")
             ]
         );
+    }
+
+    /// A daemon whose conversation is an older reply, a script call whose
+    /// steps run past one page, and a newest reply: the page after the
+    /// first of the call's steps fails `failing` times, then is read.
+    async fn steps_failing_once_read(
+        failing: usize,
+    ) -> (Arc<Client>, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let said = |words: &str| {
+            json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": words}]})
+        };
+        let plan = |id: i64, steps: Value| {
+            json!({"id": id, "call_id": format!("b/{id}"), "name": crate::plan::TOOL,
+                "arguments": json!({"steps": steps}).to_string(), "output": "Plan set."})
+        };
+        let items = json!({
+            "1": said("Older words."),
+            "2": {"type": "function_call", "name": "exec", "call_id": "b", "arguments": "{}"},
+            "3": {"type": "function_call_output", "call_id": "b", "output": "done"},
+            "4": said("Newest words."),
+        });
+        let continued = Arc::new(AtomicUsize::new(0));
+        let asked_again = continued.clone();
+        let client = daemon_answering_as_asked(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                let listed = |nodes: &[i64]| -> Vec<Value> {
+                    nodes.iter().map(|n| json!({"node": n, "turn": 1})).collect()
+                };
+                match (asked["from"].as_i64(), asked["min_node"].as_i64()) {
+                    (Some(_), _) => json!({"nodes": listed(&[3, 2, 1]), "next_from": null}),
+                    (None, Some(min)) => {
+                        let nodes: Vec<i64> = [4, 3, 2, 1].into_iter().filter(|n| *n >= min).collect();
+                        json!({"nodes": listed(&nodes), "next_from": null})
+                    }
+                    (None, None) => json!({"nodes": listed(&[4]), "next_from": 3}),
+                }
+            }
+            Some("history_items") => {
+                let listed = (asked["nodes"].as_array().into_iter().flatten())
+                    .filter_map(|n| n.as_i64())
+                    .map(|n| {
+                        let mut entry = json!({"node": n, "item": items[n.to_string()]});
+                        if n == 3 {
+                            entry["stepped"] = json!(["b"]);
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>();
+                json!({"items": listed})
+            }
+            Some("step_calls") if asked["calls"].is_array() => json!({"calls": [
+                {"node": 3, "call_id": "b", "steps": [plan(1, json!(["[>] First step"]))],
+                 "next_after": 1}]}),
+            Some("step_calls") => match asked_again.fetch_add(1, Ordering::SeqCst) < failing {
+                true => json!({"error": "store_busy"}),
+                false => json!({"steps": [plan(2, json!(["[x] First step", "[>] Gap step two"]))],
+                    "next_after": null}),
+            },
+            Some("prompts") => json!({"prompts": []}),
+            Some("relations") => json!({"relations": [], "next_before": null}),
+            _ => json!({}),
+        })
+        .await;
+        (client, continued)
+    }
+
+    fn rows_with(app: &mut App, words: &str) -> usize {
+        drawn(app).iter().filter(|row| row.contains(words)).count()
+    }
+
+    /// An older page whose steps were not all read is not drawn: read
+    /// again from where it was, once a pause has passed and not before,
+    /// then drawn whole, once.
+    #[tokio::test]
+    async fn an_older_page_cut_short_is_read_again_after_a_pause_and_drawn_once() {
+        use std::sync::atomic::Ordering;
+        let (client, continued) = steps_failing_once_read(1).await;
+        let mut app = app(client.clone());
+        app.width = 80;
+        let page = read_gap(&client, "b", &[4], &[]).await;
+        (app.draw_nodes(&[4], &HashMap::new(), false, Vec::new(), Some(page))).await;
+        app.older = Some(3);
+        let came = async |app: &mut App| {
+            for _ in 0..400 {
+                if app.older_came().await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the older page never came");
+        };
+        app.older();
+        came(&mut app).await;
+        assert_eq!(continued.load(Ordering::SeqCst), 1);
+        assert_eq!(app.older, Some(3), "a page cut short is not stepped past");
+        assert_eq!(rows_with(&mut app, "Older words."), 0, "nor drawn");
+        // Not asked again at once, however often the loop comes round.
+        for _ in 0..20 {
+            app.older();
+            assert!(app.older_read.is_none());
+        }
+        // Once the pause has passed, read again and drawn, once.
+        app.reads_wait = Instant::now().checked_sub(Duration::from_millis(1));
+        app.older();
+        came(&mut app).await;
+        assert_eq!(continued.load(Ordering::SeqCst), 2);
+        assert_eq!(app.older, None);
+        assert!(!app.short_read.get());
+        assert_eq!(rows_with(&mut app, "Older words."), 1);
+        assert_eq!(rows_with(&mut app, "Newest words."), 1);
+        // The plan its second step set: the step past the first page.
+        assert_eq!(rows_with(&mut app, "plan 1/2"), 1, "{:#?}", drawn(&mut app));
+    }
+
+    /// A reconnect whose steps were not all read draws what it read, then
+    /// the conversation is drawn again whole after a pause: nothing
+    /// missing and nothing twice.
+    #[tokio::test]
+    async fn a_reconnect_cut_short_is_drawn_again_whole_after_a_pause() {
+        let (client, _continued) = steps_failing_once_read(1).await;
+        let mut app = app(client.clone());
+        app.width = 80;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 30))).unwrap();
+        let history = read_conversation(&client, "b", 0, true).await.unwrap();
+        assert!(history.page.as_ref().unwrap().short);
+        app.draw_since(history).await;
+        let at = app.repaint_at.expect("drawn again later");
+        assert!(at > Instant::now() + READ_AGAIN / 2, "not at once");
+        assert!(!app.repaint);
+        app.repaint(&mut terminal).unwrap();
+        for _ in 0..400 {
+            if app.repaint_came().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(app.repaint_at.is_none());
+        assert!(!app.short_read.get());
+        for words in ["Older words.", "Newest words.", "plan 1/2"] {
+            assert_eq!(rows_with(&mut app, words), 1, "{words}: {:#?}", drawn(&mut app));
+        }
     }
 
     /// A card older than the newest items the window drew is answered
