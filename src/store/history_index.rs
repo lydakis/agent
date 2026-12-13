@@ -278,38 +278,13 @@ pub(super) fn attach_reader(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Why the index of the store at `store` is not the store's alone: its
-/// file, WAL or shared memory is a link, or a file with another name too
-/// (a hard link, maybe to another store's index, which building this one
-/// would empty). None when each is absent or a file of one name. A look
-/// that fails counts as shared.
-pub(super) fn shared(store: &Path) -> Option<crate::Error> {
-    use std::os::unix::fs::MetadataExt;
-    let index = path(store);
-    ["", "-wal", "-shm"].into_iter().find_map(|end| {
-        let part = named(&index, end);
-        let why = match std::fs::symlink_metadata(&part) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(error) => format!("could not be looked at: {error}"),
-            Ok(found) if found.file_type().is_symlink() => "is a link".to_owned(),
-            Ok(found) if found.nlink() > 1 => format!("has {} names", found.nlink()),
-            Ok(_) => return None,
-        };
-        Some(crate::Error::with(
-            "history_index_not_ours",
-            format!("{} {why}", part.display()),
-        ))
-    })
-}
-
 /// Make the index of the store `conn` has open readable from `conn`, as
 /// schema `history_index`. A store in memory has none, and an index that
-/// is not the store's alone ([`shared`]) is not attached: the store's
-/// searches walk instead.
+/// is a link is not attached: the store's searches walk instead.
 fn attach(conn: &Connection) -> rusqlite::Result<()> {
     if let Some(store) = conn.path().filter(|p| !p.is_empty()) {
         let index = path(Path::new(store));
-        if shared(Path::new(store)).is_some() {
+        if std::fs::symlink_metadata(&index).is_ok_and(|found| found.file_type().is_symlink()) {
             return Ok(());
         }
         conn.execute(
@@ -334,25 +309,14 @@ pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
         .prepare_cached("SELECT 1 FROM pragma_database_list WHERE name='history_index'")?
         .exists([])?;
     // The file is made into an index by the indexer, after readers attach
-    // it; any other file there, or an index of another layout (one this
-    // daemon has yet to build again), reaches nothing, whatever its
-    // `progress` says.
-    if !attached {
-        return Ok(None);
-    }
-    // Nor does one that has become another file's too since it was
-    // attached.
-    if conn
-        .path()
-        .filter(|p| !p.is_empty())
-        .is_some_and(|store| shared(Path::new(store)).is_some())
+    // it; an index of another layout (one this daemon has yet to build
+    // again) reaches nothing.
+    if !attached
+        || !conn
+            .prepare_cached("SELECT 1 FROM history_index.sqlite_schema WHERE name='progress'")?
+            .exists([])?
     {
         return Ok(None);
-    }
-    match layout(conn) {
-        Ok(Some(VERSION)) => {}
-        Err(e) if e.code != "history_index_not_ours" => return Err(e),
-        _ => return Ok(None),
     }
     let version: i32 = conn
         .prepare_cached("PRAGMA history_index.user_version")?
@@ -424,17 +388,11 @@ impl Indexer {
         super::pack::unpacking(&conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         attach(&conn)?;
-        // Only a file of the index's own is written, or emptied to be built
-        // again: empty, or holding every table of one of the index's
-        // layouts and nothing else, and not the store under a second name.
-        // Any other is left as it is (not even its journal changed),
-        // searches read the store, and `stats` tells why ([`Health`]).
-        let layout = ours(store, &conn)?;
         conn.execute_batch(
             "PRAGMA history_index.journal_mode=WAL; PRAGMA history_index.synchronous=NORMAL;",
         )?;
         let version: i32 = conn.query_row("PRAGMA history_index.user_version", [], |r| r.get(0))?;
-        let current = layout == Some(VERSION) && version == VERSION;
+        let current = version == VERSION;
         let ahead = current && {
             let indexed: i64 =
                 conn.query_row("SELECT indexed_to FROM history_index.progress", [], |r| {
@@ -480,15 +438,6 @@ impl Indexer {
             return Ok(false);
         };
         let write = self.conn.unchecked_transaction()?;
-        // Still the index of this layout alone, in the read the write is
-        // made in.
-        let store = Path::new(self.conn.path().unwrap_or_default());
-        if ours(store, &self.conn)? != Some(VERSION) {
-            return Err(crate::Error::with(
-                "history_index_not_ours",
-                format!("{} is no longer this layout's index", path(store).display()),
-            ));
-        }
         let mut insert = self
             .conn
             .prepare_cached("INSERT INTO history_index.trigrams(rowid,view) VALUES (?,?)")?;
@@ -515,10 +464,6 @@ pub struct Health {
 }
 
 impl Health {
-    pub(super) fn failed_open(&self, error: crate::Error) {
-        self.failed(&self.failed_opens, error);
-    }
-
     fn failed(&self, count: &AtomicU64, error: crate::Error) {
         count.fetch_add(1, Relaxed);
         *self.last_error.lock().unwrap() = Some(error);
@@ -541,107 +486,6 @@ const TABLES: &str = "CREATE VIRTUAL TABLE history_index.trigrams USING fts5(vie
                  CREATE TABLE history_index.progress(
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     indexed_to INTEGER NOT NULL);";
-/// Layout 1's tables, as 0.12.12 made them (in the schema the index is
-/// attached as).
-const TABLES_1: &str = "CREATE VIRTUAL TABLE trigrams USING fts5(view,
-                    content='', tokenize='trigram', detail=none);
-                 CREATE TABLE progress(
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    indexed_to INTEGER NOT NULL, merged INTEGER NOT NULL);";
-
-/// A file's tables, indexes, views and triggers: (type, name, table, SQL
-/// with its runs of white space folded), sorted.
-type Objects = Vec<(String, String, String, String)>;
-
-fn objects(conn: &Connection, schema: &str) -> rusqlite::Result<Objects> {
-    let mut objects: Objects = conn
-        .prepare_cached(&format!(
-            "SELECT type, name, tbl_name, sql FROM {schema}.sqlite_schema"
-        ))?
-        .query_map([], |r| {
-            let sql: Option<String> = r.get(3)?;
-            let sql = sql.unwrap_or_default();
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                sql.split_whitespace().collect::<Vec<_>>().join(" "),
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    objects.sort();
-    Ok(objects)
-}
-
-/// Each layout's objects, as this SQLite makes them (FTS5 adds tables of
-/// its own beside `trigrams`). None if they could not be made.
-fn layouts() -> Option<&'static [(i32, Objects); 2]> {
-    static LAYOUTS: std::sync::OnceLock<Option<[(i32, Objects); 2]>> = std::sync::OnceLock::new();
-    let made = |tables: &str, schema: &str| {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(&format!("ATTACH ':memory:' AS history_index; {tables}"))?;
-        objects(&conn, schema)
-    };
-    LAYOUTS
-        .get_or_init(|| {
-            Some([
-                (1, made(TABLES_1, "main").ok()?),
-                (VERSION, made(TABLES, "history_index").ok()?),
-            ])
-        })
-        .as_ref()
-}
-
-/// The layout of the index attached to `conn`: Some when the file holds
-/// every object of one of its layouts and nothing else, under that
-/// layout's `user_version` or not; None when it holds nothing; Err with
-/// what else it holds otherwise.
-fn layout(conn: &Connection) -> Result<Option<i32>> {
-    let found = objects(conn, "history_index")?;
-    if found.is_empty() {
-        return Ok(None);
-    }
-    let not_ours = |what: String| Err(crate::Error::with("history_index_not_ours", what));
-    let Some(layouts) = layouts() else {
-        return not_ours("the index's layouts could not be made to compare".into());
-    };
-    if let Some((layout, _)) = layouts.iter().find(|(_, objects)| *objects == found) {
-        return Ok(Some(*layout));
-    }
-    match found
-        .iter()
-        .find(|o| !layouts.iter().any(|(_, objects)| objects.contains(o)))
-    {
-        Some((kind, name, ..)) => {
-            not_ours(format!("holds the {kind} {name}, which is not the index's"))
-        }
-        None => not_ours("holds only some of the index's tables".into()),
-    }
-}
-
-/// [`layout`] for the index of the store at `store`, and an error too if
-/// the index's file, WAL or shared memory is not the store's alone
-/// ([`shared`]), or the file is the store itself under a second name.
-fn ours(store: &Path, conn: &Connection) -> Result<Option<i32>> {
-    use std::os::unix::fs::MetadataExt;
-    if let Some(error) = shared(store) {
-        return Err(error);
-    }
-    let (kept, index) = (std::fs::metadata(store)?, std::fs::metadata(path(store))?);
-    if (kept.dev(), kept.ino()) == (index.dev(), index.ino()) {
-        return Err(crate::Error::with(
-            "history_index_not_ours",
-            format!("{} is the store itself", path(store).display()),
-        ));
-    }
-    layout(conn).map_err(|e| match (e.code.as_str(), &e.detail) {
-        ("history_index_not_ours", Some(what)) => {
-            crate::Error::with(&e.code, format!("{} {what}", path(store).display()))
-        }
-        _ => e,
-    })
-}
-
 /// The thread keeping a store's index; it stops when this is dropped,
 /// after the write it is in, if any.
 pub(super) struct Running(Option<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>);

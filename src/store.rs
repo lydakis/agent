@@ -1079,17 +1079,7 @@ impl Store {
                     // thread of its own; its file is made here, the
                     // store's user's alone, before any reader attaches it.
                     // One SQLite can't read is kept aside and built anew.
-                    // One that is not the store's alone (a link, or a file
-                    // with another name too) is left as it is, modes and
-                    // all, and `stats` tells why.
-                    let alone = match history_index::shared(&path) {
-                        Some(error) => {
-                            worker_counters.index.failed_open(error);
-                            false
-                        }
-                        None => history_index::set_aside_if_damaged(&path),
-                    };
-                    let indexing = if alone {
+                    let indexing = if history_index::set_aside_if_damaged(&path) {
                         owner_only(&history_index::path(&path))?;
                         history_index::Running::start(path.clone(), worker_counters.clone())?
                     } else {

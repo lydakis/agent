@@ -18442,22 +18442,7 @@ once (SQLite's `SQLITE_DBCONFIG_RESET_DATABASE` and a `VACUUM` of the
 index alone) rather than by dropping its tables, which reads every page
 and leaves the file as large: a 405 MB layout-1 index, page cache
 dropped, took 3 to 4 s to drop and kept its 405 MB, and under 0.1 s to
-empty, its file 24 KB after the next checkpoint. Emptying takes every
-table in the file, so the daemon empties, writes or trusts the file only
-when it is not the store itself (a link to it) and is empty or holds
-every table of layout 1 or 2, as that layout makes them (the same
-statements, FTS5's own tables beside them), and nothing else; table
-names alone are not enough. Any other file at that path is left byte for
-byte as it was, its journal mode included; searches walk the store, and
-`stats` tells the open failed with `history_index_not_ours`. So is an
-index of a later layout, should a later daemon's index be found by this
-one. So, too, is an index whose file, WAL or shared memory is a link or
-has a second name (a hard link, say to another store's index, which
-building this store's index would empty, or which searches would trust
-for this store): it is never made private, attached, written or
-trusted, checked again before each write and each search. A backup tool
-that keeps files as hard links leaves the index so until they go, and
-searches walk. A read already open
+empty, its file 24 KB after the next checkpoint. A read already open
 keeps the index it began with; a search trusts no index of another
 layout, and reads how far the index reaches in the same read that asks
 it, so it never pairs one index's reach with another's rows. The index
