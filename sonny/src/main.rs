@@ -36685,7 +36685,7 @@ mod tests {
         next.pane = None;
         assert_eq!(
             next.tab_change(),
-            Some((None, "\x1b]2;calc.halves · idle\x07".into()))
+            Some((None, "\x1b]2;○ calc.halves\x07".into()))
         );
         assert!(next.tab_change().is_none());
     }
