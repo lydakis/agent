@@ -1331,25 +1331,11 @@ impl Service {
             self.lookouts.clear();
         }
         self.unheld(listed_at, &revisions);
-        // Resolve only files known to be behind the listing. The first
-        // file read may itself be newer than the listing.
-        let behind = self.snapshot(&revisions);
+        // The listing fences delivery, not a reason to fetch history.
+        // A subscriber resolves a missed close on its next tool call.
+        self.snapshot(&revisions);
         if self.closed_unheard() {
-            let _ = self.snapshot(&revisions);
-        }
-        for (name, id, cursor) in behind {
-            let Some(lineage) = client.store() else {
-                continue;
-            };
-            let owner = subs::loss::Owner::new(lineage, id);
-            if let Err(error) =
-                subs::loss::reconcile(&client, &self.store, &name, &owner, cursor).await
-            {
-                say(json!({"event":"close_unread","bot":name,"error":error}));
-            }
-            // A tool could win after the first read. Always take its
-            // result, whether or not our own writer changed anything.
-            self.snapshot_one(&name);
+            self.snapshot(&revisions);
         }
         self.read_at.clear();
         subs::take(&mut self.read_at, &revisions, epoch_ms());
@@ -2232,20 +2218,15 @@ impl Service {
 
     /// An active snapshot and its own close generation, taken from
     /// the same atomic file read. Identities and generations never mix.
-    fn snapshot(&mut self, files: &subs::Revisions) -> Vec<(String, i64, i64)> {
+    fn snapshot(&mut self, files: &subs::Revisions) {
         self.subscribers.clear();
-        files
-            .keys()
-            .filter_map(|name| {
-                let (id, cursor) = self.snapshot_one(name)?;
-                Some((name.clone(), id, cursor))
-            })
-            .collect()
+        for name in files.keys() {
+            self.snapshot_one(name);
+        }
     }
 
-    fn snapshot_one(&mut self, name: &str) -> Option<(i64, i64)> {
+    fn snapshot_one(&mut self, name: &str) {
         let (_, mut read, close) = self.files.one(&self.store, name);
-        let mut behind = None;
         if let Some((id, cursor)) = close {
             self.crossed(name, id, cursor);
         }
@@ -2258,14 +2239,12 @@ impl Service {
             && close != Some((id, cursor))
         {
             read.retain(|s| s.outlives_close);
-            behind = Some((id, cursor));
         }
         if read.is_empty() {
             self.subscribers.remove(name);
         } else {
             self.subscribers.insert(name.to_owned(), read);
         }
-        behind
     }
 
     fn setup_seat(&mut self, bot: &Value) {
@@ -2377,7 +2356,7 @@ impl Service {
             return false;
         };
         if self.records.get(name).is_none_or(|record| {
-            record["bot_id"] != id || record["last_close_cursor"].as_i64() > Some(cursor)
+            record["bot_id"] != id || record["last_close_cursor"].as_i64() >= Some(cursor)
         }) {
             return false;
         }
@@ -2385,7 +2364,13 @@ impl Service {
         let Some(close) = subs::loss::Close::of(event, name, &owner, cursor) else {
             return false;
         };
-        if !self.subscribers.contains_key(name) {
+        // Only a delivery membership to retire can cause a write. A
+        // survivor beside stale definitions is not a reason to catch up.
+        if self
+            .subscribers
+            .get(name)
+            .is_none_or(|subs| subs.iter().all(|sub| sub.outlives_close))
+        {
             self.crossed(name, id, cursor);
             return false;
         }
@@ -8432,7 +8417,7 @@ mod tests {
         subs::ensure(&store, name, chat).unwrap();
         // A tool won after the listing, before the initial files.
         service.files.1 = Some("first".into());
-        assert!(service.snapshot(&subs::revisions(&store)).is_empty());
+        service.snapshot(&subs::revisions(&store));
         service.setup_seat(&listed);
         let seated = &service.lookouts[name];
         assert_eq!(seated.record["last_close_cursor"], 83);

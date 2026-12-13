@@ -18239,7 +18239,10 @@ operations during the interval, not attributed store jobs: the host may
 also be processing the close. The full subscriber file measured 371 B at
 both ranks. After re-adding and closing each again, a fresh lookout took
 18.466 ms from launch until all 24 second receipts were observed on
-disk. One startup, not a steady-state latency distribution. No speedup
+disk. This last phase describes the superseded eager implementation
+only. The current lookout filters by generation, never fetching or writing
+historical receipts. The observer no longer waits for that obsolete
+endpoint. No new timing of the lazy revision is implied. No speedup
 or causal cost follows from this fixed-order, single-head observation.
 
 ## Workspace reservations: hosted comparison contract (2026-12-12)

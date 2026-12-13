@@ -4,9 +4,7 @@ A synthetic model actually calls Sonny's tool, without a running lookout.
 Each subscriber has one follow. Ordinary lists, first (cold) receipt after
 close and repeat (warm) receipt measure submit to terminal, including the
 synthetic provider, daemon and fresh one-call process. The host's socket tap
-excludes the controller and counts operations, not store jobs. Startup is a
-separate fresh lookout over the same agents, each now closed with one new
-unprocessed follow. No comparison or threshold.
+excludes the controller and counts operations, not store jobs. No comparison or threshold.
 """
 from contextlib import closing, contextmanager
 import json
@@ -140,26 +138,7 @@ def exercise(daemon, sonny, store, env, tap):
             assert cold['history'] == 'recorded' and cold['lost'][0]['definition']['name'] == 'deploy'
             assert call(bot, 'warm', {'lost': True}) == cold
             sizes.append(book(bot).stat().st_size)
-            assert call(bot, 'again', add)['added']
-            assert 'result' in daemon.request('close', bot=bot)
-
-    # Read only atomically published files. A restarted stream can have
-    # extra control traffic; its operations aren't part of the tool totals.
-    starts = {bot: json.loads(book(bot).read_text())['last_close']['cursor'] for bot in bots}
-    started = time.monotonic()
-    with running([sonny, 'lookout', *flags], env) as lookout:
-        while starts:
-            for bot, previous in list(starts.items()):
-                data = json.loads(book(bot).read_text())
-                if data['last_close']['cursor'] > previous:
-                    assert not data['subscriptions'] and len(data['last_close']['lost']) == 1
-                    del starts[bot]
-            if lookout.poll() is not None or time.monotonic() - started > 15:
-                raise RuntimeError('startup reconciliation did not complete')
-            if starts:
-                time.sleep(.002)
-        launch_ms = round((time.monotonic() - started) * 1000, 3)
-    return {'subjects': len(bots), 'launch_to_all_receipts_ms': launch_ms,
+    return {'subjects': len(bots),
             'receipt_file_bytes': percentiles(sizes, (50, 95)),
             'host_ops_total': ops,
             'submit_to_terminal_ms': {k: percentiles(v, (50, 95)) for k, v in samples.items()}}

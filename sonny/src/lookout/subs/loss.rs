@@ -67,7 +67,7 @@ pub(super) const STALE: &str = "The agent or its close changed; read follows aga
 pub(crate) struct Fence {
     pub(crate) owner: Owner,
     pub(crate) cursor: Option<i64>,
-    closed: bool,
+    pub(super) closed: bool,
 }
 impl Fence {
     pub(crate) fn listed(store: Option<&str>, bot: &Value) -> Option<Self> {
@@ -76,6 +76,10 @@ impl Fence {
             cursor: bot["last_close_cursor"].as_i64(),
             closed: !bot["closed_ms"].is_null(),
         })
+    }
+
+    pub(crate) fn for_bot(&self, bot: &Value) -> Option<Self> {
+        Self::listed(Some(&self.owner.store), bot)
     }
 
     /// Checked again under the writer lock. A tool overtaken by
@@ -143,10 +147,9 @@ impl Fence {
     }
 }
 
-/// Both callers observe the same generation, whichever runs first:
-/// the lookout (from the stream or the initial listing), and a tool
-/// (from the caller's listing). Never hold the edit lock over a request.
-pub(crate) async fn reconcile(
+/// Only the one-call process looks up history. A live close may have
+/// landed since its listing. Never hold the edit lock over a request.
+async fn reconcile(
     client: &agent_client::Client,
     store: &Path,
     bot: &str,
@@ -370,11 +373,20 @@ mod tests {
         let store = place("selected");
         let prior = add(&store, "mine", None);
         let listing = |id: i64, cursor: Option<i64>| {
-            Fence::listed(Some("store"), &json!({"bot_id":id,"last_close_cursor":cursor})).unwrap()
+            Fence::listed(
+                Some("store"),
+                &json!({"bot_id":id,"last_close_cursor":cursor}),
+            )
+            .unwrap()
         };
         let before = listing(7, None);
         let reopened = listing(7, Some(21));
-        let selected = subs::selection(&store, BOT, &prior).unwrap();
+        let select = |sub: &Sub| {
+            let book = subs::all_for(&store, Some("store")).pop().unwrap();
+            assert!(book.subs.contains(sub));
+            subs::Selection::new(book.stamp.unwrap(), sub.clone())
+        };
+        let selected = select(&prior);
         assert_eq!(subs::current(&store, BOT, &before), [prior.clone()]);
         assert!(subs::current(&store, BOT, &reopened).is_empty());
         assert!(subs::current(&store, BOT, &listing(8, None)).is_empty());
@@ -385,7 +397,7 @@ mod tests {
         assert_eq!(again, prior);
         assert!(selected.remove(&store, BOT, &reopened).is_err());
         assert_eq!(subs::current(&store, BOT, &reopened), [again.clone()]);
-        subs::selection(&store, BOT, &again).unwrap().remove(&store, BOT, &reopened).unwrap();
+        select(&again).remove(&store, BOT, &reopened).unwrap();
         assert!(subs::current(&store, BOT, &reopened).is_empty());
         let got = lost(&store, BOT, &before.owner, Some(21), 0).unwrap();
         assert_eq!(got["lost"][0]["definition"], prior.to_json());
