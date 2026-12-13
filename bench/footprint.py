@@ -7,9 +7,11 @@ CPU and store work per turn. RSS after the turns is the allocator's
 high-water mark from running them, not the live state of finished bots.
 """
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import platform
+import sqlite3
 import time
 from pathlib import Path
 
@@ -56,7 +58,41 @@ def written_bytes(process):
         return None
 
 
-def run(binary, out, bots):
+def rss_checkpoint(process):
+    """Linux status counters in KiB, plus cumulative daemon write_bytes.
+    No daemon request, memory-map walk or extra sleep between batches.
+    """
+    try:
+        fields = {}
+        for line in Path(f'/proc/{process.pid}/status').read_bytes().splitlines():
+            key, _, value = line.partition(b':')
+            if key in (b'VmRSS', b'RssAnon', b'RssFile', b'RssShmem'):
+                amount, unit = value.split()
+                if unit != b'kB':
+                    return None
+                fields[key.decode()] = int(amount)
+        if len(fields) == 4:
+            return dict(fields, write_bytes=written_bytes(process))
+    except (OSError, ValueError, psutil.Error):
+        return None
+
+
+def owner_index(path):
+    """Only after shutdown. These turns never change a binding. Allocated
+    pages are not resident pages. Zero means no such index, not no sample.
+    """
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            bindings, paths, size = db.execute(
+                'SELECT count(workspace),count(DISTINCT workspace),sum(length(CAST(workspace AS BLOB))) FROM bots'
+            ).fetchone()
+            allocated, = db.execute("SELECT sum(pgsize) FROM dbstat WHERE name='workspace_owners'").fetchone()
+            return dict(bindings=bindings, paths=paths, path_bytes=size, owner_pages_bytes=allocated or 0)
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def run(binary, out, bots, observation=None):
     model, url = start()
     client = None
     try:
@@ -70,11 +106,17 @@ def run(binary, out, bots):
             return process.memory_info().rss / 2**20
 
         idle = rss_mib()
+        if observation is not None:
+            observation['empty'] = rss_checkpoint(process)
         for first in range(0, bots, BATCH):
             for reply in pipelined(client, [('create', dict(bot=f'b{n}', workspace=str(workspace)))
                                             for n in range(first, min(bots, first + BATCH))]):
                 assert 'result' in reply, reply
+            if observation is not None and first == 0 and bots >= BATCH:
+                observation['first_batch'] = rss_checkpoint(process)
         created = rss_mib()
+        if observation is not None:
+            observation['created'] = rss_checkpoint(process)
         before = client.request('stats')['result']['store']['operations']
         stored, written = store_bytes(out), written_bytes(process)
         began, cpu = time.monotonic(), cpu_ms(process)
@@ -94,6 +136,8 @@ def run(binary, out, bots):
         operations = {name: {key: value[key] - before.get(name, {}).get(key, 0) for key in ('count', 'ran_ms')}
                       for name, value in after.items()}
         turned = rss_mib()
+        if observation is not None:
+            observation['turn_write_bytes'] = written
         jobs = sum(op['count'] for name, op in operations.items() if name != 'commit')
         return dict(idle_rss_mib=idle, bots_rss_mib=created, per_idle_bot_kib=(created - idle) * 1024 / bots,
                     turns_rss_mib=turned, turns_s=elapsed, cpu_ms_per_turn=cpu / bots,
@@ -119,6 +163,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--bots', type=int, default=1000)
     parser.add_argument('--repeat', type=int, default=3)
+    parser.add_argument('--workspace-rss', action='store_true',
+                        help='observe Linux creation RSS and owner index allocation on the same measured runs')
     args = parser.parse_args()
     if not 1 <= args.bots <= 10000 or args.repeat < 1:
         parser.error('use 1–10,000 bots and at least one measured repetition')
@@ -134,7 +180,11 @@ def main():
     for n in range(args.repeat + 1):
         directory = args.out / str(n)
         directory.mkdir()
-        row = dict(warmup=n == 0, **run(binary, directory, args.bots))
+        observation = {} if args.workspace_rss and n else None
+        row = dict(warmup=n == 0, **run(binary, directory, args.bots, observation))
+        if observation is not None:
+            observation['after_close'] = owner_index(directory / 'state.sqlite')
+            row['workspace_rss'] = dict(sample=n, batch=BATCH, bots=args.bots, **observation)
         result['runs'].append(row)
         (args.out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         print(json.dumps({k: v for k, v in row.items() if k != 'operations'}), flush=True)

@@ -18082,6 +18082,41 @@ turns. Its RSS after a turn each moves more between runs than between
 builds here: six more single runs gave 48.0 to 50.3 MiB on main and 50.8
 to 51.6 MiB on the branch.
 
+## Open-bot indexes, schema 129 (#1817, 2026-12-12)
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818565772):
+main `b96e3809` with the activity filter against `127574f8`, the pull
+request merge with the same tree as `fb7a9ed5`. Medians from two alternating
+base/head rounds on one runner: five admission and completion bursts each,
+two footprint runs and one 32-bot socket echo lifecycle per side per round.
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 44.301 | 44.425 |
+| Admission burst submit p99, ms | 5.218 | 5.366 |
+| Completion release to terminal p99, ms | 12.132 | 12.085 |
+| Footprint idle RSS, MiB | 21.301 | 21.309 |
+| Footprint per idle bot, KiB | 2.330 | 2.212 |
+| Footprint RSS after a turn each, MiB | 39.494 | 39.062 |
+| Footprint CPU per turn, ms | 1.084 | 1.081 |
+| Footprint written per turn, KiB | 44.984 | 43.828 |
+| Lifecycle CPU, s | 0.695 | 0.700 |
+| Lifecycle turn p95, ms | 577.803 | 577.145 |
+| Lifecycle peak RSS, MiB | 32.557 | 32.824 |
+
+The store-work gate passed. This is a regression screen, not an estimate
+of listing speed. It does not isolate sparse, dense or empty open ranges,
+the cost of creating and reopening bots, or the time and disk space needed
+to add both indexes to an existing store.
+
+The separate [counted growth check](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818566083)
+on that tree failed because a known growth disappeared. With four times as
+many agents (extra agents closed), the Projects open-name query
+(`66206750`) took at most 1,061 SQLite VM steps per execution at both
+sizes. With four times as many projects, that query still grew from 1,061
+to 4,157. The lead suffix query (`6be63958`) still grew on both axes.
+Only the first exception was removed: growth there is now a failure.
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
@@ -18130,6 +18165,46 @@ reply 5.4 and 5.0, 5.8 and 5.2.
   `sync` and 5 s between runs, none showed on either; the 400-agent rows
   above are those settled runs.
 
+## Last-close cursor and reopen notice, schema 131 (#1839, 2026-12-12 UTC)
+
+[Hosted release screen](https://github.com/lydakis/agent/actions/runs/49035392107/job/150828899624):
+base `8913b5b4` (#1836) against merge `b7c78828` (head `7032f81f`).
+Medians over two alternating Linux base/head rounds, each with five
+admission and completion bursts, two footprint trials, one 32-bot socket
+echo lifecycle and one Sonny screen per side.
+
+| Measure | Base | Cursor |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 36.073 | 35.186 |
+| Admission burst submit p99, ms | 3.711 | 3.635 |
+| Completion release to terminal p99, ms | 8.613 | 8.834 |
+| Footprint idle RSS, MiB | 21.438 | 21.656 |
+| Footprint per idle bot, KiB | 2.436 | 2.328 |
+| Footprint RSS after a turn each, MiB | 39.918 | 38.412 |
+| Footprint CPU per turn, ms | 0.750 | 0.752 |
+| Footprint written per turn, KiB | 40.802 | 39.990 |
+| Lifecycle CPU, s | 0.495 | 0.515 |
+| Lifecycle turn p95, ms | 585.328 | 570.894 |
+| Lifecycle peak RSS, MiB | 33.479 | 33.094 |
+
+The store-work gate passed. **Warning:** quiet-window CPU rose from
+0.565 to 0.765 ms/s (+35.4%; base 0.38, 0.75; head 0.76, 0.77).
+Both sides reported zero quiet requests and reads. This screen cannot
+attribute the difference or isolate close/reopen latency. The cursor is
+written in the existing close transaction, not by another store job.
+
+The [counted growth check](https://github.com/lydakis/agent/actions/runs/49035392107/job/150828899967)
+on that merge failed on SQL fingerprints. The bot listing projects one
+more column (`last_close_cursor`), changing the hash of both statements.
+For N → 4N, maximum SQLite steps per run of the lead-suffix query
+(`6be63958` → `087449af`) were 3,253 → 12,469 on the agents axis and
+3,253 → 12,925 on the store axis. The open-range query
+(`66206750` → `11819ffe`) was 1,085 → 4,253 on the store axis.
+[Schema 129](https://github.com/lydakis/agent/actions/runs/49038411438/job/150838691838)
+already removed the agents-axis open-range exception. The correction
+on #1836 base `1977f18a` changes only the three surviving keys, not
+their limits. The measurements above precede that correction.
+
 ## Workspace reservations: hosted comparison contract (2026-12-12)
 
 The predecessor is the open-bot index schema (129) and the candidate adds
@@ -18157,3 +18232,101 @@ ordinary unreserved work, including store jobs per turn. Its separate
   backlog records are present before quoting any timing. A green Perf
   status alone is not evidence of this diagnostic completing. No checkout
   is moved or reclaimed. No local results or speedup claim.
+
+### First workspace screen: 129 → 130, 2026-12-12 UTC
+
+[Hosted screen](https://github.com/lydakis/agent/actions/runs/49035117660/job/150828015274):
+Ubuntu 24.04, release, `fb7a9ed5` vs `8913b5b4` (merge `0f63c0be`).
+Two rounds in base, head order. The ordinary store-work gate passed;
+these medians describe this runner, not a speedup or an adoption decision.
+
+| Ordinary work | Base | Head |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 43.076 | 43.313 |
+| Admission burst submit p99, ms | 5.073 | 5.321 |
+| Completion release to terminal p99, ms | 11.852 | 12.220 |
+| Lifecycle (32, socket echo) CPU, s | 0.67 | 0.66 |
+| Lifecycle turn p95, ms | 575.969 | 579.233 |
+| Lifecycle peak RSS, MiB | 32.508 | 32.588 |
+| Footprint empty RSS, MiB | 21.352 | 21.361 |
+| Footprint added RSS per idle bot, KiB | 2.184 | 2.474 |
+| Footprint RSS after a turn each, MiB | 40.408 | 39.008 |
+| Footprint CPU per turn, ms | 1.063 | 1.077 |
+| Footprint daemon Linux `write_bytes` per turn, KiB | 41.674 | 45.012 |
+
+The four measured footprint runs gave 6.010 jobs/turn each on base and
+6.010, 6.010, 6.011, 6.012 on head (all non-commit operations, unlike
+the gate's per-kind counts excluding timer-driven work). The +8.0%
+`write_bytes` median is not a WAL-only count, device wear, or bytes
+attributed to any particular index or trigger. No consistency claim from
+that aggregate. **Warning retained:** Lookout CPU per 1,000 deltas at
+10×1 was 25→37.5 ms (+50%, no overlap in two rounds). CPU seconds are
+rounded to 10 ms before scaling; per-run denominators were not retained
+in this receipt. The 10×10, 10×100 and 100×10 medians were unchanged
+(7.5, 5.815 and 8.06 ms). Neither explanation nor dismissal follows.
+
+[Growth](https://github.com/lydakis/agent/actions/runs/49035117660/job/150828015069)
+failed on only the inherited `agents projects one run 66206750`
+exception (1,061→1,061). The later base `cd083c0d` removed that one
+exception; this run did not exercise that correction.
+
+#### All four workspace observations
+
+The two fixture sizes are explicit attachments, **not** process counts.
+Three bot bindings per seed. In each row the two change counts are SQLite
+logical changes for 320 offline registrations and 320 ends, respectively,
+including trigger work, rolled back. Neither 320 live commands nor a
+doubling of disk writes was measured. Allocations precede that fabrication.
+
+| Attachments | Schema | Launch to ready, ms (one) | Workspace objects, KiB | Register / end changes | Lone submit p50 / p95 / p99, ms |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 0 | 129 | 11.475 | 0 | 320 / 320 | 0.702 / 0.816 / 0.996 |
+| 0 | 130 | 20.823 | 24 | 640 / 640 | 0.687 / 0.799 / 0.913 |
+| 320 | 130 | 15.816 | 40 | 640 / 640 | 0.602 / 0.682 / 0.876 |
+| 320 | 129 | 13.286 | 0 | 320 / 320 | 0.666 / 0.770 / 1.030 |
+
+Of the six named workspace objects, only `workspace_messages` grew
+(4→20 KiB). These totals exclude implicit SQLite indexes and are not
+resident memory. Candidate only, milliseconds:
+
+| Attachments | Idle check p50 / p95 / p99 | Paired submit p50 / p95 / p99 | Paired check p50 / p95 / p99 | Hold / release (one each) |
+| ---: | --- | --- | --- | --- |
+| 0 | 0.172 / 0.219 / 0.242 | 0.766 / 0.907 / 1.032 | 0.821 / 0.957 / 1.082 | 0.962 / 1.313 |
+| 320 | 0.171 / 0.201 / 0.207 | 0.692 / 0.886 / 1.008 | 0.752 / 0.969 / 1.096 | 0.970 / 0.734 |
+
+Each p99 is observation 127 of 128 sorted requests in a single series.
+With either backlog, the base logged 129 begins; the candidate logged
+258 begins, 256 checks, one hold and one release. Both candidate gates
+kept work out of active slots with zero model requests until release, then
+one request. Paired submissions were slower than lone submissions in
+both cohorts. The pair starts at a barrier, not proof of overlapping
+writer work; its queue is already longer, and is not drained in this
+fixture. This does not isolate check cost or prove fairness.
+
+#### Idle RSS: unresolved, repeat before adoption
+
+The increase (+13.3%, below the 15% warning threshold) was consistent:
+base 2.232, 2.136, 2.284, 1.996; head 2.388, 2.468, 2.548, 2.480 KiB
+per idle bot. This is the change in RSS from empty to 1,000 created bots
+divided by 1,000, before turns or reservations. The difference of medians
+is about 290 KiB **at this one size**, not a measured per-bot slope.
+All creations use one shared path. The new owner index stores that path
+per binding; the in-memory holds map and root set have no entries. Extra
+SQLite pages, creation-path code and allocator retention are hypotheses.
+The three-bot allocation observation above cannot distinguish them.
+
+For the next necessary screen, `--workspace-rss` samples the same measured
+footprint trials on both sides, without another load, store request or
+sleep. Retain all eight records with side, round and sample. Compare
+empty and settled 1,000-bot Linux status counters (VmRSS, RssAnon,
+RssFile, RssShmem in KiB) with the **unsettled** checkpoint just after
+the first 64 replies. A separation already present there suggests an
+early cost; growth past it warrants checking the incremental component.
+A single intermediate read does not identify a slope or cause. Keep
+cumulative daemon `write_bytes` at each checkpoint separate from the
+raw turn-phase delta. After shutdown only, check 1,000 unchanged bindings,
+one path and matched path byte totals, and report `workspace_owners`
+dbstat allocation separately. Missing observations are null, not zero.
+No change to gate metrics. Production activation still needs an integrated
+screen and independent evidence for progress, recovery and exclusive
+restoration; this screen neither moves a workspace nor authorizes cleanup.
