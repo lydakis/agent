@@ -308,19 +308,18 @@ pub(super) fn indexed_to(conn: &Connection) -> Result<Option<i64>> {
     let attached = conn
         .prepare_cached("SELECT 1 FROM pragma_database_list WHERE name='history_index'")?
         .exists([])?;
-    // The file is made into an index by the indexer, after readers attach it.
-    if !attached
-        || !conn
-            .prepare_cached(
-                "SELECT count(*)=2 FROM history_index.sqlite_schema
-                    WHERE type='table' AND name IN ('progress','trigrams')",
-            )?
-            .query_row([], |r| r.get::<_, bool>(0))?
-    {
+    // The file is made into an index by the indexer, after readers attach
+    // it; any other file there, or an index of another layout (one this
+    // daemon has yet to build again), reaches nothing, whatever its
+    // `progress` says.
+    if !attached {
         return Ok(None);
     }
-    // An index of another layout (one this daemon has yet to build again)
-    // reaches nothing, whatever its `progress` says.
+    match layout(conn) {
+        Ok(Some(VERSION)) => {}
+        Err(e) if e.code != "history_index_not_ours" => return Err(e),
+        _ => return Ok(None),
+    }
     let version: i32 = conn
         .prepare_cached("PRAGMA history_index.user_version")?
         .query_row([], |r| r.get(0))?;
@@ -391,29 +390,25 @@ impl Indexer {
         super::pack::unpacking(&conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         attach(&conn)?;
+        // Only a file of the index's own is written, or emptied to be built
+        // again: empty, or holding every table of one of the index's
+        // layouts and nothing else, and not the store under a second name.
+        // Any other is left as it is (not even its journal changed),
+        // searches read the store, and `stats` tells why ([`Health`]).
+        let layout = ours(store, &conn)?;
         conn.execute_batch(
             "PRAGMA history_index.journal_mode=WAL; PRAGMA history_index.synchronous=NORMAL;",
         )?;
-        // Only a file that is the index alone is written, or emptied to be
-        // built again: one of its own (not the store, nor any other file
-        // under a second name), holding the index's tables or none. Any
-        // other is left as it is, searches read the store, and `stats`
-        // tells why ([`Health`]).
-        if let Some(found) = not_the_index(store, &conn)? {
-            return Err(crate::Error::with(
-                "history_index_not_ours",
-                format!("{} {found}", path(store).display()),
-            ));
-        }
         let version: i32 = conn.query_row("PRAGMA history_index.user_version", [], |r| r.get(0))?;
-        let ahead = version == VERSION && {
+        let current = layout == Some(VERSION) && version == VERSION;
+        let ahead = current && {
             let indexed: i64 =
                 conn.query_row("SELECT indexed_to FROM history_index.progress", [], |r| {
                     r.get(0)
                 })?;
             indexed >= super::db::next_node(&conn)?
         };
-        if version != VERSION || ahead {
+        if !current || ahead {
             // Emptied whole, at once whatever its size (dropping its tables
             // would read every page, and keep the file as large): its pages
             // go back to the disk at the WAL's next checkpoint, and a read
@@ -425,12 +420,7 @@ impl Indexer {
             conn.set_db_config(reset, false)?;
             emptied?;
             conn.execute_batch(&format!(
-                "BEGIN;
-                 CREATE VIRTUAL TABLE history_index.trigrams USING fts5(view,
-                    content='', tokenize='trigram', detail=none);
-                 CREATE TABLE history_index.progress(
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    indexed_to INTEGER NOT NULL);
+                "BEGIN; {TABLES}
                  INSERT INTO history_index.progress VALUES (1,0);
                  PRAGMA history_index.user_version={VERSION};
                  COMMIT;"
@@ -456,6 +446,15 @@ impl Indexer {
             return Ok(false);
         };
         let write = self.conn.unchecked_transaction()?;
+        // Still the index of this layout alone, in the read the write is
+        // made in.
+        let store = Path::new(self.conn.path().unwrap_or_default());
+        if ours(store, &self.conn)? != Some(VERSION) {
+            return Err(crate::Error::with(
+                "history_index_not_ours",
+                format!("{} is no longer this layout's index", path(store).display()),
+            ));
+        }
         let mut insert = self
             .conn
             .prepare_cached("INSERT INTO history_index.trigrams(rowid,view) VALUES (?,?)")?;
@@ -498,38 +497,107 @@ impl Health {
     }
 }
 
-/// The tables a file that is only the index holds, in every layout so far:
-/// the FTS5 table, those FTS5 keeps for it, and `progress`.
-const TABLES: [&str; 6] = [
-    "trigrams",
-    "trigrams_data",
-    "trigrams_idx",
-    "trigrams_docsize",
-    "trigrams_config",
-    "progress",
-];
+/// This layout's tables, as the index is made.
+const TABLES: &str = "CREATE VIRTUAL TABLE history_index.trigrams USING fts5(view,
+                    content='', tokenize='trigram', detail=none);
+                 CREATE TABLE history_index.progress(
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    indexed_to INTEGER NOT NULL);";
+/// Layout 1's tables, as 0.12.12 made them (in the schema the index is
+/// attached as).
+const TABLES_1: &str = "CREATE VIRTUAL TABLE trigrams USING fts5(view,
+                    content='', tokenize='trigram', detail=none);
+                 CREATE TABLE progress(
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    indexed_to INTEGER NOT NULL, merged INTEGER NOT NULL);";
 
-/// What makes the file attached to `conn` as the index of the store at
-/// `store` other than the index alone: the store itself under a second
-/// name, or anything in it but [`TABLES`]. None when it is the index alone,
-/// or empty.
-fn not_the_index(store: &Path, conn: &Connection) -> Result<Option<String>> {
+/// A file's tables, indexes, views and triggers: (type, name, table, SQL
+/// with its runs of white space folded), sorted.
+type Objects = Vec<(String, String, String, String)>;
+
+fn objects(conn: &Connection, schema: &str) -> rusqlite::Result<Objects> {
+    let mut objects: Objects = conn
+        .prepare_cached(&format!(
+            "SELECT type, name, tbl_name, sql FROM {schema}.sqlite_schema"
+        ))?
+        .query_map([], |r| {
+            let sql: Option<String> = r.get(3)?;
+            let sql = sql.unwrap_or_default();
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                sql.split_whitespace().collect::<Vec<_>>().join(" "),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    objects.sort();
+    Ok(objects)
+}
+
+/// Each layout's objects, as this SQLite makes them (FTS5 adds tables of
+/// its own beside `trigrams`). None if they could not be made.
+fn layouts() -> Option<&'static [(i32, Objects); 2]> {
+    static LAYOUTS: std::sync::OnceLock<Option<[(i32, Objects); 2]>> = std::sync::OnceLock::new();
+    let made = |tables: &str, schema: &str| {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(&format!("ATTACH ':memory:' AS history_index; {tables}"))?;
+        objects(&conn, schema)
+    };
+    LAYOUTS
+        .get_or_init(|| {
+            Some([
+                (1, made(TABLES_1, "main").ok()?),
+                (VERSION, made(TABLES, "history_index").ok()?),
+            ])
+        })
+        .as_ref()
+}
+
+/// The layout of the index attached to `conn`: Some when the file holds
+/// every object of one of its layouts and nothing else, under that
+/// layout's `user_version` or not; None when it holds nothing; Err with
+/// what else it holds otherwise.
+fn layout(conn: &Connection) -> Result<Option<i32>> {
+    let found = objects(conn, "history_index")?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let not_ours = |what: String| Err(crate::Error::with("history_index_not_ours", what));
+    let Some(layouts) = layouts() else {
+        return not_ours("the index's layouts could not be made to compare".into());
+    };
+    if let Some((layout, _)) = layouts.iter().find(|(_, objects)| *objects == found) {
+        return Ok(Some(*layout));
+    }
+    match found
+        .iter()
+        .find(|o| !layouts.iter().any(|(_, objects)| objects.contains(o)))
+    {
+        Some((kind, name, ..)) => {
+            not_ours(format!("holds the {kind} {name}, which is not the index's"))
+        }
+        None => not_ours("holds only some of the index's tables".into()),
+    }
+}
+
+/// [`layout`] for the index of the store at `store`, and an error too if
+/// the index's file is the store itself under a second name.
+fn ours(store: &Path, conn: &Connection) -> Result<Option<i32>> {
     use std::os::unix::fs::MetadataExt;
     let (kept, index) = (std::fs::metadata(store)?, std::fs::metadata(path(store))?);
     if (kept.dev(), kept.ino()) == (index.dev(), index.ino()) {
-        return Ok(Some("is the store itself".into()));
+        return Err(crate::Error::with(
+            "history_index_not_ours",
+            format!("{} is the store itself", path(store).display()),
+        ));
     }
-    let mut schema = conn.prepare("SELECT type, name FROM history_index.sqlite_schema")?;
-    let mut rows = schema.query([])?;
-    while let Some(row) = rows.next()? {
-        let (kind, name): (String, String) = (row.get(0)?, row.get(1)?);
-        if kind != "table" || !TABLES.contains(&name.as_str()) {
-            return Ok(Some(format!(
-                "holds the {kind} {name}, which is not the index's"
-            )));
+    layout(conn).map_err(|e| match (e.code.as_str(), &e.detail) {
+        ("history_index_not_ours", Some(what)) => {
+            crate::Error::with(&e.code, format!("{} {what}", path(store).display()))
         }
-    }
-    Ok(None)
+        _ => e,
+    })
 }
 
 /// The thread keeping a store's index; it stops when this is dropped,
