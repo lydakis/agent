@@ -3700,6 +3700,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_command_read_in_flight_cannot_take_a_follow_removals_result() {
+        let dir = std::env::temp_dir().join(format!("background-removal-{}", std::process::id()));
+        let store = dir.join("store");
+        let bot = "calc.lead";
+        let sub = crate::board::follow("calc/work", Some(7));
+        lookout::subs::ensure(&store, bot, sub.clone()).unwrap();
+        let mut view = view_of(store.clone(), Vec::new());
+        view.store_id = Some("first".into());
+        view.reload();
+        assert_eq!(view.items.len(), 1);
+        // The commands request is out already. Its answer can arrive
+        // after the follow has been removed but before the next reload.
+        assert!(view.commands_due());
+        let removed = view.removing();
+        assert!(lookout::subs::remove(&store, bot, &sub.name).unwrap());
+        *removed.lock().unwrap() = Some("removed the follow".into());
+        view.commands_loaded(Ok(json!({"processes": []})));
+        assert_eq!(view.items.len(), 1, "commands do not reload the files");
+        assert!(!view.commands_due(), "no extra processes request");
+        assert_eq!(view.notice, None);
+        view.reload();
+        assert!(view.items.is_empty());
+        assert_eq!(view.notice.as_deref(), Some("removed the follow"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_stale_background_selection_cannot_remove_a_readded_follow() {
         use crate::lookout::subs;
         let dir = std::env::temp_dir().join(format!("background-closed-{}", std::process::id()));
