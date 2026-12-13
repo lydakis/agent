@@ -2162,8 +2162,7 @@ mod tests {
 
     #[test]
     fn with_news_the_home_is_read_again_only_once_it_changed() {
-        let dir = std::env::temp_dir().join(format!("sonny-news-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (_fixture, dir) = crate::testing::fixture();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("news.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -2222,7 +2221,6 @@ mod tests {
         layout.fresh();
         layout.windows();
         assert_eq!(lists.load(Ordering::SeqCst), 7);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
