@@ -4011,12 +4011,17 @@ fn schema_77_holds_a_refused_start_in_line() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// A store at schema 77 on disk, in a folder of its own: its path.
-fn store_at_77(name: &str) -> std::path::PathBuf {
-    let folder = std::env::temp_dir().join(format!("agent-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
-    let path = folder.join("state.sqlite");
+/// For cases requiring a successful teardown, check the guard removed
+/// the fixture rather than recursively removing an unchecked path.
+fn cleaned(root: Scratch) {
+    let path = root.path().to_owned();
+    drop(root);
+    assert!(!path.try_exists().unwrap());
+}
+
+/// A store at schema 77 on disk, in a folder of its own.
+fn store_at_77() -> (Scratch, std::path::PathBuf) {
+    let (root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -4025,7 +4030,7 @@ fn store_at_77(name: &str) -> std::path::PathBuf {
         .unwrap()
         .older("DROP INDEX turns_held; ALTER TABLE turns DROP COLUMN held; PRAGMA user_version=77;")
         .unwrap();
-    path
+    (root, path)
 }
 
 /// An empty file at `path`, as if written `hours` ago.
@@ -4040,8 +4045,8 @@ fn written_before(path: &std::path::Path, hours: u64) {
 /// and an older copy of its own schema does not take the other place.
 #[test]
 fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
-    let path = store_at_77("backup-kept");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     // Copies at 78 and 79 from before the store went back, and a plain one
     // at 77 an older release took.
     for (file, hours) in [
@@ -4052,7 +4057,7 @@ fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
         written_before(&folder.join(file), hours);
     }
     drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
-    let mut left: Vec<String> = std::fs::read_dir(&folder)
+    let mut left: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
@@ -4072,13 +4077,13 @@ fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
             .len()
             > 0
     );
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
 fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_kept() {
-    let path = store_at_77("backup");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4131,7 +4136,7 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
     }
     // The two newest copies are kept, packed or from before copies were;
     // no plain copy is left beside the packed one.
-    let mut left: Vec<String> = std::fs::read_dir(&folder)
+    let mut left: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
@@ -4151,7 +4156,7 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         std::fs::metadata(&copy).unwrap().modified().unwrap(),
         before
     );
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 /// A store whose every step to the current schema only adds is migrated
@@ -4161,10 +4166,8 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
 /// key, so a store from 116 is copied once a release has that step.
 #[test]
 fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
-    let folder = std::env::temp_dir().join(format!("agent-adds-only-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
-    let path = folder.join("state.sqlite");
+    let (root, path) = store_path();
+    let folder = root.path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -4192,20 +4195,20 @@ fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
         .query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))
         .unwrap();
     assert_eq!((at, added, bots), (Database::SCHEMA, 2, 1));
-    let copies: Vec<String> = std::fs::read_dir(&folder)
+    let copies: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
         .collect();
     assert_eq!(copies.is_empty(), Database::only_adds(116), "{copies:?}");
     drop(conn);
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
 fn a_store_that_cannot_be_copied_is_not_migrated() {
-    let path = store_at_77("backup-fails");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     // Something already stands where the copy is written.
     std::fs::create_dir(folder.join("state.sqlite.schema-77.backup.partial")).unwrap();
     let Err(failed) = Database::initialize(Connection::open(&path).unwrap()) else {
@@ -4224,13 +4227,13 @@ fn a_store_that_cannot_be_copied_is_not_migrated() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(at, 77);
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
 fn a_copy_that_cannot_be_packed_leaves_no_plain_copy_and_no_migration() {
-    let path = store_at_77("backup-pack-fails");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     // The copy is taken and checked, but something stands where it is packed.
     std::fs::create_dir(folder.join("state.sqlite.schema-77.backup.zst.partial")).unwrap();
     let Err(failed) = Database::initialize(Connection::open(&path).unwrap()) else {
@@ -4255,7 +4258,7 @@ fn a_copy_that_cannot_be_packed_leaves_no_plain_copy_and_no_migration() {
             .exists()
     );
     assert!(!folder.join("state.sqlite.schema-77.backup.zst").exists());
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
@@ -17823,9 +17826,8 @@ fn schema_27_migrates_cache_lineage_and_thinking_sizes() {
 
 #[test]
 fn a_store_keeps_its_identity_and_forks_inherit_a_fallback() {
-    let dir = std::env::temp_dir().join(format!("agent-identity-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.sqlite");
+    let (root, path) = store_path();
+    let dir = root.path();
     let identity = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let identity = db.store_identity().unwrap();
@@ -17855,7 +17857,7 @@ fn a_store_keeps_its_identity_and_forks_inherit_a_fallback() {
     let other = Database::initialize(Connection::open(dir.join("other.sqlite")).unwrap()).unwrap();
     assert_ne!(other.store_identity().unwrap(), identity);
     drop((db, other));
-    std::fs::remove_dir_all(dir).unwrap();
+    cleaned(root);
 }
 
 /// One answered model round in a running turn: the model's call, then its
@@ -28370,10 +28372,7 @@ fn a_bot_keeps_the_profile_it_was_made_in() {
 /// the bots made before it with none. release/store_down.py takes it back.
 #[test]
 fn a_store_from_109_takes_profiles_with_none_on_its_bots() {
-    let dir = std::env::temp_dir().join(format!("agent-schema110-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.sqlite");
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("shop.fix", Some("/synthetic"), binding())
@@ -28399,7 +28398,6 @@ fn a_store_from_109_takes_profiles_with_none_on_its_bots() {
     assert_eq!(has_column(), 1);
     assert_eq!(db.inspect("shop.fix").unwrap().profile, None);
     drop(db);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every pass packing makes at `now_ms`, until nothing is due; how many
