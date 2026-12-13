@@ -548,6 +548,16 @@ impl Handles {
                 }
             }
         }
+        // A sweep may have left its last free lane to a capture that
+        // just expired. No worker will be there to wake the saved cursor.
+        let resume = captures != 0
+            && inner.disk_cursor.is_some()
+            && inner.disk_devices.len() < self.disk_width
+            && !inner.capture_turn();
+        drop(inner);
+        if resume {
+            self.disk_changed();
+        }
         steps.sort_unstable();
         steps.dedup();
         steps
