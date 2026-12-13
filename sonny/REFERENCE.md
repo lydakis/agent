@@ -846,10 +846,24 @@ folder (`agent run --workspace`) comes back with the next message Sonny sends it
 its own, history and all. When Sonny runs in a Rex block (`rex` found as
 `$REX`, on the PATH, or in the Mac app), a Herdr pane (`herdr` found as
 `$HERDR` or on the PATH) or a cmux tab (`cmux` found as the tab's own CLI,
-on the PATH, or in the Mac app), the project gets one home there: in Rex a
-session (the one Sonny was opened in, else the one the lead is in, else one
-labelled with the project's name), in Herdr or cmux a workspace, chosen the
-same way. A task the lead (or one of its tasks) starts gets a window there
+on the PATH, or in the Mac app), the project gets one home there: in Rex
+the terminal's session, in Herdr or cmux a workspace.
+
+In [Rex 1.x](https://www.superlogical.com/rex/docs/automate/cli#command-targets),
+Sonny keeps the terminal's full `REX_BLOCK` ID. Move its tab to another
+session and `sonny where`, new task tabs and splits follow the block.
+If Rex can't find that block, Sonny doesn't pick another session or
+create one. You can still read the agent in Sonny. SSH alone doesn't
+select Rex. An explicit `--rex-host HOST` asks for the project's home
+on that server instead: the session with its lead, else one labelled
+with the project's name, created if missing. New Rex tabs use automatic
+titles. Sonny does not rename an existing tab or overwrite a custom
+name on the terminal pane you opened it in. After `/switch`, a live
+Sonny window's record takes precedence over the pane's old label.
+A label alone never authorizes the lead to close a Rex task pane.
+If the task can't be confirmed, the pane stays open.
+
+A task the lead (or one of its tasks) starts gets a window there
 (a Herdr tab; in cmux a tab in the lead's pane) running Sonny on that task,
 without taking focus, its block (pane, cmux tab) labelled with the task's
 name, when someone asks for one: an agent that shows it (`show_agent`),
@@ -903,12 +917,12 @@ window used last of those showing it is, that Herdr or cmux workspace or
 Rex session; a task no window shows goes where the agent that made it is
 spoken to; and only a lead's own window, or one in the same home, opens
 tabs for its new tasks. An agent no window shows, made by none that is,
-goes by the project's window used last. A task's window keeps the home it
-opened in. This is tmux's rule for a command that names no client, the one
+goes by the project's window used last. This is tmux's rule for a command that names no client, the one
 used most recently, taken per agent. So with the lead in a bare terminal and
 another lead of the project in Rex, each acts where it is spoken to: the
 first's calls open nothing anywhere and say nothing opened would be seen,
-while the Rex lead opens its tasks' tabs as before. With every window closed, the last one used still names the place. A
+while the Rex lead opens its tasks' tabs as before. With every window closed,
+the last one used still names the place; a Rex block must still exist. A
 project whose lead is in no multiplexer gets none, and its agents get no
 layout skill. A tab asked for stays until you or an agent close it, or the
 task is closed, done. With `task_tabs = "every"`, a task's window
@@ -1555,7 +1569,7 @@ reviewer = "model"      # model, you, or none (refuse without asking)
 
 ### `/status` — Project task monitor
 
-Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, disk pressure, low temporary space or inodes, unseen `/background` failures).
+Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, unseen `/background` failures), open questions under **Asks** and **Asks elsewhere**, and last **Machine** (folded: disk pressure, low temporary space or inodes).
 
 **Universal state marks** (used consistently across `/status`, `/switch`, `/projects`, `/sky`, rosters, and the footer):
 
@@ -1976,22 +1990,33 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
   ![A task whose command a restart cut: a muted ■ before Ran ./deploy.sh, and under it cut by a restart: it may have run, and was not run again](../docs/sonny/call-cut-by-restart.png)
 
+  After the last group, `/status` lists every open question under `Asks`
+  and `Asks elsewhere`, each card whole: the question bold on its row,
+  then why it asks, its options and what happens meanwhile, one row after
+  another, and one empty row between two cards.
+
   Under its heading, `/status` says only what is broken around the
   agents, each with a red `✗`: a companion of the daemon that keeps
   restarting (down and waiting for its next start, or up for less than a
   minute after a restart), with how it exits and its log, turns held
-  on something only you can fix, with how to fix it, and a temporary
+  on something only you can fix, with how to fix it, and how many of
+  `/background`'s failures you have not seen yet.
+
+  How the machine is doing is the last thing in `/status`, under
+  `Machine · N ▸`, folded each time `/status` opens: `→`, `enter` or a
+  click opens it and `←` folds it, and it is not drawn when it has
+  nothing. Opened, each alert is a red `✗` and its words: a temporary
   folder every agent's commands share with under a tenth of its space or
   inodes left (`temp folder /tmp: 3% inodes left`, from the daemon's
-  `stats`, read every 30 seconds), and how many of `/background`'s
-  failures you have not seen yet. It also shows [disk pressure](../docs/LOOKOUT.md#disk-pressure)
+  `stats`, read every 30 seconds), and [disk pressure](../docs/LOOKOUT.md#disk-pressure)
   once per affected volume, refreshing available bytes every 30 seconds
   while open. Rows arrive independently. The last warning stays visible
   until the current scan finishes. A disk warning replaces the same temporary space warning,
   never an inode warning. Only Sonny reads `[sonny.disk]` watermarks;
   invalid settings show up here, without affecting Agent. Nothing is removed.
+  Nothing of it is in the footer; agents hear disk pressure from the lookout.
 
-  ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
+  ![/status with its questions tighter and Machine folded last, then opened](../docs/sonny/status-machine-machine-dark-100.png)
 
   When all is well it
   says nothing; the lookout's own line is in `/background`. Each Sonny start keeps the reviewer again on its own binary
@@ -2580,9 +2605,26 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   or the quote's `>` marks. Sonny never runs it. Empty or unfinished blocks
   and missing files are skipped. The picker checks up to 512 distinct
   path candidates and lists up to 512 parts; above either limit use `/copy`.
-  A remote terminal may not honor clipboard requests.
 
   ![Opening a file or picking a block to copy](../docs/sonny/parts.gif)
+
+- **Where copies go.** For selections, `/copy` and code in `/parts`, Sonny
+  asks the terminal to copy the text (OSC 52) over SSH and in a direct
+  Rex terminal. That lets the computer showing a Rex session handle the
+  copy instead of putting it on the Mac running Sonny. A copy notice is a
+  request, not a receipt: the terminal can decline it.
+
+  **Shared Rex sessions:** forwarding is automatic. The clipboard event
+  can include the full copied text. Other subscribers, **even read-only
+  viewers** who cannot type in the terminal, may receive it. Sonny cannot
+  tell who is listening or restrict a copy to one client. Copy sensitive
+  text only when you trust everyone who can receive those events.
+
+  On macOS, Sonny keeps using `pbcopy` locally unless `SSH_CONNECTION` is
+  present or the window identifies itself as Rex (`TERM_PROGRAM=rex`,
+  nonempty `REX_BLOCK`, no sign of an intervening multiplexer). An inner
+  terminal can have its own clipboard policy. On other systems Sonny
+  uses OSC 52 as before.
 
 - Project colors (experimental, `[sonny] project_colors`) color a busy
   lead's window by project: when

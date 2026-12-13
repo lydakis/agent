@@ -7405,8 +7405,12 @@ struct Watch {
     read: Instant,
     /// What is broken around the agents, under the heading.
     alerts: Alerts,
-    /// Volume alerts refresh independently of the agents and their alerts.
-    disk: Alerts,
+    /// How the machine is doing, the disk's room and the temporary
+    /// folders', last in the card under `Machine`; read apart from the
+    /// agents and their alerts.
+    machine: Alerts,
+    /// `Machine` opened: it starts folded each time `/status` opens.
+    machine_open: bool,
     /// The groups that fold, opened with a click or their key.
     open: Vec<status::Group>,
     /// `/background` holds the screen instead of the card.
@@ -7559,6 +7563,7 @@ struct CardFrom {
     width: usize,
     project: String,
     alerts: usize,
+    machine: (usize, bool),
     open: Vec<status::Group>,
     helpers: Vec<String>,
     more: bool,
@@ -9319,7 +9324,12 @@ fn fleet_follow() -> Value {
 
 impl Fleet {
     async fn start(options: &Options, project: &str, lead: &str) -> Option<Self> {
-        let layout = mux::here(project, options.rex_host.as_deref())?;
+        let (label, host) = (project.to_owned(), options.rex_host.clone());
+        let (socket, own) = (options.socket.clone(), lead.to_owned());
+        let layout =
+            tokio::task::spawn_blocking(move || mux::here(&socket, &label, &own, host.as_deref()))
+                .await
+                .ok()??;
         let place = layout.kept();
         // This window is the one used now, before its tasks open.
         if let Some(mut marker) =
@@ -9915,6 +9925,7 @@ impl Fleet {
         let (command, name) = self.window(bot, doing);
         let (windows, mut room) = self.room();
         let task = bot != self.lead && self.lineage.contains(bot);
+        let rex = matches!(self.place, mux::Place::Rex { .. });
         let (bot, told) = (bot.to_owned(), self.tell.clone());
         self.layout.send(move |layout| {
             let every = windows.lock().is_ok_and(|mut windows| windows.every());
@@ -9927,7 +9938,13 @@ impl Fleet {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        let _ = told.send(Told::Notice(error));
+                        // A Rex block can go away after the window starts.
+                        // Keep the click in Sonny rather than guessing a tab.
+                        let _ = told.send(if beside && rex {
+                            Told::Beside(bot)
+                        } else {
+                            Told::Notice(error)
+                        });
                         return;
                     }
                 }
@@ -10154,6 +10171,11 @@ impl Fleet {
     /// Name each window holding the project's bots after what they are
     /// doing ([`Naming::window`]), on the worker, from its blocks then.
     fn name_windows(&mut self) {
+        // A Rex window label is a permanent custom title, not the
+        // program's title. Leave the person's tabs to their programs.
+        if matches!(self.place, mux::Place::Rex { .. }) {
+            return;
+        }
         let naming = self.naming();
         let named = self.named.clone();
         self.layout.names(move |layout| {
@@ -11811,9 +11833,15 @@ impl App {
         };
         if let Some(project) = project {
             let options = &self.options;
-            let here = options.layout && mux::inside(options.rex_host.as_deref());
             let given = options.window_place.as_deref().and_then(mux::Place::decode);
-            self.marker = mux::Marker::agent(&options.socket, &project, &self.bot, here, given);
+            self.marker = mux::Marker::agent(
+                &options.socket,
+                &project,
+                &self.bot,
+                options.layout,
+                options.rex_host.as_deref(),
+                given,
+            );
             if let Some(marker) = &mut self.marker {
                 marker.mark();
             }
@@ -18142,7 +18170,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18402,7 +18431,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: Some(view),
             usage: None,
@@ -18551,7 +18581,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: Some(view),
@@ -18588,7 +18619,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18664,7 +18696,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18703,7 +18736,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18740,7 +18774,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -18803,7 +18838,8 @@ impl App {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -19032,8 +19068,8 @@ impl App {
         let (_, current) = self.temp_read.insert((Instant::now(), alerts));
         // A card set aside for Ctrl+] can come back before another refresh.
         let update = |watch: &mut Watch| {
-            if watch.is_status() && watch.listed && watch.disk != *current {
-                watch.disk.clone_from(current);
+            if watch.is_status() && watch.listed && watch.machine != *current {
+                watch.machine.clone_from(current);
                 *watch.drawn.get_mut() = WatchCache::default();
                 true
             } else {
@@ -19209,7 +19245,7 @@ impl App {
         watch.read = Instant::now();
         watch.alerts = alerts;
         if let Some((_, temp)) = &self.temp_read {
-            watch.disk.clone_from(temp);
+            watch.machine.clone_from(temp);
         }
         if std::mem::replace(&mut watch.listed, true) {
             return;
@@ -20493,6 +20529,11 @@ impl App {
                             watch.toggle(group);
                         }
                     }
+                    (KeyCode::Enter, Some(Picked::Machine)) => {
+                        if let Some(watch) = &mut self.watch {
+                            watch.machine_open = !watch.machine_open;
+                        }
+                    }
                     (KeyCode::Left | KeyCode::Right, Some(picked)) => {
                         self.status_fold(picked, key.code == KeyCode::Right);
                     }
@@ -21070,6 +21111,9 @@ impl App {
             }
             Picked::Question(_) if open => {}
             Picked::Question(_) => self.left_ends(),
+            Picked::Machine if watch.machine_open != open => watch.machine_open = open,
+            Picked::Machine if !open => self.left_ends(),
+            Picked::Machine => {}
             Picked::Agent(bot) if open => watch.helpers_of(&bot, Some(true)),
             Picked::Agent(bot) if watch.helpers.contains(&bot) => {
                 watch.helpers_of(&bot, Some(false))
@@ -21392,6 +21436,17 @@ impl App {
                     if let Some(url) = leaves {
                         self.follow(&url);
                     }
+                }
+            }
+            // `/status`'s `Machine` heading: picked, opened or folded.
+            "machine" => {
+                let width = self.width.max(40);
+                if let Some(watch) = &mut self.watch {
+                    let at = card_picks(watch, width)
+                        .iter()
+                        .position(|p| *p == Picked::Machine);
+                    watch.pick = at.or(watch.pick);
+                    watch.machine_open = !watch.machine_open;
                 }
             }
             // A folding group's heading in `/status`: opened or folded.
@@ -25772,10 +25827,12 @@ impl App {
         self.kept.closing = true;
         let (client, me) = (self.client.clone(), self.bot.clone());
         let host = self.options.rex_host.clone();
+        let socket = self.options.socket.clone();
         tokio::spawn(async move {
             let project = project_of(&client, &me).await;
             let _ = tokio::task::spawn_blocking(move || {
-                mux::here(&project, host.as_deref()).map(|mut layout| layout.close_own(&me))
+                mux::here(&socket, &project, &me, host.as_deref())
+                    .map(|mut layout| layout.close_own(&me))
             })
             .await;
         });
@@ -27355,7 +27412,7 @@ impl App {
             .flatten()
             .and_then(|picked| match picked {
                 Picked::Agent(bot) | Picked::Task(_, bot) => Some(bot),
-                Picked::Group(_) | Picked::Question(_) => None,
+                Picked::Group(_) | Picked::Question(_) | Picked::Machine => None,
             })
             .filter(|bot| *bot != self.bot)
     }
@@ -30343,7 +30400,7 @@ fn status_first_match(watch: &Watch, width: usize) -> Option<usize> {
         Picked::Question(key) => {
             (watch.asked.get(key)).is_some_and(|ask| watch.asked.says(ask, query))
         }
-        Picked::Group(_) => false,
+        Picked::Group(_) | Picked::Machine => false,
     })
 }
 
@@ -30442,7 +30499,8 @@ fn card_from(watch: &Watch, width: usize, since: u64) -> CardFrom {
         since,
         width,
         project: watch.project.clone(),
-        alerts: watch.alerts.len() + watch.disk.len(),
+        alerts: watch.alerts.len(),
+        machine: (watch.machine.len(), watch.machine_open),
         open: watch.open.clone(),
         helpers: watch.helpers.clone(),
         more: watch.more,
@@ -30531,6 +30589,7 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
         let picks: Vec<Picked> =
             (picks_in_order(&card.named, &card.folds, &card.tasks, &card.questions).into_iter())
                 .map(|(_, picked)| picked)
+                .chain((!watch.machine.is_empty()).then_some(Picked::Machine))
                 .collect();
         let picked = watch.pick.and_then(|at| picks.get(at)).cloned();
         *watch.asked.picks.borrow_mut() = Some((quiet_from, picks));
@@ -30567,7 +30626,7 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
     let mut above: Vec<Line<'static>> = Vec::new();
     // An alert that opens a view does so on a click on its first line.
     let mut opening = Vec::new();
-    for alert in watch.alerts.iter().chain(&watch.disk) {
+    for alert in &watch.alerts {
         if let Some(opens) = alert.opens {
             let link = format!("{}{opens}", screen::BUTTON);
             opening.push((1 + above.len(), screen::Mark::Link(link)));
@@ -30604,6 +30663,20 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
     card = links::name_agents(card, &shown, status_named_after);
     let mut found = links::agents_on(&card, &names);
     card.extend(questions_drawn);
+    // How the machine is doing, last, folded as a group is until opened.
+    let machine = (!watch.machine.is_empty()).then(|| {
+        card.push(Line::default());
+        let at = card.len();
+        card.push(Line::from(vec![
+            Span::raw("Machine").bold(),
+            Span::raw(format!(" · {}", watch.machine.len())).dim(),
+            Span::raw(if watch.machine_open { " ▾" } else { " ▸" }).dim(),
+        ]));
+        for alert in watch.machine.iter().filter(|_| watch.machine_open) {
+            card.extend(status::alert_lines(alert, width.saturating_sub(1)));
+        }
+        (at, screen::Mark::Link(Picked::Machine.link()))
+    });
     // Each question's asker, by its name at its first row's right.
     let asked: std::collections::HashMap<String, &asks::Ask> = (here.iter().chain(&elsewhere))
         .map(|ask| (ask.key(), ask))
@@ -30625,6 +30698,7 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
         (picks_in_order(&named, &folds, &tasks, &questions).into_iter())
             .map(|(at, picked)| (below(at), screen::Mark::Link(picked.link())))
             .collect();
+    marks.extend(machine);
     marks.extend(opening);
     // A click on a question's option answers it with that.
     marks.extend(options.into_iter().map(|(at, key, n)| {
@@ -30746,6 +30820,8 @@ enum Picked {
     Task(String, String),
     /// A question that reaches this window, by [`asks::Ask::key`].
     Question(String),
+    /// The `Machine` heading, last.
+    Machine,
 }
 
 impl Picked {
@@ -30756,12 +30832,16 @@ impl Picked {
             Picked::Group(group) => format!("{}group/{}", screen::BUTTON, group_id(*group)),
             Picked::Task(task, bot) => format!("{}agents/{task}/{bot}", screen::BUTTON),
             Picked::Question(key) => format!("{}question/{key}", screen::BUTTON),
+            Picked::Machine => format!("{}machine", screen::BUTTON),
         }
     }
 
     /// The row a button names, if it is one the keys pick.
     fn from_link(link: &str) -> Option<Self> {
         let button = link.strip_prefix(screen::BUTTON)?;
+        if button == "machine" {
+            return Some(Picked::Machine);
+        }
         if let Some(bot) = button.strip_prefix("task/") {
             return Some(Picked::Agent(bot.to_owned()));
         }
@@ -34844,6 +34924,37 @@ mod tests {
         assert_eq!(app.asks_seen["shop.t1"].1.asks.len(), 1);
     }
 
+    /// `Machine` starts folded each time `/status` opens, whatever it was
+    /// last time, and holds what the last room read found.
+    #[tokio::test]
+    async fn the_machine_starts_folded_each_time_status_opens() {
+        let client = daemon_answering(move |ask| match ask["op"].as_str().unwrap_or_default() {
+            "bots" => json!({
+                "bots": [{"name":"shop.build","bot_id":1,"head":null,"last":null}],
+                "next_after": null
+            }),
+            "stats" => json!({"temp":[]}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        let low = status::Alert {
+            said: "workspace disk low · 9.0 GiB free".into(),
+            detail: String::new(),
+            opens: None,
+        };
+        app.temp_read = Some((Instant::now(), vec![low.clone()]));
+        for _ in 0..2 {
+            app.status().await;
+            app.status_whole().await;
+            let watch = app.watch.as_mut().unwrap();
+            assert_eq!(watch.machine, std::slice::from_ref(&low));
+            assert!(!watch.machine_open);
+            watch.machine_open = true;
+        }
+    }
+
     #[tokio::test]
     async fn status_rows_do_not_wait_for_disk_and_one_scan_covers_refreshes() {
         let stats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -34890,7 +35001,7 @@ mod tests {
             app.status_whole().await;
             let watch = app.watch.as_ref().unwrap();
             assert_eq!(watch.rows[0].bot, "shop.build");
-            assert_eq!(watch.disk, std::slice::from_ref(&old));
+            assert_eq!(watch.machine, std::slice::from_ref(&old));
             // A second listing before the sample lands keeps the previous
             // alert without scheduling a second stats read or volume walk.
             let read = app
@@ -34898,7 +35009,7 @@ mod tests {
                 .await
                 .unwrap();
             app.card_came(read);
-            assert_eq!(app.watch.as_ref().unwrap().disk, [old]);
+            assert_eq!(app.watch.as_ref().unwrap().machine, [old]);
             assert_eq!(stats.load(std::sync::atomic::Ordering::SeqCst), 1);
         })
         .await
@@ -34913,7 +35024,7 @@ mod tests {
         .await
         .unwrap();
         let watch = app.watch.as_ref().unwrap();
-        assert_eq!(watch.disk, [fresh]);
+        assert_eq!(watch.machine, [fresh]);
         assert_eq!(watch.read, read);
         assert_eq!(watch.rows[0].bot, "shop.build");
         std::fs::remove_dir_all(dir).unwrap();
@@ -41250,7 +41361,8 @@ mod tests {
             }],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -47098,18 +47210,21 @@ mod tests {
             ]
         );
         let (_, below) = status_parts(&app, 80);
+        // Its card's rows one after another, and one empty row before
+        // the next question; none under the heading.
         assert_eq!(
-            below[..9],
+            below[..10],
             [
                 "",
                 "Asks · 3",
                 "? Tag 3.0.0?                                                              notes",
                 "┃ w",
-                "┃",
                 "┃ 1  Yes",
                 "┃    e",
                 "┃ 2  No",
                 "┃    e",
+                "",
+                "? Ship it?                                                             shop.fix",
             ]
         );
         let (lines, _) = status_text(&app, 80);
@@ -47147,6 +47262,198 @@ mod tests {
                 "? Write the notes now? notes",
             ]
         );
+    }
+
+    /// A question's words on its row are bold, picked or not, as on its
+    /// card in the conversation; its `?` and its asker do not change.
+    #[tokio::test]
+    async fn a_question_in_status_is_bold_on_its_row_picked_or_not() {
+        let rows = vec![status_row(
+            "calc.lead",
+            "Calculator",
+            status::Group::Idle,
+            "",
+        )];
+        let asks: &[(&str, &[&str], Vec<asks::Ask>)] = &[(
+            "calc.notes",
+            &["calc.lead"],
+            vec![two_way(2, "q1", "Tag 3.0.0?")],
+        )];
+        let client = daemon_answering(|_| json!({})).await;
+        let (mut app, _tell) = status_asking(client, ("calc.lead", "calc"), rows, &[], asks).await;
+        let spans = |app: &App| {
+            let (lines, _, _) = watch_card(app.watch.as_ref().unwrap(), 80);
+            let row = (lines.iter())
+                .find(|line| line.to_string().contains("Tag 3.0.0?"))
+                .unwrap()
+                .clone();
+            let span = |text: &str| {
+                (row.spans.iter())
+                    .find(|span| span.content.trim() == text)
+                    .unwrap()
+                    .style
+            };
+            (span("Tag 3.0.0?"), span("?"), span("notes"))
+        };
+        let (question, mark, by) = spans(&app);
+        assert!(question.add_modifier.contains(Modifier::BOLD));
+        assert!(mark.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(mark.fg, Some(Color::Yellow));
+        assert_eq!(
+            (by.fg, by.add_modifier),
+            (Some(Color::Blue), Modifier::empty())
+        );
+        let watch = app.watch.as_mut().unwrap();
+        watch.pick =
+            (card_picks(watch, 80).iter()).position(|picked| matches!(picked, Picked::Question(_)));
+        let (lines, _, _) = watch_card(app.watch.as_ref().unwrap(), 80);
+        let picked = (lines.iter())
+            .find(|line| line.to_string().contains("Tag 3.0.0?"))
+            .unwrap();
+        assert!(
+            (picked.spans.iter())
+                .filter(|span| span.content.contains("Tag"))
+                .all(|span| span.style.add_modifier.contains(Modifier::BOLD)),
+            "{picked:?}"
+        );
+    }
+
+    /// A card in `/status` draws no row that is its bar alone, even where
+    /// its why runs to two paragraphs and it says what happens meanwhile;
+    /// a click on an option still answers with it.
+    #[tokio::test]
+    async fn a_card_in_status_has_no_empty_bar_row_and_its_options_still_answer() {
+        let rows = vec![status_row(
+            "calc.lead",
+            "Calculator",
+            status::Group::Idle,
+            "",
+        )];
+        let mut ask = asks::call(
+            &asks::id(2, "q1"),
+            &json!({"question": "Round up or even?",
+            "why": "The tests pass either way.\n\nThe README shows both.",
+            "options": [{"label": "Half to even", "explanation": "What the ledger does."},
+                {"label": "Half up", "explanation": "What the README shows."}]}),
+        )
+        .unwrap();
+        ask.node = Some(2);
+        let asks: &[(&str, &[&str], Vec<asks::Ask>)] =
+            &[("calc.halves", &["calc.lead"], vec![ask])];
+        let client = daemon_answering(|_| json!({})).await;
+        let (app, _tell) = status_asking(client, ("calc.lead", "calc"), rows, &[], asks).await;
+        let (_, below) = status_parts(&app, 80);
+        let card: Vec<&String> = (below.iter())
+            .filter(|line| line.starts_with('┃'))
+            .collect();
+        assert!(card.len() >= 6, "{below:?}");
+        assert!(card.iter().all(|line| line.trim() != "┃"), "{below:?}");
+        let watch = app.watch.as_ref().unwrap();
+        let (lines, _, marks) = watch_card(watch, 80);
+        for (n, label) in [(1, "Half to even"), (2, "Half up")] {
+            let at = (marks.iter())
+                .find_map(|(at, mark)| match mark {
+                    screen::Mark::Link(link) if link.contains(&format!("status-answer/{n}/")) => {
+                        Some(*at)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(lines[at].to_string().contains(label), "{:?}", lines[at]);
+        }
+    }
+
+    /// The machine's alerts, the disk's and the temporary folder's, are
+    /// the last thing in `/status`, under `Machine · N`, folded: `→`, a
+    /// click or `enter` opens it, `←` folds it. What else is broken
+    /// stays under the head, and the footer says nothing of it.
+    #[tokio::test]
+    async fn status_keeps_the_machine_folded_last_until_opened() {
+        let rows = vec![status_row(
+            "calc.lead",
+            "Calculator",
+            status::Group::Idle,
+            "",
+        )];
+        let asks: &[(&str, &[&str], Vec<asks::Ask>)] = &[
+            (
+                "calc.notes",
+                &["calc.lead"],
+                vec![two_way(2, "q1", "Tag 3.0.0?")],
+            ),
+            (
+                "tally.halves",
+                &["tally.lead"],
+                vec![two_way(4, "q3", "Up or even?")],
+            ),
+        ];
+        let client = daemon_answering(|_| json!({})).await;
+        let (mut app, _tell) = status_asking(client, ("calc.lead", "calc"), rows, &[], asks).await;
+        let footer = app.footer(100).0.to_string();
+        let alert = |said: &str, detail: &str| status::Alert {
+            said: said.into(),
+            detail: detail.into(),
+            opens: None,
+        };
+        let watch = app.watch.as_mut().unwrap();
+        watch.alerts = vec![alert("companion mcp keeps restarting", "exits 1")];
+        watch.machine = vec![
+            alert("workspace disk critical · 7.0 GiB free", ""),
+            alert("temp folder /tmp: 3% inodes left", "1,204 of 40,000"),
+        ];
+        let text = |app: &App| status_text(app, 80).0;
+        let lines = text(&app);
+        // The companion stays under the head; the machine's do not.
+        assert_eq!(lines[1].trim(), "✗ companion mcp keeps restarting");
+        let at = |lines: &[String], said: &str| lines.iter().position(|line| line.contains(said));
+        let elsewhere = at(&lines, "Asks elsewhere").unwrap();
+        let machine = at(&lines, "Machine").unwrap();
+        assert!(elsewhere < machine);
+        assert_eq!(lines[machine - 1], "");
+        assert_eq!(&lines[machine..], [" Machine · 2 ▸"]);
+        assert!(at(&lines, "disk").is_none() && at(&lines, "temp folder").is_none());
+        // Drawn as a group's heading: the word bold, the count muted, no hue.
+        let (drawn, _, _) = watch_card(app.watch.as_ref().unwrap(), 80);
+        let heading = drawn.last().unwrap();
+        assert!(heading.spans.iter().all(|span| span.style.fg.is_none()));
+        assert!(
+            (heading.spans.iter()).any(|span| span.content == "Machine"
+                && span.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(
+            (heading.spans.iter())
+                .any(|span| span.content == " · 2"
+                    && span.style.add_modifier.contains(Modifier::DIM))
+        );
+        // The last pick; `→` opens it, each alert as one is drawn.
+        let picks = card_picks(app.watch.as_ref().unwrap(), 80);
+        assert_eq!(picks.last(), Some(&Picked::Machine));
+        app.watch.as_mut().unwrap().pick = Some(picks.len() - 1);
+        app.status_fold(Picked::Machine, true);
+        let lines = text(&app);
+        assert_eq!(
+            lines[machine..],
+            [
+                " Machine · 2 ▾",
+                " ✗ workspace disk critical · 7.0 GiB free",
+                " ✗ temp folder /tmp: 3% inodes left",
+                "   1,204 of 40,000",
+            ]
+        );
+        // `←` folds it; `enter` and a click open and fold it too.
+        app.status_fold(Picked::Machine, false);
+        assert_eq!(&text(&app)[machine..], [" Machine · 2 ▸"]);
+        app.act("machine");
+        assert_eq!(text(&app)[machine], " Machine · 2 ▾");
+        app.act("machine");
+        assert_eq!(text(&app)[machine], " Machine · 2 ▸");
+        // Nothing of it in the footer.
+        assert_eq!(app.footer(100).0.to_string(), footer);
+        // With nothing in it, it is not drawn and not picked.
+        app.watch.as_mut().unwrap().machine.clear();
+        assert!(at(&text(&app), "Machine").is_none());
+        let picks = card_picks(app.watch.as_ref().unwrap(), 80);
+        assert!(!picks.contains(&Picked::Machine));
     }
 
     /// On a superlead every question reaches it: there is `Asks` alone,
@@ -50446,7 +50753,8 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -50953,7 +51261,8 @@ mod tests {
             rows: vec![row("add"), row("neg")],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51037,7 +51346,8 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: vec![status::Group::Idle],
             background: None,
             usage: None,
@@ -51183,7 +51493,8 @@ mod tests {
             }],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51306,7 +51617,8 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51388,7 +51700,8 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51432,7 +51745,8 @@ mod tests {
             rows: vec![row(1), row(2)],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -51548,7 +51862,8 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -53304,7 +53619,8 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -53353,7 +53669,8 @@ mod tests {
             rows: Vec::new(),
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
@@ -53403,7 +53720,8 @@ mod tests {
             ],
             read: Instant::now(),
             alerts: Vec::new(),
-            disk: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
             open: Vec::new(),
             background: None,
             usage: None,
