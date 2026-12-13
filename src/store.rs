@@ -36,7 +36,11 @@ pub use db::{
     Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, share, unserved,
 };
 
-type ReadJob = Box<dyn FnOnce(&Database) + Send>;
+/// A read on a reader's connection, given what counts its reader free
+/// again: called before the read hands back its answer, a read asked next
+/// finds the reader free. The reader counts itself free after a read that
+/// does not call it.
+type ReadJob = Box<dyn FnOnce(&Database, &mut dyn FnMut()) + Send>;
 
 /// The WAL's checkpoints, off the writer, on the reader pool: once it is
 /// open, each of the writer's asks queues one checkpoint as a read, which
@@ -82,7 +86,7 @@ fn checkpoints(
             let mut asked = std::time::Instant::now();
             let (state, counters, running) = (state.clone(), counters.clone(), held.clone());
             pool.push(
-                Box::new(move |db: &Database| {
+                Box::new(move |db: &Database, _: &mut dyn FnMut()| {
                     // One that stops short of the log's end, having moved,
                     // runs once more at once: a read the writer's last
                     // commit began can hold it for a moment after.
@@ -285,23 +289,9 @@ impl Pool {
         let mut sized = None;
         let mut mine = 0;
         let mut idle_until = None;
-        let mut ran = None;
         loop {
-            let (job, generation, kib) = {
+            let (job, priority, generation, kib) = {
                 let mut state = self.state();
-                if let Some(priority) = ran {
-                    state.free += 1;
-                    if priority == Priority::Person {
-                        state.people -= 1;
-                    } else {
-                        state.bots -= 1;
-                        // A bot's read held back may run now, on another
-                        // reader if this one takes a person's.
-                        if state.jobs.iter().any(|(_, _, queued)| *queued == priority) {
-                            self.wake.notify_one();
-                        }
-                    }
-                }
                 loop {
                     let kib = READER_CACHE_KIB / state.open.max(1);
                     // The first read with a reader to spare: a person's,
@@ -314,9 +304,8 @@ impl Pool {
                         drop(place);
                         state.free -= 1;
                         state.bots += (priority == Priority::Bots) as usize;
-                        ran = Some(priority);
                         idle_until = None;
-                        break (job, state.generation, kib);
+                        break (job, priority, state.generation, kib);
                     }
                     if state.closed
                         || (!first
@@ -360,7 +349,31 @@ impl Pool {
                 }
                 sized = Some(generation);
             }
-            job(&db);
+            let mut freed = false;
+            job(&db, &mut || {
+                if !std::mem::replace(&mut freed, true) {
+                    self.free(priority);
+                }
+            });
+            if !freed {
+                self.free(priority);
+            }
+        }
+    }
+    /// Count a reader that ran a read at `priority` free again.
+    fn free(&self, priority: Priority) {
+        let mut state = self.state();
+        state.free += 1;
+        match priority {
+            Priority::Person => state.people -= 1,
+            Priority::Bots => {
+                state.bots -= 1;
+                // A bot's read held back may run now, on another reader
+                // if this one takes a person's.
+                if state.jobs.iter().any(|(_, _, queued)| *queued == priority) {
+                    self.wake.notify_one();
+                }
+            }
         }
     }
     fn close(&self) {
@@ -1687,7 +1700,7 @@ impl Reader {
         let place = (pool.room[priority as usize].clone().acquire_owned().await)
             .map_err(|_| Error::new("storage_worker_failed"))?;
         pool.push(
-            Box::new(move |db| {
+            Box::new(move |db, free| {
                 let started = std::time::Instant::now();
                 let outcome = operation(db);
                 counters.record(
@@ -1697,6 +1710,7 @@ impl Reader {
                     started,
                     outcome.as_ref().is_err_and(|e| e.code == "storage_error"),
                 );
+                free();
                 let _ = sender.send(outcome);
             }),
             place,
@@ -2714,7 +2728,7 @@ mod tests {
         let readers = |queued: &[Priority], open, free, bots, people| Readers {
             jobs: (queued.iter())
                 .map(|&priority| {
-                    let job: ReadJob = Box::new(|_| {});
+                    let job: ReadJob = Box::new(|_, _| {});
                     (job, room.clone().try_acquire_owned().unwrap(), priority)
                 })
                 .collect(),

@@ -17976,23 +17976,24 @@ bots held one reader of two. The pool now opens that reader when a
 person's read is queued or running, so the order reads arrive in no
 longer matters (`store::tests::bots_and_a_person_all_start_in_either_order`).
 
-The same `long_search` run as above, release builds of main 63336d6 and
-the change, 20 rounds each, alternating which went first, on a 4-CPU
-cloud container:
+A reader also counts itself free before handing back its answer, not
+after. A read that answered let its lane seat go, so the next bot's read
+could reach the pool while the reader that answered still counted as
+busy, and open a reader past bots' most when a person's read was running.
+That reader stayed open for its 30 s idle, with the 2 MiB cache split
+five ways instead of four.
 
-| Measure | Main | Change |
-| --- | ---: | ---: |
-| Window's history read p50, ms (median of rounds) | 0.6 | 0.6 |
-| Window's history read p95, ms (mean of rounds) | 1.68 | 2.21 |
-| Window's history read max, ms (median of rounds) | 7.75 | 7.4 |
-| Four bots' sessions' searches, s (median of rounds) | 3.42 | 3.41 |
+The same `long_search` run as above, release builds of main 63336d6,
+the extra reader rule alone, and both changes, 20 rounds each,
+alternating which went first, on a 4-CPU cloud container:
 
-A count added to a build for one run showed why p95 moved: once per run,
-a bot's read reached the pool with all four readers busy, three of them
-bots' (one about to finish) and one the window's, and opened a fifth
-reader, as a person's read already could. It stays open for its 30 s
-idle, and the readers split the 2 MiB cache five ways instead of four.
-Nothing waits longer for a reader.
+| Measure | Main | Rule alone | Both |
+| --- | ---: | ---: | ---: |
+| Window's history read p50, ms (mean of rounds) | 0.46 | 0.50 | 0.42 |
+| Window's history read p95, ms (mean of rounds) | 1.17 | 1.59 | 1.00 |
+| Window's history read p95, ms (worst round) | 2.5 | 3.5 | 1.5 |
+| Window's history read max, ms (median of rounds) | 7.2 | 8.0 | 6.9 |
+| Four bots' sessions' searches, s (mean of rounds) | 3.13 | 3.19 | 3.19 |
 
 ## History search through a trigram index (schema 128), 2026-12-12
 
