@@ -16223,6 +16223,12 @@ impl App {
         };
         self.discard_suggestion();
         if let Some(prompt) = prompt {
+            if let Some(voice) = &mut self.voice
+                && data["spoken"] != true && data["attached"] != true
+                && !quiet_message(&prompt)
+            {
+                voice.typed_elsewhere(&prompt);
+            }
             self.staged.push((message, prompt));
             self.waits_as(message, data["delivery"].as_str());
         }
@@ -16727,13 +16733,18 @@ impl App {
         if kind == "queued" {
             wants.prompt = self.sent_elsewhere(event);
         }
-        if drawn && matches!(kind, "steered" | "message" | "tool_completed") {
+        // A repaint can have drawn a new screen item before its event.
+        let share = self.voice.as_ref().is_some_and(|voice| {
+            matches!(kind, "accepted" | "steered" | "message")
+                && node.is_some_and(|node| node > voice.screen_node)
+        });
+        if drawn && !share && matches!(kind, "steered" | "message" | "tool_completed") {
             return wants;
         }
         let id = data["call_id"].as_str().unwrap_or("");
         match kind {
             "configured" => wants.record = true,
-            "accepted" if !drawn => wants.node = node,
+            "accepted" if !drawn || share => wants.node = node,
             "steered" | "message" => wants.node = node,
             "tool_started"
                 if data["name"] != reactions::TOOL && data["arguments_truncated"] == true =>
@@ -16805,6 +16816,34 @@ impl App {
         let drawn = data["node"]
             .as_i64()
             .is_some_and(|node| node <= self.seen_node);
+        // Text is context even when it should not be spoken. The send
+        // receipt or queued event already shared a staged prompt.
+        if matches!(kind, "accepted" | "steered" | "message")
+            && let Some(node) = data["node"].as_i64()
+            && self.voice.as_ref().is_some_and(|v| node > v.screen_node)
+        {
+            let hidden = kind == "message" && self.zen_hides();
+            let voice = self.voice.as_mut().unwrap();
+            voice.screen_node = node;
+            if let Some(item) = read.items.first() {
+                let message = data["message"].as_i64().or(turn);
+                if kind == "message" && !hidden && item["role"] == "assistant" {
+                    let reply = text(item);
+                    if !reply.is_empty() {
+                        voice.answer(turn, &reply);
+                    }
+                } else if kind != "message" && item["role"] == "user"
+                    && data["spoken"] != true && item["spoken"] != true
+                    && data["attached"] != true && needs::from_person(data)
+                    && !self.staged.iter().any(|(id, _)| Some(*id) == message)
+                {
+                    let prompt = text(item);
+                    if !quiet_message(&prompt) {
+                        voice.typed_elsewhere(&prompt);
+                    }
+                }
+            }
+        }
         // A message taken in is out of line, its node drawn or not: one
         // staged from a `queued` event heard after history drew it too.
         if kind == "steered" {
@@ -17116,10 +17155,6 @@ impl App {
                     // last reply stays, as when history is read.
                     let reply = text(item);
                     if !reply.is_empty() {
-                        if let Some(voice) = &mut self.voice {
-                            voice.reply = Some(reply.clone());
-                            voice.called = false;
-                        }
                         self.keep_reply(reply);
                     }
                     if let Some(node) = data["node"].as_i64() {
@@ -22920,6 +22955,9 @@ impl App {
         if matches!(then, Then::Spoken { .. }) {
             submitted["spoken"] = json!(true);
         }
+        if matches!(then, Then::Composed { .. }) && let Some(voice) = &mut self.voice {
+            voice.composing();
+        }
         // Shown where it will land while it goes, under a number of its own.
         self.unsent_rows += 1;
         let sending = -self.unsent_rows;
@@ -23027,6 +23065,10 @@ impl App {
         } = message;
         self.sending = self.sending.saturating_sub(1);
         let at = (self.staged.iter()).position(|(staged, _)| *staged == sending);
+        if matches!(then, Then::Composed { .. }) && let Some(talking) = &mut self.voice {
+            let sent = reply.as_ref().is_ok_and(|r| r["message"].is_i64());
+            talking.submitted(sent.then_some(prompt.as_str()));
+        }
         // The voice model is told what came of its call, as the person
         // would see it: sent, or not and why.
         if let (Some(call), Some(talking)) = (voice, &mut self.voice) {
@@ -24046,14 +24088,7 @@ impl App {
         let Some(voice) = &mut self.voice else {
             return;
         };
-        // A spoken message that waited in line opens a turn of its own,
-        // numbered as the message is.
-        let spoken = turn == voice.spoken.or(voice.speaks);
-        let reply = (voice.reply.take())
-            .filter(|reply| turn.is_some() && spoken && voice::speakable(reply));
-        if let Some(reply) = reply {
-            voice.inject(format!("[agent] {reply}"), true);
-        }
+        voice.finish(turn);
     }
 
     /// The person typed a message: the voice stops talking at once, as
@@ -24092,8 +24127,17 @@ impl App {
     /// This window's conversation read beside it for the voice model.
     fn voice_seed(&mut self) {
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
+        let through = self.seen_node;
+        if let Some(voice) = &mut self.voice {
+            if !voice.renewing {
+                voice.screen_node = through;
+            }
+        }
         self.voice_seed = Some(tokio::spawn(async move {
-            let entries = read_voice_history(&client, &bot).await;
+            let mut entries = read_voice_history(&client, &bot).await;
+            if through > 0 {
+                entries.retain(|item| item["node"].as_i64().is_none_or(|id| id <= through));
+            }
             woken.notify_one();
             entries
         }));
@@ -24108,7 +24152,8 @@ impl App {
         let Some(job) = self.voice_seed.take_if(|job| job.is_finished()) else {
             return;
         };
-        let context = voice::context(&job.await.unwrap_or_default());
+        let entries = job.await.unwrap_or_default();
+        let context = voice::context(&entries);
         let name = spoken(&self.bot);
         let Some(mut voice) = self.voice.take() else {
             return;
@@ -24117,6 +24162,9 @@ impl App {
             voice.background(context);
             self.voice = Some(voice);
             return;
+        }
+        for node in entries.iter().filter_map(|item| item["node"].as_i64()) {
+            voice.screen_node = voice.screen_node.max(node);
         }
         match voice.begun() {
             false => {
@@ -24154,10 +24202,16 @@ impl App {
                 }
             }
             voice::Came::Heard(text) => {
-                if let Some(voice) = &mut self.voice {
+                if let Some(voice) = &mut self.voice && !voice.catching_up() {
                     voice.heard(text);
                 }
             }
+            voice::Came::ScreenReady(serial) => {
+                if let Some(voice) = &mut self.voice {
+                    voice.ready(serial);
+                }
+            }
+            voice::Came::Tool { .. } if self.voice.as_ref().is_some_and(voice::Voice::catching_up) => {}
             voice::Came::Said => {}
             // A read already under way, for a start or a switch here,
             // gives the helper the conversation as it stands.

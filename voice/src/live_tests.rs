@@ -185,7 +185,7 @@ async fn mock(refuse: Option<u16>) -> (u16, mpsc::UnboundedReceiver<Taken>) {
 
 fn start() -> Start {
     Start {
-        protocol: 1,
+        protocol: crate::frames::PROTOCOL,
         model: "openai/gpt-live-1.1".into(),
         region: None,
         voice: "marin".into(),
@@ -403,6 +403,7 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
         received.push_str(part);
     }
     assert_eq!(received, exchange);
+    assert_eq!(run.seen().await, ToWindow::ScreenReady { serial: 1 });
     let reply = format!("[agent] {}", "é".repeat(300));
     run.window
         .send(FromWindow::Inject {
@@ -638,8 +639,13 @@ async fn a_second_start_is_passed_over() {
 #[test]
 fn pieces_are_cut_at_a_character() {
     let text = format!("{}é", "a".repeat(499));
-    assert_eq!(live::chunks(&text), vec!["a".repeat(499).as_str(), "é"]);
-    assert!(live::chunks("").is_empty());
+    let mut update = live::Update::append("thinking", None, text);
+    let (event, done) = update.piece("a".into());
+    assert!(!done);
+    assert_eq!(event["content"], "a".repeat(499));
+    let (event, done) = update.piece("b".into());
+    assert!(done);
+    assert_eq!(event["content"], "é");
 }
 
 #[tokio::test]
@@ -914,9 +920,6 @@ async fn past_its_events_a_stalled_writer_makes_the_next_wait() {
     assert!(!send.await);
 }
 
-/// The real session with its writer held and speech playing: the window's
-/// append waits, a ping is read, and the person's first words flush the
-/// speaker before the writer moves; once it does, everything goes, in order.
 #[tokio::test]
 async fn a_screen_burst_behind_a_held_writer_cannot_hold_the_speaker_open() {
     let (port, mut taken) = mock(None).await;
@@ -943,6 +946,8 @@ async fn a_screen_burst_behind_a_held_writer_cannot_hold_the_speaker_open() {
     assert!(first["delegation_id"].is_null());
 }
 
+/// A ping is read and the person's first words flush the speaker before
+/// the writer moves; once it does, everything goes.
 #[tokio::test]
 async fn a_held_writer_never_holds_the_person_s_words() {
     let (port, mut taken) = mock(None).await;

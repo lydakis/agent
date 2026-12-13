@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 pub const HELPER: &str = "sonny-voice";
 
 /// The interface's version, which the helper checks.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 
 /// The largest frame either side sends.
 const MOST: usize = 1 << 20;
@@ -418,6 +418,7 @@ pub enum Came {
     /// Nova Sonic's next connection is opening to continue the talk: it
     /// wants the agent's conversation as it stands.
     Background,
+    ScreenReady(u64),
     Error {
         code: String,
         detail: String,
@@ -447,6 +448,7 @@ fn came(frame: &Value) -> Option<Came> {
             name: field("name"),
         },
         "background" => Came::Background,
+        "screen_ready" => Came::ScreenReady(frame["serial"].as_u64()?),
         "error" => Came::Error {
             code: field("code"),
             detail: field("detail"),
@@ -707,6 +709,14 @@ pub struct Voice {
     pub spoken: Option<i64>,
     /// Last steer heard, independent of how far a repaint drew.
     steered_node: i64,
+    /// Last conversation node shared or seeded. Paint can run ahead.
+    pub screen_node: i64,
+    composing: usize,
+    serial: u64,
+    ready: u64,
+    /// While another window takes over, only its name can introduce
+    /// the screen updates from that window.
+    landing: Option<Vec<Value>>,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
@@ -851,6 +861,11 @@ impl Voice {
             speaks: None,
             spoken: None,
             steered_node: 0,
+            screen_node: 0,
+            composing: 0,
+            serial: 0,
+            ready: 0,
+            landing: None,
             renewing: false,
             starting: None,
         }
@@ -861,6 +876,9 @@ impl Voice {
     /// are told so.
     pub fn leave(mut self) {
         self.steered_node = 0;
+        self.screen_node = 0;
+        self.composing = 0;
+        self.landing = Some(Vec::new());
         for call in std::mem::take(&mut self.waiting) {
             self.result(&call, LEFT_UNKNOWN);
         }
@@ -886,6 +904,9 @@ impl Voice {
     /// conversation as background, the talk going on.
     pub fn name(&mut self, name: &str, context: String) {
         self.write(json!({"type": "name", "name": name, "context": context}));
+        for frame in self.landing.take().unwrap_or_default() {
+            self.write(frame);
+        }
     }
 
     /// The agent's conversation as it stands, for the helper's next
@@ -900,13 +921,99 @@ impl Voice {
         self.write(json!({"type": "inject", "text": text, "reply": reply}));
     }
 
+    /// One labelled screen item. Use the same middle cut as startup
+    /// history, but leave room for an ordinary long answer as well.
+    fn screen(&mut self, who: &str, words: &str) {
+        // Bound even the pre-start queue and a blocked helper pipe,
+        // not just the provider-facing queues. Never lose a command
+        // silently: one overflow frame ends voice, not the agent.
+        if self.serial - self.ready >= 32 {
+            if self.serial - self.ready == 32 {
+                self.serial += 1;
+                self.write(json!({"type":"screen_overflow"}));
+            }
+            return;
+        }
+        let text = if words.is_empty() {
+            String::new()
+        } else {
+            format!("[{who}] {}", within(words, THREAD_TOKENS))
+        };
+        self.serial += 1;
+        if !self.live {
+            self.heard.clear();
+        }
+        let frame = json!({"type":"screen", "text":text,
+            "pending":self.composing != 0, "serial":self.serial});
+        match self.landing.as_mut() {
+            Some(early) => early.push(frame),
+            None => self.write(frame),
+        }
+    }
+
+    pub fn composing(&mut self) {
+        self.composing += 1;
+        self.screen("", "");
+    }
+
+    pub fn submitted(&mut self, prompt: Option<&str>) {
+        self.composing = self.composing.saturating_sub(1);
+        self.screen("typed", prompt.unwrap_or_default());
+    }
+
+    /// From a second window. An earlier steer must not cancel newer
+    /// speech whose destination we have yet to hear.
+    pub fn typed_elsewhere(&mut self, prompt: &str) {
+        self.write(json!({"type":"typed"}));
+        self.keep_answer();
+        self.screen("typed", prompt);
+    }
+
+    pub fn ready(&mut self, serial: u64) {
+        if serial <= self.serial {
+            self.ready = self.ready.max(serial);
+        }
+    }
+
+    pub fn catching_up(&self) -> bool {
+        !self.live && self.serial != self.ready
+    }
+
+    /// Only a candidate for narration needs to wait for a turn end.
+    pub fn answer(&mut self, turn: Option<i64>, reply: &str) {
+        self.keep_answer();
+        self.called = false;
+        if turn.is_some() && (turn == self.speaks || turn == self.spoken) && speakable(reply) {
+            self.reply = Some(reply.to_owned());
+        } else {
+            self.screen("agent", reply);
+        }
+    }
+
+    fn keep_answer(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            self.screen("agent", &reply);
+        }
+    }
+
+    pub fn finish(&mut self, turn: Option<i64>) {
+        if turn.is_some() && turn == self.spoken.or(self.speaks)
+            && self.reply.as_deref().is_some_and(speakable)
+            && let Some(reply) = self.reply.take()
+        {
+            self.inject(format!("[agent] {reply}"), true);
+        } else {
+            self.keep_answer();
+        }
+    }
+
     /// The latest spoken message opened or joined a turn. A reply
     /// written before it joined can only answer earlier speech in
     /// that very turn, even if a tool defers telling it until the end.
     pub fn takes(&mut self, message: Option<i64>, turn: Option<i64>) {
         if message.is_some() && self.spoken == message && turn.is_some() {
             if self.speaks != turn {
-                self.reply = None;
+                self.keep_answer();
             }
             self.speaks = turn;
             self.spoken = None;
@@ -927,7 +1034,7 @@ impl Voice {
             self.takes(Some(message), turn);
         } else if data["attached"] != true && crate::needs::from_person(data) {
             if self.speaks == turn {
-                self.reply = None;
+                self.keep_answer();
                 self.speaks = None;
             }
             self.spoken = self.spoken.filter(|pending| *pending > message);
@@ -938,10 +1045,11 @@ impl Voice {
     /// no answer is told until they next speak, as Codex's typing
     /// silences its voice.
     pub fn hush(&mut self) {
-        self.reply = None;
+        self.write(json!({"type": "typed"}));
+        self.heard.clear();
+        self.keep_answer();
         self.speaks = None;
         self.spoken = None;
-        self.write(json!({"type": "typed"}));
     }
 
     /// The answer to the voice model's call `id`.
@@ -1003,6 +1111,10 @@ impl Voice {
     /// yellow while it waits on the person.
     pub fn footer(&self) -> Vec<Span<'static>> {
         let mut spans = vec![Span::raw("voice").dim(), Span::raw(" ")];
+        if self.catching_up() && !self.muted {
+            spans.push(Span::raw("catching up").dim());
+            return spans;
+        }
         match self.state.word() {
             None => spans.extend(self.meter.spans()),
             Some(word) if self.state.needs_person() => {
@@ -1143,7 +1255,7 @@ pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String 
         "refused" => format!("{model} refused: {detail}"),
         "failed" => format!("{model} failed: {detail}"),
         "unreadable" => format!("{model} sent something {HELPER} can't read"),
-        "invalid_frame" => detail.into(),
+        "invalid_frame" | "catch_up" => detail.into(),
         "protocol" => format!("this {HELPER} doesn't match this sonny; install both from one release"),
         "link" if !detail.is_empty() => format!("the link lending the mic failed: {detail}"),
         "link" => "the linked machine stopped lending its microphone".into(),

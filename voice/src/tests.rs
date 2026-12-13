@@ -272,7 +272,7 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
 
 fn start() -> Start {
     Start {
-        protocol: 1,
+        protocol: crate::frames::PROTOCOL,
         model: "amazon.nova-2-5-sonic".into(),
         region: Some("us-east-1".into()),
         voice: "matthew".into(),
