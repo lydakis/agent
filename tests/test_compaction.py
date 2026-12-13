@@ -508,8 +508,18 @@ class CompactionTests(ModelFixture):
                 self.requests()
                 self.model.compaction_refusals = 64
                 turn = client.request('submit', bot='Bob', request_id='next', prompt='2' * 500)['result']['message']
-                client.receive(lambda m: m.get('event') == 'compaction_failed', timeout=15)
-                client.receive(lambda m: m.get('event') == 'turn_paced' and m.get('turn') == turn)
+                def ours(m):
+                    return m.get('bot') == 'Bob' and m.get('turn') == turn
+
+                failed = client.receive(lambda m: ours(m) and m.get('event') == 'compaction_failed', timeout=15)
+                self.assertEqual(failed['data']['error'], 'provider_http_429')
+                # receive also searches saved events. A summary retry's earlier
+                # park is not the ordinary call parking after exhaustion.
+                paced = client.receive(lambda m: ours(m) and m.get('event') == 'turn_paced'
+                                       and m['cursor'] > failed['cursor'])
+                self.assertGreater(paced['data']['resume_at_ms'], 0)
+                self.assertNotIn('blocked', paced['data'])
+                self.assertNotIn('retrying', paced['data'])
                 if restart:
                     client.close(kill=True)
                     client = Client(self.binary, path, self.url)
