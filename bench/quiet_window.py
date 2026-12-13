@@ -16,7 +16,7 @@ DECODE = 16 << 10
 MAX_PENDING = 4096
 HEADER = re.compile(rb'\{"id":(0|[1-9][0-9]{0,19}),"result":')
 OPS = frozenset('hello bots flagged inspect turns history_nodes history_items follow stats '
-                'submit configure approvals wait'.split())
+                'submit configure approvals wait relate relations'.split())
 EVENTS = frozenset('ready starting follow_live follow_lagged pruned text_delta accepted queued '
                    'message_ended turn_finished turn_paced turn_waiting turn_resumed paused resumed'.split())
 
@@ -90,6 +90,10 @@ class Connection:
                 event = message.get('event')
                 if not isinstance(event, str):
                     raise ValueError
+                if event == 'related':
+                    data = message.get('data')
+                    ready = isinstance(data, dict) and data.get('kind') == 'sonny.margin.ready'
+                    return 'event.' + scope(message) + ('.related.margin_ready' if ready else '.related')
                 return 'event.' + scope(message) + '.' + (event if event in EVENTS else 'other')
             if ('error' in message) == ('result' in message):
                 raise ValueError

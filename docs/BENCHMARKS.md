@@ -652,6 +652,13 @@ bodies; `prefix_only` counts these from launch. This assumes the daemon's
 own encoding (one field per key), not arbitrary input or body validation.
 Event labels describe explicit `following` or, absent that, the marker or
 source bot; a source alone does not identify a subscription.
+For decoded `related` notifications, the fixed `related.margin_ready` bucket
+counts `data.kind == "sonny.margin.ready"`; the mutually exclusive
+`related` bucket counts the rest. The host can write this marker even on
+histories with no margin calls. Count each delivery, not distinct relations.
+Neither a marker nor a `relate` or `relations` reply proves which process
+originated a change or whether the indirect work is over. Large events
+outside the decode limit remain unclassified and invalidate the split.
 
 `to_drain` ends **after** the final reply to requests outstanding at O (D).
 If there were none, D is O. `after_drain` is the remainder through E, not
