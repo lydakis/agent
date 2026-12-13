@@ -7363,7 +7363,7 @@ struct Latest {
 
 /// What `esc` puts back when it drops a find in `/status`: the pick, the
 /// helpers shown and the folds open.
-type StatusBefore = (Option<usize>, Vec<String>, Vec<status::Group>);
+type StatusBefore = (Option<Picked>, Vec<String>, Vec<status::Group>);
 
 /// `/status` in the pane, its timers ticking and its rows read again
 /// every two seconds, until Esc.
@@ -7465,6 +7465,8 @@ struct Asked {
     /// The pick as last looked at and the question it stood on, so rows
     /// that move under it leave it on that question.
     held: (Spot, Option<String>),
+    /// The last heading moves when a question arrives above it.
+    on_machine: bool,
 }
 
 /// Where `/status`'s pick stands: at which pick, of the rows a find keeps.
@@ -7545,6 +7547,11 @@ struct CardFrom {
 struct WatchCache {
     card: Option<(CardFrom, Card)>,
     pushed: Option<WatchPushed>,
+    /// The selected question pushed to the pane, not the one a fresh
+    /// layout would select. Only usable on a successfully drawn screen.
+    answer: Option<String>,
+    /// Only a completed frame in the active pane can arm a number.
+    visible: bool,
 }
 
 #[derive(PartialEq)]
@@ -7607,6 +7614,15 @@ impl Watch {
             true if !shown => self.helpers.push(bot.to_owned()),
             false => self.helpers.retain(|b| b != bot),
             _ => {}
+        }
+    }
+
+    /// Opening the final heading moves no pick, but must reveal its
+    /// warnings even when the heading was the last line in view.
+    fn show_machine(&mut self, open: bool) {
+        self.machine_open = open;
+        if open {
+            self.picked = None;
         }
     }
 
@@ -18181,6 +18197,7 @@ impl App {
         );
         if watch.asked.held.0 != spot {
             let picked = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
+            watch.asked.on_machine = matches!(picked, Some(Picked::Machine));
             let key = match picked {
                 Some(Picked::Question(key)) => Some(key),
                 _ => None,
@@ -18268,7 +18285,13 @@ impl App {
             watch.asked.version += 1;
             // The question picked keeps the pick; one that left gives it
             // to the next question, or the one before where there is none.
-            if let Some(key) = watch.asked.held.1.clone() {
+            if watch.asked.on_machine {
+                watch.pick = card_picks(watch, width)
+                    .iter()
+                    .position(|p| *p == Picked::Machine);
+                watch.asked.held.0.0 = watch.pick;
+                watch.asked.on_machine = watch.pick.is_some();
+            } else if let Some(key) = watch.asked.held.1.clone() {
                 let picks = card_picks(watch, width);
                 let from = watch.pick.unwrap_or(0);
                 let question =
@@ -19035,6 +19058,9 @@ impl App {
         let update = |watch: &mut Watch| {
             if watch.is_status() && watch.listed && watch.machine != *current {
                 watch.machine.clone_from(current);
+                if watch.asked.on_machine && watch.machine.is_empty() {
+                    watch.asked.from = None;
+                }
                 *watch.drawn.get_mut() = WatchCache::default();
                 true
             } else {
@@ -20365,13 +20391,23 @@ impl App {
             && !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            && self.pane.as_ref().is_some_and(|pane| pane.is_card())
+            && let Some(n) = c.to_digit(10).map(|n| n as usize)
+            && !self.stale
+            && let Some(pane) = &self.pane
+            && pane.is_card()
             && let Some(watch) = &self.watch
             && watch.rows_shown()
             && watch.finding.is_none()
             && let Some(Picked::Question(key)) = (watch.pick)
                 .and_then(|at| card_picks(watch, self.width.max(40)).into_iter().nth(at))
-            && let Some(n) = c.to_digit(10).map(|n| n as usize)
+            // A live update can change the pick before the next frame.
+            // Require the same highlighted question and a visible option.
+            && {
+                let drawn = watch.drawn.borrow();
+                drawn.visible && drawn.answer.as_ref() == Some(&key)
+            }
+            && pane.screen.shows_link(&format!("{}question/{key}", screen::BUTTON))
+            && pane.screen.shows_link(&format!("{}status-answer/{n}/{key}", screen::BUTTON))
             && (watch.asked.get(&key)).is_some_and(|ask| (1..=ask.options.len()).contains(&n))
         {
             self.answer_question(&key, n);
@@ -20390,7 +20426,14 @@ impl App {
                 Some(find) => match find.key(key) {
                     find::Typed::Dropped => {
                         if let Some(find) = watch.finding.take() {
-                            (watch.pick, watch.helpers, watch.open) = find.before;
+                            let (picked, helpers, open) = find.before;
+                            watch.helpers = helpers;
+                            watch.open = open;
+                            watch.pick = picked.and_then(|item| {
+                                card_picks(watch, self.width.max(40))
+                                    .iter()
+                                    .position(|p| *p == item)
+                            });
                         }
                         watch.picked = None;
                         return true;
@@ -20404,8 +20447,11 @@ impl App {
                     find::Typed::Other => {}
                 },
                 None if find::opens(key) => {
+                    let picked = watch
+                        .pick
+                        .and_then(|at| card_picks(watch, self.width.max(40)).into_iter().nth(at));
                     watch.finding = Some(find::Find::new((
-                        watch.pick,
+                        picked,
                         watch.helpers.clone(),
                         watch.open.clone(),
                     )));
@@ -20496,7 +20542,7 @@ impl App {
                     }
                     (KeyCode::Enter, Some(Picked::Machine)) => {
                         if let Some(watch) = &mut self.watch {
-                            watch.machine_open = !watch.machine_open;
+                            watch.show_machine(!watch.machine_open);
                         }
                     }
                     (KeyCode::Left | KeyCode::Right, Some(picked)) => {
@@ -21076,7 +21122,7 @@ impl App {
             }
             Picked::Question(_) if open => {}
             Picked::Question(_) => self.left_ends(),
-            Picked::Machine if watch.machine_open != open => watch.machine_open = open,
+            Picked::Machine if watch.machine_open != open => watch.show_machine(open),
             Picked::Machine if !open => self.left_ends(),
             Picked::Machine => {}
             Picked::Agent(bot) if open => watch.helpers_of(&bot, Some(true)),
@@ -21199,8 +21245,11 @@ impl App {
             // Put aside, with its card, for Ctrl+] to open again.
             Some(open) => {
                 let mut watch = self.watch.take();
-                if let Some(view) = watch.as_mut().and_then(|w| w.sky.as_mut()) {
-                    view.pause();
+                if let Some(watch) = &mut watch {
+                    watch.drawn.get_mut().visible = false;
+                    if let Some(view) = &mut watch.sky {
+                        view.pause();
+                    }
                 }
                 self.closed = Some((open, watch));
                 self.pane = self.under.take();
@@ -21411,7 +21460,7 @@ impl App {
                         .iter()
                         .position(|p| *p == Picked::Machine);
                     watch.pick = at.or(watch.pick);
-                    watch.machine_open = !watch.machine_open;
+                    watch.show_machine(!watch.machine_open);
                 }
             }
             // A folding group's heading in `/status`: opened or folded.
@@ -28005,6 +28054,37 @@ impl App {
             .map(|bytes| (state, bytes))
     }
 
+    fn paint_conversation(
+        &mut self,
+        terminal: &mut Terminal<impl Drawn>,
+        active: bool,
+        publish: impl FnOnce(&mut Self),
+    ) -> std::io::Result<()> {
+        let stale = std::mem::take(&mut self.stale);
+        let result = frames::frame(|| {
+            if stale {
+                self.links_written.forget();
+                wipe(terminal)?;
+            }
+            if active {
+                publish(self);
+            }
+            self.frame(terminal)
+        });
+        if let Some(watch) = &mut self.watch {
+            watch.drawn.get_mut().visible = active
+                && result.is_ok()
+                && self.pane_keys
+                && self.projects.is_none()
+                && watch.finding.is_none()
+                && self
+                    .pane
+                    .as_ref()
+                    .is_some_and(|pane| pane.is_card() && !pane.sheet && !pane.area.is_empty());
+        }
+        result
+    }
+
     /// A frame drawn, the whole screen written again when it is stale
     /// (cleared first); every frame shown whole, or not written at all
     /// when it changes nothing ([`frames`]).
@@ -28049,16 +28129,8 @@ impl App {
         terminal: &mut Terminal<impl Drawn>,
         active: bool,
     ) -> std::io::Result<()> {
-        let stale = std::mem::take(&mut self.stale);
-        let result = frames::frame(|| {
-            if stale {
-                self.links_written.forget();
-                wipe(terminal)?;
-            }
-            if active {
-                self.publish_status();
-            }
-            self.frame(terminal)
+        let result = self.paint_conversation(terminal, active, |app| {
+            app.publish_status();
         });
         self.catchup.finish(result.is_ok());
         result
@@ -28565,7 +28637,13 @@ impl App {
                         .map(workflow::view::stop_question)
                         .or(sent.map(|(line, _)| line));
                     pane.set_card_marked(lines, marks, &keys);
-                    watch.drawn.borrow_mut().pushed = Some(list_state);
+                    let reveal = watch.machine_open && picked_item == Some(Picked::Machine);
+                    let drawn = watch.drawn.get_mut();
+                    drawn.pushed = Some(list_state);
+                    drawn.answer = match picked_item {
+                        Some(Picked::Question(key)) => Some(key),
+                        _ => None,
+                    };
                     // Scrolled to once, as a new pick, so the page keys still
                     // move away from it; after the card, whose swap would
                     // drop the request.
@@ -28573,7 +28651,11 @@ impl App {
                         && watch.picked != Some(row)
                     {
                         watch.picked = Some(row);
-                        pane.screen.keep_in_view(row, 2);
+                        if reveal {
+                            pane.screen.show_row(row, 0);
+                        } else {
+                            pane.screen.keep_in_view(row, 2);
+                        }
                     }
                 }
             }
@@ -47014,13 +47096,21 @@ mod tests {
             .collect()
     }
 
-    /// Picks the question at `key` in `/status`.
+    /// An active frame, without reporting the synthetic agent to the tab
+    /// or writing its held-window marker.
+    fn draw_status(app: &mut App, term: &mut Terminal<Shot>) {
+        app.paint_conversation(term, true, |_| {}).unwrap();
+    }
+
+    /// Picks the question at `key` in `/status`, then draws the selection.
     fn pick_question(app: &mut App, key: &str) {
         let at = (status_text(app, 80).1.iter())
             .position(|picked| *picked == Picked::Question(key.into()));
         assert!(at.is_some(), "{key} not listed");
         app.watch.as_mut().unwrap().pick = at;
         app.list_questions();
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 50))).unwrap();
+        draw_status(app, &mut term);
     }
 
     /// In a project's window, `/status` lists every question open after
@@ -47561,6 +47651,228 @@ mod tests {
         )
         .await;
         (app, tell, sent)
+    }
+
+    fn assert_no_status_answer(app: &App, sent: &std::sync::Mutex<Vec<Value>>) {
+        assert!(sent.lock().unwrap().is_empty());
+        let watch = app.watch.as_ref().unwrap();
+        assert!(watch.sent.is_none());
+        assert!(watch.asked.taken.is_empty());
+        assert!(watch.asked.answered.is_none());
+    }
+
+    #[tokio::test]
+    async fn replacing_the_picked_question_at_the_same_index_needs_a_new_draw() {
+        let (mut app, tell, sent) = status_answering().await;
+        pick_question(&mut app, "@shop.web/ask:4/q3");
+        let at = app.watch.as_ref().unwrap().pick.unwrap();
+        tell.send_modify(|shared| {
+            shared
+                .asks
+                .insert("shop.web".into(), vec![two_way(5, "q4", "Publish it?")]);
+        });
+        app.pin_task_asks();
+        app.list_questions();
+        // Even laying out the replacement in the cache is not a draw.
+        assert_eq!(app.watch.as_ref().unwrap().pick, Some(at));
+        assert_eq!(
+            status_text(&app, 80).1[at],
+            Picked::Question("@shop.web/ask:5/q4".into())
+        );
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+    }
+
+    #[tokio::test]
+    async fn a_status_number_needs_its_option_in_the_current_viewport() {
+        let (mut app, tell, sent) = status_answering().await;
+        tell.send_modify(|shared| {
+            shared.asks.get_mut("shop.web").unwrap()[0].why = "A long explanation. ".repeat(80);
+        });
+        app.pin_task_asks();
+        app.list_questions();
+        pick_question(&mut app, "@shop.web/ask:4/q3");
+        app.key(Event::Resize(60, 10)).await;
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 10))).unwrap();
+        app.watch.as_mut().unwrap().picked = None; // Reveal the pick in the smaller pane.
+        draw_status(&mut app, &mut term);
+        assert!(drawn_at(&term, "Ship it?").is_some());
+        assert!(drawn_at(&term, "1  Yes").is_none());
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+    }
+
+    #[tokio::test]
+    async fn a_question_arriving_above_machine_cannot_take_its_number() {
+        let (mut app, tell, sent) = status_answering().await;
+        tell.send_modify(|shared| {
+            shared.asks.remove("shop.web");
+            shared.agents.retain(|(_, _, bot)| bot != "shop.web");
+            shared.above.remove("shop.web");
+        });
+        app.pin_task_asks();
+        app.list_questions();
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 50))).unwrap();
+        app.watch.as_mut().unwrap().machine.push(status::Alert {
+            said: "workspace disk low".into(),
+            detail: String::new(),
+            opens: None,
+        });
+        app.key(pressed(KeyCode::Up)).await; // From no pick to the last one.
+        app.list_questions();
+        draw_status(&mut app, &mut term);
+        assert!(drawn_at(&term, "Machine").is_some());
+        let picked = |app: &App| {
+            let watch = app.watch.as_ref().unwrap();
+            watch
+                .pick
+                .and_then(|at| card_picks(watch, 80).into_iter().nth(at))
+        };
+        assert_eq!(picked(&app), Some(Picked::Machine));
+
+        // The shared follow woke the loop, but the next draw is not due.
+        tell.send_modify(|shared| {
+            let place = shared.order["shop"];
+            shared
+                .agents
+                .push((place, "shop".into(), "shop.web".into()));
+            shared
+                .above
+                .insert("shop.web".into(), vec!["shop.lead".into()]);
+            shared
+                .asks
+                .insert("shop.web".into(), vec![two_way(5, "q4", "Publish it?")]);
+        });
+        app.pin_task_asks();
+        assert!(app.list_questions());
+        assert!(drawn_at(&term, "Publish it?").is_none());
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+        assert_eq!(picked(&app), Some(Picked::Machine));
+
+        // Even explicitly moving to it does not arm a number until painted.
+        app.key(pressed(KeyCode::Up)).await;
+        app.list_questions();
+        assert_eq!(
+            picked(&app),
+            Some(Picked::Question("@shop.web/ask:5/q4".into()))
+        );
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+        draw_status(&mut app, &mut term);
+        assert!(drawn_at(&term, "Publish it?").is_some());
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["bot"], "shop.web");
+        assert!(sent[0]["prompt"].as_str().unwrap().ends_with("\n\nYes"));
+        assert_eq!(
+            asks::answer_of(sent[0]["prompt"].as_str().unwrap(), None),
+            Some("ask:5/q4")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_number_cannot_answer_a_question_scrolled_out_of_status() {
+        let (mut app, _tell, sent) = status_answering().await;
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 10))).unwrap();
+        app.act("question/@shop.web/ask:4/q3");
+        app.list_questions();
+        draw_status(&mut app, &mut term);
+        assert!(drawn_at(&term, "Ship it?").is_some());
+        app.key(pressed(KeyCode::Home)).await;
+        draw_status(&mut app, &mut term);
+        assert!(drawn_at(&term, "Ship it?").is_none());
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+    }
+
+    #[tokio::test]
+    async fn neither_the_keys_sheet_nor_a_preview_arms_a_status_number() {
+        let (mut app, _tell, sent) = status_answering().await;
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 50))).unwrap();
+        pick_question(&mut app, "@shop.web/ask:4/q3");
+        app.key(pressed(KeyCode::Char('?'))).await;
+        draw_status(&mut app, &mut term);
+        assert!(app.pane.as_ref().unwrap().sheet);
+        assert!(drawn_at(&term, "Ship it?").is_none());
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+        app.draw_conversation(&mut term, false).unwrap();
+        assert!(drawn_at(&term, "Ship it?").is_some());
+        app.key(pressed(KeyCode::Char('1'))).await;
+        app.beside_done().await;
+        assert_no_status_answer(&app, &sent);
+    }
+
+    #[tokio::test]
+    async fn leaving_find_after_a_refresh_goes_back_to_machine_not_its_old_index() {
+        let (mut app, tell, _sent) = status_answering().await;
+        app.watch.as_mut().unwrap().machine.push(status::Alert {
+            said: "workspace disk low".into(),
+            detail: String::new(),
+            opens: None,
+        });
+        app.key(pressed(KeyCode::Up)).await;
+        app.list_questions();
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        )))
+        .await;
+        app.list_questions();
+        tell.send_modify(|shared| {
+            shared
+                .asks
+                .get_mut("shop.web")
+                .unwrap()
+                .push(two_way(5, "q4", "Publish it?"));
+        });
+        app.pin_task_asks();
+        app.list_questions();
+        app.key(pressed(KeyCode::Esc)).await;
+        app.list_questions();
+        let watch = app.watch.as_ref().unwrap();
+        assert!(watch.finding.is_none());
+        assert_eq!(card_picks(watch, 80)[watch.pick.unwrap()], Picked::Machine);
+        // If the alert itself clears, the pick must not land on an option.
+        let (send, received) = tokio::sync::oneshot::channel();
+        app.sampling = Some(received);
+        send.send(Vec::new()).unwrap();
+        assert!(app.disk_sampled());
+        app.list_questions();
+        assert_eq!(app.watch.as_ref().unwrap().pick, None);
+    }
+
+    #[tokio::test]
+    async fn opening_machine_at_the_bottom_reveals_its_alerts() {
+        let (mut app, _tell, _sent) = status_answering().await;
+        let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 10))).unwrap();
+        app.watch.as_mut().unwrap().machine.push(status::Alert {
+            said: "workspace disk low".into(),
+            detail: "9 GiB free".into(),
+            opens: None,
+        });
+        app.key(pressed(KeyCode::Up)).await;
+        app.list_questions();
+        draw_status(&mut app, &mut term);
+        assert!(drawn_at(&term, "Machine").is_some());
+        assert!(drawn_at(&term, "workspace disk low").is_none());
+        app.key(pressed(KeyCode::Right)).await;
+        draw_status(&mut app, &mut term);
+        assert!(drawn_at(&term, "Machine").is_some());
+        assert!(drawn_at(&term, "workspace disk low").is_some());
+        assert!(drawn_at(&term, "9 GiB free").is_some());
     }
 
     /// A number answers the question picked at once, as its card's
