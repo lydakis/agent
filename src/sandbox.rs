@@ -4445,6 +4445,19 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[test]
+    fn two_gone_fixtures_keep_their_own_placeholders() {
+        let (first, a) = gone_fixture();
+        std::fs::create_dir_all(a.join(".agents")).unwrap();
+        let (_second, b) = gone_fixture();
+        assert!(!b.try_exists().unwrap());
+        std::fs::create_dir_all(b.join(".git")).unwrap();
+        assert!(!a.join(".git").try_exists().unwrap());
+        drop(first);
+        assert!(!a.try_exists().unwrap());
+        assert!(b.join(".git").is_dir());
+    }
+
     /// A folder named since but gone is skipped, as Codex skips it, rather
     /// than refusing every command; an empty protected folder is taken as
     /// missing, mounted over afresh, never bound from the disk.

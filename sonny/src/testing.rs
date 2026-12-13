@@ -20,3 +20,19 @@ pub fn script(path: &Path, text: &str) {
     sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
     assert!(sh.wait().unwrap().success());
 }
+
+#[test]
+fn parallel_fixtures_can_use_the_same_child_and_clean_it_independently() {
+    let (first, a) = fixture();
+    assert!(!a.try_exists().unwrap());
+    std::fs::create_dir(&a).unwrap();
+    std::fs::write(a.join("state"), "first").unwrap();
+    let (second, b) = fixture();
+    assert_eq!(a.file_name(), b.file_name());
+    assert!(!b.try_exists().unwrap());
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(b.join("state"), "second").unwrap();
+    cleaned(first, &a);
+    assert_eq!(std::fs::read(b.join("state")).unwrap(), b"second");
+    cleaned(second, &b);
+}
