@@ -4555,6 +4555,7 @@ mod tests {
     fn a_prepared_hold_cannot_remove_a_path_if_no_child_started() {
         let base = std::env::temp_dir().join(format!("agent-guard-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
         let path = base.join("commondir");
         let mut policy = Policy::new(
             Some(Mode::WorkspaceWrite),
