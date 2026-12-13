@@ -1127,7 +1127,7 @@ mod tests {
         assert_eq!(state.last.unwrap().ended.as_deref(), Some("completed"));
         let log = asked.lock().unwrap();
         assert_eq!(log.len(), 4);
-        for attempt in log.chunks_exact(2) {
+        for attempt in log.as_chunks::<2>().0 {
             assert_eq!(attempt[0]["handles"], json!(["memory-cleanup-12/19"]));
             assert_eq!(attempt[1]["op"], "close");
             assert_eq!(attempt[1]["bot"], "memory-cleanup-12");
