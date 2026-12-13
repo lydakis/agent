@@ -1097,16 +1097,7 @@ impl View {
         let fixed = indent + 2;
         let count = spans_width(&counts);
         let label = label_width(project, depth, count, room);
-        let special = label > fixed + project.called().width();
-        let inline = special && project.title.is_empty() && !project.is_project();
-        let called = if inline {
-            project
-                .role
-                .label(&project.lead)
-                .unwrap_or_else(|| project.name.clone())
-        } else {
-            crate::title::cut(project.called(), room.saturating_sub(fixed))
-        };
+        let called = crate::title::cut(project.called(), room.saturating_sub(fixed));
         let mut spans = vec![
             Span::raw(format!(" {}", " ".repeat(indent))),
             status::mark(&project.state),
@@ -1115,9 +1106,8 @@ impl View {
             true => Span::raw(called).bold(),
             false => Span::raw(called),
         });
-        if special
-            && !inline
-            && let Some(role) = project.role.special()
+        if label > fixed + project.called().width()
+            && let Some(role) = project.role.word(&project.lead)
         {
             spans.push(Span::raw(format!("  {role}")).dim());
         }
@@ -1129,19 +1119,14 @@ impl View {
     }
 }
 
-/// The columns a project's row takes before its counts.
+/// The columns a project's row takes before its counts: its role's two
+/// spaces and word too, where the row has room for them and its counts.
 fn label_width(project: &Project, depth: usize, count: usize, room: usize) -> usize {
     let base = 2 * depth + 2 + project.called().width();
-    let Some(role) = project.role.special() else {
+    let Some(role) = project.role.word(&project.lead) else {
         return base;
     };
-    // An untitled second lead is already called "shop lead ops". Replace
-    // only that word; don't repeat the role after its name.
-    let full = if project.title.is_empty() && !project.is_project() {
-        base + role.width() - "lead".width()
-    } else {
-        base + 2 + role.width()
-    };
+    let full = base + 2 + role.width();
     if full + if count == 0 { 0 } else { 2 + count } <= room {
         full
     } else {
@@ -1432,6 +1417,51 @@ mod tests {
         let drawn = text(&mut view, 16);
         assert_eq!(drawn[6], "   ? Tally…");
         assert_eq!(drawn[4], " ○ Bookkeeping");
+    }
+
+    #[test]
+    fn too_long_for_its_row_the_role_goes_then_the_counts_then_the_title_is_cut() {
+        let mut view = rulebook();
+        let mut projects = view.projects().to_vec();
+        projects[0].counts.failed = 1;
+        projects[0].state = "failed".into();
+        view.set(projects, NOW);
+        assert_eq!(text(&mut view, 30)[4], " ✗ Bookkeeping  superlead  ✗ 1");
+        // The role gives way first, so the row still says what is wrong.
+        let narrow = &text(&mut view, 29)[4];
+        assert!(
+            narrow.starts_with(" ✗ Bookkeeping  ") && narrow.ends_with("✗ 1"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("superlead"));
+        assert_eq!(text(&mut view, 18)[4], " ✗ Bookkeeping");
+        assert_eq!(text(&mut view, 12)[4], " ✗ Bookkeep…");
+    }
+
+    #[test]
+    fn another_lead_s_role_is_a_muted_word_after_its_name_never_inside_it() {
+        let mut view = with_others("tally.lead");
+        let key = |view: &mut View, code| view.key(&KeyEvent::from(code), NOW);
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Right] {
+            key(&mut view, code);
+        }
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Right] {
+            key(&mut view, code);
+        }
+        let lines = view.lines(70, 40, NOW);
+        assert_eq!(
+            lines[12].to_string().trim_end(),
+            "     ○ books lead ops  superlead"
+        );
+        let spans = &lines[12].spans;
+        assert_eq!(spans[2].content, "books lead ops");
+        assert_eq!(spans[3].content, "  superlead");
+        assert!(spans[3].style.add_modifier.contains(Modifier::DIM));
+        // An ordinary lead says no role.
+        assert_eq!(
+            lines[9].to_string().trim_end(),
+            "   ? site lead billing            ? 1"
+        );
     }
 
     #[test]
@@ -1923,7 +1953,7 @@ mod tests {
         key(&mut view, KeyCode::Right);
         let drawn = text(&mut view, 70);
         assert_eq!(drawn[11], "   ▾ 1 idle lead");
-        assert_eq!(drawn[12], "     ○ books superlead ops");
+        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
         assert_eq!(drawn[13], " ▸ 4 idle projects");
         // ← inside folds the quiet ones, ← again the section, the pick
         // on each fold's row in turn.
@@ -1957,7 +1987,7 @@ mod tests {
         assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
         let drawn = text(&mut view, 70);
         assert_eq!(drawn[11], "   ▾ 1 idle lead");
-        assert_eq!(drawn[12], "     ○ books superlead ops");
+        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
         // It is bold, as the project the window is in is.
         let lines = view.lines(70, 40, NOW);
         let bold = lines[12].spans[2].style.add_modifier;
@@ -1990,7 +2020,10 @@ mod tests {
         );
         view.paste("ops", NOW);
         let drawn = text(&mut view, 70);
-        assert_eq!(&drawn[4..], [" ▾ 1 other lead", "   ○ books superlead ops"]);
+        assert_eq!(
+            &drawn[4..],
+            [" ▾ 1 other lead", "   ○ books lead ops  superlead"]
+        );
         assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
         view.key(&KeyEvent::from(KeyCode::Left), NOW);
         view.key(&KeyEvent::from(KeyCode::Up), NOW);

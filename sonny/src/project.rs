@@ -139,15 +139,10 @@ impl LeadLabel {
         }
     }
 
-    /// Keep the project and any distinguishing suffix intact.
-    pub fn label(self, name: &str) -> Option<String> {
-        let role = self.special()?;
-        let project = lead_project(name)?;
-        Some(if name.ends_with(".lead") {
-            format!("{project} {role}")
-        } else {
-            format!("{project} {role} {}", lead_short(name))
-        })
+    /// The muted word drawn two spaces after the lead `name`, never part
+    /// of it: none for an ordinary lead, or for any agent but a lead.
+    pub fn word(self, name: &str) -> Option<&'static str> {
+        self.special().filter(|_| is_lead(name))
     }
 }
 
