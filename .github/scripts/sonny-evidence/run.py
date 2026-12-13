@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 PINS = {
     "adapter": ("33be18f514da2857d372f4fd3148b44c2d5ef739",
@@ -109,6 +110,9 @@ def captures(head):
     import render
 
     scratch = Path(tempfile.mkdtemp())
+    files = ("capture.rs", "screen.rs", "drawing.rs", "background.rs", "main.rs", "render.py")
+    adapters = {name: render.digest(VISUAL / name) for name in files}
+    locks = {name: render.digest(Path(name) / "Cargo.lock") for name in CAPTURES}
     revisions = {name: PINS[name][0] for name in CAPTURES}
     tests = {name: capture(scratch, name, revisions[name], modules)
              for name, modules in CAPTURES.items()}
@@ -116,6 +120,10 @@ def captures(head):
     path = Path("evidence/manifest.json")
     manifest = json.loads(path.read_text())
     manifest.update(adapter=PINS["adapter"][0], tests=tests,
+                    adapter_sources=adapters, cargo_locks=locks,
+                    driver=render.digest(Path(__file__)),
+                    workflow=render.digest(Path("repo/.github/workflows/sonny-evidence.yml")),
+                    job=os.environ["GITHUB_JOB"],
                     run=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                     trees={name: PINS[name][1] for name in ("adapter", *CAPTURES)})
     path.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -127,13 +135,17 @@ def held():
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", venv], check=True)
     subprocess.run([python, "-m", "pip", "install", "--no-cache-dir",
                     "-r", "harness/bench/requirements.txt"], check=True)
+    deadline = time.monotonic() + 30 * 60
     for target in (["--bin", "agent"], ["-p", "sonny", "--bin", "sonny"]):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("release build budget exhausted")
         subprocess.run(["cargo", "build", "--locked", "--release", *target],
-                       cwd="product", check=True)
+                       cwd="product", check=True, timeout=left)
     verify("product", *PINS["product"])
     subprocess.run([python, "-B", "-u", Path(__file__).with_name("held_switch.py"),
                     "--source", "product", "--harness", "harness", "--adapter", "adapter",
-                    "--out", "evidence"], check=True)
+                    "--out", "evidence"], check=True, timeout=25 * 60)
 
 
 def main():
