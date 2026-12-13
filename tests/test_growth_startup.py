@@ -139,7 +139,7 @@ class TraceTests(unittest.TestCase):
         w.request(dict(id=4, op='bots', names=['p0.lead']))
         self.send(w, id=4, result=dict(bots=[dict(name='p0.lead', running_turn=None)]))
         self.send(self.seed, id=4, result=dict(bots=[]))
-        self.send(w, id=3, result=dict(bot='p0.lead', turn=91))
+        self.send(w, id=3, result=dict(bot='p0.lead', turn=91, duplicate=False))
         self.now = 5
         w.request(dict(id=5, op='bots', name='p0.*', active=True))
         self.send(w, id=5, result=dict(bots=[]))
@@ -156,7 +156,12 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(seen['answers'], {'names.empty': 1, 'names.lead_idle': 1, 'active.empty': 1})
         self.assertEqual(seen['active_after_idle_lead'], {'empty': 1})
         self.assertEqual(seen['submit'], {'upgrade': 1})
+        self.assertEqual(seen['arrival'], 'before_idle')
         self.assertEqual(seen['finish'], 'after_idle')
+        self.assertEqual(seen['idle'], 'between')
+        self.assertEqual(seen['hooks']['calls'], 6 + 1 + 11)
+        self.assertGreaterEqual(seen['hooks']['wall_ns'], seen['hooks']['max_ns'])
+        self.assertGreaterEqual(seen['hooks']['cpu_ns'], 0)
         self.assertEqual(seen['unknown'], [])
         self.assertNotIn('private', str(seen))
         self.assertNotIn('p0.', str(seen))
@@ -167,13 +172,14 @@ class TraceTests(unittest.TestCase):
         self.send(self.seed, event='turn_finished', turn=72, bot='p0.lead')
         self.send(w, event='turn_finished', turn=72, bot='private')
         self.send(w, event='turn_finished', turn=7, bot='p0.lead')
-        self.send(w, id=1, result=dict(bot='p0.lead', turn=72))
+        self.send(w, id=1, result=dict(bot='p0.lead', turn=72, duplicate=False))
         self.assertEqual(self.trace.report(4)['finish'], 'unknown')
         self.now = 5
         w.request(dict(id=1, op='submit', bot='p0.lead', origin='sonny.start'))
         self.send(w, event='turn_finished', turn=81, bot='p0.lead')
-        self.send(w, id=1, result=dict(bot='p0.lead', turn=81))
+        self.send(w, id=1, result=dict(bot='p0.lead', turn=81, duplicate=False))
         self.assertEqual(self.trace.report(6)['finish'], 'unknown')  # two submits
+        self.assertEqual(self.trace.report(6)['arrival'], 'unknown')
         self.assertEqual(self.trace.report(6)['submit'], {'other': 1, 'start': 1})
         self.assertTrue(self.start.report(2))
 
@@ -182,11 +188,14 @@ class TraceTests(unittest.TestCase):
         w.request(dict(id=1, op='submit', bot='p0.lead'))
         self.send(w, event='turn_finished', turn=3, bot='p0.lead')
         self.now = 5
-        self.send(w, id=1, result=dict(bot='p0.lead', turn=3))
+        self.send(w, id=1, result=dict(bot='p0.lead', turn=3, duplicate=False))
         w.request(dict(id=2, op='bots', name='p0.*', open=True))
         w.request(dict(id=3, op='bots', name='p0.*', turn_since_ms=0))
         seen = self.trace.report(4)
         self.assertEqual(seen['finish'], 'before_idle')
+        self.assertEqual(seen['idle'], 'post_terminal')
+        self.assertEqual(seen['submit'], {'unknown': 1})
+        self.assertIn('origin', seen['unknown'])
         self.assertEqual(set(seen['reads']), {'project.open', 'project.recent'})
         self.assertTrue(self.start.report(4))
 
@@ -211,3 +220,31 @@ class TraceTests(unittest.TestCase):
             self.window.request(dict(id=n, op='bots', names=['private']))
         self.assertEqual(self.start.report(602)['bots']['names'], 600)
         self.assertIn('capacity', self.trace.report(1)['unknown'])
+
+    def test_idle_before_submit_is_not_a_post_terminal_witness(self):
+        self.now = 7
+        w = self.window
+        w.request(dict(id=3, op='submit', origin='sonny.restore', bot='p0.lead'))
+        self.assertEqual(self.trace.report(4)['idle'], 'pre_submit')
+        self.assertEqual(self.trace.report(7)['arrival'], 'same_tick')
+        self.assertEqual(self.trace.report(7)['idle'], 'unknown')
+        self.assertEqual(self.trace.report(8)['idle'], 'unknown')  # pending
+        self.now = 8
+        self.send(w, id=3, result=dict(bot='p0.lead', turn=17, duplicate=False))
+        self.send(w, event='turn_finished', turn=17, bot='p0.lead')
+        seen = self.trace.report(4)
+        self.assertEqual(seen['arrival'], 'after_idle')
+        self.assertEqual(seen['finish'], 'after_idle')
+        self.assertEqual(seen['idle'], 'pre_submit')
+        self.assertEqual(seen['submit'], {'restore': 1})
+
+    def test_missing_freshness_is_not_a_new_turn(self):
+        w = self.window
+        w.request(dict(id=5, op='submit', bot='p0.lead'))
+        self.send(w, id=5, result=dict(bot='p0.lead', turn=17))
+        self.send(w, event='turn_finished', turn=17, bot='p0.lead')
+        seen = self.trace.report(4)
+        self.assertEqual(seen['arrival'], 'before_idle')
+        self.assertEqual(seen['finish'], 'unknown')
+        self.assertEqual(seen['idle'], 'unknown')
+        self.assertIn('turn', seen['unknown'])

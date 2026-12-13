@@ -238,7 +238,8 @@ class Walks:
 
     def request(self, request):
         kind = shape(request)
-        self.start.trace.request(self, request, kind)
+        trace = self.start.trace
+        trace.timed(trace.request, self, request, kind)
         after = request.get('after')
         if request.get('op') == 'bots':
             self.start.bots[kind + ('_more' if after is not None else '')] += 1
@@ -257,7 +258,8 @@ class Walks:
         self.done.discard(kind)
 
     def reply(self, line):
-        self.start.trace.reply(self, line)
+        trace = self.start.trace
+        trace.timed(trace.reply, self, line)
         if not self.pending:
             return
         try:

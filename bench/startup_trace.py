@@ -5,7 +5,7 @@ final snapshot. A missing association means unknown, never zero work.
 """
 from collections import Counter
 import json
-from time import monotonic
+from time import monotonic, monotonic_ns, thread_time_ns
 
 from bench.quiet_window import DECODE, HEADER, ident
 
@@ -26,16 +26,29 @@ class Trace:
         self.origins = Counter()
         self.targets = set()
         self.pending = {}
-        self.submitted = self.turn = None
+        self.submitted = self.arrival = self.turn = None
         self.ends = {}
         self.unknown = set()
         self.requests = 0
+        self.calls = self.wall_ns = self.max_ns = self.cpu_ns = 0
+
+    def timed(self, observe, *args):
+        # Request JSON already decoded by Tap. Like the terminal's chunk
+        # stamp, at is monotonic seconds, not daemon or wall-clock time.
+        began = monotonic_ns()
+        cpu = thread_time_ns()
+        observe(self.clock(), *args)
+        self.cpu_ns += thread_time_ns() - cpu
+        elapsed = monotonic_ns() - began
+        self.calls += 1
+        self.wall_ns += elapsed
+        self.max_ns = max(self.max_ns, elapsed)
 
     def original(self, _queue_ns):
         # Inside Tap.observe's callback, in the same tick as its counts.
         self.later = True
 
-    def request(self, link, request, kind):
+    def request(self, at, link, request, kind):
         self.requests += 1
         if self.requests > self.LIMIT:
             self.unknown.add('capacity')
@@ -50,13 +63,17 @@ class Trace:
             return
         if op == 'submit':
             origin = request.get('origin')
-            label = origin[6:] if origin in ('sonny.start', 'sonny.upgrade', 'sonny.restore') else 'other'
+            if not isinstance(origin, str):
+                self.unknown.add('origin')
+                label = 'unknown'
+            else:
+                label = origin[6:] if origin in ('sonny.start', 'sonny.upgrade', 'sonny.restore') else 'other'
             self.origins[label] += 1
             if self.submitted is not None or request.get('bot') != 'p0.lead':
                 self.unknown.add('submit')
                 return
             kind = 'submit'
-            self.submitted = link
+            self.submitted, self.arrival = link, at
         elif kind in ('project', 'names'):
             if kind == 'project':
                 if request.get('active'):
@@ -68,7 +85,7 @@ class Trace:
                 else:
                     kind = 'all'
             page = kind + ('_more' if request.get('after') is not None else '')
-            self.reads.append((link, page, self.later, self.clock()))
+            self.reads.append((link, page, self.later, at))
             if kind not in ('active', 'names'):
                 return
         else:
@@ -82,16 +99,22 @@ class Trace:
         else:
             self.unknown.add('id')
 
-    def reply(self, link, line):
+    def reply(self, at, link, line):
         if link not in self.targets or (not self.pending and link is not self.submitted):
+            return
+        if not line.endswith(b'\n'):
+            self.unknown.add('frame')
             return
         if len(line) > DECODE:
             # Do not decode large histories or whole-project pages. A
             # canonical success prefix suffices to retire an oversized
             # answer, not to say whether it returned any rows.
             header = HEADER.match(line)
-            if not header or self.pending.pop((link, int(header[1])), None):
+            match = self.pending.pop((link, int(header[1])), None) if header else None
+            if not header or match:
                 self.unknown.add('oversize')
+            if match and match[0] == 'names':
+                self.last_named.pop(link, None)
             return
         try:
             message = json.loads(line)
@@ -105,7 +128,7 @@ class Trace:
                     and message.get('bot') == 'p0.lead' and ident(message.get('turn'))):
                 # The event can win the race against the submit reply.
                 if len(self.ends) < self.LIMIT:
-                    self.ends.setdefault(message['turn'], self.clock())
+                    self.ends.setdefault(message['turn'], at)
                 else:
                     self.unknown.add('capacity')
             return
@@ -120,7 +143,8 @@ class Trace:
         if 'error' in message or not isinstance(result, dict):
             self.unknown.add('result')
         elif kind == 'submit':
-            if result.get('bot') == 'p0.lead' and ident(result.get('turn')) and not result.get('duplicate'):
+            if (result.get('bot') == 'p0.lead' and ident(result.get('turn'))
+                    and result.get('duplicate') is False):
                 self.turn = result['turn']
             else:
                 self.unknown.add('turn')
@@ -130,7 +154,13 @@ class Trace:
             outcome = 'nonempty' if rows else 'empty'
             if (kind == 'names' and len(rows) == 1 and isinstance(rows[0], dict)
                     and rows[0].get('name') == 'p0.lead' and 'running_turn' in rows[0]):
-                outcome = 'lead_idle' if rows[0]['running_turn'] is None else 'lead_running'
+                running = rows[0]['running_turn']
+                if running is None:
+                    outcome = 'lead_idle'
+                elif ident(running):
+                    outcome = 'lead_running'
+                else:
+                    self.unknown.add('rows')
             self.answers[kind + '.' + outcome] += 1
             if kind == 'names':
                 self.last_named[link] = outcome
@@ -153,13 +183,26 @@ class Trace:
             bins = reads.setdefault(role + '.' + page, [0, 0, 0, 0])
             bins[int(later)] += 1
             bins[2 + int(at >= idle)] += 1
-        finish = 'unknown'
-        ended = self.ends.get(self.turn)
-        if ended is not None and sum(self.origins.values()) == 1 and not unknown.intersection(
-                ('capacity', 'duplicate', 'submit')):
-            finish = 'before_idle' if ended < idle else 'after_idle' if ended > idle else 'same_tick'
-        else:
+
+        def relative(at):
+            if at is None:
+                return 'unknown'
+            return 'before_idle' if at < idle else 'after_idle' if at > idle else 'same_tick'
+
+        one = sum(self.origins.values()) == 1 and not unknown.intersection(('capacity', 'duplicate', 'submit'))
+        arrival = relative(self.arrival if one else None)
+        finish = relative(self.ends.get(self.turn) if one else None)
+        if finish == 'unknown':
             unknown.add('finish')
+        if arrival == 'after_idle':
+            order = 'pre_submit'
+        elif arrival == 'before_idle' and finish == 'before_idle':
+            order = 'post_terminal'
+        elif arrival == 'before_idle' and finish == 'after_idle':
+            order = 'between'
+        else:
+            order = 'unknown'
+        hooks = dict(calls=self.calls, wall_ns=self.wall_ns, max_ns=self.max_ns, cpu_ns=self.cpu_ns)
         return dict(reads=reads, answers=dict(self.answers), submit=dict(self.origins),
-                    active_after_idle_lead=dict(self.after_idle_lead),
-                    finish=finish, unknown=sorted(unknown))
+                    active_after_idle_lead=dict(self.after_idle_lead), hooks=hooks,
+                    arrival=arrival, finish=finish, idle=order, unknown=sorted(unknown))

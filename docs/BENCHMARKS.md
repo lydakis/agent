@@ -760,13 +760,19 @@ The optional `startup.trace` splits only project and named reads. Each
 `reads` row counts **[through original, later, before idle, at/after idle]**:
 two views of the same calls, not four disjoint buckets. A link is labelled
 by an observed project follow or seed walk, not a caller identity. The
-first idle observation uses the terminal's chunk timestamp (or the
-initial screen check); the tap stamps requests and replies on another
-thread. `submit` groups origins into fixed labels. `finish` compares the
-first observed matching terminal event on the submitting link with idle
-for a single submission that opened a turn. It does not establish success
-or that the frame reflected that event. `answers` counts observed active
-and named page results. `active_after_idle_lead` counts the next project
+idle observation is the terminal's monotonic chunk timestamp, or the
+initial screen check's time if it already shows idle. The tap on another
+thread uses the same monotonic clock at the trace hook: after decoding a
+request and before decoding a reply, before forwarding either. `submit`
+groups wire origins into fixed labels, never inferred from prompt text.
+`arrival` compares the observed submit request with idle. `finish` compares
+the first matching terminal event on that link with idle, requiring a
+fresh submit reply opening that turn for the fixture lead. Either can be
+unknown. `idle` distinguishes `pre_submit`, `between`, `post_terminal` and
+`unknown` (including timestamp ties). This is observation order, not daemon
+time, successful completion or proof the frame reflected the event.
+`answers` counts observed active and named page results.
+`active_after_idle_lead` counts the next project
 active request after a named reply containing only the lead with no
 running turn, by response, on that link. Even an empty result does not
 prove a request was redundant.
@@ -776,9 +782,13 @@ an unobserved finish may be outside the interval or a queued submission
 may have opened no turn. The trace records at most 128 requests and 128
 distinct terminal turns; it skips decoding replies over 16 KiB, using
 only a standard success header to recognize an oversized reply. These
-limits never cap the tap or the required walk checks. The extra work on
-the forwarding thread may affect scheduling. No new wait, probe, store
-or measurement step is added. All original readiness checks and gates
+limits never cap the tap or the required walk checks. `hooks` reports
+calls, total and maximum elapsed ns and total thread CPU ns inside the
+added request/reply callbacks. This includes some clock work, excludes
+the outer dispatch, original snapshot marker and final report, and is
+not the difference from an uninstrumented run. The trace may itself move
+work across a cut; subtract nothing. No new wait, probe, store or
+measurement step is added. All original readiness checks and gates
 remain in force even if the trace is incomplete.
 
 The stores come from `bench.store_gen`: a seed grown by the daemon itself
