@@ -1319,8 +1319,15 @@ mod tests {
 
     #[tokio::test]
     async fn many_waits_on_one_handle_each_leave_at_the_same_cost() {
-        let dir =
-            std::env::temp_dir().join(format!("agent-one-handle-test-{}", std::process::id()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agent-one-handle-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         // One session sends `n` waits on one command, as a controller
         // pipelining them might, and as many parked turns wait on it too.
@@ -1381,6 +1388,7 @@ mod tests {
             let inner = handles.inner.lock().unwrap();
             assert!(inner.waiters.is_empty() && inner.by_session.is_empty());
             assert!(inner.by_process.is_empty() && inner.retained.is_empty());
+            assert!(!*output.subscribe_closed().borrow(), "{n} replies must fit");
             elapsed
         };
         let n = 8_000;
