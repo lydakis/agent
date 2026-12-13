@@ -690,6 +690,11 @@ and a project file names it for its lead:
 | The profile a lead runs as | `[sonny] lead_profile` | `profile` |
 | The profile every other agent is told | `[sonny] task_profile` | `task_profile` |
 
+The built-in lead owns the result even after handing work to a task.
+It checks the evidence, follows up on stalled reviews and verifies what
+landed. Tasks report what they tested or measured and what remains.
+Permission to publish doesn't authorize a merge or deletion.
+
 Both `superfan` and `superlead` build on `lead`. Leads start broadly
 within their remit and filter or drop signals based on what actually
 helps. A Superlead retains its existing all-source coverage. Following an existing
