@@ -12801,6 +12801,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+    /// Let a store go and wait until it has closed, so its folder can be
+    /// removed: its publications end only once its worker has ended, which
+    /// first ends its index's thread and closes its connection. Both write
+    /// beside the store until then.
+    pub(super) async fn close(store: Store, mut publications: mpsc::Receiver<Publication>) {
+        drop(store);
+        let ended = async { while publications.recv().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the store is still held elsewhere");
+    }
     /// Hold the storage worker inside a job until the gate is fed, so the
     /// jobs queued meanwhile join its group. It returns once the worker runs
     /// the job: every group queued before it has been answered and counted.
@@ -13425,7 +13436,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_s_write_waits_for_its_commit_beside_the_run_loop() {
         let dir = scratch("held-writes");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         requests(&mut service, vec![create("A", &dir)], &output).await;
@@ -13495,14 +13506,14 @@ mod tests {
         );
         assert!(service.writing.lane.is_empty());
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_step_decided_before_its_write_lands_is_checked_as_it_lands() {
         let dir = scratch("early-step");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let stepping = |id: &str| Stepping {
@@ -13556,7 +13567,7 @@ mod tests {
         assert!(!service.stepping[&43].checking, "nothing to check");
         while service.step_checks.join_next().await.is_some() {}
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -13587,7 +13598,7 @@ mod tests {
     #[tokio::test]
     async fn a_step_allowed_or_a_call_taken_as_the_daemon_stops_starts_nothing() {
         let dir = scratch("stopping-step");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let stepping = || Stepping {
@@ -13631,7 +13642,7 @@ mod tests {
         let refused = service.written(Then::Taken, taken()).unwrap().unwrap_err();
         assert_eq!(refused.code, "daemon_draining");
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15014,7 +15025,7 @@ mod tests {
     async fn a_withdrawn_steer_does_not_wake_the_wait_even_on_a_retry() {
         let dir = scratch("withdrawn-steer-wake");
         let path = dir.join("state.sqlite");
-        let (store, _publications) = Store::open(&path).await.unwrap();
+        let (store, publications) = Store::open(&path).await.unwrap();
         let turn = parked_on_wait(&store).await;
         let steer = store
             .call(|db| {
@@ -15056,14 +15067,14 @@ mod tests {
             "waiting"
         );
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_handle_resolved_as_a_steer_won_cannot_wake_the_next_wait() {
         let dir = scratch("late-handle-wake");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let turn = parked_on_wait(&store).await;
         let mut service = bare_service(&store);
         let (resume, mut wakes) = mpsc::unbounded_channel();
@@ -15091,7 +15102,7 @@ mod tests {
         service.handles.process_finished(1, json!({"exit_code":0}));
         assert_eq!(wakes.try_recv().unwrap().2, WakeFor::Wait(next));
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
