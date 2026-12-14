@@ -460,8 +460,6 @@ pub async fn leads(client: &Client, project: &str, dir: &Path) -> Result<Vec<Val
 pub struct Lead {
     pub project: String,
     pub bot: String,
-    /// Identity on the actual creation receipt, never a later name lookup.
-    pub created_id: Option<i64>,
     /// Made just now, for this folder.
     pub new: bool,
     /// The folder it is brought back to: it was moved elsewhere, and the
@@ -962,7 +960,7 @@ pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Res
     choice.recheck(&home)?;
     let bot = format!("{}.lead", choice.name);
     let profile = choice.workspace.then_some("superlead");
-    let (created, created_id) = create(
+    if !create(
         client,
         &choice.dir,
         None,
@@ -971,8 +969,8 @@ pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Res
         Some(&home),
         Some(choice),
     )
-    .await?;
-    if !created {
+    .await?
+    {
         return Err(format!(
             "project_exists: {bot} was already made. Run sonny again."
         ));
@@ -988,7 +986,6 @@ pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Res
     Ok(Lead {
         project: choice.name.clone(),
         bot,
-        created_id,
         new: true,
         moving: None,
         above: above(&choice.dir),
@@ -1056,7 +1053,6 @@ async fn open_in(
                 return Ok(Lead {
                     project,
                     bot,
-                    created_id: None,
                     new: false,
                     moving: None,
                     above: above(&dir),
@@ -1066,11 +1062,10 @@ async fn open_in(
                 return Err(format!("lead_missing: {project} has no lead {name} yet"));
             }
         }
-        let (_, created_id) = create(client, &dir, model, None, chosen, home, None).await?;
+        create(client, &dir, model, None, chosen, home, None).await?;
         return Ok(Lead {
             project,
             bot: first,
-            created_id,
             new: true,
             moving: None,
             above: above(&dir),
@@ -1096,9 +1091,7 @@ async fn open_in(
                 ));
             }
             // Made by another thread since the look above: theirs.
-            let (created, created_id) =
-                create(client, &dir, model, Some(&bot), chosen, home, None).await?;
-            if !created {
+            if !create(client, &dir, model, Some(&bot), chosen, home, None).await? {
                 return Err(format!(
                     "lead_exists: {bot} is there already; /switch {} opens it",
                     lead_short(&bot)
@@ -1107,7 +1100,6 @@ async fn open_in(
             Ok(Lead {
                 project,
                 bot,
-                created_id,
                 new: true,
                 moving: None,
                 above: None,
@@ -1204,7 +1196,6 @@ async fn open_in(
     Ok(Lead {
         project,
         bot,
-        created_id: None,
         new: false,
         moving,
         above: None,
@@ -1336,7 +1327,7 @@ async fn create(
     chosen: Option<&str>,
     home: Option<&Path>,
     first: Option<&crate::setup::first::Choice>,
-) -> Result<(bool, Option<i64>), String> {
+) -> Result<bool, String> {
     if is_home(dir, home) {
         return Err(
             "home_folder: ~ is your home folder, not a project; run sonny in a \
@@ -1392,9 +1383,7 @@ async fn create(
         first.recheck(home.ok_or("set HOME")?)?;
     }
     let made = make(client, dir, &role, &picks, bot, chosen).await?;
-    let created = made["created"] == true;
-    let id = made["record"]["bot_id"].as_i64().filter(|_| created);
-    Ok((created, id))
+    Ok(made["created"] == true)
 }
 
 /// Make the project in `dir` with its lead in `role`, told the task rule;
