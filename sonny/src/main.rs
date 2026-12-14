@@ -10788,7 +10788,6 @@ impl App {
         let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
         self.typed_ahead =
             std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
-        self.voice_comes();
         tokio::spawn(read_keys(keys_tx));
         term::laid_out().await;
         let _ = terminal.autoresize();
@@ -10813,13 +10812,7 @@ impl App {
             });
         }
         self.open_on_picked();
-        // The newest page, read with the agent before the window: drawn
-        // now, so the first frame holds the conversation.
-        match self.page.take() {
-            Some(Some(history)) => self.draw_since(history).await,
-            Some(None) => {}
-            None => self.history().await,
-        }
+        self.first_page().await;
         // What the first frame does not wait on, read beside the window
         // and each applied where it shows once in (the Rulebook's
         // Reading): what was sent and still waits, the calls that wait on
@@ -24549,6 +24542,19 @@ impl App {
     /// Voice the window before had on, this window's agent's now: the
     /// voice model is told so once this agent's conversation is read for
     /// it, and the composer names who it talks to.
+    /// The newest page, read with the agent before the window: drawn
+    /// now, so the first frame holds the conversation. A voice the window
+    /// before handed on comes after it, so its background is that
+    /// conversation ([`App::voice_seed`] reads up to what is drawn).
+    async fn first_page(&mut self) {
+        match self.page.take() {
+            Some(Some(history)) => self.draw_since(history).await,
+            Some(None) => {}
+            None => self.history().await,
+        }
+        self.voice_comes();
+    }
+
     fn voice_comes(&mut self) {
         if let Some(mut voice) = voice::Voice::left() {
             voice.reply = None;
@@ -58535,6 +58541,38 @@ mod tests {
         assert!(app.voice_send_landed());
         app.beside_done().await;
         assert_eq!(told(&mut hear).await["content"], "answered");
+    }
+
+    #[tokio::test]
+    async fn a_voice_carried_to_the_next_agent_starts_with_its_conversation() {
+        // The agent the window goes to already has a typed exchange.
+        let said = |role: &str, kind: &str, text: &str| json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]});
+        let history = vec![
+            (2, 1, said("assistant", "output_text", "All 40 tests pass.")),
+            (1, 1, said("user", "input_text", "Run the tests")),
+        ];
+        let client =
+            daemon_answering(move |asked| history_read(&history, asked).unwrap_or_default()).await;
+        let (voice, mut hears, _says) = mock_voice();
+        let mut left = app(client.clone());
+        left.bot = "shop.lead".into();
+        left.voice = Some(voice);
+        left.voice_leaves();
+        let mut next = app(client);
+        next.bot = "shop.fix".into();
+        next.first_page().await;
+        assert_eq!(next.seen_node, 2);
+        while !next.voice_seed.as_ref().unwrap().is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        next.voice_seeded().await;
+        let name = told(&mut hears).await;
+        assert_eq!(name["type"], "name");
+        let context = name["context"].as_str().unwrap();
+        assert!(
+            context.contains("Run the tests") && context.contains("All 40 tests pass."),
+            "{context}"
+        );
     }
 
     #[tokio::test]
