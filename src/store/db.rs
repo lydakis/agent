@@ -3831,9 +3831,6 @@ pub struct Shared {
     resolved: std::sync::Mutex<HashMap<Box<str>, ToolList>>,
     /// A turn of a bot with packed items ended: packing unpacks them.
     woken: tokio::sync::Notify,
-    /// The store left its history index unopened as it opened (one it
-    /// could not set aside whole): readers walk without attaching it.
-    index_unopened: std::sync::atomic::AtomicBool,
 }
 /// One running turn's verdicts and answers the worker holds, as `Live`
 /// keeps them.
@@ -3971,10 +3968,6 @@ impl Identities {
 /// miss cliff.
 const IDENTITIES: usize = 8192;
 impl Shared {
-    /// Readers opened from now on leave the history index unattached.
-    pub fn leave_index_unopened(&self) {
-        (self.index_unopened).store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     /// Until a turn of a bot with packed items ends (at once if one has
     /// since this was last awaited).
     pub async fn woken(&self) {
@@ -5091,9 +5084,7 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
-        if !(shared.index_unopened).load(std::sync::atomic::Ordering::Relaxed) {
-            super::history_index::attach_reader(&conn)?;
-        }
+        super::history_index::attach_reader(&conn)?;
         conn.execute_batch(&format!(
             "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;

@@ -1668,7 +1668,15 @@ async fn a_window_starts_whole_and_sends_while_its_conversation_is_read() {
         let last = || frames.lock().unwrap().last().cloned().expect("a frame");
         let drive = async {
             tokio::time::sleep(Duration::from_millis(700)).await;
-            let signed = last();
+            // The sign's frame, which a busy machine may draw late.
+            let mut signed = last();
+            for _ in 0..100 {
+                if signed.2.contains("reading…") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                signed = last();
+            }
             keys.send(Event::Paste("Did the tests pazz".into()))
                 .unwrap();
             for _ in 0..2 {

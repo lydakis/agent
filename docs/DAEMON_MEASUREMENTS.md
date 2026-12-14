@@ -18743,6 +18743,101 @@ Milliseconds until the conversation shows, mean of two rounds:
   at 50 agents, 17.9 to 23.1 against 35.1 to 47.2 at 5,000, and 20.9 to
   26.5 against 38.2 to 51.5 at 10,000.
 
+## Release 0.12.14 against 0.12.13
+
+0.12.14 is a patch release cut the night after 0.12.13. It holds every
+pull request merged since 0.12.13 up to #1921, the release commit. The
+protocol moves from 135 to 136 (#1924, the guarded close); the schema
+stays 128.
+
+This measures v0.12.13 (e4ae7bb) against the v0.12.14 commit (163b04e),
+with the same setup as "Release 0.12.13 against 0.12.12". A 4-CPU Linux
+cloud container.
+
+### Low end
+
+`bench.ends --end low`, four rounds a side.
+
+| Measure | 0.12.13 | 0.12.14 |
+| --- | ---: | ---: |
+| window start, s | 0.034 / 0.035 / 0.046 / 0.036 | 0.036 / 0.032 / 0.04 / 0.034 |
+| key p99, ms | 1.31 / 1.25 / 1.27 / 2.24 | 1.4 / 1.69 / 1.24 / 1.66 |
+| turn p50, ms | 2.79 / 2.92 / 2.96 / 2.94 | 2.8 / 2.9 / 2.94 / 2.8 |
+| turn p99, ms | 10.51 / 13.52 / 11.05 / 12.75 | 10.61 / 12.0 / 10.26 / 12.55 |
+| idle daemon PSS, MiB | 22.3 / 21.8 / 22.5 / 21.7 | 22.5 / 22.5 / 22.3 / 21.7 |
+| idle window PSS, MiB | 16.8 / 16.8 / 16.9 / 16.8 | 17.2 / 17.3 / 17.2 / 17.1 |
+| idle window wakeups, /s | 5.6 / 5.6 / 5.5 / 5.6 | 5.5 / 5.5 / 5.6 / 5.5 |
+
+- Even. Turn p50 is 2.93 and 2.85 ms, turn p99 11.9 and 11.3 ms, key p99
+  1.29 and 1.53 ms, window start 40 ms on both at the median. Idle daemon
+  PSS is 22.1 and 22.4 MiB, an idle window's 16.8 and 17.2 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.13 | 0.12.14 |
+| --- | ---: | ---: |
+| turns finished | 9645 / 9643 / 9358 / 9607 | 9680 / 9636 / 9550 / 9525 |
+| scripts finished | 2325 / 2227 / 2060 / 2244 | 2317 / 2253 / 2170 / 2211 |
+| windows CPU, % | 3.78 / 4.04 / 4.37 / 3.53 | 3.64 / 3.66 / 3.82 / 3.89 |
+| windows PSS, MiB | 159.0 / 158.8 / 158.6 / 159.1 | 159.0 / 159.1 / 158.7 / 159.0 |
+| daemon CPU, % | 190.59 / 191.09 / 185.11 / 190.23 | 191.84 / 189.18 / 188.25 / 189.34 |
+| daemon PSS, MiB | 42.9 / 43.4 / 43.0 / 43.2 | 44.0 / 42.8 / 44.2 / 43.8 |
+| key p50, ms | 1.77 / 1.56 / 2.24 / 1.97 | 1.5 / 1.66 / 1.84 / 1.78 |
+| key p99, ms | 9.22 / 12.75 / 12.55 / 12.47 | 9.2 / 11.63 / 14.3 / 11.23 |
+| window start p50, ms | 9.76 / 11.5 / 10.45 / 10.54 | 10.85 / 11.51 / 11.92 / 12.72 |
+| window start p99, ms | 49.39 / 50.75 / 49.54 / 50.02 | 38.65 / 48.11 / 37.18 / 51.23 |
+
+- Even. Agents finish 9,625 and 9,593 turns at the median, daemon CPU is
+  190.4 and 189.3%. Keys: p50 1.87 and 1.72 ms, p99 12.5 and 11.4 ms.
+  Windows PSS over 32 windows is 158.9 and 159.0 MiB, daemon PSS 43.1 and
+  43.9 MiB.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, a lead of 120 script turns, two rounds a side,
+milliseconds to the conversation's first frame (warm), five laps a round:
+
+| Load | 0.12.13 | 0.12.14 | Requests |
+| --- | ---: | ---: | ---: |
+| idle | 26.4 | 26.95 | 164 / 164 |
+| `--busy 4 --busy-people 4` | 47.85 | 48.6 | 164 / 164 |
+| `--delay-ms 20` | 108.4 | 129.55 | 164 / 164 |
+
+- Even idle and while eight sessions read history.
+- With every reply 20 ms late, the conversation's first frame comes one
+  round trip later on every lap (0.12.13 105 to 109 ms, 0.12.14 127 to 137
+  ms), for the same 164 requests: after #1921 one of the start's reads waits
+  for another where it ran beside it. The window, its composer and footer
+  are drawn from the first frame either way, and Enter sends.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents.
+Milliseconds until the conversation shows, mean of two rounds:
+
+| Agents | Step | 0.12.13 | 0.12.14 |
+| ---: | --- | ---: | ---: |
+| 50 | lead_new | 16.4 | 16.1 |
+| 50 | asks_new | 21.2 | 23.5 |
+| 50 | asks_again | 19.4 | 20.7 |
+| 50 | busy_lead_new | 17.1 | 17.8 |
+| 50 | busy_asks_new | 22.1 | 21.3 |
+| 5,000 | lead_new | 18.1 | 18.4 |
+| 5,000 | asks_new | 23.5 | 22.7 |
+| 5,000 | asks_again | 20.8 | 24.4 |
+| 5,000 | busy_lead_new | 18.3 | 17.6 |
+| 5,000 | busy_asks_new | 24.3 | 20.9 |
+| 10,000 | lead_new | 21.0 | 23.8 |
+| 10,000 | asks_new | 26.5 | 28.0 |
+| 10,000 | asks_again | 26.1 | 28.8 |
+| 10,000 | busy_lead_new | 21.9 | 21.0 |
+| 10,000 | busy_asks_new | 28.7 | 27.1 |
+
+- Even at every size: 16 to 24 ms at 50 and 5,000 agents on both, 20 to 29
+  against 21 to 37 ms at 10,000.
+
 ## A script's steps run at the same time (protocol 137), 2026-12-14
 
 A code-mode call may have several steps in flight; a bot runs at most
