@@ -145,6 +145,7 @@ mod used;
 mod user_shell;
 mod voice;
 mod web_open;
+mod work;
 mod workflow;
 mod zen;
 
@@ -758,6 +759,7 @@ impl Drop for Reading<'_> {
 /// read, and nothing asked of the daemon: a read counts again only the
 /// projects whose agents moved, at most every [`STATUS_AGAIN`].
 struct ProjectsOpen {
+    detail: Option<Box<work::Detail>>,
     view: projects::View,
     job: Option<tokio::task::JoinHandle<Option<ProjectsRead>>>,
     read_at: Option<Instant>,
@@ -949,6 +951,7 @@ impl App {
             }
         };
         self.projects = Some(Box::new(ProjectsOpen {
+            detail: None,
             view,
             base,
             job: kept.job,
@@ -1250,7 +1253,7 @@ impl App {
             Some((shared, _)) => shared.waiting.borrow().questions(),
             None => Default::default(),
         };
-        let mut set = false;
+        let mut set = open.detail.as_mut().is_some_and(|d| d.landed());
         if let Some(job) = open.job.take_if(|job| job.is_finished()) {
             set = true;
             match job.await {
@@ -1377,6 +1380,41 @@ impl App {
         let Some(open) = &mut self.projects else {
             return;
         };
+        if let Some(detail) = &mut open.detail {
+            match &event {
+                Event::Resize(width, _) => self.width = *width as usize,
+                Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                    KeyCode::Esc => open.detail = None,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.close_projects()
+                    }
+                    code if key.modifiers.is_empty() => detail.press(code),
+                    _ => {}
+                },
+                _ => {}
+            }
+            return;
+        }
+        if let Event::Key(key) = &event
+            && key.kind != KeyEventKind::Release
+            && key.modifiers.is_empty()
+            && key.code == KeyCode::Char('i')
+            && let Some((name, id)) = open.view.target()
+        {
+            let selected = id
+                .zip(self.client.store())
+                .zip(self.client.identity())
+                .map(|((id, store), file)| (id, store, file));
+            open.detail = Some(work::Detail::open(
+                &self.options.socket,
+                &self.options.store,
+                Some(self.woken.clone()),
+                name,
+                selected,
+                open.page.height as usize,
+            ));
+            return;
+        }
         let act = match event {
             Event::Resize(width, _) => {
                 self.width = width as usize;
@@ -1492,6 +1530,14 @@ impl App {
     /// columns where the window has room for the conversation and a pane
     /// beside it, as the margin is laid; else the page alone.
     fn projects_split(&self, area: Rect) -> (Rect, Option<Rect>) {
+        if self
+            .projects
+            .as_ref()
+            .is_some_and(|open| open.detail.is_some())
+        {
+            // No live links to the project behind a frozen snapshot.
+            return (area, None);
+        }
         let prose = kept(area.width);
         let Some(pane) = pane::margin_width(area.width, prose) else {
             return (self.centred(area), None);
@@ -1650,9 +1696,9 @@ async fn read_projects(
             .collect();
         // Its pinned agents, whose rows it keeps: one pinned or unpinned
         // since counts it again.
-        let pinned: Vec<&str> = (theirs.iter())
+        let pinned: Vec<_> = (theirs.iter())
             .filter(|bot| pins.contains(&bot.name))
-            .map(|bot| bot.name.as_str())
+            .map(|bot| (bot.name.as_str(), bot.bot_id))
             .collect();
         let mark = project_mark(&theirs, &asking, &pinned, titled.as_deref());
         std::hash::Hash::hash(&(&lead.name, mark, role), &mut shown);
@@ -1665,6 +1711,7 @@ async fn read_projects(
             if keeps && read.mark == mark {
                 // The counts can be reused, never the profile hint.
                 read.project.role = role;
+                read.project.bot_id = lead.bot_id;
                 found.push(read.project.clone());
                 state.each.insert(lead.name.clone(), read);
                 continue;
@@ -1731,15 +1778,20 @@ async fn read_projects(
         let agents = status::agents(if title.is_empty() { &called } else { &title }, &read.rows);
         // Each pinned agent's row as counted: its mark and its title.
         let pinned = (read.rows.iter())
-            .filter(|row| row.run.is_none() && pinned.contains(&row.bot.as_str()))
-            .map(|row| projects::Pin {
-                bot: row.bot.clone(),
-                title: row.title.clone(),
-                state: row.state.clone(),
+            .filter(|row| row.run.is_none())
+            .filter_map(|row| {
+                let &(_, bot_id) = pinned.iter().find(|(name, _)| *name == row.bot)?;
+                Some(projects::Pin {
+                    bot: row.bot.clone(),
+                    bot_id,
+                    title: row.title.clone(),
+                    state: row.state.clone(),
+                })
             })
             .collect();
         let project = projects::Project {
             lead: lead.name.clone(),
+            bot_id: lead.bot_id,
             name: called,
             title,
             folder,
@@ -1785,7 +1837,7 @@ async fn read_projects(
 fn project_mark(
     agents: &[standing::Agent],
     asking: &[(&str, usize)],
-    pinned: &[&str],
+    pinned: &[(&str, Option<i64>)],
     title: Option<&str>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -12939,6 +12991,17 @@ impl App {
             approvals,
             notices,
         } = back;
+        // A picked incarnation belongs to the file it was read from,
+        // even if the replacement also has the same name and row id.
+        if self.client.identity() != client.identity() || self.client.store() != client.store() {
+            self.projects = None;
+            self.other_projects = None;
+            if let Some(kept) = self.projects_kept.take()
+                && let Some(job) = &kept.job
+            {
+                job.abort()
+            }
+        }
         self.paused = caught.paused(&client);
         self.catchup.reconnect(
             &self.options.store,
@@ -27997,6 +28060,11 @@ impl App {
             }
             self.frame(terminal)
         });
+        if result.is_err()
+            && let Some(open) = &mut self.projects
+        {
+            open.view.forget_work();
+        }
         if let Some(watch) = &mut self.watch {
             watch.drawn.get_mut().visible = result.is_ok()
                 && self.pane_keys
@@ -28160,13 +28228,15 @@ impl App {
                         Line::from(spans).style(line.style)
                     })
                     .collect();
-                let keys = if view.replaying() {
+                let keys = if view.inspecting() {
+                    "esc back"
+                } else if view.replaying() {
                     SKY_REPLAY_KEYS
                 } else {
                     SKY_KEYS
                 };
                 pane.set_card(lines, keys);
-                pane.foot = (!view.zen).then(|| view.footer(width));
+                pane.foot = (!view.zen && !view.inspecting()).then(|| view.footer(width));
             } else if let Some(view) = &mut watch.background {
                 // Its card, with what was done or the keys the pick takes
                 // kept in view under it; or the page of the thing picked,
@@ -28665,9 +28735,12 @@ impl App {
             if let Some(open) = &mut self.projects {
                 let page = history;
                 open.page = page;
-                let lines = open
-                    .view
-                    .lines(page.width as usize, page.height as usize, now_ms());
+                let lines = match &mut open.detail {
+                    Some(view) => view.lines(page.width as usize, page.height as usize),
+                    None => open
+                        .view
+                        .lines(page.width as usize, page.height as usize, now_ms()),
+                };
                 frame.render_widget(Paragraph::new(lines), page);
                 // The find field, on the row under its title, as every
                 // pane view has it.
@@ -30298,8 +30371,7 @@ const LEFT_KEYS: Duration = Duration::from_secs(1);
 const BESIDE: &str = "views open in the main window: ctrl+g moves this agent there";
 /// What the pane's title row says the keys do on `/status`.
 const STATUS_KEYS: &str = "esc close";
-const SKY_KEYS: &str =
-    "↑↓←→ pick · enter open · c center · m models · r replay · z zen · ? legend · esc close";
+const SKY_KEYS: &str = "↑↓←→ pick · enter open · i work · c center · m models · r replay · z zen · ? legend · esc close";
 const SKY_REPLAY_KEYS: &str = sky::REPLAY_KEYS;
 
 /// What the title row says the keys do on `/status` itself.
@@ -38078,6 +38150,7 @@ mod tests {
         let mut view = projects::View::new("shop.lead").showing("b");
         view.set(vec![shop.clone()], now_ms());
         left.projects = Some(Box::new(ProjectsOpen {
+            detail: None,
             view,
             job: None,
             read_at: None,
@@ -38222,6 +38295,7 @@ mod tests {
         }
         let mut app = app(daemon_answering(|_| json!({})).await);
         app.projects = Some(Box::new(ProjectsOpen {
+            detail: None,
             view: projects::View::new("x.lead"),
             job: Some(job),
             read_at: Some(Instant::now()),
@@ -38357,6 +38431,42 @@ mod tests {
             Some("/pin is for the agent itself, not a side chat")
         );
         assert!(side.pins.names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn work_in_projects_never_opens_the_row_behind_the_snapshot() {
+        let mut app = pinning("tally.lead", std::path::Path::new("")).await;
+        app.open_projects().await;
+        let rows = |id| {
+            vec![projects::Project {
+                lead: "tally.lead".into(),
+                bot_id: Some(id),
+                last: now_ms(),
+                ..Default::default()
+            }]
+        };
+        let view = &mut app.projects.as_mut().unwrap().view;
+        view.set(rows(11), now_ms());
+        view.lines(80, 20, now_ms());
+        assert_eq!(view.target(), Some(("tally.lead", Some(11))));
+        // A replacement landed after the last frame, before its redraw.
+        view.set(rows(12), now_ms());
+        app.key(pressed(KeyCode::Char('i'))).await;
+        assert!(app.projects.as_ref().unwrap().detail.is_none());
+        app.projects.as_mut().unwrap().view.lines(80, 20, now_ms());
+        app.key(pressed(KeyCode::Char('i'))).await;
+        app.key(pressed(KeyCode::Enter)).await;
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        )))
+        .await;
+        let open = app.projects.as_ref().unwrap();
+        assert!(open.detail.is_some());
+        assert!(open.view.finding.is_none());
+        assert!(app.projects_split(Rect::new(0, 0, 150, 30)).1.is_none());
+        app.key(pressed(KeyCode::Esc)).await;
+        assert!(app.projects.as_ref().unwrap().detail.is_none());
     }
 
     #[tokio::test]
@@ -53989,6 +54099,7 @@ mod tests {
         for (width, height) in [(150, 12), (44, 12)] {
             let mut app = app(daemon_answering(|_| json!({})).await);
             app.projects = Some(Box::new(ProjectsOpen {
+                detail: None,
                 view: projects::View::new("p0.lead"),
                 job: None,
                 read_at: Some(Instant::now()),

@@ -2454,6 +2454,14 @@ struct DaemonTools {
     direct: Vec<String>,
 }
 
+#[test]
+fn script_sees_the_individual_work_read() {
+    let (name, tool, _) = own_tool(&crate::work::tool(), Runs::Sonny).unwrap();
+    assert_eq!(name, crate::work::TOOL);
+    assert!(tool.description.contains("agent_work(args:"));
+    assert!(tool.description.len() < 768, "{}", tool.description.len());
+}
+
 /// One of the agent's own tools, which `runs` runs, with its declaration.
 fn own_tool(tool: &Value, runs: Runs) -> Option<(String, Nested, Value)> {
     let name = tool["name"].as_str()?.to_owned();

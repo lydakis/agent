@@ -15,7 +15,7 @@ pub const WRITTEN: usize = 30;
 
 /// Where Sonny keeps the title each agent was started with: beside the
 /// store, one file per agent, in this folder, found once for each store.
-fn folder(store: &Path) -> PathBuf {
+pub(crate) fn folder(store: &Path) -> PathBuf {
     static FOUND: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
     > = std::sync::LazyLock::new(Default::default);

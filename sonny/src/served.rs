@@ -149,7 +149,7 @@ impl Role {
 /// every agent but a workflow's worker follows: follows, showing an
 /// agent, automations, and the commons while it is on.
 pub fn agent_tools() -> Vec<Value> {
-    let mut tools = vec![follows(), show(), automations()];
+    let mut tools = vec![follows(), show(), crate::work::tool(), automations()];
     if crate::commons::on() {
         tools.push(commons());
     }
@@ -2246,7 +2246,13 @@ pub enum Admitted {
 fn needs_place(call: &Value) -> bool {
     match call["name"].as_str() {
         Some(
-            EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL | crate::problems::TOOL,
+            EXEC
+            | BROWSER
+            | DESKTOP
+            | WORKFLOW
+            | crate::reactions::TOOL
+            | crate::problems::TOOL
+            | crate::work::TOOL,
         ) => false,
         Some(AUTOMATIONS) => looks(&call["arguments"]),
         _ => true,
@@ -3416,6 +3422,11 @@ async fn answer(
     // seen to an automations call: a look needs no one to review it.
     if name != AUTOMATIONS {
         unreviewed(client, bot, &record["bot_id"], name).await?;
+    }
+    // A read, including when reached through a script: no process,
+    // workspace restoration, subscription or open window.
+    if name == crate::work::TOOL {
+        return crate::work::answer(client, store, &call["arguments"], record).await;
     }
     let turn = call["turn"].as_i64().unwrap_or(0);
     // As the calling turn runs, which keeps its folder and model when the
@@ -5032,6 +5043,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_from_a_script_and_a_direct_call_uses_the_same_read_only_host_path() {
+        let client=crate::work::tests::service(|ask|{
+            assert_eq!(ask["op"],"bots");
+            if ask["name"]=="calc.lead"{
+                return json!({"bots":[{"name":"calc.lead","bot_id":3,"tools":["history","list_agents"]}]});
+            }
+            if ask["created_by_id"]==7{return json!({"bots":[],"cursor":31});}
+            assert_eq!(ask["names"],json!(["calc.task"]));
+            json!({"bots":[{"name":"calc.task","bot_id":7}],"cursor":31})
+        }).await;
+        let (_root, dir) = crate::testing::fixture();
+        let host = Arc::new(Host {
+            client,
+            me: dir.join("no-process"),
+            socket: dir.join("unused"),
+            store: dir,
+            hub: crate::mcp::Hub::new(None),
+        });
+        let mine = own(&host, &json!({"declared":[crate::work::tool()]}));
+        let call = json!({"bot":"calc.lead","name":crate::work::TOOL,"call_id":"c","turn":2,"arguments":{"agent":"calc.task"}});
+        assert!(!needs_place(&call));
+        let direct = run_call(&host, call.clone(), Place::Free).await.unwrap();
+        let nested = (mine.run)(call).await.unwrap();
+        for answer in [direct, nested] {
+            let snapshot: Value = serde_json::from_str(answer.as_str().unwrap()).unwrap();
+            assert_eq!(snapshot["subject"]["bot_id"], 7);
+            assert_eq!(snapshot["cursor"], 31);
+            assert!(snapshot["turn"].is_null());
+        }
+    }
+
+    #[tokio::test]
     async fn a_script_calls_the_tools_sonny_answers_for_its_agent_as_its_model_would() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("sonny-served-own-{}", std::process::id()));
@@ -5082,6 +5125,7 @@ mod tests {
             PROJECT,
             FOLLOWS,
             SHOW,
+            crate::work::TOOL,
             AUTOMATIONS,
             MEMORY,
             WORKFLOW,
@@ -5406,6 +5450,7 @@ mod tests {
             PROJECT,
             FOLLOWS,
             SHOW,
+            crate::work::TOOL,
             AUTOMATIONS,
             MEMORY,
             WORKFLOW,
@@ -5421,6 +5466,7 @@ mod tests {
             MEMORY,
             FOLLOWS,
             SHOW,
+            crate::work::TOOL,
             AUTOMATIONS,
             COMMONS,
             START,

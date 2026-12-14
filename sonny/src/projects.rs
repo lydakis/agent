@@ -33,6 +33,8 @@ pub const IDLE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub struct Project {
     /// Its lead, which `enter` goes to, by its own name.
     pub lead: String,
+    /// The agent this row meant when it was read, even after name reuse.
+    pub bot_id: Option<i64>,
     /// What it is called where it has no title: its project's name, or
     /// `shop lead billing` for another lead of the same folder.
     pub name: String,
@@ -62,6 +64,7 @@ pub struct Project {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Pin {
     pub bot: String,
+    pub bot_id: Option<i64>,
     /// Its title: a task's, a lead's project's; empty for one with none.
     pub title: String,
     pub state: String,
@@ -251,6 +254,8 @@ pub struct View {
     /// The rows in view, as last drawn, for the mouse: each line with the
     /// row it draws, among [`View::rows`].
     drawn: Vec<Option<usize>>,
+    /// The selected agent on the last painted page, not a refresh in flight.
+    drawn_work: Option<(String, Option<i64>)>,
     /// The pinned agents' names, in their order: the first is `1`.
     pins: Vec<String>,
     /// The pinned agents the last read did not find: not there any more.
@@ -473,6 +478,29 @@ impl View {
 
     fn at(&self, lead: &str) -> Option<usize> {
         self.projects.iter().position(|p| p.lead == lead)
+    }
+
+    pub fn forget_work(&mut self) {
+        self.drawn_work = None;
+    }
+
+    /// A pin names the agent itself, not the project in its side pane.
+    /// A refresh can replace it before the next frame reaches the person.
+    pub fn target(&self) -> Option<(&str, Option<i64>)> {
+        let (shown, id) = self.drawn_work.as_ref()?;
+        self.selected()
+            .filter(|(name, now)| *name == shown.as_str() && now == id)
+    }
+
+    fn selected(&self) -> Option<(&str, Option<i64>)> {
+        if self.finding.is_some() {
+            return None;
+        }
+        match self.pick.as_ref()? {
+            Pick::Pin(name) => Some((name, self.pinned(name).and_then(|(_, pin)| pin.bot_id))),
+            Pick::Project(name) => Some((name, self.picked().and_then(|project| project.bot_id))),
+            _ => None,
+        }
     }
 
     /// The project picked, which the pane shows: on a pinned agent, its
@@ -923,7 +951,7 @@ impl View {
                 _ => keys,
             };
         }
-        keys.find().esc(Esc::Close)
+        keys.key("i", "work").find().esc(Esc::Close)
     }
 
     /// Where each pinned agent's name is drawn as a link, as last drawn:
@@ -1033,6 +1061,7 @@ impl View {
             .unwrap_or(0)
             .min(room.saturating_sub(2 + widest));
         let top = self.top;
+        self.forget_work();
         for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
             let (mut line, row) = match part {
                 Body::Line(line, row, link) => {
@@ -1066,6 +1095,24 @@ impl View {
             };
             if Some(at) == picked_at {
                 crate::list::pick(&mut line);
+                if width > 1
+                    && out.len() < height
+                    && self.finding.is_none()
+                    && let Some(index) = row
+                {
+                    self.drawn_work = match rows[index] {
+                        Row::Shown(Shown::Project(i, _)) => {
+                            let project = &self.projects[i];
+                            Some((project.lead.clone(), project.bot_id))
+                        }
+                        Row::Pin(i) => {
+                            let name = &self.pins[i];
+                            let id = self.pinned(name).and_then(|(_, pin)| pin.bot_id);
+                            Some((name.clone(), id))
+                        }
+                        Row::Shown(Shown::Fold(..)) => None,
+                    };
+                }
             }
             out.push(line);
             self.drawn.push(row);
@@ -1415,6 +1462,7 @@ mod tests {
         };
         calc.pinned = vec![Pin {
             bot: "calc.a0".into(),
+            bot_id: None,
             title: String::new(),
             state: "needs you".into(),
         }];
@@ -1504,7 +1552,7 @@ mod tests {
         assert_eq!(
             text(&mut view, 70),
             [
-                " projects   ↑↓ pick · enter open · ctrl+f find · esc close",
+                " projects   ↑↓ pick · enter open · i work · ctrl+f find · esc close",
                 "",
                 " every project · 2 need you · 3 working",
                 "",
@@ -1784,6 +1832,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inspect_selects_the_pin_not_the_lead_of_its_pane() {
+        let mut view = View::new("shop.lead");
+        view.set(
+            vec![Project {
+                lead: "shop.lead".into(),
+                bot_id: Some(31),
+                pinned: vec![Pin {
+                    bot: "shop.task".into(),
+                    bot_id: Some(37),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            NOW,
+        );
+        view.lines(80, 20, NOW);
+        assert_eq!(view.target(), Some(("shop.lead", Some(31))));
+        view.set_pins(vec!["shop.task".into()], NOW);
+        view.pick = Some(Pick::Pin("shop.task".into()));
+        assert_eq!(view.target(), None);
+        view.lines(80, 20, NOW);
+        assert_eq!(view.target(), Some(("shop.task", Some(37))));
+        view.key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            NOW,
+        );
+        assert_eq!(view.target(), None);
+    }
+
     /// The Rulebook's screen with three pinned: a task that needs the
     /// person, a lead that works and a task that is done.
     fn pinned() -> View {
@@ -1791,17 +1869,20 @@ mod tests {
         let mut projects = view.projects().to_vec();
         projects[1].pinned = vec![
             Pin {
+                bot_id: None,
                 bot: "tally.readme".into(),
                 title: "Check the README examples".into(),
                 state: "needs you".into(),
             },
             Pin {
+                bot_id: None,
                 bot: "tally.halves".into(),
                 title: "Round half cents to even".into(),
                 state: "done".into(),
             },
         ];
         projects[2].pinned = vec![Pin {
+            bot_id: None,
             bot: "ledger.lead".into(),
             title: String::new(),
             state: "working".into(),
@@ -1828,7 +1909,7 @@ mod tests {
         assert_eq!(
             text(&mut view, 80),
             [
-                " projects   ↑↓ pick · enter open · 1–3 open · p pin · ctrl+f find · esc close",
+                " projects   enter open · 1–3 open · p pin · i work · ctrl+f find · esc close",
                 "",
                 " every project · 2 need you · 3 working",
                 "",
@@ -1913,7 +1994,7 @@ mod tests {
         assert_eq!(view.picked().unwrap().lead, "tally.lead");
         assert_eq!(
             text(&mut view, 80)[0],
-            " projects   ↑↓ pick · enter open · 1–3 open · p unpin · ctrl+f find · esc close"
+            " projects   enter open · 1–3 open · p unpin · i work · ctrl+f find · esc close"
         );
         key(&mut view, KeyCode::Up);
         assert_eq!(view.picked().unwrap().lead, "ledger.lead");
@@ -2144,7 +2225,7 @@ mod tests {
         assert_eq!(
             text(&mut view, 70),
             [
-                " projects   ↑↓ pick · enter open · ctrl+f find · esc close",
+                " projects   ↑↓ pick · enter open · i work · ctrl+f find · esc close",
                 "",
                 " every project · 3 need you · 4 working",
                 "",
