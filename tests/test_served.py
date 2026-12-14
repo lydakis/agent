@@ -828,6 +828,25 @@ class ServedToolTests(ServedFixture):
         rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
         self.assertTrue([r for r in rows if r['tool'] == 'shell'], rows)
 
+    def test_a_script_s_independent_commands_run_at_the_same_time(self):
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', tools=['echo', 'shell', 'write'], declare=[script],
+                            settings={'steps_only': ['*']})
+        self.host()
+        # Four commands of a second each, then a change to a file once they
+        # end: about a second in all, where one at a time took four.
+        started = time.monotonic()
+        said = self.call('calc.lead', 'exec',
+                         'const rs = await Promise.all([1, 2, 3, 4].map((n) =>\n'
+                         '  tools.shell({command: `sleep 1; echo ${n}`})));\n'
+                         'await tools.write({path: "made", content: "done"});\n'
+                         'text(rs.map((r) => JSON.parse(r.content[0].text).stdout.trim()).join(" "));')
+        self.assertTrue(said.endswith('Output:\n1 2 3 4'), said)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual((self.path / 'made').read_text(), 'done')
+
     def steered_script(self, command, settings=None, steer_after=1.0, waits=True, before=None, after=None,
                        escalated=False, code=None, calls=1, **made):
         """A code-mode lead runs `command` as a step of a script, and a

@@ -4730,9 +4730,15 @@ apply, and its own audit row. Output past the preview is an artifact under
 `CALL/STEP`, read with `artifact` while the call waits, and dropped when the
 call ends.
 
-A step waits for its decision, and then, when it takes a process slot,
-for its place, in daemon-wide lines, first come first served, holding its
-request and no task or timer. One that takes none (`echo`, `read`,
+A call may have several steps in flight, each by its own name, so a
+script's independent commands run at the same time; its client orders
+the steps that depend on one another by awaiting the earlier one's
+answer. A bot's steps in flight, across its calls, are at most one
+round's width (4, or half the process budget, at least one), as a round
+of its calls runs at most that many at once: the rest wait their turn,
+first come first served. A step waits for that, for its decision, and
+then, when it takes a process slot, for its place, in daemon-wide lines,
+first come first served, holding its request and no task or timer. One that takes none (`echo`, `read`,
 `web_fetch`, an unconfined change to files, a background, detached or
 terminal command, `write_stdin`) starts once allowed, never
 behind a command waiting for a slot. At most 64 steps' store jobs are under way at once, so a fleet's
@@ -4742,16 +4748,15 @@ turns' commands share before its task exists; while none is free, one
 waiter for the whole line stands in that semaphore's fair line, and a
 command also waits for the load gate. A step stopped in line is passed
 over where it stands, so a bulk stop costs one pass. Refused at once: while the daemon is held (`daemon_paused`,
-`daemon_draining`), a second step of a call while one is in flight
-(`step_in_flight`), a bot's steps past the width of one round
-(`steps_full`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
+`daemon_draining`), a step whose name is in flight already
+(`step_in_flight`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
 A reply its session has no room for waits in the coordinator, its bytes
 counted. A step is stopped, and answered `step_stopped` with why, when its
 call is answered, runs out of time or is interrupted with its turn, when a
 lifted call's handle stops (a lifted call keeps its steps past its turn),
 and when the daemon is paused or stops (until protocol 132, also when the
-session that asked closed). `stats` reports `steps`: `in_flight`, `asked`, `in_line`, `commands`,
-`bytes`, `ran`, `refused` (`asked` waits for its decision, `in_line` for its place). Schema 102 adds `steps`, a row per daemon step
+session that asked closed). `stats` reports `steps`: `in_flight`, `waiting`, `asked`, `in_line`, `commands`,
+`bytes`, `ran`, `refused` (`waiting` waits for its bot's turn, `asked` for its decision, `in_line` for its place). Schema 102 adds `steps`, a row per daemon step
 until its call ends; a step the daemon was running when it stopped is
 closed at the next open as `tool_outcome_unknown`. A bot's own socket may
 not ask for steps.
@@ -4772,8 +4777,8 @@ call keeps it, a command's stream kept apart null and named
 started that step, as for one sent as the daemon stopped, so the client may
 run it now; `tool_outcome_unknown` says it started and its end was lost, as
 for one a crashed daemon was running. It is admitted as
-`run_step` is (`step_in_flight` while another step of the call is in
-flight). A foreground command step the daemon's stop ends now ends as a
+`run_step` is (`step_in_flight` while a step of that name and another
+bot is in flight), but never waits for its bot's turn: it runs nothing. A foreground command step the daemon's stop ends now ends as a
 direct call's does, with what it wrote and `daemon_shutdown`, so a script
 run again after the daemon restarted reads the command's output so far.
 

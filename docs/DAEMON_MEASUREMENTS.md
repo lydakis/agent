@@ -18837,3 +18837,45 @@ Milliseconds until the conversation shows, mean of two rounds:
 
 - Even at every size: 16 to 24 ms at 50 and 5,000 agents on both, 20 to 29
   against 21 to 37 ms at 10,000.
+
+## A script's steps run at the same time (protocol 137), 2026-12-14
+
+A code-mode call may have several steps in flight; a bot runs at most
+one round's width of them at once (`registry.wide(4)`), and the rest wait
+their turn. Release builds, end to end through the daemon and Sonny's
+tool host, main 9a7c2cc against this change, on a 4-CPU container:
+
+| Script | Main | This change |
+| --- | ---: | ---: |
+| `Promise.all` of 4 × `sleep 0.5` | 2,095 ms | 597 ms |
+| `Promise.all` of 8 × `sleep 0.5` (two waves of 4) | 4,105 ms | 1,100 ms |
+| 4 × `sleep 0.5`, awaited one by one | 2,082 ms | 2,099 ms |
+| `Promise.all` of 20 reads | 147 to 151 ms | 134 to 136 ms |
+| `Promise.all` of 20 tiny echos | 126 to 127 ms | 134 to 137 ms |
+
+`bench.code_mode_vs_direct` with `MODE=steps STEPS_ONLY=1`, daemon CPU
+per turn (median): 4.48 against 4.55 at 400 agents, 4.85 against 4.67 at
+2,000; even within its spread.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), base main (v0.12.14,
+163b04e) against this change, on #1935's head 3c61418:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 29.471 | 29.966 | +1.7% |
+| admission | burst submit p99, ms | 3.246 | 3.332 | +2.7% |
+| completion | release to terminal p99, ms | 7.221 | 7.045 | -2.4% |
+| footprint | idle RSS, MiB | 21.887 | 21.828 | -0.3% |
+| footprint | per idle bot, KiB | 2.384 | 2.188 | -8.2% |
+| footprint | RSS after a turn each, MiB | 45.068 | 44.373 | -1.5% |
+| footprint | CPU per turn, ms | 0.663 | 0.655 | -1.3% |
+| footprint | written to disk per turn, KiB | 44.58 | 44.274 | -0.7% |
+| lifecycle | CPU, s | 0.42 | 0.43 | +2.4% |
+| lifecycle | p95 turn, ms | 574.274 | 574.554 | +0.0% |
+| lifecycle | peak RSS, MiB | 33.453 | 32.795 | -2.0% |
+
+Counted store work per turn was the same, and the screen warned on
+nothing. These benches make direct calls, not steps; the step path's own
+cost is the table above.
