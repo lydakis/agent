@@ -27257,6 +27257,60 @@ fn close_all_closes_names_or_a_patterns_quiet_bots_the_asker_made() {
 }
 
 #[test]
+fn a_guarded_close_marks_only_the_idle_identity_after_its_latest_success() {
+    use agent_runtime::store::Closing;
+    let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+    let name = "job";
+    let made = |db: &mut Database| {
+        db.create(name, Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id
+    };
+    let id = made(&mut db);
+    let close =
+        |db: &Database, id, turn| db.close_all(&Closing::Completed { name, id, turn }, None, 1_000);
+    let refused = |db: &Database, turn| {
+        assert_eq!(
+            close(db, id, turn).unwrap_err().code,
+            "close_condition_failed"
+        );
+        assert_eq!(db.inspect(name).unwrap().closed_ms, None);
+    };
+    let begin = |db: &mut Database, key, capacity| {
+        db.begin(name, key, "work", capacity, &queue(), allow_provider)
+            .unwrap()
+    };
+    // A newer turn, running or done, and a message in line each refuse.
+    let first = begin(&mut db, "first", true).turn;
+    db.finish(first, None).unwrap();
+    let next = begin(&mut db, "next", true).turn;
+    refused(&db, first);
+    db.finish(next, None).unwrap();
+    refused(&db, first);
+    let waiting = begin(&mut db, "waiting", false);
+    refused(&db, next);
+    db.start(waiting.turn, allow_provider).unwrap();
+    db.finish(waiting.turn, None).unwrap();
+    // Idle after its latest success: closed once, and asking again is fine.
+    for was_open in [true, false] {
+        let closed = close(&db, id, waiting.turn).unwrap();
+        assert_eq!(closed["closed"][0]["was_open"], was_open);
+    }
+    assert_eq!(db.inspect(name).unwrap().closed_ms, Some(1_000));
+    // Another agent made under the same name is not the one waited for.
+    db.delete_bot(name).unwrap();
+    let other = made(&mut db);
+    let turn = begin(&mut db, "other", true).turn;
+    db.finish(turn, None).unwrap();
+    assert_ne!(id, other);
+    assert_eq!(
+        close(&db, id, turn).unwrap()["refused"][0]["error"],
+        "bot_not_found"
+    );
+}
+
+#[test]
 fn a_closed_bot_is_listed_only_when_asked_until_a_turn_of_its_starts() {
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
     for name in ["shop.lead", "shop.fix", "shop.look"] {
