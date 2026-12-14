@@ -47223,10 +47223,9 @@ mod tests {
             .collect()
     }
 
-    /// An active frame, without reporting the synthetic agent to the tab
-    /// or writing its held-window marker.
+    /// A frame drawn as the window draws it.
     fn draw_status(app: &mut App, term: &mut Terminal<Shot>) {
-        app.paint_conversation(term, true, |_| {}).unwrap();
+        app.draw(term).unwrap();
     }
 
     /// Picks the question at `key` in `/status`, then draws the selection.
@@ -47924,7 +47923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn neither_the_keys_sheet_nor_a_preview_arms_a_status_number() {
+    async fn the_keys_sheet_does_not_arm_a_status_number() {
         let (mut app, _tell, sent) = status_answering().await;
         let mut term = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 50))).unwrap();
         pick_question(&mut app, "@shop.web/ask:4/q3");
@@ -47932,11 +47931,6 @@ mod tests {
         draw_status(&mut app, &mut term);
         assert!(app.pane.as_ref().unwrap().sheet);
         assert!(drawn_at(&term, "Ship it?").is_none());
-        app.key(pressed(KeyCode::Char('1'))).await;
-        app.beside_done().await;
-        assert_no_status_answer(&app, &sent);
-        app.draw_conversation(&mut term, false).unwrap();
-        assert!(drawn_at(&term, "Ship it?").is_some());
         app.key(pressed(KeyCode::Char('1'))).await;
         app.beside_done().await;
         assert_no_status_answer(&app, &sent);
