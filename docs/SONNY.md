@@ -2165,11 +2165,12 @@ the failure (`✗ could not read usage: why`) that can take its place.
   finds no such agent it is typed here. In a pane the agent opens in the
   window the pane is drawn in, and what was typed meanwhile is dropped.
 - The composer works from the first frame: typing, editing, history and
-  Enter. Enter sends to the agent at once and the message shows under the
-  conversation as any sent message does. Only with `--model` does a
-  message sent before the agent's record is read go in its line (it starts
-  at once when the agent is idle): the record says whether a turn runs to
-  join. Esc while a switch's destination is read returns to the previous
+  Enter. Enter sends: the message shows under the conversation at once, as
+  any sent message does, and is written to the agent the moment its record
+  (`inspect`) is read, so no turn starts before the window has set the
+  agent's sandbox and approvals as the record says. The record is read
+  after the newest page, so a turn of the page it does not say runs has
+  ended. Esc while a switch's destination is read returns to the previous
   chat, with only the original draft if the switch carried one, until
   something is sent there.
 - After the first draw the window follows the agent, then reads its record

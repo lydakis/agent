@@ -180,8 +180,8 @@ chat keeps to its agent, and `/new` is for the main window only.
 When you open or switch chats, the whole window appears at once: its
 composer, and its footer with the folder (the model and the counts join
 it once read). Type, paste, use history and press Enter as soon as it
-appears: the message goes to the agent at once and shows under the
-conversation like any sent message. Past half a second the conversation's
+appears: the message shows under the conversation at once like any sent
+message, and goes to the agent as soon as its settings are read. Past half a second the conversation's
 last row says `reading…`, then its time, and the newest messages draw in
 its place, older pages above them. Esc while the new chat is read goes
 back to the previous agent, with only the draft you brought, until you

@@ -1666,7 +1666,7 @@ async fn a_window_starts_whole_and_sends_while_its_conversation_is_read() {
             keys.send(key(KeyCode::Down)).unwrap();
             tokio::time::sleep(Duration::from_millis(1_800)).await;
             let timed = last();
-            tokio::time::sleep(HELD * 3).await;
+            tokio::time::sleep(HELD * 5).await;
             let read = last();
             for c in "/quit".chars() {
                 keys.send(key(KeyCode::Char(c))).unwrap();
@@ -1675,7 +1675,7 @@ async fn a_window_starts_whole_and_sends_while_its_conversation_is_read() {
             (signed, entered, sent, recalled, timed, read)
         };
         let (ran, (signed, entered, sent, recalled, timed, read)) =
-            tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::time::timeout(Duration::from_secs(90), async {
                 tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
             })
             .await
@@ -1709,8 +1709,13 @@ async fn a_window_starts_whole_and_sends_while_its_conversation_is_read() {
             .find(|(_, asked)| asked["op"] == "submit")
             .expect("sent");
         assert_eq!(submit.1["prompt"], "Did the tests pass?");
-        assert!(submit.0 - entered < Duration::from_millis(200));
-        assert!(submit.0 < began + HELD, "sent before any read came back");
+        // Written once the agent's record is read, its sandbox and
+        // approvals set first; drawn as sent at once.
+        assert!(
+            submit.0 > entered && submit.0 >= began + HELD,
+            "{:?}",
+            submit.0 - began
+        );
         let whole = &sent.2;
         let (sign, message) = (
             row_of(whole, "reading…"),
@@ -1860,7 +1865,7 @@ async fn a_reply_that_ends_while_a_window_starts_is_drawn_once() {
         tell.send(json!({"event": "turn_finished", "bot": "b", "turn": 1,
             "data": {"status": "completed"}}))
             .unwrap();
-        tokio::time::sleep(HELD * 3).await;
+        tokio::time::sleep(HELD * 4).await;
         for c in "/quit".chars() {
             keys.send(key(KeyCode::Char(c))).unwrap();
         }

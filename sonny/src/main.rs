@@ -5818,10 +5818,10 @@ impl Arriving {
         let (client, bot, after) = (self.client.clone(), self.bot.clone(), self.after);
         let woken = self.woken.clone();
         tokio::spawn(async move {
-            let (record, page) = tokio::join!(
-                client.request("inspect", json!({"bot": bot})),
-                read_conversation(&client, &bot, after, after > 0),
-            );
+            // The record after the page: a turn of the page it does not
+            // say runs has ended, all it streamed heard already.
+            let page = read_conversation(&client, &bot, after, after > 0).await;
+            let record = client.request("inspect", json!({"bot": bot})).await;
             woken.notify_one();
             (record.map_err(|e| e.to_string()), page)
         })
@@ -8191,6 +8191,8 @@ struct App {
     cancelled: bool,
     /// The person sent something from this window.
     sent_here: bool,
+    /// Sent before the agent's record was read: written once it is.
+    held_sends: Vec<Sent>,
     /// `/switch NAME` reading which agent it names, since the key: the
     /// window stays as it is meanwhile (the Rulebook's Reading, A chat
     /// that loads), and a list it opens instead reads from the key.
@@ -10534,6 +10536,7 @@ impl App {
             stale: false,
             cancelled: false,
             sent_here: false,
+            held_sends: Vec::new(),
             switching_to: None,
             typed_ahead: Vec::new(),
             keyed_ahead: false,
@@ -10906,6 +10909,21 @@ impl App {
             // once the cap allows.
             let undrawn = drawn.filter(|_| wanted && skipped);
             if self.quit {
+                // What was sent before the agent's record was read goes
+                // once it is, before the window does.
+                while !self.held_sends.is_empty()
+                    && let Some(arriving) = &mut self.arriving
+                {
+                    if arriving.live {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    } else {
+                        let event = events.recv().await;
+                        arriving.live = event
+                            .as_ref()
+                            .is_none_or(|event| arriving.caught.replayed(event));
+                    }
+                    self.arrival_in().await?;
+                }
                 // What the person sent goes before the window does, as it
                 // did when each write was awaited where it was made.
                 if let Some(lane) = self.lane.take() {
@@ -11660,6 +11678,10 @@ impl App {
         self.open_beside();
         self.start_beside();
         self.configure();
+        let held = std::mem::take(&mut self.held_sends);
+        if !held.is_empty() {
+            self.send_all(held);
+        }
     }
 
     /// What the first frame does not wait on, read beside the window
@@ -23659,6 +23681,13 @@ impl App {
     /// ([`App::sent`]).
     fn send_all(&mut self, messages: Vec<Sent>) {
         self.sent_here = true;
+        // Sent before the agent's record is read: drawn as sent at once,
+        // written once its sandbox and approvals are set as the record
+        // says ([`App::arrived`]), so no turn starts on settings gone stale.
+        if self.arriving.is_some() {
+            self.held_sends.extend(messages);
+            return;
+        }
         self.sending += messages.len();
         let client = self.client.clone();
         self.write(async move {
