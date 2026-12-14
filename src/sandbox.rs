@@ -1644,7 +1644,7 @@ pub fn command(
     program: &str,
     args: &[&str],
     detached: bool,
-) -> Result<(tokio::process::Command, Ended)> {
+) -> Result<(tokio::process::Command, Ended, Handed)> {
     #[cfg(target_os = "linux")]
     {
         linux::command(policy, program, args, detached)
@@ -1652,7 +1652,11 @@ pub fn command(
     #[cfg(target_os = "macos")]
     {
         let _ = detached;
-        Ok((macos::command(policy, program, args)?, Ended(None)))
+        Ok((
+            macos::command(policy, program, args)?,
+            Ended(None),
+            Handed::none(),
+        ))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -1906,7 +1910,7 @@ mod linux {
         program: &str,
         rest: &[&str],
         detached: bool,
-    ) -> Result<(tokio::process::Command, super::Ended)> {
+    ) -> Result<(tokio::process::Command, super::Ended, super::Handed)> {
         use std::os::fd::AsRawFd;
         let mut command = tokio::process::Command::new(checked()?);
         let filter = loaded(&filter(policy)?)?;
@@ -1980,19 +1984,7 @@ mod linux {
             command.arg(helper).arg(super::PROXY).arg("--");
         }
         command.arg(program).args(rest);
-        // SAFETY: fcntl is async-signal-safe; it only lets the descriptors
-        // through exec, into bubblewrap and the command.
-        unsafe {
-            command.pre_exec(move || {
-                for fd in &kept {
-                    if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        Ok((command, super::Ended(Some(ended))))
+        Ok((command, super::Ended(Some(ended)), super::Handed(kept)))
     }
 
     /// A pipe, both ends closed on exec: its read end and its write end.
@@ -2697,6 +2689,48 @@ impl Held {
 /// after it has closed them all finishes the pipe's close. `None` where
 /// nothing of the sandbox outlives its command.
 pub struct Ended(Option<std::os::fd::OwnedFd>);
+
+/// The descriptors a sandboxed command is handed by number: the seccomp
+/// filter, the sync pipe, a launched connection, a proxy. They stay closed
+/// on exec until [`Handed::spawn`] opens them in the daemon itself, just
+/// before the start. With no step to run in the child between fork and
+/// exec, the system starts the command with posix_spawn, which copies none
+/// of the daemon's memory. A fork copies its page tables, about 20 ms for
+/// each GB the daemon holds, on the run loop.
+pub struct Handed(Vec<std::os::fd::OwnedFd>);
+
+/// Held while [`Handed::spawn`] starts a process, so no other start through
+/// it inherits the descriptors one command is handed (Go's
+/// `syscall.ForkLock`). The daemon starts every other process on its one
+/// run loop thread, so never while this is held.
+pub static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Handed {
+    pub fn none() -> Handed {
+        Handed(Vec::new())
+    }
+
+    /// Starts `command` with these open to it, then closes them here.
+    pub fn spawn(
+        self,
+        command: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        use std::os::fd::AsRawFd;
+        let _held = SPAWNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for fd in &self.0 {
+            // SAFETY: fcntl on a descriptor owned here.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let started = command.spawn();
+        // Closed here while the lock is still held.
+        drop(self);
+        started
+    }
+}
 
 impl Ended {
     /// For a command run unconfined.
@@ -4657,10 +4691,15 @@ mod tests {
             let script = "cd \"$1\" && { mv theirs gone || true; } && { mv mine gone || true; } \
                 && { echo x > mine/commondir || true; } && echo ok > mine/HEAD";
             let folder = worktrees.to_str().unwrap();
-            let (mut sandboxed, ended) =
+            let (mut sandboxed, ended, handed) =
                 command(&policy, "sh", &["-c", script, "sh", folder], false).unwrap();
             let mut held = hold(&policy).await;
-            let status = sandboxed.current_dir(&mine).status().await.unwrap();
+            let status = handed
+                .spawn(sandboxed.current_dir(&mine))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
             drop(sandboxed);
             held.waits_for(ended);
             held.release();
@@ -4735,9 +4774,19 @@ mod tests {
                 }))),
                 ..policy.clone()
             };
-            let (mut sandboxed, _ended) =
+            let (mut sandboxed, _ended, handed) =
                 command(&launched, python, &["-I", "-c", asks], false).unwrap();
-            let output = sandboxed.current_dir(&base).output().await.unwrap();
+            let output = handed
+                .spawn(
+                    sandboxed
+                        .current_dir(&base)
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped()),
+                )
+                .unwrap()
+                .wait_with_output()
+                .await
+                .unwrap();
             assert!(output.status.success(), "{output:?}");
             assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), call);
         }
@@ -4811,12 +4860,11 @@ mod tests {
                  os.close(fds[0])\n\
                  time.sleep(3)\n"
             );
-            let (mut sandboxed, _ended) =
+            let (mut sandboxed, _ended, handed) =
                 command(&launched, python, &["-I", "-c", &script], false).unwrap();
             let said = base.join("stderr");
-            let mut child = (sandboxed.current_dir(&base))
-                .stderr(std::fs::File::create(&said).unwrap())
-                .spawn()
+            let mut child = handed
+                .spawn((sandboxed.current_dir(&base)).stderr(std::fs::File::create(&said).unwrap()))
                 .unwrap();
             let started = std::time::Instant::now();
             let ours = loop {
@@ -4873,9 +4921,14 @@ mod tests {
         let git = base.join(".git");
         for _ in 0..20 {
             let mut held = hold(&policy).await;
-            let (mut sandboxed, ended) =
+            let (mut sandboxed, ended, handed) =
                 command(&policy, "sh", &["-c", "sleep 5 >/dev/null 2>&1 &"], false).unwrap();
-            let status = sandboxed.current_dir(&base).status().await.unwrap();
+            let status = handed
+                .spawn(sandboxed.current_dir(&base))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
             assert!(status.success());
             drop(sandboxed);
             held.waits_for(ended);
@@ -5028,13 +5081,18 @@ mod tests {
             program: &str,
             args: &[&str],
         ) -> std::io::Result<std::process::Output> {
-            let (mut command, ended) = command(policy, program, args, false).unwrap();
+            let (mut command, ended, handed) = command(policy, program, args, false).unwrap();
             let mut held = hold(policy).await;
-            let output = command
-                .current_dir(work)
-                .env("GIT_SSH_COMMAND", ssh_command)
-                .output()
-                .await;
+            let output = match handed.spawn(
+                command
+                    .current_dir(work)
+                    .env("GIT_SSH_COMMAND", ssh_command)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped()),
+            ) {
+                Ok(child) => child.wait_with_output().await,
+                Err(e) => Err(e),
+            };
             drop(command);
             held.waits_for(ended);
             held.release();
@@ -5144,10 +5202,10 @@ mod tests {
         let git = base.join(".git");
         // Built before its hold, as a detached command is: the lock it names
         // was made as the policy was.
-        let (mut sandboxed, ended) =
+        let (mut sandboxed, ended, handed) =
             command(&policy, "sh", &["-c", "sleep 1; mkdir .git/x"], false).unwrap();
         let held = hold(&policy).await;
-        let mut child = sandboxed.current_dir(&base).spawn().unwrap();
+        let mut child = handed.spawn(sandboxed.current_dir(&base)).unwrap();
         drop(sandboxed);
         // The daemon lets go first, as when it restarts under a detached
         // command: the sandbox's own lock keeps the placeholder.
