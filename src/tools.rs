@@ -6499,14 +6499,35 @@ mod tests {
     /// fork would leave every page the daemon had written shared with the
     /// child, and the daemon would take a page fault writing each again;
     /// posix_spawn shares none, so writing them again takes almost none.
+    /// Run alone in a test process of its own: a fork by any other test
+    /// would leave these pages shared too.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_sandboxed_command_starts_without_copying_the_daemons_memory() {
+    #[test]
+    fn a_sandboxed_command_starts_without_copying_the_daemons_memory() {
+        const ALONE: &str = "AGENT_TEST_ALONE";
+        const NAME: &str =
+            "tools::tests::a_sandboxed_command_starts_without_copying_the_daemons_memory";
         if crate::sandbox::available().is_err() {
             return;
         }
-        const PAGES: usize = 16 * 1024;
-        let size = PAGES * 4096;
+        if std::env::var_os(ALONE).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(
+                ran.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            return;
+        }
+        // SAFETY: sysconf only reads.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let size = 64 << 20;
+        let pages = size / page;
         // SAFETY: a private anonymous map of our own, written only below
         // and unmapped at the end.
         let memory = unsafe {
@@ -6523,9 +6544,9 @@ mod tests {
         // SAFETY: on the map made above; small pages, so one fault a page.
         unsafe { libc::madvise(memory, size, libc::MADV_NOHUGEPAGE) };
         let write = |byte: u8| {
-            for page in 0..PAGES {
+            for at in (0..size).step_by(page) {
                 // SAFETY: inside the map made above.
-                unsafe { std::ptr::write_volatile((memory as *mut u8).add(page * 4096), byte) };
+                unsafe { std::ptr::write_volatile((memory as *mut u8).add(at), byte) };
             }
         };
         let faults = || {
@@ -6555,8 +6576,12 @@ mod tests {
         .unwrap()
         .unwrap();
         let registry = Registry::new("shell").unwrap();
-        let slot = registry.slot().await.unwrap();
-        let ran = shell(
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot = runtime.block_on(registry.slot()).unwrap();
+        let ran = runtime.block_on(shell(
             "true",
             &workspace,
             None,
@@ -6567,8 +6592,7 @@ mod tests {
             None,
             None,
             slot,
-        )
-        .await;
+        ));
         let before = faults();
         write(2);
         let taken = faults() - before;
@@ -6577,8 +6601,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
         ran.unwrap();
         assert!(
-            taken < (PAGES / 4) as i64,
-            "{taken} faults writing {PAGES} pages again: started by fork"
+            taken < (pages / 4) as i64,
+            "{taken} faults writing {pages} pages again: started by fork"
         );
     }
     #[test]
