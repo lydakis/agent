@@ -17,6 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Default)]
 pub struct Row {
+    pub key: crate::agent_page::Key,
     /// The agent's name in its project: `lead`, or the task's.
     pub name: String,
     /// The agent's own name, which a click on its row opens.
@@ -1207,6 +1208,8 @@ pub fn found(rows: &[Row], query: &str) -> (Vec<Row>, Vec<String>) {
 /// that runs.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Listed {
+    #[serde(default)]
+    pub page: crate::agent_page::Origin,
     pub bot: String,
     pub name: String,
     pub title: String,
@@ -1267,6 +1270,7 @@ pub fn agents<R: std::borrow::Borrow<Row>>(project: &str, rows: &[R]) -> Agents 
     } = listing(rows);
     let rows: Vec<&Row> = rows.iter().map(|row| row.borrow()).collect();
     let entry = |row: &Row, helpers: Vec<Group>| Listed {
+        page: crate::agent_page::Origin::of(row),
         bot: row.bot.clone(),
         name: row.name.clone(),
         title: row.title.clone(),
@@ -1893,7 +1897,7 @@ fn run_spans(
 /// step, and with `details` its model and profile too. Short of room the
 /// time goes first, then the title is cut at a word; the mark and the
 /// name stay.
-fn row_lines(
+pub(crate) fn row_lines(
     row: &Row,
     since: u64,
     width: usize,
@@ -1942,7 +1946,7 @@ fn row_lines(
 
 /// How long `row`'s running turn has been at it, `since` seconds after
 /// it was read, or the last one took; empty with neither.
-fn time_of(row: &Row, since: u64) -> String {
+pub(crate) fn time_of(row: &Row, since: u64) -> String {
     match row.seconds {
         Some(s) if row.running => crate::transcript::elapsed(s + since),
         Some(s) => format!("took {}", crate::transcript::elapsed(s)),

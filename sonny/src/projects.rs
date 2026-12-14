@@ -61,6 +61,8 @@ pub struct Project {
 /// A pinned agent as its project's read found it.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Pin {
+    #[serde(default)]
+    pub page: crate::agent_page::Origin,
     pub bot: String,
     /// Its title: a task's, a lead's project's; empty for one with none.
     pub title: String,
@@ -251,6 +253,10 @@ pub struct View {
     /// The rows in view, as last drawn, for the mouse: each line with the
     /// row it draws, among [`View::rows`].
     drawn: Vec<Option<usize>>,
+    /// Inspect only while there is room for a pane, and only the
+    /// identity the last frame showed, not a replacement since.
+    pub beside: bool,
+    painted: Option<(String, Option<i64>)>,
     /// The pinned agents' names, in their order: the first is `1`.
     pins: Vec<String>,
     /// The pinned agents the last read did not find: not there any more.
@@ -398,6 +404,10 @@ impl View {
         self.set(projects, now);
     }
 
+    pub fn gone(&self, name: &str) -> bool {
+        self.gone.iter().any(|gone| gone == name)
+    }
+
     /// The pinned agents a read looked for and did not find.
     pub fn set_gone(&mut self, gone: Vec<String>) {
         self.gone = gone;
@@ -473,6 +483,47 @@ impl View {
 
     fn at(&self, lead: &str) -> Option<usize> {
         self.projects.iter().position(|p| p.lead == lead)
+    }
+
+    pub fn inspected(&self) -> Option<status::Row> {
+        if !self.beside || self.finding.is_some() {
+            return None;
+        }
+        match self.pick.as_ref()? {
+            Pick::Pin(name) if !self.gone.contains(name) => {
+                let Some((project, pin)) = self.pinned(name) else {
+                    return Some(status::Row {
+                        bot: name.clone(),
+                        name: name.clone(),
+                        ..Default::default()
+                    });
+                };
+                let short = crate::short(
+                    name,
+                    crate::project::lead_project(&project.lead)?,
+                    &project.lead,
+                );
+                Some(pin.page.row(name, &short, &pin.title, &pin.state))
+            }
+            Pick::Project(_) => {
+                let project = self.picked()?;
+                let lead = project
+                    .agents
+                    .listed
+                    .iter()
+                    .find(|r| r.bot == project.lead && r.run.is_none())?;
+                let mut row = lead.page_row();
+                row.title.clone_from(&project.title);
+                Some(row)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn inspect(&self) -> Option<status::Row> {
+        let (bot, id) = self.painted.as_ref()?;
+        self.inspected()
+            .filter(|r| r.bot == *bot && (id.is_none() || *id == r.key.id))
     }
 
     /// The project picked, which the pane shows: on a pinned agent, its
@@ -705,7 +756,7 @@ impl View {
     /// is answered.
     fn go_pin(&self, name: &str) -> Act {
         match () {
-            _ if self.gone.iter().any(|gone| gone == name) => Act::Gone(name.to_owned()),
+            _ if self.gone(name) => Act::Gone(name.to_owned()),
             _ if name == self.window => Act::Close,
             _ => Act::Go(name.to_owned()),
         }
@@ -923,6 +974,15 @@ impl View {
                 _ => keys,
             };
         }
+        if self.beside
+            && match &self.pick {
+                Some(Pick::Project(_)) => true,
+                Some(Pick::Pin(name)) => !self.gone.contains(name),
+                _ => false,
+            }
+        {
+            keys = keys.inspect();
+        }
         keys.find().esc(Esc::Close)
     }
 
@@ -1033,6 +1093,7 @@ impl View {
             .unwrap_or(0)
             .min(room.saturating_sub(2 + widest));
         let top = self.top;
+        self.painted = None;
         for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
             let (mut line, row) = match part {
                 Body::Line(line, row, link) => {
@@ -1065,6 +1126,9 @@ impl View {
                 }
             };
             if Some(at) == picked_at {
+                if out.len() < height {
+                    self.painted = self.inspected().map(|r| (r.bot, r.key.id));
+                }
                 crate::list::pick(&mut line);
             }
             out.push(line);
@@ -1381,6 +1445,7 @@ mod tests {
     /// An agent as the pane lists it.
     fn listed(bot: &str, state: &str) -> status::Listed {
         status::Listed {
+            page: Default::default(),
             bot: bot.into(),
             name: bot.rsplit_once('.').map_or(bot, |(_, name)| name).into(),
             title: String::new(),
@@ -1414,6 +1479,7 @@ mod tests {
             ],
         };
         calc.pinned = vec![Pin {
+            page: Default::default(),
             bot: "calc.a0".into(),
             title: String::new(),
             state: "needs you".into(),
@@ -1791,17 +1857,20 @@ mod tests {
         let mut projects = view.projects().to_vec();
         projects[1].pinned = vec![
             Pin {
+                page: Default::default(),
                 bot: "tally.readme".into(),
                 title: "Check the README examples".into(),
                 state: "needs you".into(),
             },
             Pin {
+                page: Default::default(),
                 bot: "tally.halves".into(),
                 title: "Round half cents to even".into(),
                 state: "done".into(),
             },
         ];
         projects[2].pinned = vec![Pin {
+            page: Default::default(),
             bot: "ledger.lead".into(),
             title: String::new(),
             state: "working".into(),

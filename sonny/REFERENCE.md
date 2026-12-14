@@ -191,6 +191,16 @@ without taking your new edits back to the previous agent.
 
 </details>
 
+### An agent’s page
+
+On an agent in `/status` or in the pane’s list of the project’s agents, press **i** to inspect it. **Enter** on the list still goes to the agent. In Projects, **i** inspects the picked project’s lead or the pinned agent with Projects still beside it. The key is absent while finding, and in one-column Projects, where there is no pane.
+
+The title, name, maker and state come from the row. The page shows **now** for a plan step in progress, **was on** for the step in progress when the last turn ended, and **holds** for each board item it can confirm. Under those come the agent’s tasks or helpers. Missing fields stay out. While waiting, the first missing row says `reading…` after half a second.
+
+- **↑** and **↓** pick a name, work item or row. **Enter** or a click goes to the agent or opens the work’s thread. The window’s own agent is plain text.
+- **i** on another agent inspects it one page deeper. **←** or **‹** goes back one page. **Esc** closes inspection. In Projects this gives the keys back to the same pick and restores the pane’s list.
+- The page reads on opening and after the agent’s row changes, at most once every two seconds. Drawing and moving the pick read nothing. The plan comes from a bounded look at the relevant turn, not a search through older history. The board check uses only that agent’s held-work subscriptions, without marking anything read.
+
 ### Projects
 
 Press `/projects` (or `←` on an empty composer) to browse all projects in place, with the side pane previewing the selected project's agents:

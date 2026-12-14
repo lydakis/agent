@@ -599,6 +599,17 @@ impl Pane {
         lines: Vec<Line<'static>>,
         marks: Vec<(usize, crate::screen::Mark)>,
     ) {
+        let inspect=marks.iter().any(|(_,mark)|matches!(mark,crate::screen::Mark::Link(url) if url.starts_with("sonny:task/")));
+        if inspect != (self.keys != MARGIN_KEYS) {
+            self.keys = if inspect {
+                crate::hint::Keys::new()
+                    .inspect()
+                    .esc(crate::hint::Esc::Close)
+                    .text()
+            } else {
+                MARGIN_KEYS.into()
+            };
+        }
         // The same rows for another note still point at the other note.
         if self.card.as_ref() != Some(&lines) || self.marks != marks {
             self.screen.replace_marked(lines.clone(), marks.clone());

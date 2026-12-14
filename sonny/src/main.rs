@@ -9,6 +9,7 @@
 //! short `└` look at the result, and a status row says how long the turn
 //! has run and how to stop it.
 mod acp;
+mod agent_page;
 mod answered;
 mod approvals;
 mod asked;
@@ -901,6 +902,7 @@ impl App {
     /// on the footer's `← ? N`. Every agent's row is asked of the store's
     /// one follow while it is open.
     async fn open_projects(&mut self) {
+        self.agent_page = None;
         let here = self.scope().lead;
         let mut view = projects::View::new(&here).showing(&self.bot);
         // The pins as this window knows them, so a number goes at once;
@@ -972,6 +974,7 @@ impl App {
     /// opens, its read under way let finish; every agent's row is asked
     /// for no more.
     fn close_projects(&mut self) {
+        self.agent_page = None;
         let Some(mut open) = self.projects.take() else {
             return;
         };
@@ -1377,6 +1380,15 @@ impl App {
         let Some(open) = &mut self.projects else {
             return;
         };
+        if let Event::Key(key) = &event
+            && key.kind != KeyEventKind::Release
+            && key.modifiers.is_empty()
+            && key.code == KeyCode::Char('i')
+            && let Some(row) = open.view.inspect()
+        {
+            self.inspect_agent(agent_page::From::Projects, row);
+            return;
+        }
         let act = match event {
             Event::Resize(width, _) => {
                 self.width = width as usize;
@@ -1733,6 +1745,7 @@ async fn read_projects(
         let pinned = (read.rows.iter())
             .filter(|row| row.run.is_none() && pinned.contains(&row.bot.as_str()))
             .map(|row| projects::Pin {
+                page: agent_page::Origin::of(row),
                 bot: row.bot.clone(),
                 title: row.title.clone(),
                 state: row.state.clone(),
@@ -2335,6 +2348,7 @@ async fn read_status_of(
         }
         .unwrap_or_default();
         rows.push(status::Row {
+            key: agent_page::Key::of(bot),
             name: short(name, &project, &lead),
             bot: name.to_owned(),
             title: title.unwrap_or_default(),
@@ -7969,6 +7983,7 @@ struct App {
     /// The slash command picked in the menu.
     pick: usize,
     watch: Option<Watch>,
+    agent_page: Option<Box<agent_page::Pages>>,
     /// What `/status` read of each idle agent's history: its last turn
     /// then, and the question left open.
     asks_seen: HashMap<String, (i64, Seen)>,
@@ -10410,6 +10425,7 @@ impl App {
             turn_model: None,
             pick: 0,
             watch: None,
+            agent_page: None,
             behind_read: None,
             behind: None,
             temp_read: None,
@@ -11312,6 +11328,7 @@ impl App {
             self.count_agents().await;
             changed |= self.pins_tick();
             changed |= self.projects_tick().await;
+            changed |= self.page_tick();
             self.elsewhere_tick();
             changed |= self.problems_reported();
             self.read_references().await;
@@ -20489,6 +20506,45 @@ impl App {
                 None => {}
             }
         }
+        if self.pane_keys
+            && self.finding.is_none()
+            && !view_finding
+            && key.modifiers.is_empty()
+            && key.code == KeyCode::Char('i')
+            && let Some(pane) = &self.pane
+            && !pane.sheet
+        {
+            if pane.is_margin()
+                && let Some(bot) = pane
+                    .screen
+                    .picked_link()
+                    .and_then(|link| link.strip_prefix(screen::BUTTON))
+                    .and_then(|s| s.strip_prefix("task/"))
+                && let Some(row) = self
+                    .margin
+                    .agents()
+                    .steps()
+                    .find(|a| a.bot == bot)
+                    .map(status::Listed::page_row)
+            {
+                self.inspect_agent(agent_page::From::List, row);
+                return true;
+            }
+            if pane.is_card()
+                && let Some(watch) = self.watch.as_ref().filter(|w| w.rows_shown())
+                && let Some(pick) = watch.pick
+                && let Some(Picked::Agent(bot) | Picked::Task(_, bot)) =
+                    card_picks(watch, self.width.max(40)).get(pick)
+                && let Some(row) = watch
+                    .rows
+                    .iter()
+                    .find(|r| r.run.is_none() && r.bot == *bot)
+                    .cloned()
+            {
+                self.inspect_agent(agent_page::From::Status, row);
+                return true;
+            }
+        }
         // `/status` picks an agent from the keys and opens it, as a click
         // on it does.
         if self.finding.is_none()
@@ -21242,6 +21298,7 @@ impl App {
     /// the pane already holds, stepped back or forward through or opened
     /// again, stays reachable after the window narrows.
     fn show_pane(&mut self, mut pane: pane::Pane) {
+        self.agent_page = None;
         self.closed = None;
         // Over the margin, kept under it to go back to; what else was
         // open goes.
@@ -21265,6 +21322,7 @@ impl App {
     /// keys stay there, and is put aside for Ctrl+]; the margin itself
     /// stays closed until asked for.
     fn close_pane(&mut self, keep: bool) {
+        self.agent_page = None;
         self.keep_asked();
         match self.pane.take() {
             Some(open) if open.is_margin() => {
@@ -21339,6 +21397,7 @@ impl App {
         self.margin.close(shown);
         if shown {
             if self.pane.as_ref().is_some_and(pane::Pane::is_margin) {
+                self.agent_page = None;
                 self.pane = None;
                 self.pane_keys = false;
             }
@@ -22171,6 +22230,9 @@ impl App {
         {
             key.code = code;
             key.modifiers -= KeyModifiers::CONTROL;
+        }
+        if self.page_event(&event) {
+            return;
         }
         // **Projects** has the keys, the mouse and the wheel while open.
         if self.projects.is_some() {
@@ -27992,6 +28054,14 @@ impl App {
     /// (cleared first); every frame shown whole, or not written at all
     /// when it changes nothing ([`frames`]).
     fn draw(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
+        self.draw_in(terminal, look::Look::now())
+    }
+
+    fn draw_in(
+        &mut self,
+        terminal: &mut Terminal<impl Drawn>,
+        look: look::Look,
+    ) -> std::io::Result<()> {
         // Do not draw another source frame over the destination.
         if self.switch_to.is_some() {
             return Ok(());
@@ -28002,10 +28072,11 @@ impl App {
                 self.links_written.forget();
                 wipe(terminal)?;
             }
-            self.frame(terminal)
+            self.frame(terminal, look)
         });
         if let Some(watch) = &mut self.watch {
             watch.drawn.get_mut().visible = result.is_ok()
+                && self.agent_page.is_none()
                 && self.pane_keys
                 && self.projects.is_none()
                 && watch.finding.is_none()
@@ -28019,7 +28090,11 @@ impl App {
         result
     }
 
-    fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
+    fn frame(
+        &mut self,
+        terminal: &mut Terminal<impl Drawn>,
+        look: look::Look,
+    ) -> std::io::Result<()> {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         if self.opening.is_none() {
@@ -28037,6 +28112,15 @@ impl App {
         // The conversation's width, the pane's taken off: the window's
         // while the pane has all of a narrow one, as it gets back after.
         let size = terminal.size()?;
+        if self.projects.is_some()
+            && self.agent_page.is_some()
+            && self
+                .projects_split(Rect::new(0, 0, size.width, size.height))
+                .1
+                .is_none()
+        {
+            self.agent_page = None;
+        }
         self.full_width = size.width;
         let (chat, shown) = self.split(Rect::new(0, 0, size.width, size.height));
         // A pane a narrow window hides takes no clicks.
@@ -28594,9 +28678,14 @@ impl App {
             if let (Some(at), Some(open)) = (side, &mut self.projects) {
                 open.side = at;
                 let width = (pane::margin_room(at.width).saturating_sub(1) as usize).min(measure());
-                let drawn = (open.view.picked())
-                    .map(|project| status::agents_drawn(&project.agents, None, width))
-                    .unwrap_or_default();
+                let drawn = if let Some(pages) = &mut self.agent_page {
+                    pages.draw(at, frame.buffer_mut(), &self.bot, None);
+                    Vec::new()
+                } else {
+                    (open.view.picked())
+                        .map(|project| status::agents_drawn(&project.agents, None, width))
+                        .unwrap_or_default()
+                };
                 for (row, (line, goes)) in drawn.into_iter().enumerate() {
                     let y = at.y + row as u16;
                     if y >= at.bottom() {
@@ -28636,8 +28725,18 @@ impl App {
                         .or_else(|| self.names.borrow_mut().link(word))
                 };
                 open.alone = area.width == 0;
-                pane_cursor = open.render(at, frame.buffer_mut(), self.pane_keys, switch, file);
-                linked.extend(open.screen.link_cells(frame.buffer_mut()));
+                if let Some(pages) = &mut self.agent_page {
+                    open.area = at;
+                    pages.draw(
+                        at,
+                        frame.buffer_mut(),
+                        &self.bot,
+                        (!self.pane_keys).then_some(switch),
+                    );
+                } else {
+                    pane_cursor = open.render(at, frame.buffer_mut(), self.pane_keys, switch, file);
+                    linked.extend(open.screen.link_cells(frame.buffer_mut()));
+                }
                 // The line between them, as a split's.
                 if area.width > 0 {
                     let line = Rect {
@@ -28672,6 +28771,10 @@ impl App {
             if let Some(open) = &mut self.projects {
                 let page = history;
                 open.page = page;
+                open.view.beside = side.is_some();
+                if side.is_none() {
+                    open.side = Rect::default();
+                }
                 let lines = open
                     .view
                     .lines(page.width as usize, page.height as usize, now_ms());
@@ -29282,7 +29385,6 @@ impl App {
                 (footer.y, footer.x + at.start..footer.x + at.end, link)
             }));
         };
-        let look = look::Look::now();
         let drawn = terminal.draw(|frame| {
             paint(frame, &mut linked);
             // A link something was drawn over since, as a list over the
@@ -30876,7 +30978,7 @@ fn status_keys_for(watch: &Watch, folding: bool, picked: Option<&Picked>) -> Str
         true => "less",
         false => "more",
     };
-    said.key("m", more).esc(hint::Esc::Close).text()
+    said.key("m", more).inspect().esc(hint::Esc::Close).text()
 }
 
 #[cfg(test)]
@@ -37640,6 +37742,7 @@ mod tests {
         use crate::status::{Agents, Group, Listed};
         let client = calc_daemon().await;
         let listed = ["lead", "readme", "halves", "divide"].map(|name| Listed {
+            page: Default::default(),
             bot: format!("calc.{name}"),
             name: name.into(),
             title: String::new(),
@@ -48147,7 +48250,7 @@ mod tests {
         let watch = app.watch.as_ref().unwrap();
         assert_eq!(
             status_keys(watch, true, 80),
-            "↑↓ pick · enter open · 1–2 answer · →← fold · ctrl+f find · m more · esc close"
+            "↑↓ pick · enter open · 1–2 answer · →← fold · ctrl+f find · m more · i inspect · esc close"
         );
         // A number past its options answers nothing.
         app.key(key(KeyCode::Char('3'))).await;
@@ -51833,7 +51936,7 @@ mod tests {
         let watch = app.watch.as_ref().unwrap();
         assert_eq!(
             status_keys(watch, true, 80),
-            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · esc close"
+            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · i inspect · esc close"
         );
         let before = asked.load(Ordering::SeqCst);
         app.key(ctrl_f.clone()).await;
@@ -52121,7 +52224,7 @@ mod tests {
         assert!(app.pane.is_some() && !app.pane_keys);
         assert_eq!(
             status_keys(app.watch.as_ref().unwrap(), true, 80),
-            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · esc close"
+            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · i inspect · esc close"
         );
     }
 
