@@ -5261,13 +5261,21 @@ fn sh(
     environment: &[(String, String)],
     sandbox: Option<&Policy>,
     detached: bool,
-) -> Result<(tokio::process::Command, crate::sandbox::Ended)> {
-    let (mut process, ended) = match sandbox {
+) -> Result<(
+    tokio::process::Command,
+    crate::sandbox::Ended,
+    crate::sandbox::Handed,
+)> {
+    let (mut process, ended, handed) = match sandbox {
         Some(policy) => crate::sandbox::command(policy, shell_path(), args, detached)?,
         None => {
             let mut process = tokio::process::Command::new(shell_path());
             process.args(args);
-            (process, crate::sandbox::Ended::none())
+            (
+                process,
+                crate::sandbox::Ended::none(),
+                crate::sandbox::Handed::none(),
+            )
         }
     };
     let (removed, set) = shell_environment(registry, environment);
@@ -5285,7 +5293,7 @@ fn sh(
         process.env("AGENT_SOCKET", own);
     }
     process.current_dir(workspace);
-    Ok((process, ended))
+    Ok((process, ended, handed))
 }
 
 /// A detached command once started: its pid, which leads its session and
@@ -5410,7 +5418,7 @@ async fn spawn_detached(
         Some(_) => &["-c", RECORDS_EXIT, shell, command],
         None => &["-c", command],
     };
-    let (mut process, ended) = sh(
+    let (mut process, ended, handed) = sh(
         args,
         workspace,
         registry,
@@ -5445,7 +5453,9 @@ async fn spawn_detached(
         stopper.check()?;
     }
     let started = std::time::Instant::now();
-    let child = process.spawn().map_err(|e| not_started(e, workspace))?;
+    let child = handed
+        .spawn(&mut process)
+        .map_err(|e| not_started(e, workspace))?;
     // Its sandbox is held until it is gone, not only the command.
     drop(process);
     if let Some(held) = &mut held {
@@ -6073,7 +6083,7 @@ async fn shell(
     if *stopping.borrow_and_update() {
         return Err(not_started_by_shutdown());
     }
-    let (mut process, ended) = sh(
+    let (mut process, ended, handed) = sh(
         &["-c", command],
         workspace,
         registry,
@@ -6081,13 +6091,14 @@ async fn shell(
         sandbox,
         false,
     )?;
-    let child = process
+    process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let child = handed
+        .spawn(&mut process)
         .map_err(|e| not_started(e, workspace))?;
     // Its sandbox is held until it is gone, not only the command.
     drop(process);
@@ -6482,6 +6493,93 @@ mod tests {
         assert_eq!(ended.code, "daemon_paused");
         assert!(registry.stops.lock().unwrap().running.is_empty());
         assert!(!registry.stop(7));
+    }
+
+    /// A sandboxed command starts without copying the daemon's memory. A
+    /// fork would leave every page the daemon had written shared with the
+    /// child, and the daemon would take a page fault writing each again;
+    /// posix_spawn shares none, so writing them again takes almost none.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandboxed_command_starts_without_copying_the_daemons_memory() {
+        if crate::sandbox::available().is_err() {
+            return;
+        }
+        const PAGES: usize = 16 * 1024;
+        let size = PAGES * 4096;
+        // SAFETY: a private anonymous map of our own, written only below
+        // and unmapped at the end.
+        let memory = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        // SAFETY: on the map made above; small pages, so one fault a page.
+        unsafe { libc::madvise(memory, size, libc::MADV_NOHUGEPAGE) };
+        let write = |byte: u8| {
+            for page in 0..PAGES {
+                // SAFETY: inside the map made above.
+                unsafe { std::ptr::write_volatile((memory as *mut u8).add(page * 4096), byte) };
+            }
+        };
+        let faults = || {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: getrusage writes the struct it is given.
+            let asked = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+            assert_eq!(asked, 0);
+            // SAFETY: written by the call above.
+            unsafe { usage.assume_init() }.ru_minflt
+        };
+        write(1);
+        let workspace = std::env::temp_dir().join(format!("agent-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = std::fs::canonicalize(&workspace).unwrap();
+        let daemon = crate::sandbox::Daemon {
+            protected: agent_client::PROTECTED.map(String::from).to_vec(),
+            protected_existing: agent_client::PROTECTED_EXISTING.map(String::from).to_vec(),
+            ..crate::sandbox::Daemon::default()
+        };
+        let policy = Policy::new(
+            Some(crate::sandbox::Mode::WorkspaceWrite),
+            Some(&workspace),
+            &[],
+            false,
+            &daemon,
+        )
+        .unwrap()
+        .unwrap();
+        let registry = Registry::new("shell").unwrap();
+        let slot = registry.slot().await.unwrap();
+        let ran = shell(
+            "true",
+            &workspace,
+            None,
+            &registry,
+            &[],
+            Some(&policy),
+            None,
+            None,
+            None,
+            slot,
+        )
+        .await;
+        let before = faults();
+        write(2);
+        let taken = faults() - before;
+        // SAFETY: the map made above, no longer used.
+        unsafe { libc::munmap(memory, size) };
+        let _ = std::fs::remove_dir_all(&workspace);
+        ran.unwrap();
+        assert!(
+            taken < (PAGES / 4) as i64,
+            "{taken} faults writing {PAGES} pages again: started by fork"
+        );
     }
     #[test]
     fn an_answered_call_past_what_its_client_is_sent_is_refused() {
