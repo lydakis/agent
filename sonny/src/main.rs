@@ -12469,6 +12469,16 @@ impl App {
         if self.repaint_read.is_some() {
             return Ok(());
         }
+        // Read ahead before something newer was drawn, as a reply that came
+        // live meanwhile: read again, the rows kept, rather than drawn
+        // without it.
+        if (self.repaint_ready.as_ref())
+            .is_some_and(|read| read.nodes.last().copied().unwrap_or(read.after) < self.seen_node)
+        {
+            self.repaint_ready = None;
+            self.read_ahead_of_repaint();
+            return Ok(());
+        }
         let (after, every) = self.repaint_from();
         // The pages of older items above stay, as blank rows drawn again
         // as the view nears them: only the newest rows are drawn now.
@@ -52751,8 +52761,9 @@ mod tests {
         Arc<Client>,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicBool>,
     ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let said = |words: &str| {
             json!({"type": "message", "role": "assistant",
                 "content": [{"type": "output_text", "text": words}]})
@@ -52766,7 +52777,11 @@ mod tests {
             "2": {"type": "function_call", "name": "exec", "call_id": "b", "arguments": "{}"},
             "3": {"type": "function_call_output", "call_id": "b", "output": "done"},
             "4": said("Newest words."),
+            "5": said("Final words."),
         });
+        // Whether the final reply, node 5, was written yet.
+        let grown = Arc::new(AtomicBool::new(false));
+        let written = grown.clone();
         let continued = Arc::new(AtomicUsize::new(0));
         let asked_again = continued.clone();
         // How many of the next `history_nodes` reads fail.
@@ -52790,8 +52805,8 @@ mod tests {
                 match (asked["from"].as_i64(), asked["min_node"].as_i64()) {
                     (Some(_), _) => json!({"nodes": listed(&[3, 2, 1]), "next_from": null}),
                     (None, Some(min)) => {
-                        let nodes: Vec<i64> =
-                            [4, 3, 2, 1].into_iter().filter(|n| *n >= min).collect();
+                        let newest = if written.load(Ordering::SeqCst) { 5 } else { 4 };
+                        let nodes: Vec<i64> = (1..=newest).rev().filter(|n| *n >= min).collect();
                         json!({"nodes": listed(&nodes), "next_from": null})
                     }
                     (None, None) => json!({"nodes": listed(&[4]), "next_from": 3}),
@@ -52823,7 +52838,7 @@ mod tests {
             _ => json!({}),
         })
         .await;
-        (client, continued, listing_fails)
+        (client, continued, listing_fails, grown)
     }
 
     fn rows_with(app: &mut App, words: &str) -> usize {
@@ -52836,7 +52851,7 @@ mod tests {
     #[tokio::test]
     async fn an_older_page_cut_short_is_read_again_after_a_pause_and_drawn_once() {
         use std::sync::atomic::Ordering;
-        let (client, continued, _) = steps_failing_once_read(1).await;
+        let (client, continued, _, _) = steps_failing_once_read(1).await;
         let mut app = app(client.clone());
         app.width = 80;
         let page = read_gap(&client, "b", &[4], &[]).await;
@@ -52879,7 +52894,7 @@ mod tests {
     /// missing and nothing twice.
     #[tokio::test]
     async fn a_reconnect_cut_short_is_drawn_again_whole_after_a_pause() {
-        let (client, _, _) = steps_failing_once_read(1).await;
+        let (client, _, _, _) = steps_failing_once_read(1).await;
         let mut app = app(client.clone());
         app.width = 80;
         let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 30))).unwrap();
@@ -52909,11 +52924,12 @@ mod tests {
     }
 
     /// The repaint a page cut short asks for is read before the window is
-    /// cleared: while its reads fail the rows drawn stay, and once one
-    /// comes the conversation is drawn whole, once.
+    /// cleared: while its reads fail the rows drawn stay, a read older than
+    /// a reply drawn since is read again, and once one comes the
+    /// conversation is drawn whole, once.
     #[tokio::test]
     async fn a_repaint_whose_reads_fail_keeps_the_rows_until_one_comes() {
-        let (client, _, listing_fails) = steps_failing_once_read(1).await;
+        let (client, _, listing_fails, grown) = steps_failing_once_read(1).await;
         let mut app = app(client.clone());
         app.width = 80;
         let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 30))).unwrap();
@@ -52936,6 +52952,21 @@ mod tests {
             assert_eq!(app.repaint_at.is_some(), fails, "tried again after a pause");
             assert_eq!(rows_with(&mut app, "Newest words."), 1, "the rows stay");
         }
+        // The final reply comes after that read, before the repaint.
+        grown.store(true, std::sync::atomic::Ordering::SeqCst);
+        let live = read_conversation(&client, "b", 4, true).await.unwrap();
+        app.draw_since(live).await;
+        assert_eq!(rows_with(&mut app, "Final words."), 1);
+        // Read again rather than drawn without it, the rows kept.
+        app.repaint(&mut terminal).unwrap();
+        assert!(app.repaint_read.is_none() && app.repaint_ahead.is_some());
+        assert_eq!(rows_with(&mut app, "Final words."), 1, "the rows stay");
+        for _ in 0..400 {
+            if app.read_ahead_came() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         app.repaint(&mut terminal).unwrap();
         for _ in 0..400 {
             if app.repaint_came().await {
@@ -52944,7 +52975,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(app.repaint_at.is_none() && !app.short_read.get());
-        for words in ["Older words.", "Newest words.", "plan 1/2"] {
+        for words in ["Older words.", "Newest words.", "plan 1/2", "Final words."] {
             assert_eq!(
                 rows_with(&mut app, words),
                 1,
