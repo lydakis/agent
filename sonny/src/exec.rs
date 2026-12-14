@@ -4647,7 +4647,12 @@ mod tests {
             let write = Arc::new(tokio::sync::Mutex::new(write));
             let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
             let ready = format!("{ready}\n");
-            write.lock().await.write_all(ready.as_bytes()).await.unwrap();
+            write
+                .lock()
+                .await
+                .write_all(ready.as_bytes())
+                .await
+                .unwrap();
             let mut lines = tokio::io::BufReader::new(read).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let request: Value = serde_json::from_str(&line).unwrap();
@@ -4657,7 +4662,12 @@ mod tests {
                     go.acquire().await.unwrap().forget();
                     let result = json!({"failed": false, "output": request["name"]});
                     let reply = format!("{}\n", json!({"id": request["id"], "result": result}));
-                    write.lock().await.write_all(reply.as_bytes()).await.unwrap();
+                    write
+                        .lock()
+                        .await
+                        .write_all(reply.as_bytes())
+                        .await
+                        .unwrap();
                 });
             }
         });

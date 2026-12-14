@@ -339,7 +339,11 @@ impl Steps {
     /// at once.
     fn fly(&mut self, mut flight: Flight, wide: usize, asks: bool) -> Result<(Key, u64)> {
         let ask = &flight.ask;
-        let key: Key = (ask.turn, ask.call_id.as_str().into(), ask.step.as_str().into());
+        let key: Key = (
+            ask.turn,
+            ask.call_id.as_str().into(),
+            ask.step.as_str().into(),
+        );
         if self.flights.contains_key(&key) {
             self.refused += 1;
             return Err(Error::with(
@@ -509,7 +513,11 @@ impl Service {
         ask: StepAsk,
     ) -> Result<Value> {
         let (wide, store) = (self.registry.wide(turn::PARALLEL_CALLS), self.store.clone());
-        let key: Key = (ask.turn, ask.call_id.as_str().into(), ask.step.as_str().into());
+        let key: Key = (
+            ask.turn,
+            ask.call_id.as_str().into(),
+            ask.step.as_str().into(),
+        );
         let steps = &mut self.steps;
         if let Some(flight) = steps.flights.get_mut(&key)
             && flight.ask.bot == ask.bot
@@ -2574,7 +2582,13 @@ mod tests {
                 assert_eq!(got, want, "{phase:?} stopped by {cause:?}");
                 // Stopped by its call's end, its capture went with it.
                 if matches!(cause, Answered | Ended | LeftAnswered) {
-                    assert!(!bench.service.steps.captured.contains_key(&call_of(&bench.key)));
+                    assert!(
+                        !bench
+                            .service
+                            .steps
+                            .captured
+                            .contains_key(&call_of(&bench.key))
+                    );
                 }
                 // An ended step holds nothing.
                 if !matches!(got, Asking | Started) {
