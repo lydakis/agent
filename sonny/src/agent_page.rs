@@ -599,13 +599,14 @@ impl Pages {
             lines.push(Line::from(state));
         }
         lines.push(Line::default());
-        let label = |word: &str| Span::raw(format!(" {word:<8}")).dim();
+        let label = |word: &str| Span::raw(format!("{word:<8}")).dim();
         match &page.read {
             None => lines.push(Line::from(vec![Span::raw(" "), reading::sign(page.since)])),
             Some(Err(reason)) => lines.push(reading::failed(&row.name, reason)),
             Some(Ok(fields)) => {
                 if let Some(step) = &fields.step {
                     lines.push(Line::from(vec![
+                        Span::raw(" "),
                         label(if row.running { "now" } else { "was on" }),
                         Span::raw(step.clone()),
                     ]));
@@ -613,6 +614,7 @@ impl Pages {
                 for item in &fields.held {
                     picks.push((lines.len(), 1..width, Pick::Thread(item.thread.clone())));
                     lines.push(Line::from(vec![
+                        Span::raw(" "),
                         label("holds"),
                         Span::raw(item.title.clone()),
                         Span::raw(format!(" · {}", item.board)).dim(),
@@ -626,7 +628,8 @@ impl Pages {
             }
             let section = if page.lead() { "Tasks" } else { "Helpers" };
             lines.push(Line::from(vec![
-                Span::raw(format!(" {section}")).bold(),
+                Span::raw(" "),
+                Span::raw(section).bold(),
                 Span::raw(format!(" · {}", page.total)).dim(),
             ]));
             let room = height.saturating_sub(lines.len());

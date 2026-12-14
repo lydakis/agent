@@ -20520,15 +20520,17 @@ impl App {
                     .picked_link()
                     .and_then(|link| link.strip_prefix(screen::BUTTON))
                     .and_then(|s| s.strip_prefix("task/"))
-                && let Some(row) = self
+            {
+                let row = self
                     .margin
                     .agents()
                     .steps()
                     .find(|a| a.bot == bot)
-                    .map(status::Listed::page_row)
-            {
-                self.inspect_agent(agent_page::From::List, row);
-                return true;
+                    .map(status::Listed::page_row);
+                if let Some(row) = row {
+                    self.inspect_agent(agent_page::From::List, row);
+                    return true;
+                }
             }
             if pane.is_card()
                 && let Some(watch) = self.watch.as_ref().filter(|w| w.rows_shown())

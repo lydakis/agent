@@ -719,8 +719,10 @@ async fn item_5_the_list_can_still_name_a_done_task_without_another_read() {
         .rows
         .insert(crate::name_key(&child.name), (1, done));
     app.listed = Some(vec![child]);
-    app.margin
-        .set_agents(status::agents("Tally", &[lead.clone()]), &app.bot);
+    app.margin.set_agents(
+        status::agents("Tally", std::slice::from_ref(&lead)),
+        &app.bot,
+    );
     app.inspect_agent(From::List, lead);
     let page = &app.agent_page.as_ref().unwrap().page;
     assert_eq!(page.children[0].title, "Check the README examples");
