@@ -177,6 +177,12 @@ picking the main window's own agent goes back to the conversation, the
 pane put aside for Ctrl+]. A side
 chat keeps to its agent, and `/new` is for the main window only.
 
+When you open or switch chats, you can type or paste as soon as the
+destination appears. Messages fill in above your draft, newest page first.
+If you pressed Enter while the chat was loading, nothing was sent. Press
+Enter again when ready. Esc while reading the new chat cancels a switch
+without taking your new edits back to the previous agent.
+
 ![The pane after /switch tally.docs typed in it: its title docs ↗ with ← back, the docs task's conversation under it](../docs/sonny/pane-switch.png)
 
 ![shop.refunds clicked in shop.webhooks in the pane: refunds in its place, ‹ back to webhooks](../docs/sonny/pane-link-in-place.png)

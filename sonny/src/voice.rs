@@ -899,6 +899,13 @@ impl Voice {
         *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(self);
     }
 
+    /// F9 works even before this window can seed its conversation.
+    pub fn mute_left() {
+        if let Some(voice) = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            voice.mute(!voice.muted);
+        }
+    }
+
     /// Voice the window before left on, if any: this window's now.
     pub fn left() -> Option<Voice> {
         LEFT.lock().unwrap_or_else(|e| e.into_inner()).take()
