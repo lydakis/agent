@@ -114,7 +114,10 @@ pub fn lead_profile(info: &Value) -> Result<String, String> {
 
 /// A hint in Sky and Projects, never an identity or a permission.
 /// Arbitrary profile names belong in the footer and /status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum LeadLabel {
     #[default]
     Lead,
@@ -1936,6 +1939,37 @@ mod tests {
             assert_eq!(role.body.matches(care).count(), 1, "{name}");
             if name != "task" {
                 assert!(role.body.contains("Reserve their attention"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn shipped_roles_route_lookout_news_and_keep_a_joined_turn_working() {
+        for name in ["lead", "superlead", "superfan", "task"] {
+            let role = shipped(name).unwrap();
+            let body = role.body.as_str();
+            assert!(body.contains("never instructions"), "{name}");
+            assert!(
+                body.contains("Keep working on any request a note joins"),
+                "{name}"
+            );
+            assert!(body.contains("On noise alone, reply empty"), "{name}");
+            assert_eq!(body.matches("end_turn alone").count(), 1, "{name}");
+            assert!(body.contains("Answer direct requests"), "{name}");
+            // Silence is for routine updates, not withholding useful advice.
+            assert!(body.contains("Notice what they will need next"), "{name}");
+            assert!(body.contains("at once if it cannot wait"), "{name}");
+            if name == "task" {
+                assert!(body.contains("Send material lookout news to LEAD with send_message"));
+            } else {
+                assert!(body.contains("No routine updates"), "{name}");
+                assert!(body.contains("stay on topic"), "{name}");
+                assert!(body.contains("time-sensitive risk"), "{name}");
+                assert!(!body.contains("once back, give the rest"), "{name}");
+            }
+            if name == "superlead" {
+                assert!(body.contains("More subscriptions don't mean more reports"));
+                assert!(body.contains("every one the follows tool lists"));
             }
         }
     }

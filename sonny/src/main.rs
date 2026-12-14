@@ -263,7 +263,7 @@ fn tick_every(moving: bool, quiet: Duration) -> Duration {
 fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
     moving || !lively || drawn.is_none_or(|ago| ago >= IDLE_FRAME)
 }
-/// How much history a window reads before its first frame: about a
+/// How much history a window reads in its first batch: about a
 /// screenful, drawn at once; the pages above it are read beside the loop
 /// and drawn as they come ([`App::older`]), as on scrolling up.
 const HISTORY_ITEMS: u64 = OLDER_ITEMS;
@@ -400,79 +400,6 @@ fn let_screen_go() {
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     term::restore();
     let _ = disable_raw_mode();
-}
-
-/// A window's first frame at its start, drawn as soon as its agent is
-/// known and until the window draws whole: the composer on that agent,
-/// and the sign on the conversation's first row, its time counted past two
-/// seconds (the Rulebook's Reading). A window opened in another's place
-/// draws none: the window left stays whole until this one's first frame
-/// replaces it (the Rulebook's Reading, A chat that loads).
-struct Opening {
-    /// Cleared once the window draws: nothing draws the opening after.
-    live: Arc<std::sync::Mutex<bool>>,
-}
-
-impl Opening {
-    /// The opening on agent `name`, read since `since`: drawn now, and
-    /// again whenever its sign changes.
-    fn start(name: &str, since: Instant) -> Self {
-        let live = Arc::new(std::sync::Mutex::new(true));
-        draw_opening(name, since);
-        let (still, name) = (live.clone(), name.to_owned());
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep_until(reading::changes_at(since).into()).await;
-                let still = still.lock().unwrap_or_else(|e| e.into_inner());
-                if !*still {
-                    return;
-                }
-                draw_opening(&name, since);
-            }
-        });
-        Self { live }
-    }
-
-    /// The window draws from now: the opening is not drawn again.
-    fn end(&self) {
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    }
-}
-
-impl Drop for Opening {
-    fn drop(&mut self) {
-        self.end();
-    }
-}
-
-/// The opening's one frame (see [`Opening`]).
-fn draw_opening(name: &str, since: Instant) {
-    let Ok(mut terminal) = Terminal::new(frames::Backend::screen()) else {
-        return;
-    };
-    let _ = frames::frame(|| {
-        wipe(&mut terminal)?;
-        terminal.draw(|frame| opening(frame, name, since))?;
-        Ok(())
-    });
-}
-
-/// The opening drawn on `frame`: the sign where the conversation's first
-/// row goes, over the composer on agent `name`.
-fn opening(frame: &mut ratatui::Frame, name: &str, since: Instant) {
-    let area = frame.area();
-    if area.height < 6 || area.width < 20 {
-        return;
-    }
-    let row = |y: u16| Rect::new(0, y, area.width, 1);
-    let sign = Line::from(vec![Span::raw("  "), reading::sign(since)]);
-    frame.render_widget(Paragraph::new(sign), row(area.height - 5));
-    let composer = Line::from(vec![
-        Span::raw("  "),
-        Span::raw("› ").bold(),
-        Span::raw(format!("Message {}", spoken(name))).dim(),
-    ]);
-    frame.render_widget(Paragraph::new(composer), row(area.height - 3));
 }
 
 /// Into the alternate screen with the mouse, which Sonny owns while it
@@ -987,10 +914,6 @@ impl App {
             Some(mut kept) => {
                 kept.landed();
                 if !kept.projects.is_empty() {
-                    // A profile can change without its agent moving.
-                    for project in &mut kept.projects {
-                        project.role = Default::default();
-                    }
                     base = std::mem::take(&mut kept.projects);
                     view.set(base.clone(), now_ms());
                 }
@@ -1331,13 +1254,7 @@ impl App {
         if let Some(job) = open.job.take_if(|job| job.is_finished()) {
             set = true;
             match job.await {
-                Ok(Some(mut read)) => {
-                    // A job left under way on close predates this opening.
-                    if open.read_at.is_none() {
-                        for project in &mut read.projects {
-                            project.role = Default::default();
-                        }
-                    }
+                Ok(Some(read)) => {
                     open.base = read.projects.clone();
                     open.view.set(read.projects, now_ms());
                     open.view.set_gone(read.gone);
@@ -1702,7 +1619,7 @@ async fn read_projects(
     let mut was = std::mem::take(&mut state.each);
     // Whether a project was counted to another mark than it was kept with.
     let mut moved = false;
-    // Every project's mark, those counted again at every read among them:
+    // Every project's mark and role, those counted again at every read among them:
     // what the page showed, kept beside the store once it moves.
     let mut shown = std::hash::DefaultHasher::new();
     // Each agent under the lead it answers to, so a folder with two leads
@@ -1738,7 +1655,7 @@ async fn read_projects(
             .map(|bot| bot.name.as_str())
             .collect();
         let mark = project_mark(&theirs, &asking, &pinned, titled.as_deref());
-        std::hash::Hash::hash(&(&lead.name, mark), &mut shown);
+        std::hash::Hash::hash(&(&lead.name, mark, role), &mut shown);
         let keeps = !theirs
             .iter()
             .any(|agent| agent.running_turn.is_some() || agent.name == bot);
@@ -4624,11 +4541,7 @@ async fn run() -> Result<bool, String> {
         );
     }
     SIDE.store(options.side.is_some(), std::sync::atomic::Ordering::Relaxed);
-    let since = Instant::now();
-    // A window's start says it is reading (the Rulebook's Reading); one
-    // opened in another's place leaves that one whole until its own first
-    // frame (A chat that loads). A side chat opens on its window's
-    // alternate screen and an agent in another's pane draws there.
+    // A side chat and a task in a pane are drawn by another window.
     let ours = options.side.is_none() && !options.embedded;
     // What Sonny does as it starts, done once.
     if !held {
@@ -4738,8 +4651,8 @@ async fn run() -> Result<bool, String> {
         }
     }
     // The screen, the terminal asked what it draws, once: a window opened
-    // in another's place keeps them. Up as soon as the agent is known, so
-    // the window says it is reading while the rest is read. Let go above
+    // in another's place keeps them. Draw as soon as the agent is
+    // known, with its own composer ready to edit. Let go above
     // when the daemon had to be started, it is taken again.
     if !SCREEN_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         enable_raw_mode().map_err(|e| e.to_string())?;
@@ -4749,49 +4662,55 @@ async fn run() -> Result<bool, String> {
         keys_apart(true);
         own_screen(true);
     }
-    let opening = (ours && !held).then(|| Opening::start(&name, since));
-    // The daemon's `stats` names this window's connections by its agent.
-    let _ = client.label(&name).await;
-    // The person looks at it now: back, for it, if it was told they were
-    // away. Beside the window: only a lead that waits for its back note
-    // waits on the daemon, and the window never waits on it.
+    let mut terminal = Terminal::new(frames::Backend::screen()).map_err(|e| e.to_string())?;
+    let mut app = App::new(client.clone(), &name, options.clone());
+    app.stale = true;
+    app.project = project.clone();
+    app.restore_draft();
+    let (keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    app.typed_ahead = std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
+    tokio::spawn(read_keys(keys_tx));
+    // Follow before the snapshot: each item comes either in the page or
+    // as an event after it, with any overlap removed by node as usual.
+    let read = async {
+        let _ = client.label(&name).await;
+        let newest = follow_bot(&client, &name, opened).await?;
+        let caught = caught_up(&mut events).await;
+        let after = options.side.unwrap_or(0);
+        let (bot, page) = tokio::join!(
+            client.request("inspect", json!({"bot": name})),
+            read_conversation(&client, &name, after, after > 0),
+        );
+        Ok::<_, String>((newest, caught, bot.map_err(|e| e.to_string())?, page))
+    };
+    let (newest, caught, bot, page) = if ours {
+        let Some(result) = app.until_page(&mut terminal, &mut keys, read).await? else {
+            // Esc before the switch landed. Reopen the source with its
+            // original draft only, never the edits made here.
+            let command = app.cancelled_switch(&args());
+            *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = command;
+            if let Some(mut voice) = voice::Voice::left() {
+                voice.drop_held("going to another agent was stopped");
+                voice.leave();
+            }
+            return Ok(true);
+        };
+        result?
+    } else {
+        read.await?
+    };
+    app.inspected(&bot);
     if held {
         tokio::spawn(away::back(Some(name.clone())));
     }
-    // Everything after now arrives live; history is read from the bot's
-    // items instead of replayed events, so the replay is skipped. The bot
-    // and its newest page are read after that, together, so a turn that
-    // ended during the replay is seen as ended, and an item written after
-    // the page arrives as an event, not lost between the two. They are
-    // all the first frame waits on (the Rulebook's Reading, A chat that
-    // loads); the rest is read beside the window ([`App::open_beside`]).
-    let newest = follow_bot(&client, &name, opened).await?;
-    let caught = caught_up(&mut events).await;
-    let after = options.side.unwrap_or(0);
-    let (bot, page) = tokio::join!(
-        client.request("inspect", json!({"bot": name})),
-        read_conversation(&client, &name, after, after > 0),
-    );
-    let bot = bot.map_err(|e| e.to_string())?;
-    if options.side.is_none() && !options.embedded {
+    if ours {
         cleanup::by_default(&bot, &options.store, &options.socket);
-    }
-
-    let mut terminal = Terminal::new(frames::Backend::screen()).map_err(|e| e.to_string())?;
-    // A side chat opens on its window's alternate screen, still drawn on.
-    if !held && !ours {
-        let _ = wipe(&mut terminal);
-    }
-    let mut app = App::new(client, &name, &bot, options.clone());
-    if options.side.is_none() && !options.embedded {
         app.catchup = catchup::Tracker::open(
             &options.store,
             app.client.identity(),
             bot["bot_id"].as_i64(),
             &app.woken,
         );
-    }
-    if ours {
         app.auto_update = auto_update::Watch::new();
     }
     if replaced {
@@ -4801,11 +4720,7 @@ async fn run() -> Result<bool, String> {
         app.warnings
             .push(format!("the daemon was not replaced: {failed}"));
     }
-    // The opening, or the window this one opened in place of, stays on the
-    // screen until this one's first frame clears it and draws whole, in
-    // one update; **Projects** open on what the window before read.
-    app.stale = true;
-    app.opening = opening;
+    // Projects opens on what the window before read.
     if held {
         app.projects_kept = PROJECTS_LEFT
             .lock()
@@ -4970,7 +4885,6 @@ async fn run() -> Result<bool, String> {
     if options.side.is_none() {
         app.cache = cache_to_take(&bot);
     }
-    app.project = project;
     // Sonny's welcome heads a lead's conversation, though not a side chat.
     app.welcome = options.side.is_none();
     // The first lead opened since an upgrade tells the person what changed
@@ -5003,7 +4917,7 @@ async fn run() -> Result<bool, String> {
         app.notice = Some(said);
     }
     unopened.0 = None;
-    let result = app.main(&mut terminal, &mut events).await;
+    let result = app.main(&mut terminal, &mut events, keys).await;
     // What the window still reads beside it, no one will see: hung up,
     // the daemon drops those reads not yet started, rather than make the
     // next window's wait behind them.
@@ -7792,8 +7706,8 @@ type Preparing = tokio::task::JoinHandle<Result<Option<attach::Picture>, String>
 type Fetching = tokio::task::JoinHandle<Result<std::path::PathBuf, String>>;
 
 struct App {
-    /// The newest page, read with the agent before the window opened,
-    /// until it is drawn (or None, unread).
+    /// The newest page, read with the agent while the composer is
+    /// already on screen, until drawn (or None, unread).
     page: Option<Option<History>>,
     /// The running turn's start, not among those the follow read.
     unbegun: bool,
@@ -8226,8 +8140,8 @@ struct App {
     /// What the terminal shows may not be the frame last drawn, so the
     /// next draw writes every cell again.
     stale: bool,
-    /// The window's opening, drawn until this window's first frame.
-    opening: Option<Opening>,
+    /// The destination is editable, but the first page is not here yet.
+    opening: Option<Instant>,
     /// `/switch NAME` reading which agent it names, since the key: the
     /// window stays as it is meanwhile (the Rulebook's Reading, A chat
     /// that loads), and a list it opens instead reads from the key.
@@ -10391,31 +10305,26 @@ impl Fleet {
 }
 
 impl App {
-    fn new(client: Arc<Client>, bot: &str, record: &Value, options: Options) -> Self {
+    fn new(client: Arc<Client>, bot: &str, options: Options) -> Self {
         let paused = Some(client.paused().clone()).filter(|pause| pause.is_object());
-        let model = format!(
-            "{}/{}",
-            record["provider"].as_str().unwrap_or("?"),
-            record["model"].as_str().unwrap_or("?")
-        );
         let pins = pinned::Pins::new(&options.store);
         Self {
             pins,
             client,
             bot: bot.to_owned(),
             project: None,
-            workspace: record["workspace"].as_str().unwrap_or("").to_owned(),
+            workspace: String::new(),
             place: place::Place::default(),
             place_job: None,
             tab_job: None,
             window_used: Default::default(),
             catchup: Default::default(),
             place_read: None,
-            model,
-            effort: record["effort"].as_str().map(str::to_owned),
+            model: "?/?".into(),
+            effort: None,
             boost: None,
-            speed: speed(record),
-            speeds_set: agent_client::speeds_set(&record["settings"]),
+            speed: None,
+            speeds_set: Vec::new(),
             listed_speeds: Value::Null,
             context: None,
             window: None,
@@ -10434,15 +10343,7 @@ impl App {
             streamed: false,
             live_item: None,
             ahead: std::collections::VecDeque::new(),
-            running: record["running_turn"].as_i64().map(|turn| Running {
-                turn,
-                started: Instant::now(),
-                phase: "Working".into(),
-                note: false,
-                effort: None,
-                acted: true,
-                paced: None,
-            }),
+            running: None,
             calls: HashMap::new(),
             approvals: Vec::new(),
             rest: None,
@@ -10475,16 +10376,12 @@ impl App {
             task_asks_read: None,
             hub_asks: 0,
             follows: Follows::default(),
-            own_closed: resolved::closed(record),
+            own_closed: false,
             own_asks_unread: false,
             closed_unpinned: false,
             kept: Kept::default(),
             task_needs: Default::default(),
-            reactions_key: record["bot_id"].as_i64().map(|id| {
-                let store =
-                    std::fs::canonicalize(&options.store).unwrap_or_else(|_| options.store.clone());
-                reactions::key(&store, id)
-            }),
+            reactions_key: None,
             chatting: false,
             asked: None,
             following: true,
@@ -10566,7 +10463,7 @@ impl App {
             finding: None,
             react_to: None,
             profile: Default::default(),
-            made_profile: record["profile"].as_str().map(str::to_owned),
+            made_profile: None,
             role: served::Role::TASK,
             bot_reactions: Vec::new(),
             react_calls: HashMap::new(),
@@ -10583,7 +10480,7 @@ impl App {
             answers_in_line: Vec::new(),
             sent_in_line: HashMap::new(),
             in_line_since: None,
-            compact_next: record["compaction_requested"] == true,
+            compact_next: false,
             repaint: false,
             stale: false,
             opening: None,
@@ -10721,22 +10618,16 @@ impl App {
             gating_sent: 0,
             cache: None,
             pace: None,
-            tools: record["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-            mode: approvals::mode(record),
-            state: state::of(record, bot),
+            tools: Vec::new(),
+            mode: None,
+            state: None,
             env: None,
             choosing: None,
             rows: Vec::new(),
             reviewing: std::collections::HashSet::new(),
             denials: Vec::new(),
             approving: None,
-            gating: approvals::refresh(record),
+            gating: None,
             spread: None,
             last_reply: Arc::default(),
             reply_workspace: String::new(),
@@ -10777,19 +10668,183 @@ impl App {
         }
     }
 
+    /// Only the name is known at the first draw. Fill in this same
+    /// window once inspection returns, without replacing its composer.
+    fn inspected(&mut self, record: &Value) {
+        self.refresh(record, true);
+        self.running = record["running_turn"].as_i64().map(|turn| Running {
+            turn,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: true,
+            paced: None,
+        });
+        self.own_closed = resolved::closed(record);
+        self.reactions_key = record["bot_id"].as_i64().map(|id| {
+            let store = std::fs::canonicalize(&self.options.store)
+                .unwrap_or_else(|_| self.options.store.clone());
+            reactions::key(&store, id)
+        });
+        self.made_profile = record["profile"].as_str().map(str::to_owned);
+        self.tools = record["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        self.state = state::of(record, &self.bot);
+        self.gating = approvals::refresh(record);
+    }
+
+    /// Paint the actual destination before polling its first read. While
+    /// it is out only the editor has the keys: never a command, a send,
+    /// an approval or an answer to a question not yet on screen.
+    async fn until_page<T>(
+        &mut self,
+        terminal: &mut Terminal<impl Drawn>,
+        keys: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+        read: impl std::future::Future<Output = T>,
+    ) -> Result<Option<T>, String> {
+        let since = Instant::now();
+        self.opening = Some(since);
+        let mut ahead = std::mem::take(&mut self.typed_ahead);
+        let mut failures = 0;
+        tokio::pin!(read);
+        loop {
+            for event in ahead.drain(..) {
+                if self.opening_key(event) {
+                    return Ok(None);
+                }
+            }
+            match self.draw(terminal) {
+                Ok(()) => failures = 0,
+                Err(_) if failures < DRAW_ATTEMPTS => {
+                    self.stale = true;
+                    failures += 1;
+                    tokio::time::sleep(DRAW_EVERY).await;
+                    continue;
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            tokio::select! {
+                biased;
+                page = &mut read => {
+                    // Include Esc or Enter in the same burst as the read.
+                    for _ in 0..keys.len() {
+                        let Ok(event) = keys.try_recv() else { break };
+                        if self.opening_key(event) {
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(Some(page));
+                }
+                Some(key) = keys.recv() => {
+                    ahead.push(key);
+                    for _ in 0..keys.len() {
+                        let Ok(event) = keys.try_recv() else { break };
+                        ahead.push(event);
+                    }
+                }
+                _ = tokio::time::sleep_until(reading::changes_at(since).into()) => {}
+            }
+        }
+    }
+
+    /// Edit this window's own prompt in place. Esc cancels a switch;
+    /// a first message already explicitly submitted with /new is not a
+    /// switch to an existing agent and cannot be recalled by this key.
+    fn opening_key(&mut self, event: Event) -> bool {
+        match event {
+            Event::Reply(reply) => term::heard(&reply),
+            Event::Resize(..) => self.stale = true,
+            Event::FocusGained => self.kept.focused = Some(true),
+            Event::FocusLost => self.kept.focused = Some(false),
+            Event::Paste(text) => {
+                self.input
+                    .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc
+                        if self.opening.is_some()
+                            && self.options.before.is_some()
+                            && !self.options.reopened
+                            && self.options.send.is_none() =>
+                    {
+                        return true;
+                    }
+                    KeyCode::F(9) if key.kind == KeyEventKind::Press => {
+                        if self.voice.is_some() {
+                            self.voice_mute();
+                        } else {
+                            voice::Voice::mute_left();
+                        }
+                    }
+                    KeyCode::Char(c) if is_letter(&Event::Key(key)) && !c.is_control() => {
+                        self.input.insert(c.encode_utf8(&mut [0; 4]))
+                    }
+                    KeyCode::Backspace if ctrl || alt => self.input.delete_word(),
+                    KeyCode::Backspace => self.input.backspace(),
+                    KeyCode::Delete => self.input.delete(),
+                    KeyCode::Left if ctrl || alt => self.input.word_left(),
+                    KeyCode::Right if ctrl || alt => self.input.word_right(),
+                    KeyCode::Left => self.input.left(),
+                    KeyCode::Right => self.input.right(),
+                    KeyCode::Home => self.input.home(),
+                    KeyCode::End => self.input.end(),
+                    KeyCode::Char('u') if ctrl => self.input.delete_to_start(),
+                    KeyCode::Char('w') if ctrl => self.input.delete_word(),
+                    KeyCode::Char('j') if ctrl => self.input.insert("\n"),
+                    KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        self.input.insert("\n");
+                    }
+                    KeyCode::Enter if !self.input.is_empty() => {
+                        self.notice = Some("not sent yet".into());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    // An upgrade or ctrl+6 can bring a draft. Restore it before
+    // accepting any edits, not over what was typed during the read.
+    fn restore_draft(&mut self) {
+        if let Some(file) = &self.options.draft
+            && let Ok(draft) = std::fs::read_to_string(file)
+        {
+            let (text, pictures) = attach::undraft(&draft);
+            self.input.set(&text);
+            self.pictures = pictures;
+            self.quotes = undrafted_quotes(&draft);
+        }
+    }
+
+    fn cancelled_switch(&self, given: &[String]) -> Vec<String> {
+        let before = self.options.before.as_deref().expect("switch has a source");
+        let mut command = reopen_from(given, before);
+        if let Some(place) = &self.options.window_place {
+            command.extend(["--window-place".into(), place.clone()]);
+        }
+        if let Some(file) = &self.options.draft {
+            command.extend(["--draft-file".into(), file.display().to_string()]);
+        }
+        command
+    }
+
     async fn main(
         &mut self,
         terminal: &mut Terminal<impl Drawn>,
         events: &mut Events,
+        keys: tokio::sync::mpsc::UnboundedReceiver<Event>,
     ) -> Result<(), String> {
-        // Keys are read from the start: what is typed before the first
-        // frame is typed ahead ([`App::typed_ahead`]), as is what was
-        // typed while the window before went to this agent, first.
-        let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
-        self.typed_ahead =
-            std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
-        self.voice_comes();
-        tokio::spawn(read_keys(keys_tx));
         term::laid_out().await;
         let _ = terminal.autoresize();
         self.width = terminal.size().map(|s| s.width as usize).unwrap_or(80);
@@ -10813,12 +10868,9 @@ impl App {
             });
         }
         self.open_on_picked();
-        // The newest page, read with the agent before the window: drawn
-        // now, so the first frame holds the conversation.
-        match self.page.take() {
-            Some(Some(history)) => self.draw_since(history).await,
-            Some(None) => {}
-            None => self.history().await,
+        self.first_page().await;
+        if let Some(file) = self.options.draft.take() {
+            let _ = std::fs::remove_file(file);
         }
         // What the first frame does not wait on, read beside the window
         // and each applied where it shows once in (the Rulebook's
@@ -10827,17 +10879,6 @@ impl App {
         self.open_beside();
         self.start_beside();
         self.configure();
-        // What was typed in the window this one reopened from, after an
-        // update: back in the composer, unsent.
-        if let Some(file) = self.options.draft.take() {
-            if let Ok(draft) = std::fs::read_to_string(&file) {
-                let (text, pictures) = attach::undraft(&draft);
-                self.input.set(&text);
-                self.pictures = pictures;
-                self.quotes = undrafted_quotes(&draft);
-            }
-            let _ = std::fs::remove_file(&file);
-        }
         if let Some(said) = updated_notice(&self.options) {
             self.notice = Some(said);
         }
@@ -10914,7 +10955,10 @@ impl App {
         // tick later: what is read beside the loop (the footer's count,
         // the pane's agents) starts as the window opens.
         self.woken.notify_one();
-        self.typed_before_drawn(&mut keys);
+        let mut landing = self.opening.take().is_some();
+        if !landing {
+            self.typed_before_drawn(&mut keys);
+        }
         loop {
             let due = drawn.is_none_or(|at| at.elapsed() >= DRAW_EVERY);
             let wanted = keyed || changed || self.quit;
@@ -10930,8 +10974,24 @@ impl App {
                         failed_draws += 1;
                         self.stale = true;
                         changed = true;
+                        if landing {
+                            tokio::time::sleep(DRAW_EVERY).await;
+                            continue;
+                        }
                     }
                     Err(error) => return Err(error.to_string()),
+                }
+                if std::mem::take(&mut landing) {
+                    // Input from setup or a retry of the first populated
+                    // frame is still editing, never authority to send.
+                    for _ in 0..keys.len() {
+                        let Ok(event) = keys.try_recv() else { break };
+                        self.opening_key(event);
+                        keyed = true;
+                    }
+                    if keyed {
+                        continue;
+                    }
                 }
             }
             // Older items are read beside the loop and drawn above the view
@@ -15504,11 +15564,18 @@ impl App {
                 None => return,
             },
         };
-        let running = listed.iter().any(|bot| bot.running_turn.is_some());
         let moved = changes.moved;
+        // Only a runner carried over from the previous count can need
+        // another read. The snapshot and the rows read by name below
+        // already include the head, even for a closed agent still running.
+        // Events after take() stay with the follow for the next count.
+        let refresh_running = !whole
+            && listed
+                .iter()
+                .any(|bot| bot.running_turn.is_some() && !moved.contains(&bot.name));
         if !whole
             && moved.is_empty()
-            && !running
+            && !refresh_running
             && self.counted_local == Some(local)
             && self.counted_needs == needs_at
         {
@@ -15573,7 +15640,7 @@ impl App {
                 };
                 moved_rows(&mut listed, &moved, rows, &mut kept_mark);
             }
-            if running {
+            if refresh_running {
                 let ask = json!({"name": scope.glob, "active": true, "limit": 256});
                 let Ok(rows) = standing::every(&client, ask).await else {
                     return Some(failed((latest, seen)));
@@ -19948,7 +20015,8 @@ impl App {
     fn menu(&self) -> Vec<(&'static str, &'static str, Vec<usize>)> {
         // A command brought back with Up is walked past, not picked; a
         // new agent's first message is words as written.
-        if !self.input.starts_with('/')
+        if self.opening.is_some()
+            || !self.input.starts_with('/')
             || self.input.contains(char::is_whitespace)
             || self.menu_shut.as_deref() == Some(&self.input[..])
             || self.recall.showing(&self.input)
@@ -24554,6 +24622,17 @@ impl App {
     /// Voice the window before had on, this window's agent's now: the
     /// voice model is told so once this agent's conversation is read for
     /// it, and the composer names who it talks to.
+    /// The newest page, read while the person can already type, goes
+    /// first: [`App::voice_seed`] reads up to what is drawn.
+    async fn first_page(&mut self) {
+        match self.page.take() {
+            Some(Some(history)) => self.draw_since(history).await,
+            Some(None) => {}
+            None => self.history().await,
+        }
+        self.voice_comes();
+    }
+
     fn voice_comes(&mut self) {
         if let Some(mut voice) = voice::Voice::left() {
             voice.reply = None;
@@ -27918,13 +27997,7 @@ impl App {
     /// (cleared first); every frame shown whole, or not written at all
     /// when it changes nothing ([`frames`]).
     fn draw(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
-        // From the first frame, the window draws itself.
-        if let Some(opening) = self.opening.take() {
-            opening.end();
-        }
-        // Gone to another agent: the screen stays as the key found it
-        // until that agent's window replaces it in one update (the
-        // Rulebook's Reading, A chat that loads).
+        // Do not draw another source frame over the destination.
         if self.switch_to.is_some() {
             return Ok(());
         }
@@ -27946,15 +28019,18 @@ impl App {
                     .as_ref()
                     .is_some_and(|pane| pane.is_card() && !pane.sheet && !pane.area.is_empty());
         }
-        self.catchup.finish(result.is_ok());
+        self.catchup
+            .finish(self.opening.is_none() && result.is_ok());
         result
     }
 
     fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
-        used::asking(&self.bot, !self.asks.is_empty());
-        self.tell_status();
+        if self.opening.is_none() {
+            used::asking(&self.bot, !self.asks.is_empty());
+            self.tell_status();
+        }
         self.fold_written();
         self.show_asked();
         self.margin_back();
@@ -29084,7 +29160,8 @@ impl App {
             }
             // The normal conversation only. Pickers painting over it have
             // returned above; a pane, preview or launch is not attention.
-            if menu.is_empty()
+            if self.opening.is_none()
+                && menu.is_empty()
                 && self.projects.is_none()
                 && !self.pane_keys
                 && self.zen.is_none()
@@ -29389,7 +29466,8 @@ impl App {
             // Where the keys are, while nothing else is asked: the way out
             // to every project, then the keys. Too long, `← projects` goes
             // first.
-            if answering.is_none()
+            if self.opening.is_none()
+                && answering.is_none()
                 && self.quotes.is_empty()
                 && self.asks.is_empty()
                 && self.react_to.is_none()
@@ -29490,6 +29568,13 @@ impl App {
     /// The status row as [`App::status_row`] says, its parts given way
     /// to `width` but not yet cut to it.
     fn status_parts(&self, width: usize) -> Line<'static> {
+        if let Some(since) = self.opening {
+            return self
+                .notice
+                .clone()
+                .map(Line::from)
+                .unwrap_or_else(|| reading::line(since));
+        }
         // Upgraded under it, the window reconnects no more: reopening it
         // is all there is to do, and the row says so alone.
         if self.upgraded {
@@ -29817,6 +29902,11 @@ impl App {
     /// do; what failed in the background `/background`.
     fn footer(&self, width: usize) -> (Line<'static>, Vec<(std::ops::Range<u16>, &'static str)>) {
         use footer::{Item, Slot};
+        if self.opening.is_some() {
+            // Keep the recipient visible after the first edit. Do not
+            // invent a model, a mode or a folder before inspection.
+            return (Line::from(self.bot.clone()).dim(), Vec::new());
+        }
         let mut items = Vec::new();
         // Voice first, while it is on: its meter while the microphone is
         // open, a word while it is shut ([`voice::Voice::footer`]). It
@@ -32905,7 +32995,9 @@ mod tests {
             before: None,
             by_setting: false,
         };
-        App::new(client, "b", &json!({"name": "b"}), options)
+        let mut app = App::new(client, "b", options);
+        app.inspected(&json!({"name": "b"}));
+        app
     }
 
     #[tokio::test]
@@ -35445,6 +35537,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_footer_reads_a_runner_once_per_count_and_keeps_changes_during_the_read() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = calls.clone();
+        let running = json!({"name": "shop.lead", "bot_id": 1,
+            "running_turn": 2, "status": "running"});
+        let replies = [
+            json!({"bots": [{"name": "shop.lead", "bot_id": 1,
+                "last": {"turn": 2, "status": "completed"}}]}),
+            json!({"bots": [{"name": "shop.lead", "bot_id": 3,
+                "running_turn": 1, "status": "running"}]}),
+            json!({"bots": []}),
+            json!({"error": "store_busy", "detail": "try again"}),
+        ]
+        .into_iter();
+        let replies = std::sync::Mutex::new(replies);
+        let client = daemon_answering(move |ask| match ask["op"].as_str() {
+            Some("bots") => {
+                asked.lock().unwrap().push(ask.clone());
+                if ask["names"].is_array() {
+                    replies.lock().unwrap().next().unwrap()
+                } else if ask["active"] == true {
+                    json!({"bots": []})
+                } else {
+                    json!({"bots": [running]})
+                }
+            }
+            Some("approvals") => json!({"approvals": []}),
+            _ => json!({}),
+        })
+        .await;
+        let scratch = agent_client::test_home::Scratch::new().unwrap();
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        app.options.store = scratch.path().join("state.sqlite");
+        let take = || std::mem::take(&mut *calls.lock().unwrap());
+        fn heard(app: &mut App, kind: &str) {
+            let event = json!({"event": kind, "bot": "shop.lead", "following": "shop.*"});
+            assert!(app.follower.as_mut().unwrap().heard(&event));
+        }
+        async fn count(app: &mut App, during: Option<&str>) {
+            app.counted_at = None;
+            app.count_agents().await;
+            if let Some(kind) = during {
+                heard(app, kind);
+            }
+            while !app.counting.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            app.count_agents().await;
+        }
+        app.count_agents().await;
+        snapshot_in(&mut app).await;
+        count(&mut app, Some("turn_finished")).await;
+        assert_eq!(app.counts.as_ref().unwrap().working, 1);
+        let first = take();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0]["active"].is_null());
+
+        // Idle by name; the next event arrived after the count took its changes.
+        count(&mut app, Some("created")).await;
+        assert_eq!(app.counts.as_ref().unwrap().idle, 1);
+        let second = take();
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0]["names"], json!(["shop.lead"]));
+        count(&mut app, None).await;
+        assert_eq!(app.listed.as_ref().unwrap()[0].bot_id, Some(3));
+        assert_eq!(app.counts.as_ref().unwrap().working, 1);
+        assert_eq!(take().len(), 1);
+
+        // A successful missing row removes it. A failed read instead
+        // drops the follow so the next count takes a new snapshot.
+        heard(&mut app, "deleted");
+        count(&mut app, None).await;
+        assert!(app.listed.as_ref().unwrap().is_empty());
+        assert_eq!(take().len(), 1);
+        heard(&mut app, "created");
+        count(&mut app, None).await;
+        assert!(app.follower.is_none());
+        assert_eq!(take().len(), 1);
+        app.counted_at = None;
+        app.count_agents().await;
+        snapshot_in(&mut app).await;
+        count(&mut app, None).await;
+        assert_eq!(app.counts.as_ref().unwrap().working, 1);
+        assert_eq!(take().len(), 1);
+    }
+
+    #[tokio::test]
     async fn the_footer_counts_as_status_does_and_reads_again_only_on_a_change() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let row = |ended: bool| match ended {
@@ -35531,12 +35711,12 @@ mod tests {
         assert!(!app.kept_rows.rows.contains_key(&name_key("shop.fix.help")));
         let taken =
             |reads: &Arc<std::sync::Mutex<Vec<Value>>>| std::mem::take(&mut *reads.lock().unwrap());
-        // Only the running agents' rows were read again, never the project.
-        let read = taken(&reads);
-        assert!(read.iter().all(|ask| ask["active"] == true), "{read:?}");
-        // Nothing moved: the running rows again, and no more.
+        // The snapshot included both runners. The next count refreshes them.
+        assert!(taken(&reads).is_empty());
         counted(&mut app).await;
-        assert!(taken(&reads).iter().all(|ask| ask["active"] == true));
+        let read = taken(&reads);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0]["active"], true);
         // The task's turn ended: its row is read by name, and counted at rest.
         ended.store(true, Ordering::SeqCst);
         app.follower.as_ref().unwrap().moved("shop.fix");
@@ -35546,6 +35726,8 @@ mod tests {
             read.iter().any(|ask| ask["names"] == json!(["shop.fix"])),
             "{read:?}"
         );
+        // The helper still runs and was not among the named rows.
+        assert!(read.iter().any(|ask| ask["active"] == true), "{read:?}");
         assert_eq!(app.counts, Some(counts(0, 0, 2)));
         // A history read that failed keeps no mark: the next count reads
         // again, and once it reads whole, keeps it.
@@ -37613,10 +37795,18 @@ mod tests {
             ..Default::default()
         })];
         let mut state = ProjectsState::default();
-        for (profile, label) in [
-            ("superfan", "Efficiency  superfan"),
-            ("superlead", "Efficiency  superlead"),
-            ("custom", "Efficiency"),
+        for (profile, label, role) in [
+            (
+                "superfan",
+                "Efficiency  superfan",
+                project::LeadLabel::Superfan,
+            ),
+            (
+                "superlead",
+                "Efficiency  superlead",
+                project::LeadLabel::Superlead,
+            ),
+            ("custom", "Efficiency", project::LeadLabel::Lead),
         ] {
             std::fs::write(
                 home.join(".agents/project.toml"),
@@ -37647,6 +37837,9 @@ mod tests {
             if let Some(writing) = state.writing.take() {
                 writing.await.unwrap();
             }
+            // The next page, in any window, shows the role at once.
+            let (_, shown, _) = take_projects(&store, client.identity());
+            assert_eq!(shown[0].role, role);
         }
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -50499,7 +50692,9 @@ mod tests {
         // finds it done.
         let record = json!({"name": "b", "closed_ms": 1, "running_turn": 3});
         let options = std::mem::replace(&mut open.options, app(client.clone()).options);
-        assert!(App::new(client, "b", &record, options).own_closed);
+        let mut app = App::new(client, "b", options);
+        app.inspected(&record);
+        assert!(app.own_closed);
     }
 
     #[tokio::test]
@@ -57041,6 +57236,11 @@ mod tests {
         );
     }
 
+    /// Held by a test that hands a voice on through the one slot a
+    /// leaving window keeps it in ([`voice::Voice::left`]), from the hand
+    /// off to the take, so tests running beside it never take its voice.
+    static VOICE_LEFT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// `/voice` over a helper of the test's own: what the window reads
     /// from it, and what it writes to it.
     fn mock_voice() -> (
@@ -57098,6 +57298,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_voice_call_that_sends_is_told_whether_it_went_once_it_did() {
+        let _left = VOICE_LEFT.lock().await;
         let client = daemon_answering(|request| match request["op"].as_str() {
             Some("submit") => {
                 json!({"error": "bot_not_found", "detail": "shop.lead is closing"})
@@ -58637,7 +58838,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_voice_carried_to_the_next_agent_starts_with_its_conversation() {
+        let _left = VOICE_LEFT.lock().await;
+        // The agent the window goes to already has a typed exchange.
+        let said = |role: &str, kind: &str, text: &str| json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]});
+        let history = vec![
+            (2, 1, said("assistant", "output_text", "All 40 tests pass.")),
+            (1, 1, said("user", "input_text", "Run the tests")),
+        ];
+        let client =
+            daemon_answering(move |asked| history_read(&history, asked).unwrap_or_default()).await;
+        let (voice, mut hears, _says) = mock_voice();
+        let mut left = app(client.clone());
+        left.bot = "shop.lead".into();
+        left.voice = Some(voice);
+        left.voice_leaves();
+        let mut next = app(client);
+        next.bot = "shop.fix".into();
+        next.first_page().await;
+        assert_eq!(next.seen_node, 2);
+        while !next.voice_seed.as_ref().unwrap().is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        next.voice_seeded().await;
+        let name = told(&mut hears).await;
+        assert_eq!(name["type"], "name");
+        let context = name["context"].as_str().unwrap();
+        assert!(
+            context.contains("Run the tests") && context.contains("All 40 tests pass."),
+            "{context}"
+        );
+    }
+
+    #[tokio::test]
     async fn voice_stays_on_across_a_switch_and_talks_to_the_next_agent() {
+        let _left = VOICE_LEFT.lock().await;
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
         let client = daemon_answering(move |request| {
