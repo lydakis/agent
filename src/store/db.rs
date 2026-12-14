@@ -1,5 +1,6 @@
 mod message_pairs;
 
+use super::history_index::{Moment, race};
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
 /// its length) unpacked, a plain one as it is. `unpacked!(n)` reads the
@@ -10875,7 +10876,7 @@ impl Database {
                 (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
         ))?;
         // Nodes the index reaches are searched in it.
-        let indexed = match super::history_index::query(query) {
+        let mut indexed = match super::history_index::query(query) {
             Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
             None => None,
         };
@@ -10909,26 +10910,41 @@ impl Database {
                 }
             }
             let (id, turn, size, _) = piece.pop_front().expect("a piece has its nodes");
-            if let Some((fts, to)) = &indexed
+            if let Some((_, to)) = &indexed
                 && id <= *to
                 && let Some(head) = head
             {
                 if let Some(snapshot) = snapshot.take() {
                     search_piece(snapshot)?;
                 }
-                return self.search_indexed(
-                    name,
-                    query,
-                    fts,
-                    head,
-                    before,
-                    skipping,
-                    id,
-                    matches,
-                    found,
-                    looks,
-                    (&mut contains, &mut reading),
-                );
+                // The index is read in one snapshot from here, with how far
+                // it reaches: one built again since `to` was read (another
+                // layout, or a store put back) may not hold this node yet,
+                // and the walk goes on in that snapshot instead.
+                race(Moment::HandingOff);
+                let read = self.conn.unchecked_transaction()?;
+                if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| id <= now)
+                    && let Some((fts, _)) = &indexed
+                {
+                    race(Moment::Asking);
+                    let searched = self.search_indexed(
+                        name,
+                        query,
+                        fts,
+                        head,
+                        before,
+                        skipping,
+                        id,
+                        matches,
+                        found,
+                        looks,
+                        (&mut contains, &mut reading),
+                    );
+                    read.commit()?;
+                    return searched;
+                }
+                snapshot = Some(read);
+                indexed = None;
             }
             if skipping {
                 if let Some(turn) = turn
@@ -29327,16 +29343,17 @@ mod tests {
         assert_eq!(db.inspect_id(7).unwrap_err().code, "bot_not_found");
     }
 
-    /// A search through the history index that stops after looking at a
-    /// few of the nodes it names (most of them another bot's) goes on from
-    /// a turn's start, and its pages hold what the walk's pages hold, in
-    /// order, whatever the index's lag.
-    #[test]
-    fn an_indexed_search_that_stops_early_misses_and_repeats_nothing() {
-        let dir = std::env::temp_dir().join(format!("agent-index-pages-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.sqlite");
+    /// A store at `state.sqlite` in a private folder of its own, kept
+    /// while the [`Scratch`](agent_client::test_home::Scratch) is: a lead
+    /// whose every third turn holds "needle" twice, and a busy bot whose
+    /// every turn holds it.
+    fn needles() -> (
+        agent_client::test_home::Scratch,
+        std::path::PathBuf,
+        Database,
+    ) {
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let path = root.path().join("state.sqlite");
         let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
         let tools = vec!["read".to_owned()];
@@ -29399,19 +29416,31 @@ mod tests {
                 writer.finish(turn, None).unwrap();
             }
         }
-        let pages = |db: &Database, own: bool, looks: usize| -> (Vec<Value>, usize) {
-            let (mut all, mut pages, mut before) = (Vec::new(), 0, None);
-            loop {
-                let page = db.search("lead", "needle", before, own, looks).unwrap();
-                pages += 1;
-                all.extend(page["matches"].as_array().unwrap().iter().cloned());
-                match page["next_before"].as_i64() {
-                    Some(next) => before = Some(next),
-                    None => return (all, pages),
-                }
+        (root, path, writer)
+    }
+
+    /// Every page of the lead's search for "needle", and how many pages.
+    fn search_pages(db: &Database, own: bool, looks: usize) -> (Vec<Value>, usize) {
+        let (mut all, mut pages, mut before) = (Vec::new(), 0, None);
+        loop {
+            let page = db.search("lead", "needle", before, own, looks).unwrap();
+            pages += 1;
+            all.extend(page["matches"].as_array().unwrap().iter().cloned());
+            match page["next_before"].as_i64() {
+                Some(next) => before = Some(next),
+                None => return (all, pages),
             }
-        };
-        let walked = pages(&writer, false, usize::MAX);
+        }
+    }
+
+    /// A search through the history index that stops after looking at a
+    /// few of the nodes it names (most of them another bot's) goes on from
+    /// a turn's start, and its pages hold what the walk's pages hold, in
+    /// order, whatever the index's lag.
+    #[test]
+    fn an_indexed_search_that_stops_early_misses_and_repeats_nothing() {
+        let (_root, path, writer) = needles();
+        let walked = search_pages(&writer, false, usize::MAX);
         assert_eq!(walked.0.len(), 20);
         let indexer = super::super::history_index::Indexer::open(&path).unwrap();
         while indexer.step().unwrap() {}
@@ -29426,9 +29455,9 @@ mod tests {
             let reader =
                 Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
             for own in [false, true] {
-                let walked = pages(&writer, own, usize::MAX);
+                let walked = search_pages(&writer, own, usize::MAX);
                 for looks in [1, 4, 20] {
-                    let (indexed, count) = pages(&reader, own, looks);
+                    let (indexed, count) = search_pages(&reader, own, looks);
                     assert_eq!(indexed, walked.0, "lag {lag}, looks {looks}");
                     assert!(count > walked.1, "lag {lag}, looks {looks}: {count} pages");
                 }
@@ -29442,7 +29471,131 @@ mod tests {
                 .unwrap();
         }
         drop((indexer, writer));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A search finds what the walk finds while the history index is built
+    /// again under it. A layout-1 index, made as that layout made it, is
+    /// never asked. A layout-2 index built again as a search hands it its
+    /// older nodes, before the read that asks it or while that read is
+    /// open, at each write of the rebuild: the read sees one index and how
+    /// far that one reaches, never the old reach with the new rows.
+    #[test]
+    fn a_search_across_an_index_built_again_finds_what_the_walk_finds() {
+        use super::super::history_index::{Indexer, RACE, path as index_path};
+        let (_root, path, writer) = needles();
+        let walked: Vec<_> = [false, true]
+            .map(|own| search_pages(&writer, own, usize::MAX).0)
+            .into();
+        assert_eq!(walked[0].len(), 20);
+        let index = index_path(&path);
+        let searched = |reader: &Database| {
+            for (own, walked) in [false, true].into_iter().zip(&walked) {
+                for looks in [1, 4, usize::MAX] {
+                    assert_eq!(
+                        &search_pages(reader, own, looks).0,
+                        walked,
+                        "own {own}, looks {looks}"
+                    );
+                }
+            }
+        };
+        let handed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counting = || {
+            let handed = handed.clone();
+            Box::new(move |at| {
+                if at == Moment::HandingOff {
+                    handed.set(handed.get() + 1)
+                }
+            }) as Box<dyn FnMut(Moment)>
+        };
+        // Layout 1 as it was made: every node indexed, its parts merged.
+        let v1 = Connection::open(&index).unwrap();
+        v1.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE VIRTUAL TABLE trigrams USING fts5(view,
+                content='', tokenize='trigram', detail=none);
+             CREATE TABLE progress(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                indexed_to INTEGER NOT NULL, merged INTEGER NOT NULL);
+             INSERT INTO progress VALUES (1,0,0);
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+        let views = history_views(&writer.conn, 0, usize::MAX).unwrap();
+        for (id, view) in &views {
+            v1.execute(
+                "INSERT INTO trigrams(rowid,view) VALUES (?,?)",
+                params![id, view],
+            )
+            .unwrap();
+        }
+        v1.execute_batch("INSERT INTO trigrams(trigrams,rank) VALUES('merge',-4000)")
+            .unwrap();
+        v1.execute(
+            "UPDATE progress SET indexed_to=?, merged=1",
+            [views.last().unwrap().0],
+        )
+        .unwrap();
+        drop(v1);
+        let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+        RACE.with(|race| *race.borrow_mut() = Some(counting()));
+        searched(&reader);
+        assert_eq!(handed.get(), 0, "a layout-1 index was asked");
+        // Built again from it, a write at a time.
+        let indexer = Indexer::open(&path).unwrap();
+        let mut writes = 0;
+        loop {
+            searched(&reader);
+            if !indexer.step().unwrap() {
+                break;
+            }
+            writes += 1;
+        }
+        assert!(writes > 3, "{writes} writes");
+        assert!(handed.get() > 0);
+        drop(indexer);
+        // Emptied as a search reads how far the index reaches, or as it
+        // hands over, before that read or inside it; then `kept` writes of
+        // the rebuild (None: not yet made again).
+        let moments = [Moment::Reading, Moment::HandingOff, Moment::Asking];
+        for at in moments {
+            for kept in [None, Some(0), Some(1), Some(3), Some(usize::MAX)] {
+                let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+                RACE.with(|race| {
+                    let (fired, path, index) = (fired.clone(), path.clone(), index.clone());
+                    *race.borrow_mut() = Some(Box::new(move |now| {
+                        if now != at || fired.get() {
+                            return;
+                        }
+                        fired.set(true);
+                        let Some(kept) = kept else {
+                            let conn = Connection::open(&index).unwrap();
+                            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)
+                                .unwrap();
+                            conn.execute_batch("VACUUM").unwrap();
+                            return;
+                        };
+                        Connection::open(&index)
+                            .unwrap()
+                            .execute_batch("PRAGMA user_version=1")
+                            .unwrap();
+                        let indexer = Indexer::open(&path).unwrap();
+                        for _ in 0..kept {
+                            if !indexer.step().unwrap() {
+                                break;
+                            }
+                        }
+                    }));
+                });
+                let found = search_pages(&reader, false, 4).0;
+                assert!(fired.get(), "{at:?}, kept {kept:?}");
+                assert_eq!(found, walked[0], "{at:?}, kept {kept:?}");
+                RACE.with(|race| *race.borrow_mut() = None);
+                let indexer = Indexer::open(&path).unwrap();
+                while indexer.step().unwrap() {}
+            }
+        }
+        drop((reader, writer));
     }
 
     #[test]

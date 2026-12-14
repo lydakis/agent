@@ -505,6 +505,9 @@ where
 #[derive(Default)]
 pub struct Counters {
     inner: std::sync::Mutex<Inner>,
+    /// How the history index's thread fares, apart from the store's jobs:
+    /// its work comes in the background, as much as the store has new.
+    pub(super) index: history_index::Health,
     /// What the WAL's checkpoints found.
     log: std::sync::Arc<db::LogState>,
 }
@@ -815,6 +818,7 @@ impl Counters {
             "storage_errors": storage_errors,
             "buckets_us": BUCKETS_US,
             "operations": out,
+            "history_index": self.index.json(),
             "groups": {"count": g.count, "jobs": g.jobs, "size_bounds": GROUP_SIZES,
                 "sizes": g.sizes, "oldest": g.oldest,
                 "slowest_oldest_ms": g.slowest_oldest_ns / 1_000_000},
@@ -1077,7 +1081,7 @@ impl Store {
                     // One SQLite can't read is kept aside and built anew.
                     let indexing = if history_index::set_aside_if_damaged(&path) {
                         owner_only(&history_index::path(&path))?;
-                        history_index::Running::start(path.clone())?
+                        history_index::Running::start(path.clone(), worker_counters.clone())?
                     } else {
                         db.shared().leave_index_unopened();
                         history_index::Running::none()

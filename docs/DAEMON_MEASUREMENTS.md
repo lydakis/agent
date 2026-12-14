@@ -18404,3 +18404,63 @@ turn's agent, about 1,900 inspects a second, and those reads land on the
 window's: under 0.12.12 that replay ran fast enough to double lead switch
 time (77 against 107 to 138 ms), and under 0.12.11 it was slow enough to
 hold the first Projects open for 28 to 56 s. Neither is what a person sees.
+
+## The history index folds its own parts (index layout 2), 2026-12-13
+
+On a 70 GB store whose bots kept writing, the history index of 0.12.12
+stopped for good: its structure held 2,000 parts (FTS5's most), 1,998 of
+them on one level under one open merge, and every write of a new part
+failed with `SQLITE_FULL` though the disk had 323 GB free. Layout 1 asked
+FTS5 to merge every part into one once the index first reached the
+store's newest node (`('merge', -4000)`, a step at a time). While such a
+merge is open it is the one FTS5's own merging (`automerge`) works on, so
+the part each new write adds is never folded; when the merge ends, the
+parts added meanwhile start another over the whole index.
+
+The indexer's loop replayed in plain SQLite, as a model and not the
+daemon itself: Python's SQLite 3.53.1 (the daemon bundles 3.54.1), FTS5
+`trigram`, `content=''`, `detail=none`, a 60 MB store indexed in 4 MiB
+writes, then a writer adding three items every 50 ms, as bots do, for
+five to ten minutes on a 4-CPU container. "Written to disk" is the whole
+Python process's `write_bytes`: the index's writes and its WAL's, and the
+writer thread's few into the store.
+
+| Loop | Parts at the end | Index | Written to disk |
+| --- | ---: | ---: | ---: |
+| Layout 1, merge every part into one (10 min) | 1,671, climbing about 4 a second | 778 MB | 77.7 GB |
+| Layout 2, no merge asked for (5 min) | 12 | 108 MB | 0.9 GB |
+
+With the merge's steps made 20 times smaller, as for an index 20 times
+larger, the parts climbed the same way. Script:
+`python3 -m bench.history_index_parts DIR --mode neg` (and `--mode none`).
+
+Layout 2 asks for no merge. Every layout-1 index is built again from the
+start when a daemon of layout 2 first opens it, stuck or not; going back
+to 0.12.12 then builds a layout-2 index again in turn, so going
+back and forth costs a build each way. The index is emptied whole at
+once (SQLite's `SQLITE_DBCONFIG_RESET_DATABASE` and a `VACUUM` of the
+index alone) rather than by dropping its tables, which reads every page
+and leaves the file as large: a 405 MB layout-1 index, page cache
+dropped, took 3 to 4 s to drop and kept its 405 MB, and under 0.1 s to
+empty, its file 24 KB after the next checkpoint. A read already open
+keeps the index it began with; a search trusts no index of another
+layout, and reads how far the index reaches in the same read that asks
+it, so it never pairs one index's reach with another's rows. The index
+thread stops after the write it is in, each at most 4 MiB of views.
+
+The real daemon on a copy of a 3.3 GB store (2.2M nodes, `store_gen`,
+22,000 agents), its layout-1 index (405 MB) filled to 2,000 parts so that
+a write fails as on the 70 GB store, then 40 bots working without end
+(synthetic model, about 390 new nodes a second), the index looked at
+every 15 s:
+
+| Daemon | After 2 min | Index |
+| --- | --- | --- |
+| 0.12.12 | `indexed_to` never moved, 44,911 nodes behind and growing; 2,000 parts | 386 MB, nothing in `stats` |
+| this change | built again from nothing and caught up at 90 s (3.5M nodes); then 33 to 297 nodes behind to 5 min | 14 to 25 parts, 382 MB at 5 min, 889 writes, none failed |
+
+`stats` now tells how the index fares under `history_index`, apart
+from the store's jobs (`operations`, which the perf gate compares between
+runs and which background work would make differ): its writes, the
+writes and opens that failed, and the last failure. Layout 1's failures
+were retried every second without a trace.
