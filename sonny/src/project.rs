@@ -484,6 +484,9 @@ pub struct Lead {
     pub moving: Option<PathBuf>,
     /// Made just now below another project's folder: that project's lead.
     pub above: Option<String>,
+    /// The folder it works in from its next message: the footer's folder
+    /// before its record is read.
+    pub folder: PathBuf,
 }
 
 /// The folder's own name reduced to name characters, the name of a
@@ -1006,6 +1009,7 @@ pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Res
         new: true,
         moving: None,
         above: above(&choice.dir),
+        folder: choice.dir.clone(),
     })
 }
 
@@ -1073,6 +1077,7 @@ async fn open_in(
                     new: false,
                     moving: None,
                     above: above(&dir),
+                    folder: dir,
                 });
             }
             if let Pick::Named(name) = pick {
@@ -1086,6 +1091,7 @@ async fn open_in(
             new: true,
             moving: None,
             above: above(&dir),
+            folder: dir,
         });
     };
     let existing = || async { leads(client, &project, &dir).await };
@@ -1120,6 +1126,7 @@ async fn open_in(
                 new: true,
                 moving: None,
                 above: None,
+                folder: dir,
             })
         }
     };
@@ -1209,13 +1216,14 @@ async fn open_in(
     let there = found["workspace"].as_str().unwrap_or("");
     // One moved anywhere else is still this folder's, and comes back with
     // the next message, history and all.
-    let moving = (there != dir.to_str().unwrap_or("")).then_some(dir);
+    let moving = (there != dir.to_str().unwrap_or("")).then(|| dir.clone());
     Ok(Lead {
         project,
         bot,
         new: false,
         moving,
         above: None,
+        folder: dir,
     })
 }
 
