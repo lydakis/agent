@@ -175,6 +175,76 @@ class DaemonStepTests(ModelFixture):
             left = [db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in ('step_calls', 'stepped_calls')]
         self.assertEqual(left, [0, 0])
 
+    def test_many_calls_steps_are_read_at_once_in_one_bound(self):
+        client, turn = self.script()
+        # Seven steps of about 120 KiB each (the words, then their echo):
+        # more than one bound holds.
+        big = 'x' * (60 * 1024)
+        for step in range(1, 8):
+            self.assertIn('result', self.step(client, turn, step=str(step), arguments={'text': big}))
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        nodes = client.request('history_nodes', bot='Lead', limit=64)['result']['nodes']
+        items = client.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+        [node] = [entry['node'] for entry in items if 'stepped' in entry]
+        # Each call's first page, in the order asked: one with no steps
+        # kept has none; one the page's bound leaves no room for has none
+        # and goes on from its first.
+        calls = [{'node': node, 'call_id': 'script-0'}, {'node': node, 'call_id': 'other'},
+                 {'node': node, 'call_id': 'script-0'}]
+        read = client.request('step_calls', bot='Lead', calls=calls)['result']['calls']
+        first = client.request('step_calls', bot='Lead', node=node, call_id='script-0')['result']
+        self.assertEqual([(c['node'], c['call_id'], [s['call_id'] for s in c['steps']], c['next_after'])
+                          for c in read],
+                         [(node, 'script-0', [s['call_id'] for s in first['steps']], first['next_after']),
+                          (node, 'other', [], None), (node, 'script-0', [], 0)])
+        self.assertLess(len(first['steps']), 7)
+        rest = client.request('step_calls', bot='Lead', node=node, call_id='script-0', after=0)['result']
+        self.assertEqual(rest, first)
+        # Only steps of the tools named, and at most `limit` a call.
+        named = client.request('step_calls', bot='Lead', calls=calls[:1], names=['shell'])['result']
+        self.assertEqual(named['calls'][0]['steps'], [])
+        # The calls must be the bot's, and named alone.
+        client.request('create', bot='Other', workspace=str(self.path))
+        self.assertEqual(client.request('step_calls', bot='Other', calls=calls)['error'], 'item_not_in_bot_history')
+        for asked in [dict(calls=[]), dict(calls=calls, call_id='script-0'), dict(calls=calls, after=1),
+                      dict(calls=calls * 134)]:
+            self.assertEqual(client.request('step_calls', bot='Lead', **asked)['error'], 'invalid_step_calls', asked)
+
+    def test_steps_full_of_quotes_are_bounded_as_they_are_sent(self):
+        client, turn = self.script()
+        # Each quote takes two bytes as sent, and an argument's, kept as
+        # JSON already, four: kept, the eight steps would fit one bound.
+        quoted = '"' * (40 * 1024)
+        for step in range(1, 9):
+            self.assertIn('result', self.step(client, turn, step=str(step), arguments={'text': quoted}))
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        nodes = client.request('history_nodes', bot='Lead', limit=64)['result']['nodes']
+        items = client.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+        [node] = [entry['node'] for entry in items if 'stepped' in entry]
+
+        def walk(page):
+            steps = list(page['steps'])
+            while page['next_after'] is not None:
+                page = client.request('step_calls', bot='Lead', node=node, call_id='script-0',
+                                      after=page['next_after'])['result']
+                self.assertTrue(page['steps'])
+                steps += page['steps']
+            return steps
+
+        alone = walk(client.request('step_calls', bot='Lead', node=node, call_id='script-0')['result'])
+        self.assertEqual([s['call_id'] for s in alone], [f'script-0/{n}' for n in range(1, 9)])
+        self.assertEqual(alone[0]['output'], quoted)
+        calls = [{'node': node, 'call_id': 'script-0'}, {'node': node, 'call_id': 'script-0'}]
+        read = client.request('step_calls', bot='Lead', calls=calls)
+        self.assertIn('result', read, read)
+        self.assertLess(len(json.dumps(read)), 1024 * 1024)
+        first, second = read['result']['calls']
+        self.assertTrue(first['steps'])
+        self.assertEqual(walk(first), alone)
+        self.assertEqual(walk(second), alone)
+
     def test_wait_and_history_run_as_steps_as_their_direct_calls(self):
         client, turn = self.script(tools='echo,shell,wait,history')
         started = self.step(client, turn, name='shell',

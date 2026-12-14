@@ -1356,24 +1356,7 @@ daemon and the Sonny installed where it runs from is another program
 (`sonny upgrade`, or `brew upgrade` and install.sh run by hand), it reopens
 on that one in place, in the same terminal, with its own arguments, on the
 same agent, and with what was typed in its composer back in it unsent,
-pasted pictures and all. The other unsent drafts in this terminal come
-back too. Only for this replacement, Sonny writes an owner-only file
-beside its store (`STORE.draft-PID-TIME`), checks it before leaving, and
-removes it after the replacement draws the restored window. No pending
-send, approval, or switch comes with it. If Sonny cannot save all the
-drafts, the old window stays open and says why. Copy or edit the words
-there. Once the cause is fixed, use `ctrl+l` when the status row offers
-`retry upgrade`. Enter and Tab do not send in recovery. A partial file
-that Sonny cannot remove is named instead of creating a second copy.
-If the store or agent changed, a draft has no verified owner, or reopening
-fails, recover the words from the private file named in the notice instead:
-each line is JSON with the words under `text`, the pictures and the quotes.
-Copy the words you need, then remove that file. **Before upgrading from
-0.12.12, copy any unsent draft.** Its file has no verified owner, so
-Sonny leaves it for this manual recovery instead of restoring it to a
-possibly different agent. In the new window, Esc leaves the recovery
-screen. An interrupted reopen can leave that file beside the store too.
-The reopened window says
+pasted pictures and all, as `/new` hands its first message on in a file; the reopened window says
 `Sonny was upgraded; this window reopened on VERSION`. A window that meets
 a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
@@ -2138,10 +2121,9 @@ pages, an open card's refresh and the reads Sonny repeats every few seconds
 too, as Codex's TUI sends its ops and hears back as events. A reconnect's
 read (what came since the last item drawn, the turn still running, its
 approvals and companions) is read beside the loop too, and drawn when it has
-all come. Going to another agent, a window's start and drawing the conversation
-again (`/verbose`, a theme) show at once and say `reading…` until their read
-comes ([below](#what-a-read-shows)); `/commons` and `/status` read beside the
-loop too.
+all come. A window opens on its agent with the composer ready before the
+first page of messages. A slow read can say `reading…` inline
+([below](#what-a-read-shows)); `/commons` and `/status` read beside the loop too.
 
 The window holds only the event it is showing, as Codex's TUI takes one at a
 time. The rest wait in the connection's own queue (4,096 events or 8 MiB), so a fast
@@ -2168,45 +2150,27 @@ second as the running row counts a turn. A read that answers sooner shows
 nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One function, `reading.rs`, draws it, and the empty sentence and
 the failure (`✗ could not read usage: why`) that can take its place.
 
-- Going to another agent (`/switch NAME`, Projects, alt+arrows, alt+n,
-  ctrl+g, ctrl+6) leaves the screen as it is until the new one draws
-  whole, typed in or not. Past half a second the line above the
-  composer says `reading…`. From the first key it names where the
-  words will go, `reading shop.lead…`, then its time, and the words are
-  in the composer and nowhere else: being there is the sign they are not
-  sent. Only those two places are written; every other row stays. Text
-  and paste edit that draft. No key approves, answers or sends while it
-  opens, including while the first frame is drawn or retried. Enter on
-  the words sends nothing and says so on that line, `not sent yet:
-  shop.lead is still being read`. Once the destination draws, the words
-  are in its composer and Enter sends them there.
-- Esc backs out. A read that fails says why with the draft still there;
-  go back and choose the same agent to try again. A failed named lookup
-  never types into the agent left behind: try the same name from there.
-  Unsent drafts stay in this terminal. Only an upgrade replacing the
-  program hands them on in a private file as above. A store or agent
-  replaced under the same name does not get its predecessor's draft.
-  Ctrl+6 and alt+n still carry a message, except when both agents have
-  drafts: each keeps its own. If the saved drafts fill the allowance,
-  finish or clear one before putting another aside. Esc while opening a
-  newly made lead keeps its first message unsent on that lead, never as
-  a send for another window. In a pane the other agent opens in its
-  parent window as before; keys typed meanwhile reach neither agent.
-- The new window reads only what its first frame draws before drawing it:
-  it follows the agent, then reads the agent and its newest page of
-  conversation together (the page's items and the prompts of its turns
-  together too), and draws. The rest is read beside the loop once it has
-  drawn: messages sent and still waiting, a running turn's start and the
-  calls it waits on, the last turn's end, the project's companions, the
-  window's marker, the reviewer, upgrade and folder notes. The agent's
-  events wait until those reads are in, so none is lost or drawn twice, and
-  the person is told they are back beside the new window, not before the
-  old one goes. `bench/lead_switch.py` times it from Enter in Projects to
-  the conversation drawn: 28 ms at 50 agents, 35 at 5,000 and 36 at 10,000
-  (main: 36, 38, 44), and 133 ms (main: 344) behind a daemon that answers
-  every read 25 ms late.
-- A window's start draws at once: its composer, and `reading…` where the
-  conversation will be.
+- Opening a chat or switching agents (`/switch NAME`, Projects, alt+arrows,
+  alt+n, ctrl+g, ctrl+6) draws the destination as soon as its name is known.
+  Its composer is editable, its name stays in the footer as you type, and a
+  slow read says `reading…` in the status row. No separate loading screen,
+  and no previous conversation left up while the new one loads.
+- While `/switch NAME` asks which agent it names, the
+  window stays on and live, drawing what comes as it would, and Esc there
+  stays on this one. What is typed meanwhile is typed in the
+  new window, in order; after Esc it is dropped, and where `/switch NAME`
+  finds no such agent it is typed here. In a pane the agent opens in the
+  window the pane is drawn in, and what was typed meanwhile is dropped.
+- Once the destination is known, typing and pasting edit its draft.
+  Enter pressed before its first page is shown never sends, approves or
+  runs a command. Press Enter again when ready. Esc during a switch's read
+  returns to the previous chat, with only the original draft if the switch
+  carried one. It does not recall an explicit first message sent by `/new`.
+- After the first draw the window follows the agent, then reads its record
+  and newest page together. The most recent messages appear first, with
+  older pages added above as they come. Messages still waiting, approvals,
+  the last turn's end, companions and notes are read beside the loop. Live
+  events wait for those reads so nothing is lost or drawn twice.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
   row, and read the conversation beside the loop.
 - Read back to the first row while older rows are read, a blank row above
@@ -2224,18 +2188,10 @@ the failure (`✗ could not read usage: why`) that can take its place.
   and a reply `/react` picks in the composer's hint.
 
 Reads the person did not ask for (a card's refresh, the reads repeated every
-few seconds) show nothing. A test walks every command and every key that goes
-to another agent with the daemon's every reply held, and fails on a command
-that draws nothing new, a key that goes to another agent and changes a cell
-of the window it leaves, or anything that says none before its read.
-
-![Before and after, dark: /switch p1.lead with every reply held 1.5 s, at 0.3 s, at 0.8 s and once p1.lead draws](sonny/reading-switch.png)
-
-![Before and after, light: the same](sonny/reading-switch-light.png)
-
-![Before and after, NO_COLOR: the same](sonny/reading-switch-nocolor.png)
-
-![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, past two seconds](sonny/reading-start-3s.png)
+few seconds) show nothing. The [key-loop tests](../sonny/src/key_loop_test.rs)
+hold a chat's first page back on open and switch, check the actual screen
+cells before and after typing, then check that the newest reply appears
+before the older reply and the draft stays in place.
 
 ![Before and after: Page Up to the first row read while the older page is out](sonny/reading-scroll.png)
 

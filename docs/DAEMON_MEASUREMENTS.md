@@ -18278,6 +18278,90 @@ The listing itself, under load: `bench.held_reads --agents 5000 --busy 30
 | `take_call` p50 / p99, ms | 3.8 / 21.2 | 4.0 / 19.9 |
 | `tool_result` p50 / p99, ms | 3.3 / 21.2 | 3.4 / 18.4 |
 
+## A window reads its conversation in fewer trips (protocol 135), 2026-12-13
+
+`step_calls` takes `calls`, the first page of each of up to 400 calls in
+one read within one page's 768 KiB, counted as the steps are sent
+(escaped), and `relations` takes `nodes`, every entry's relations in one
+read: each entry asked once, a page cut at half a response, between
+relations. A session's read still waiting is dropped when its client has
+hung up (closed both ways): the session's output closes, and the read,
+waiting for a lane seat or for a store reader, ends without reading. Each
+lane read subscribes to its output's closed flag, one watch receiver; the
+session reader polls its socket once, at its end; the store checks the
+read's answer channel before it runs it.
+Release builds of main (10c6740) and this change on a 4-CPU cloud
+container. The four screens of the Perf workflow, two rounds alternating,
+compared by `bench.perf_gate` (medians):
+
+| Bench | Measure | Main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 48.4 | 50.1 | +3.7% |
+| admission | burst submit p99, ms | 5.15 | 6.34 | +23.1% |
+| completion | release to terminal p99, ms | 12.73 | 12.63 | -0.8% |
+| footprint | idle RSS, MiB | 23.6 | 25.5 | +8.0% |
+| footprint | per idle bot, KiB | 1.81 | 1.79 | -1.2% |
+| footprint | RSS after a turn each, MiB | 42.9 | 42.0 | -1.9% |
+| footprint | CPU per turn, ms | 1.02 | 1.06 | +4.2% |
+| footprint | written to disk per turn, KiB | 43.8 | 47.6 | +8.6% |
+| lifecycle | CPU, s | 0.790 | 0.775 | -1.9% |
+| lifecycle | p95 turn, ms | 579 | 581 | +0.3% |
+| lifecycle | peak RSS, MiB | 33.9 | 34.5 | +1.8% |
+
+Store work per turn is counted the same on both sides. None of these paths
+changed, and the two sides' ranges overlap (burst submit p99: main's runs
+4.0 to 6.0 ms, this change's 4.3 to 21.9; idle RSS: main 22.2 to 25.3 MiB,
+this change 25.3 to 26.0). The one warning, the quiet Sonny window's reads
+(1.86 to 3.07 KiB/s), is pushed `margin_ready` events alone, no requests,
+and over four rounds each was even: main 1.21, 2.51, 2.58, 2.57; this
+change 2.56, 3.58, 1.61, 2.49.
+
+What it is for: `bench.conversation_open`, a Sonny window (150x40)
+opened on a lead of 120 code-mode turns (each script six steps, every
+eighth turn an ask, the newest reply one short line) at 50 agents, in a
+folder of its own, with no scheduler reached (away off, nothing started
+at boot). Two rounds alternating; in each, two windows set up the fresh
+HOME and are not counted, one is cold (after setup; binaries and store
+advised out of the page cache, best effort: the daemon's and SQLite's
+caches stay), five are warm, and three switch to the lead from another
+lead's open window. A frame counts only when whole (between its
+synchronized-update marks), and "first" is the first whole frame showing
+both the newest reply and a known earlier reply on rows of the
+assistant's own, with the screen's top filled. Requests are counted in a
+fixed 3 s from the window's start through a proxy that stamps each
+reply. Medians, in ms from the window's start (from the key, for a
+switch):
+
+| Moment | Main | This change |
+| --- | ---: | ---: |
+| first frame, idle, warm / cold | 47.5 / 66.8 | 31.4 / 47.2 |
+| switch, idle | 37.3 | 24.5 |
+| first frame, 4 bot and 4 person sessions reading history without pause, warm / cold | 157.6 / 167.4 | 50.2 / 63.2 |
+| switch, the same load | 146.3 | 56.1 |
+| first frame, every reply 20 ms late, warm / cold | 572.9 / 590.5 | 110.7 / 118.8 |
+| requests in the first 3 s, warm | 203 | 164 |
+| of them `step_calls`, warm | 43 | 2 |
+
+Under load, the eight reading sessions kept the same pace with either
+side (about 1,400 to 1,850 reads a second each kind, p99 7 to 9 ms, none
+failed or stalled).
+
+A heavy seed (`--seed heavy`) adds 24 drawn plan steps of about 40 KiB
+each to the last four script turns, so a call's steps cross a page, and
+overflowing reactions on four replies. There both sides draw the first
+frame alike (warm 87.7 ms main, 87.6 this change; switch 84.2, 82.2):
+the time goes to drawing the steps, not reading them. `step_calls` fell
+from 46 requests to 9, the largest reply 752,635 bytes, under the 1 MiB
+frame; the largest `relations` reply 35,841 bytes.
+
+The settled screens are the same row for row on both sides, but one: the
+open question the composer starts on. A lead opening with several of its
+own questions open starts on the oldest one in the first page it reads;
+main's first page (200 nodes) reaches question 10 of 15, this change's
+(50 entries) only the newest, 15 of 15, the one on screen. Neither is a
+rule of its own (issue #1895). Of the requests, `relations` (61 on both)
+is the asks reader checking each open ask, beside the window.
+
 ## Release 0.12.12 against 0.12.11
 
 0.12.12 is a patch release. It holds every pull request merged since
@@ -18404,3 +18488,122 @@ turn's agent, about 1,900 inspects a second, and those reads land on the
 window's: under 0.12.12 that replay ran fast enough to double lead switch
 time (77 against 107 to 138 ms), and under 0.12.11 it was slow enough to
 hold the first Projects open for 28 to 56 s. Neither is what a person sees.
+
+## The history index folds its own parts (index layout 2), 2026-12-13
+
+On a 70 GB store whose bots kept writing, the history index of 0.12.12
+stopped for good: its structure held 2,000 parts (FTS5's most), 1,998 of
+them on one level under one open merge, and every write of a new part
+failed with `SQLITE_FULL` though the disk had 323 GB free. Layout 1 asked
+FTS5 to merge every part into one once the index first reached the
+store's newest node (`('merge', -4000)`, a step at a time). While such a
+merge is open it is the one FTS5's own merging (`automerge`) works on, so
+the part each new write adds is never folded; when the merge ends, the
+parts added meanwhile start another over the whole index.
+
+The indexer's loop replayed in plain SQLite, as a model and not the
+daemon itself: Python's SQLite 3.53.1 (the daemon bundles 3.54.1), FTS5
+`trigram`, `content=''`, `detail=none`, a 60 MB store indexed in 4 MiB
+writes, then a writer adding three items every 50 ms, as bots do, for
+five to ten minutes on a 4-CPU container. "Written to disk" is the whole
+Python process's `write_bytes`: the index's writes and its WAL's, and the
+writer thread's few into the store.
+
+| Loop | Parts at the end | Index | Written to disk |
+| --- | ---: | ---: | ---: |
+| Layout 1, merge every part into one (10 min) | 1,671, climbing about 4 a second | 778 MB | 77.7 GB |
+| Layout 2, no merge asked for (5 min) | 12 | 108 MB | 0.9 GB |
+
+With the merge's steps made 20 times smaller, as for an index 20 times
+larger, the parts climbed the same way. Script:
+`python3 -m bench.history_index_parts DIR --mode neg` (and `--mode none`).
+
+Layout 2 asks for no merge. Every layout-1 index is built again from the
+start when a daemon of layout 2 first opens it, stuck or not; going back
+to 0.12.12 then builds a layout-2 index again in turn, so going
+back and forth costs a build each way. The index is emptied whole at
+once (SQLite's `SQLITE_DBCONFIG_RESET_DATABASE` and a `VACUUM` of the
+index alone) rather than by dropping its tables, which reads every page
+and leaves the file as large: a 405 MB layout-1 index, page cache
+dropped, took 3 to 4 s to drop and kept its 405 MB, and under 0.1 s to
+empty, its file 24 KB after the next checkpoint. A read already open
+keeps the index it began with; a search trusts no index of another
+layout, and reads how far the index reaches in the same read that asks
+it, so it never pairs one index's reach with another's rows. The index
+thread stops after the write it is in, each at most 4 MiB of views.
+
+The real daemon on a copy of a 3.3 GB store (2.2M nodes, `store_gen`,
+22,000 agents), its layout-1 index (405 MB) filled to 2,000 parts so that
+a write fails as on the 70 GB store, then 40 bots working without end
+(synthetic model, about 390 new nodes a second), the index looked at
+every 15 s:
+
+| Daemon | After 2 min | Index |
+| --- | --- | --- |
+| 0.12.12 | `indexed_to` never moved, 44,911 nodes behind and growing; 2,000 parts | 386 MB, nothing in `stats` |
+| this change | built again from nothing and caught up at 90 s (3.5M nodes); then 33 to 297 nodes behind to 5 min | 14 to 25 parts, 382 MB at 5 min, 889 writes, none failed |
+
+`stats` now tells how the index fares under `history_index`, apart
+from the store's jobs (`operations`, which the perf gate compares between
+runs and which background work would make differ): its writes, the
+writes and opens that failed, and the last failure. Layout 1's failures
+were retried every second without a trace.
+
+## Sandboxed commands start with posix_spawn, not fork, 2026-12-14
+
+With about 100 agents on a 64-core Linux machine, 0.12.12 took 0.4 to
+4.6 s for a shell call that does nothing; the daemon's run loop was busy
+35 of every 60 s and most of its CPU was kernel time. Each sandboxed
+command was started with a `pre_exec` hook that let its handed
+descriptors through in the child. Any such hook makes Rust's std fork
+rather than use posix_spawn, and a fork copies the daemon's page tables
+before the child can exec: on the run loop, and while it holds the
+daemon's memory map, so the store's threads wait on their page faults
+too. The cost grows with the daemon's memory. It is not new in 0.12.12:
+the hook came with #514 (2026-10-31).
+
+The descriptors now stay closed on exec until `Handed::spawn` opens them
+in the daemon, under a lock that no other such start shares, just
+before the start; with no hook, std uses posix_spawn
+(`clone3(CLONE_VM|CLONE_VFORK)` in strace, where it showed
+`clone(SIGCHLD)` before; musl's std the same). Detached commands
+(`setsid`) and the pty terminal still fork.
+
+A start alone, in C on a 4-CPU container, the parent having touched the
+memory shown:
+
+| Memory | fork and exec | posix_spawn |
+| ---: | ---: | ---: |
+| 0.1 GB | 2.7 ms | 1.0 ms |
+| 1 GB | 17 ms | 1.1 ms |
+| 4 GB | 86 ms | 1.0 ms |
+| 8 GB | 178 ms | 1.2 ms |
+
+While a 4 GB process forked, another of its threads writing 1 MB waited
+up to 68 ms on page faults; with posix_spawn, at most 4.4 ms.
+
+The daemon, release builds, 120 sandboxed (workspace-write) agents on
+the synthetic model each running a shell call that does nothing every
+15 ± 7 s (about 8 calls a second), 60 s, two rounds in alternating order,
+4-CPU container. A preloaded library holds the daemon at the memory
+shown, as a daemon that has run a long while does. "Probe" is a 10 ms
+request on a separate connection, made all along; "loop" is the run
+loop thread's share of one CPU.
+
+| Daemon | Build | Call p50 | Call p99 | Probe p99 | Loop | Calls/s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 30 MB | main | 17.6, 17.8 ms | 60, 46 ms | 3.6, 3.5 ms | 8% | 8.2 |
+| 30 MB | this change | 15.3, 14.4 ms | 52, 185 ms | 2.9, 3.1 ms | 7%, 6% | 8.1, 8.2 |
+| 4 GB | main | 390, 388 ms | 925, 1,078 ms | 274, 263 ms | 32%, 31% | 7.0, 6.8 |
+| 4 GB | this change | 15.0, 16.2 ms | 54, 64 ms | 2.9, 3.6 ms | 7% | 8.1, 8.3 |
+
+0.12.11 and 0.12.12 measured as main. Earlier, on the same rig, 150
+agents with an 8 GB daemon: main's call p50 1.87 s, p99 17.9 s, probe p99
+1.28 s at 4.9 calls a second; the change's p50 16 ms, p99 107 ms, probe
+p99 4 ms at 10.2. The 185 ms p99 at 30 MB is one round; its probe stayed
+at 3.1 ms.
+
+`a_sandboxed_command_starts_without_copying_the_daemons_memory` writes
+64 MiB, runs a sandboxed shell command, and writes the pages again: a
+fork leaves every page write-protected and the second write takes 16,384
+faults; with posix_spawn it takes about none.
