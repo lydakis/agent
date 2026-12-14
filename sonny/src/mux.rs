@@ -604,8 +604,8 @@ impl Marker {
     }
 
     /// The window of one of the project's agents, not its lead.
-    /// `given` is the place of the window this one replaced in the same
-    /// terminal (`/switch`), which is this one's too.
+    /// `given` comes from the window that opened this one or the window
+    /// this one replaced in the same terminal (`/switch`).
     pub fn agent(
         socket: &Path,
         project: &str,
@@ -615,14 +615,17 @@ impl Marker {
         given: Option<Option<Place>>,
     ) -> Option<Self> {
         let here = layout.then(|| current(host)).flatten();
-        // A new Rex tab has its own block. It can move independently
-        // of the lead whose place it received at launch.
+        // A Rex child inherits the server, not its parent's selector.
+        // The controller itself keeps --rex-host across /switch: its
+        // local terminal block cannot identify a block on that server.
         let given = match (&here, host, given) {
-            (_, _, place @ Some(Some(Place::Rex { host: Some(_), .. }))) => place,
-            (Some(Kind::Rex(_)), None, _) => Some(crate::rex::block().map(|session| Place::Rex {
-                session,
-                host: None,
-            })),
+            (Some(Kind::Rex(_)), None, place) => {
+                let host = match place {
+                    Some(Some(Place::Rex { host, .. })) => host,
+                    _ => None,
+                };
+                Some(crate::rex::block().map(|session| Place::Rex { session, host }))
+            }
             (None, None, Some(Some(Place::Rex { .. }))) if layout => Some(None),
             (_, _, place) => place,
         };
