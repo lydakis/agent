@@ -5832,10 +5832,20 @@ impl Arriving {
         let (client, bot, after) = (self.client.clone(), self.bot.clone(), self.after);
         let woken = self.woken.clone();
         tokio::spawn(async move {
-            // The record after the page: a turn of the page it does not
-            // say runs has ended, all it streamed heard already.
-            let page = read_conversation(&client, &bot, after, after > 0).await;
-            let record = client.request("inspect", json!({"bot": bot})).await;
+            // Read together. The record must be no older than the page, so
+            // that a turn of the page it does not say runs has ended, all
+            // it streamed heard already: the daemon moves an agent's head
+            // with each turn's start and end, so a record whose head is
+            // short of the page's newest node is read again, after it.
+            let inspect = || client.request("inspect", json!({"bot": bot}));
+            let (record, page) = tokio::join!(
+                inspect(),
+                read_conversation(&client, &bot, after, after > 0),
+            );
+            let record = match record {
+                Ok(record) if behind(&record, page.as_ref()) => inspect().await,
+                record => record,
+            };
             woken.notify_one();
             (record.map_err(|e| e.to_string()), page)
         })
@@ -5876,6 +5886,14 @@ impl Arriving {
             page,
         }))
     }
+}
+
+/// Whether an agent's `record` is older than its `page`: its head short of
+/// the page's newest node, a turn begun or ended since that it does not
+/// say ([`Arriving::read_records`]).
+fn behind(record: &Value, page: Option<&History>) -> bool {
+    let newest = page.and_then(|page| page.nodes.iter().max().copied());
+    newest.is_some_and(|node| record["head"].as_i64().is_none_or(|head| head < node))
 }
 
 /// The model's context window a `usage` event says, when the daemon knew
@@ -33584,6 +33602,26 @@ mod tests {
         app.context = Some(1_000);
         app.window = Some(100_000);
         assert!(app.footer_line(120).to_string().contains("left"));
+    }
+
+    /// A record read beside the page is read again when the page holds a
+    /// node it does not: a turn begun since, which it would say is not
+    /// running, is never taken as ended (Codex review, #1921).
+    #[test]
+    fn a_record_short_of_the_page_is_read_again() {
+        let page = |nodes: Vec<i64>| History {
+            after: 0,
+            every: false,
+            nodes,
+            turns: HashMap::new(),
+            older: None,
+            page: None,
+        };
+        let record = json!({"name": "b", "head": 5});
+        assert!(!behind(&record, Some(&page(vec![3, 5]))));
+        assert!(!behind(&record, None));
+        assert!(behind(&record, Some(&page(vec![5, 6]))));
+        assert!(behind(&json!({"name": "b"}), Some(&page(vec![1]))));
     }
 
     #[tokio::test]
