@@ -15559,11 +15559,18 @@ impl App {
                 None => return,
             },
         };
-        let running = listed.iter().any(|bot| bot.running_turn.is_some());
         let moved = changes.moved;
+        // Only a runner carried over from the previous count can need
+        // another read. The snapshot and the rows read by name below
+        // already include the head, even for a closed agent still running.
+        // Events after take() stay with the follow for the next count.
+        let refresh_running = !whole
+            && listed
+                .iter()
+                .any(|bot| bot.running_turn.is_some() && !moved.contains(&bot.name));
         if !whole
             && moved.is_empty()
-            && !running
+            && !refresh_running
             && self.counted_local == Some(local)
             && self.counted_needs == needs_at
         {
@@ -15628,7 +15635,7 @@ impl App {
                 };
                 moved_rows(&mut listed, &moved, rows, &mut kept_mark);
             }
-            if running {
+            if refresh_running {
                 let ask = json!({"name": scope.glob, "active": true, "limit": 256});
                 let Ok(rows) = standing::every(&client, ask).await else {
                     return Some(failed((latest, seen)));
@@ -35525,6 +35532,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_footer_reads_a_runner_once_per_count_and_keeps_changes_during_the_read() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = calls.clone();
+        let running = json!({"name": "shop.lead", "bot_id": 1,
+            "running_turn": 2, "status": "running"});
+        let replies = [
+            json!({"bots": [{"name": "shop.lead", "bot_id": 1,
+                "last": {"turn": 2, "status": "completed"}}]}),
+            json!({"bots": [{"name": "shop.lead", "bot_id": 3,
+                "running_turn": 1, "status": "running"}]}),
+            json!({"bots": []}),
+            json!({"error": "store_busy", "detail": "try again"}),
+        ]
+        .into_iter();
+        let replies = std::sync::Mutex::new(replies);
+        let client = daemon_answering(move |ask| match ask["op"].as_str() {
+            Some("bots") => {
+                asked.lock().unwrap().push(ask.clone());
+                if ask["names"].is_array() {
+                    replies.lock().unwrap().next().unwrap()
+                } else if ask["active"] == true {
+                    json!({"bots": []})
+                } else {
+                    json!({"bots": [running]})
+                }
+            }
+            Some("approvals") => json!({"approvals": []}),
+            _ => json!({}),
+        })
+        .await;
+        let scratch = agent_client::test_home::Scratch::new().unwrap();
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        app.options.store = scratch.path().join("state.sqlite");
+        let take = || std::mem::take(&mut *calls.lock().unwrap());
+        fn heard(app: &mut App, kind: &str) {
+            let event = json!({"event": kind, "bot": "shop.lead", "following": "shop.*"});
+            assert!(app.follower.as_mut().unwrap().heard(&event));
+        }
+        async fn count(app: &mut App, during: Option<&str>) {
+            app.counted_at = None;
+            app.count_agents().await;
+            if let Some(kind) = during {
+                heard(app, kind);
+            }
+            while !app.counting.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            app.count_agents().await;
+        }
+        app.count_agents().await;
+        snapshot_in(&mut app).await;
+        count(&mut app, Some("turn_finished")).await;
+        assert_eq!(app.counts.as_ref().unwrap().working, 1);
+        let first = take();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0]["active"].is_null());
+
+        // Idle by name; the next event arrived after the count took its changes.
+        count(&mut app, Some("created")).await;
+        assert_eq!(app.counts.as_ref().unwrap().idle, 1);
+        let second = take();
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0]["names"], json!(["shop.lead"]));
+        count(&mut app, None).await;
+        assert_eq!(app.listed.as_ref().unwrap()[0].bot_id, Some(3));
+        assert_eq!(app.counts.as_ref().unwrap().working, 1);
+        assert_eq!(take().len(), 1);
+
+        // A successful missing row removes it. A failed read instead
+        // drops the follow so the next count takes a new snapshot.
+        heard(&mut app, "deleted");
+        count(&mut app, None).await;
+        assert!(app.listed.as_ref().unwrap().is_empty());
+        assert_eq!(take().len(), 1);
+        heard(&mut app, "created");
+        count(&mut app, None).await;
+        assert!(app.follower.is_none());
+        assert_eq!(take().len(), 1);
+        app.counted_at = None;
+        app.count_agents().await;
+        snapshot_in(&mut app).await;
+        count(&mut app, None).await;
+        assert_eq!(app.counts.as_ref().unwrap().working, 1);
+        assert_eq!(take().len(), 1);
+    }
+
+    #[tokio::test]
     async fn the_footer_counts_as_status_does_and_reads_again_only_on_a_change() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let row = |ended: bool| match ended {
@@ -35611,12 +35706,12 @@ mod tests {
         assert!(!app.kept_rows.rows.contains_key(&name_key("shop.fix.help")));
         let taken =
             |reads: &Arc<std::sync::Mutex<Vec<Value>>>| std::mem::take(&mut *reads.lock().unwrap());
-        // Only the running agents' rows were read again, never the project.
-        let read = taken(&reads);
-        assert!(read.iter().all(|ask| ask["active"] == true), "{read:?}");
-        // Nothing moved: the running rows again, and no more.
+        // The snapshot included both runners. The next count refreshes them.
+        assert!(taken(&reads).is_empty());
         counted(&mut app).await;
-        assert!(taken(&reads).iter().all(|ask| ask["active"] == true));
+        let read = taken(&reads);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0]["active"], true);
         // The task's turn ended: its row is read by name, and counted at rest.
         ended.store(true, Ordering::SeqCst);
         app.follower.as_ref().unwrap().moved("shop.fix");
@@ -35626,6 +35721,8 @@ mod tests {
             read.iter().any(|ask| ask["names"] == json!(["shop.fix"])),
             "{read:?}"
         );
+        // The helper still runs and was not among the named rows.
+        assert!(read.iter().any(|ask| ask["active"] == true), "{read:?}");
         assert_eq!(app.counts, Some(counts(0, 0, 2)));
         // A history read that failed keeps no mark: the next count reads
         // again, and once it reads whole, keeps it.
