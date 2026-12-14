@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from bench.query_plans import connect, statements
+from bench.query_plans import connect, runtime_disk, statements, structural_device_page
 
 
 class QueryPlanTests(unittest.TestCase):
@@ -60,6 +60,53 @@ class QueryPlanTests(unittest.TestCase):
         searches = [s for s in steps if s.startswith('SEARCH messages USING')]
         self.assertEqual(sorted(searches), ['SEARCH messages USING INDEX messages_attached (bot=? AND id<?)',
                                             'SEARCH messages USING INDEX messages_steers (bot=? AND id<?)'], steps)
+
+    def test_only_the_bounded_device_walk_has_structural_device_scans(self):
+        root = Path(__file__).resolve().parent.parent
+        disk = (root / 'src/store/db/disk.rs').read_text().split('#[cfg(test)]', 1)[0]
+        db = (root / 'src/store/db.rs').read_text()
+        ddl = db.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        queries = set(statements(runtime_disk(disk)))
+        [page] = [q for q in queries if q.startswith('WITH RECURSIVE devices(id)')]
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+
+            def plan(query, bindings=(0, 1000, 128)):
+                return [r[3] for r in conn.execute('EXPLAIN QUERY PLAN ' + query, bindings)]
+
+            steps = plan(page)
+            self.assertIn('SCAN devices', steps)
+            self.assertEqual([s.replace('COVERING ', '') for s in steps if s.startswith('SEARCH disk_probes ')],
+                             ['SEARCH disk_probes USING INDEX disk_devices (device>? AND device<?)'] * 2)
+            self.assertTrue(structural_device_page(page, steps))
+            # Keep the recursive shape, but lose the seek in either half.
+            for half in (0, 1):
+                parts = page.split(' UNION ALL ')
+                parts[half] = parts[half].replace('INDEXED BY disk_devices', 'NOT INDEXED')
+                slow = ' UNION ALL '.join(parts)
+                bad = plan(slow)
+                self.assertEqual(sum('INDEX disk_devices' in s for s in bad), 1, bad)
+                self.assertFalse(structural_device_page(slow, bad))
+            unbounded = page.replace(' LIMIT ?3', '')
+            self.assertFalse(structural_device_page(unbounded, plan(unbounded, (0, 1000))))
+            alias = 'SELECT device FROM disk_probes AS devices NOT INDEXED'
+            self.assertEqual(plan(alias, ()), ['SCAN devices'])
+            self.assertFalse(structural_device_page(alias, plan(alias, ())))
+        finally:
+            conn.close()
+
+    def test_probe_backfill_exclusion_stops_at_the_end_of_the_migration(self):
+        root = Path(__file__).resolve().parent.parent
+        disk = (root / 'src/store/db/disk.rs').read_text().split('#[cfg(test)]', 1)[0]
+        source = runtime_disk(disk)
+        [backfill] = [q for q in statements(disk) if 'FROM disk_waits d ORDER BY process' in q]
+        self.assertNotIn(backfill, set(statements(source)))
+        self.assertEqual(set(statements(disk)) - set(statements(source)), {
+            backfill, 'SELECT pending,bytes FROM disk_usage WHERE id=1'})
+        # Even identical SQL in an ordinary read still gets audited.
+        extra = disk + '\nfn runtime() { run("' + backfill + '"); }'
+        self.assertIn(backfill, set(statements(runtime_disk(extra))))
 
     def test_open_bot_pages_seek_only_open_names_for_either_projection(self):
         root = Path(__file__).resolve().parent.parent

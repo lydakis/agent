@@ -1,11 +1,14 @@
 """The tools Sonny answers, end to end: an agent's call waits in the daemon,
 the tool host runs it in the agent's folder, and its result or error is the
 call's output."""
+from contextlib import closing
+import fcntl
 import json
 import os
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -805,6 +808,49 @@ class ServedToolTests(ServedFixture):
         self.assertIn('refused to subscribe to ci.failed: it failed', lines.get(timeout=10)['text'])
         time.sleep(.5)
         self.assertIsNone(run.poll())
+
+    def test_a_code_mode_disk_build_hands_back_a_handle_without_holding_the_script(self):
+        self.daemon.close()
+        config = self.path / '.agent/config.toml'
+        config.parent.mkdir(exist_ok=True)
+        config.write_text('hold = "0"\n[sonny.disk]\ncritical_bytes=5\nresume_bytes=9\nmax_parallel=1\n')
+        self.daemon = SocketClient(self.binary, self.store, self.url, 'echo', env={**clean_env(), 'HOME': str(self.path)})
+        self.addCleanup(self.daemon.close)
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        self.assertIn('disk_intensive', script['description'])
+        leases = self.path / '.agent/run'
+        leases.mkdir(parents=True, exist_ok=True)
+        blocker = (leases / f'disk-{self.path.stat().st_dev:x}.lock').open('a')
+        os.fchmod(blocker.fileno(), 0o600)
+        self.addCleanup(blocker.close)
+        fcntl.lockf(blocker, fcntl.LOCK_EX, 1, 1)
+        host = self.host()
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
+            pass
+        self.daemon.request('create', bot='Build', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', tools=['shell', 'wait'], declare=[script],
+                            settings={'steps_only': ['shell'], 'hold_ms': 60_000})
+        before = int(time.time() * 1000)
+        said = self.call('Build', 'exec',
+                         'const r = await tools.shell({command:"printf done",background:true,disk_intensive:true});'
+                         'text(JSON.parse(r.content[0].text));')
+        self.assertIn('"background":true', said, said)
+        handle = re.search(r'proc:\d+', said)[0]
+        result = self.daemon.request('wait', handles=[handle], timeout_ms=0)['result']
+        self.assertEqual(result['pending'], [handle])
+        with closing(sqlite3.connect(self.store)) as db:
+            limits, expires = db.execute('SELECT limits,expires FROM disk_waits').fetchone()
+            limits = json.loads(limits)
+            self.assertLessEqual(before + 60_000, expires)
+            self.assertLessEqual(expires, int(time.time() * 1000) + 60_000)
+        self.assertEqual(limits, dict(device=self.path.stat().st_dev, min_free_bytes=9,
+                                      bytes_per_active=4, max_parallel=1))
+        # Later config changes cannot replace this launch's contract.
+        config.write_text('[sonny.disk]\ncritical_bytes=10\nresume_bytes=9000000000000000000\n')
+        fcntl.lockf(blocker, fcntl.LOCK_UN, 1, 1)
+        result = self.daemon.request('wait', handles=[handle], timeout_ms=4000)['result']
+        self.assertEqual(result['results'][handle].get('stdout'), 'done', result)
 
     def test_in_code_mode_an_agent_s_script_runs_its_shell_as_steps_of_the_call(self):
         # The tool as Sonny gives it in code mode, its default: no servers

@@ -268,6 +268,138 @@ A tool call may finish later than the model call that made it. The following ope
   anything is pending or errored. Inside a shell tool that command is refused,
   because a blocked client would hold a process-budget unit.
 
+### Disk admission
+
+`run_step` accepts an optional `disk` object **beside** `arguments` for
+an explicitly background shell (preliminary protocol 143, schema 134). Any client
+can provide it. Select `"wait":"hold"` explicitly and give `limits`.
+The four unsigned integer fields in `limits` are required:
+`device` is the working directory's filesystem device number; the other
+three are positive. Example fragment (device numbers are local):
+
+```json
+{"name":"shell","arguments":{"command":"make all","background":true},
+ "disk":{"wait":"hold","limits":{"device":10,"min_free_bytes":9663676416,
+         "bytes_per_active":4294967296,"max_parallel":2}}}
+```
+
+Each command waits for `min_free_bytes` plus `bytes_per_active` per
+already-held permit, and fewer than `max_parallel` held. Here,
+the first can start at 9 GiB, the second at 13 GiB. Each request keeps
+its own limits, including across restart. The agent supplies no policy,
+does not read thresholds or event files, and needs no observer. There is
+no admission flag on the direct shell tool.
+
+The normal approval, sandbox and rule checks still apply. The step
+returns `{"background":true,"handle":"proc:N"}`. While `processes` lists
+`kind: "disk"`, nothing has launched. No process slot, per-command task,
+or timer is held. The bot can `wait`, do lighter work, or cancel with
+`write_stdin` and `kill: true`. Only launch starts the command timeout.
+A returned handle is durable for `rejoin_step` while its call still waits.
+If the daemon stops before confirming the enqueue, an unknown step outcome
+is not permission to repeat it. Read `processes` and the turn's history.
+
+The effective bot `hold_ms` bounds the wait to launch, not the command's
+running time. Registration starts once the step is allowed, **before**
+the daemon captures the working directories. It fixes the deadline
+(five days by default), shortened by any earlier approval expiry. The
+writer checks it again when registering the process. Neither rejoining,
+restarting nor changing settings renews it. A concurrent change before
+registration refuses the stale request. With zero hold the command gets
+one immediate attempt: no waiting for a lane, lease, process slot or
+space in the writer queue.
+This is not a deadline on an operating system call already in flight.
+A miss leaves no handle or queued work
+(`disk_not_started`, `ran:false`, `retryable:true`). A queued request
+that times out returns `disk_hold_expired` with those flags on its handle.
+Stop a queued handle even while paused with `stop_process` and its owner.
+A kill ordered after claim follows normal process cancellation.
+
+Admission is **best effort**. A continuous backlog of ordinary commands
+can keep every process slot busy until the hold expires. A guarded job
+does not reserve a slot or a disk lease in that line. After sampling,
+a full writer queue releases the grant off-thread and leaves a parked
+request eligible for the next ordinary sweep. Two entries on the
+existing run-loop schedule suffice for the whole queue: a sweep every two
+seconds (sooner on arrival or progress), and the earliest indexed expiry.
+Expiry can run while paused, behind a blocked head or during a slow sample.
+The oldest request per distinct set of limits (including device) gets
+a fresh off-thread reading and
+competes for nonblocking kernel locks under `~/.agent/run/disk-HEX.lock`,
+shared by stores with the same home directory. A stricter threshold cannot prevent a less
+restrictive request on that device from being considered. Existing commands
+keep permits through group teardown. A reading over two seconds old
+cannot authorize a launch. A confined command prepares its sandbox and
+shared placeholder locks before either grant. Only a successful spawn
+arms cleanup of files that the command might leave.
+
+Before a handle exists, the step parks on the same schedule under its
+own deadline. No process can start without verified, immutable directory
+identities. A positive hold joins a FIFO per device. An ordered set of
+free devices’ oldest waiters avoids walking a line for a busy one. There
+is one waiter entry and at most one deadline per preparing step, bounded
+by the ordinary step limits. No extra command is kept in the scheduler.
+A sweep and directory capture share the same lanes, rather than keeping
+separate worker pools. A sweep that finds its device being captured gets
+that lane next. At saturation captures and a suspended sweep alternate
+on the last lane. Stopping the step cannot reclaim a worker still inside
+a syscall. Even a wrong device number cannot bypass the shared bound.
+
+A slow sample keeps one device busy, not the sweep. At most one worker
+per device and one per available CPU (at least two lanes and at most
+one 128-entry page) use the existing blocking pool. A full pass resumes
+at the first unexamined device when a lane frees. If all workers stall,
+no fresh grant is promised; deadlines and stops still run independently.
+Cancelling a step does not interrupt a running OS call. Like other
+blocking work in the daemon, it can delay process exit during shutdown.
+Different limits on one device are considered in the same finite pass.
+
+Schema 134 adds a preflight marker keyed by the audit row. The step’s
+arguments are written at allowance, not duplicated in the marker. The
+same transaction that registers a process consumes its marker. On
+restart only a surviving marker proves that registration did not happen:
+the step ends with a durable `ran:false` result. An interrupted registration
+with no marker and no receipt stays unknown. Downgrading to 133 requires
+an empty marker table; open with the current daemon to recover first.
+
+Schema 133 projects the device, queue head bit and 32-byte authority
+digest into a disposable lookup per wait. A 132 upgrade streams the
+bounded queue once in the opening transaction; no whole-store backup or
+command rewrite. The wait itself stays authoritative. Going back to 132
+drops only the projection, while going back to 131 requires an empty
+queue. A confined probe reads the pin and bot settings, not the command;
+the launch writer checks the original command, device and authority.
+
+This is cooperative admission, not a reservation or a limit on bytes.
+It considers the actual workdir filesystem, not redirected writes, a
+separate temp or cache volume, or other mounts that share physical space.
+An unmarked shell, personal command, task creation or setup, detached
+command, terminal, or work on another machine isn't covered. Active
+commands aren't killed on pressure, nor are files or worktrees removed.
+
+As for the ordinary background queue, the process budget is also the
+maximum number waiting per store (zero removes that limit). Each line has
+its own count, so a full disk queue cannot fill the ordinary one. Even
+without a process limit, at most 8 MiB of serialized queue payload can
+wait; this bounds the extra copy while short of space, not history, SQLite
+pages or the WAL. A full queue refuses only the new step with
+`capacity_exhausted`, without creating a handle. Sweeps page through
+indexed queue heads; a closed or expired owner need not reach the head.
+
+Capture directory identities including birth times, and digests rather
+than copies of environment values. Fail closed on unknown
+identity, changed workspace or authority, a closed owner even if reopened,
+or unreadable admission state. A gate with an expiry also
+bounds a delayed start: the earliest original announcement deadline,
+never a fresh lifetime. Cancellation before claim
+reports `ran:false`. The claim consumes the durable queue row and installs
+supervision before launch. Restart can resume only an unclaimed request;
+a claimed command, even if exec was uncertain, is never replayed. A hard
+daemon kill can leave a child running after the daemon's lease is gone;
+as with any `process_lost`, inspect the workspace before starting more.
+
+### Background completion
+
 A command no wait collected is told to the bot that started it once no turn
 of the bot's is running: at once when the command ends with none running, or at
 the end of the turn that was running while it did. The daemon submits one `steer` from
@@ -3232,7 +3364,7 @@ GLOB pattern of names, or for every bot (protocol 72): each background
 command, terminal and detached command still running, and each call a
 message lifted that waits on, by bot and oldest first, as `{processes:
 [{handle, bot, turn, call_id, kind, command, started_ms, pid}]}`. `kind` is `background`,
-`terminal`, `detached` or `call`; `command` is the command's first 512
+`terminal`, `detached`, `call` or `disk` (waiting to start); `command` is the command's first 512
 bytes (a lifted call's, or its tool's name); `pid` is a detached
 command's, which leads its session and process group, so it is the one
 pid outside a sandbox's namespace that names it. The rows come from the

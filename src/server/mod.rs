@@ -456,6 +456,12 @@ struct Author {
     bot: String,
     turn: i64,
 }
+/// The caller selects the bot's effective hold, not a second lifetime.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields, tag = "wait")]
+enum DiskRequest {
+    Hold { limits: agent_client::disk::Limits },
+}
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
@@ -1010,6 +1016,9 @@ enum Command {
         call_id: String,
         step: String,
         name: String,
+        /// Optional admission constraint for an explicitly background shell.
+        #[serde(default, deserialize_with = "present")]
+        disk: Option<DiskRequest>,
         arguments: Value,
     },
     /// Take up step `step` of a declared call this client answers, which
@@ -3886,25 +3895,14 @@ pub async fn run(config: Configuration) -> Result<()> {
     service.plan_lapses().await?;
     // Calls a message lifted wait on: each one's time goes on the
     // schedule, and one decided while no daemon ran goes on now.
-    let lifted = service
-        .store
-        .read("lifted_waiting", |db| db.lifted_waiting())
-        .await?;
-    service.check_lifted(lifted);
+    service.resume_launches().await?;
     // Detached commands an earlier daemon started run on: each is watched
     // again, and stopped by its handle, or its end is recorded now.
     let detached = service
         .store
         .read("detached_running", |db| db.detached_running())
         .await?;
-    turn::Lifts {
-        store: service.store.clone(),
-        registry: service.registry.clone(),
-        handles: service.handles.clone(),
-        failures: service.background_failures.clone(),
-    }
-    .adopt(detached)
-    .await;
+    service.lifts().adopt(detached).await;
     // A start may follow the fix of what held turns (a key, a provider,
     // the config): every held turn is tried again at once.
     service.retry_held(None).await?;
@@ -4164,8 +4162,18 @@ pub async fn run(config: Configuration) -> Result<()> {
                 () = service.handles.due() => {
                     let due = service.handles.take_due(handles::now_ms());
                     service.check_steps(due, false);
-                    let lifted = service.handles.take_lifted();
+                    let (lifted, disk, expire) = service.handles.take_launches();
+                    if expire {
+                        service.lifts().expire_disk();
+                    }
                     service.check_lifted(lifted);
+                    if disk {
+                        if service.held().is_some() {
+                            service.handles.disk_checked(None);
+                        } else {
+                            service.lifts().check_disk(service.draining.clone());
+                        }
+                    }
                     for serial in service.handles.take_commands_due() {
                         service.look_at_command_call(serial);
                     }
@@ -5958,14 +5966,30 @@ impl Service {
             }
         })
     }
-    fn check_lifted(&self, processes: Vec<i64>) {
-        let lifts = turn::Lifts {
+    fn lifts(&self) -> turn::Lifts {
+        turn::Lifts {
             store: self.store.clone(),
             registry: self.registry.clone(),
             handles: self.handles.clone(),
             failures: self.background_failures.clone(),
-        };
-        lifts.check(processes, self.held().is_some());
+        }
+    }
+    fn check_lifted(&self, processes: Vec<i64>) {
+        self.lifts().check(processes, self.held().is_some());
+    }
+    async fn resume_launches(&self) -> Result<()> {
+        let (lifted, disk) = self
+            .store
+            .read("lifted_waiting", |db| {
+                Ok((db.lifted_waiting()?, db.disk_deadline()?))
+            })
+            .await?;
+        self.check_lifted(lifted);
+        if let Some(at) = disk {
+            self.handles.disk_deadline(at);
+            self.handles.disk_changed();
+        }
+        Ok(())
     }
     /// Drop the steps a closed session's client put. A daemon step on its
     /// gate waits on, as one running runs on ([`Service::steps_session_closed`]).
@@ -7751,17 +7775,26 @@ impl Service {
                 {
                     return selector();
                 }
-                let mut answer = match (bot, names) {
+                // The in-memory wake can be absent while expiry runs or
+                // registration commits. Check revocation in the closing
+                // writer itself; an indexed min, not another store job.
+                let close =
+                    move |db: &agent_runtime::store::Database,
+                          closing: &agent_runtime::store::Closing<'_>| {
+                        let answer = db.close_all(closing, by, at)?;
+                        Ok((answer, db.disk_deadline()? == Some(0)))
+                    };
+                let (mut answer, revoked) = match (bot, names) {
                     (Some(name), None) if !pattern => {
                         // One bot by name: one not there, or not the
                         // caller's, is refused outright.
                         let names = vec![name];
-                        let answer = store
+                        let (answer, revoked) = store
                             .op("close", move |db| {
                                 if bot_id.is_some() {
                                     db.identity(&names[0], bot_id)?;
                                 }
-                                db.close_all(&agent_runtime::store::Closing::Names(&names), by, at)
+                                close(db, &agent_runtime::store::Closing::Names(&names))
                             })
                             .await?;
                         if let Some(refused) = answer["refused"].get(0) {
@@ -7771,7 +7804,7 @@ impl Service {
                                 None => Error::new(code),
                             });
                         }
-                        answer
+                        (answer, revoked)
                     }
                     (Some(pattern), None) => {
                         let (after, limit) = (after.unwrap_or_default(), limit.unwrap_or(64));
@@ -7783,19 +7816,22 @@ impl Service {
                                     after: &after,
                                     limit,
                                 };
-                                db.close_all(&closing, by, at)
+                                close(db, &closing)
                             })
                             .await?
                     }
                     (None, Some(names)) => {
                         store
                             .op("close", move |db| {
-                                db.close_all(&agent_runtime::store::Closing::Names(&names), by, at)
+                                close(db, &agent_runtime::store::Closing::Names(&names))
                             })
                             .await?
                     }
                     _ => return selector(),
                 };
+                if revoked {
+                    self.handles.disk_deadline(0);
+                }
                 // The turn each ran as it was marked stops, as `interrupt`
                 // stops it; one that ended meanwhile stopped nothing. A bot
                 // closing itself is marked, and the turn asking runs on.
@@ -8327,10 +8363,7 @@ impl Service {
                     self.check_steps(waiting, false);
                     self.pump_steps();
                     // So do the lifted calls allowed meanwhile.
-                    let waiting = (self.store)
-                        .read("lifted_waiting", |db| db.lifted_waiting())
-                        .await?;
-                    self.check_lifted(waiting);
+                    self.resume_launches().await?;
                     self.notices.push(
                         json!({"event": "resumed", "pause": lifted, "by": by, "durable": false}),
                     );
@@ -8788,6 +8821,7 @@ impl Service {
                 step,
                 name: tool,
                 arguments,
+                disk,
             } => {
                 // Bounded before the coordinator holds any of it.
                 name("bot", &bot)?;
@@ -8860,7 +8894,23 @@ impl Service {
                     arguments,
                     links: Default::default(),
                 };
-                self.run_step(session, output, id, ask, prepared)
+                let disk = disk.map(|DiskRequest::Hold { limits }| limits);
+                if let Some(limits) = &disk
+                    && (!limits.valid()
+                        || !matches!(
+                            prepared,
+                            Prepared::Shell {
+                                background: true,
+                                ..
+                            }
+                        ))
+                {
+                    return fail_with(
+                        "invalid_step",
+                        "disk requires valid limits and a background shell",
+                    );
+                }
+                self.run_step(session, output, id, ask, prepared, disk)
             }
             Command::RejoinStep {
                 bot,
@@ -12920,6 +12970,102 @@ mod tests {
             .unwrap();
         running.await.unwrap();
         (held, gate)
+    }
+
+    pub(super) fn disk_scratch(name: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("agent-{name}-{}-{nonce:x}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_hold_change_in_either_direction_cannot_switch_guarded_admission() {
+        let dir = disk_scratch("disk-mode");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let turn = running(&store, &["Bob".into()]).await[0].1;
+        store
+            .call(move |db| {
+                let generation = db.disk_generation("Bob")?;
+                for hold in [0, 60_000] {
+                    let old = db.inspect("Bob")?.settings.hold_ms();
+                    let mut settings = db.inspect("Bob")?.settings;
+                    settings.hold_ms = Some(hold);
+                    db.set_settings("Bob", None, &["hold_ms".into()], &settings)?;
+                    assert_eq!(
+                        db.disk_owner(turn, generation, old).err().unwrap().code,
+                        "disk_authority_changed"
+                    );
+                    assert_eq!(
+                        db.disk_owner(turn, generation, hold)?.settings.hold_ms(),
+                        hold
+                    );
+                }
+                let id = db.inspect("Bob")?.bot_id;
+                for pending in [json!(0), Value::Null] {
+                    db.keep_configure("Bob", id, turn, &json!({"settings":{"hold_ms":pending}}))?;
+                    assert_eq!(
+                        db.disk_owner(turn, generation, 60_000).err().unwrap().code,
+                        "disk_authority_changed"
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stopping_before_a_guarded_claim_or_rejection_leaves_the_wait_parked() {
+        for (stage, label) in [
+            ("disk-drain", "disk_claim"),
+            ("disk-stop", "disk_claim"),
+            ("disk-pause", "disk_end"),
+        ] {
+            let dir = disk_scratch(stage);
+            let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+            let service = bare_service(&store);
+            let (held, gate) = hold(&store).await;
+            let lifts = service.lifts();
+            let claim = lifts.decide_disk(
+                lifts.store.slot().await.unwrap(),
+                label,
+                service.registry.cord(),
+                service.draining.clone(),
+                |_| -> Result<Option<()>> { panic!("unclaimed work consumed") },
+            );
+            tokio::pin!(claim);
+            use std::task::{Context, Waker};
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(claim.as_mut().poll(&mut cx).is_pending());
+            if stage == "disk-pause" {
+                service.registry.end_running();
+            } else if stage == "disk-drain" {
+                service
+                    .draining
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                service.registry.end_background();
+            }
+            let recorded = service.registry.recorded(Duration::from_secs(10));
+            tokio::pin!(recorded);
+            assert!(recorded.as_mut().poll(&mut cx).is_pending());
+            gate.send(()).unwrap();
+            held.await.unwrap();
+            assert!(claim.await.unwrap().is_none());
+            tokio::time::timeout(Duration::from_secs(1), recorded)
+                .await
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

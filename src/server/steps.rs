@@ -131,8 +131,16 @@ pub(super) struct Steps {
     parked: HashMap<Waiter, (Key, u64)>,
 }
 
+#[derive(Clone)]
+struct Guard {
+    generation: i64,
+    limits: agent_client::disk::Limits,
+    expires: Option<u64>,
+}
+
 /// One step, from its asking to its reply.
 struct Flight {
+    disk: Option<Box<Guard>>,
     serial: u64,
     session: u64,
     output: Output,
@@ -167,6 +175,7 @@ impl Flight {
             + ask.bot.len()
             + STEP_OVERHEAD;
         Flight {
+            disk: None,
             serial: 0,
             session,
             output: output.clone(),
@@ -212,7 +221,7 @@ enum State {
 
 /// What a job brings back to the run loop.
 pub(super) enum Done {
-    Opened(Result<StepOpened>),
+    Opened(Result<StepOpened>, i64),
     Ran(Result<Outcome>),
     /// A poll or a wait to park until `deadline_ms`, if any, or its
     /// handles' ends.
@@ -447,6 +456,7 @@ impl Service {
         request: Value,
         ask: StepAsk,
         prepared: Prepared,
+        disk: Option<agent_client::disk::Limits>,
     ) -> Result<Value> {
         if let Some(held) = self.held() {
             return fail_with(
@@ -454,10 +464,17 @@ impl Service {
                 "no step runs while the daemon is held; ask again after resume",
             );
         }
-        let (key, serial) = self.steps.fly(
-            Flight::new(session, output, request, ask, Some(prepared), State::Asked),
-            self.registry.wide(turn::PARALLEL_CALLS),
-        )?;
+        let mut flight = Flight::new(session, output, request, ask, Some(prepared), State::Asked);
+        flight.disk = disk.map(|limits| {
+            Box::new(Guard {
+                generation: 0,
+                limits,
+                expires: None,
+            })
+        });
+        let (key, serial) = self
+            .steps
+            .fly(flight, self.registry.wide(turn::PARALLEL_CALLS))?;
         self.steps.asking.push(key, serial);
         self.ask_steps();
         Err(Error::new("deferred"))
@@ -532,6 +549,7 @@ impl Service {
             flight.state = State::Deciding;
             steps.storing += 1;
             let (asked, serial) = (flight.ask.clone(), flight.serial);
+            let guarded = flight.disk.is_some();
             let captured = steps.captured.get(&key).cloned();
             let store = self.store.clone();
             steps.jobs.spawn(async move {
@@ -541,25 +559,35 @@ impl Service {
                 if let Some(capture) = &captured {
                     learn_links(capture, &mut asked).await;
                 }
-                let open = |asked: StepAsk, captured| {
+                let open = |asked: StepAsk, captured, first| {
                     store.op("step_open", move |db| {
-                        db.step_open(&asked, captured, handles_now())
+                        let generation = if guarded && first {
+                            db.disk_generation(&asked.bot)?
+                        } else {
+                            0
+                        };
+                        Ok((
+                            db.step_open(&asked, captured, handles_now(), guarded)?,
+                            generation,
+                        ))
                     })
                 };
-                let opened = match open(asked.clone(), captured).await {
-                    Ok(StepOpened::Learn { capture }) => {
+                let (opened, generation) = match open(asked.clone(), captured, true).await {
+                    Ok((StepOpened::Learn { capture }, generation)) => {
                         learn_links(&capture, &mut asked).await;
-                        match open(asked, Some(capture)).await {
-                            Ok(StepOpened::Learn { .. }) => Err(Error::with(
+                        let opened = match open(asked, Some(capture), false).await {
+                            Ok((StepOpened::Learn { .. }, _)) => Err(Error::with(
                                 "invalid_step",
                                 "the step's links could not be read",
                             )),
-                            opened => opened,
-                        }
+                            opened => opened.map(|(opened, _)| opened),
+                        };
+                        (opened, generation)
                     }
-                    opened => opened,
+                    Ok((opened, generation)) => (Ok(opened), generation),
+                    Err(error) => (Err(error), 0),
                 };
-                (key, serial, Done::Opened(opened))
+                (key, serial, Done::Opened(opened, generation))
             });
         }
     }
@@ -580,7 +608,7 @@ impl Service {
             self.pump_steps();
             return;
         }
-        if matches!(done, Done::Opened(_) | Done::Closed(..)) {
+        if matches!(done, Done::Opened(..) | Done::Closed(..)) {
             self.steps.storing -= 1;
             self.ask_steps();
         }
@@ -588,7 +616,12 @@ impl Service {
             return;
         }
         match done {
-            Done::Opened(opened) => self.step_opened(key, opened),
+            Done::Opened(opened, generation) => {
+                if let Some(guard) = &mut self.steps.flights.get_mut(&key).expect("a flight").disk {
+                    guard.generation = generation;
+                }
+                self.step_opened(key, opened);
+            }
             Done::Ran(ran) => self.step_ran(key, ran),
             Done::Parks { parks, deadline_ms } => self.step_parks(key, parks, deadline_ms),
             Done::Closed(closed, resumed) => {
@@ -597,7 +630,9 @@ impl Service {
                 }
                 let flight = self.steps.take(&key).expect("a flight");
                 let closed = match flight.stopped {
-                    Some(why) if closed.is_ok() => Err(stopped(why)),
+                    // The writer decided a guarded registration. A pause
+                    // racing its commit cannot turn its receipt into a failure.
+                    Some(why) if flight.disk.is_none() && closed.is_ok() => Err(stopped(why)),
                     _ => closed,
                 };
                 self.steps.ran += 1;
@@ -683,6 +718,9 @@ impl Service {
                     unreachable!("a step put to a gate waits")
                 };
                 let flight = self.steps.flights.get_mut(&key).expect("a flight");
+                if let Some(disk) = &mut flight.disk {
+                    disk.expires = expires_ms;
+                }
                 flight.state = State::Gated { confined };
                 self.handles.step_lapses(approval, expires_ms);
                 if let Some(notify) = notify {
@@ -789,6 +827,47 @@ impl Service {
             self.close_step(key, Err(stopped(why)));
             return;
         }
+        if let Some(guard) = &flight.disk {
+            // The store has the original arguments now. Keep only the
+            // prepared command in RAM and retain the original byte charge.
+            flight.ask.arguments = String::new();
+            // Registration begins here, before the first filesystem call.
+            // A gated step retains the earliest original approval expiry.
+            let now = handles_now();
+            let hold = capture.bot.settings.hold_ms();
+            let held_until = (hold != 0).then(|| now.saturating_add(hold));
+            let deadline = held_until.into_iter().chain(guard.expires).min();
+            if deadline.is_some_and(|at| at <= now) {
+                let result = turn::disk::expired(held_until, guard.expires);
+                self.step_ran(key, result);
+                return;
+            }
+            let waiter = self.handles.request_waiter();
+            let lane = match self.handles.prepare_disk(
+                waiter,
+                guard.limits.device as i64,
+                deadline,
+                hold == 0,
+            ) {
+                Ok(lane) => lane,
+                Err(_) => {
+                    self.step_ran(key, Ok(turn::disk::not_started()));
+                    return;
+                }
+            };
+            flight.state = State::Parked {
+                waiter,
+                parks: Parks::Capture {
+                    confined,
+                    held_until,
+                },
+            };
+            self.steps.parked.insert(waiter, (key, flight.serial));
+            if let Some(lane) = lane {
+                self.capture_step(waiter, lane);
+            }
+            return;
+        }
         // A background command takes its place in the registry's own line
         // as it starts, as a turn's does, and holds nothing of the step's.
         let command = matches!(
@@ -868,6 +947,7 @@ impl Service {
 
     /// Start a lined step, with its process slot when it takes one.
     fn start_step(&mut self, key: Key, slot: Option<Slot>) {
+        let lifts = self.lifts();
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
         let State::Lined {
             capture,
@@ -896,12 +976,7 @@ impl Service {
             turn: key.0,
             id: flight.ask.id(),
             store: self.store.clone(),
-            lifts: turn::Lifts {
-                store: self.store.clone(),
-                registry: self.registry.clone(),
-                handles: self.handles.clone(),
-                failures: self.background_failures.clone(),
-            },
+            lifts,
             providers: self.providers.clone(),
         };
         let (registry, serial) = (self.registry.clone(), flight.serial);
@@ -926,6 +1001,146 @@ impl Service {
             Some((self.steps.jobs).spawn(async move { (waiter_key(), 0, Done::Slot(slot.await)) }));
     }
 
+    fn capture_step(&self, waiter: Waiter, lane: super::handles::Probe) {
+        let Some((key, serial)) = self.steps.parked.get(&waiter) else {
+            return;
+        };
+        let Some(flight) = self.steps.flights.get(key).filter(|f| f.serial == *serial) else {
+            return;
+        };
+        let State::Parked {
+            parks:
+                Parks::Capture {
+                    confined,
+                    held_until,
+                },
+            ..
+        } = flight.state
+        else {
+            return;
+        };
+        let guard = flight.disk.as_ref().expect("a disk step");
+        if held_until
+            .into_iter()
+            .chain(guard.expires)
+            .any(|at| at <= handles_now())
+        {
+            // The lane's drop reports completion, where expiry wins.
+            return;
+        }
+        let capture = self.steps.captured[key].clone();
+        let root = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
+        let Some(Prepared::Shell { workdir, .. }) = &flight.prepared else {
+            unreachable!("a guarded shell")
+        };
+        let folder = Prepared::folder(&root, workdir.as_deref());
+        self.lifts().capture_disk(
+            waiter,
+            lane,
+            capture,
+            root,
+            folder,
+            confined,
+            guard.expires,
+            guard.limits,
+        );
+    }
+
+    /// Only the run loop can move a still-parked capture into registration.
+    /// Stale completions can neither launch nor take another step's place.
+    fn captures_polled(&mut self) {
+        for (waiter, result) in self.handles.take_captures() {
+            let Some((key, serial)) = self.steps.parked.remove(&waiter) else {
+                continue;
+            };
+            let Some(flight) = self
+                .steps
+                .flights
+                .get_mut(&key)
+                .filter(|f| f.serial == serial)
+            else {
+                continue;
+            };
+            let State::Parked {
+                parks:
+                    Parks::Capture {
+                        confined,
+                        held_until,
+                    },
+                ..
+            } = flight.state
+            else {
+                continue;
+            };
+            let guard = flight.disk.as_ref().expect("a guarded step").clone();
+            let deadline = held_until.into_iter().chain(guard.expires).min();
+            if result.is_none() || deadline.is_some_and(|at| at <= handles_now()) {
+                self.step_ran(key, turn::disk::expired(held_until, guard.expires));
+                continue;
+            }
+            let pins = match result.expect("a capture result") {
+                Ok(pins) => pins,
+                Err(error) => {
+                    self.step_ran(key, Err(error));
+                    continue;
+                }
+            };
+            let Some(Prepared::Shell {
+                command,
+                timeout_ms,
+                background: true,
+                ..
+            }) = flight.prepared.take()
+            else {
+                unreachable!("a guarded background shell")
+            };
+            let (stop, stopping) = oneshot::channel();
+            flight.state = State::Running {
+                command: false,
+                stop: Some(stop),
+            };
+            let step = flight.ask.id();
+            let capture = self.steps.captured[&key].clone();
+            let cord = self.registry.cord();
+            let lifts = self.lifts();
+            self.steps.jobs.spawn(async move {
+                let call = step_name(&step);
+                let ran = lifts
+                    .guard(
+                        capture,
+                        key.0,
+                        &key.1,
+                        step,
+                        &call,
+                        *pins,
+                        command,
+                        timeout_ms,
+                        confined,
+                        guard.expires,
+                        held_until,
+                        guard.limits,
+                        guard.generation,
+                        cord,
+                        stopping,
+                    )
+                    .await;
+                (key, serial, Done::Ran(ran))
+            });
+        }
+        for (device, lane) in self.handles.take_handoffs() {
+            if self.held().is_none() {
+                self.lifts()
+                    .start_probe(device, lane, self.registry.cord(), self.draining.clone());
+            }
+        }
+        for _ in 0..agent_runtime::store::PROCESSES_PAGE {
+            let Some((waiter, lane)) = self.handles.next_capture() else {
+                break;
+            };
+            self.capture_step(waiter, lane);
+        }
+    }
+
     /// A step's terminal poll past its hold, or its wait, parks, as a
     /// turn's does: its task gone, until what it waits on ends or its time
     /// runs out. One stopped meanwhile ends so.
@@ -938,6 +1153,7 @@ impl Service {
         }
         let waiter = self.handles.request_waiter();
         let (waited, any) = match &parks {
+            Parks::Capture { .. } => unreachable!("a disk capture parks before it runs"),
             Parks::Poll { handle, .. } => (vec![format!("proc:{handle}")], true),
             Parks::Wait { handles, any } => (handles.clone(), *any),
         };
@@ -956,6 +1172,7 @@ impl Service {
     /// The parked polls that ended: each answered with what its terminal
     /// wrote meanwhile, or how it ended, as a turn's parked poll is.
     pub(super) fn steps_polled(&mut self) {
+        self.captures_polled();
         for (waiter, results) in self.handles.take_polled() {
             let Some((key, serial)) = self.steps.parked.remove(&waiter) else {
                 continue;
@@ -968,6 +1185,7 @@ impl Service {
                 continue;
             };
             let (owner, handle) = match *parks {
+                Parks::Capture { .. } => unreachable!("a disk capture has its own result"),
                 Parks::Poll { owner, handle } => (owner, handle),
                 // What each handle came to, as a turn's wait tells it.
                 Parks::Wait { .. } => {
@@ -1046,6 +1264,7 @@ impl Service {
         let envelope = ENVELOPE
             + agent_runtime::output::encoded_len(&flight.request).unwrap_or(usize::MAX / 2);
         let shell = flight.ask.tool == "shell";
+        let durable = flight.disk.is_some();
         let request = flight.request.clone();
         let capture = self.steps.captured.get(&key).cloned();
         let outputs = capture.as_ref().and_then(|capture| {
@@ -1147,7 +1366,14 @@ impl Service {
             };
             let closed = store
                 .op("step_close", move |db| {
-                    db.step_close(turn, &id, &outcome, error.as_deref(), handles_now())
+                    db.step_close(
+                        turn,
+                        &id,
+                        &outcome,
+                        error.as_deref(),
+                        handles_now(),
+                        durable,
+                    )
                 })
                 .await;
             let (closed, resumed) = match closed {
@@ -1371,8 +1597,18 @@ enum Ran {
 /// What a parked step waits on: `owner`'s terminal `handle`, polled, or a
 /// wait's handles, all of them or `any`.
 pub(super) enum Parks {
-    Poll { owner: i64, handle: i64 },
-    Wait { handles: Vec<String>, any: bool },
+    Capture {
+        confined: bool,
+        held_until: Option<u64>,
+    },
+    Poll {
+        owner: i64,
+        handle: i64,
+    },
+    Wait {
+        handles: Vec<String>,
+        any: bool,
+    },
 }
 
 async fn run(
@@ -1393,9 +1629,9 @@ async fn run(
         lifts,
         providers,
     } = running;
+    let workspace = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
     let mut stopping = futures_util::FutureExt::fuse(stopping);
     let bot = &capture.bot;
-    let workspace = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
     let root = workspace.clone();
     // A change to files runs to its end once begun, a stop or not: cut
     // off, it could be half made. Its end is recorded as it happened.
@@ -2272,6 +2508,7 @@ mod tests {
         steps.flights.insert(
             key.clone(),
             Flight {
+                disk: None,
                 serial,
                 session: 1,
                 output,
@@ -2371,7 +2608,7 @@ mod tests {
                     capture: bench.capture.clone(),
                     confined: false,
                 };
-                service.step_done(key, serial, Done::Opened(Ok(opened)));
+                service.step_done(key, serial, Done::Opened(Ok(opened), 0));
             }
             Phase::Gated => service.step_gated(key, Ok(json!({"decision":"allow"}))),
             Phase::Running => service.step_done(key, serial, Done::Ran(Ok(ran()))),
@@ -2469,6 +2706,104 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_capture_never_resumes_after_pause_drain_or_its_calls_end() {
+        for (i, why) in ["paused", "drained", "ended"].into_iter().enumerate() {
+            let dir = super::super::tests::disk_scratch(&format!("step-capture-{i}"));
+            let mut b = bench(&dir, Phase::Running).await;
+            let service = &mut b.service;
+            let w = service.handles.request_waiter();
+            service
+                .handles
+                .prepare_disk(w, 1, Some(u64::MAX), false)
+                .unwrap();
+            let (_, worker) = service.handles.next_capture().unwrap();
+            let flight = service.steps.flights.get_mut(&b.key).unwrap();
+            flight.state = State::Parked {
+                waiter: w,
+                parks: Parks::Capture {
+                    confined: false,
+                    held_until: Some(u64::MAX),
+                },
+            };
+            service.steps.parked.insert(w, (b.key.clone(), b.serial));
+            assert!(service.steps.jobs.is_empty());
+            match why {
+                "paused" => service.steps_held("pause"),
+                "drained" => service.stop_steps("drain", false),
+                _ => service.call_ended(b.key.0, &b.key.1, "ended"),
+            }
+            assert!(service.steps.parked.is_empty());
+            assert!(service.handles.probe(1, None).unwrap().is_none());
+            worker.finish_capture(w, Err(Error::new("late")));
+            assert!(service.handles.take_captures().is_empty());
+            assert!(service.handles.probe(1, None).unwrap().is_some());
+            while let Some(done) = service.steps.jobs.join_next().await {
+                let (key, serial, done) = done.unwrap();
+                service.step_done(key, serial, done);
+            }
+            assert!(service.steps.flights.is_empty());
+            drop(b);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    // The registration has passed the writer's final cancellation check.
+    // Hold that writer until the pause reaches the step, then let it commit.
+    #[tokio::test]
+    async fn a_pause_after_guarded_registration_cannot_mask_the_handle() {
+        let dir = super::super::tests::disk_scratch("step-registered");
+        let mut b = bench(&dir, Phase::Running).await;
+        let (entered, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (turn, stopping) = (b.key.0, b.stop.take().unwrap());
+        let flight = b.service.steps.flights.get_mut(&b.key).unwrap();
+        flight.ask.tool = "shell".into();
+        flight.disk = Some(Box::new(Guard {
+            limits: agent_client::disk::Limits {
+                device: 1,
+                min_free_bytes: 1,
+                bytes_per_active: 1,
+                max_parallel: 1,
+            },
+            expires: None,
+            generation: 0,
+        }));
+        let lifts = b.service.lifts();
+        let cord = b.service.registry.cord();
+        let job = tokio::spawn(async move {
+            turn::Lifts::register_disk(lifts.store.slot().await?, cord, stopping, move |db| {
+                let id = db.process_start(turn, "c:s", ProcessKind::Background, "true")?;
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(id)
+            })
+            .await
+        });
+        ready.await.unwrap();
+        b.service.registry.end_running();
+        stop(&mut b, Cause::Paused);
+        release.send(()).unwrap();
+        let result = job.await.unwrap().map(turn::disk::receipt);
+        b.service
+            .step_done(b.key.clone(), b.serial, Done::Ran(result));
+        b.service.paused = None;
+        while let Some(done) = b.service.steps.jobs.join_next().await {
+            let (key, serial, done) = done.unwrap();
+            b.service.step_done(key, serial, done);
+        }
+        let line = tokio::time::timeout(Duration::from_secs(2), b.lines.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&line).unwrap();
+        let output: Value =
+            serde_json::from_str(reply["result"]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["handle"], "proc:1", "{reply}");
+        drop(b);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

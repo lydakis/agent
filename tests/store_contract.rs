@@ -24491,7 +24491,7 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
     };
     let edit = ask("e", "edit", json!({"new":long,"old":"a","path":"notes.md"}));
     assert!(matches!(
-        db.step_open(&edit, None, 0).unwrap(),
+        db.step_open(&edit, None, 0, false).unwrap(),
         StepOpened::Run { .. }
     ));
     let patch = format!(
@@ -24499,13 +24499,13 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
     );
     let patch = ask("p", "apply_patch", json!({"input":patch}));
     assert!(matches!(
-        db.step_open(&patch, None, 0).unwrap(),
+        db.step_open(&patch, None, 0, false).unwrap(),
         StepOpened::Run { .. }
     ));
     // A gated step names them too once its gate allows it.
     let write = ask("w", "write", json!({"content":long,"path":"run.sh"}));
     assert!(matches!(
-        db.step_open(&write, None, 0).unwrap(),
+        db.step_open(&write, None, 0, false).unwrap(),
         StepOpened::Pending { .. }
     ));
     db.answer(Decision {
@@ -27008,7 +27008,8 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "DROP INDEX bots_open;
+        "DROP TRIGGER disk_close;
+         DROP INDEX bots_open;
          DROP INDEX bots_open_maker;
          ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';

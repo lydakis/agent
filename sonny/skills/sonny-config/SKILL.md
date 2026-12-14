@@ -41,7 +41,9 @@ each setting is; what to set is the person's call.
 - `[sonny.disk]` in the config: set both `critical_bytes` and `resume_bytes`
   (positive integers, the second larger), or neither for 2.5% up to
   5 GiB and 4% up to 9 GiB of each volume. Critical clears only at
-  the higher mark. Set `digest` and `steer` on a follow of `resources.disk`.
+  the higher mark. `max_parallel` (optional positive integer) caps new
+  guarded builds on a volume. The agent's hold time limits their wait
+  to start; zero tries once. Changes apply to new requests only. Set `digest` and `steer` on a follow of `resources.disk`.
 - `[sonny.sources.NAME]` in the config: news from outside for the lookout,
   a `command` run `every` so often, in its own folder (`$SONNY_SOURCE_DIR`),
   where a path it names relative is kept. Each line it prints is an event;

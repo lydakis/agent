@@ -6,6 +6,8 @@
 //! What waits here has no task or timer of its own: every deadline, a
 //! wait's and a waiting step's, is one entry in this registry's schedule,
 //! which the service's run loop sleeps on.
+mod preflight;
+
 use agent_runtime::{
     Result, fail_with,
     output::Output,
@@ -138,6 +140,9 @@ enum Due {
     Wait(Waiter, u64),
     Step(i64),
     Lifted(i64),
+    Disk,
+    DiskExpiry,
+    Capture(Waiter),
     Command(u64),
 }
 struct Retained {
@@ -170,6 +175,20 @@ struct Inner {
     lifted: HashMap<i64, u64>,
     /// Lifted calls whose time came, by command, for the run loop to check.
     lifted_due: Vec<i64>,
+    /// One sweep wake for the entire queue, never one per command.
+    disk_at: Option<u64>,
+    disk_due: bool,
+    disk_running: bool,
+    disk_again: bool,
+    // Devices still being serviced and the first device that had no
+    // worker. Keep the cursor, never a task or permit waiting for room.
+    disk_devices: BTreeSet<i64>,
+    disk_cursor: Option<(i64, i64)>,
+    captures: preflight::Captures,
+    // The earliest expiry is independent of a slow or paused sweep.
+    disk_deadline: Option<u64>,
+    disk_expired: bool,
+    disk_expiring: bool,
     /// Each command's own call's time on the schedule, by its number.
     commands: HashMap<u64, u64>,
     /// Commands' calls whose time came, for the run loop to check.
@@ -187,6 +206,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct Handles {
     inner: Arc<Mutex<Inner>>,
+    disk_width: usize,
     resume: mpsc::UnboundedSender<(String, i64, WakeFor)>,
     /// Told when the schedule's first entry comes sooner, or a step is
     /// stepped: the run loop's sleep is out of date.
@@ -194,6 +214,31 @@ pub struct Handles {
     /// Told when a turn became ready away from the run loop, as one that
     /// tells a bot its background command ended does.
     ready: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+pub(super) struct ProbeFull;
+
+/// A running probe keeps its device even across pause and expiry, until
+/// the blocking work really returns. It owns no process or store permit.
+pub(super) struct Probe {
+    // A fresh zero-wait grant can remain in the completion queue until
+    // the next poll. Never pin the entire registry through its lane.
+    handles: std::sync::Weak<Mutex<Inner>>,
+    device: i64,
+    capture: Option<Waiter>,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(handles) = self.handles.upgrade() {
+            let mut inner = handles.lock().unwrap();
+            inner.release_device(self.device, self.capture);
+            if inner.disk_cursor.is_some() {
+                Handles::disk_changed_locked(&mut inner);
+            }
+        }
+    }
 }
 
 impl Handles {
@@ -205,6 +250,11 @@ impl Handles {
         };
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            // Like store reads, one per available CPU. Leave room for
+            // another device on a single CPU; never submit more than a
+            // page of workers, even on machines with hundreds of CPUs.
+            disk_width: agent_runtime::store::default_readers()
+                .clamp(2, agent_runtime::store::PROCESSES_PAGE as usize),
             resume,
             sooner,
             ready: Default::default(),
@@ -241,6 +291,106 @@ impl Handles {
             unlist(&mut inner.by_session, session, waiter);
         }
         Some(waiting)
+    }
+
+    /// Some: a lane, None: this device is already being looked at.
+    /// Err: all workers busy; resume a sweep here on the next release.
+    /// Zero-wait requests pass no cursor and never join the sweep.
+    pub(super) fn probe(
+        &self,
+        device: i64,
+        cursor: Option<(i64, i64)>,
+    ) -> std::result::Result<Option<Probe>, ProbeFull> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.disk_devices.contains(&device) {
+            if cursor.is_some() {
+                inner.captures.skipped.insert(device);
+            }
+            return Ok(None);
+        }
+        if inner.disk_devices.len() >= self.disk_width
+            || (inner.disk_devices.len() + 1 == self.disk_width && inner.capture_turn())
+        {
+            if let Some(cursor) = cursor {
+                inner.disk_cursor = Some(cursor);
+            }
+            return Err(ProbeFull);
+        }
+        inner.claim_device(device, false);
+        Ok(Some(Probe {
+            handles: Arc::downgrade(&self.inner),
+            device,
+            capture: None,
+        }))
+    }
+
+    pub(super) fn disk_cursor(&self) -> Option<(i64, i64)> {
+        let mut inner = self.inner.lock().unwrap();
+        let cursor = inner.disk_cursor.take();
+        inner.captures.resuming = cursor.is_some();
+        cursor
+    }
+
+    /// Insert only an earlier expiry. An old wake after cancellation or
+    /// launch costs one indexed look, never one retained item per handle.
+    pub fn disk_deadline(&self, at: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.disk_deadline.is_some_and(|old| old <= at) {
+            return;
+        }
+        if let Some(old) = inner.disk_deadline.replace(at) {
+            inner.schedule.remove(&(old, Due::DiskExpiry));
+        }
+        if !inner.disk_expiring {
+            Self::schedule_locked(&mut inner, &self.sooner, at, Due::DiskExpiry);
+        }
+    }
+
+    pub fn disk_expiry_checked(&self, next: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.disk_expiring = false;
+        let at = inner.disk_deadline.into_iter().chain(next).min();
+        inner.disk_deadline = at;
+        if let Some(at) = at {
+            Self::schedule_locked(&mut inner, &self.sooner, at, Due::DiskExpiry);
+        }
+    }
+
+    /// New work, or the end of a sweep. Coalesce registrations that
+    /// race an in-flight read. Only an occupied queue has a clock.
+    pub fn disk_changed(&self) {
+        Self::disk_changed_locked(&mut self.inner.lock().unwrap());
+    }
+
+    fn disk_changed_locked(inner: &mut Inner) {
+        if inner.disk_running {
+            inner.disk_again = true;
+            return;
+        }
+        if let Some(old) = inner.disk_at.take() {
+            inner.schedule.remove(&(old, Due::Disk));
+        }
+        let at = now_ms();
+        inner.disk_at = Some(at);
+        let sooner = inner.sooner.clone();
+        Self::schedule_locked(inner, &sooner, at, Due::Disk);
+    }
+    pub fn disk_checked(&self, next: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.disk_running = false;
+        inner.captures.resuming = false;
+        if inner.has_capture(self.disk_width) {
+            self.sooner.notify_one();
+        }
+        let next = if std::mem::take(&mut inner.disk_again) {
+            Some(now_ms())
+        } else {
+            next
+        };
+        if let Some(at) = next {
+            inner.disk_at = Some(at);
+            Self::schedule_locked(&mut inner, &self.sooner, at, Due::Disk);
+        }
     }
 
     /// Put a waiting step's lapse on the schedule, in place of any it had:
@@ -289,8 +439,15 @@ impl Handles {
     }
 
     /// The lifted calls whose time came, for the run loop to check.
-    pub fn take_lifted(&self) -> Vec<i64> {
-        std::mem::take(&mut self.inner.lock().unwrap().lifted_due)
+    pub fn take_launches(&self) -> (Vec<i64>, bool, bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let disk = std::mem::take(&mut inner.disk_due);
+        inner.disk_running |= disk;
+        (
+            std::mem::take(&mut inner.lifted_due),
+            disk,
+            std::mem::take(&mut inner.disk_expired),
+        )
     }
 
     /// A waiting step was answered, or its turn or call ended: the run
@@ -325,7 +482,10 @@ impl Handles {
         loop {
             let next = {
                 let inner = self.inner.lock().unwrap();
-                if !inner.stepped.is_empty() || !inner.ended.is_empty() || !inner.polled.is_empty()
+                if !inner.stepped.is_empty()
+                    || !inner.ended.is_empty()
+                    || !inner.polled.is_empty()
+                    || inner.has_capture(self.disk_width)
                 {
                     return;
                 }
@@ -351,8 +511,10 @@ impl Handles {
     pub fn take_due(&self, now: u64) -> Vec<i64> {
         let mut inner = self.inner.lock().unwrap();
         let mut steps = std::mem::take(&mut inner.stepped);
+        let mut captures = 0;
         while let Some(&(at, due)) = inner.schedule.first()
             && at <= now
+            && captures < agent_runtime::store::PROCESSES_PAGE
         {
             inner.schedule.pop_first();
             match due {
@@ -372,11 +534,36 @@ impl Handles {
                     inner.lifted.remove(&process);
                     inner.lifted_due.push(process);
                 }
+                Due::DiskExpiry => {
+                    inner.disk_deadline = None;
+                    inner.disk_expired = true;
+                    inner.disk_expiring = true;
+                }
+                Due::Disk => {
+                    inner.disk_at = None;
+                    inner.disk_due = true;
+                }
+                Due::Capture(waiter) => {
+                    if inner.remove_capture(waiter) {
+                        inner.capture_ready(waiter, None);
+                    }
+                    captures += 1;
+                }
                 Due::Command(serial) => {
                     inner.commands.remove(&serial);
                     inner.commands_due.push(serial);
                 }
             }
+        }
+        // A sweep may have left its last free lane to a capture that
+        // just expired. No worker will be there to wake the saved cursor.
+        let resume = captures != 0
+            && inner.disk_cursor.is_some()
+            && inner.disk_devices.len() < self.disk_width
+            && !inner.capture_turn();
+        drop(inner);
+        if resume {
+            self.disk_changed();
         }
         steps.sort_unstable();
         steps.dedup();
@@ -876,8 +1063,15 @@ impl Handles {
     /// Drop a waiter's registration: interrupts, or a session closing.
     pub fn forget(&self, waiter: Waiter) {
         let mut inner = self.inner.lock().unwrap();
+        let resume = inner.remove_capture(waiter)
+            && inner.disk_cursor.is_some()
+            && inner.disk_devices.len() < self.disk_width;
         Self::detach_locked(&mut inner, waiter);
         Self::remove_locked(&mut inner, waiter);
+        drop(inner);
+        if resume {
+            self.disk_changed();
+        }
     }
 
     /// Sessions own only their still-pending requests, not a history of waits.
@@ -919,7 +1113,13 @@ impl Handles {
         inner.by_process.clear();
         inner.by_session.clear();
         inner.retained.clear();
-        std::mem::take(&mut inner.reads)
+        inner.disk_cursor = None;
+        let reads = std::mem::take(&mut inner.reads);
+        // Revoke producers while locked, but never close a grant here.
+        let captures = std::mem::take(&mut inner.captures);
+        drop(inner);
+        drop(captures);
+        reads
     }
 
     /// Release what a waiter holds: its share of retained results, and its
@@ -1101,6 +1301,204 @@ mod tests {
         holder.await.unwrap().unwrap();
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_expiry_does_not_await_a_blocked_sample_or_a_later_deadline() {
+        let handles = Handles::new(mpsc::unbounded_channel().0);
+        handles.disk_changed();
+        handles.take_due(u64::MAX);
+        assert!(handles.take_launches().1);
+        handles.disk_deadline(400);
+        handles.disk_deadline(200);
+        handles.disk_deadline(300);
+        handles.take_due(199);
+        assert!(!handles.take_launches().2);
+        handles.take_due(200);
+        let (_, launch, expire) = handles.take_launches();
+        assert!(!launch && expire);
+        assert!(handles.inner.lock().unwrap().disk_running);
+        // Every expired head may signal without spawning another expiry.
+        for _ in 0..256 {
+            handles.disk_deadline(0);
+        }
+        assert!(handles.take_due(300).is_empty());
+        assert!(!handles.take_launches().2);
+        handles.disk_expiry_checked(None);
+        assert!(handles.take_due(300).is_empty());
+        assert!(handles.take_launches().2);
+    }
+
+    #[test]
+    fn expiry_does_not_return_a_capture_lane_or_accept_a_late_result() {
+        let mut h = Handles::new(mpsc::unbounded_channel().0);
+        h.disk_width = 2;
+        let w = h.request_waiter();
+        h.prepare_disk(w, 1, Some(100), false).unwrap();
+        let (first, mut worker) = h.next_capture().unwrap();
+        assert_eq!(first, w);
+        assert!(worker.pin_path(std::path::Path::new("/one")));
+        let bad = h.request_waiter();
+        let mut other = h.prepare_disk(bad, 2, None, true).unwrap().unwrap();
+        assert!(!other.pin_path(std::path::Path::new("/one/.")));
+        assert!(h.prepare_disk(h.request_waiter(), 3, None, true).is_err());
+        h.forget(bad);
+        drop(other);
+        assert!(h.take_due(100).is_empty());
+        let mut events = h.take_captures();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events.pop(), Some((id, None)) if id == w));
+        assert!(h.probe(1, None).unwrap().is_none());
+        assert!(h.probe(2, None).unwrap().is_some());
+        worker.finish_capture(w, Err(agent_runtime::Error::new("late")));
+        assert!(h.take_captures().is_empty());
+        assert!(h.probe(1, None).unwrap().is_some());
+    }
+
+    #[test]
+    fn saturated_capture_fifo_and_sweep_share_the_next_free_lane() {
+        let mut h = Handles::new(mpsc::unbounded_channel().0);
+        h.disk_width = 2;
+        let slow = h.probe(1, None).unwrap().unwrap();
+        let busy = h.probe(2, None).unwrap().unwrap();
+        for _ in 0..256 {
+            h.prepare_disk(h.request_waiter(), 1, Some(1000), false)
+                .unwrap();
+        }
+        let a = h.request_waiter();
+        let b = h.request_waiter();
+        let c = h.request_waiter();
+        for (w, d) in [(a, 2), (b, 2), (c, 3)] {
+            h.prepare_disk(w, d, Some(2000), false).unwrap();
+        }
+        assert!(h.next_capture().is_none());
+        assert!(h.probe(4, Some((4, 5))).is_err());
+        drop(busy);
+        let (id, capture) = h.next_capture().unwrap();
+        assert_eq!(id, a);
+        assert!(h.prepare_disk(h.request_waiter(), 2, None, true).is_err());
+        h.forget(a);
+        drop(capture);
+        assert!(h.next_capture().is_none());
+        assert_eq!(h.disk_cursor(), Some((4, 5)));
+        let sweep = h.probe(4, Some((4, 5))).unwrap().unwrap();
+        assert!(h.next_capture().is_none());
+        drop(sweep);
+        for expected in [b, c] {
+            let (id, worker) = h.next_capture().unwrap();
+            assert_eq!(id, expected);
+            h.forget(id);
+            drop(worker);
+        }
+        for _ in 0..2 {
+            h.take_due(1000);
+            assert_eq!(h.take_captures().len(), 128);
+        }
+        drop(slow);
+        assert!(h.next_capture().is_none());
+    }
+
+    #[test]
+    fn an_expired_yield_does_not_strand_a_sweep_behind_a_hung_worker() {
+        let mut h = Handles::new(mpsc::unbounded_channel().0);
+        h.disk_width = 2;
+        let slow = h.probe(1, None).unwrap().unwrap();
+        let first = h.request_waiter();
+        h.prepare_disk(first, 2, Some(20), false).unwrap();
+        // A sweep leaves the last free lane for a waiting preparation.
+        assert!(h.probe(3, Some((3, 9))).is_err());
+        h.disk_checked(None);
+        h.take_due(20);
+        assert!(h.next_capture().is_none());
+        h.take_due(u64::MAX);
+        assert!(h.take_launches().1);
+        assert_eq!(h.disk_cursor(), Some((3, 9)));
+        assert!(h.probe(3, Some((3, 9))).unwrap().is_some());
+        drop(slow);
+    }
+
+    #[test]
+    fn a_sweep_skipped_by_capture_gets_the_next_place_before_its_followers() {
+        let h = Handles::new(mpsc::unbounded_channel().0);
+        let w = h.request_waiter();
+        let lane = h.prepare_disk(w, 1, None, true).unwrap().unwrap();
+        let next = h.request_waiter();
+        h.prepare_disk(next, 1, Some(900), false).unwrap();
+        for _ in 0..3 {
+            assert!(h.probe(1, Some((1, 9))).unwrap().is_none());
+        }
+        h.forget(w);
+        drop(lane);
+        assert!(h.next_capture().is_none());
+        let mut handoffs = h.take_handoffs();
+        assert_eq!(handoffs.len(), 1);
+        let (d, sweep) = handoffs.pop().unwrap();
+        assert_eq!(d, 1);
+        assert!(h.next_capture().is_none());
+        drop(sweep);
+        let (got, lane) = h.next_capture().unwrap();
+        assert_eq!(got, next);
+        h.forget(got);
+        drop(lane);
+    }
+
+    #[test]
+    fn a_busy_device_cannot_stall_a_later_page_or_admit_a_duplicate() {
+        let mut handles = Handles::new(mpsc::unbounded_channel().0);
+        handles.disk_width = 2;
+        let slow = handles.probe(1, None).unwrap().unwrap();
+        // Pause/expiry never releases the worker before its syscall returns.
+        assert!(handles.probe(1, None).unwrap().is_none());
+        for id in 2..=2 * agent_runtime::store::PROCESSES_PAGE {
+            let healthy = handles.probe(id, None).unwrap().unwrap();
+            let resume = (id, 400);
+            assert!(handles.probe(id + 1, Some(resume)).is_err());
+            assert!(handles.take_due(u64::MAX).is_empty());
+            assert!(!handles.take_launches().1);
+            drop(healthy);
+            assert!(handles.take_due(u64::MAX).is_empty());
+            assert!(handles.take_launches().1);
+            assert_eq!(handles.disk_cursor(), Some(resume));
+            handles.disk_checked(None);
+        }
+        assert!(handles.probe(1, None).unwrap().is_none());
+        drop(slow);
+        assert!(handles.probe(1, None).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_close_while_expiry_runs_beats_its_stale_reply() {
+        let handles = Handles::new(mpsc::unbounded_channel().0);
+        handles.disk_deadline(100);
+        assert!(handles.take_due(100).is_empty());
+        assert!(handles.take_launches().2);
+        // No deadline in memory: the writer has read 900, but its reply
+        // hasn't arrived. The close now sees a revoked wait in the store.
+        handles.disk_deadline(0);
+        handles.disk_expiry_checked(Some(900));
+        assert!(handles.take_due(100).is_empty());
+        assert!(handles.take_launches().2);
+    }
+
+    #[test]
+    fn disk_arrivals_coalesce_even_during_the_last_sweep() {
+        let handles = Handles::new(mpsc::unbounded_channel().0);
+        for _ in 0..256 {
+            handles.disk_changed();
+        }
+        assert_eq!(handles.inner.lock().unwrap().schedule.len(), 1);
+        assert!(handles.take_due(u64::MAX).is_empty());
+        assert!(handles.take_launches().1);
+        for _ in 0..256 {
+            handles.disk_changed();
+        }
+        assert!(handles.inner.lock().unwrap().schedule.is_empty());
+        handles.disk_checked(None);
+        assert_eq!(handles.inner.lock().unwrap().schedule.len(), 1);
+        assert!(handles.take_due(u64::MAX).is_empty());
+        assert!(handles.take_launches().1);
+        handles.disk_checked(None);
+        assert!(handles.inner.lock().unwrap().schedule.is_empty());
     }
 
     #[tokio::test]

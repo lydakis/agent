@@ -1,7 +1,7 @@
 //! The native disk source. One observation per device, no per-agent
 //! timers. Its cursor advances only on the lookout's ordinary receipt.
 use crate::{lookout::sources::News, status::Alert};
-use agent_client::disk::Reading;
+use agent_client::disk::{Limits, Reading};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
@@ -18,6 +18,7 @@ const GIB: u64 = 1 << 30;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Policy {
     watermarks: Option<(u64, u64)>,
+    limit: Option<usize>,
 }
 
 impl Policy {
@@ -30,17 +31,33 @@ impl Policy {
 
     fn parse(section: &toml::Table) -> Result<Self, String> {
         for key in section.keys() {
-            if !matches!(key.as_str(), "critical_bytes" | "resume_bytes") {
+            if !matches!(
+                key.as_str(),
+                "critical_bytes" | "resume_bytes" | "max_parallel"
+            ) {
                 return Err(format!("unknown key sonny.disk.{key}"));
             }
         }
-        if section.is_empty() {
-            return Ok(Self::default());
+        let limit = match section.get("max_parallel") {
+            None => None,
+            Some(value) => match value.as_integer() {
+                Some(n) if n > 0 => {
+                    Some(usize::try_from(n).map_err(|_| "sonny.disk.max_parallel is too large")?)
+                }
+                _ => return Err("sonny.disk.max_parallel must be a positive integer".into()),
+            },
+        };
+        if !section.contains_key("critical_bytes") && !section.contains_key("resume_bytes") {
+            return Ok(Self {
+                limit,
+                ..Self::default()
+            });
         }
         let number = |key| section.get(key).and_then(toml::Value::as_integer);
         match (number("critical_bytes"), number("resume_bytes")) {
             (Some(low), Some(high)) if low > 0 && high > low => Ok(Self {
                 watermarks: Some((low as u64, high as u64)),
+                limit,
             }),
             _ => Err(
                 "sonny.disk needs both watermarks in bytes: 0 < critical_bytes < resume_bytes"
@@ -55,6 +72,16 @@ impl Policy {
             (floor, (capacity / 25).min(9 * GIB).max(floor + 1))
         })
     }
+    fn limits(self, device: u64, room: Reading) -> Limits {
+        let (low, high) = self.watermarks(room.capacity);
+        Limits {
+            device,
+            min_free_bytes: high,
+            bytes_per_active: high - low,
+            max_parallel: self.limit.unwrap_or(usize::MAX),
+        }
+    }
+
     fn pressure(self, room: Reading, critical: bool) -> &'static str {
         let (low, high) = self.watermarks(room.capacity);
         if room.available >= high {
@@ -65,6 +92,25 @@ impl Policy {
             "low"
         }
     }
+}
+
+/// Resolve policy in the calling turn's folder on a blocking worker.
+/// The agent receives numbers, never a config path or a retained event.
+pub fn limits(path: &Path) -> Result<Limits, String> {
+    let settings = crate::kept::config()?.sonny;
+    let policy = Policy::read(&settings)?;
+    let folder = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
+        .map_err(|_| "disk workdir unavailable")?;
+    let room = Reading::of(&folder).map_err(|_| "disk capacity unavailable")?;
+    let device = folder
+        .metadata()
+        .map_err(|_| "disk workdir unavailable")?
+        .dev();
+    let _ = observe(path);
+    Ok(policy.limits(device, room))
 }
 
 /// One representative per workspace device, not a history of every
@@ -358,12 +404,31 @@ mod tests {
         let parse = |text: &str| Policy::parse(&text.parse().unwrap());
         let custom = parse("critical_bytes=10\nresume_bytes=20").unwrap();
         assert_eq!(custom.watermarks(100), (10, 20));
+        let room = Reading {
+            capacity: 100,
+            available: 1000,
+        };
+        let limits = custom.limits(27, room);
+        assert_eq!(
+            (
+                limits.device,
+                limits.min_free_bytes,
+                limits.bytes_per_active
+            ),
+            (27, 20, 10)
+        );
+        assert_eq!(limits.parallelism(room), 99);
+        let limited = parse("max_parallel=57").unwrap();
+        assert_eq!(limited.limits(27, room).parallelism(room), 57);
         for text in [
             "critical_bytes=10",
             "resume_bytes=10",
             "critical_bytes=10\nresume_bytes=10",
             "critical_bytes=-1\nresume_bytes=2",
             "critical=3",
+            "max_parallel=0",
+            "max_parallel=-1",
+            "max_parallel=true",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }

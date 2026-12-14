@@ -2342,13 +2342,22 @@ impl View {
             ));
             let kind = match row["kind"].as_str().unwrap_or("call") {
                 "background" => "background command",
+                "disk" => "waiting for disk",
                 "terminal" => "terminal",
                 "detached" => "detached service",
                 _ => "call waiting on its approval",
             };
             about.push(vec![(kind.into(), None)]);
             about.push(vec![
-                ("left running by ".into(), None),
+                (
+                    (if row["kind"] == "disk" {
+                        "queued by "
+                    } else {
+                        "left running by "
+                    })
+                    .into(),
+                    None,
+                ),
                 (short(&bot), Some(bot.clone())),
             ]);
             if let Some(started) = row["started_ms"].as_i64() {
@@ -3709,6 +3718,32 @@ pub(crate) mod tests {
             changed: 0,
             drawn: None,
         }
+    }
+
+    #[test]
+    fn a_command_waiting_for_disk_has_no_output_to_poll_until_it_starts() {
+        let store = std::env::temp_dir().join("sonny-disk-command.sqlite");
+        let mut view = view_of(store, Vec::new());
+        let mut row = json!({"handle":"proc:4","bot":"calc.build","kind":"disk","command":"cargo build","started_ms":null});
+        view.commands_loaded(Ok(json!({"processes":[row]})));
+        assert!(
+            view.card_at(60, 2000)
+                .0
+                .iter()
+                .any(|line| line.to_string().contains("disk "))
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            0..usize::MAX,
+        );
+        assert!(view.page_lines(60).0.iter().any(|line| {
+            line.to_string()
+                .contains("waiting for disk · queued by build")
+        }));
+        assert!(view.output_query().is_none());
+        row["kind"] = json!("background");
+        view.commands_loaded(Ok(json!({"processes":[row]})));
+        assert!(view.output_query().is_some());
     }
 
     #[test]

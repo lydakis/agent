@@ -1113,3 +1113,29 @@ steps at restart.
   numbers.
 - **Tool path numbers:** a run on main `46f0180`, 2026-11-15, given by
   George. Its bench and raw file are not in this tree.
+
+### Disk-intensive commands
+
+Use `text(await tools.shell({ command: "make all", background: true, disk_intensive: true }))`
+for a large local build. Pass the resulting `proc:N` to `wait` outside the
+script. This returns the script's engine and the turn's slot while the
+command waits for [disk headroom](RUST_PROTOTYPE.md#disk-admission).
+Only local code-mode shells can use this flag. Direct shells, linked
+machines, foreground, detached and terminal calls reject it.
+
+Sonny resolves the turn's working directory plus `workdir`, observes
+the volume, and converts [its settings](LOOKOUT.md#disk-pressure) into
+`run_step.disk` with `wait: "hold"` and numeric `limits`:
+`min_free_bytes = resume_bytes`,
+`bytes_per_active = resume_bytes - critical_bytes`, and an optional
+`max_parallel` cap. Without a cap it uses the full computed headroom.
+Sonny measures the volume before sending the request. That host-side
+measurement is outside the daemon’s hold and can itself stall. Once
+allowed, the daemon counts directory capture against a positive hold.
+Zero tries once without waiting for capacity, not a time limit on an
+OS call. A shorter approval lifetime wins. Saturation can prevent launch
+before that deadline. Only a confirmed `ran:false` means nothing ran;
+do not repeat an unknown command. Use `stop_process` to cancel a queued
+handle even during a pause. Subsequent edits affect new commands, not existing waits. Unmarked work
+takes the ordinary path. There is no command-name matching or automatic
+cleanup.

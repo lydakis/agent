@@ -8231,6 +8231,8 @@ pub struct Lifts {
     pub failures: mpsc::UnboundedSender<Error>,
 }
 
+pub(super) mod disk;
+
 impl Lifts {
     /// Check the calls a message lifted, by their commands, off the run
     /// loop, and act on what each comes to: its time on the schedule, its
@@ -8664,6 +8666,22 @@ impl Lifts {
                             .unwrap_or_else(|_| json!({"error":"process_lost"})),
                     };
                     (value, failed, artifacts, files)
+                }
+                // The final launch check refused before spawn. Never
+                // advertise a retry after an ambiguous or lost process.
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "disk_hold_expired" | "disk_reading_stale"
+                    ) =>
+                {
+                    (
+                        json!({"error":error.code,"ran":false,"retryable":true,
+                        "detail":"The disk reading or launch hold expired before spawn. Nothing ran."}),
+                        true,
+                        Vec::new(),
+                        Files::default(),
+                    )
                 }
                 Err(error) => (
                     json!({"error":error.code,"detail":error.detail}),
