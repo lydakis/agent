@@ -18165,6 +18165,46 @@ reply 5.4 and 5.0, 5.8 and 5.2.
   `sync` and 5 s between runs, none showed on either; the 400-agent rows
   above are those settled runs.
 
+## Last-close cursor and reopen notice, schema 131 (#1839, 2026-12-12 UTC)
+
+[Hosted release screen](https://github.com/lydakis/agent/actions/runs/49035392107/job/150828899624):
+base `8913b5b4` (#1836) against merge `b7c78828` (head `7032f81f`).
+Medians over two alternating Linux base/head rounds, each with five
+admission and completion bursts, two footprint trials, one 32-bot socket
+echo lifecycle and one Sonny screen per side.
+
+| Measure | Base | Cursor |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 36.073 | 35.186 |
+| Admission burst submit p99, ms | 3.711 | 3.635 |
+| Completion release to terminal p99, ms | 8.613 | 8.834 |
+| Footprint idle RSS, MiB | 21.438 | 21.656 |
+| Footprint per idle bot, KiB | 2.436 | 2.328 |
+| Footprint RSS after a turn each, MiB | 39.918 | 38.412 |
+| Footprint CPU per turn, ms | 0.750 | 0.752 |
+| Footprint written per turn, KiB | 40.802 | 39.990 |
+| Lifecycle CPU, s | 0.495 | 0.515 |
+| Lifecycle turn p95, ms | 585.328 | 570.894 |
+| Lifecycle peak RSS, MiB | 33.479 | 33.094 |
+
+The store-work gate passed. **Warning:** quiet-window CPU rose from
+0.565 to 0.765 ms/s (+35.4%; base 0.38, 0.75; head 0.76, 0.77).
+Both sides reported zero quiet requests and reads. This screen cannot
+attribute the difference or isolate close/reopen latency. The cursor is
+written in the existing close transaction, not by another store job.
+
+The [counted growth check](https://github.com/lydakis/agent/actions/runs/49035392107/job/150828899967)
+on that merge failed on SQL fingerprints. The bot listing projects one
+more column (`last_close_cursor`), changing the hash of both statements.
+For N → 4N, maximum SQLite steps per run of the lead-suffix query
+(`6be63958` → `087449af`) were 3,253 → 12,469 on the agents axis and
+3,253 → 12,925 on the store axis. The open-range query
+(`66206750` → `11819ffe`) was 1,085 → 4,253 on the store axis.
+[Schema 129](https://github.com/lydakis/agent/actions/runs/49038411438/job/150838691838)
+already removed the agents-axis open-range exception. The correction
+on #1836 base `1977f18a` changes only the three surviving keys, not
+their limits. The measurements above precede that correction.
+
 ## Workspace reservations: hosted comparison contract (2026-12-12)
 
 The predecessor is the open-bot index schema (129) and the candidate adds

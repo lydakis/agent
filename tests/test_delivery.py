@@ -560,6 +560,32 @@ class DeliveryTests(ModelFixture):
         texts = [i['content'][0]['text'] for i in last['input'] if i.get('role') == 'user']
         self.assertEqual(texts[-2:], ['steer:more', 'steer:note'])
 
+    def test_reopening_adds_one_lifecycle_fact_to_the_real_prompt_without_a_new_message(self):
+        client = self.client('echo')
+        made = client.request('create', bot='Bob', workspace=str(self.path))['result']
+        closed = client.request('close', bot='Bob', bot_id=made['bot_id'])['result']['closed']
+        self.assertTrue(closed[0]['was_open'])
+
+        def listed():
+            return client.request('bots', name='Bob', limit=1)['result']['bots'][0]
+
+        cursor = listed()['last_close_cursor']
+        self.assertIn('closed_ms', listed())
+        self.assertTrue(self.model.requests.empty())
+        self.assertEqual(client.request('messages', bot='Bob', after=0)['result']['messages'], [])
+        payload = dict(bot='Bob', request_id='once', prompt='work')
+        turn = client.request('submit', **payload)['result']['message']
+        client.finished(turn)
+        self.assertEqual(client.request('submit', **payload)['result']['message'], turn)
+        self.assertNotIn('closed_ms', listed())
+        self.assertEqual(listed()['last_close_cursor'], cursor)
+        request = self.model.requests.get(timeout=3)
+        parts = [p['text'] for i in request['input'] if i.get('role') == 'user' for p in i['content']]
+        self.assertEqual(parts[0], 'work')
+        self.assertEqual(parts[-1], '[Agent lifecycle: this turn reopened the agent.]')
+        self.assertEqual(len(client.request('messages', bot='Bob', after=0)['result']['messages']), 1)
+        self.assertTrue(self.model.requests.empty())
+
     def test_an_attached_message_joins_the_next_call_and_never_starts_a_turn(self):
         client = self.client('echo,shell')
         client.request('create', bot='Bob', workspace=str(self.path))

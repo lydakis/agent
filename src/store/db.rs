@@ -5049,7 +5049,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 130;
+    pub const SCHEMA: i32 = 131;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5404,7 +5404,7 @@ impl Database {
                 budget_counts TEXT, depth INTEGER NOT NULL DEFAULT 0,
                 started_ms INTEGER, waiting_on TEXT, last_turn INTEGER, last_status TEXT,
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
-                configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
+                configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, last_close_cursor INTEGER, profile TEXT,
                 family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
                 context_tokens INTEGER, context_window INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
@@ -7844,7 +7844,7 @@ impl Database {
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
-                    tool_choice{record}
+                    tool_choice{record},last_close_cursor
              FROM bots WHERE {from}{maker}{activity}{ran} ORDER BY name LIMIT ?2",
             record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
@@ -7935,6 +7935,9 @@ impl Database {
                     }
                     holds = Some(resolved);
                 }
+            }
+            if let Some(cursor) = r.get::<_, Option<i64>>(if records { 38 } else { 35 })? {
+                bot["last_close_cursor"] = json!(cursor);
             }
             if let Some(closed_ms) = r.get::<_, Option<i64>>(32)? {
                 bot["closed_ms"] = json!(closed_ms);
@@ -8031,23 +8034,39 @@ impl Database {
     /// tells nothing again), and the turn it is running as it is marked,
     /// read in the same job, so no turn starts between.
     pub fn close(&self, name: &str, at: i64) -> Result<(Option<i64>, Option<i64>)> {
-        let found: Option<(Option<i64>, Option<i64>)> = self
+        let found = self
             .conn
             .prepare_cached(
-                "SELECT closed_ms,running_turn FROM bots WHERE name=? AND status!='deleting'",
+                "SELECT id,closed_ms,running_turn,last_close_cursor FROM bots WHERE name=? AND status!='deleting'",
             )?
-            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row([name], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
-        let Some((before, running)) = found else {
+        let Some((id, before, running, previous)) = found else {
             return fail("bot_not_found");
         };
         if before.is_none() {
-            self.conn
-                .prepare_cached("UPDATE bots SET closed_ms=? WHERE name=?")?
-                .execute(params![at, name])?;
-            event(&self.conn, name, None, "closed", json!({"closed_ms": at}))?;
+            self.mark_closed(name, id, at, previous)?;
         }
         Ok((before, running))
+    }
+
+    /// A bot keeps the cursor, not its wall clock, to tell two closes
+    /// apart even after a turn clears closed_ms. Name the previous cursor
+    /// so a reader can distinguish one new close from several it missed.
+    fn mark_closed(&self, name: &str, id: i64, at: i64, previous: Option<i64>) -> Result<()> {
+        let cursor = event(
+            &self.conn,
+            name,
+            None,
+            "closed",
+            json!({
+                "bot_id":id,"closed_ms":at,"previous_close_cursor":previous
+            }),
+        )?;
+        self.conn
+            .prepare_cached("UPDATE bots SET closed_ms=?,last_close_cursor=? WHERE id=?")?
+            .execute(params![at, cursor, id])?;
+        Ok(())
     }
     /// Close what `closing` names at `at`, as [`Database::close`] closes
     /// one (with its `closed` event for each bot it closes), in one job. With `by`, the bot asking, only the bots it made,
@@ -8056,9 +8075,23 @@ impl Database {
     /// open, when it was closed and the turn it was running as it was
     /// marked; each refused one with why (`bot_not_found`, `not_permitted`).
     pub fn close_all(&self, closing: &Closing, by: Option<i64>, at: i64) -> Result<Value> {
-        type Row = (String, i64, Option<i64>, Option<i64>, Option<i64>);
+        type Row = (
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        );
         let read = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         };
         let mut rows: Vec<std::result::Result<Row, String>> = Vec::new();
         let mut next = None;
@@ -8074,7 +8107,7 @@ impl Database {
                     );
                 }
                 let mut statement = self.conn.prepare_cached(
-                    "SELECT name,id,created_by_id,closed_ms,running_turn FROM bots
+                    "SELECT name,id,created_by_id,closed_ms,running_turn,last_close_cursor FROM bots
                      WHERE name=? AND status!='deleting'",
                 )?;
                 for name in *names {
@@ -8113,7 +8146,7 @@ impl Database {
                     None => "",
                 };
                 let mut statement = self.conn.prepare_cached(&format!(
-                    "SELECT name,id,created_by_id,closed_ms,running_turn FROM bots
+                    "SELECT name,id,created_by_id,closed_ms,running_turn,last_close_cursor FROM bots
                      WHERE name >= max(?1 || char(1), ?3) AND name < ?3 || CAST(x'ff' AS TEXT)
                        AND name GLOB ?2 AND closed_ms IS NULL AND status!='deleting'{quiet}
                      ORDER BY name LIMIT ?4"
@@ -8134,12 +8167,10 @@ impl Database {
                 rows.extend(found.into_iter().take(*limit).map(Ok));
             }
         }
-        let mut mark = self
-            .conn
-            .prepare_cached("UPDATE bots SET closed_ms=? WHERE name=? AND closed_ms IS NULL")?;
+        let mut marked = std::collections::HashSet::new();
         let (mut closed, mut refused) = (Vec::new(), Vec::new());
         for row in rows {
-            let (name, id, maker, before, running) = match row {
+            let (name, id, maker, mut before, running, previous) = match row {
                 Ok(row) => row,
                 Err(name) => {
                     refused.push(json!({"bot":name,"error":"bot_not_found"}));
@@ -8155,8 +8186,13 @@ impl Database {
                 continue;
             }
             if before.is_none() {
-                mark.execute(params![at, name])?;
-                event(&self.conn, &name, None, "closed", json!({"closed_ms": at}))?;
+                // An explicit list can name the same bot more than once.
+                if matches!(closing, Closing::Names(names) if names.len() > 1) && !marked.insert(id)
+                {
+                    before = Some(at);
+                } else {
+                    self.mark_closed(&name, id, at, previous)?;
+                }
             }
             closed.push(json!({"bot":name,"bot_id":id,"was_open":before.is_none(),
                 "closed_ms":before.unwrap_or(at),"running_turn":running}));
@@ -24489,7 +24525,7 @@ fn start_locked(
     data: &mut Value,
     written_taken: bool,
 ) -> Result<Option<i64>> {
-    let (images, (after, quotes), effort) = tx
+    let (images, (mut after, quotes), effort) = tx
         .prepare_cached(
             "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,reasoning
              FROM messages WHERE id=?",
@@ -24501,6 +24537,12 @@ fn start_locked(
                 r.get::<_, Option<String>>(8)?,
             ))
         })?;
+    // Only the first natural opener sees this fact. It is not the
+    // sender's text, an instruction, or a message that can start a turn.
+    // Append after the quotes so their recorded offsets stay unchanged.
+    if bot.closed_ms.is_some() {
+        after.push("[Agent lifecycle: this turn reopened the agent.]".into());
+    }
     let pictures = images_from(images.as_deref())?;
     let prompted = prompt_item(bot.family()?, prompt, &after, &pictures)?;
     let head = prompt_node(tx, bot.head, &prompted, Some(turn), turn, effort.as_deref())?;
@@ -24867,7 +24909,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26661,6 +26703,17 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // 129 -> 130 adds workspace holds and live path indexes there.
     // migrate_workspace_processes seeds the derived bindings after the DDL.
 
+    // 130 -> 131: a pointer to the last close, still there on reopen.
+    // No historical generation is inferred, even on a closed bot.
+    if from < 131
+        && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='last_close_cursor')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        conn.execute("ALTER TABLE bots ADD COLUMN last_close_cursor INTEGER", [])?;
+    }
     Ok(())
 }
 

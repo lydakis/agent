@@ -145,7 +145,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 141;
+pub const PROTOCOL: u64 = 142;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -961,6 +961,30 @@ mod tests {
         ] {
             assert_eq!(routed(line), parsed(line), "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_close_cursors_is_refused_before_a_request() {
+        use tokio::io::AsyncReadExt;
+        let path = std::env::temp_dir().join(format!("agent-reopen-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let ready = json!({"event":"ready","protocol":141});
+            stream
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        });
+        let error = Client::connect(&path)
+            .await
+            .err()
+            .expect("old daemon accepted");
+        assert_eq!(error.code, "daemon_protocol_mismatch");
+        peer.await.unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A daemon that greets, and answers a client's `stats` only after
