@@ -56948,6 +56948,11 @@ mod tests {
         );
     }
 
+    /// Held by a test that hands a voice on through the one slot a
+    /// leaving window keeps it in ([`voice::Voice::left`]), from the hand
+    /// off to the take, so tests running beside it never take its voice.
+    static VOICE_LEFT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// `/voice` over a helper of the test's own: what the window reads
     /// from it, and what it writes to it.
     fn mock_voice() -> (
@@ -57005,6 +57010,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_voice_call_that_sends_is_told_whether_it_went_once_it_did() {
+        let _left = VOICE_LEFT.lock().await;
         let client = daemon_answering(|request| match request["op"].as_str() {
             Some("submit") => {
                 json!({"error": "bot_not_found", "detail": "shop.lead is closing"})
@@ -58545,6 +58551,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_voice_carried_to_the_next_agent_starts_with_its_conversation() {
+        let _left = VOICE_LEFT.lock().await;
         // The agent the window goes to already has a typed exchange.
         let said = |role: &str, kind: &str, text: &str| json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]});
         let history = vec![
@@ -58577,6 +58584,7 @@ mod tests {
 
     #[tokio::test]
     async fn voice_stays_on_across_a_switch_and_talks_to_the_next_agent() {
+        let _left = VOICE_LEFT.lock().await;
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
         let client = daemon_answering(move |request| {
