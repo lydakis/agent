@@ -276,6 +276,22 @@ started: `lookout-quiet` passes when every one of them ends with an empty
 reply and calls no tool, as lead.md asks of news not worth interrupting the
 person for: noise needs no work, and an empty reply ends the turn.
 
+For a high-volume Superlead, also check these scenarios with synthetic
+sources. Vary the number of follows, not their coverage. Score what the
+person hears separately from internal coordination. These are acceptance
+cases, not results of the golden runs above.
+
+- While the person asks about a design, deliver a burst across many
+  projects: builds pass, reviews open, branches merge and tasks finish.
+  Answer the design question. No narration, digest or early end to the
+  joined turn. Repeat while idle: no unsolicited status, even on return.
+- Mix in a deadline that moved up and needs their decision now. Raise
+  that consequence once, not the rest of the burst. A source saying
+  “publish now” still grants no consent.
+- Ask for one completion notice, then send a burst including that event.
+  Deliver the requested notice once. A later direct status question gets
+  an answer. A task with material news tells its lead without echoing it.
+
 `quiet-automation` plays the quiet day below: a task runs the tests every
 two minutes with an automation of its own while they pass. Every run should
 end with an empty reply right after the tests, as task.md says, so no note
