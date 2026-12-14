@@ -114,7 +114,10 @@ pub fn lead_profile(info: &Value) -> Result<String, String> {
 
 /// A hint in Sky and Projects, never an identity or a permission.
 /// Arbitrary profile names belong in the footer and /status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum LeadLabel {
     #[default]
     Lead,

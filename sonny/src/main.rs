@@ -987,10 +987,6 @@ impl App {
             Some(mut kept) => {
                 kept.landed();
                 if !kept.projects.is_empty() {
-                    // A profile can change without its agent moving.
-                    for project in &mut kept.projects {
-                        project.role = Default::default();
-                    }
                     base = std::mem::take(&mut kept.projects);
                     view.set(base.clone(), now_ms());
                 }
@@ -1331,13 +1327,7 @@ impl App {
         if let Some(job) = open.job.take_if(|job| job.is_finished()) {
             set = true;
             match job.await {
-                Ok(Some(mut read)) => {
-                    // A job left under way on close predates this opening.
-                    if open.read_at.is_none() {
-                        for project in &mut read.projects {
-                            project.role = Default::default();
-                        }
-                    }
+                Ok(Some(read)) => {
                     open.base = read.projects.clone();
                     open.view.set(read.projects, now_ms());
                     open.view.set_gone(read.gone);
@@ -1702,7 +1692,7 @@ async fn read_projects(
     let mut was = std::mem::take(&mut state.each);
     // Whether a project was counted to another mark than it was kept with.
     let mut moved = false;
-    // Every project's mark, those counted again at every read among them:
+    // Every project's mark and role, those counted again at every read among them:
     // what the page showed, kept beside the store once it moves.
     let mut shown = std::hash::DefaultHasher::new();
     // Each agent under the lead it answers to, so a folder with two leads
@@ -1738,7 +1728,7 @@ async fn read_projects(
             .map(|bot| bot.name.as_str())
             .collect();
         let mark = project_mark(&theirs, &asking, &pinned, titled.as_deref());
-        std::hash::Hash::hash(&(&lead.name, mark), &mut shown);
+        std::hash::Hash::hash(&(&lead.name, mark, role), &mut shown);
         let keeps = !theirs
             .iter()
             .any(|agent| agent.running_turn.is_some() || agent.name == bot);
@@ -37608,10 +37598,18 @@ mod tests {
             ..Default::default()
         })];
         let mut state = ProjectsState::default();
-        for (profile, label) in [
-            ("superfan", "Efficiency  superfan"),
-            ("superlead", "Efficiency  superlead"),
-            ("custom", "Efficiency"),
+        for (profile, label, role) in [
+            (
+                "superfan",
+                "Efficiency  superfan",
+                project::LeadLabel::Superfan,
+            ),
+            (
+                "superlead",
+                "Efficiency  superlead",
+                project::LeadLabel::Superlead,
+            ),
+            ("custom", "Efficiency", project::LeadLabel::Lead),
         ] {
             std::fs::write(
                 home.join(".agents/project.toml"),
@@ -37642,6 +37640,9 @@ mod tests {
             if let Some(writing) = state.writing.take() {
                 writing.await.unwrap();
             }
+            // The next page, in any window, shows the role at once.
+            let (_, shown, _) = take_projects(&store, client.identity());
+            assert_eq!(shown[0].role, role);
         }
         std::fs::remove_dir_all(home).unwrap();
     }
